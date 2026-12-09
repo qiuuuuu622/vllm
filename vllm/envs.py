@@ -292,9 +292,13 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
+    VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
     VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM: bool = True
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX: bool = False
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2372,6 +2376,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS", "24")
     ),
+    # Optional runtime SM cap for BatchedHummingGroupedExperts in the 2-wave
+    # expert-partitioned RDMA decode pipeline. Unset (None) auto-budgets
+    # device_sms - active_comm_sms so overlapped D1/C0 CTAs are never starved;
+    # set <= 0 to disable SM capping.
+    "VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS") not in (None, "")
+        else None
+    ),
     # Enable the cross-chunk double-buffer RDMA MoE pipeline for multi-chunk
     # batches (num_chunks >= 2, e.g. prefill with
     # VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS). Overlaps Dispatch(c+1) and
@@ -2383,8 +2396,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1")
     ),
     # SM budget for Dispatch/Combine on comm_stream in the cross-chunk RDMA MoE
-    # pipeline (automatically clamped in legacy mode to satisfy FlashInfer's
-    # ceil(num_experts / num_sms) < 15 constraint).
+    # pipeline (automatically clamped for expert-tiled legacy kernels to
+    # satisfy FlashInfer's ceil(num_experts / num_sms) < 15 constraint;
+    # non-expert-tiled rank-packet dispatch and nvfp4_local_partial combine
+    # honor smaller budgets directly).
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS", "32")
     ),
@@ -2394,6 +2409,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without static GreenCtx SM caps on compute.
     "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM", "1").lower()
+        in ("true", "1")
+    ),
+    # Enable true 3-slot dual-stream full-duplex cross-chunk RDMA MoE
+    # pipelining (D(c+1) on disp_stream || C(c-1) on comb_stream || MoE(c) on
+    # compute_stream), using 3 RDMA buffer + dispatch_out slots while keeping
+    # only 2 ws13/expert_out slots and 1 workspace2.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX", "0").lower()
+        in ("true", "1")
+    ),
+    # SM cap for overlapping MoE chunks in the cross-chunk RDMA MoE pipeline so
+    # full-GPU persistent MoE kernels (e.g. Humming) leave headroom for active
+    # comm_stream CTAs, avoiding comm starvation and 2-wave tail quantization.
+    # Unset/None = auto-reserve (device_sms - active_comm_sms); 0 = uncapped;
+    # > 0 = explicit SM count for overlapping chunks.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS": lambda: (
+        None
+        if os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "").strip() == ""
+        else int(os.environ["VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS"])
+    ),
+    # Defer waiting on the final chunk's RDMA combine C(last) across the MoE ->
+    # next-layer SM12x prefill mHC boundary when shared_output is fused in
+    # combine(accumulate=True), overlapping mHC rows [0:(N-1)*chunk_cap] with
+    # C(last). Set to 0 to disable.
+    "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE", "1").lower()
         in ("true", "1")
     ),
     # Control the maximum number of tokens per expert supported by the

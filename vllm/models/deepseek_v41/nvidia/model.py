@@ -56,7 +56,13 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     finalize_moe_output,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+    flush_pending_chunk_combine,
+)
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    MoERunner,
+    _unpack,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -317,7 +323,28 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         self._nvfp4_shared_mxfp8 = (
             self.takes_nvfp4_rows or self.takes_nvfp4_token_rows
         ) and shared_is_b12x_mxfp8
-        if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8:
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        moe_kernel = getattr(
+            getattr(routed_experts, "quant_method", None),
+            "moe_kernel",
+            None,
+        )
+        chunk_pipe_mxfp8_shared = (
+            shared_is_b12x_mxfp8
+            and moe_kernel is not None
+            and getattr(
+                getattr(moe_kernel, "prepare_finalize", None),
+                "supports_chunk_pipeline",
+                lambda: False,
+            )()
+            and getattr(
+                getattr(moe_kernel, "fused_experts", None),
+                "input_quant_key",
+                lambda: None,
+            )()
+            == kMxfp8Dynamic
+        )
+        if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8 or chunk_pipe_mxfp8_shared:
             assert gate_up is not None
             gate_up.prequantized_input = True
 
@@ -1200,11 +1227,48 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
             self.register_buffer(name, weight, persistent=False)
 
+    def _maybe_enable_b12x_wo_b_prequantized(self) -> None:
+        """Enable direct pre-swizzled MXFP8 handoff from multi-group b12x
+        `wo_a` to b12x `wo_b`, once both projections have packed weights."""
+        if getattr(self.attn, "gemm_rs", None) is not None:
+            return
+        wo_a = getattr(self.attn, "wo_a", None)
+        wo_b = getattr(self.attn, "wo_b", None)
+        if wo_a is None or wo_b is None:
+            return
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            B12xMxfp8LinearKernel,
+        )
+        from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+            PackedGroupedMxfp8Weight,
+        )
+
+        packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+        packed_b = getattr(wo_b, "b12x_mxfp8_packed_weight", None)
+        wo_b_kernel = getattr(getattr(wo_b, "quant_method", None), "kernel", None)
+        if (
+            isinstance(packed_a, PackedGroupedMxfp8Weight)
+            and packed_b is not None
+            and type(wo_b_kernel) is B12xMxfp8LinearKernel
+            and getattr(wo_a, "bias", None) is None
+            and not getattr(wo_b, "requires_unquantized_input", False)
+            and packed_a.num_groups > 1
+            and packed_a.out_features % 128 == 0
+        ):
+            total_k = packed_a.num_groups * packed_a.out_features
+            if (
+                getattr(packed_b, "in_features", None) == total_k
+                and getattr(packed_b, "padded_in_features", None) == total_k
+            ):
+                setattr(wo_b, "prequantized_input", True)
+
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
         ops/mhc_boundary.py), in place so captured graphs see reloads; enable
-        shared MXFP8 activation handoff between shared and routed experts."""
+        shared MXFP8 activation handoff between shared and routed experts and
+        between multi-group `wo_a` and `wo_b`."""
         self.ffn.take_mxfp8_rows()
+        self._maybe_enable_b12x_wo_b_prequantized()
         if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
             return
         from .ops.mhc_boundary import prepare_boundary_weight
@@ -1316,6 +1380,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             # the post out of the pre-norm GEMM's fused prologue. The layer
             # before an engram layer finalizes its own MoE.
             assert isinstance(x, torch.Tensor)
+            flush_pending_chunk_combine()
             if self.fuse_mhc_all_reduce:
                 x = boundary_all_reduce(x)
             previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
@@ -2311,14 +2376,35 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 finalize_boundary_layer = typing.cast(
                     DeepseekV4DecoderLayer, self.layers[self.boundary_layer_idx]
                 )
+            local_layers = typing.cast(
+                list[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
+                list(islice(self.layers, self.start_layer, self.end_layer)),
+            )
             defer_moe_finalize(
-                typing.cast(
-                    list[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
-                    list(islice(self.layers, self.start_layer, self.end_layer)),
-                ),
+                local_layers,
                 finalize_boundary_layer,
                 self.fuse_mhc_all_reduce,
             )
+            # On TP=1 non-SP non-Engram boundaries, let cross-chunk RDMA MoE
+            # defer C(last) to the successor layer's chunked prefill mHC so
+            # leading mHC rows [0:last_start] overlap with C(last).
+            if (
+                self.parallel_config.tensor_parallel_size == 1
+                and not self.use_sequence_parallel
+                and not self.fuse_mhc_all_reduce
+                and not self.use_native_mega_moe
+            ):
+                for layer, successor in zip(local_layers, [*local_layers[1:], None]):
+                    if (
+                        isinstance(layer, DeepseekV4DecoderLayer)
+                        and layer.ffn is not None
+                        and not layer.token_parallel
+                        and successor is not None
+                        and getattr(successor, "engram", None) is None
+                        and successor is not finalize_boundary_layer
+                        and isinstance(layer.ffn.experts, MoERunner)
+                    ):
+                        layer.ffn.experts._defer_last_combine_to_next_mhc = True
         if self.token_parallel_end not in (0, self.decoder_replay_start):
             raise NotImplementedError(
                 "DeepSeek-V4.1 token-parallel layers gather every row back "
@@ -2507,6 +2593,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             dec_engram_mask,
         )
         assert isinstance(dec_x, torch.Tensor)
+        flush_pending_chunk_combine()
         if self.fuse_mhc_all_reduce:
             dec_x = boundary_all_reduce(dec_x)
         dec_res_20 = mhc_post_tilelang(dec_x, dec_res, dec_post_mix, dec_res_mix)
@@ -2762,6 +2849,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             )
                         )
                         assert isinstance(dec_x, torch.Tensor)
+                        flush_pending_chunk_combine()
                         if self.fuse_mhc_all_reduce:
                             dec_x = boundary_all_reduce(dec_x)
                         dec_res_20 = mhc_post_tilelang(
@@ -3254,6 +3342,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     ) -> torch.Tensor:
         # Without a successor boundary, the last layer finalized its own MoE.
         assert isinstance(hidden_states, torch.Tensor)
+        flush_pending_chunk_combine()
         # The last layer has no successor to fold its post into.
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)

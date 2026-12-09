@@ -565,8 +565,16 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
     ) -> torch.Tensor:
         raise NotImplementedError
 
+    _chunk_pipeline_accumulate_shared_output: bool = False
+    _chunk_pipeline_defer_last_combine: bool = False
+
     def supports_chunk_pipeline(self) -> bool:
         """Whether `run_chunk_pipeline` can double-buffer multi-chunk batches."""
+        return False
+
+    def supports_chunk_pipeline_combine_accumulate(self) -> bool:
+        """Whether `run_chunk_pipeline` can accumulate routed outputs directly
+        into `shared_experts` output inside the combine kernel."""
         return False
 
     def run_chunk_pipeline(
@@ -587,6 +595,8 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         num_chunks: int,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        accumulate_shared_output: bool | None = None,
+        defer_last_combine: bool | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -1281,6 +1291,7 @@ class FusedMoEExpertsModular(FusedMoEExperts):
         *,
         expert_start: int,
         expert_end: int,
+        num_sms: int | None = None,
     ) -> None:
         raise NotImplementedError
 

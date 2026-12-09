@@ -278,6 +278,7 @@ class _SimRdmaMoeAlltoAll:
         topk_weights: torch.Tensor | None = None,
         global_scale: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        accumulate: bool = False,
         return_recv_hook: bool = False,
     ) -> _SimCombineResult:
         if self._timeline is not None:
@@ -306,6 +307,7 @@ class _SimRdmaMoeAlltoAll:
             dict(
                 num_tokens=handle["num_tokens"],
                 return_recv_hook=return_recv_hook,
+                accumulate=accumulate,
                 in_ptr=x.data_ptr(),
                 in_range=_tensor_range(x),
                 out_ptr=None if out is None else out.data_ptr(),
@@ -322,7 +324,11 @@ class _SimRdmaMoeAlltoAll:
         # Capture live reference to `x` without cloning so deferred execution
         # catches any overwrite of `expert_out` by the next chunk's MoE!
         def _do_reduce() -> None:
-            acc = torch.zeros((num_tokens, self.hidden), dtype=torch.float32)
+            acc = (
+                output.to(torch.float32).clone()
+                if accumulate
+                else torch.zeros((num_tokens, self.hidden), dtype=torch.float32)
+            )
             for t, k, e, slot in handle["token_slots"]:
                 acc[t] += float(weights[t, k].item()) * x[e, slot].to(torch.float32)
             output.copy_(acc.to(torch.bfloat16))
@@ -1527,12 +1533,29 @@ def test_chunk_pipeline_capture_guard_and_fail_closed_configs(monkeypatch):
             num_dispatchers=1,
             chunk_pipeline=True,
         )
-    with pytest.raises(ValueError, match="length 2"):
+    with pytest.raises(ValueError, match="distinct"):
         FlashInferRdmaPrepareAndFinalize(
-            buffers=(buf0, buf1, buf0),  # type: ignore[arg-type]
+            buffers=(buf0, buf1, buf0),
             max_tokens_per_rank=chunk_cap,
             num_dispatchers=1,
             chunk_pipeline=True,
+        )
+    buf2 = _SimRdmaMoeAlltoAll(
+        capacity=chunk_cap, hidden=hidden, num_experts=num_experts
+    )
+    with pytest.raises(ValueError, match="length 2 or 3"):
+        FlashInferRdmaPrepareAndFinalize(
+            buffers=(buf0, buf1, buf2, buf0),
+            max_tokens_per_rank=chunk_cap,
+            num_dispatchers=1,
+            chunk_pipeline=True,
+        )
+    with pytest.raises(ValueError, match="length 2"):
+        FlashInferRdmaPrepareAndFinalize(
+            buffers=(buf0, buf1, buf2),
+            max_tokens_per_rank=chunk_cap,
+            num_dispatchers=1,
+            expert_pipeline=True,
         )
 
     # 2. Invalid SM env budgets fail-closed in all2all_utils
@@ -1716,3 +1739,946 @@ def test_chunk_pipeline_capture_guard_and_fail_closed_configs(monkeypatch):
             False,
         )
         assert isinstance(out_cap, torch.Tensor)
+
+
+@pytest.mark.parametrize("num_chunks", [2, 3, 4, 6])
+def test_chunk_pipeline_3slot_full_duplex_bit_exact_and_hazard_free(num_chunks: int):
+    """3-slot full-duplex chunk pipeline must match monolithic MoE bit-for-bit,
+    rotate across all 3 RDMA buffers cleanly with deferred combines, and keep
+    only 2 workspace slots."""
+    torch.manual_seed(17 + num_chunks)
+    chunk_cap = 4
+    num_tokens = chunk_cap * num_chunks - 1
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+    top_k = 2
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [
+            torch.arange(num_tokens, dtype=torch.int32) % num_experts,
+            (torch.arange(num_tokens, dtype=torch.int32) + 3) % num_experts,
+        ],
+        dim=-1,
+    )
+    topk_weights = torch.softmax(torch.randn((num_tokens, top_k)), dim=-1)
+
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden=hidden,
+        inter=inter,
+        max_num_tokens=num_tokens,
+    )
+
+    # Reference 2-slot output
+    ref_bufs = tuple(
+        _SimRdmaMoeAlltoAll(
+            capacity=chunk_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            slot_name=f"r{i}",
+        )
+        for i in range(2)
+    )
+    ref_pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=ref_bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+    )
+    ref_experts = _TrackingBatchedExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1
+    )
+    ref_out = torch.empty_like(a1)
+    ref_pf.run_chunk_pipeline(
+        output=ref_out,
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=ref_experts,
+        chunk_cap=chunk_cap,
+        num_chunks=num_chunks,
+    )
+
+    # 3-slot full-duplex with poisoned workspaces (and simulated CUDA stream/event
+    # schedule verifying ev_c[c-2] -> MoE(c) and ev_c[c-1] -> D(c+2) ordering)
+    timeline: list[tuple[str, ...]] = []
+    fd_bufs = tuple(
+        _SimRdmaMoeAlltoAll(
+            capacity=chunk_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            defer_combine=False,
+            timeline=timeline,
+            slot_name=f"fd{i}",
+        )
+        for i in range(3)
+    )
+    fd_pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=fd_bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+    )
+    fd_experts = _TrackingBatchedExperts(
+        moe_cfg,
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        chunk_cap,
+        1,
+        poison_workspaces=True,
+        timeline=timeline,
+    )
+    fd_out = torch.empty_like(a1)
+    fd_pf.run_chunk_pipeline(
+        output=fd_out,
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=fd_experts,
+        chunk_cap=chunk_cap,
+        num_chunks=num_chunks,
+    )
+
+    torch.testing.assert_close(fd_out, ref_out, rtol=0.0, atol=0.0)
+    assert sum(len(b.dispatch_calls) for b in fd_bufs) == num_chunks
+    assert sum(len(b.combine_calls) for b in fd_bufs) == num_chunks
+    if num_chunks >= 3:
+        assert len(fd_bufs[2].dispatch_calls) >= 1
+        assert len(fd_bufs[2].combine_calls) >= 1
+    # Still only 2 unique workspace pointers across all chunks
+    assert len({r["ws13_range"] for r in fd_experts.apply_records}) <= 2
+
+
+def test_chunk_pipeline_3slot_cuda_stream_event_hazards():
+    """Verify 3-slot full-duplex CUDA stream/event ordering:
+    - D runs on disp_stream, C runs on distinct comb_stream, MoE on compute_stream
+    - MoE(c) waits ev_c[c-2] (workspace slot) and ev_d[c] (dispatch slot)
+    - D(k) for k>=3 waits ev_c[k-3] (RDMA buffer slot reuse)
+    - C(c) waits ev_moe[c]
+    - defer_last_combine=True waits ev_c[N-2] and registers PendingChunkCombine
+      for ev_c[N-1] instead of blocking compute_stream on ev_c[N-1]."""
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        flush_pending_chunk_combine,
+        has_pending_chunk_combine,
+        pop_pending_chunk_combine,
+    )
+
+    chunk_cap = 4
+    num_chunks = 5
+    num_tokens = chunk_cap * num_chunks
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+    top_k = 2
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [
+            torch.arange(num_tokens, dtype=torch.int32) % num_experts,
+            (torch.arange(num_tokens, dtype=torch.int32) + 1) % num_experts,
+        ],
+        dim=-1,
+    )
+    topk_weights = torch.full((num_tokens, top_k), 0.5, dtype=torch.float32)
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden=hidden,
+        inter=inter,
+        max_num_tokens=num_tokens,
+    )
+
+    event_log: list[tuple[str, str, str]] = []
+    active_stream = ["compute"]
+
+    class _FakeEvent:
+        def __init__(self, name: str):
+            self.name = name
+
+        def record(self, stream: Any) -> None:
+            event_log.append(("record", stream.name, self.name))
+
+        def wait(self) -> None:
+            event_log.append(("wait_fn", "compute", self.name))
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_event(self, ev: _FakeEvent) -> None:
+            event_log.append(("wait", self.name, ev.name))
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(s: _FakeStream):
+        prev = active_stream[0]
+        active_stream[0] = s.name
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    comp_s = _FakeStream("compute")
+    disp_s = _FakeStream("disp")
+    comb_s = _FakeStream("comb")
+    timeline: list[tuple[str, ...]] = []
+    bufs = tuple(
+        _SimRdmaMoeAlltoAll(
+            capacity=chunk_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            timeline=timeline,
+            slot_name=f"s{i}",
+            active_stream_getter=lambda: active_stream[0],
+        )
+        for i in range(3)
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+        pipeline_comm_stream=disp_s,  # type: ignore[arg-type]
+        pipeline_combine_stream=comb_s,  # type: ignore[arg-type]
+    )
+    pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
+    pf._ev_rest_quant_done = _FakeEvent("ev_rest_q")  # type: ignore[assignment]
+    ev_d: list[Any] = [_FakeEvent(f"ev_d{i}") for i in range(num_chunks)]
+    ev_moe: list[Any] = [_FakeEvent(f"ev_moe{i}") for i in range(num_chunks)]
+    ev_c: list[Any] = [_FakeEvent(f"ev_c{i}") for i in range(num_chunks)]
+    pf._ev_chunk_d = ev_d
+    pf._ev_chunk_moe = ev_moe
+    pf._ev_chunk_c = ev_c
+
+    experts = _TrackingBatchedExperts(
+        moe_cfg,
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        chunk_cap,
+        1,
+        timeline=timeline,
+        active_stream_getter=lambda: active_stream[0],
+    )
+    out = torch.empty_like(a1)
+    with (
+        mock.patch.object(pf, "_use_pipeline_cuda_streams", return_value=True),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma."
+            "current_stream",
+            return_value=comp_s,
+        ),
+        mock.patch("torch.cuda.stream", side_effect=_fake_stream_ctx),
+    ):
+        res = pf.run_chunk_pipeline(
+            output=out,
+            a1=a1,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+            chunk_cap=chunk_cap,
+            num_chunks=num_chunks,
+            defer_last_combine=True,
+        )
+
+    assert res is out
+    # All dispatches ran on disp_stream, all combines on comb_stream, MoE on compute
+    assert all(e[1] == "disp" for e in timeline if e[0] == "dispatch")
+    assert all(e[1] == "comb" for e in timeline if e[0] == "combine")
+    assert all(e[1] == "compute" for e in timeline if e[0] == "moe")
+    # Buffer reuse hazard: D(3) waits ev_c0, D(4) waits ev_c1
+    assert ("wait", "disp", "ev_c0") in event_log
+    assert ("wait", "disp", "ev_c1") in event_log
+    # Workspace reuse hazard: MoE(2..4) waits ev_c0..ev_c2
+    for c in range(2, num_chunks):
+        assert ("wait", "compute", f"ev_c{c - 2}") in event_log
+    # Defer C(last): compute waited ev_c3 (penultimate), NOT ev_c4 (final)
+    assert ("wait", "compute", "ev_c3") in event_log
+    assert ("wait", "compute", "ev_c4") not in event_log
+    assert has_pending_chunk_combine()
+    pending = pop_pending_chunk_combine(res)
+    assert pending is not None
+    assert pending.ready_rows == (num_chunks - 1) * chunk_cap
+    assert pending.done_event.name == "ev_c4"
+    flush_pending_chunk_combine()
+
+
+def test_chunk_pipeline_non_expert_tiled_sm_unclamp_and_full_duplex_wiring(monkeypatch):
+    """Rank-packet MXFP8 dispatch and nvfp4_local_partial combine must honor
+    16-24 SMs without legacy ceil(E/14)=28 clamping, and FULL_DUPLEX=1 must
+    allocate 3 slots + independent dispatch/combine streams."""
+    from types import SimpleNamespace
+
+    created_handles: list[dict[str, Any]] = []
+    created_streams: list[tuple[int, int]] = []
+
+    class _FakeRdmaConfig:
+        def __init__(self, **kw: Any):
+            for k, v in kw.items():
+                setattr(self, k, v)
+            self.communication_mode = kw.get("communication_mode", "auto")
+            self.dispatch_num_sms = kw.get("dispatch_num_sms")
+            self.combine_num_sms = kw.get("combine_num_sms")
+
+    class _FakeLayout:
+        def __init__(self, data_bytes: int, scale_bytes: int):
+            self.data_bytes = data_bytes
+            self.scale_bytes = scale_bytes
+
+    class _FakeRdmaHandle:
+        def __init__(self, **kw: Any):
+            self.kw = kw
+            self.config = kw["config"]
+            self.dispatch_dtype = (
+                "raw" if hasattr(self.config, "dispatch_layout") else "bf16"
+            )
+            self.dispatch_layout = getattr(self.config, "dispatch_layout", None)
+            self.combine_reduction = getattr(self.config, "combine_reduction", "fp32")
+            self.communication_dtype = getattr(
+                self.config, "communication_dtype", "bf16"
+            )
+            self.num_experts = kw["num_experts"]
+            self.num_ranks = 4
+            self.hidden = kw["hidden"]
+            self.num_max_dispatch_tokens_per_rank = kw[
+                "num_max_dispatch_tokens_per_rank"
+            ]
+            self.device = torch.device("cpu")
+            created_handles.append(kw)
+
+        def combine(self, *args: Any, accumulate: bool = False, **kwargs: Any):
+            return None
+
+    fake_comm_mod = SimpleNamespace(
+        RdmaMoeAlltoAllConfig=_FakeRdmaConfig,
+        RdmaDispatchLayout=_FakeLayout,
+        RdmaMoeAlltoAll=_FakeRdmaHandle,
+    )
+
+    def _fake_a2a_init(self, cpu_group, tcp_store_group=None):
+        self.cpu_group = cpu_group
+        self.world_size = 4
+        self.rank = 0
+        self.dp_world_size = 4
+        self.dp_rank = 0
+
+    def _fake_cuda_stream(priority: int = 0):
+        s = mock.MagicMock(name=f"stream_p{priority}_{len(created_streams)}")
+        s.priority = priority
+        created_streams.append((priority, len(created_streams)))
+        return s
+
+    moe_cfg = _make_moe_config(
+        num_experts=384,
+        top_k=6,
+        hidden=5120,
+        inter=2048,
+        max_num_tokens=12288,
+        ep_size=4,
+    )
+    fake_vllm_cfg = mock.MagicMock()
+    fake_vllm_cfg.parallel_config.use_ubatching = False
+
+    # MXFP8 Humming-like quant config so resolve_dispatch_dtype -> "mxfp8"
+    fake_humming_cfg = SimpleNamespace(
+        input_quant_mode=SimpleNamespace(
+            should_quantize=True, has_group_scale=True, has_secondary_scale=False
+        ),
+        a_dtype="float8e4m3",
+        as_dtype="float8e8m0",
+        input_scale_group_size=32,
+    )
+    mxfp8_qcfg = SimpleNamespace(
+        w1_humming_config=fake_humming_cfg,
+        w1_hadamard_block_size=1,
+        w1_input_scale=None,
+        w1_input_scale_2=None,
+        quant_dtype=None,
+        block_shape=None,
+    )
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS", "16")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS", "2048")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "mxfp8")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "nvfp4")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "nvfp4_local_partial")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "legacy")
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS", raising=False)
+
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {"flashinfer": mock.MagicMock(), "flashinfer.comm": fake_comm_mod},
+        ),
+        mock.patch(
+            "vllm.distributed.device_communicators.all2all."
+            "has_flashinfer_rdma_moe_alltoall",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.distributed.device_communicators.base_device_communicator."
+            "All2AllManagerBase.__init__",
+            _fake_a2a_init,
+        ),
+        mock.patch.object(
+            FlashInferRdmaAll2AllManager, "_get_device_num_sms", return_value=188
+        ),
+        mock.patch.object(
+            FlashInferRdmaAll2AllManager,
+            "get_handle",
+            side_effect=lambda kwargs: _FakeRdmaHandle(
+                num_experts=kwargs["num_experts"],
+                hidden=kwargs["hidden"],
+                num_max_dispatch_tokens_per_rank=kwargs[
+                    "num_max_dispatch_tokens_per_rank"
+                ],
+                config=FlashInferRdmaAll2AllManager._build_config(
+                    kwargs["dispatch_dtype"],
+                    kwargs["hidden"],
+                    num_experts=kwargs["num_experts"],
+                    capacity=kwargs["num_max_dispatch_tokens_per_rank"],
+                    use_ubatching=kwargs["use_ubatching"],
+                    dispatch_num_sms=kwargs.get("dispatch_num_sms"),
+                    combine_num_sms=kwargs.get("combine_num_sms"),
+                    device_num_sms=188,
+                ),
+            ),
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.all2all_utils.get_current_vllm_config",
+            return_value=fake_vllm_cfg,
+        ),
+        mock.patch("torch.cuda.is_available", return_value=True),
+        mock.patch("torch.cuda.Stream", side_effect=_fake_cuda_stream),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma."
+            "current_platform.is_cuda",
+            return_value=False,
+        ),
+    ):
+        mgr = FlashInferRdmaAll2AllManager(mock.MagicMock())
+        pf = maybe_make_prepare_finalize(
+            moe=moe_cfg,
+            quant_config=mxfp8_qcfg,  # type: ignore[arg-type]
+            all2all_manager=mgr,
+        )
+        assert isinstance(pf, FlashInferRdmaPrepareAndFinalize)
+        assert len(pf.buffers) == 3
+        assert len({id(b) for b in pf.buffers}) == 3
+        assert pf._pipeline_comm_stream is not None
+        assert pf._pipeline_combine_stream is not None
+        assert pf._pipeline_comm_stream is not pf._pipeline_combine_stream
+        # Unclamped 16 SMs for both rank-packet dispatch and nvfp4_local_partial combine
+        assert pf.buffers[0].config.dispatch_num_sms == 16
+        assert pf.buffers[0].config.combine_num_sms == 16
+        assert pf._chunk_pipeline_comm_sms == (16, 16)
+        assert pf.supports_chunk_pipeline_combine_accumulate() is True
+
+
+def test_chunk_pipeline_moe_sm_budget_and_humming_tuning_config(monkeypatch):
+    """Verify auto/override SM budgeting for Humming persistent CTAs and
+    Humming tuning_config num_sms injection without mutating base config."""
+    import json
+
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        _with_num_sms_in_tuning_config,
+    )
+
+    chunk_cap = 4
+    hidden = 4096
+    num_experts = 8
+    bufs = tuple(
+        _SimRdmaMoeAlltoAll(capacity=chunk_cap, hidden=hidden, num_experts=num_experts)
+        for _ in range(3)
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+        chunk_pipeline_comm_sms=(12, 16),
+    )
+    pf._device_sm_count[0] = 188
+    cuda_dev = torch.device("cuda", 0)
+
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", raising=False)
+    # 1-stream: c=0 reserves disp(12)->176, middle max(12,16)->172,
+    # last reserves comb(16)->172.
+    assert pf._resolve_chunk_moe_sms(0, 6, False, cuda_dev) == 176
+    assert pf._resolve_chunk_moe_sms(2, 6, False, cuda_dev) == 172
+    assert pf._resolve_chunk_moe_sms(5, 6, False, cuda_dev) == 172
+    # 3-slot full-duplex: c=0 reserves disp(12)->176,
+    # middle disp+comb(28)->160, last comb(16)->172.
+    assert pf._resolve_chunk_moe_sms(0, 6, True, cuda_dev) == 176
+    assert pf._resolve_chunk_moe_sms(2, 6, True, cuda_dev) == 160
+    assert pf._resolve_chunk_moe_sms(5, 6, True, cuda_dev) == 172
+
+    # Explicit override > 0 and 0 (uncapped)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "164")
+    assert pf._resolve_chunk_moe_sms(2, 6, True, cuda_dev) == 164
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "0")
+    assert pf._resolve_chunk_moe_sms(2, 6, True, cuda_dev) is None
+
+    # Humming tuning_config interval table injection does not mutate input
+    base_cfg: list[list[Any]] = [
+        [1, 64, {"block_m": 64, "use_pdl": True}],
+        [65, 256, {"block_m": 128}],
+    ]
+    updated = _with_num_sms_in_tuning_config(base_cfg, 168)
+    assert "num_sms" not in base_cfg[0][2]
+    assert updated[0][2]["num_sms"] == 168
+    assert updated[1][2]["num_sms"] == 168
+    assert json.loads(json.dumps(updated)) == updated
+
+
+def test_chunk_pipeline_fused_shared_accumulate_and_apply_with_num_sms(monkeypatch):
+    """Chunk pipeline must accumulate routed outputs directly into ready
+    shared_experts output via combine(..., accumulate=True) and forward
+    num_sms into apply_with_num_sms when budgeted."""
+    torch.manual_seed(99)
+    chunk_cap = 4
+    num_chunks = 3
+    num_tokens = chunk_cap * num_chunks
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+    top_k = 2
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [
+            torch.arange(num_tokens, dtype=torch.int32) % num_experts,
+            (torch.arange(num_tokens, dtype=torch.int32) + 1) % num_experts,
+        ],
+        dim=-1,
+    )
+    topk_weights = torch.softmax(torch.randn((num_tokens, top_k)), dim=-1)
+    shared_tensor = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.3
+
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden=hidden,
+        inter=inter,
+        max_num_tokens=num_tokens,
+    )
+
+    class _FakeSharedExperts:
+        def __init__(self, out_t: torch.Tensor):
+            self._out: torch.Tensor | None = None
+            self._template = out_t
+
+        def __call__(self, x: Any, order: SharedExpertsOrder) -> None:
+            assert order == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+            self._out = self._template.clone()
+
+        def pop_ready_output(self) -> torch.Tensor | None:
+            out = self._out
+            self._out = None
+            return out
+
+        def restore_output(self, out: torch.Tensor) -> None:
+            self._out = out
+
+    class _SmsRecordingExperts(_TrackingBatchedExperts):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            self.recorded_num_sms: list[int | None] = []
+
+        def apply_with_num_sms(
+            self, *args: Any, num_sms: int | None = None, **kwargs: Any
+        ):
+            self.recorded_num_sms.append(num_sms)
+            return self.apply(*args, **kwargs)
+
+    # Compute routed-only reference
+    buf_ref = tuple(
+        _SimRdmaMoeAlltoAll(capacity=chunk_cap, hidden=hidden, num_experts=num_experts)
+        for _ in range(2)
+    )
+    pf_ref = FlashInferRdmaPrepareAndFinalize(
+        buffers=buf_ref,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+    )
+    routed_only = torch.empty_like(a1)
+    pf_ref.run_chunk_pipeline(
+        output=routed_only,
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=_TrackingBatchedExperts(
+            moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1
+        ),
+        chunk_cap=chunk_cap,
+        num_chunks=num_chunks,
+    )
+
+    # Run with accumulate_shared_output=True and explicit MOE_SMS=168
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "168")
+    buf_acc = tuple(
+        _SimRdmaMoeAlltoAll(capacity=chunk_cap, hidden=hidden, num_experts=num_experts)
+        for _ in range(2)
+    )
+    pf_acc = FlashInferRdmaPrepareAndFinalize(
+        buffers=buf_acc,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+    )
+    experts_sms = _SmsRecordingExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1
+    )
+    fake_shared = _FakeSharedExperts(shared_tensor)
+    scratch_out = torch.empty_like(a1)
+    fused_out = pf_acc.run_chunk_pipeline(
+        output=scratch_out,
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=experts_sms,
+        chunk_cap=chunk_cap,
+        num_chunks=num_chunks,
+        shared_experts=fake_shared,  # type: ignore[arg-type]
+        shared_experts_input=a1,
+        accumulate_shared_output=True,
+    )
+    assert fake_shared.pop_ready_output() is None
+    assert fused_out is not scratch_out
+    assert experts_sms.recorded_num_sms == [168, 168, 168]
+    for b in buf_acc:
+        for call in b.combine_calls:
+            assert call["accumulate"] is True
+    expected = (shared_tensor.float() + routed_only.float()).to(torch.bfloat16)
+    torch.testing.assert_close(fused_out, expected, rtol=1e-2, atol=2e-2)
+
+
+def test_chunk_pipeline_mxfp8_chunk0_first_and_shared_expert_reuse():
+    """Chunk-0-first MXFP8 quantization must match monolithic quantization
+    bit-for-bit and pass QuantizedActivation to prequantized shared_experts."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        _quantize_mxfp8_packed,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
+    torch.manual_seed(123)
+    chunk_cap = 32
+    num_chunks = 2
+    num_tokens = 64  # > _SHARED_EXPERT_PREQUANT_MIN_ROWS (48)
+    hidden = 4096
+    num_experts = 4
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.25
+    ref_codes, ref_scales = _quantize_mxfp8_packed(a1)
+
+    layout = SimpleNamespace(data_bytes=hidden, scale_bytes=hidden // 32)
+    received_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    class _RawCaptureBuf(_SimRdmaMoeAlltoAll):
+        def dispatch(self, x, topk_idx, **kw):
+            received_chunks.append((x.clone(), kw["x_scales"].clone()))
+            return super().dispatch(x, topk_idx, **kw)
+
+    bufs = tuple(
+        _RawCaptureBuf(
+            capacity=chunk_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            dispatch_dtype="raw",
+            dispatch_layout=layout,
+        )
+        for _ in range(2)
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+    )
+
+    seen_shared_inputs: list[Any] = []
+
+    class _PrequantSharedExperts:
+        def __init__(self):
+            self._layer = SimpleNamespace(
+                gate_up_proj=SimpleNamespace(prequantized_input=True)
+            )
+            self._out: torch.Tensor | None = None
+
+        def __call__(self, x: Any, order: SharedExpertsOrder) -> None:
+            seen_shared_inputs.append(x)
+            self._out = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16)
+
+        def pop_ready_output(self):
+            out = self._out
+            self._out = None
+            return out
+
+    class _NoopBatchedExperts(_TrackingBatchedExperts):
+        def apply(self, output, *args, **kwargs):
+            output.zero_()
+            return None
+
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=2,
+        hidden=hidden,
+        inter=32,
+        max_num_tokens=num_tokens,
+    )
+    w1 = torch.zeros((num_experts, 64, hidden), dtype=torch.bfloat16)
+    w2 = torch.zeros((num_experts, hidden, 32), dtype=torch.bfloat16)
+    topk_ids = torch.zeros((num_tokens, 2), dtype=torch.int32)
+    topk_ids[:, 1] = 1
+    topk_weights = torch.full((num_tokens, 2), 0.5, dtype=torch.float32)
+
+    pf.run_chunk_pipeline(
+        output=torch.empty_like(a1),
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=_NoopBatchedExperts(
+            moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1
+        ),
+        chunk_cap=chunk_cap,
+        num_chunks=num_chunks,
+        shared_experts=_PrequantSharedExperts(),  # type: ignore[arg-type]
+        shared_experts_input=a1,
+    )
+
+    assert len(received_chunks) == 2
+    cat_codes = torch.cat([c[0] for c in received_chunks], dim=0)
+    cat_scales = torch.cat([c[1] for c in received_chunks], dim=0)
+    assert torch.equal(cat_codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(cat_scales, ref_scales)
+
+    assert len(seen_shared_inputs) == 1
+    se_in = seen_shared_inputs[0]
+    assert isinstance(se_in, QuantizedActivation)
+    assert se_in.quant_key == kMxfp8Dynamic
+    assert torch.equal(se_in.data.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(se_in.scale, ref_scales.view(torch.uint8))
+
+
+def test_sm12x_prefill_mhc_zero_copy_and_deferred_combine_overlap():
+    """Chunked `_sm12x_prefill_shifted_post_pre` must write directly into output
+    slices (zero DtoD copy) and wait on a pending final-chunk combine ONLY
+    immediately before the first chunk whose rows cross `ready_rows`."""
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        PendingChunkCombine,
+        flush_pending_chunk_combine,
+        has_pending_chunk_combine,
+        register_pending_chunk_combine,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.mhc import (
+        SM12X_PREFILL_MHC_CHUNK_ROWS,
+        _sm12x_prefill_shifted_post_pre,
+    )
+
+    num_tokens = SM12X_PREFILL_MHC_CHUNK_ROWS * 3 + 128  # 4 chunks (3200 rows)
+    # Chunks 0, 1 are ready; wait fires before chunk 2.
+    ready_rows = SM12X_PREFILL_MHC_CHUNK_ROWS * 2
+    hc = 4
+    hidden = 64
+
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
+    residual = torch.randn((num_tokens, hc, hidden), dtype=torch.bfloat16)
+    post_mix = torch.randn((num_tokens, hc, 1), dtype=torch.float32)
+    comb_mix = torch.randn((num_tokens, hc, hc), dtype=torch.float32)
+    pre_mix = torch.randn((num_tokens, hc), dtype=torch.float32)
+    fn = torch.randn((hc * (hc + 2), hc * hidden), dtype=torch.float32)
+    hc_scale = torch.ones((3,), dtype=torch.float32)
+    hc_base = torch.zeros((hc * (hc + 2),), dtype=torch.float32)
+    norm_w = torch.ones((hidden,), dtype=torch.bfloat16)
+
+    events: list[str] = []
+
+    class _FakeEvent:
+        def wait(self) -> None:
+            events.append("wait_c_last")
+
+    def _fake_post_collapse(
+        x_c,
+        residual_c,
+        post_c,
+        comb_c,
+        pre_c,
+        norm_w_c,
+        norm_eps,
+        write_aux=False,
+        *,
+        vecs_per_thread=1,
+        residual_out=None,
+        layer_input=None,
+        aux=None,
+    ):
+        assert residual_out is not None and residual_out.is_contiguous()
+        assert layer_input is not None and layer_input.is_contiguous()
+        assert aux is not None and aux.is_contiguous()
+        events.append(f"chunk_{x_c.shape[0]}")
+        residual_out.copy_(residual_c + x_c.unsqueeze(1))
+        layer_input.copy_(x_c * 2.0)
+        if write_aux:
+            aux.copy_(x_c)
+        return residual_out, layer_input, aux
+
+    def _fake_gemm(res_flat, fn_w, mixes, sqrsum, n_splits):
+        mixes.fill_(1.0)
+        sqrsum.fill_(2.0)
+
+    def _fake_stats_finish(
+        mixes,
+        sqrsum,
+        hc_scale_c,
+        hc_base_c,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        rms_numel,
+        *,
+        post=None,
+        comb=None,
+        pre=None,
+    ):
+        assert post is not None and post.is_contiguous()
+        assert comb is not None and comb.is_contiguous()
+        assert pre is not None and pre.is_contiguous()
+        post.fill_(0.25)
+        comb.fill_(0.5)
+        pre.fill_(0.75)
+        return post, comb, pre
+
+    register_pending_chunk_combine(
+        PendingChunkCombine(
+            tensor_data_ptr=x.data_ptr(),
+            ready_rows=ready_rows,
+            done_event=_FakeEvent(),
+            keepalive=(x,),
+        )
+    )
+    assert has_pending_chunk_combine()
+
+    from types import SimpleNamespace
+
+    fake_ampere_mhc = SimpleNamespace(
+        mhc_post_collapse=_fake_post_collapse,
+        mhc_stats_finish=_fake_stats_finish,
+    )
+    fake_mhc_warmup = SimpleNamespace(compute_mhc_pre_num_splits=lambda *a: 2)
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc": (
+                    fake_ampere_mhc
+                ),
+                "vllm.model_executor.kernels.mhc.warmup": fake_mhc_warmup,
+            },
+        ),
+        mock.patch(
+            "vllm.utils.deep_gemm.tf32_hc_prenorm_gemm",
+            side_effect=_fake_gemm,
+        ),
+    ):
+        res_out, post_out, comb_out, layer_out, pre_out, aux_out = (
+            _sm12x_prefill_shifted_post_pre(
+                x,
+                residual,
+                post_mix,
+                comb_mix,
+                fn,
+                hc_scale,
+                hc_base,
+                1e-6,
+                1e-6,
+                1e-6,
+                2.0,
+                20,
+                pre_mix,
+                norm_w,
+                1e-6,
+                capture_aux=True,
+            )
+        )
+
+    assert not has_pending_chunk_combine()
+    # Chunks 0 and 1 ran BEFORE waiting on C(last); wait fired once before chunk 2.
+    assert events == [
+        f"chunk_{SM12X_PREFILL_MHC_CHUNK_ROWS}",
+        f"chunk_{SM12X_PREFILL_MHC_CHUNK_ROWS}",
+        "wait_c_last",
+        f"chunk_{SM12X_PREFILL_MHC_CHUNK_ROWS}",
+        "chunk_128",
+    ]
+    torch.testing.assert_close(res_out, residual + x.unsqueeze(1))
+    torch.testing.assert_close(layer_out, x * 2.0)
+    torch.testing.assert_close(aux_out, x)
+    assert post_out.shape == (num_tokens, hc, 1)
+    assert torch.all(post_out == 0.25)
+    assert torch.all(comb_out == 0.5)
+    assert torch.all(pre_out == 0.75)
+
+    # Flush on unrelated tensor works defensively
+    flush_called: list[bool] = []
+    register_pending_chunk_combine(
+        PendingChunkCombine(
+            tensor_data_ptr=x.data_ptr(),
+            ready_rows=ready_rows,
+            done_event=mock.MagicMock(wait=lambda: flush_called.append(True)),
+            keepalive=(x,),
+        )
+    )
+    flush_pending_chunk_combine()
+    assert flush_called == [True]
+    assert not has_pending_chunk_combine()
