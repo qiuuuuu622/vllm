@@ -160,25 +160,6 @@ def _draft_lm_head_gemm(model):
     return cached[1]
 
 
-def draft_logits_local(model, hidden_states):
-    """This TP rank's vocab shard of `compute_draft_logits` (without gathering),
-    using `DraftGemm` when eligible for a plain BF16 head."""
-    lp, head = model.logits_processor, model.lm_head
-    if hidden_states.dim() != 2 or lp.logits_as_input:
-        return lp(head, hidden_states, skip_gather=True)
-    gemm = _draft_lm_head_gemm(model)
-    if gemm is None or hidden_states.dtype != torch.bfloat16:
-        return lp(head, hidden_states, skip_gather=True)
-    x = hidden_states.contiguous()
-    logits = torch.empty(x.shape[0], gemm.n, dtype=x.dtype, device=x.device)
-    gemm.run(x, logits)
-    if lp.soft_cap is not None:
-        logits.div_(lp.soft_cap).tanh_().mul_(lp.soft_cap)
-    if lp.scale != 1.0:
-        logits *= lp.scale
-    return logits
-
-
 def draft_logits(model, hidden_states):
     """`model.compute_draft_logits`: the lm_head shard (the target's lm_head weight,
     shared; on `DraftGemm` for a plain BF16 head, else its own method), then the

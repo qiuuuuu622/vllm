@@ -535,11 +535,6 @@ class K3DSparkForCausalLM(nn.Module):
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.compute_logits(hidden_states)
 
-    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This TP rank's vocab shard of compute_draft_logits, not gathered."""
-        assert self.lm_head is not None
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
-
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
 
@@ -548,9 +543,6 @@ class K3DSparkForCausalLM(nn.Module):
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
-
-    def markov_bias_weight(self) -> torch.Tensor | None:
-        return self.model.markov_head.bias_weight(self.logits_processor)
 
     def compute_confidence(
         self, head_hidden: torch.Tensor, markov_embed: torch.Tensor
