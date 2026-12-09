@@ -260,7 +260,8 @@ class EngineCore:
         # unless VLLM_DP_SETTLE_KV_LOAD_STEPS=1 is explicitly requested.
         kv_transfer_config = vllm_config.kv_transfer_config
         dp_allows_kv_load_settle = (
-            parallel_config.data_parallel_size == 1 or envs.VLLM_DP_SETTLE_KV_LOAD_STEPS
+            getattr(parallel_config, "data_parallel_size", 1) == 1
+            or envs.VLLM_DP_SETTLE_KV_LOAD_STEPS
         )
         self._settles_kv_load_steps = (
             self.batch_queue_size > 1
