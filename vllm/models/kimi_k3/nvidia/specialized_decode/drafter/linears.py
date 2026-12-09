@@ -45,7 +45,9 @@ class DraftGemm:
         self.weight = weight
         n, k = weight.shape
         self.n, self.k = n, k
-        self.sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+        properties = torch.cuda.get_device_properties(weight.device)
+        self.sms = properties.multi_processor_count
+        self.smem = properties.shared_memory_per_multiprocessor
         self.eligible = (
             weight.dtype == torch.bfloat16
             and weight.stride() == (k, 1)
@@ -65,7 +67,7 @@ class DraftGemm:
         from ..cutedsl.gemm.warp_splitk import PreparedWarpSplitK
 
         try:
-            tactic = warp_tactic(m, self.n, self.k, self.sms)
+            tactic = warp_tactic(m, self.n, self.k, self.sms, self.smem)
             self.engines[m] = PreparedWarpSplitK(self.weight, {m: tactic})
         except Exception as exc:  # capability fallback: cuBLAS
             logger.warning_once(
