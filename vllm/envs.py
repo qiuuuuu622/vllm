@@ -280,7 +280,10 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS: int | None = None
     VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS: int | None = None
     VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
-        "fp32", "bf16_local_partial", "bf16_local_partial_planned"
+        "fp32",
+        "bf16_local_partial",
+        "bf16_local_partial_planned",
+        "nvfp4_local_partial",
     ] = "fp32"
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
@@ -2286,7 +2289,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         else None
     ),
     # Reduction scheme for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
-    # ("fp32", "bf16_local_partial", or "bf16_local_partial_planned").
+    # ("fp32", "bf16_local_partial", "bf16_local_partial_planned", or
+    # "nvfp4_local_partial"). "nvfp4_local_partial" requires
+    # VLLM_FLASHINFER_RDMA_COMBINE_DTYPE="nvfp4" and computes dynamic per-row
+    # scales in registers (skipping external global_scale allocation/kernel).
     "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "fp32"
     ).lower(),

@@ -333,6 +333,7 @@ class DeepseekCompressor(nn.Module):
         rotate: bool = False,
         prefix: str = "",
         k_cache_prefix="",
+        footer_scales: bool = False,
     ):
         super().__init__()
         if compress_ratio not in (1, 2):
@@ -346,6 +347,7 @@ class DeepseekCompressor(nn.Module):
         self.head_dim = head_dim
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
+        self.footer_scales = footer_scales
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
@@ -505,6 +507,7 @@ class DeepseekCompressor(nn.Module):
             kv_cache=kv_cache,
             kv_slot_mapping=kv_slot_mapping,
             cos_sin_cache=cos_sin_cache,
+            footer_scales=self.footer_scales,
         )
         if prev_rows is not None:
             assert state_cache is not None and ring_write_slots is not None
@@ -543,4 +546,5 @@ class DeepseekCompressor(nn.Module):
             k_cache_metadata.slot_mapping,
             self.compress_ratio,
             fp8_scale=fp8_scale,
+            footer_scales=self.footer_scales,
         )

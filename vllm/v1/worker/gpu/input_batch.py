@@ -143,6 +143,10 @@ class InputBatch:
     # Tokens of a DBO microbatch's last request that later microbatches run.
     last_req_tokens_after: int = 0
 
+    # True for synthetic batches created by `make_dummy` (DP idle ranks,
+    # profiling, CUDA graph capture).
+    is_dummy: bool = False
+
     @classmethod
     def make_dummy(
         cls,
@@ -250,6 +254,7 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            is_dummy=True,
         )
 
 
