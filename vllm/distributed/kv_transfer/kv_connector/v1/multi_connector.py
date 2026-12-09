@@ -291,7 +291,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Decode side: active split-load plan per request.
         self._split_load_plans: dict[str, DirectDecodeSplitPlan] = {}
 
-        if getattr(vllm_config, "is_dsv41_encoder_only_prefill", False):
+        if getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
             for c in self._connectors:
                 set_encoder_only = getattr(c, "set_encoder_only_prefill", None)
                 if set_encoder_only is not None:

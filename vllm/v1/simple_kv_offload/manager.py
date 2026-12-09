@@ -450,8 +450,8 @@ class SimpleCPUOffloadScheduler:
         # Cache-only encoder-only prefill completes milliseconds after admission,
         # so skip the redundant admission-time CPU prefix LRU scan and refresh
         # once at request_finished() / store completion.
-        self._is_dsv41_encoder_only_prefill: bool = bool(
-            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False)
+        self._is_dsv41_encoder_only_prefill: bool = (
+            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
         )
         # Per-version memoization for read-only peek_num_cached_tokens() probes.
         self._peek_cache_version: int = -1
