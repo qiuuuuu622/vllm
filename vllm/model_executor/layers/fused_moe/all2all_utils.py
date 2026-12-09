@@ -562,15 +562,16 @@ def maybe_make_prepare_finalize(
             combine_reduction=envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION,
         )
         use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
+        dispatch_dtype = FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
+            envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE,
+            quant_config,
+            allow_mxfp8_opaque=allow_mxfp8_opaque,
+        )
         base_args = dict(
             num_max_dispatch_tokens_per_rank=capacity,
             hidden=moe.hidden_dim,
             num_experts=moe.num_experts,
-            dispatch_dtype=FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
-                envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE,
-                quant_config,
-                allow_mxfp8_opaque=allow_mxfp8_opaque,
-            ),
+            dispatch_dtype=dispatch_dtype,
             use_ubatching=use_ubatching,
         )
         use_expert_pipeline = False
@@ -756,7 +757,7 @@ def maybe_make_prepare_finalize(
             )
 
         prealloc_output_dtype = FlashInferRdmaPrepareAndFinalize.resolve_output_dtype(
-            base_args["dispatch_dtype"], quant_config
+            dispatch_dtype, quant_config
         )
 
         prepare_finalize = FlashInferRdmaPrepareAndFinalize(
