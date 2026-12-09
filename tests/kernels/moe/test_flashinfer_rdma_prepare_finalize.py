@@ -630,6 +630,98 @@ def test_manager_config_optional_rdma_tuning_overrides(monkeypatch, caplog_vllm)
         )
         assert any("does not support" in r.message for r in caplog_vllm.records)
 
+        # Auto mode + explicit overrides resolves communication_mode='legacy'
+        # (FlashInfer forbids auto + explicit launch/mode overrides).
+        fake_comm.RdmaMoeAlltoAllConfig = _FullConfig
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "auto")
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_DISPATCH_MODE", raising=False)
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMBINE_MODE", raising=False)
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", "12")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS", "32")
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS", "24")
+        caplog_vllm.clear()
+        with caplog_vllm.at_level("WARNING"):
+            cfg_target = FlashInferRdmaAll2AllManager._build_config(
+                "fp8", num_local_experts=48
+            )
+            cfg_draft = FlashInferRdmaAll2AllManager._build_config(
+                "fp8", num_local_experts=16
+            )
+        assert cfg_target.communication_mode == "legacy"
+        assert cfg_target.dispatch_num_sms == 12
+        assert cfg_target.dispatch_num_contexts == 32
+        assert cfg_target.combine_num_contexts == 24
+        # Smaller draft MoE clamps contexts to num_local_experts=16.
+        assert cfg_draft.communication_mode == "legacy"
+        assert cfg_draft.dispatch_num_contexts == 16
+        assert cfg_draft.combine_num_contexts == 16
+        assert any("cannot be combined" in r.message for r in caplog_vllm.records)
+        assert any("Clamping FlashInfer RDMA" in r.message for r in caplog_vllm.records)
+
+        # End-to-end get_handle clamps per-model num_local_experts (Target vs
+        # Draft sharing one EP8 manager) and logs backend_info() on rank 0.
+        created: list[Any] = []
+
+        class _FakeAlltoAll:
+            def __init__(self, **kw):
+                self.kw = kw
+                created.append(self)
+
+            def backend_info(self):
+                return {
+                    "dispatch_mode": self.kw["config"].dispatch_mode or "legacy",
+                    "dispatch_num_contexts": self.kw["config"].dispatch_num_contexts,
+                    "num_experts": self.kw["num_experts"],
+                }
+
+            def close(self):
+                pass
+
+        fake_comm.RdmaMoeAlltoAll = _FakeAlltoAll
+
+        def _fake_base_init(self, cpu_group, tcp_store_group=None):
+            self.cpu_group = cpu_group
+            self.rank = 0
+            self.world_size = 8
+
+        with (
+            mock.patch(
+                "vllm.distributed.device_communicators.all2all."
+                "has_flashinfer_rdma_moe_alltoall",
+                return_value=True,
+            ),
+            mock.patch(
+                "vllm.distributed.device_communicators.base_device_communicator."
+                "All2AllManagerBase.__init__",
+                _fake_base_init,
+            ),
+            caplog_vllm.at_level("INFO"),
+        ):
+            mgr = FlashInferRdmaAll2AllManager(mock.MagicMock())
+            h_target = mgr.get_handle(
+                dict(
+                    num_max_dispatch_tokens_per_rank=64,
+                    hidden=5120,
+                    num_experts=384,
+                    dispatch_dtype="fp8",
+                )
+            )
+            h_draft = mgr.get_handle(
+                dict(
+                    num_max_dispatch_tokens_per_rank=64,
+                    hidden=5120,
+                    num_experts=128,
+                    dispatch_dtype="fp8",
+                )
+            )
+            assert h_target.kw["config"].dispatch_num_contexts == 32
+            assert h_draft.kw["config"].dispatch_num_contexts == 16
+            assert h_draft.kw["config"].combine_num_contexts == 16
+            assert any(
+                "FlashInfer RDMA MoE AlltoAll initialized" in r.message
+                for r in caplog_vllm.records
+            )
+
 
 def test_fused_moe_config_uses_batched_format_for_flashinfer_rdma():
     pconf = FusedMoEParallelConfig(

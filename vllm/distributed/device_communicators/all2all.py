@@ -1483,7 +1483,9 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         self.handle_cache = Cache()
 
     @staticmethod
-    def _build_config(dispatch_dtype: str) -> Any:
+    def _build_config(
+        dispatch_dtype: str, *, num_local_experts: int | None = None
+    ) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAllConfig
 
         combine_dtype = envs.VLLM_FLASHINFER_RDMA_COMBINE_DTYPE
@@ -1499,7 +1501,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                 None if dispatch_dtype == combine_dtype else dispatch_dtype
             ),
         }
-        optional_overrides = {
+        optional_overrides: dict[str, Any] = {
             "dispatch_mode": envs.VLLM_FLASHINFER_RDMA_DISPATCH_MODE,
             "combine_mode": envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE,
             "dispatch_num_sms": envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS,
@@ -1510,31 +1512,69 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         explicit_overrides = {
             k: v for k, v in optional_overrides.items() if v is not None
         }
+        applied_overrides: dict[str, Any] = {}
         if explicit_overrides:
             params = inspect.signature(RdmaMoeAlltoAllConfig).parameters
             accepts_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
             for key, value in explicit_overrides.items():
-                if accepts_var_kw or key in params:
-                    kwargs[key] = value
-                else:
+                if not (accepts_var_kw or key in params):
                     logger.warning_once(
                         "Installed FlashInfer RdmaMoeAlltoAllConfig does not "
                         "support %r; ignoring override %r.",
                         key,
                         value,
                     )
+                    continue
+                if (
+                    key in ("dispatch_num_contexts", "combine_num_contexts")
+                    and num_local_experts is not None
+                    and num_local_experts > 0
+                    and value > num_local_experts
+                ):
+                    logger.warning_once(
+                        "Clamping FlashInfer RDMA %s from %d to "
+                        "num_local_experts=%d (required by FlashInfer "
+                        "RdmaMoeAlltoAll).",
+                        key,
+                        value,
+                        num_local_experts,
+                    )
+                    value = num_local_experts
+                kwargs[key] = value
+                applied_overrides[key] = value
+            if applied_overrides and kwargs["communication_mode"] == "auto":
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_COMM_MODE='auto' cannot be combined "
+                    "with explicit overrides (%s); resolving communication_mode "
+                    "to 'legacy'. Set VLLM_FLASHINFER_RDMA_COMM_MODE "
+                    "explicitly ('legacy' or 'coalesced') to silence this "
+                    "warning.",
+                    ", ".join(sorted(applied_overrides)),
+                )
+                kwargs["communication_mode"] = "legacy"
         return RdmaMoeAlltoAllConfig(**kwargs)
 
     def get_handle(self, kwargs: dict[str, Any]) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAll
 
-        config = kwargs.get("config") or self._build_config(kwargs["dispatch_dtype"])
         capacity = int(kwargs["num_max_dispatch_tokens_per_rank"])
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])
         slot_id = int(kwargs.get("slot_id", 0))
+        world_size = getattr(self, "world_size", None)
+        num_local_experts = (
+            num_experts // world_size
+            if isinstance(world_size, int)
+            and world_size > 0
+            and num_experts >= world_size
+            else None
+        )
+        config = kwargs.get("config") or self._build_config(
+            kwargs["dispatch_dtype"],
+            num_local_experts=num_local_experts,
+        )
 
         cache_kwargs = dict(
             num_max_dispatch_tokens_per_rank=capacity,
@@ -1546,13 +1586,33 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         logger.debug("FlashInfer RDMA all2all args %s", cache_kwargs)
 
         def _create(**kw: Any) -> Any:
-            return RdmaMoeAlltoAll(
+            handle = RdmaMoeAlltoAll(
                 group=self.cpu_group,
                 num_max_dispatch_tokens_per_rank=kw["num_max_dispatch_tokens_per_rank"],
                 hidden=kw["hidden"],
                 num_experts=kw["num_experts"],
                 config=kw["config"],
             )
+            if getattr(self, "rank", 0) == 0 and callable(
+                getattr(handle, "backend_info", None)
+            ):
+                try:
+                    info = handle.backend_info()
+                except Exception as exc:
+                    logger.debug(
+                        "FlashInfer RDMA all2all backend_info() failed: %s", exc
+                    )
+                else:
+                    logger.info(
+                        "FlashInfer RDMA MoE AlltoAll initialized "
+                        "(capacity=%d, hidden=%d, num_experts=%d, slot=%d): %s",
+                        kw["num_max_dispatch_tokens_per_rank"],
+                        kw["hidden"],
+                        kw["num_experts"],
+                        slot_id,
+                        info,
+                    )
+            return handle
 
         return self.handle_cache.get_or_create(cache_kwargs, _create)
 
