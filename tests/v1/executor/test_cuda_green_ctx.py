@@ -27,8 +27,9 @@ from vllm.utils.cuda_green_ctx import (
     min_comm_sms_for_rdma_legacy,
     reset_comm_compute_green_ctx_cache,
     resolve_requested_comm_sms,
+    should_enforce_rdma_legacy_floor,
 )
-from vllm.v1.worker.ubatching import dbo_green_ctx_streams
+from vllm.v1.worker.ubatching import dbo_green_ctx_active, dbo_green_ctx_streams
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +40,9 @@ def _clean_green_ctx_cache(
     monkeypatch.delenv("VLLM_DBO_GREEN_CTX", raising=False)
     monkeypatch.delenv("VLLM_COMM_GREEN_CTX_SMS", raising=False)
     monkeypatch.delenv("VLLM_DBO_COMM_SMS", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMM_MODE", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", raising=False)
     yield
     reset_comm_compute_green_ctx_cache()
 
@@ -467,6 +471,7 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
     comm_s = _FakeStream("g-comm")
     comp_s = _FakeStream("g-compute")
     caller_s = _FakeStream("caller")
+    full_cap_s = _FakeStream("full-capture")
     fake_gctx = CommComputeGreenCtx(
         device_index=0,
         comm_stream=comm_s,  # type: ignore[arg-type]
@@ -477,8 +482,16 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
         backend="flashinfer",
     )
 
-    sm_control_overrides: list[int | None] = []
+    sm_control_overrides: list[tuple[int | None, int | None]] = []
+    sm_control_events: list[str] = []
     prepared_streams: list[tuple[Any, ...]] = []
+
+    class _TrackingSMControl:
+        def __enter__(self) -> None:
+            sm_control_events.append("enter")
+
+        def __exit__(self, *_exc: Any) -> None:
+            sm_control_events.append("exit")
 
     monkeypatch.setattr(
         gpu_ubatch,
@@ -486,10 +499,20 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
         lambda *_a, **_kw: fake_gctx,
     )
     monkeypatch.setattr(gpu_ubatch, "current_stream", lambda: caller_s)
+    monkeypatch.setattr(
+        torch.cuda,
+        "Stream",
+        lambda device=None, priority=0: full_cap_s,
+    )
 
-    def _fake_sm_control(_pc: Any, *, comm_sms_override: int | None = None):
-        sm_control_overrides.append(comm_sms_override)
-        return nullcontext()
+    def _fake_sm_control(
+        _pc: Any,
+        *,
+        comm_sms_override: int | None = None,
+        compute_sms_override: int | None = None,
+    ):
+        sm_control_overrides.append((comm_sms_override, compute_sms_override))
+        return _TrackingSMControl()
 
     monkeypatch.setattr(
         gpu_ubatch,
@@ -527,13 +550,16 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
     )
     assert runner.green_ctx is fake_gctx
     assert runner.comm_stream is comm_s
-    assert runner.capture_stream is comp_s
+    # FlashInfer RDMA capture is non-overlapping, so capture_stream stays on
+    # a full-SM CUDA stream instead of the truncated compute Green Context.
+    assert runner.capture_stream is full_cap_s
     assert runner.compute_stream is comp_s
-    assert sm_control_overrides == [32]
-    assert prepared_streams == [(caller_s, comp_s, comm_s)]
+    assert sm_control_overrides == [(32, 156)]
+    assert prepared_streams == [(caller_s, full_cap_s, comp_s, comm_s)]
 
-    # Verify eager begin_capturable_run brackets compute_stream with wait_stream.
-    captured_contexts: list[tuple[Any, Any]] = []
+    # Verify eager begin_capturable_run brackets (compute_stream, comm_stream)
+    # with wait_stream on entry and exit back to the full-SM caller stream.
+    captured_contexts: list[tuple[Any, Any, bool]] = []
 
     class _FakeWorker:
         def __init__(self) -> None:
@@ -542,7 +568,11 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
 
         def submit(self, job: Any) -> None:
             captured_contexts.append(
-                (job.compute_stream, job.ubatch_context.comm_stream)
+                (
+                    job.compute_stream,
+                    job.ubatch_context.comm_stream,
+                    job.ubatch_context.green_ctx_active,
+                )
             )
             job.outputs[job.ubatch_context.id] = torch.zeros(1)
 
@@ -576,10 +606,30 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
     )
     assert comp_s.waited_streams == [caller_s]
     assert caller_s.waited_streams == []
-    assert captured_contexts == [(comp_s, comm_s), (comp_s, comm_s)]
+    assert sm_control_events == ["enter"]
+    assert captured_contexts == [(comp_s, comm_s, True), (comp_s, comm_s, True)]
 
     finish()
-    assert caller_s.waited_streams == [comp_s]
+    assert caller_s.waited_streams == [comp_s, comm_s]
+    assert sm_control_events == ["enter", "exit"]
+
+    # Non-overlapping capture (for_capture=True on flashinfer_rdma) stays on
+    # full-SM capture_stream with green_ctx_active=False and skips sm_control.
+    captured_contexts.clear()
+    sm_control_events.clear()
+    finish_cap = runner.begin_capturable_run(
+        model=None,
+        model_inputs={},
+        ubatch_state=ubatch_state,  # type: ignore[arg-type]
+        for_capture=True,
+    )
+    assert sm_control_events == []
+    assert captured_contexts == [
+        (full_cap_s, comm_s, False),
+        (full_cap_s, comm_s, False),
+    ]
+    finish_cap()
+    assert sm_control_events == []
 
 
 @pytest.mark.parametrize(
@@ -1376,3 +1426,572 @@ def test_flashinfer_rdma_eager_prealloc_in_init_when_green_ctx_enabled(
         assert t_u0 is not t_u1
         if t_u0.numel() > 0:
             assert t_u0.data_ptr() != t_u1.data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("env_val", "total_sms", "expected_req", "expected_split"),
+    [
+        ("16", 188, 16, (16, 172)),
+        ("24", 188, 24, (24, 164)),
+        ("32", 188, 32, (32, 156)),
+        ("48", 188, 48, (48, 140)),
+        ("64", 188, 64, (64, 124)),
+        ("80", 188, 80, (80, 108)),
+        # Fractional SM shares resolved against hardware total_sms (188 SMs).
+        ("0.10", 188, 19, (24, 164)),
+        ("0.15", 188, 28, (32, 156)),
+        ("0.25", 188, 47, (48, 140)),
+        ("0.34", 188, 64, (64, 124)),
+    ],
+)
+def test_comm_green_ctx_sms_explicit_and_fractional_on_sm120(
+    monkeypatch: pytest.MonkeyPatch,
+    env_val: str,
+    total_sms: int,
+    expected_req: int,
+    expected_split: tuple[int, int],
+) -> None:
+    import vllm.envs as envs
+
+    monkeypatch.setenv("VLLM_COMM_GREEN_CTX_SMS", env_val)
+    resolved = resolve_requested_comm_sms(
+        all2all_backend="flashinfer_rdma", total_sms=total_sms
+    )
+    assert resolved is not None and resolved == expected_req
+    assert align_comm_green_ctx_sms(resolved, total_sms, 12, 0) == expected_split
+
+    # Verify env parser rejects invalid fractional >= 1.0 and disables <= 0.
+    monkeypatch.setenv("VLLM_COMM_GREEN_CTX_SMS", "0.0")
+    assert resolve_requested_comm_sms(all2all_backend="flashinfer_rdma") is None
+    monkeypatch.setenv("VLLM_COMM_GREEN_CTX_SMS", "1.5")
+    with pytest.raises(ValueError, match="fractional"):
+        _ = envs.VLLM_COMM_GREEN_CTX_SMS
+
+
+def test_should_enforce_rdma_legacy_floor_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Auto with default (unset) SM budget keeps legacy floor.
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "auto")
+    assert should_enforce_rdma_legacy_floor() is True
+
+    # Auto with explicit compact VLLM_COMM_GREEN_CTX_SMS honors compact split.
+    monkeypatch.setenv("VLLM_COMM_GREEN_CTX_SMS", "16")
+    assert should_enforce_rdma_legacy_floor() is False
+
+    # Explicit legacy always enforces ceil(E / sms) < 15.
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "legacy")
+    assert should_enforce_rdma_legacy_floor() is True
+
+    # Explicit coalesced never enforces legacy floor.
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "coalesced")
+    monkeypatch.delenv("VLLM_COMM_GREEN_CTX_SMS", raising=False)
+    assert should_enforce_rdma_legacy_floor() is False
+
+
+@pytest.mark.parametrize(
+    ("comm_sms", "expected_aligned_compute"),
+    [
+        (48, 136),
+        (64, 120),
+        (80, 104),
+    ],
+)
+def test_cuda_driver_remaining_desc_fallback_warns_on_alignment_loss(
+    monkeypatch: pytest.MonkeyPatch,
+    comm_sms: int,
+    expected_aligned_compute: int,
+) -> None:
+    _patch_cuda_device(monkeypatch, total_sms=188, major=12, minor=0, device_index=0)
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1")
+    monkeypatch.setenv("VLLM_COMM_GREEN_CTX_SMS", str(comm_sms))
+
+    # Simulate FlashInfer raising CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION (915)
+    # on unaligned remaining SM count, triggering CUDA driver fallback.
+    fake_fi_green_ctx = types.ModuleType("flashinfer.green_ctx")
+
+    def _failing_fi_split(_dev: Any, _n: int, _min_c: int) -> Any:
+        raise RuntimeError("CUDA error code=915 in cuDevResourceGenerateDesc")
+
+    fake_fi_green_ctx.split_device_green_ctx = _failing_fi_split  # type: ignore[attr-defined]
+    fake_fi = types.ModuleType("flashinfer")
+    fake_fi.green_ctx = fake_fi_green_ctx  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.green_ctx", fake_fi_green_ctx)
+
+    split_calls: list[tuple[int, int]] = []
+    warnings: list[str] = []
+    next_id = [200]
+
+    def _alloc_id() -> int:
+        next_id[0] += 1
+        return next_id[0]
+
+    def _split_by_count(n: int, res: Any, flags: int, min_c: int):
+        in_sms = int(res.sm.smCount)
+        split_calls.append((in_sms, min_c))
+        return (
+            0,
+            [_fake_sm_resource(min_c)],
+            n,
+            _fake_sm_resource(in_sms - min_c),
+        )
+
+    def _gen_desc(res_list: list[Any], count: int):
+        sms = int(res_list[0].sm.smCount)
+        # Reject unaligned remaining partition (e.g. 140 / 124 / 108 on SM120).
+        if sms % 8 != 0:
+            return (915, 0)
+        return (0, _alloc_id())
+
+    fake_driver = types.ModuleType("cuda.bindings.driver")
+    fake_driver.CUdevResourceType = SimpleNamespace(CU_DEV_RESOURCE_TYPE_SM=1)  # type: ignore[attr-defined]
+    fake_driver.CUgreenCtxCreate_flags = SimpleNamespace(  # type: ignore[attr-defined]
+        CU_GREEN_CTX_DEFAULT_STREAM=1
+    )
+    fake_driver.CUstream_flags = SimpleNamespace(CU_STREAM_NON_BLOCKING=1)  # type: ignore[attr-defined]
+    fake_driver.cuDeviceGet = lambda idx: (0, idx)  # type: ignore[attr-defined]
+    fake_driver.cuDeviceGetDevResource = lambda dev, typ: (0, _fake_sm_resource(188))  # type: ignore[attr-defined]
+    fake_driver.cuDevSmResourceSplitByCount = _split_by_count  # type: ignore[attr-defined]
+    fake_driver.cuDevResourceGenerateDesc = _gen_desc  # type: ignore[attr-defined]
+    fake_driver.cuGreenCtxCreate = lambda desc, dev, flags: (0, _alloc_id())  # type: ignore[attr-defined]
+    fake_driver.cuGreenCtxStreamCreate = lambda gctx, flags, prio: (0, _alloc_id())  # type: ignore[attr-defined]
+    fake_driver.cuGreenCtxDestroy = lambda gctx: 0  # type: ignore[attr-defined]
+    fake_driver.cuStreamDestroy = lambda s: 0  # type: ignore[attr-defined]
+
+    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_bindings.driver = fake_driver  # type: ignore[attr-defined]
+    fake_cuda = types.ModuleType("cuda")
+    fake_cuda.bindings = fake_bindings  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
+    monkeypatch.setattr(
+        torch.cuda,
+        "ExternalStream",
+        lambda ptr, device=None: _FakeStream(f"ext-{ptr}", device=device),
+    )
+    monkeypatch.setattr(
+        gc_mod.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args if args else msg),
+    )
+
+    ctx = maybe_create_comm_compute_green_ctx(
+        0,
+        all2all_backend="flashinfer_rdma",
+        num_experts=384,
+        rdma_legacy_mode=should_enforce_rdma_legacy_floor(),
+    )
+    assert ctx is not None
+    assert ctx.backend == "cuda_driver"
+    assert ctx.comm_sms == comm_sms
+    assert ctx.compute_sms == expected_aligned_compute
+    assert ctx.total_sms == 188
+    assert ctx.lost_sms == 4
+    assert split_calls == [(188, comm_sms), (188 - comm_sms, expected_aligned_compute)]
+    assert any("lost 4 SM(s)" in w for w in warnings)
+    assert any("cuDevResourceGenerateDesc failed" in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    ("comm_sms", "expected_mode"),
+    [
+        (16, "coalesced"),
+        (24, "coalesced"),
+        (32, "legacy"),
+        (48, "legacy"),
+        (64, "legacy"),
+        (80, "legacy"),
+    ],
+)
+def test_flashinfer_rdma_manager_nvfp4_local_partial_and_sm_partitions(
+    monkeypatch: pytest.MonkeyPatch,
+    comm_sms: int,
+    expected_mode: str,
+) -> None:
+    import vllm.envs as envs
+    from vllm.distributed.device_communicators import all2all as a2a_mod
+
+    @dataclass(frozen=True)
+    class _FakeRdmaConfig:
+        communication_dtype: str = "nvfp4"
+        communication_mode: str = "auto"
+        traffic_class: int | None = None
+        combine_reduction: str = "fp32"
+        dispatch_dtype: str | None = None
+        num_sms: int | None = None
+
+    created_configs: list[_FakeRdmaConfig] = []
+
+    class _FakeRdmaAlltoAll:
+        def __init__(self, **kwargs: Any) -> None:
+            created_configs.append(kwargs["config"])
+
+        def close(self) -> None:
+            pass
+
+    fake_comm = types.ModuleType("flashinfer.comm")
+    fake_comm.RdmaMoeAlltoAllConfig = _FakeRdmaConfig  # type: ignore[attr-defined]
+    fake_comm.RdmaMoeAlltoAll = _FakeRdmaAlltoAll  # type: ignore[attr-defined]
+    fake_fi = types.ModuleType("flashinfer")
+    fake_fi.comm = fake_comm  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.comm", fake_comm)
+    monkeypatch.setattr(a2a_mod, "has_flashinfer_rdma_moe_alltoall", lambda: True)
+    monkeypatch.setattr(
+        a2a_mod.All2AllManagerBase,
+        "__init__",
+        lambda self, cpu_group, tcp_store_group=None: setattr(
+            self, "cpu_group", cpu_group
+        ),
+    )
+
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1")
+    monkeypatch.setenv("VLLM_COMM_GREEN_CTX_SMS", str(comm_sms))
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "nvfp4")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "nvfp4_local_partial")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "auto")
+    assert envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION == "nvfp4_local_partial"
+
+    fake_gctx = CommComputeGreenCtx(
+        device_index=0,
+        comm_stream=_FakeStream("comm"),  # type: ignore[arg-type]
+        compute_stream=_FakeStream("compute"),  # type: ignore[arg-type]
+        comm_sms=comm_sms,
+        compute_sms=188 - comm_sms,
+        total_sms=188,
+        backend="cuda_driver",
+    )
+    monkeypatch.setattr(
+        gc_mod, "maybe_create_comm_compute_green_ctx", lambda **_kw: fake_gctx
+    )
+
+    mgr = a2a_mod.FlashInferRdmaAll2AllManager(cpu_group=object())
+    # Non-DBO handle (use_ubatching=False) must NOT apply a GreenCtx SM cap.
+    mgr.get_handle(
+        dict(
+            num_max_dispatch_tokens_per_rank=1024,
+            hidden=7168,
+            num_experts=384,
+            dispatch_dtype="bf16",
+            slot_id=0,
+            use_ubatching=False,
+        )
+    )
+    assert created_configs[-1].num_sms is None
+    assert created_configs[-1].communication_mode == "auto"
+    assert created_configs[-1].combine_reduction == "nvfp4_local_partial"
+    assert mgr.max_sms_used() is None
+
+    # DBO handle (use_ubatching=True) applies exact GreenCtx comm_sms without
+    # any cap at 32 and forwards nvfp4_local_partial cleanly.
+    mgr.get_handle(
+        dict(
+            num_max_dispatch_tokens_per_rank=1024,
+            hidden=7168,
+            num_experts=384,
+            dispatch_dtype="bf16",
+            slot_id=0,
+            use_ubatching=True,
+        )
+    )
+    assert created_configs[-1].num_sms == comm_sms
+    assert created_configs[-1].communication_mode == expected_mode
+    assert created_configs[-1].combine_reduction == "nvfp4_local_partial"
+    assert created_configs[-1].communication_dtype == "nvfp4"
+    assert mgr.max_sms_used() == comm_sms
+
+
+@pytest.mark.parametrize("use_dbo_green_ctx", [False, True])
+def test_nvfp4_local_partial_skips_global_scale_alloc_and_passes_none(
+    monkeypatch: pytest.MonkeyPatch,
+    use_dbo_green_ctx: bool,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceDelegate,
+    )
+
+    combine_kwargs: list[dict[str, Any]] = []
+
+    class _FakeRdmaBuffer:
+        dispatch_dtype = "bf16"
+        communication_dtype = "nvfp4"
+        combine_reduction = "nvfp4_local_partial"
+        num_experts = 16
+        num_ranks = 8
+        num_max_dispatch_tokens_per_rank = 4
+        hidden = 4096
+        device = torch.device("cpu")
+
+        def dispatch(
+            self, x: torch.Tensor, topk_ids: torch.Tensor, **kwargs: Any
+        ) -> Any:
+            out = kwargs.get("out")
+            if out is not None:
+                return SimpleNamespace(
+                    data=out[0],
+                    scales=out[1],
+                    counts=out[2],
+                    handle="h",
+                    recv_hook=None,
+                )
+            return SimpleNamespace(
+                data=torch.zeros(2, 32, x.size(1), dtype=torch.bfloat16),
+                scales=torch.empty(2, 32, 0, dtype=torch.uint8),
+                counts=torch.tensor([2, 2], dtype=torch.int32),
+                handle="h",
+                recv_hook=(lambda: None) if kwargs["return_recv_hook"] else None,
+            )
+
+        def combine(self, expert_out: torch.Tensor, handle: Any, **kwargs: Any) -> Any:
+            combine_kwargs.append(kwargs)
+            return SimpleNamespace(
+                recv_hook=(lambda: None) if kwargs["return_recv_hook"] else None,
+            )
+
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1" if use_dbo_green_ctx else "0")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: use_dbo_green_ctx)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_green_ctx_streams",
+        (lambda: (_FakeStream("c"), _FakeStream("g")))
+        if use_dbo_green_ctx
+        else (lambda: None),
+    )
+    monkeypatch.setattr(rdma_pf_mod, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_switch_to_comm_sync", lambda: None)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_switch_to_comm", lambda: None)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_switch_to_compute", lambda: None)
+    monkeypatch.setattr(
+        rdma_pf_mod, "dbo_yield_and_switch_from_comm_to_compute", lambda: None
+    )
+    monkeypatch.setattr(rdma_pf_mod, "dbo_maybe_run_recv_hook", lambda: None)
+    monkeypatch.setattr(
+        rdma_pf_mod.torch,
+        "full",
+        lambda *_a, **_kw: pytest.fail(
+            "torch.full must not be called for nvfp4_local_partial"
+        ),
+    )
+
+    pf = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(_FakeRdmaBuffer(), _FakeRdmaBuffer()),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache={},
+    )
+    assert pf._combine_global_scale is None
+    monkeypatch.setattr(
+        pf,
+        "_get_combine_global_scale",
+        lambda *_a, **_kw: pytest.fail(
+            "_get_combine_global_scale must be skipped for nvfp4_local_partial"
+        ),
+    )
+
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    expert_x, _, _, _, _ = pf.prepare(
+        a1, topk_weights, topk_ids, 16, None, False, FUSED_MOE_UNQUANTIZED_CONFIG, True
+    )
+    out = torch.empty_like(a1)
+    pf.finalize(
+        out,
+        expert_x,
+        topk_weights,
+        topk_ids,
+        False,
+        TopKWeightAndReduceDelegate(),
+    )
+    assert len(combine_kwargs) == 1
+    assert combine_kwargs[0]["global_scale"] is None
+    assert combine_kwargs[0]["topk_idx"] is not None
+    assert combine_kwargs[0]["topk_weights"] is not None
+    assert pf._combine_global_scale is None
+
+
+def test_flashinfer_rdma_eager_prealloc_raw_mxfp8_and_chunk_capped_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+
+    alloc_calls = 0
+    orig_empty = torch.empty
+
+    def _counting_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal alloc_calls
+        alloc_calls += 1
+        return orig_empty(*args, **kwargs)
+
+    class _FakeRawMxfp8Buffer:
+        dispatch_dtype = "raw"
+        dispatch_layout = SimpleNamespace(data_bytes=4096, scale_bytes=4096 // 32)
+        communication_dtype = "nvfp4"
+        combine_reduction = "nvfp4_local_partial"
+        num_experts = 16
+        num_ranks = 8
+        # Capped chunk capacity (e.g. VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS),
+        # much smaller than an oversized max_num_batched_tokens.
+        num_max_dispatch_tokens_per_rank = 16
+        hidden = 4096
+        device = torch.device("cpu")
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_ids: torch.Tensor,
+            *,
+            out: tuple[torch.Tensor, ...] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            assert out is not None
+            return SimpleNamespace(
+                data=out[0],
+                scales=out[1],
+                counts=out[2],
+                handle="h",
+                recv_hook=None,
+            )
+
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1")
+    monkeypatch.setattr(rdma_pf_mod.torch, "empty", _counting_empty)
+    monkeypatch.setattr(
+        rdma_pf_mod.torch,
+        "full",
+        lambda *_a, **_kw: pytest.fail(
+            "nvfp4_local_partial must not allocate combine global_scale"
+        ),
+    )
+
+    assert (
+        rdma_pf_mod.FlashInferRdmaPrepareAndFinalize.resolve_output_dtype("raw", None)
+        == "wire"
+    )
+    assert (
+        rdma_pf_mod.FlashInferRdmaPrepareAndFinalize.resolve_output_dtype("mxfp8", None)
+        == "wire"
+    )
+
+    buf0 = _FakeRawMxfp8Buffer()
+    buf1 = _FakeRawMxfp8Buffer()
+    shared_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    pf = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        # Simulate oversized max_tokens_per_rank vs chunk-capped buffer capacity.
+        max_tokens_per_rank=64,
+        num_dispatchers=8,
+        dispatch_out_cache=shared_cache,
+        prealloc_output_dtype="wire",
+    )
+    assert alloc_calls == 10  # 5 tensors for buf0 + 5 tensors for buf1
+    assert len(shared_cache) == 2
+    assert pf._combine_global_scale is None
+
+    # Verify MXFP8 opaque shapes & dtypes use capped capacity (8 * 16 = 128),
+    # NOT oversized max_tokens_per_rank (8 * 64 = 512), and match runtime
+    # raw_x / raw_scales with ZERO new allocations.
+    alloc_calls = 0
+    raw_x = orig_empty((8, 4096), dtype=torch.float8_e4m3fn)
+    raw_scales = orig_empty((8, 4096 // 128), dtype=torch.int32)
+    out0 = pf._get_dispatch_out(
+        buf0,
+        num_experts=16,
+        hidden_size=4096,
+        output_dtype="wire",
+        device=torch.device("cpu"),
+        raw_x=raw_x,
+        raw_scales=raw_scales,
+    )
+    assert alloc_calls == 0
+    assert out0 is not None
+    assert tuple(tuple(t.shape) for t in out0) == (
+        (2, 128, 4096),
+        (2, 128, 32),
+        (2,),
+        (2, 128),
+        (2, 8),
+    )
+    assert tuple(t.dtype for t in out0) == (
+        torch.float8_e4m3fn,
+        torch.int32,
+        torch.int32,
+        torch.int32,
+        torch.int64,
+    )
+
+
+def test_sm_control_context_passes_64_80_sms_and_restores_full_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker import ubatch_utils as ub_utils
+
+    comm_history: list[int] = []
+    compute_history: list[int] = []
+    monkeypatch.setattr(ub_utils.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(ub_utils, "num_compute_units", lambda _dev: 188)
+
+    for comm_sms, compute_sms in ((48, 136), (64, 120), (80, 104)):
+        comm_history.clear()
+        compute_history.clear()
+        mgr = ub_utils.SMControlContextManager(
+            comm_sms=comm_sms,
+            set_comm_sms=comm_history.append,
+            set_compute_sms=compute_history.append,
+            compute_sms_override=compute_sms,
+        )
+        with mgr:
+            assert comm_history == [comm_sms]
+            assert compute_history == [compute_sms]
+        assert comm_history == [comm_sms, 188]
+        assert compute_history == [compute_sms, 188]
+
+
+def test_dbo_green_ctx_streams_respects_green_ctx_active_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from vllm.v1.worker import ubatching
+
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    fake_gctx = CommComputeGreenCtx(
+        device_index=0,
+        comm_stream=comm_s,  # type: ignore[arg-type]
+        compute_stream=comp_s,  # type: ignore[arg-type]
+        comm_sms=32,
+        compute_sms=156,
+        total_sms=188,
+        backend="cuda_driver",
+    )
+    gc_mod._COMM_COMPUTE_GREEN_CTXS[0] = fake_gctx
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+    # Outside DBO: dbo_green_ctx_active() is False, cached stream pair exposed.
+    assert dbo_green_ctx_active() is False
+    assert dbo_green_ctx_streams(0) == (comm_s, comp_s)
+
+    tid = threading.get_ident()
+    inactive_ctx = SimpleNamespace(green_ctx_active=False)
+    active_ctx = SimpleNamespace(green_ctx_active=True)
+    monkeypatch.setitem(ubatching._THREAD_ID_TO_CONTEXT, tid, 0)
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [inactive_ctx])
+    assert dbo_green_ctx_active() is False
+    assert dbo_green_ctx_streams(0) is None
+
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [active_ctx])
+    assert dbo_green_ctx_active() is True
+    assert dbo_green_ctx_streams(0) == (comm_s, comp_s)

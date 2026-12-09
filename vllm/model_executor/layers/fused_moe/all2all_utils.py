@@ -548,11 +548,17 @@ def maybe_make_prepare_finalize(
         use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
         if use_ubatching:
             buffers: Any = (
-                all2all_manager.get_handle({**base_args, "slot_id": 0}),
-                all2all_manager.get_handle({**base_args, "slot_id": 1}),
+                all2all_manager.get_handle(
+                    {**base_args, "slot_id": 0, "use_ubatching": True}
+                ),
+                all2all_manager.get_handle(
+                    {**base_args, "slot_id": 1, "use_ubatching": True}
+                ),
             )
         else:
-            buffers = all2all_manager.get_handle({**base_args, "slot_id": 0})
+            buffers = all2all_manager.get_handle(
+                {**base_args, "slot_id": 0, "use_ubatching": False}
+            )
 
         get_out_cache = getattr(all2all_manager, "get_dispatch_out_cache", None)
         candidate_cache = get_out_cache() if callable(get_out_cache) else None

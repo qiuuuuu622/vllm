@@ -56,6 +56,7 @@ class UBatchContext:
         schedule: str | None = "default",
         token_offset: int = 0,
         serialize_comm: bool = False,
+        green_ctx_active: bool = False,
     ):
         self.id = id
         self.comm_stream = comm_stream
@@ -72,6 +73,7 @@ class UBatchContext:
         self.schedule = schedule
         self.token_offset = token_offset
         self.serialize_comm = serialize_comm
+        self.green_ctx_active = green_ctx_active
         self.recv_hook = None
         # `dbo_handoff_slot` state: None outside a slot, else whether the
         # slot's hand-off was taken.
@@ -427,6 +429,7 @@ def make_ubatch_contexts(
     schedule: str | None = "default",
     token_offsets: list[int] | None = None,
     serialize_comm: bool = False,
+    green_ctx_active: bool = False,
 ) -> list[UBatchContext]:
     global _NUM_UBATCHES, _CURRENT_CONTEXTS, _SCHEDULE
     assert num_micro_batches > 1, "num_micro_batches must be greater than 1"
@@ -459,6 +462,7 @@ def make_ubatch_contexts(
             schedule=schedule,
             token_offset=token_offsets[i] if token_offsets else 0,
             serialize_comm=serialize_comm,
+            green_ctx_active=green_ctx_active,
         )
         ctxs.append(ctx)
 
@@ -471,6 +475,13 @@ def dbo_comm_stream_priority() -> int:
     return -1
 
 
+def dbo_green_ctx_active() -> bool:
+    """Whether the calling microbatch is actively executing on a hardware-
+    partitioned Green Context ``(comm_stream, compute_stream)`` pair."""
+    ctx = _current_ubatch_context_or_none()
+    return ctx is not None and ctx.green_ctx_active
+
+
 def dbo_green_ctx_streams(
     device: torch.device | int | None = None,
 ) -> tuple[torch.cuda.Stream, torch.cuda.Stream] | None:
@@ -478,9 +489,14 @@ def dbo_green_ctx_streams(
 
     Exposes the cached CUDA Green Context stream pair created for DBO so
     single-batch overlapped pipelines (e.g. 2-wave expert-partitioned decode)
-    can reuse the same SM partition without duplicating contexts.
+    can reuse the same SM partition without duplicating contexts. Returns
+    ``None`` inside a DBO step whose execution window intentionally stays on
+    full-SM streams (e.g. non-overlapping CUDA graph capture).
     """
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None and not ctx.green_ctx_active:
+        return None
     from vllm.utils.cuda_green_ctx import get_comm_compute_green_ctx
 
-    ctx = get_comm_compute_green_ctx(device)
-    return ctx.stream_pair if ctx is not None else None
+    green_ctx = get_comm_compute_green_ctx(device)
+    return green_ctx.stream_pair if green_ctx is not None else None

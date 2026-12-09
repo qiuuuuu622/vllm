@@ -1519,7 +1519,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                         num_experts is not None
                         and math.ceil(num_experts / green_ctx_comm_sms) >= 15
                     ) or (
-                        dispatch_dtype == "nvfp4"
+                        dispatch_dtype in ("nvfp4", "raw", "mxfp8")
                         and capacity is not None
                         and capacity <= 32
                     )
@@ -1549,15 +1549,19 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])
         slot_id = int(kwargs.get("slot_id", 0))
+        use_ubatching = bool(kwargs.get("use_ubatching", True))
 
         green_ctx_comm_sms: int | None = None
-        if envs.VLLM_DBO_GREEN_CTX:
-            from vllm.utils.cuda_green_ctx import maybe_create_comm_compute_green_ctx
+        if envs.VLLM_DBO_GREEN_CTX and use_ubatching:
+            from vllm.utils.cuda_green_ctx import (
+                maybe_create_comm_compute_green_ctx,
+                should_enforce_rdma_legacy_floor,
+            )
 
             green_ctx = maybe_create_comm_compute_green_ctx(
                 all2all_backend="flashinfer_rdma",
                 num_experts=num_experts,
-                rdma_legacy_mode=(envs.VLLM_FLASHINFER_RDMA_COMM_MODE != "coalesced"),
+                rdma_legacy_mode=should_enforce_rdma_legacy_floor(),
             )
             if green_ctx is not None:
                 green_ctx_comm_sms = green_ctx.comm_sms

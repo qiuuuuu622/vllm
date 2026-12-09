@@ -4,6 +4,7 @@
 import functools
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -275,7 +276,10 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_COMBINE_DTYPE: Literal["bf16", "fp8", "nvfp4"] = "bf16"
     VLLM_FLASHINFER_RDMA_COMM_MODE: Literal["auto", "legacy", "coalesced"] = "auto"
     VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
-        "fp32", "bf16_local_partial", "bf16_local_partial_planned"
+        "fp32",
+        "bf16_local_partial",
+        "bf16_local_partial_planned",
+        "nvfp4_local_partial",
     ] = "fp32"
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
@@ -373,7 +377,7 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION: bool = False
     VLLM_DBO_COMM_SMS: int = 20
     VLLM_DBO_GREEN_CTX: bool = False
-    VLLM_COMM_GREEN_CTX_SMS: int | None = None
+    VLLM_COMM_GREEN_CTX_SMS: int | float | None = None
     VLLM_PATTERN_MATCH_DEBUG: str | None = None
     VLLM_DEBUG_DUMP_PATH: str | None = None
     VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: bool = True
@@ -710,6 +714,35 @@ def _resolve_rust_cli_path() -> str | None:
             "Build with setuptools-rust or set the path explicitly."
         )
     return raw
+
+
+def _parse_comm_green_ctx_sms() -> int | float | None:
+    """Parse VLLM_COMM_GREEN_CTX_SMS as an explicit SM count or GPU fraction.
+
+    Integer strings (e.g. "16", "24", "32", "48", "64", "80") specify an
+    explicit SM count ("0" disables). Floating-point strings in (0, 1)
+    (e.g. "0.15", "0.25") specify a fractional share of device SMs.
+    """
+    raw = os.getenv("VLLM_COMM_GREEN_CTX_SMS")
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip()
+    try:
+        return int(val)
+    except ValueError:
+        frac = float(val)
+        if not math.isfinite(frac):
+            raise ValueError(
+                f"VLLM_COMM_GREEN_CTX_SMS must be finite, got {raw!r}."
+            ) from None
+        if frac <= 0.0:
+            return 0
+        if frac >= 1.0:
+            raise ValueError(
+                "VLLM_COMM_GREEN_CTX_SMS fractional value must be in (0, 1); "
+                f"use an integer for an explicit SM count, got {raw!r}."
+            )
+        return frac
 
 
 # Environment variables that were removed, mapped to a migration hint. Setting
@@ -2253,7 +2286,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_FLASHINFER_RDMA_COMM_MODE", "auto"
     ).lower(),
     # Reduction scheme for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
-    # ("fp32", "bf16_local_partial", or "bf16_local_partial_planned").
+    # ("fp32", "bf16_local_partial", "bf16_local_partial_planned", or
+    # "nvfp4_local_partial"). "nvfp4_local_partial" requires
+    # VLLM_FLASHINFER_RDMA_COMBINE_DTYPE="nvfp4" and computes dynamic per-row
+    # scales in registers (skipping external global_scale allocation/kernel).
     "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "fp32"
     ).lower(),
@@ -2627,12 +2663,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable hardware SM partitioning via CUDA Green Contexts for DBO and
     # RDMA comm/compute overlap (opt-in; fails open to standard streams).
     "VLLM_DBO_GREEN_CTX": lambda: bool(int(os.getenv("VLLM_DBO_GREEN_CTX", "0"))),
-    # Optional explicit SM count reserved for the communication Green Context
-    # when VLLM_DBO_GREEN_CTX=1 (rounded up to architecture alignment and
-    # FlashInfer RDMA legacy constraints).
-    "VLLM_COMM_GREEN_CTX_SMS": lambda: (
-        int(val) if (val := os.getenv("VLLM_COMM_GREEN_CTX_SMS")) else None
-    ),
+    # Optional explicit SM count (e.g. 16, 24, 32, 48, 64, 80) or fractional
+    # share in (0, 1) (e.g. 0.15, 0.25) reserved for the communication Green
+    # Context when VLLM_DBO_GREEN_CTX=1 (hardware-aligned via
+    # cuDevSmResourceSplitByCount). Set to 0 to disable.
+    "VLLM_COMM_GREEN_CTX_SMS": _parse_comm_green_ctx_sms,
     # Enable max_autotune & coordinate_descent_tuning in inductor_config
     # to compile static shapes passed from compile_sizes in compilation_config
     # If set to 1, enable max_autotune; By default, this is enabled (1)

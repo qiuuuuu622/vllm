@@ -149,7 +149,10 @@ class _FakeRdmaBuffer:
         else:
             assert topk_idx is not None and topk_idx.dtype == torch.int32
             assert topk_weights is not None and topk_weights.dtype == torch.float32
-            if self.communication_dtype == "nvfp4":
+            if (
+                self.communication_dtype == "nvfp4"
+                and self.combine_reduction != "nvfp4_local_partial"
+            ):
                 assert global_scale is not None
                 assert global_scale.shape == (x.shape[0], x.shape[1], 1)
                 assert global_scale.dtype == torch.float32
@@ -433,6 +436,36 @@ def test_planned_bf16_reduction_uses_dispatch_weights():
     )
     assert buf.combine_calls[-1]["topk_idx"] is None
     assert buf.combine_calls[-1]["topk_weights"] is None
+
+
+def test_nvfp4_local_partial_reduction_skips_global_scale():
+    buf = _FakeRdmaBuffer(
+        world_size=4,
+        capacity=8,
+        hidden=4096,
+        num_experts=32,
+        dispatch_dtype="nvfp4",
+        communication_dtype="nvfp4",
+        combine_reduction="nvfp4_local_partial",
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=buf, max_tokens_per_rank=8, num_dispatchers=4
+    )
+    assert pf._combine_global_scale is None
+    a1 = torch.randn((4, 4096), dtype=torch.bfloat16)
+    topk_ids = torch.randint(0, 32, (4, 4), dtype=torch.int32)
+    topk_weights = torch.rand((4, 4), dtype=torch.float32)
+    pf.prepare(
+        a1, topk_weights, topk_ids, 32, None, False, FUSED_MOE_UNQUANTIZED_CONFIG, True
+    )
+    assert buf.dispatch_calls[-1]["topk_weights"] is None
+    fused_out = torch.randn((8, 32, 4096), dtype=torch.bfloat16)
+    out = torch.empty((4, 4096), dtype=torch.bfloat16)
+    pf.finalize(
+        out, fused_out, topk_weights, topk_ids, False, TopKWeightAndReduceDelegate()
+    )
+    assert buf.combine_calls[-1]["global_scale"] is None
+    assert pf._combine_global_scale is None
 
 
 def test_dbo_two_ubatch_buffers_do_not_conflict():
