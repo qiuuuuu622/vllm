@@ -6,8 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import vllm.model_executor.layers.attention.mla_attention as mla_mod
+from vllm.model_executor.layers.attention import mla_dcp_overlap as overlap
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+from vllm.model_executor.layers.attention.mla_projection import RocmBf16Projection
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseImpl,
 )
@@ -165,23 +166,18 @@ def test_mla_dcp_scores_overlap_serialization_and_parity_gpu(
     layer.is_amx_bmm_enabled = False
     layer.is_aiter_fused_decode_query_enabled = False
     layer.W_UK_T = w_uk_t
-    layer.W_UK_T_mxfp8 = None
     layer.W_UK_T_dcp_qrep = None
-    layer.W_UK_T_dcp_qrep_mxfp8 = None
+    layer.projection = RocmBf16Projection()
     layer.kv_b_proj = SimpleNamespace()  # type: ignore[assignment]
     layer.dcp_manager = SimpleNamespace(query_gather=_fake_query_gather)  # type: ignore[assignment]
 
     # Negative eager gate check (default off outside CUDA graph capture).
-    assert not layer._can_overlap_dcp_scores_and_query(
+    assert not overlap._can_overlap(
+        layer,
         q,
         attn_metadata,  # type: ignore[arg-type]
         B,
-        dcp_gather=None,
-        gathered_context=None,
-        shardq=None,
-        has_mla_lora=False,
-        fp8_attention=True,
-        fused_q_heads=None,
+        None,
     )
 
     # Sequential reference
@@ -196,46 +192,38 @@ def test_mla_dcp_scores_overlap_serialization_and_parity_gpu(
         attn_metadata,  # type: ignore[arg-type]
         B,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
-    # Eager overlap via test hook
-    monkeypatch.setattr(mla_mod, "_FORCE_DCP_SCORES_OVERLAP_FOR_TEST", True)
-    assert layer._can_overlap_dcp_scores_and_query(
+    # Eager overlap: pretend the stream is capturing.
+    capturing = torch.cuda.is_current_stream_capturing
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert overlap._can_overlap(
+        layer,
         q,
         attn_metadata,  # type: ignore[arg-type]
         B,
-        dcp_gather=None,
-        gathered_context=None,
-        shardq=None,
-        has_mla_lora=False,
-        fp8_attention=True,
-        fused_q_heads=None,
+        None,
     )
-    monkeypatch.setattr(mla_mod.envs, "VLLM_BATCH_INVARIANT", True)
-    assert not layer._can_overlap_dcp_scores_and_query(
+    monkeypatch.setattr(overlap.envs, "VLLM_BATCH_INVARIANT", True)
+    assert not overlap._can_overlap(
+        layer,
         q,
         attn_metadata,  # type: ignore[arg-type]
         B,
-        dcp_gather=None,
-        gathered_context=None,
-        shardq=None,
-        has_mla_lora=False,
-        fp8_attention=True,
-        fused_q_heads=None,
+        None,
     )
-    monkeypatch.setattr(mla_mod.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(overlap.envs, "VLLM_BATCH_INVARIANT", False)
 
     call_log.clear()
     main_stream_ptr = torch.cuda.current_stream(device).cuda_stream
-    ov_mqa_q, (ov_packed, ov_indptr) = (
-        layer._prepare_mqa_query_and_dcp_scores_overlapped(
-            q,
-            kv_cache,
-            attn_metadata,  # type: ignore[arg-type]
-            B,
-        )
+    ov_mqa_q, (ov_packed, ov_indptr) = overlap._prepare_overlapped(
+        layer,
+        q,
+        kv_cache,
+        attn_metadata,  # type: ignore[arg-type]
+        B,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert [name for name, _ in call_log] == [
         "gather_dcp_scores",
@@ -250,29 +238,24 @@ def test_mla_dcp_scores_overlap_serialization_and_parity_gpu(
     total_valid = int(ref_indptr[-1].item())
     assert torch.equal(ov_packed[:total_valid], ref_packed[:total_valid])
 
-    # CUDA Graph capture + replay (production path: test hook disabled!)
-    monkeypatch.setattr(mla_mod, "_FORCE_DCP_SCORES_OVERLAP_FOR_TEST", False)
-    torch.cuda.synchronize()
+    # CUDA Graph capture + replay (the production path)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
+    torch.accelerator.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        assert layer._can_overlap_dcp_scores_and_query(
+        assert overlap._can_overlap(
+            layer,
             q,
             attn_metadata,  # type: ignore[arg-type]
             B,
-            dcp_gather=None,
-            gathered_context=None,
-            shardq=None,
-            has_mla_lora=False,
-            fp8_attention=True,
-            fused_q_heads=None,
+            None,
         )
-        g_mqa_q, (g_packed, g_indptr) = (
-            layer._prepare_mqa_query_and_dcp_scores_overlapped(
-                q,
-                kv_cache,
-                attn_metadata,  # type: ignore[arg-type]
-                B,
-            )
+        g_mqa_q, (g_packed, g_indptr) = overlap._prepare_overlapped(
+            layer,
+            q,
+            kv_cache,
+            attn_metadata,  # type: ignore[arg-type]
+            B,
         )
 
     # Mutate inputs before replay and verify bit-exact match on updated data.
@@ -280,7 +263,7 @@ def test_mla_dcp_scores_overlap_serialization_and_parity_gpu(
     all_rank_scores.normal_(0.0, 1.0)
     dcp_scores_local.copy_(all_rank_scores[dcp_rank])
     g.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     ref_mqa_q2 = layer._prepare_mqa_query(
         q, qrep_decode=False, gather_query=True, gather_dcp_query=True
@@ -292,7 +275,7 @@ def test_mla_dcp_scores_overlap_serialization_and_parity_gpu(
         attn_metadata,  # type: ignore[arg-type]
         B,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert torch.equal(g_mqa_q, ref_mqa_q2)
     assert torch.equal(g_indptr, ref_indptr2)
@@ -327,9 +310,7 @@ def test_forward_mqa_uses_precomputed_dcp_topk_without_regather(
 
     seen: dict[str, object] = {}
 
-    def _fake_sparse_fwd(
-        q, kv, out, scale, indptr, packed, **kwargs
-    ) -> torch.Tensor:
+    def _fake_sparse_fwd(q, kv, out, scale, indptr, packed, **kwargs) -> torch.Tensor:
         seen["indptr"] = indptr
         seen["packed"] = packed
         seen["has_invalid"] = kwargs["has_invalid"]
@@ -533,9 +514,8 @@ def test_mla_dcp_scores_single_phase_overlap_gpu(
     layer.is_amx_bmm_enabled = False
     layer.is_aiter_fused_decode_query_enabled = False
     layer.W_UK_T = w_uk_t
-    layer.W_UK_T_mxfp8 = None
     layer.W_UK_T_dcp_qrep = None
-    layer.W_UK_T_dcp_qrep_mxfp8 = None
+    layer.projection = RocmBf16Projection()
     layer.kv_b_proj = SimpleNamespace()  # type: ignore[assignment]
     layer.dcp_manager = SimpleNamespace(query_gather=_fake_query_gather)  # type: ignore[assignment]
 
@@ -562,17 +542,16 @@ def test_mla_dcp_scores_single_phase_overlap_gpu(
     torch.accelerator.synchronize()
 
     # Eager 1-phase overlap
-    monkeypatch.setattr(mla_mod, "_FORCE_DCP_SCORES_OVERLAP_FOR_TEST", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     main_id = torch.cuda.current_stream(device).cuda_stream
     call_log.clear()
     recorded_events.clear()
-    out_q, (out_packed, out_indptr) = (
-        layer._prepare_mqa_query_and_dcp_scores_overlapped(
-            q,
-            kv_cache,
-            attn_metadata,  # type: ignore[arg-type]
-            B,
-        )
+    out_q, (out_packed, out_indptr) = overlap._prepare_overlapped(
+        layer,
+        q,
+        kv_cache,
+        attn_metadata,  # type: ignore[arg-type]
+        B,
     )
     torch.accelerator.synchronize()
 
@@ -604,7 +583,8 @@ def test_mla_dcp_scores_single_phase_overlap_gpu(
     impl.get_dcp_scores_overlap_state = lambda *_a: real_events  # type: ignore[method-assign]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        g_q, (g_packed, g_indptr) = layer._prepare_mqa_query_and_dcp_scores_overlapped(
+        g_q, (g_packed, g_indptr) = overlap._prepare_overlapped(
+            layer,
             q,
             kv_cache,
             attn_metadata,  # type: ignore[arg-type]

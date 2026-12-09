@@ -1185,6 +1185,7 @@ def test_mla_attention_prepare_mqa_query_dcp_zero_copy_cat(
     """MLAAttention._prepare_mqa_query pre-concatenates BF16 DCP queries in place
     without calling torch.cat."""
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+    from vllm.model_executor.layers.attention.mla_projection import MLAProjection
 
     b, n, p, lora, rope = 3, 2, 4, 8, 2
     gen = torch.Generator().manual_seed(77)
@@ -1207,8 +1208,7 @@ def test_mla_attention_prepare_mqa_query_dcp_zero_copy_cat(
     layer.is_amx_bmm_enabled = False
     layer.W_UK_T = w_uk_t
     layer.W_UK_T_dcp_qrep = None
-    layer.W_UK_T_mxfp8 = None
-    layer.W_UK_T_dcp_qrep_mxfp8 = None
+    layer.projection = MLAProjection()
     layer.impl = SimpleNamespace(
         dcp_world_size=4,
         pcp_world_size=1,
@@ -1583,6 +1583,8 @@ def test_mla_process_weights_preprocessed_restores_dcp_weights(
     """IPC-cached weights preloaded at DCP=1 must still materialize W_UV_dcp,
     W_UK_T_dcp_qrep, and real dcp_manager.device on a DCP>1 worker."""
     from vllm.model_executor.layers.attention import mla_attention as mla_mod
+    from vllm.model_executor.layers.attention.mla_projection import MLAProjection
+    from vllm.model_executor.layers.attention.mla_projection import base as base_mod
 
     dcp_world = 4
     w_uk_t = torch.arange(2 * 3 * 4, dtype=torch.bfloat16).view(2, 3, 4)
@@ -1592,10 +1594,9 @@ def test_mla_process_weights_preprocessed_restores_dcp_weights(
         def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
             return x.repeat_interleave(dcp_world, dim=dim)
 
-    monkeypatch.setattr(mla_mod, "is_weights_pre_processed", lambda: True)
-    monkeypatch.setattr(mla_mod, "restore_mla_mxfp8_weight", lambda *_a, **_k: False)
-    monkeypatch.setattr(mla_mod, "get_dcp_group", lambda: _FakeDcpGroup())
-    monkeypatch.setattr(mla_mod, "set_default_quant_scales", lambda *_a, **_k: None)
+    monkeypatch.setattr(base_mod, "is_weights_pre_processed", lambda: True)
+    monkeypatch.setattr(base_mod, "get_dcp_group", lambda: _FakeDcpGroup())
+    monkeypatch.setattr(base_mod, "set_default_quant_scales", lambda *_a, **_k: None)
 
     attn = mla_mod.MLAAttention.__new__(mla_mod.MLAAttention)
     torch.nn.Module.__init__(attn)
@@ -1612,13 +1613,14 @@ def test_mla_process_weights_preprocessed_restores_dcp_weights(
     attn.W_UV = torch.nn.Parameter(w_uv.clone(), requires_grad=False)
     attn.W_UK_T_dcp_qrep = None
     attn.W_UV_dcp = None
-    attn.W_UV_mxfp8 = None
+    attn.projection = MLAProjection()
     attn.impl = SimpleNamespace(  # type: ignore[assignment]
         process_weights_after_loading=lambda _dt: None
     )
     attn.dcp_manager = SimpleNamespace(
         device=torch.device("meta"),
         v_up_proj_combine=lambda *_a, **_k: None,
+        ensure_rocm_mailbox_workspaces=lambda: None,
     )  # type: ignore[assignment]
 
     attn.process_weights_after_loading()

@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
+from vllm.model_executor.layers.attention.mla_projection import mla_bmm
 from vllm.v1.attention.ops.rocm_mla_bmm import (
     apply_output_sigmoid_gate_inplace,
     maybe_rocm_mla_wuk_bmm_cat_pe,
@@ -78,9 +78,11 @@ def test_rocm_mla_wuv_bmm_parity_gpu(num_tokens: int, gated: bool) -> None:
     ref = torch.empty((num_tokens, n, v), device=device, dtype=dtype)
     torch.bmm(x, w_uv, out=ref.transpose(0, 1))
     if gate is not None:
-        ref = (ref.view(num_tokens, n * v).float() * torch.sigmoid(gate.float())).to(
-            dtype
-        ).view(num_tokens, n, v)
+        ref = (
+            (ref.view(num_tokens, n * v).float() * torch.sigmoid(gate.float()))
+            .to(dtype)
+            .view(num_tokens, n, v)
+        )
 
     out = torch.empty((num_tokens, n, v), device=device, dtype=dtype)
     assert maybe_rocm_mla_wuv_bmm(x, w_uv, out, output_gate=gate)

@@ -803,7 +803,6 @@ def test_triton_do_not_specialize_and_rocm_warmup_paths(
     fake_mla_layer = SimpleNamespace(
         attn_backend=SimpleNamespace(get_name=lambda: "ROCM_AITER_MLA_SPARSE"),
         W_UV=fake_w_uv,
-        W_UV_mxfp8=None,
     )
     fake_worker = SimpleNamespace(
         device=torch.device("cpu"),
