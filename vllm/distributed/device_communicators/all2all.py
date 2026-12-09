@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
+import math
 import os
 import threading
 from collections.abc import Generator
@@ -1470,8 +1472,13 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     Uses NCCL GIN/GDAKI via `flashinfer.comm.RdmaMoeAlltoAll` with a Gloo
     control group for collective setup and teardown. Buffers are shared across
     MoE layers via `handle_cache`, with an optional `slot_id` dimension so DBO
-    microbatches each own an independent buffer without pending-hook conflicts.
+    microbatches or 2-wave expert pipelines each own an independent buffer
+    without pending-hook conflicts.
     """
+
+    # FlashInfer `legacy` GIN kernels enforce `ceil(num_experts / num_sms) < 15`
+    # and `num_ctas > 1`.
+    _LEGACY_MAX_EXPERTS_PER_SM = 14
 
     def __init__(self, cpu_group, tcp_store_group=None):
         assert has_flashinfer_rdma_moe_alltoall(), (
@@ -1480,33 +1487,148 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         )
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
+        self._pipeline_comm_stream: torch.cuda.Stream | None = None
+
+    def get_pipeline_comm_stream(self) -> torch.cuda.Stream | None:
+        """Return a persistent CUDA stream shared by 2-wave RDMA MoE layers."""
+        if not torch.cuda.is_available():
+            return None
+        if self._pipeline_comm_stream is None:
+            self._pipeline_comm_stream = torch.cuda.Stream()
+        return self._pipeline_comm_stream
 
     @staticmethod
-    def _build_config(dispatch_dtype: str) -> Any:
+    def _get_device_num_sms() -> int | None:
+        if not torch.cuda.is_available():
+            return None
+        try:
+            props = torch.cuda.get_device_properties(
+                torch.accelerator.current_device_index()
+            )
+            return int(props.multi_processor_count)
+        except Exception:
+            return None
+
+    @classmethod
+    def clamp_num_sms(
+        cls,
+        requested_sms: int,
+        *,
+        num_experts: int | None,
+        comm_mode: str,
+        device_num_sms: int | None = None,
+    ) -> int:
+        """Clamp an RDMA SM budget to satisfy FlashInfer's launch constraints."""
+        sms = max(1, int(requested_sms))
+        if comm_mode == "legacy" and num_experts is not None and num_experts >= 2:
+            min_legacy_sms = max(
+                2, math.ceil(num_experts / cls._LEGACY_MAX_EXPERTS_PER_SM)
+            )
+            sms = max(sms, min_legacy_sms)
+        if device_num_sms is not None and device_num_sms > 0:
+            sms = min(sms, device_num_sms)
+        return sms
+
+    @classmethod
+    def _build_config(
+        cls,
+        dispatch_dtype: str,
+        *,
+        num_experts: int | None = None,
+        capacity: int | None = None,
+        dispatch_num_sms: int | None = None,
+        combine_num_sms: int | None = None,
+        device_num_sms: int | None = None,
+    ) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAllConfig
 
         combine_dtype = envs.VLLM_FLASHINFER_RDMA_COMBINE_DTYPE
         comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
         combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
         traffic_class = envs.VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS
-        return RdmaMoeAlltoAllConfig(
-            communication_dtype=combine_dtype,
-            communication_mode=comm_mode,
-            traffic_class=traffic_class,
-            combine_reduction=combine_reduction,
-            dispatch_dtype=(
+        kwargs: dict[str, Any] = {
+            "communication_dtype": combine_dtype,
+            "communication_mode": comm_mode,
+            "traffic_class": traffic_class,
+            "combine_reduction": combine_reduction,
+            "dispatch_dtype": (
                 None if dispatch_dtype == combine_dtype else dispatch_dtype
             ),
-        )
+        }
+
+        dispatch_mode_override: str | None = None
+        if dispatch_num_sms is not None or combine_num_sms is not None:
+            effective_comm_mode = "legacy" if comm_mode == "auto" else comm_mode
+            opaque_small_cap = (
+                dispatch_dtype == "mxfp8"
+                and capacity is not None
+                and capacity <= 32
+                and comm_mode == "auto"
+            )
+            effective_dispatch_mode = (
+                "coalesced" if opaque_small_cap else effective_comm_mode
+            )
+            if dispatch_num_sms is not None:
+                dispatch_num_sms = cls.clamp_num_sms(
+                    dispatch_num_sms,
+                    num_experts=num_experts,
+                    comm_mode=effective_dispatch_mode,
+                    device_num_sms=device_num_sms,
+                )
+            if combine_num_sms is not None:
+                combine_num_sms = cls.clamp_num_sms(
+                    combine_num_sms,
+                    num_experts=num_experts,
+                    comm_mode=effective_comm_mode,
+                    device_num_sms=device_num_sms,
+                )
+            if opaque_small_cap:
+                dispatch_mode_override = "coalesced"
+
+        optional_overrides = {
+            "dispatch_mode": dispatch_mode_override,
+            "dispatch_num_sms": dispatch_num_sms,
+            "combine_num_sms": combine_num_sms,
+        }
+        explicit_overrides = {
+            k: v for k, v in optional_overrides.items() if v is not None
+        }
+        if explicit_overrides:
+            params = inspect.signature(RdmaMoeAlltoAllConfig).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            applied: dict[str, Any] = {}
+            for key, value in explicit_overrides.items():
+                if not (accepts_var_kw or key in params):
+                    logger.warning_once(
+                        "Installed FlashInfer RdmaMoeAlltoAllConfig does not "
+                        "support %r; ignoring override %r.",
+                        key,
+                        value,
+                    )
+                    continue
+                kwargs[key] = value
+                applied[key] = value
+            if applied and kwargs["communication_mode"] == "auto":
+                kwargs["communication_mode"] = "legacy"
+        return RdmaMoeAlltoAllConfig(**kwargs)
 
     def get_handle(self, kwargs: dict[str, Any]) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAll
 
-        config = kwargs.get("config") or self._build_config(kwargs["dispatch_dtype"])
         capacity = int(kwargs["num_max_dispatch_tokens_per_rank"])
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])
         slot_id = int(kwargs.get("slot_id", 0))
+        config = kwargs.get("config") or self._build_config(
+            kwargs["dispatch_dtype"],
+            num_experts=num_experts,
+            capacity=capacity,
+            dispatch_num_sms=kwargs.get("dispatch_num_sms"),
+            combine_num_sms=kwargs.get("combine_num_sms"),
+            device_num_sms=self._get_device_num_sms(),
+        )
 
         cache_kwargs = dict(
             num_max_dispatch_tokens_per_rank=capacity,

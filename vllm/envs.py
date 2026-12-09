@@ -279,6 +279,9 @@ if TYPE_CHECKING:
     ] = "fp32"
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
+    VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2266,6 +2269,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # NVFP4 on dispatch or combine.
     "VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE": lambda: float(
         os.getenv("VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE", "256.0")
+    ),
+    # Enable the single-batch 2-wave expert-partitioned RDMA decode pipeline
+    # (requires FlashInfer `RdmaMoeAlltoAll.combine(..., accumulate=True)`).
+    # Splits local experts into two waves [0, E_local/2) and [E_local/2, E_local)
+    # with strictly 1.0x weight reads and asymmetric SM budgets.
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0").lower()
+        in ("true", "1")
+    ),
+    # SM budget for unoverlapped RDMA phases (Wave 0 dispatch, Wave 1 combine)
+    # in the 2-wave expert-partitioned RDMA decode pipeline.
+    "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS", "64")
+    ),
+    # SM budget for overlapped RDMA phases (Wave 1 dispatch, Wave 0 combine)
+    # in the 2-wave expert-partitioned RDMA decode pipeline.
+    "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS", "24")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for

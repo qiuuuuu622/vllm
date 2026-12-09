@@ -521,6 +521,29 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         """
         raise NotImplementedError
 
+    def supports_expert_pipeline(self) -> bool:
+        """Whether `run_expert_pipeline` can execute partitioned expert waves."""
+        return False
+
+    def run_expert_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
 
 class FusedMoEPrepareAndFinalizeMonolithic(FusedMoEPrepareAndFinalize):
     """An abstract base class for the [Quantize-Prepare] and [Finalize] steps
@@ -1176,6 +1199,43 @@ class FusedMoEExpertsModular(FusedMoEExperts):
                 chooses to do weight application.
 
         """
+        raise NotImplementedError
+
+    def supports_expert_slice(self) -> bool:
+        """Whether this kernel can execute a contiguous `[start:end)` slice of
+        its local experts for wave-pipelined all-to-all execution."""
+        return False
+
+    def workspace_shapes_for_expert_slice(
+        self,
+        M: int,
+        topk: int,
+        activation: MoEActivation,
+        num_slice_experts: int,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        raise NotImplementedError
+
+    def apply_expert_slice(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+        *,
+        expert_start: int,
+        expert_end: int,
+    ) -> None:
         raise NotImplementedError
 
 
@@ -1913,6 +1973,33 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
+        if (
+            self.prepare_finalize.supports_expert_pipeline()
+            and self.fused_experts.supports_expert_slice()
+            and not dbo_enabled()
+            and not accumulate_output
+            and not apply_router_weight_on_input
+            and getattr(self.fused_experts, "_lora_context", None) is None
+            and eplb_state is None
+            and a1_scale is None
+            and local_num_experts >= 2
+            and local_num_experts % 2 == 0
+        ):
+            return self.prepare_finalize.run_expert_pipeline(
+                output=output,
+                a1=a1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                fused_experts=self.fused_experts,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
         # The experts read w1 first: fetch its leading bytes during dispatch.
         quant_config = self.fused_experts.quant_config
         prefetching = self._l2_prefetch(
