@@ -81,9 +81,13 @@ class SMControlContextManager:
 
 def create_sm_control_context(
     parallel_config: ParallelConfig,
+    *,
+    comm_sms_override: int | None = None,
 ) -> SMControlContextManager:
     """Reserve SMs for communication kernels while microbatches overlap."""
-    comm_sms: int = envs.VLLM_DBO_COMM_SMS
+    comm_sms: int = (
+        comm_sms_override if comm_sms_override is not None else envs.VLLM_DBO_COMM_SMS
+    )
     rocm_deepep_ht_dbo = (
         current_platform.is_rocm()
         and parallel_config.enable_dbo

@@ -469,3 +469,18 @@ def dbo_comm_stream_priority() -> int:
     """Above compute: comm kernels then take SMs as compute CTAs retire, and on
     ROCm comm and compute stay off one serializing hardware queue."""
     return -1
+
+
+def dbo_green_ctx_streams(
+    device: torch.device | int | None = None,
+) -> tuple[torch.cuda.Stream, torch.cuda.Stream] | None:
+    """Return hardware-partitioned ``(comm_stream, compute_stream)`` if active.
+
+    Exposes the cached CUDA Green Context stream pair created for DBO so
+    single-batch overlapped pipelines (e.g. 2-wave expert-partitioned decode)
+    can reuse the same SM partition without duplicating contexts.
+    """
+    from vllm.utils.cuda_green_ctx import get_comm_compute_green_ctx
+
+    ctx = get_comm_compute_green_ctx(device)
+    return ctx.stream_pair if ctx is not None else None

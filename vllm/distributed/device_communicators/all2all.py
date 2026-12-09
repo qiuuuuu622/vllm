@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
+import math
 import os
 import threading
 from collections.abc import Generator
@@ -1480,15 +1482,47 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         )
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
+        self._green_ctx_comm_sms: int | None = None
+
+    def max_sms_used(self) -> int | None:
+        return self._green_ctx_comm_sms
 
     @staticmethod
-    def _build_config(dispatch_dtype: str) -> Any:
+    def _build_config(
+        dispatch_dtype: str,
+        *,
+        num_experts: int | None = None,
+        capacity: int | None = None,
+        green_ctx_comm_sms: int | None = None,
+    ) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAllConfig
 
         combine_dtype = envs.VLLM_FLASHINFER_RDMA_COMBINE_DTYPE
         comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
         combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
         traffic_class = envs.VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS
+        extra_kwargs: dict[str, Any] = {}
+        if green_ctx_comm_sms is not None:
+            sig = inspect.signature(RdmaMoeAlltoAllConfig)
+            if "num_sms" in sig.parameters:
+                extra_kwargs["num_sms"] = green_ctx_comm_sms
+                if comm_mode == "auto":
+                    needs_coalesced = (
+                        num_experts is not None
+                        and math.ceil(num_experts / green_ctx_comm_sms) >= 15
+                    ) or (
+                        dispatch_dtype == "nvfp4"
+                        and capacity is not None
+                        and capacity <= 32
+                    )
+                    comm_mode = "coalesced" if needs_coalesced else "legacy"
+                    logger.info_once(
+                        "VLLM_DBO_GREEN_CTX active (comm_sms=%d): resolved "
+                        "VLLM_FLASHINFER_RDMA_COMM_MODE='auto' to '%s' to "
+                        "match the comm Green Context SM partition.",
+                        green_ctx_comm_sms,
+                        comm_mode,
+                    )
         return RdmaMoeAlltoAllConfig(
             communication_dtype=combine_dtype,
             communication_mode=comm_mode,
@@ -1497,16 +1531,36 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             dispatch_dtype=(
                 None if dispatch_dtype == combine_dtype else dispatch_dtype
             ),
+            **extra_kwargs,
         )
 
     def get_handle(self, kwargs: dict[str, Any]) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAll
 
-        config = kwargs.get("config") or self._build_config(kwargs["dispatch_dtype"])
         capacity = int(kwargs["num_max_dispatch_tokens_per_rank"])
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])
         slot_id = int(kwargs.get("slot_id", 0))
+
+        green_ctx_comm_sms: int | None = None
+        if envs.VLLM_DBO_GREEN_CTX:
+            from vllm.utils.cuda_green_ctx import maybe_create_comm_compute_green_ctx
+
+            green_ctx = maybe_create_comm_compute_green_ctx(
+                all2all_backend="flashinfer_rdma",
+                num_experts=num_experts,
+                rdma_legacy_mode=(envs.VLLM_FLASHINFER_RDMA_COMM_MODE != "coalesced"),
+            )
+            if green_ctx is not None:
+                green_ctx_comm_sms = green_ctx.comm_sms
+                self._green_ctx_comm_sms = green_ctx_comm_sms
+
+        config = kwargs.get("config") or self._build_config(
+            kwargs["dispatch_dtype"],
+            num_experts=num_experts,
+            capacity=capacity,
+            green_ctx_comm_sms=green_ctx_comm_sms,
+        )
 
         cache_kwargs = dict(
             num_max_dispatch_tokens_per_rank=capacity,

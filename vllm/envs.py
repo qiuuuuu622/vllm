@@ -372,6 +372,8 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_V2_PREFER_OVERLAP: bool = False
     VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION: bool = False
     VLLM_DBO_COMM_SMS: int = 20
+    VLLM_DBO_GREEN_CTX: bool = False
+    VLLM_COMM_GREEN_CTX_SMS: int | None = None
     VLLM_PATTERN_MATCH_DEBUG: str | None = None
     VLLM_DEBUG_DUMP_PATH: str | None = None
     VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: bool = True
@@ -2621,6 +2623,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
             and __import__("torch").version.hip is not None
             else "20",
         )
+    ),
+    # Enable hardware SM partitioning via CUDA Green Contexts for DBO and
+    # RDMA comm/compute overlap (opt-in; fails open to standard streams).
+    "VLLM_DBO_GREEN_CTX": lambda: bool(int(os.getenv("VLLM_DBO_GREEN_CTX", "0"))),
+    # Optional explicit SM count reserved for the communication Green Context
+    # when VLLM_DBO_GREEN_CTX=1 (rounded up to architecture alignment and
+    # FlashInfer RDMA legacy constraints).
+    "VLLM_COMM_GREEN_CTX_SMS": lambda: (
+        int(val) if (val := os.getenv("VLLM_COMM_GREEN_CTX_SMS")) else None
     ),
     # Enable max_autotune & coordinate_descent_tuning in inductor_config
     # to compile static shapes passed from compile_sizes in compilation_config
