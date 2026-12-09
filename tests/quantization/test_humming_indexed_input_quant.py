@@ -12,7 +12,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -238,7 +237,6 @@ def test_resolve_indexed_activation_quant_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_fake_humming(monkeypatch)
-    monkeypatch.setattr(envs, "VLLM_HUMMING_FUSED_INDEXED_INPUT", True)
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.utils.humming."
         "indexed_activation_quant.current_platform.is_cuda",
@@ -281,7 +279,7 @@ def test_resolve_indexed_activation_quant_dispatch(
         params=(False, 0.0, 1.0, 0.0), quantize_mxfp8=False
     )
 
-    # Disqualified by Hadamard, non-multiple-of-32 width, or env toggle off.
+    # Disqualified by Hadamard, non-multiple-of-32 width, or a non-SM120 GPU.
     assert (
         resolve_indexed_activation_quant(
             mx_cfg,
@@ -306,7 +304,11 @@ def test_resolve_indexed_activation_quant_dispatch(
         )
         is None
     )
-    monkeypatch.setattr(envs, "VLLM_HUMMING_FUSED_INDEXED_INPUT", False)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.utils.humming."
+        "indexed_activation_quant.current_platform.is_device_capability_family",
+        lambda fam: fam == 100,
+    )
     assert (
         resolve_indexed_activation_quant(
             mx_cfg,
@@ -432,7 +434,7 @@ def test_humming_indexed_routes_uses_fused_w2_and_workspace_scales(
 ) -> None:
     """`HummingIndexedExperts.routes` invokes `indexed_gated_activation_quant`
     with workspace `w2_group_scales` when eligible, and falls back to
-    `process_input` when disabled."""
+    `process_input` off SM120."""
     _install_fake_humming(monkeypatch)
     experts = _make_experts(HummingIndexedExperts, hidden_dim=128, intermediate_dim=64)
     experts.prepare_humming_moe_kwargs = lambda **kw: ({}, {}, None)
@@ -482,7 +484,6 @@ def test_humming_indexed_routes_uses_fused_w2_and_workspace_scales(
     a1_scale = torch.zeros((M, 4), dtype=torch.uint8)
     topk_ids = torch.zeros((M, topk), dtype=torch.int32)
 
-    monkeypatch.setattr(envs, "VLLM_HUMMING_FUSED_INDEXED_INPUT", True)
     out = experts.routes(
         a1,
         torch.empty(0),
@@ -503,10 +504,14 @@ def test_humming_indexed_routes_uses_fused_w2_and_workspace_scales(
     assert fwd_calls[1][0] == "w2"
     assert fwd_calls[1][1] is fused_calls[0]["group_scales"]
 
-    # Toggle off -> falls back cleanly to process_input("w2").
+    # Off SM120 -> falls back cleanly to process_input("w2").
     fused_calls.clear()
     proc_calls.clear()
-    monkeypatch.setattr(envs, "VLLM_HUMMING_FUSED_INDEXED_INPUT", False)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.utils.humming."
+        "indexed_activation_quant.current_platform.is_device_capability_family",
+        lambda fam: fam == 100,
+    )
     experts.routes(
         a1,
         torch.empty(0),

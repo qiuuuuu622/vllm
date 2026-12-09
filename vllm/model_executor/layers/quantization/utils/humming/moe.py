@@ -393,14 +393,12 @@ def _pad_multiples(input_schema: Any) -> tuple[int, int]:
     """N and K multiples the Humming MoE weights are padded to.
 
     The kernels read every padded weight row. On SM120,
-    `VLLM_HUMMING_MOE_PAD_N` below 256 pads N to that multiple and K to
-    `VLLM_HUMMING_MOE_PAD_K`, else one warp K step (512 activation bits).
+    `VLLM_HUMMING_MOE_PAD_N` below 256 pads N to that multiple and K to one
+    warp K step (512 activation bits).
     """
     pad_n = envs.VLLM_HUMMING_MOE_PAD_N
     if pad_n >= 256 or not current_platform.is_device_capability_family(120):
         return 256, 128
-    if envs.VLLM_HUMMING_MOE_PAD_K:
-        return pad_n, envs.VLLM_HUMMING_MOE_PAD_K
     a_bits = 16 if input_schema.a_dtype is None else input_schema.a_dtype.num_bits
     return pad_n, 512 // a_bits
 

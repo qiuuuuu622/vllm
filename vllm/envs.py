@@ -213,9 +213,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_PAD_N: int = 256
-    VLLM_HUMMING_MOE_PAD_K: int = 0
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
-    VLLM_HUMMING_FUSED_INDEXED_INPUT: bool = True
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_SP_MOE_WITHOUT_DP: bool = False
     VLLM_DSV41_TOKEN_PARALLEL: bool = False
@@ -1828,22 +1826,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_PAD_N": lambda: int(
         os.environ.get("VLLM_HUMMING_MOE_PAD_N", "256")
     ),
-    # K multiple of that padding when N is padded below 256; 0 takes one warp K
-    # step (512 activation bits). The kernels' 128-deep K tiles need 128.
-    "VLLM_HUMMING_MOE_PAD_K": lambda: int(
-        os.environ.get("VLLM_HUMMING_MOE_PAD_K", "0")
-    ),
     # Whether to use indexed gemm for humming moe
     # if 1, force use indexed gemm
     # if 0, force use grouped gemm
     # if None, choose better gemm type automatically
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
-    ),
-    # Whether SM120 Humming indexed MoE routes w2 activation/quantization
-    # through the route-masked multi-row Triton kernel.
-    "VLLM_HUMMING_FUSED_INDEXED_INPUT": lambda: maybe_convert_bool(
-        os.environ.get("VLLM_HUMMING_FUSED_INDEXED_INPUT", "1")
     ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
