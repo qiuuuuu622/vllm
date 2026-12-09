@@ -230,7 +230,7 @@ SparseIndexerTopkBackend = Literal[
     "aiter",
 ]
 
-FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts"]
+FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts", "cake"]
 
 # DeepGEMM consumes the DeepSeek-V4 MXFP4 checkpoint recipe. CuTeDSL is
 # selected by quantization methods and is not architecture-specific.
@@ -571,14 +571,21 @@ class KernelConfig:
     """
 
     flashinfer_sparse_mla_kernel: FlashInferSparseMLAKernel = "auto"
-    """Kernel of the SM100 FLASHINFER_MLA_SPARSE backend for D576 sparse MLA.
-    Available options:
+    """Kernel for FlashInfer sparse MLA backends. Available options:
 
-    - "auto": prims_ts for nvfp4_ds_mla, and for a per-tensor fp8 cache under
-      DCP (decode_context_parallel_size > 1) when it can run; else trtllm-gen
-    - "trtllm": trtllm-gen; nvfp4_ds_mla caches cannot use this backend
-    - "prims_ts": FlashInfer's task-scheduled sparse MLA decode, also for a
+    - "auto": On SM100 FLASHINFER_MLA_SPARSE (D576), prims_ts for nvfp4_ds_mla,
+      and for a per-tensor fp8 cache under DCP
+      (decode_context_parallel_size > 1) when it can run; else trtllm-gen.
+      On SM120 FLASHINFER_MLA_SPARSE_DSV41, uses FlashInfer's default `sparse`
+      route with inline V4.1 KV records.
+    - "trtllm": SM100 trtllm-gen; nvfp4_ds_mla caches cannot use this backend
+    - "prims_ts": SM100 FlashInfer task-scheduled sparse MLA decode, also for a
       per-tensor fp8 cache
+    - "cake": SM120 DeepSeek-V4.1 opt-in FlashInfer Cake mixed-cache decode
+      (`backend="cake"`, `fp8_dsv41_fp4_ca`, BF16 compute) with page-footer KV
+      scales across prefill, decode, and DSpark draft layers; prefill and
+      shapes outside Cake's envelope fall back to `backend="sparse"` over the
+      same footer cache layout
     """
 
     linear_backend: LinearBackend = "auto"

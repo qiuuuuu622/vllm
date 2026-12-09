@@ -81,6 +81,10 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.models.deepseek_v4.attention import fill_short_context_topk_indices
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
+from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+    fused_qrope_kv_mxfp8_footer_insert,
+    rope_quant_insert,
+)
 from vllm.models.deepseek_v41.common.ops.fused_layout import Q_CHUNK
 from vllm.models.deepseek_v41.common.ops.packed_all_gather import (
     all_gather_coalesced_rows,
@@ -248,6 +252,32 @@ def _use_v41_mxfp8_kv_record(kv_cache_dtype: str) -> bool:
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
 
     return is_ampere()
+
+
+def _use_v41_footer_kv_layout(
+    vllm_config: VllmConfig | None,
+    kv_cache_dtype: str,
+) -> bool:
+    """Whether SM12x V4.1 packed caches store scales in a per-page footer.
+
+    Enabled only when `--kernel-config '{"flashinfer_sparse_mla_kernel":"cake"}'`
+    is requested on SM12x with V4.1 MXFP8/NVFP4 records so FlashInfer's Cake
+    mixed-cache decode (`backend="cake"`, `kv_cache_format="fp8_dsv41_fp4_ca"`)
+    and SM120 footer prefill share one uniform page-footer ABI across P, D,
+    Exact-YOCO boundary layers, and DSpark draft layers.
+    """
+    if vllm_config is None:
+        return False
+    if (
+        getattr(vllm_config.kernel_config, "flashinfer_sparse_mla_kernel", "auto")
+        != "cake"
+    ):
+        return False
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and _use_v41_mxfp8_kv_record(kv_cache_dtype)
+    )
 
 
 def _indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -667,6 +697,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.packed_kv_cache_dtype,
         )
         self.kv_mxfp8 = _use_v41_mxfp8_kv_record(self.kv_cache_dtype)
+        self.kv_footer_scales = _use_v41_footer_kv_layout(
+            vllm_config, self.kv_cache_dtype
+        )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -739,6 +772,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 rotate=True,
                 prefix=f"{prefix}.compressor",
                 k_cache_prefix=self.prefix,
+                footer_scales=self.kv_footer_scales,
             )
         # Prefix of the attention layer owning this layer's compressed KV
         # cache (self for kv sources).
@@ -921,7 +955,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
                 cache_positions = swa_metadata.cache_positions
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+            self._insert_swa_kv(
                 cache_kv,
                 cache,
                 slot_mapping,
@@ -931,7 +965,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self._flashinfer_fp8_kv_scale
                 if cache.dtype == torch.float8_e4m3fn
                 else None,
-                self.kv_mxfp8,
             )
         elif group is not None and latent is not None:
             latent = group.all_gather(latent, dim=0)
@@ -1497,6 +1530,38 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert self.cp_group is not None
         return self.cp_group.all_gather(kv.index_select(0, export_rows), dim=0)
 
+    def _insert_swa_kv(
+        self,
+        kv: torch.Tensor,
+        cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        block_size: int,
+        fp8_scale: torch.Tensor | None,
+    ) -> None:
+        if getattr(self, "kv_footer_scales", False) and cache.dtype == torch.uint8:
+            rope_quant_insert(
+                kv.contiguous(),
+                positions.contiguous(),
+                cos_sin_cache,
+                cache,
+                slot_mapping.contiguous(),
+                1,
+                footer_scales=True,
+            )
+            return
+        torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+            kv,
+            cache,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            block_size,
+            fp8_scale,
+            self.kv_mxfp8,
+        )
+
     def _fused_qnorm_rope_kv_insert(
         self,
         q: torch.Tensor,
@@ -1562,7 +1627,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 export_rows, import_slots, import_positions = window_rows
                 if window_kv is None:
                     window_kv = self._gather_window_rows(kv, export_rows)
-                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                self._insert_swa_kv(
                     window_kv,
                     swa_kv_cache,
                     import_slots,
@@ -1570,14 +1635,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     cos_sin_cache,
                     swa_metadata.block_size,
                     kv_scale,
-                    self.kv_mxfp8,
                 )
             else:
                 if cache_kv is None:
                     cache_kv = self.cp_group.all_gather(kv.contiguous(), dim=0)
                 assert swa_metadata.cache_slot_mapping is not None
                 assert swa_metadata.cache_positions is not None
-                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                self._insert_swa_kv(
                     cache_kv,
                     swa_kv_cache,
                     swa_metadata.cache_slot_mapping,
@@ -1585,13 +1649,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     cos_sin_cache,
                     swa_metadata.block_size,
                     kv_scale,
-                    self.kv_mxfp8,
                 )
                 # The fused op now only prepares the rank-local queries.
                 slot_mapping = slot_mapping[:0]
 
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
+            if getattr(self, "kv_footer_scales", False):
+                assert not self.accepts_unnormed_unroped_query, (
+                    "page-footer V4.1 KV records pair only with standard Q RoPE"
+                )
+                return fused_qrope_kv_mxfp8_footer_insert(
+                    q,
+                    kv,
+                    swa_kv_cache,
+                    slot_mapping,
+                    positions,
+                    cos_sin_cache,
+                    self.padded_heads,
+                )
             # fp8_ds_mla UE8M0 paged path. Horizontally fused:
             #   Q side: GPT-J RoPE, zero-filling the padding head slots; the
             #           kernel allocates and returns the padded q tensor. An
@@ -1864,6 +1940,9 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
             packed_kv_cache_dtype,
         )
         self.kv_mxfp8 = _use_v41_mxfp8_kv_record(self.kv_cache_dtype)
+        self.kv_footer_scales = _use_v41_footer_kv_layout(
+            vllm_config, self.kv_cache_dtype
+        )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         self.compressed_bytes_per_token = (
             288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
@@ -1900,6 +1979,7 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
             rotate=True,
             prefix=f"{prefix}.compressor",
             k_cache_prefix=self.prefix,
+            footer_scales=self.kv_footer_scales,
         )
         self.aux_stream_list = aux_stream_list
         self.ln_events = [torch.cuda.Event() for _ in range(2)]
