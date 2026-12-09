@@ -71,10 +71,18 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
     if output_dtype not in (torch.bfloat16, torch.float16):
         output_dtype = torch.bfloat16
     compile_sizes = worker.vllm_config.compilation_config.compile_sizes or []
+    model_state = getattr(getattr(worker, "model_runner", None), "model_state", None)
+    inner_sizes = (
+        model_state.inner_cudagraph_capture_sizes()
+        if model_state is not None
+        and hasattr(model_state, "inner_cudagraph_capture_sizes")
+        else ()
+    )
     max_num_batched_tokens = worker.scheduler_config.max_num_batched_tokens
     serving_sizes = [
         max_num_batched_tokens,
         *cudagraph_capture_sizes,
+        *inner_sizes,
         *(size for size in compile_sizes if isinstance(size, int)),
     ]
     max_tokens = max_num_batched_tokens

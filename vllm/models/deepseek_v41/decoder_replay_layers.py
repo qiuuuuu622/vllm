@@ -27,6 +27,8 @@ from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
     in_piecewise_cudagraph,
+    in_piecewise_cudagraph_capture_warmup,
+    is_forward_context_available,
     override_forward_context,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
@@ -95,7 +97,26 @@ class DecoderReplayLayers:
             # Outside the break, so a PIECEWISE graph captures it.
             self.write_batch_kv(hidden_states, *states)
             return self.run_in_graph_break(self._run, hidden_states, *states)
+        if self._should_warm_write_batch_kv(*states):
+            # Warm the write_batch_kv ops that PIECEWISE capture will record.
+            self.write_batch_kv(hidden_states, *states)
         return self.run_eager(hidden_states, *states)
+
+    def _should_warm_write_batch_kv(self, *states: torch.Tensor | None) -> bool:
+        if self.replay_batch is not None or not in_piecewise_cudagraph_capture_warmup():
+            return False
+        batch_descriptor = (
+            get_forward_context().batch_descriptor
+            if is_forward_context_available()
+            else None
+        )
+        if batch_descriptor is not None:
+            num_tokens = batch_descriptor.num_tokens
+        elif states and isinstance(states[0], torch.Tensor):
+            num_tokens = states[0].shape[0]
+        else:
+            return False
+        return self.graph_uses_replay_batch(num_tokens)
 
     def run_eager(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
@@ -189,12 +210,13 @@ class DecoderReplayLayers:
             return self._scatter(row_outputs, num_tokens)
         if replay_batch.num_padded is not None:
             padding = replay_batch.num_padded - replay_batch.rows.numel()
-            row_inputs = [
-                None
-                if t is None
-                else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
-                for t in row_inputs
-            ]
+            if padding > 0:
+                row_inputs = [
+                    None
+                    if t is None
+                    else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
+                    for t in row_inputs
+                ]
         with override_forward_context(replay_batch.forward_context):
             row_outputs = self.run_layers(*row_inputs)
         return self._scatter(row_outputs, num_tokens)

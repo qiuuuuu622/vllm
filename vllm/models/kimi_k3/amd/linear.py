@@ -1760,6 +1760,17 @@ class KimiLinearForCausalLM(
             akr_kda.warm_up(
                 kda_layer, 1 + (spec.num_speculative_tokens if spec is not None else 0)
             )
+        kda_in_proj_layer = next(
+            (
+                layer.self_attn
+                for layer in layers
+                if isinstance(layer.self_attn, KimiK3DeltaAttention)
+                and getattr(layer.self_attn, "_akr_in_proj", False)
+            ),
+            None,
+        )
+        if kda_in_proj_layer is not None:
+            akr_kda.warm_up_in_proj(kda_in_proj_layer)
         prewarm_moe = (
             ok_moe[0]
             if ok_moe

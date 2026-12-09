@@ -1776,6 +1776,7 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+        self._resolve_dsv41_encoder_only_prefill_speculative_config()
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
@@ -3360,6 +3361,28 @@ class VllmConfig:
             )
         mm_config.mm_encoder_only = True
 
+    def _resolve_dsv41_encoder_only_prefill_speculative_config(self) -> None:
+        """Drop `prefill_context_kv_only` DSpark config on an encoder-only P
+        so zero draft weights are loaded or validated on P."""
+        if not self.is_dsv41_encoder_only_prefill:
+            return
+        spec_config = self.speculative_config
+        if spec_config is None:
+            return
+        use_dspark = getattr(spec_config, "use_dspark", None)
+        if (
+            callable(use_dspark)
+            and use_dspark()
+            and getattr(spec_config, "prefill_context_kv_only", False)
+        ):
+            logger.warning_once(
+                "dsv41_encoder_only_prefill producer skips L20..39 and does "
+                "not populate DSpark context KV; ignoring "
+                "prefill_context_kv_only DSpark --speculative-config so zero "
+                "draft weights are loaded on P."
+            )
+            self.speculative_config = None
+
     def _verify_dsv41_encoder_only_handoff(self) -> None:
         """Fail closed outside the validated DeepSeek-V4.1 encoder-only boundary."""
         if not self.uses_dsv41_encoder_only_handoff:
@@ -3370,7 +3393,10 @@ class VllmConfig:
         assert kv_config is not None
 
         nixl_connectors = ("NixlConnector", "NixlPullConnector")
-        supported_aux_connectors = ("MooncakeStoreConnector",)
+        supported_aux_connectors = (
+            "MooncakeStoreConnector",
+            "SimpleCPUOffloadConnector",
+        )
         if kv_config.kv_connector in nixl_connectors:
             nixl_role = kv_config.kv_role
         elif kv_config.kv_connector == "MultiConnector":
@@ -3390,13 +3416,24 @@ class VllmConfig:
             ):
                 raise ValueError(
                     "dsv41_encoder_only_prefill MultiConnector currently supports "
-                    "one NixlConnector paired with MooncakeStoreConnector only."
+                    "one NixlConnector paired with MooncakeStoreConnector or "
+                    "SimpleCPUOffloadConnector only."
+                )
+            if any(
+                child.get("kv_connector") == "SimpleCPUOffloadConnector"
+                and child.get("kv_role") != "kv_both"
+                for child in children
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill requires "
+                    "SimpleCPUOffloadConnector to use kv_role='kv_both'."
                 )
             nixl_role = nixl_children[0].get("kv_role")
         else:
             raise ValueError(
                 "dsv41_encoder_only_prefill currently supports NixlConnector "
-                "or MultiConnector[NixlConnector + MooncakeStoreConnector] only."
+                "or MultiConnector[NixlConnector + "
+                "MooncakeStoreConnector|SimpleCPUOffloadConnector] only."
             )
 
         if nixl_role not in ("kv_producer", "kv_consumer"):
@@ -3440,10 +3477,24 @@ class VllmConfig:
                 "dsv41_encoder_only_prefill currently requires the validated "
                 "128-token target window."
             )
-        dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
+        boundary_layer = dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
         spec_config = self.speculative_config
         if spec_config is not None:
+            use_dspark = getattr(spec_config, "use_dspark", None)
             if nixl_role == "kv_producer":
+                if (
+                    callable(use_dspark)
+                    and use_dspark()
+                    and getattr(spec_config, "prefill_context_kv_only", False)
+                ):
+                    logger.warning_once(
+                        "dsv41_encoder_only_prefill producer skips L20..39 and "
+                        "does not populate DSpark context KV; ignoring "
+                        "prefill_context_kv_only DSpark --speculative-config "
+                        "so zero draft weights are loaded on P."
+                    )
+                    self.speculative_config = None
+                    return
                 raise ValueError(
                     "The dsv41_encoder_only_prefill producer does not run a "
                     "speculative drafter; omit --speculative-config on P."
@@ -3452,7 +3503,6 @@ class VllmConfig:
             draft_hf_config = getattr(draft_config, "hf_config", None)
             draft_window = getattr(draft_hf_config, "sliding_window", None)
             draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
-            use_dspark = getattr(spec_config, "use_dspark", None)
             if (
                 not (callable(use_dspark) and use_dspark())
                 or draft_window is None
@@ -3462,6 +3512,17 @@ class VllmConfig:
                 raise ValueError(
                     "dsv41_encoder_only_prefill consumer speculative decoding "
                     "supports DSpark with sliding_window <= 128 only."
+                )
+            draft_target_layers = getattr(
+                draft_hf_config, "dspark_target_layer_ids", None
+            )
+            if draft_target_layers is not None and any(
+                int(layer_id) < boundary_layer for layer_id in draft_target_layers
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill consumer DSpark target layers "
+                    f"must all be >= boundary layer {boundary_layer}; got "
+                    f"{list(draft_target_layers)}."
                 )
 
     def _resolve_mm_processor_device(self) -> None:
