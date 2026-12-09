@@ -560,7 +560,9 @@ def maybe_make_prepare_finalize(
                 {**base_args, "slot_id": 0, "use_ubatching": False}
             )
 
-        get_out_cache = getattr(all2all_manager, "get_dispatch_out_cache", None)
+        get_out_cache = getattr(
+            all2all_manager, "get_dispatch_out_cache", None
+        ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
         candidate_cache = get_out_cache() if callable(get_out_cache) else None
         dispatch_out_cache = (
             candidate_cache if isinstance(candidate_cache, dict) else None

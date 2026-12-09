@@ -132,6 +132,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
         ) = None,
+        pipeline_dispatch_out_cache: (
+            dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
+        ) = None,
         prealloc_output_dtype: str | None = None,
     ):
         super().__init__()
@@ -149,7 +152,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._combine_global_scale: torch.Tensor | None = None
         self._shared_dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
-        ) = dispatch_out_cache
+        ) = (
+            dispatch_out_cache
+            if dispatch_out_cache is not None
+            else pipeline_dispatch_out_cache
+        )
         self._local_dispatch_out_cache: dict[
             tuple[Any, ...], tuple[torch.Tensor, ...]
         ] = {}

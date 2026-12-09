@@ -1495,6 +1495,13 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         MoE layers using the same RDMA buffer handles."""
         return self._dispatch_out_cache
 
+    def get_pipeline_dispatch_out_cache(
+        self,
+    ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+        """Alias of ``get_dispatch_out_cache()`` so DBO and 2-wave pipeline
+        callers share the exact same persistent per-buffer dispatch cache."""
+        return self._dispatch_out_cache
+
     @staticmethod
     def _build_config(
         dispatch_dtype: str,

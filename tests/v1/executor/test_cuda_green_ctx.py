@@ -1995,3 +1995,190 @@ def test_dbo_green_ctx_streams_respects_green_ctx_active_flag(
     monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [active_ctx])
     assert dbo_green_ctx_active() is True
     assert dbo_green_ctx_streams(0) == (comm_s, comp_s)
+
+
+@pytest.mark.parametrize(
+    "cache_accessor",
+    ["get_dispatch_out_cache", "get_pipeline_dispatch_out_cache"],
+)
+def test_maybe_make_prepare_finalize_shares_dbo_dispatch_out_across_20_layers(
+    monkeypatch: pytest.MonkeyPatch,
+    cache_accessor: str,
+) -> None:
+    from vllm.distributed.device_communicators.all2all import (
+        Cache,
+        FlashInferRdmaAll2AllManager,
+    )
+    from vllm.model_executor.layers.fused_moe import all2all_utils
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+
+    alloc_calls = 0
+    orig_empty = torch.empty
+
+    def _counting_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal alloc_calls
+        alloc_calls += 1
+        return orig_empty(*args, **kwargs)
+
+    class _FakeRdmaBuffer:
+        dispatch_dtype = "bf16"
+        communication_dtype = "nvfp4"
+        combine_reduction = "nvfp4_local_partial"
+        num_experts = 16
+        num_ranks = 4
+        num_max_dispatch_tokens_per_rank = 16
+        hidden = 4096
+        device = torch.device("cpu")
+
+        def dispatch(
+            self,
+            x: torch.Tensor,
+            topk_ids: torch.Tensor,
+            *,
+            out: tuple[torch.Tensor, ...] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            assert out is not None
+            return SimpleNamespace(
+                data=out[0],
+                scales=out[1],
+                counts=out[2],
+                handle="h",
+                recv_hook=None,
+            )
+
+    buf0 = _FakeRdmaBuffer()
+    buf1 = _FakeRdmaBuffer()
+    shared_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+
+    class _FakeManager:
+        world_size = 4
+
+        def get_handle(self, kwargs: dict[str, Any]) -> Any:
+            assert kwargs["use_ubatching"] is True
+            return buf0 if kwargs["slot_id"] == 0 else buf1
+
+    fake_mgr = _FakeManager()
+    setattr(fake_mgr, cache_accessor, lambda: shared_cache)
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=4,
+        dp_rank=0,
+        ep_size=4,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=16,
+        experts_per_token=2,
+        hidden_dim=4096,
+        intermediate_size=2048,
+        num_local_experts=4,
+        num_logical_experts=16,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=16,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    fake_vllm_cfg = SimpleNamespace(parallel_config=SimpleNamespace(use_ubatching=True))
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "bf16")
+    monkeypatch.setattr(all2all_utils, "get_current_vllm_config", lambda: fake_vllm_cfg)
+    monkeypatch.setattr(rdma_pf_mod.torch, "empty", _counting_empty)
+
+    layers = [
+        all2all_utils.maybe_make_prepare_finalize(
+            moe=moe_cfg,
+            quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
+            all2all_manager=fake_mgr,  # type: ignore[arg-type]
+        )
+        for _ in range(20)
+    ]
+
+    # Exactly 10 tensors total across all 20 layers (5 for buf0 + 5 for buf1),
+    # never 20 * 10 = 200 duplicate allocations.
+    assert alloc_calls == 10
+    assert len(shared_cache) == 2
+    assert all(
+        isinstance(pf, rdma_pf_mod.FlashInferRdmaPrepareAndFinalize) for pf in layers
+    )
+    assert all(
+        pf._shared_dispatch_out_cache is shared_cache
+        for pf in layers
+        if isinstance(pf, rdma_pf_mod.FlashInferRdmaPrepareAndFinalize)
+    )
+
+    first = layers[0]
+    assert isinstance(first, rdma_pf_mod.FlashInferRdmaPrepareAndFinalize)
+    u0_first = first._get_dispatch_out(
+        buf0,
+        num_experts=16,
+        hidden_size=4096,
+        output_dtype="bf16",
+        device=torch.device("cpu"),
+    )
+    u1_first = first._get_dispatch_out(
+        buf1,
+        num_experts=16,
+        hidden_size=4096,
+        output_dtype="bf16",
+        device=torch.device("cpu"),
+    )
+    assert u0_first is not None and u1_first is not None
+    for layer in layers[1:]:
+        assert isinstance(layer, rdma_pf_mod.FlashInferRdmaPrepareAndFinalize)
+        u0 = layer._get_dispatch_out(
+            buf0,
+            num_experts=16,
+            hidden_size=4096,
+            output_dtype="bf16",
+            device=torch.device("cpu"),
+        )
+        u1 = layer._get_dispatch_out(
+            buf1,
+            num_experts=16,
+            hidden_size=4096,
+            output_dtype="bf16",
+            device=torch.device("cpu"),
+        )
+        assert u0 is u0_first
+        assert u1 is u1_first
+    assert alloc_calls == 10
+
+    # Also verify FlashInferRdmaAll2AllManager aliases both cache accessors to
+    # the same dict, and pipeline_dispatch_out_cache= kwarg shares identically.
+    mgr = FlashInferRdmaAll2AllManager.__new__(FlashInferRdmaAll2AllManager)
+    mgr.handle_cache = Cache()
+    mgr._dispatch_out_cache = {}
+    assert mgr.get_pipeline_dispatch_out_cache() is mgr.get_dispatch_out_cache()
+
+    pf_kwarg = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=16,
+        num_dispatchers=4,
+        pipeline_dispatch_out_cache=shared_cache,
+    )
+    assert pf_kwarg._shared_dispatch_out_cache is shared_cache
+    assert alloc_calls == 10
+    mgr.destroy()
+    assert mgr.get_pipeline_dispatch_out_cache() == {}
