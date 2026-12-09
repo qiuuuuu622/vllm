@@ -852,26 +852,45 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # ---------- non-spec path (prefill or plain decode) ----------
         core_attn_out_non_spec = None
+        non_spec_normed = False
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
-            if (
-                spec_sequence_masks is None
-                and m.num_prefills > 0
-                and akr_kda_prefill.try_prefill(
+            if m.num_prefills > 0 and akr_kda_prefill.is_supported(m):
+                if spec_sequence_masks is None:
+                    akr_g2_ns = g2[:num_actual_tokens]
+                    akr_out_ns = core_attn_out[:, :num_actual_tokens]
+                elif non_spec_slice is not None:
+                    akr_g2_ns = g2[non_spec_slice]
+                    akr_out_ns = core_attn_out[:, non_spec_slice]
+                else:
+                    assert non_spec_token_indx is not None
+                    akr_g2_ns = g2[:num_actual_tokens].index_select(
+                        0, non_spec_token_indx
+                    )
+                    akr_out_ns = torch.empty(
+                        (1, mixed_qkv_ns.shape[0], self.local_num_heads, self.head_dim),
+                        dtype=core_attn_out.dtype,
+                        device=core_attn_out.device,
+                    )
+                if akr_kda_prefill.try_prefill(
                     self,
                     m,
                     mixed_qkv_ns,
                     g1_ns,
                     beta_ns,
-                    g2,
+                    akr_g2_ns,
                     conv_state,
                     recurrent_state,
-                    core_attn_out,
-                    num_actual_tokens,
-                )
-            ):
-                return
-            if m.num_prefills > 0:
+                    akr_out_ns,
+                ):
+                    if spec_sequence_masks is None or spec_fused:
+                        return
+                    core_attn_out_non_spec = akr_out_ns
+                    non_spec_normed = True
+
+            if non_spec_normed:
+                pass
+            elif m.num_prefills > 0:
                 if self._fused_qkv_conv_fn is not None:
                     # One launch (fused qkv) instead of 3
                     q_ns, k_ns, v_ns = self._fused_qkv_conv_fn(
@@ -1079,6 +1098,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             normed = self.o_norm(non_spec_out, g2[non_spec_slice])
             if normed.data_ptr() != non_spec_out.data_ptr():
                 non_spec_out.copy_(normed)
+            return
+
+        if non_spec_normed:
+            # akr_kda_prefill already wrote gated-normed output for the
+            # non-spec tokens; normalize only the unfused spec tokens here.
+            assert core_attn_out_spec is not None
+            if spec_slice is not None and non_spec_slice is not None:
+                spec_out_view = core_attn_out[:, spec_slice]
+                if core_attn_out_spec.data_ptr() != spec_out_view.data_ptr():
+                    spec_out_view.copy_(core_attn_out_spec)
+                normed_spec = self.o_norm(spec_out_view, g2[spec_slice])
+                if normed_spec.data_ptr() != spec_out_view.data_ptr():
+                    spec_out_view.copy_(normed_spec)
+                return
+            assert core_attn_out_non_spec is not None
+            assert spec_token_indx is not None
+            assert non_spec_token_indx is not None
+            normed_spec = self.o_norm(
+                core_attn_out_spec,
+                g2[:num_actual_tokens].index_select(0, spec_token_indx),
+            )
+            merged = core_attn_out[:, :num_actual_tokens]
+            merged.index_copy_(1, spec_token_indx, normed_spec)
+            merged.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
             return
 
         if spec_slice is not None and non_spec_slice is not None:
