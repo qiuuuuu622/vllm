@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests of `flashinfer_moe_ep_nosync` (FlashInfer's SM120 nosync MegaMoE
-for small DP+EP calls) with a mocked FlashInfer: the kernel config, which
-deployments and layers take the kernel, the transport and traffic-class
-handling, the rank-uniform choice per call and the layer FlashInfer is given.
+as the routed experts of DP+EP decode instances) with a mocked FlashInfer: the
+kernel config and the decode-role gate, which deployments and layers take the
+kernel, the transport and traffic-class handling, the single copy of the
+experts, the rank-uniform chunks and the layer FlashInfer is given.
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ from typing import Any
 import pytest
 import torch
 from pydantic import ValidationError
+from torch.multiprocessing.reductions import StorageWeakRef
 
-from vllm.config import KernelConfig
+from vllm.config import KernelConfig, KVTransferConfig
 from vllm.model_executor.layers.fused_moe import flashinfer_moe_ep_nosync as nosync
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -27,10 +29,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
-    SharedExpertsOrder,
-)
-from vllm.model_executor.utils import weights_already_processed
 
 AUTO = nosync.NosyncSettings(transport="auto", max_tokens_per_rank=224)
 P2P = nosync.NosyncSettings(transport="p2p", max_tokens_per_rank=224)
@@ -92,12 +90,59 @@ def test_kernel_config_fields():
             KernelConfig(**bad)
 
     parallel = SimpleNamespace(use_ubatching=True, enable_elastic_ep=False)
-    vllm_config = SimpleNamespace(kernel_config=config, parallel_config=parallel)
+    vllm_config = SimpleNamespace(
+        kernel_config=config,
+        parallel_config=parallel,
+        kv_transfer_config=_kv("NixlConnector", "kv_consumer"),
+    )
     assert nosync.nosync_settings(vllm_config) == nosync.NosyncSettings(
         transport="nic", max_tokens_per_rank=192, microbatching=True
     )
     vllm_config.kernel_config = default
     assert nosync.nosync_settings(vllm_config) is None
+
+
+def _kv(connector: str, role: str, *children: str) -> KVTransferConfig:
+    extra = {
+        "connectors": [
+            {"kv_connector": "NixlConnector", "kv_role": child} for child in children
+        ]
+    }
+    return KVTransferConfig(
+        kv_connector=connector,
+        kv_role=role,
+        kv_connector_extra_config=extra if children else {},
+    )
+
+
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "role"),
+    [
+        (_kv("NixlConnector", "kv_consumer"), None),
+        (_kv("MultiConnector", "kv_consumer", "kv_consumer", "kv_consumer"), None),
+        (_kv("NixlConnector", "kv_producer"), "a KV producer"),
+        (_kv("NixlConnector", "kv_both"), "a KV producer"),
+        (_kv("MultiConnector", "kv_consumer", "kv_consumer", "kv_both"), "a KV prod"),
+        (None, "no KV transfer"),
+    ],
+)
+def test_only_decode_instances_run_nosync(monkeypatch, kv_transfer_config, role):
+    """Decode instances (KV consumers only) run the kernel; prefill instances,
+    mixed roles and instances without P/D keep the configured path."""
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        nosync, "logger", SimpleNamespace(warning_once=lambda *a: warnings.append(a))
+    )
+    vllm_config = SimpleNamespace(
+        kernel_config=KernelConfig(flashinfer_moe_ep_nosync=True),
+        parallel_config=SimpleNamespace(use_ubatching=False, enable_elastic_ep=False),
+        kv_transfer_config=kv_transfer_config,
+    )
+    settings = nosync.nosync_settings(vllm_config)
+    assert (settings is None) == (role is not None)
+    assert len(warnings) == (role is not None)
+    if role is not None:
+        assert role in warnings[0][1]
 
 
 @pytest.mark.parametrize(
@@ -175,36 +220,16 @@ def test_runtime_prerequisites(monkeypatch, settings, api, nccl, comm_ptr, expec
     assert all(want in got for want, got in zip(expected, reasons)), reasons
 
 
-def test_layer_and_fallback_requirements():
+def test_layer_requirements():
     layer = SimpleNamespace(
         expert_placement_strategy="linear", apply_router_weight_on_input=False
     )
     assert nosync.layer_unsupported_reasons(layer) == ()
-    with weights_already_processed():
-        assert "pre-processed" in nosync.layer_unsupported_reasons(layer)[0]
     layer.expert_placement_strategy = "round_robin"
     layer.apply_router_weight_on_input = True
-    assert len(nosync.layer_unsupported_reasons(layer)) == 2
-
-    class FlashInferRdmaPrepareAndFinalize:
-        pass
-
-    kernel = SimpleNamespace(
-        is_monolithic=False,
-        output_is_reduced=lambda: True,
-        input_quant_key=lambda: None,
-        prepare_finalize=FlashInferRdmaPrepareAndFinalize(),
-    )
-    assert nosync.fallback_unsupported_reasons(kernel) == ()
-    assert nosync.fallback_unsupported_reasons(None)
-    kernel.output_is_reduced = lambda: False
-    assert (
-        "FlashInferRdmaPrepareAndFinalize leaves the routed output"
-        in (nosync.fallback_unsupported_reasons(kernel)[0])
-    )
-    kernel.is_monolithic = True
-    assert nosync.fallback_unsupported_reasons(kernel) == (
-        "no modular MoE kernel to fall back to",
+    assert nosync.layer_unsupported_reasons(layer) == (
+        "round_robin expert placement",
+        "router weights applied to the input",
     )
 
 
@@ -316,8 +341,10 @@ class _FakeFlashInfer:
                 self.warmed_up = True
 
             def forward(self, tensors, **kwargs):
+                # The kernel's stand-in: twice the input, into the caller's rows.
                 self.calls.append((tensors, kwargs))
-                return torch.ones_like(tensors.hidden_states)
+                tensors.output.copy_(tensors.hidden_states * 2)
+                return tensors.output
 
         @dataclasses.dataclass(frozen=True)
         class NosyncMegaWeights:
@@ -327,7 +354,8 @@ class _FakeFlashInfer:
             w2_scale: torch.Tensor
 
         def preprocess(weights, *, hidden_size, intermediate_size):
-            outer.preprocessed.append((weights, hidden_size, intermediate_size))
+            # Like FlashInfer, keep no reference to the input tensors.
+            outer.preprocessed.append((hidden_size, intermediate_size))
             return NosyncMegaWeights(
                 weights.w13.clone(),
                 weights.w2.contiguous(),  # FlashInfer keeps a contiguous w2
@@ -364,25 +392,35 @@ def flashinfer(monkeypatch) -> _FakeFlashInfer:
     return fake
 
 
-def _expert_weights(experts=2, hidden=512, intermediate=256):
-    return (
-        torch.randint(
-            0, 255, (experts, 2 * intermediate, hidden // 2), dtype=torch.uint8
-        ),
-        torch.randint(0, 255, (experts, hidden, intermediate // 2), dtype=torch.uint8),
-        torch.randint(
-            0, 255, (experts, 2 * intermediate, hidden // 32), dtype=torch.uint8
-        ),
-        torch.randint(0, 255, (experts, hidden, intermediate // 32), dtype=torch.uint8),
-    )
+def _expert_layer(experts=2, hidden=512, intermediate=256) -> torch.nn.Module:
+    """A layer with MXFP4 expert parameters in the checkpoint layout."""
+    layer = torch.nn.Module()
+    for name, shape in (
+        ("w13_weight", (experts, 2 * intermediate, hidden // 2)),
+        ("w2_weight", (experts, hidden, intermediate // 2)),
+        ("w13_weight_scale", (experts, 2 * intermediate, hidden // 32)),
+        ("w2_weight_scale", (experts, hidden, intermediate // 32)),
+    ):
+        data = torch.randint(0, 255, shape, dtype=torch.uint8)
+        layer.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+    return layer
 
 
-def test_expert_weights_never_alias_the_layer(flashinfer):
-    w13, w2, s13, s2 = _expert_weights()
-    weights = nosync.nosync_expert_weights(w13, w2, s13, s2)
-    assert flashinfer.preprocessed[0][1:] == (512, 256)
-    assert torch.equal(weights.w2, w2)
-    assert weights.w2.untyped_storage().data_ptr() != w2.untyped_storage().data_ptr()
+def test_layer_holds_one_copy_of_its_experts(flashinfer):
+    """The kernel's layout replaces the checkpoint's in the parameters: the
+    rearranged tensors become the parameters, the checkpoint storage they
+    replace is released, and `w2`, whose layout the kernel shares, keeps it."""
+    layer = _expert_layer()
+    names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    checkpoint = {n: StorageWeakRef(getattr(layer, n).untyped_storage()) for n in names}
+    weights = nosync.nosync_expert_weights(layer)
+    assert flashinfer.preprocessed == [(512, 256)]
+    nosync.bind_expert_weights(layer, weights)
+    kernel = (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale)
+    for name, tensor in zip(names, kernel):
+        assert getattr(layer, name).data_ptr() == tensor.data_ptr()
+    del weights, kernel
+    assert [checkpoint[n].expired() for n in names] == [True, False, True, True]
 
 
 @pytest.mark.parametrize(
@@ -402,7 +440,7 @@ def test_flashinfer_layer_and_calls(
         max_num_tokens=max_num_tokens,
     )
     settings = nosync.NosyncSettings("nic", max_tokens)
-    weights = nosync.nosync_expert_weights(*_expert_weights())
+    weights = nosync.nosync_expert_weights(_expert_layer())
     layer = nosync.FlashInferNosyncMoE(moe, settings, weights)
     bootstrap, fleet, pack, backend = flashinfer.layers[0].args
     assert (bootstrap.world_size, bootstrap.rank, bootstrap.device) == (4, 1, 1)
@@ -423,28 +461,57 @@ def test_flashinfer_layer_and_calls(
     layer.warmup()
     assert events == ["sync", ("barrier", "gloo")] and flashinfer.layers[0].warmed_up
 
-    shared_calls: list[Any] = []
-    shared = lambda x, order: shared_calls.append((x, order))  # noqa: E731
+    monkeypatch.setattr(nosync, "max_rank_tokens", lambda num_tokens, *_: num_tokens)
     x = torch.randn(5, 512, dtype=torch.bfloat16)
     ids = torch.randint(0, 8, (5, 6), dtype=torch.int32)
     weights_in = torch.rand(5, 6, dtype=torch.bfloat16)
-    out = layer.apply(x, weights_in, ids, shared, "shared input")
-    tensors, kwargs = flashinfer.layers[0].calls[0]
-    assert tensors.hidden_states is x and not kwargs  # an owned output
+    out = layer.apply(x, weights_in, ids)
+    (tensors, kwargs), *rest = flashinfer.layers[0].calls
+    assert not rest and not kwargs
+    assert torch.equal(tensors.hidden_states, x)
+    assert tensors.output.data_ptr() == out.data_ptr()  # written in place
     assert tensors.topk_ids.dtype == torch.int64 and torch.equal(tensors.topk_ids, ids)
     assert tensors.topk_weights.dtype == torch.float32
-    assert torch.equal(out, torch.ones_like(x))
-    assert shared_calls == [("shared input", SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)]
-    with pytest.raises(RuntimeError, match="exceed the nosync MegaMoE workspace"):
-        layer.apply(
-            torch.zeros(capacity + 1, 512, dtype=torch.bfloat16),
-            weights_in,
-            ids,
-            None,
-            None,
-        )
+    assert torch.equal(out, x * 2)
 
-    bounds = iter([capacity, capacity + 1])
-    monkeypatch.setattr(nosync, "max_rank_tokens", lambda *args: next(bounds))
-    assert layer.runs(1)
-    assert not layer.runs(1)
+
+@pytest.mark.parametrize(
+    ("bound", "rows", "chunk_rows"),
+    [
+        (300, 300, [224, 76]),  # the busiest rank
+        (300, 5, [5, 0]),  # a quieter rank makes the same calls
+        (300, 0, [0, 0]),  # an idle rank too
+        (224, 224, [224]),
+        (1, 1, [1]),
+        (0, 0, [0]),  # every rank idle: still one call
+        (900, 450, [224, 224, 2, 0, 0]),
+    ],
+)
+def test_calls_run_in_rank_uniform_chunks(
+    monkeypatch, flashinfer, bound, rows, chunk_rows
+):
+    """Every rank makes `ceil(max_rank_tokens / capacity)` calls, passing short
+    or empty chunks, and the output comes back in token order."""
+    moe = _moe(ep_size=4, dp_size=4, num_experts=8, hidden_dim=512)
+    weights = nosync.nosync_expert_weights(_expert_layer())
+    layer = nosync.FlashInferNosyncMoE(moe, nosync.NosyncSettings("auto", 224), weights)
+    monkeypatch.setattr(nosync, "max_rank_tokens", lambda *_: bound)
+    assert layer.num_chunks(rows) == len(chunk_rows)
+    x = torch.randn(rows, 512, dtype=torch.bfloat16)
+    ids = torch.randint(0, 8, (rows, 6), dtype=torch.int64)
+    out = layer.apply(x, torch.rand(rows, 6), ids)
+    calls = flashinfer.layers[0].calls
+    assert [t.hidden_states.shape[0] for t, _ in calls] == chunk_rows
+    assert [t.topk_ids.shape[0] for t, _ in calls] == chunk_rows
+    assert torch.equal(out, x * 2)
+
+
+def test_rows_beyond_the_agreed_calls_fail_loudly(monkeypatch, flashinfer):
+    moe = _moe(ep_size=4, dp_size=4, num_experts=8, hidden_dim=512)
+    weights = nosync.nosync_expert_weights(_expert_layer())
+    layer = nosync.FlashInferNosyncMoE(moe, nosync.NosyncSettings("auto", 224), weights)
+    monkeypatch.setattr(nosync, "max_rank_tokens", lambda *_: 100)
+    x = torch.zeros(225, 512, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="its peers agreed on"):
+        layer.apply(x, torch.rand(225, 6), torch.zeros(225, 6, dtype=torch.int64))
+    assert not flashinfer.layers[0].calls

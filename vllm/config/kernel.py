@@ -652,14 +652,16 @@ class KernelConfig:
     per-GPU tile-count model, `"m64"`, or `"m128"`)."""
 
     flashinfer_moe_ep_nosync: bool = False
-    """Run expert-parallel MoE calls of at most
-    `flashinfer_moe_ep_nosync_max_tokens` tokens per rank on FlashInfer's SM120
-    nosync MegaMoE (`sm120_mxfp4_mxfp8_bf16_nosync`: route exchange, MXFP8
-    dispatch, FC1/SwiGLU/FC2 and BF16 combine in one persistent kernel per
-    layer); larger calls keep `moe_backend` and `--all2all-backend`. Applies to
-    the DeepSeek-V4.1 MXFP4 routed experts on SM120 under DP+EP with at most 32
-    EP ranks and EPLB off; other deployments keep the configured path and log
-    why. The kernel holds its own copy of the routed expert weights."""
+    """Run the DeepSeek-V4.1 MXFP4 routed experts of a P/D decode instance (KV
+    consumer) on FlashInfer's SM120 nosync MegaMoE
+    (`sm120_mxfp4_mxfp8_bf16_nosync`: route exchange, MXFP8 dispatch,
+    FC1/SwiGLU/FC2 and BF16 combine in one persistent kernel per layer) in place
+    of `moe_backend` and `--all2all-backend`. The experts are kept in the
+    kernel's layout only, and a call with more than
+    `flashinfer_moe_ep_nosync_max_tokens` tokens on some rank runs as chunks,
+    the same number on every rank. Applies on SM120 under DP+EP with at most 32
+    EP ranks and EPLB off; other instances and deployments, and the DSpark/MTP
+    draft layers, keep the configured path and log why."""
 
     flashinfer_moe_ep_nosync_transport: FlashInferMoeEpNosyncTransport = "auto"
     """How the nosync MegaMoE ranks reach each other: `"auto"` (PCIe
@@ -674,8 +676,8 @@ class KernelConfig:
         ge=1,
         le=FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS,
     )
-    """Most tokens per rank a call may have to run on the nosync MegaMoE; it
-    also sizes the kernel's workspace."""
+    """Tokens per rank of one nosync MegaMoE call, which sizes the kernel's
+    workspace; larger calls run as chunks of this size."""
 
     pcie_ipc_ar_codec: Literal["bf16", "int8", "auto"] = "bf16"
     """Wire codec for FlashInfer PCIe IPC all-reduce (`"bf16"` native precision
