@@ -294,6 +294,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
+    VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM: bool = True
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2360,12 +2361,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0").lower()
         in ("true", "1")
     ),
-    # SM budget for unoverlapped RDMA phases (Wave 0 dispatch, Wave 1 combine)
+    # SM budget for unoverlapped RDMA phases (Wave 1 combine tail)
     # in the 2-wave expert-partitioned RDMA decode pipeline.
     "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS", "64")
     ),
-    # SM budget for overlapped RDMA phases (Wave 1 dispatch, Wave 0 combine)
+    # SM budget for overlapped RDMA phases (Wave 0 dispatch with shared_experts,
+    # Wave 1 dispatch with Wave 0 MoE, Wave 0 combine with Wave 1 MoE)
     # in the 2-wave expert-partitioned RDMA decode pipeline.
     "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS", "24")
@@ -2385,6 +2387,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ceil(num_experts / num_sms) < 15 constraint).
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS", "32")
+    ),
+    # Route FlashInfer RDMA dispatch/combine onto the high-priority DBO
+    # comm_stream when VLLM_DBO_GREEN_CTX=0 (both eager and FULL CUDA Graph
+    # capture/replay), enabling true concurrent GPU comm/compute overlap
+    # without static GreenCtx SM caps on compute.
+    "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM", "1").lower()
+        in ("true", "1")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for

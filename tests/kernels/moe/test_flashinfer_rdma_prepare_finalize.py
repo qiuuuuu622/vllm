@@ -1667,3 +1667,130 @@ def test_batched_humming_skips_dead_w13_quant_workspace_and_clamps_valid_m():
     with override_forward_context(ctx):
         valid_m = experts.get_global_valid_shape_m(torch.zeros((1024, 8)))
     assert valid_m == 1024 * 8 * 8
+
+
+def test_dbo_green_ctx_zero_comm_stream_and_capture_safety(monkeypatch):
+    """Verify FlashInferRdma DBO comm_stream overlap under VLLM_DBO_GREEN_CTX=0:
+    1. Enabled for BOTH eager and FULL CUDA Graph capture/replay when
+       VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM=1 and a distinct comm_stream exists.
+    2. Opt-out via VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM=0 restores single-stream
+       recv_hook mode.
+    3. During CUDA Graph capture, tensor.record_stream() is never invoked,
+       persistent dispatch_out is reused, and combine_reduction="nvfp4_local_partial"
+       passes global_scale=None without allocating.
+    4. With VLLM_DBO_GREEN_CTX=1, capture keeps single-stream recv_hook mode.
+    """
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as fr_mod,
+    )
+
+    class _CudaFlagTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    buf0 = _FakeRdmaBuffer(
+        world_size=4,
+        capacity=4,
+        hidden=4096,
+        num_experts=16,
+        dispatch_dtype="bf16",
+        communication_dtype="nvfp4",
+        combine_reduction="nvfp4_local_partial",
+    )
+    buf1 = _FakeRdmaBuffer(
+        world_size=4,
+        capacity=4,
+        hidden=4096,
+        num_experts=16,
+        dispatch_dtype="bf16",
+        communication_dtype="nvfp4",
+        combine_reduction="nvfp4_local_partial",
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1), max_tokens_per_rank=4, num_dispatchers=4
+    )
+    a1 = torch.randn((2, 4096), dtype=torch.bfloat16).as_subclass(_CudaFlagTensor)
+    topk_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    topk_weights = torch.ones((2, 2), dtype=torch.float32)
+
+    monkeypatch.setattr(fr_mod.envs, "VLLM_DBO_GREEN_CTX", False)
+    monkeypatch.setattr(fr_mod.envs, "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM", True)
+    monkeypatch.setattr(fr_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(fr_mod, "dbo_green_ctx_streams", lambda: None)
+    monkeypatch.setattr(fr_mod, "dbo_has_comm_stream", lambda: True)
+    monkeypatch.setattr(fr_mod, "dbo_current_ubatch_id", lambda: 0)
+
+    # 1. Both eager and capture return True with GREEN_CTX=0.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert pf._should_use_dbo_comm_stream(True, a1) is True
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert pf._should_use_dbo_comm_stream(True, a1) is True
+
+    # 2. Opt-out via env disables comm_stream.
+    monkeypatch.setattr(fr_mod.envs, "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM", False)
+    assert pf._should_use_dbo_comm_stream(True, a1) is False
+    monkeypatch.setattr(fr_mod.envs, "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM", True)
+
+    # 3. GREEN_CTX=1 preserves eager-only behavior (capture stays False).
+    monkeypatch.setattr(fr_mod.envs, "VLLM_DBO_GREEN_CTX", True)
+    monkeypatch.setattr(fr_mod, "dbo_green_ctx_streams", lambda: ("comm", "comp"))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert pf._should_use_dbo_comm_stream(True, a1) is True
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert pf._should_use_dbo_comm_stream(True, a1) is False
+
+    # 4. End-to-end prepare_async + finalize_async under GREEN_CTX=0 capture:
+    #    zero record_stream calls, return_recv_hook=False, global_scale=None,
+    #    and proper comm/compute handoff calls.
+    monkeypatch.setattr(fr_mod.envs, "VLLM_DBO_GREEN_CTX", False)
+    monkeypatch.setattr(fr_mod, "dbo_green_ctx_streams", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        fr_mod, "dbo_switch_to_comm_sync", lambda: events.append("switch_comm_sync")
+    )
+    monkeypatch.setattr(
+        fr_mod, "dbo_switch_to_comm", lambda: events.append("switch_comm")
+    )
+    monkeypatch.setattr(
+        fr_mod, "dbo_switch_to_compute", lambda: events.append("switch_compute")
+    )
+    monkeypatch.setattr(
+        fr_mod,
+        "dbo_yield_and_switch_from_comm_to_compute",
+        lambda: events.append("yield_comm_to_compute"),
+    )
+    monkeypatch.setattr(fr_mod, "current_stream", lambda: object())
+
+    def _forbid_record_stream(self: torch.Tensor, stream: Any) -> None:
+        raise AssertionError("record_stream must be skipped during graph capture")
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", _forbid_record_stream)
+
+    prep_ret = pf.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, FUSED_MOE_UNQUANTIZED_CONFIG, True
+    )
+    assert callable(prep_ret)  # No recv_hook tuple when using comm_stream
+    assert buf0.dispatch_calls[-1]["return_recv_hook"] is False
+    prep_ret()
+
+    out = torch.empty((2, 4096), dtype=torch.bfloat16).as_subclass(_CudaFlagTensor)
+    fused_out = torch.randn((4, 16, 4096), dtype=torch.bfloat16)
+    fin_ret = pf.finalize_async(
+        out, fused_out, topk_weights, topk_ids, False, TopKWeightAndReduceDelegate()
+    )
+    assert callable(fin_ret)
+    assert buf0.combine_calls[-1]["return_recv_hook"] is False
+    assert buf0.combine_calls[-1]["global_scale"] is None
+    fin_ret()
+
+    assert events == [
+        "switch_comm_sync",
+        "yield_comm_to_compute",
+        "switch_comm_sync",
+        "switch_compute",
+        "switch_comm",
+        "yield_comm_to_compute",
+    ]
