@@ -174,36 +174,37 @@ def build_dspark_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
             speculative_config.resolved_draft_num_redundant_experts
         ),
     )
+    replace_kwargs: dict[str, Any] = {
+        "parallel_config": draft_parallel_config,
+        "attention_config": replace(
+            vllm_config.attention_config,
+            use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
+            backend=draft_attention_backend,
+        ),
+        "cache_config": (
+            replace(
+                vllm_config.cache_config,
+                cache_dtype=speculative_config.kv_cache_dtype,
+            )
+            if speculative_config.kv_cache_dtype is not None
+            else vllm_config.cache_config
+        ),
+        "load_config": get_draft_load_config(vllm_config),
+    }
     # When draft EP falls back to DP=1 local replication, clear DP-only Engram
     # sharing so VllmConfig validation succeeds while preserving use_thp for
     # draft shard page-cache eviction in DSpark.process_weights_after_loading.
-    draft_engram_config = vllm_config.engram_config
+    draft_engram_config = getattr(vllm_config, "engram_config", None)
     if (
         draft_engram_config is not None
         and draft_parallel_config.data_parallel_size <= 1
         and draft_engram_config.dp_shared_memory is not False
     ):
-        draft_engram_config = replace(draft_engram_config, dp_shared_memory=False)
-    draft_vllm_config = speculative_config.apply_draft_overrides(
-        replace(
-            vllm_config,
-            parallel_config=draft_parallel_config,
-            engram_config=draft_engram_config,
-            attention_config=replace(
-                vllm_config.attention_config,
-                use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
-                backend=draft_attention_backend,
-            ),
-            cache_config=(
-                replace(
-                    vllm_config.cache_config,
-                    cache_dtype=speculative_config.kv_cache_dtype,
-                )
-                if speculative_config.kv_cache_dtype is not None
-                else vllm_config.cache_config
-            ),
-            load_config=get_draft_load_config(vllm_config),
+        replace_kwargs["engram_config"] = replace(
+            draft_engram_config, dp_shared_memory=False
         )
+    draft_vllm_config = speculative_config.apply_draft_overrides(
+        replace(vllm_config, **replace_kwargs)
     )
     # VllmConfig post-init restores the target's quant config because the target
     # config is retained for DSpark's target-layer metadata, so we must override it.
