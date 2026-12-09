@@ -3399,7 +3399,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer `cut` on; warns when not."""
-        parallel_config = vllm_config.parallel_config
         spec_config = vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
         draft_hf_config = getattr(draft_config, "hf_config", None)
@@ -3411,12 +3410,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_sequence_parallel or (
-            parallel_config.use_ubatching and parallel_config.data_parallel_size > 1
-        ):
+        elif self.use_sequence_parallel:
             reason = (
                 "the replay-layer batch shrinks per rank, which sequence "
-                "parallelism and microbatches split mid-request cannot follow"
+                "parallelism cannot follow"
             )
         elif any(i >= cut for i in getattr(self.config, "engram_layer_ids", ())):
             reason = "an Engram layer sits at or after the last KV source layer"
