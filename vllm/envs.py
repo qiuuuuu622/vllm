@@ -427,7 +427,6 @@ if TYPE_CHECKING:
     VLLM_DSPARK_SUFFIX_MAX_N: int = 16
     VLLM_DSPARK_SUFFIX_MAX_WINDOW: int = 131072
     VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS: int = 0
-    VLLM_K3_DSA_FUSED_NORM_GATE: bool = True
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_KDA_FB_STRIDED: bool = True
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
@@ -2890,9 +2889,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS", "0")
     ),
     # Kimi-K3.1 ROCm unified stack switches (amd_kernels, SP prefill, DSA multistream).
-    "VLLM_K3_DSA_FUSED_NORM_GATE": lambda: bool(
-        int(os.getenv("VLLM_K3_DSA_FUSED_NORM_GATE", "1"))
-    ),
     "VLLM_K3_FUSED_INDEXER_PREP": lambda: bool(
         int(os.getenv("VLLM_K3_FUSED_INDEXER_PREP", "1"))
     ),
