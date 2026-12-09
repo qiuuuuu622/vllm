@@ -44,6 +44,7 @@ Each piece is checked at set-up with its entry's `*_unsupported_reason` (communi
 weights, the largest call it takes) and stays on the stock path otherwise.
 """
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -64,6 +65,30 @@ logger = init_logger(__name__)
 CTX_MAX_ROWS = 320  # rows of the staging buffers (the decode graph's context)
 MLP_MAX_ROWS = 320
 AR_MAX_ROWS = 320  # synced with allreduce_attnres_rmsnorm (beats unfused AR+norm)
+_LEGACY_MAX_ROWS = 256  # safe fallback if a shape host cannot be introspected
+
+
+def _route_host(mod: Any, key: tuple[Any, ...], routes_attr: str = "_ROUTES") -> Any:
+    """Resolve a shape host across amd_kernels `_ROUTES` and legacy `_shape_host`."""
+    routes = getattr(mod, routes_attr, None)
+    host_fn = getattr(routes, "host", None)
+    if callable(host_fn):
+        return host_fn(key)
+    shape_host = getattr(mod, "_shape_host", None)
+    if callable(shape_host):
+        return shape_host(key)
+    return None
+
+
+def _ar_max_rows() -> int:
+    """Row cutoff for fused draft AR+RMSNorm (`VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS`)."""
+    raw = os.environ.get("VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS")
+    if raw is None or not raw.strip():
+        return AR_MAX_ROWS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return AR_MAX_ROWS
 
 
 def aiter_ar() -> bool:
@@ -138,21 +163,20 @@ def _ctx_max_rows(n_shard: int, k: int, world: int) -> int:
     try:
         lib = _gemm()
     except ImportError:
-        return CTX_MAX_ROWS
-    lg = getattr(lib, "linear_gather", None)
-    shape_host = getattr(lg, "_shape_host", None)
-    if callable(shape_host):
-        host = shape_host((n_shard, k, world))
-        if host is not None:
-            caps = [CTX_MAX_ROWS]
-            max_rows = getattr(host, "MAX_ROWS", None)
-            if isinstance(max_rows, int) and max_rows > 0:
-                caps.append(max_rows)
-            tiers = getattr(host, "TIERS", None)
-            if tiers and isinstance(tiers[-1][0], int) and tiers[-1][0] > 0:
-                caps.append(tiers[-1][0])
-            return min(caps)
-    return CTX_MAX_ROWS
+        return min(CTX_MAX_ROWS, _LEGACY_MAX_ROWS)
+    lg = getattr(lib, "linear_gather", lib)
+    host = _route_host(lg, (n_shard, k, world))
+    if host is not None:
+        caps: list[int] = []
+        max_rows = getattr(host, "MAX_ROWS", None)
+        if isinstance(max_rows, int) and max_rows > 0:
+            caps.append(max_rows)
+        tiers = getattr(host, "TIERS", None)
+        if tiers and isinstance(tiers[-1][0], int) and tiers[-1][0] > 0:
+            caps.append(tiers[-1][0])
+        if caps:
+            return min(CTX_MAX_ROWS, *caps)
+    return min(CTX_MAX_ROWS, _LEGACY_MAX_ROWS)
 
 
 class ContextProj:
@@ -385,15 +409,20 @@ def _mlp_max_rows(hidden: int, inter: int) -> int:
     try:
         lib = _dense()
     except ImportError:
-        return MLP_MAX_ROWS
+        return min(MLP_MAX_ROWS, _LEGACY_MAX_ROWS)
     host_mod = getattr(lib, "host", lib)
-    shape_host = getattr(host_mod, "_shape_host", None)
-    if callable(shape_host):
-        host = shape_host((hidden, inter))
+    host = _route_host(host_mod, (hidden, inter))
+    if host is not None:
+        caps: list[int] = []
         cap = getattr(host, "MAX_ROWS", None)
         if isinstance(cap, int) and cap > 0:
-            return min(MLP_MAX_ROWS, cap)
-    return MLP_MAX_ROWS
+            caps.append(cap)
+        tiers = getattr(host, "TIERS", None)
+        if tiers and isinstance(tiers[-1][0], int) and tiers[-1][0] > 0:
+            caps.append(tiers[-1][0])
+        if caps:
+            return min(MLP_MAX_ROWS, *caps)
+    return min(MLP_MAX_ROWS, _LEGACY_MAX_ROWS)
 
 
 class _Mlp:
@@ -585,13 +614,16 @@ class AkrArNorm(nn.Module):
         self.stock = stock  # keeps the weight registered
         self.comm = comm
         self.eps = float(stock.variance_epsilon)
+        self.max_rows = _ar_max_rows()
         self._reason = _norm_entry().allreduce_attnres_rmsnorm_unsupported_reason
 
     def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
         from vllm.models.kimi_k3.amd import akr_attnres
 
+        if self.max_rows <= 0:
+            return ()
         cap = akr_attnres.max_rows(self.comm)
-        return (min(AR_MAX_ROWS, cap) if cap is not None else AR_MAX_ROWS,)
+        return (min(self.max_rows, cap) if cap is not None else self.max_rows,)
 
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor
@@ -607,7 +639,7 @@ class AkrArNorm(nn.Module):
             self.stock.weight,
         )
         args += (self.eps, self.eps)
-        if x.shape[0] <= AR_MAX_ROWS and not akr_config.call_unsupported(
+        if x.shape[0] <= self.max_rows and not akr_config.call_unsupported(
             "draft", self._reason(self.comm, *args)
         ):
             return self.comm.allreduce_attnres_rmsnorm(*args)

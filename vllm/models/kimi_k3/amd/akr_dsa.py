@@ -122,12 +122,22 @@ def _combine_max_tokens(
 ) -> int | None:
     """Live ``MAX_TOKENS`` ceiling of the installed combine communicator."""
     combine_mod = getattr(mla, "combine", None)
-    shape_host = getattr(combine_mod, "_shape_host", None)
-    if callable(shape_host):
-        pkg = shape_host((heads, v_head, kv_lora, world))
-        cap = getattr(getattr(pkg, "host", None), "MAX_TOKENS", None)
-        if isinstance(cap, int) and cap > 0:
-            return cap
+    key = (heads, v_head, kv_lora, world)
+    pkg = None
+    for attr in ("_COMM_ROUTES", "_ROUTES"):
+        routes = getattr(combine_mod, attr, None)
+        host_fn = getattr(routes, "host", None)
+        if callable(host_fn):
+            pkg = host_fn(key)
+            if pkg is not None:
+                break
+    if pkg is None:
+        shape_host = getattr(combine_mod, "_shape_host", None)
+        if callable(shape_host):
+            pkg = shape_host(key)
+    cap = getattr(getattr(pkg, "host", None), "MAX_TOKENS", None)
+    if isinstance(cap, int) and cap > 0:
+        return cap
     if reason:
         m = _RANGE_HI_RE.search(reason)
         if m:
@@ -154,13 +164,23 @@ def _score_topk_max_rows(cache: torch.Tensor, out_indices: torch.Tensor) -> int 
         from amd_kernels.indexer.mxfp4_indexer_common import paged
     except ImportError:
         return None
+    pkg = None
     scratch_host = getattr(paged, "_scratch_host", None)
     if callable(scratch_host):
         pkg = scratch_host(cache, out_indices, need=False)
-        cap = getattr(getattr(pkg, "geometry", None), "MAX_ROWS", None)
-        if isinstance(cap, int) and cap > 0:
-            return cap
-    return None
+    if pkg is None and cache.ndim == 3:
+        routes = getattr(paged, "_ROUTES", None)
+        hosts = getattr(routes, "hosts", None)
+        host_fn = getattr(routes, "host", None)
+        if isinstance(hosts, dict) and callable(host_fn):
+            tail = (out_indices.shape[-1], cache.shape[1])
+            keys = [k for k in hosts if isinstance(k, tuple) and k[2:] == tail]
+            if len(keys) == 1:
+                pkg = host_fn(keys[0])
+    cap = getattr(getattr(pkg, "geometry", None), "MAX_ROWS", None)
+    if isinstance(cap, int) and cap > 0:
+        return cap
+    return 256
 
 
 # ---------------------------------------------------------------------------

@@ -250,21 +250,40 @@ def test_akr_lmhead_setup_and_dispatch_syncs_live_cap(
         akr_lmhead._state.update(saved)
 
 
+class _FakeRoutes:
+    """Minimal stand-in for `amd_kernels.routes.Routes` (`hosts` + `host(key)`)."""
+
+    def __init__(self, table: dict[tuple[int, ...], object]) -> None:
+        self.hosts = dict(table)
+
+    def host(self, key: tuple[int, ...]) -> object | None:
+        return self.hosts.get(key)
+
+
+@pytest.mark.parametrize("wrapper_api", ["routes", "legacy"])
 def test_akr_lmhead_respects_min_of_recv_and_gemm_cap(
-    monkeypatch: pytest.MonkeyPatch,
+    wrapper_api: str,
 ) -> None:
-    fake_lib = SimpleNamespace(
-        _shape_host=lambda key: SimpleNamespace(RECV_ROWS=320),
-        _gemm_host=lambda key: SimpleNamespace(MAX_M=256),
-    )
-    assert akr_lmhead._live_max_rows(fake_lib, 20480, 7168, 8) == 256
+    key = (20480, 7168, 8)
+    sh = SimpleNamespace(RECV_ROWS=320)
+    gh = SimpleNamespace(MAX_M=256)
+    if wrapper_api == "routes":
+        fake_host = SimpleNamespace(
+            _ROUTES=_FakeRoutes({key: sh}),
+            _GEMM_ROUTES=_FakeRoutes({key: gh}),
+        )
+        fake_lib: object = SimpleNamespace(host=fake_host)
+    else:
+        fake_lib = SimpleNamespace(
+            _shape_host=lambda k: sh if k == key else None,
+            _gemm_host=lambda k: gh if k == key else None,
+        )
+    assert akr_lmhead._live_max_rows(fake_lib, *key) == 256
     fake_lib_no_hooks = SimpleNamespace()
     assert (
         akr_lmhead._live_max_rows(
             fake_lib_no_hooks,
-            20480,
-            7168,
-            8,
+            *key,
             "logits_exchange_comm: max_rows 320 (the kernel takes 1..256)",
         )
         == 256
@@ -338,30 +357,73 @@ def test_akr_draft_ar_norm_and_attnres_row_bounds(
         m for m in (152, 160, 256, 260, 320, 321) if m > kernel_cap
     ]
 
+    # Env override VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS lets A/B pin 152 or disable (0)
+    monkeypatch.setenv("VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS", "152")
+    ar_152 = akr_draft.AkrArNorm(_StockNorm(), comm)
+    assert ar_152.cudagraph_warmup_breakpoints() == (152,)
+    fused_rows.clear()
+    stock_ar_rows.clear()
+    for m in (152, 160):
+        ar_152(
+            torch.zeros(m, 8, dtype=torch.bfloat16),
+            torch.zeros(m, 8, dtype=torch.bfloat16),
+        )
+    assert fused_rows == [152]
+    assert stock_ar_rows == [160]
 
+    monkeypatch.setenv("VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS", "0")
+    ar_off = akr_draft.AkrArNorm(_StockNorm(), comm)
+    assert ar_off.cudagraph_warmup_breakpoints() == ()
+    fused_rows.clear()
+    stock_ar_rows.clear()
+    ar_off(
+        torch.zeros(16, 8, dtype=torch.bfloat16),
+        torch.zeros(16, 8, dtype=torch.bfloat16),
+    )
+    assert fused_rows == []
+    assert stock_ar_rows == [16]
+
+
+@pytest.mark.parametrize("wrapper_api", ["routes", "legacy"])
 @pytest.mark.parametrize("kernel_cap", [256, 320])
 def test_akr_draft_ctx_and_mlp_sync_live_kernel_cap(
-    monkeypatch: pytest.MonkeyPatch, kernel_cap: int
+    monkeypatch: pytest.MonkeyPatch, wrapper_api: str, kernel_cap: int
 ) -> None:
     from vllm.v1.worker.gpu.cudagraph_regimes import DispatchBreakpointProvider
 
-    fake_lg = SimpleNamespace(
-        _shape_host=lambda key: SimpleNamespace(
-            MAX_ROWS=kernel_cap, TIERS=((kernel_cap, (16, 4, 16, 4, 2, 2)),)
-        )
+    ctx_host = SimpleNamespace(
+        MAX_ROWS=kernel_cap, TIERS=((kernel_cap, (16, 4, 16, 4, 2, 2)),)
     )
+    mlp_host = SimpleNamespace(MAX_ROWS=kernel_cap)
+    if wrapper_api == "routes":
+        fake_lg: object = SimpleNamespace(
+            _ROUTES=_FakeRoutes({(896, 35840, 8): ctx_host})
+        )
+        fake_dense_host: object = SimpleNamespace(
+            _ROUTES=_FakeRoutes({(7168, 1792): mlp_host})
+        )
+    else:
+        fake_lg = SimpleNamespace(_shape_host=lambda key: ctx_host)
+        fake_dense_host = SimpleNamespace(_shape_host=lambda key: mlp_host)
     monkeypatch.setattr(
         akr_draft, "_gemm", lambda: SimpleNamespace(linear_gather=fake_lg)
     )
     assert akr_draft._ctx_max_rows(896, 35840, 8) == kernel_cap
 
-    fake_dense_host = SimpleNamespace(
-        _shape_host=lambda key: SimpleNamespace(MAX_ROWS=kernel_cap)
-    )
     monkeypatch.setattr(
         akr_draft, "_dense", lambda: SimpleNamespace(host=fake_dense_host)
     )
     assert akr_draft._mlp_max_rows(7168, 1792) == kernel_cap
+
+    # Unknown wrapper structure must fail safe to 256 (never over-allocate 320)
+    monkeypatch.setattr(
+        akr_draft, "_gemm", lambda: SimpleNamespace(linear_gather=SimpleNamespace())
+    )
+    monkeypatch.setattr(
+        akr_draft, "_dense", lambda: SimpleNamespace(host=SimpleNamespace())
+    )
+    assert akr_draft._ctx_max_rows(896, 35840, 8) == 256
+    assert akr_draft._mlp_max_rows(7168, 1792) == 256
 
     stock_mlp = SimpleNamespace(
         down_proj=SimpleNamespace(reduce_results=True, tp_size=8)
@@ -371,9 +433,10 @@ def test_akr_draft_ctx_and_mlp_sync_live_kernel_cap(
     assert wrapped.cudagraph_warmup_breakpoints() == (kernel_cap,)
 
 
+@pytest.mark.parametrize("wrapper_api", ["routes", "legacy"])
 @pytest.mark.parametrize("kernel_cap", [256, 320])
 def test_akr_dsa_caps_and_sparse_fallback(
-    monkeypatch: pytest.MonkeyPatch, kernel_cap: int
+    monkeypatch: pytest.MonkeyPatch, wrapper_api: str, kernel_cap: int
 ) -> None:
     assert akr_dsa.Q_BUFFER_ROWS == 320
     assert akr_dsa.MAX_ROWS_SPARSE == 320
@@ -396,12 +459,15 @@ def test_akr_dsa_caps_and_sparse_fallback(
         combine_seen.append(kw["max_tokens"])
         return SimpleNamespace(max_tokens=kw["max_tokens"])
 
+    combine_pkg = SimpleNamespace(host=SimpleNamespace(MAX_TOKENS=kernel_cap))
+    if wrapper_api == "routes":
+        combine_mod: object = SimpleNamespace(
+            _COMM_ROUTES=_FakeRoutes({(96, 128, 512, 8): combine_pkg})
+        )
+    else:
+        combine_mod = SimpleNamespace(_shape_host=lambda key: combine_pkg)
     fake_mla = SimpleNamespace(
-        combine=SimpleNamespace(
-            _shape_host=lambda key: SimpleNamespace(
-                host=SimpleNamespace(MAX_TOKENS=kernel_cap)
-            )
-        ),
+        combine=combine_mod,
         lse_combine_comm_unsupported_reason=lambda r, g, d, **kw: (
             None
             if kw["max_tokens"] <= kernel_cap
@@ -482,16 +548,21 @@ def test_akr_dsa_caps_and_sparse_fallback(
         akr_dsa._q_buffer = saved_qbuf
 
 
+@pytest.mark.parametrize("wrapper_api", ["routes", "legacy"])
 @pytest.mark.parametrize("kernel_cap", [256, 320])
 def test_akr_dsa_score_topk_preallocate_clamps_to_live_cap(
-    monkeypatch: pytest.MonkeyPatch, kernel_cap: int
+    monkeypatch: pytest.MonkeyPatch, wrapper_api: str, kernel_cap: int
 ) -> None:
     seen_rows: list[int | None] = []
-    fake_paged = SimpleNamespace(
-        _scratch_host=lambda cache, out_indices, need=False: SimpleNamespace(
-            geometry=SimpleNamespace(MAX_ROWS=kernel_cap)
+    paged_pkg = SimpleNamespace(geometry=SimpleNamespace(MAX_ROWS=kernel_cap))
+    if wrapper_api == "routes":
+        fake_paged: object = SimpleNamespace(
+            _ROUTES=_FakeRoutes({(32, 128, 2048, 64): paged_pkg})
         )
-    )
+    else:
+        fake_paged = SimpleNamespace(
+            _scratch_host=lambda cache, out_indices, need=False: paged_pkg
+        )
     fake_ix = SimpleNamespace(
         paged=fake_paged,
         paged_score_topk_preallocate=lambda dev, streams, **kw: seen_rows.append(

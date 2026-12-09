@@ -152,6 +152,22 @@ def _buffers_for(kind: str) -> int:
     return 1 if kind == "draft" else 2
 
 
+def _route_host(
+    mod: Any, key: tuple[int, int, int], routes_attr: str, legacy_attr: str
+) -> Any:
+    routes = getattr(mod, routes_attr, None)
+    host_fn = getattr(routes, "host", None)
+    if callable(host_fn):
+        return host_fn(key)
+    legacy_fn = getattr(mod, legacy_attr, None)
+    if callable(legacy_fn):
+        try:
+            return legacy_fn(key)
+        except KeyError:
+            return None
+    return None
+
+
 def _live_max_rows(
     lib: Any, n_shard: int, k: int, world: int, reason: str | None = None
 ) -> int | None:
@@ -159,21 +175,14 @@ def _live_max_rows(
     caps: list[int] = []
     host_mod = getattr(lib, "host", lib)
     key = (n_shard, k, world)
-    shape_host = getattr(host_mod, "_shape_host", None)
-    if callable(shape_host):
-        sh = shape_host(key)
-        recv_rows = getattr(sh, "RECV_ROWS", None)
-        if isinstance(recv_rows, int) and recv_rows > 0:
-            caps.append(recv_rows)
-    gemm_host = getattr(host_mod, "_gemm_host", None)
-    if callable(gemm_host):
-        try:
-            gh = gemm_host(key)
-        except KeyError:
-            gh = None
-        max_m = getattr(gh, "MAX_M", None)
-        if isinstance(max_m, int) and max_m > 0:
-            caps.append(max_m)
+    sh = _route_host(host_mod, key, "_ROUTES", "_shape_host")
+    recv_rows = getattr(sh, "RECV_ROWS", None)
+    if isinstance(recv_rows, int) and recv_rows > 0:
+        caps.append(recv_rows)
+    gh = _route_host(host_mod, key, "_GEMM_ROUTES", "_gemm_host")
+    max_m = getattr(gh, "MAX_M", None)
+    if isinstance(max_m, int) and max_m > 0:
+        caps.append(max_m)
     if not caps and reason:
         m = _RANGE_HI_RE.search(reason)
         if m:
