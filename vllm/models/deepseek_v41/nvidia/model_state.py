@@ -2742,8 +2742,9 @@ class DeepseekV41ModelState(DefaultModelState):
     def release_inner_cudagraphs(self) -> None:
         for replay_cg in getattr(self, "replay_cudagraphs", ()):
             replay_cg.release_graphs()
-        if getattr(self, "decoder_replay_layers", None) is not None:
-            self.decoder_replay_layers._break_outputs = None
+        decoder_replay_layers = getattr(self, "decoder_replay_layers", None)
+        if decoder_replay_layers is not None:
+            decoder_replay_layers._break_outputs = None
             self._replay_attn_groups = None
         for enc_cg in getattr(self, "boundary_encoder_cudagraphs", ()):
             enc_cg.release_graphs()
