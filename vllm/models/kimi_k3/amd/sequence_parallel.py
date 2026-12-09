@@ -452,16 +452,17 @@ def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
 def _pipelined_bf16_chunks(
     x: torch.Tensor, weight: torch.Tensor, evs: list[torch.cuda.Event], rows: int
 ) -> torch.Tensor:
-    """Wait on each chunk's AG event in order and run `_bf16_mm` (tgemm) per chunk."""
+    """Wait on each chunk's AG event in order and run `torch.mm` per chunk."""
     T = x.shape[0]
     main = torch.cuda.current_stream()
     C = rows // _CHUNKS
     chunks: list[torch.Tensor] = []
+    wt = weight.t()
     for j, ev in enumerate(evs):
         main.wait_event(ev)
         r = slice(min(j * C, T), min((j + 1) * C, T))
         if r.start < r.stop:
-            chunks.append(_bf16_mm(x[r], weight))
+            chunks.append(torch.mm(x[r], wt))
     if not chunks:
         return torch.empty((0, weight.shape[0]), dtype=x.dtype, device=x.device)
     if len(chunks) == 1:
@@ -471,7 +472,7 @@ def _pipelined_bf16_chunks(
 
 def _pipelined_input_proj(linear, evs, rows: int):
     """Forward of the attention's first projection, consuming its all-gathered
-    input chunk by chunk as the chunks land via ROCm tuned GEMM."""
+    input chunk by chunk as the chunks land."""
 
     def forward(x):
         out = _pipelined_bf16_chunks(x, linear.weight, evs, rows)
