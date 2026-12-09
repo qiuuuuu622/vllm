@@ -189,12 +189,13 @@ class DecoderReplayLayers:
             return self._scatter(row_outputs, num_tokens)
         if replay_batch.num_padded is not None:
             padding = replay_batch.num_padded - replay_batch.rows.numel()
-            row_inputs = [
-                None
-                if t is None
-                else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
-                for t in row_inputs
-            ]
+            if padding > 0:
+                row_inputs = [
+                    None
+                    if t is None
+                    else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
+                    for t in row_inputs
+                ]
         with override_forward_context(replay_batch.forward_context):
             row_outputs = self.run_layers(*row_inputs)
         return self._scatter(row_outputs, num_tokens)

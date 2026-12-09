@@ -138,6 +138,8 @@ class InputBatch:
     # Row of this batch's first request in the step's batch. Nonzero only for
     # a DBO microbatch after the first.
     req_offset: int = 0
+    # Tokens of a DBO microbatch's first request that earlier microbatches ran.
+    first_req_tokens_before: int = 0
     # Tokens of a DBO microbatch's last request that later microbatches run.
     last_req_tokens_after: int = 0
 

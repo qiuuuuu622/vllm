@@ -393,7 +393,20 @@ def _slice_input_batch(
     prefill_len_np = input_batch.prefill_len_np[req_start:req_stop]
     is_prefilling_np = input_batch.is_prefilling_np[req_start:req_stop]
     has_prefill = input_batch.has_prefill
-    tokens_before = max(0, tok_start - int(input_batch.query_start_loc_np[req_start]))
+    first_req_len = (
+        int(input_batch.query_start_loc_np[req_start + 1])
+        - int(input_batch.query_start_loc_np[req_start])
+        if num_reqs
+        else 0
+    )
+    tokens_before = (
+        min(
+            max(0, tok_start - int(input_batch.query_start_loc_np[req_start])),
+            first_req_len,
+        )
+        if num_reqs
+        else 0
+    )
     if tokens_before and num_reqs:
         num_computed_tokens_np = num_computed_tokens_np.copy()
         num_computed_tokens_np[0] += tokens_before
@@ -466,6 +479,7 @@ def _slice_input_batch(
             num_scheduled_tokens,
         ),
         req_offset=input_batch.req_offset + req_start,
+        first_req_tokens_before=tokens_before,
         last_req_tokens_after=tokens_truncated if num_reqs else 0,
     )
 

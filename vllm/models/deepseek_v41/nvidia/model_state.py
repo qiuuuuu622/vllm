@@ -76,7 +76,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
-from vllm.v1.worker.ubatch_utils import get_num_ubatches
+from vllm.v1.worker.ubatch_utils import UBatchSlice, get_num_ubatches
 from vllm.v1.worker.utils import (
     AttentionGroup,
     get_uniform_decode_token_count,
@@ -202,6 +202,79 @@ def _gather_replay_batch_kernel(
                 tl.load(slot_mappings_ptr + g * slot_mappings_stride + row, mask=mask),
                 mask=mask,
             )
+
+
+def _compute_replay_trim_plan(
+    *,
+    query_lens: np.ndarray,
+    seq_lens: np.ndarray,
+    prefilling: np.ndarray,
+    keeps_rows: np.ndarray,
+    prefill_len: np.ndarray,
+    computed: np.ndarray,
+    window: int,
+    skip_tail_min_remaining: int | None,
+    first_req_tokens_before: int = 0,
+    last_req_tokens_after: int = 0,
+    is_capture: bool = False,
+    force_replay_batch: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, bool]:
+    """Compute per-request replay trim plan for a step or DBO microbatch.
+
+    Reconstructs the step-level query/sequence length for any request split
+    across microbatches (`first_req_tokens_before` / `last_req_tokens_after`)
+    so earlier and later microbatches derive the exact same `kv_floor`.
+    Prefix-only microbatches keep 0 rows for trimmed requests (skipping L20..39
+    via a 1-token padded dummy batch), while microbatches overlapping the
+    trailing window keep the exact slice `[kv_floor, seq_len)` with consistent
+    `kv_start` clamping.
+    """
+    num_reqs = query_lens.shape[0]
+    step_query_lens = query_lens.copy()
+    step_seq_lens = seq_lens.copy()
+    if num_reqs > 0:
+        if first_req_tokens_before > 0:
+            step_query_lens[0] += first_req_tokens_before
+        if last_req_tokens_after > 0:
+            step_query_lens[-1] += last_req_tokens_after
+            step_seq_lens[-1] += last_req_tokens_after
+
+    # A trimmed request holds no replay-layer window KV below its kept rows.
+    # A prefill keeps only rows in its prompt's tail, at least its last.
+    kv_floor = np.where(
+        ~keeps_rows & (step_query_lens > window),
+        step_seq_lens - window,
+        0,
+    )
+    if skip_tail_min_remaining is not None:
+        tail_start = prefill_len - skip_tail_min_remaining
+        kv_floor = np.where(
+            prefilling & ~keeps_rows,
+            np.minimum(
+                np.maximum(kv_floor, tail_start),
+                np.maximum(step_seq_lens - 1, 0),
+            ),
+            kv_floor,
+        )
+    kept_lens = np.where(
+        keeps_rows,
+        query_lens,
+        np.clip(seq_lens - kv_floor, 0, query_lens),
+    )
+    floored = kv_floor > np.maximum(computed - window + 1, 0)
+    # Idle DP batches have stale request slots and no context; keep one row
+    # when available (otherwise a 1-token padded dummy replay batch is built).
+    is_dummy = num_reqs == 0 or (
+        not prefilling.any() and bool((step_seq_lens == step_query_lens).all())
+    )
+    if is_dummy and not is_capture:
+        kept_lens = np.zeros_like(kept_lens)
+        if num_reqs > 0 and query_lens[0] > 0:
+            kept_lens[0] = 1
+    needs_replay_batch = force_replay_batch or bool(
+        ((kept_lens < query_lens) | floored)[prefilling].any()
+    )
+    return kept_lens, kv_floor, floored, is_dummy, needs_replay_batch
 
 
 @dataclass
@@ -728,6 +801,7 @@ class DeepseekV41ModelState(DefaultModelState):
             self._keeps_rows_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
             # Requests whose earlier prefill chunk actually skipped replay rows.
             self._trimmed_replay_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
+            self._step_replay_max_tokens: list[int] = [0] * num_ubatches
             self._replay_batch_buffers = [
                 _ReplayBatchBuffers.allocate(
                     max_local_reqs, self.max_num_tokens, device
@@ -2337,6 +2411,9 @@ class DeepseekV41ModelState(DefaultModelState):
             and layers.graph_uses_replay_batch(input_batch.num_tokens_after_padding)
         )
         if cudagraph_mode != CUDAGraphMode.NONE and not force_replay_batch:
+            self._sync_replay_ubatch_slices(
+                ubatch_idx, input_batch.num_tokens_after_padding
+            )
             return
         cudagraphs = (
             self.replay_cudagraphs[ubatch_idx] if self.replay_cudagraphs else None
@@ -2350,6 +2427,7 @@ class DeepseekV41ModelState(DefaultModelState):
         keeps_rows = self._keeps_rows_np[idx_mapping_np]
         pcp = input_batch.pcp
         num_padded: int | None = None
+        is_dummy = False
         if pcp is not None:
             # Every trimmed request spans all ranks, so each rank can derive
             # the same global kept count from its local request segments.
@@ -2369,48 +2447,39 @@ class DeepseekV41ModelState(DefaultModelState):
                 force_replay_batch or num_padded < input_batch.num_tokens_after_padding
             )
         else:
-            # A trimmed request holds no replay-layer window KV below its kept rows.
-            # A prefill keeps only rows in its prompt's tail, at least its last.
-            kv_floor = np.where(
-                ~keeps_rows & (query_lens > layers.window),
-                seq_lens - layers.window,
-                0,
-            )
-            if self._skip_tail_min_remaining is not None:
-                tail_start = (
-                    input_batch.prefill_len_np[:num_reqs]
-                    - self._skip_tail_min_remaining
+            kept_lens, kv_floor, _, is_dummy, needs_replay_batch = (
+                _compute_replay_trim_plan(
+                    query_lens=query_lens,
+                    seq_lens=seq_lens,
+                    prefilling=prefilling,
+                    keeps_rows=keeps_rows,
+                    prefill_len=input_batch.prefill_len_np[:num_reqs],
+                    computed=input_batch.num_computed_prefill_tokens_np[:num_reqs],
+                    window=layers.window,
+                    skip_tail_min_remaining=self._skip_tail_min_remaining,
+                    first_req_tokens_before=input_batch.first_req_tokens_before,
+                    last_req_tokens_after=input_batch.last_req_tokens_after,
+                    is_capture=capture_desc is not None,
+                    force_replay_batch=force_replay_batch,
                 )
-                kv_floor = np.where(
-                    prefilling & ~keeps_rows,
-                    np.minimum(np.maximum(kv_floor, tail_start), seq_lens - 1),
-                    kv_floor,
-                )
-            kept_lens = np.where(
-                keeps_rows, query_lens, np.minimum(seq_lens - kv_floor, query_lens)
-            )
-            computed = input_batch.num_computed_prefill_tokens_np[:num_reqs]
-            floored = kv_floor > np.maximum(computed - layers.window + 1, 0)
-            # Idle DP batches have stale request slots and no context; keep one row.
-            is_dummy = not prefilling.any() and bool((seq_lens == query_lens).all())
-            if is_dummy and capture_desc is None:
-                kept_lens = np.zeros_like(kept_lens)
-                kept_lens[0] = 1
-            needs_replay_batch = force_replay_batch or bool(
-                ((kept_lens < query_lens) | floored)[prefilling].any()
             )
             if cudagraphs is not None and not is_dummy:
                 # A real batch that trims nothing still runs the layers in a graph.
                 needs_replay_batch |= int(kept_lens.sum()) <= cudagraphs.max_num_tokens
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
-            num_padded = num_tokens
+            # A prefix-only or padding-only microbatch keeps 0 real rows; run 1
+            # padded dummy token so EP/DP/DBO collectives stay in lockstep.
+            num_padded = max(num_tokens, 1)
         dp_tokens = None
         if self.vllm_config.parallel_config.data_parallel_size > 1:
             needs_replay_batch, dp_tokens = self._agree_across_dp(
                 needs_replay_batch, num_padded
             )
         if not needs_replay_batch:
+            self._sync_replay_ubatch_slices(
+                ubatch_idx, input_batch.num_tokens_after_padding
+            )
             return
         if capture_desc is None:
             trimmed_replay = getattr(self, "_trimmed_replay_np", None)
@@ -2425,12 +2494,15 @@ class DeepseekV41ModelState(DefaultModelState):
 
         run_graph = None
         cg_mode = CUDAGraphMode.NONE
+        dp_max_tokens = num_padded if dp_tokens is None else int(dp_tokens.max())
         if cudagraphs is not None:
             # Every rank runs the graph that fits the largest rank's batch.
-            dp_max_tokens = num_padded if dp_tokens is None else int(dp_tokens.max())
-            desc = capture_desc or cudagraphs.dispatch(num_reqs, dp_max_tokens, None, 0)
+            desc = capture_desc or cudagraphs.dispatch(
+                max(num_reqs, 1), dp_max_tokens, None, 0
+            )
             if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                 num_padded, cg_mode = desc.num_tokens, desc.cg_mode
+                dp_max_tokens = num_padded
                 run_graph = cudagraphs.run
                 if dp_tokens is not None:
                     dp_tokens.fill_(num_padded)
@@ -2440,28 +2512,57 @@ class DeepseekV41ModelState(DefaultModelState):
                 self.vllm_config.parallel_config, num_padded, dp_tokens
             )
         buffers = self._replay_batch_buffers[ubatch_idx]
-        kept_batch, kept_slot_mappings = self._kept_input_batch(
-            input_batch,
-            slot_mappings,
-            replay_start,
-            kept_lens,
-            kv_floor.astype(np.int32),
-            num_padded,
-            buffers,
-        )
+        if pcp is None and num_tokens == 0:
+            (
+                kept_batch,
+                kept_slot_mappings,
+                replay_block_tables,
+                kv_start_arg,
+                replay_start_arg,
+            ) = self._empty_replay_input_batch(
+                input_batch,
+                block_tables,
+                replay_start,
+                num_padded,
+                buffers,
+            )
+        else:
+            kept_batch, kept_slot_mappings = self._kept_input_batch(
+                input_batch,
+                slot_mappings,
+                replay_start,
+                kept_lens,
+                kv_floor.astype(np.int32),
+                num_padded,
+                buffers,
+            )
+            replay_block_tables = block_tables
+            kv_start_arg = buffers.kv_start[:num_reqs]
+            replay_start_arg = replay_start
+            if pcp is None and not bool((kept_lens > 0).all()):
+                (
+                    kept_batch,
+                    replay_block_tables,
+                    kv_start_arg,
+                    replay_start_arg,
+                ) = self._filter_active_replay_reqs(
+                    kept_batch,
+                    block_tables,
+                    buffers,
+                    replay_start,
+                    kept_lens,
+                )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
         attn_metadata = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
-            block_tables,
+            replay_block_tables,
             kept_slot_mappings,
             replay_groups,
             kv_cache_config,
             ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=ReplayAttnMetadata(
-                buffers.kv_start[:num_reqs]
-            ),
+            model_specific_attn_metadata=ReplayAttnMetadata(kv_start_arg),
         )
         # The first replay layer wrote every row's window KV: its window starts
         # are the batch's.
@@ -2469,18 +2570,19 @@ class DeepseekV41ModelState(DefaultModelState):
         attn_metadata[first_swa] = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
-            block_tables,
+            replay_block_tables,
             kept_slot_mappings,
             first_swa_groups,
             kv_cache_config,
             ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
+            model_specific_attn_metadata=ReplayAttnMetadata(replay_start_arg),
         )[first_swa]
         if self.pcp_size > 1:
             is_padding = kept_batch.is_padding
         else:
-            # Dummy batches and graph-padding rows are padding, as in the outer
-            # batch. Filled in place: replay graphs read the captured buffer.
+            # Dummy batches, empty-kept microbatches, and graph-padding rows are
+            # padding, as in the outer batch. Filled in place: replay graphs
+            # read the captured buffer.
             num_real = 0 if is_dummy else num_tokens
             is_padding = buffers.is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
@@ -2519,11 +2621,12 @@ class DeepseekV41ModelState(DefaultModelState):
                 ),
             ),
             run_graph,
-            num_padded if self.pcp_size > 1 else None,
+            num_padded if (self.pcp_size > 1 or num_tokens == 0) else None,
             shard_row_sizes=shard_row_sizes,
             shard_size=shard_size,
         )
         layers.set_replay_batch(replay_batch, ubatch_idx)
+        self._sync_replay_ubatch_slices(ubatch_idx, dp_max_tokens)
 
     def has_inner_cudagraphs(self) -> bool:
         return bool(
@@ -2814,6 +2917,149 @@ class DeepseekV41ModelState(DefaultModelState):
             fast_prefill=None,
         )
         return kept_batch, kept_slot_mappings
+
+    def _empty_replay_input_batch(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        replay_start: torch.Tensor,
+        num_padded: int,
+        buffers: _ReplayBatchBuffers,
+    ) -> tuple[
+        InputBatch,
+        torch.Tensor,
+        tuple[torch.Tensor, ...],
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Build a 1-token padded dummy replay batch when all rows in this
+        microbatch were trimmed (or the microbatch is padding-only)."""
+        assert buffers.slot_mappings is not None
+        kept_slot_mappings = buffers.slot_mappings[:, :num_padded]
+        kept_slot_mappings.fill_(PAD_SLOT_ID)
+        qsl = buffers.query_start_loc[:2]
+        qsl[0] = 0
+        qsl[1] = 1
+        positions = buffers.positions[:num_padded]
+        positions.zero_()
+        kv_start = buffers.kv_start[:1]
+        kv_start.zero_()
+        dummy_replay_start = replay_start.new_zeros(1)
+        dummy_bt = tuple(t.new_zeros((1, t.shape[1])) for t in block_tables)
+        is_padding = buffers.is_padding[:num_padded]
+        is_padding.fill_(True)
+        kept_batch = replace(
+            input_batch,
+            req_ids=input_batch.req_ids[:1] or ["replay_dummy"],
+            num_reqs=1,
+            num_reqs_after_padding=1,
+            idx_mapping=input_batch.idx_mapping.new_zeros(1),
+            idx_mapping_np=np.zeros(1, dtype=input_batch.idx_mapping_np.dtype),
+            num_scheduled_tokens=np.ones(1, dtype=np.int32),
+            num_tokens=1,
+            num_tokens_after_padding=num_padded,
+            query_start_loc=qsl,
+            query_start_loc_np=np.array([0, 1], dtype=np.int32),
+            seq_lens=input_batch.seq_lens.new_ones(1),
+            seq_lens_cpu_upper_bound=torch.ones(1, dtype=torch.int32),
+            is_prefilling_np=np.zeros(1, dtype=np.bool_),
+            has_prefill=False,
+            max_query_len=1,
+            positions=positions,
+            is_padding=is_padding,
+            prompt_lens=(
+                None
+                if input_batch.prompt_lens is None
+                else input_batch.prompt_lens.new_ones(1)
+            ),
+            fast_prefill=None,
+        )
+        return (
+            kept_batch,
+            kept_slot_mappings,
+            dummy_bt,
+            kv_start,
+            dummy_replay_start,
+        )
+
+    def _filter_active_replay_reqs(
+        self,
+        kept_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        buffers: _ReplayBatchBuffers,
+        replay_start: torch.Tensor,
+        kept_lens: np.ndarray,
+    ) -> tuple[InputBatch, tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor]:
+        """Drop 0-kept-len requests (e.g. a trailing straddling prefill trimmed
+        to 0 rows in u0) so attention builders never see empty queries."""
+        active = np.flatnonzero(kept_lens > 0)
+        k = int(active.size)
+        kept_qsl_np = np.zeros(k + 1, dtype=np.int32)
+        np.cumsum(kept_lens[active], out=kept_qsl_np[1:])
+        is_contiguous_prefix = bool(active[-1] == k - 1)
+        if is_contiguous_prefix:
+            kept_qsl = buffers.query_start_loc[: k + 1]
+            kv_start = buffers.kv_start[:k]
+            replay_start_arg = replay_start[:k]
+            replay_bt = tuple(t[:k] for t in block_tables)
+            seq_lens_t = kept_batch.seq_lens[:k]
+            idx_map_t = kept_batch.idx_mapping[:k]
+            prompt_lens_t = (
+                None if kept_batch.prompt_lens is None else kept_batch.prompt_lens[:k]
+            )
+        else:
+            active_t = torch.from_numpy(active).to(
+                device=self.device, dtype=torch.int64
+            )
+            kept_qsl = buffers.query_start_loc[: k + 1]
+            kept_qsl.copy_(torch.from_numpy(kept_qsl_np))
+            kv_start = buffers.kv_start.index_select(0, active_t)
+            replay_start_arg = replay_start.index_select(0, active_t)
+            replay_bt = tuple(t.index_select(0, active_t) for t in block_tables)
+            seq_lens_t = kept_batch.seq_lens.index_select(0, active_t)
+            idx_map_t = kept_batch.idx_mapping.index_select(0, active_t)
+            prompt_lens_t = (
+                None
+                if kept_batch.prompt_lens is None
+                else kept_batch.prompt_lens.index_select(0, active_t)
+            )
+        active_prefilling = kept_batch.is_prefilling_np[active]
+        filtered_batch = replace(
+            kept_batch,
+            req_ids=[kept_batch.req_ids[int(i)] for i in active],
+            num_reqs=k,
+            num_reqs_after_padding=k,
+            idx_mapping=idx_map_t,
+            idx_mapping_np=kept_batch.idx_mapping_np[active],
+            num_scheduled_tokens=kept_lens[active].astype(np.int32),
+            query_start_loc=kept_qsl,
+            query_start_loc_np=kept_qsl_np,
+            seq_lens=seq_lens_t,
+            seq_lens_cpu_upper_bound=kept_batch.seq_lens_cpu_upper_bound[active],
+            is_prefilling_np=active_prefilling,
+            has_prefill=bool(active_prefilling.any()),
+            prompt_lens=prompt_lens_t,
+        )
+        return filtered_batch, replay_bt, kv_start, replay_start_arg
+
+    def _sync_replay_ubatch_slices(self, ubatch_idx: int, dp_max_tokens: int) -> None:
+        """Expose per-microbatch DP-max replay sizes on every active
+        `ReplayBatch.forward_context.ubatch_slices` so chunked RDMA collectives
+        stay in DBO yield lockstep across microbatches."""
+        step_sizes = getattr(self, "_step_replay_max_tokens", None)
+        if not step_sizes or ubatch_idx >= len(step_sizes):
+            return
+        step_sizes[ubatch_idx] = dp_max_tokens
+        if len(step_sizes) <= 1 or ubatch_idx != len(step_sizes) - 1:
+            return
+        layers = self.decoder_replay_layers
+        if layers is None:
+            return
+        slices = [UBatchSlice(slice(0, 0), slice(0, n)) for n in step_sizes]
+        for idx in range(len(step_sizes)):
+            rb = layers.get_replay_batch(idx)
+            if rb is not None:
+                rb.forward_context.ubatch_slices = slices
 
     def _agree_across_dp(
         self, needs_replay_batch: bool, num_tokens: int
