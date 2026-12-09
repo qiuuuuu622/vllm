@@ -24,6 +24,7 @@ use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, Zmq
 
 use crate::metrics::SchedulerStatsRecorder;
 use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
+use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
@@ -2655,20 +2656,26 @@ async fn client_offloads_long_prompt_xxhash_cbor_block_hashes() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
-    let ready_response = EngineCoreReadyResponse {
-        prefix_hash_config: Some(PrefixHashConfig {
-            hash_algo: "xxhash_cbor".to_string(),
-            hash_block_size: 16,
-            none_hash: BlockHash(hex::decode("a4e364baa0791a6f63bbf917db9b700d").unwrap()),
-            num_lookahead_tokens: 0,
-        }),
-        ..default_ready_response()
+    let prefix_hash_config = PrefixHashConfig {
+        hash_algo: "xxhash_cbor".to_string(),
+        hash_block_size: 16,
+        none_hash: BlockHash(hex::decode("a4e364baa0791a6f63bbf917db9b700d").unwrap()),
+        num_lookahead_tokens: 0,
     };
     let long_tokens: Vec<u32> = (0..8208u32).map(|i| (i * 131 + 7) % 151_936).collect();
     let request = EngineCoreRequest {
         prompt_token_ids: Some(long_tokens.into()),
         block_hashes: None,
         ..sample_request()
+    };
+    // What the hasher computes, which its own tests check against the engine.
+    let expected_hashes = PromptBlockHasher::new(&prefix_hash_config)
+        .unwrap()
+        .hash_request(&request)
+        .unwrap();
+    let ready_response = EngineCoreReadyResponse {
+        prefix_hash_config: Some(prefix_hash_config),
+        ..default_ready_response()
     };
 
     let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
@@ -2681,14 +2688,7 @@ async fn client_offloads_long_prompt_xxhash_cbor_block_hashes() {
                 let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
                 let hashes = request.block_hashes.expect("long prompt block hashes");
                 assert_eq!(hashes.len(), 513);
-                assert_eq!(
-                    hex::encode(&hashes[0].0),
-                    "77976c97938ff95d7032d0f74707c396"
-                );
-                assert_eq!(
-                    hex::encode(&hashes[512].0),
-                    "823a5e59ff29e97e1e6e221a807af4f1"
-                );
+                assert_eq!(hashes, expected_hashes);
 
                 send_outputs(
                     push,
