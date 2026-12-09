@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import math
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -23,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     BatchedHummingGroupedExperts,
+    _disable_pdl_in_tuning_config,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     FlashInferRdmaPrepareAndFinalize,
@@ -1581,3 +1583,278 @@ def test_expert_pipeline_forbids_silent_monolithic_fallback():
         )
     # No dispatch should have occurred on half-expert buf0 in any rejected path.
     assert len(buf0.dispatch_calls) == 0
+
+
+def test_batched_humming_expert_slice_disables_pdl_to_prevent_tensor_map_race():
+    """Sliced BatchedHummingGroupedExperts calls must force `use_pdl=False` in
+    both the Humming tuning config JSON and forward/input kwargs so back-to-back
+    GROUPED_MASKED launches (Wave 0 w2 -> Wave 1 w13) cannot race on the
+    transient `tensor_map_buffer` before `griddepcontrol.wait()`. Monolithic
+    `apply()` must keep its heuristic `use_pdl=True` untouched."""
+    src_cfg: list[list[Any]] = [
+        [0, 160, {"block_shape": [16, 256, 64], "use_pdl": True}],
+        [160, 1 << 30, {"block_shape": [32, 256, 64], "use_pdl": True}],
+    ]
+    disabled = _disable_pdl_in_tuning_config(src_cfg)
+    assert all(cfg["use_pdl"] is False for _, _, cfg in disabled)
+    # Must not mutate cached heuristic interval dicts in place.
+    assert all(cfg["use_pdl"] is True for _, _, cfg in src_cfg)
+
+    local_e = 6
+    half_e = local_e // 2
+    max_tok = 4
+    num_disp = 2
+    hidden = 64
+    inter = 32
+
+    @dataclass(frozen=True)
+    class _FakeDType:
+        num_bits: int
+        is_floating_point_type: bool = True
+
+    @dataclass
+    class _FakeInputQuantMode:
+        should_quantize: bool = False
+        has_group_scale: bool = False
+        has_secondary_scale: bool = False
+
+    @dataclass
+    class _FakeLayerConfig:
+        num_experts: int
+        shape_n: int
+        shape_k: int
+        pad_shape_n: int
+        pad_shape_k: int
+        a_dtype: _FakeDType
+        b_dtype: _FakeDType
+        c_dtype: _FakeDType
+        as_dtype: _FakeDType
+        input_quant_mode: _FakeInputQuantMode
+        input_scale_group_size: int = 0
+
+    bf16_dt = _FakeDType(num_bits=16)
+    fp4_dt = _FakeDType(num_bits=4)
+    qmode = _FakeInputQuantMode()
+    w1_cfg = _FakeLayerConfig(
+        num_experts=local_e,
+        shape_n=2 * inter,
+        shape_k=hidden,
+        pad_shape_n=0,
+        pad_shape_k=0,
+        a_dtype=bf16_dt,
+        b_dtype=fp4_dt,
+        c_dtype=bf16_dt,
+        as_dtype=bf16_dt,
+        input_quant_mode=qmode,
+    )
+    w2_cfg = _FakeLayerConfig(
+        num_experts=local_e,
+        shape_n=hidden,
+        shape_k=inter,
+        pad_shape_n=0,
+        pad_shape_k=0,
+        a_dtype=bf16_dt,
+        b_dtype=fp4_dt,
+        c_dtype=bf16_dt,
+        as_dtype=bf16_dt,
+        input_quant_mode=qmode,
+    )
+
+    qcfg = make_humming_moe_quant_config(
+        quant_dtype=None,
+        weight_dtype=torch.uint8,
+        w1_scale=torch.ones((local_e, 2 * inter), dtype=torch.float32),
+        w2_scale=torch.ones((local_e, hidden), dtype=torch.float32),
+        humming_configs={"w13": w1_cfg, "w2": w2_cfg},  # type: ignore[dict-item]
+    )
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        ep_size=2,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=local_e * 2,
+        experts_per_token=2,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=local_e,
+        num_logical_experts=local_e * 2,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=max_tok,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    fake_dtypes = mock.MagicMock()
+    fake_dtypes.bfloat16 = bf16_dt
+    fake_gemm_type = mock.MagicMock()
+    fake_gemm_type.value = "grouped_masked"
+    fake_gemm_enum = mock.MagicMock()
+    fake_gemm_enum.INDEXED = object()
+    fake_gemm_enum.GROUPED_MASKED = fake_gemm_type
+
+    heuristic_intervals: list[list[Any]] = [
+        [0, 160, {"block_shape": [16, 64, 64], "use_pdl": True}],
+        [160, 1 << 30, {"block_shape": [32, 64, 64], "use_pdl": True}],
+    ]
+    recorded_forwards: list[dict[str, Any]] = []
+
+    def _fake_humming_forward(cfg: Any, **kwargs: Any) -> torch.Tensor:
+        recorded_forwards.append(dict(cfg=cfg, **kwargs))
+        return kwargs["outputs"]
+
+    fake_hm = mock.MagicMock()
+    fake_hm.dtypes = fake_dtypes
+    fake_hm.GemmType = fake_gemm_enum
+    fake_hm.humming_forward = _fake_humming_forward
+    fake_hm.get_heuristics_config = mock.MagicMock(return_value=heuristic_intervals)
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe._hm",
+            fake_hm,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "create_humming_locks",
+            return_value=torch.zeros(8, dtype=torch.int32),
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "BatchedHummingGroupedExperts.humming_gemm_type",
+            return_value=fake_gemm_type,
+        ),
+        mock.patch.dict("sys.modules", {"vllm.utils.humming": fake_hm}),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+    ):
+        experts = BatchedHummingGroupedExperts(
+            moe_config=moe_cfg,
+            quant_config=qcfg,
+            max_num_tokens=max_tok,
+            num_dispatchers=num_disp,
+        )
+
+    w1 = torch.zeros((local_e, 2 * inter, hidden), dtype=torch.uint8)
+    w2 = torch.zeros((local_e, hidden, inter), dtype=torch.uint8)
+    topk_ids = torch.zeros((max_tok, 2), dtype=torch.int32)
+    topk_weights = torch.ones((max_tok, 2), dtype=torch.float32)
+
+    ws1_full, ws2_full, out_full = experts._workspace_shapes(
+        max_tok, 2, MoEActivation.SILU
+    )
+    ws1_half, ws2_half, out_half = experts.workspace_shapes_for_expert_slice(
+        max_tok, 2, MoEActivation.SILU, half_e
+    )
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe._hm",
+            fake_hm,
+        ),
+        mock.patch.dict("sys.modules", {"vllm.utils.humming": fake_hm}),
+        mock.patch(
+            "vllm.model_executor.layers.quantization.utils.humming."
+            "masked_activation.masked_activation_params",
+            return_value="silu",
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.quantization.utils.humming."
+            "masked_activation.masked_gated_activation",
+            side_effect=lambda inp, out, counts, params: out,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "get_forward_context",
+            return_value=mock.MagicMock(dp_metadata=None),
+        ),
+    ):
+        # Monolithic apply() retains heuristic use_pdl=True.
+        experts.apply(
+            output=torch.empty(out_full, dtype=torch.bfloat16),
+            hidden_states=torch.zeros(out_full, dtype=torch.bfloat16),
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=local_e * 2,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(ws1_full, dtype=torch.bfloat16),
+            workspace2=torch.empty(ws2_full, dtype=torch.bfloat16),
+            expert_tokens_meta=mk.ExpertTokensMetadata(
+                expert_num_tokens=torch.ones((local_e,), dtype=torch.int32),
+                expert_num_tokens_cpu=None,
+            ),
+            apply_router_weight_on_input=False,
+        )
+        # Sliced Wave 0 & Wave 1 must both disable PDL on w13 and w2.
+        for start, end in ((0, half_e), (half_e, local_e)):
+            experts.apply_expert_slice(
+                output=torch.empty(out_half, dtype=torch.bfloat16),
+                hidden_states=torch.zeros(out_half, dtype=torch.bfloat16),
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=MoEActivation.SILU,
+                global_num_experts=local_e * 2,
+                expert_map=None,
+                a1q_scale=None,
+                a2_scale=None,
+                workspace13=torch.empty(ws1_half, dtype=torch.bfloat16),
+                workspace2=torch.empty(ws2_half, dtype=torch.bfloat16),
+                expert_tokens_meta=mk.ExpertTokensMetadata(
+                    expert_num_tokens=torch.ones((half_e,), dtype=torch.int32),
+                    expert_num_tokens_cpu=None,
+                ),
+                apply_router_weight_on_input=False,
+                expert_start=start,
+                expert_end=end,
+            )
+
+    assert len(recorded_forwards) == 6
+    mono_calls = recorded_forwards[:2]
+    sliced_calls = recorded_forwards[2:]
+    for call in mono_calls:
+        parsed = json.loads(call["tuning_config"])
+        assert all(cfg["use_pdl"] is True for _, _, cfg in parsed)
+        assert call["use_pdl"] is None
+    for call in sliced_calls:
+        parsed = json.loads(call["tuning_config"])
+        assert all(cfg["use_pdl"] is False for _, _, cfg in parsed)
+        assert call["use_pdl"] is False
+    # Fallback path when has_humming() is False must also disable PDL.
+    with mock.patch(
+        "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe.has_humming",
+        return_value=False,
+    ):
+        experts._sliced_tuning_config_strs.clear()
+        fallback_parsed = json.loads(
+            experts._get_tuning_config_str("w13", half_e, disable_pdl=True)
+        )
+        assert all(cfg["use_pdl"] is False for _, _, cfg in fallback_parsed)
+    # Original heuristic table must remain unmutated.
+    assert all(cfg["use_pdl"] is True for _, _, cfg in heuristic_intervals)

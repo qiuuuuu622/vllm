@@ -533,6 +533,25 @@ def _slice_expert_tensor(
     return tensor[start:end]
 
 
+def _disable_pdl_in_tuning_config(
+    tuning_config: list[list[Any]],
+) -> list[list[Any]]:
+    """Return a copy of a Humming tuning interval table with `use_pdl=False`.
+
+    Humming's non-UMMA (`humming_ws.cuh` / `humming.cuh`) GROUPED_MASKED
+    kernels update `tensor_map_buffer[blockIdx.x]` inside `epilogue.seek()`
+    before `griddepcontrol.wait()`, while `launcher.cpp` allocates
+    `tensor_map_buffer` as a transient per-launch tensor. Back-to-back PDL
+    launches (e.g. Wave 0 `w2` -> Wave 1 `w13` in the 2-wave RDMA pipeline)
+    reuse the same CUDA Graph pool address and overwrite the live 128-byte
+    `CUtensorMap` mid-TMA store (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+    """
+    return [
+        [lo, hi, {**cfg, "use_pdl": False}] if isinstance(cfg, dict) else [lo, hi, cfg]
+        for lo, hi, cfg in tuning_config
+    ]
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     quant_config: "HummingMoEQuantConfig"
     # The alignment of the next call's top-k ids from a fused routing kernel
@@ -598,7 +617,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
         self._sliced_humming_configs: dict[tuple[str, int], Any] = {}
-        self._sliced_tuning_config_strs: dict[tuple[str, int], str] = {}
+        self._sliced_tuning_config_strs: dict[tuple[str, int, bool], str] = {}
         self.init_humming_moe()
 
         if self.is_batched():
@@ -742,25 +761,39 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         return cfg
 
     def _get_tuning_config_str(
-        self, sublayer_name: str, num_experts: int | None = None
+        self,
+        sublayer_name: str,
+        num_experts: int | None = None,
+        *,
+        disable_pdl: bool = False,
     ) -> str:
         default_str = (
             self.w13_tuning_config_str
             if sublayer_name == "w13"
             else self.w2_tuning_config_str
         )
-        if num_experts is None or num_experts == self.num_experts:
+        if not disable_pdl and (num_experts is None or num_experts == self.num_experts):
             return default_str
-        key = (sublayer_name, num_experts)
+        effective_experts = self.num_experts if num_experts is None else num_experts
+        key = (sublayer_name, effective_experts, disable_pdl)
         cached = self._sliced_tuning_config_strs.get(key)
         if cached is not None:
             return cached
-        if not has_humming():
-            self._sliced_tuning_config_strs[key] = default_str
-            return default_str
+        if effective_experts == self.num_experts or not has_humming():
+            base_cfg = (
+                self.w13_tuning_config
+                if sublayer_name == "w13"
+                else self.w2_tuning_config
+            )
+            if disable_pdl and isinstance(base_cfg, list):
+                tuning_str = json.dumps(_disable_pdl_in_tuning_config(base_cfg))
+            else:
+                tuning_str = default_str
+            self._sliced_tuning_config_strs[key] = tuning_str
+            return tuning_str
         from vllm.utils.humming import get_heuristics_config
 
-        cfg = self._get_humming_config(sublayer_name, num_experts)
+        cfg = self._get_humming_config(sublayer_name, effective_experts)
         gemm_type = self.humming_gemm_type()
         use_f16_accum = envs.VLLM_HUMMING_USE_F16_ACCUM
         use_batch_invariant = envs.VLLM_BATCH_INVARIANT
@@ -782,6 +815,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=use_batch_invariant,
             l2_cache_size=l2_cache_size,
         )
+        if disable_pdl:
+            tuning_cfg = _disable_pdl_in_tuning_config(tuning_cfg)
         tuning_str = json.dumps(tuning_cfg)
         self._sliced_tuning_config_strs[key] = tuning_str
         return tuning_str
@@ -893,7 +928,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 expert_tokens=expert_tokens if layout == "grouped_mask" else None,
                 scatter_idx=scatter_idx,
                 num_valid_tokens=num_valid_tokens,
-                use_pdl=self.use_pdl,
+                use_pdl=False if expert_slice is not None else self.use_pdl,
                 **activation_kwargs,
             )
         input_scale = group_scales_out if mode.has_group_scale else token_scales
@@ -912,7 +947,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         **kwargs: Any,
     ) -> torch.Tensor:
         index = 1 if sublayer_name == "w13" else 2
-        kwargs.setdefault("use_pdl", self.use_pdl)
+        kwargs.setdefault(
+            "use_pdl", False if expert_slice is not None else self.use_pdl
+        )
         weight_scale = getattr(self.quant_config, f"w{index}_scale")
         zero_point = getattr(self.quant_config, f"w{index}_zp")
         bias = getattr(self.quant_config, f"w{index}_bias")
@@ -2082,7 +2119,9 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             valid_shape_m=valid_shape_m,
             expert_layout=expert_num_tokens,
             compute_config=self.compute_config_str,
-            tuning_config=self._get_tuning_config_str("w13", slice_experts),
+            tuning_config=self._get_tuning_config_str(
+                "w13", slice_experts, disable_pdl=expert_slice is not None
+            ),
             expert_slice=expert_slice,
         )
 
@@ -2106,7 +2145,9 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             valid_shape_m=valid_shape_m,
             expert_layout=expert_num_tokens,
             compute_config=self.compute_config_str,
-            tuning_config=self._get_tuning_config_str("w2", slice_experts),
+            tuning_config=self._get_tuning_config_str(
+                "w2", slice_experts, disable_pdl=expert_slice is not None
+            ),
             expert_slice=expert_slice,
         )
 
