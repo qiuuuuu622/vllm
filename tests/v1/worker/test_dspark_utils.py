@@ -8,13 +8,16 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer
-from vllm.config import ParallelConfig
+from vllm.config import EngramConfig, ParallelConfig, VllmConfig
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dspark.utils import _get_dspark_parallel_config
+from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
+    _get_dspark_parallel_config,
+    build_dspark_draft_vllm_config,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
@@ -435,3 +438,139 @@ def test_eplb_controller_skips_draft_when_draft_parallel_disables_eplb():
     assert not ctrl.maybe_register_speculator(
         spec, SimpleNamespace(draft_enable_eplb=True), load_dummy_weights=False
     )
+
+
+def test_build_dspark_draft_vllm_config_clears_engram_dp_shm_on_ep24_fallback(
+    monkeypatch,
+):
+    from vllm.config import ModelConfig, SpeculativeConfig
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.model_executor.models import utils as model_utils
+    from vllm.utils import flashinfer as fi_utils
+    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+
+    monkeypatch.setattr(fi_utils, "has_flashinfer_rdma_moe_alltoall", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "apply_config_platform_defaults", lambda _cfg: None
+    )
+    monkeypatch.setattr(qwen3_dflash, "dflash_has_any_non_causal", lambda _cfg: False)
+    monkeypatch.setattr(model_utils, "get_draft_quant_config", lambda _cfg: None)
+    monkeypatch.setattr(
+        dspark_utils, "get_draft_load_config", lambda cfg: cfg.load_config
+    )
+    monkeypatch.setattr(VllmConfig, "try_verify_and_update_config", lambda self: None)
+    monkeypatch.setattr(
+        VllmConfig, "_get_quantization_config", staticmethod(lambda *_a, **_kw: None)
+    )
+    monkeypatch.setattr(
+        ModelConfig, "architecture", property(lambda self: self._test_arch)
+    )
+    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: True))
+    monkeypatch.setattr(ModelConfig, "is_encoder_decoder", property(lambda self: False))
+    monkeypatch.setattr(ModelConfig, "is_hybrid", property(lambda self: False))
+    monkeypatch.setattr(ModelConfig, "use_mla", property(lambda self: True))
+    monkeypatch.setattr(ModelConfig, "get_num_experts", lambda self: 384)
+    monkeypatch.setattr(
+        ModelConfig, "verify_with_parallel_config", lambda self, _pc: None
+    )
+    monkeypatch.setattr(ModelConfig, "maybe_untie_word_embeddings", lambda self: None)
+
+    hf_text_config = SimpleNamespace(
+        model_type="deepseek_v41",
+        n_routed_experts=384,
+        dspark_n_routed_experts=128,
+        engram_layer_ids=[1, 14],
+    )
+    target_model_config = object.__new__(ModelConfig)
+    target_model_config._test_arch = "DeepseekV41ForCausalLM"  # type: ignore[attr-defined]
+    target_model_config.model = "deepseek-v41"
+    target_model_config.tokenizer = "deepseek-v41"
+    target_model_config.hf_config = hf_text_config
+    target_model_config.hf_text_config = hf_text_config
+    target_model_config.model_arch_config = SimpleNamespace(  # type: ignore[assignment]
+        architectures=["DeepseekV41ForCausalLM"],
+        text_model_type="deepseek_v41",
+    )
+    target_model_config.is_submodel_config = False
+    target_model_config.enforce_eager = False
+    target_model_config.multimodal_config = None
+    target_model_config.pooler_config = None
+    target_model_config.runner_type = "generate"
+    target_model_config.dtype = torch.bfloat16
+    target_model_config.max_model_len = 8192
+    target_model_config.quantization = None
+    target_model_config.generation_config = "auto"
+    target_model_config.attention_chunk_size = None
+
+    draft_model_config = object.__new__(ModelConfig)
+    draft_model_config._test_arch = "DeepseekV41DsparkForCausalLM"  # type: ignore[attr-defined]
+    draft_model_config.model = "deepseek-v41"
+    draft_model_config.tokenizer = "deepseek-v41"
+    draft_model_config.hf_config = hf_text_config
+    draft_model_config.hf_text_config = hf_text_config
+    draft_model_config.model_arch_config = SimpleNamespace(  # type: ignore[assignment]
+        architectures=["DeepseekV41DsparkForCausalLM"],
+        text_model_type="deepseek_v41",
+    )
+    draft_model_config.is_submodel_config = False
+    draft_model_config.max_model_len = 8192
+    draft_model_config.attention_chunk_size = None
+
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        data_parallel_size=24,
+        data_parallel_size_local=8,
+        enable_expert_parallel=True,
+        enable_dbo=True,
+        all2all_backend="flashinfer_rdma",
+        distributed_executor_backend="mp",
+    )
+    draft_parallel_orig = ParallelConfig(
+        tensor_parallel_size=1,
+        data_parallel_size=24,
+        data_parallel_size_local=8,
+        enable_expert_parallel=True,
+        all2all_backend="flashinfer_rdma",
+        distributed_executor_backend="mp",
+    )
+    spec_config = object.__new__(SpeculativeConfig)
+    spec_config.draft_model_config = draft_model_config
+    spec_config.target_model_config = target_model_config
+    spec_config.draft_parallel_config = draft_parallel_orig
+    spec_config.attention_backend = None
+    spec_config.kv_cache_dtype = None
+    spec_config.moe_backend = None
+    spec_config.draft_enable_eplb = False
+    spec_config.resolved_draft_num_redundant_experts = 0
+    spec_config.draft_confidence_threshold = None
+    spec_config.method = "dspark"
+    spec_config.num_speculative_tokens = 5
+    spec_config.prefill_context_kv_only = False
+    spec_config.prefill_skip_draft_verification = False
+    monkeypatch.setattr(spec_config, "apply_draft_overrides", lambda cfg: cfg)
+
+    target_engram = EngramConfig(
+        cpu_offload=True,
+        dp_shared_memory=True,
+        use_thp=False,
+    )
+    target_vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=target_parallel,
+        engram_config=target_engram,
+        speculative_config=spec_config,
+    )
+
+    draft_vllm_config = build_dspark_draft_vllm_config(target_vllm_config)
+
+    assert not draft_vllm_config.parallel_config.enable_expert_parallel
+    assert draft_vllm_config.parallel_config.data_parallel_size == 1
+    assert not draft_vllm_config.parallel_config.enable_dbo
+    assert draft_vllm_config.engram_config is not None
+    assert draft_vllm_config.engram_config.dp_shared_memory is False
+    # Target configs and shared speculative_config remain unmodified.
+    assert target_vllm_config.engram_config is not None
+    assert target_vllm_config.engram_config.dp_shared_memory is True
+    assert target_vllm_config.parallel_config.data_parallel_size == 24
+    assert draft_parallel_orig.all2all_backend == "flashinfer_rdma"

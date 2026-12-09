@@ -1272,6 +1272,7 @@ class VllmConfig:
             draft is not None
             and draft is not self.parallel_config
             and draft.enable_expert_parallel
+            and self.parallel_config.enable_expert_parallel
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
 
