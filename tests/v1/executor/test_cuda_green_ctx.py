@@ -1221,3 +1221,158 @@ def test_flashinfer_rdma_dispatch_out_fallback_weakref_and_legacy_buf_compat(
     assert mgr.get_dispatch_out_cache() is mgr._dispatch_out_cache
     mgr.destroy()
     assert mgr.get_dispatch_out_cache() == {}
+
+
+def test_flashinfer_rdma_eager_prealloc_in_init_when_green_ctx_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        FusedMoEQuantConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+
+    alloc_calls = 0
+    orig_empty = torch.empty
+
+    def _counting_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal alloc_calls
+        alloc_calls += 1
+        return orig_empty(*args, **kwargs)
+
+    class _FakeRdmaBuffer:
+        dispatch_dtype = "fp8"
+        communication_dtype = "nvfp4"
+        combine_reduction = "fp32"
+        num_experts = 16
+        num_ranks = 8
+        num_max_dispatch_tokens_per_rank = 4
+        hidden = 4096
+        device = torch.device("cpu")
+
+        def __init__(self) -> None:
+            self.seen_outs: list[tuple[torch.Tensor, ...]] = []
+
+        def dispatch(
+            self, x: torch.Tensor, topk_ids: torch.Tensor, **kwargs: Any
+        ) -> Any:
+            out = kwargs["out"]
+            self.seen_outs.append(out)
+            return SimpleNamespace(
+                data=out[0],
+                scales=out[1],
+                counts=out[2],
+                handle="h",
+                recv_hook=None,
+            )
+
+    monkeypatch.setattr(
+        rdma_pf_mod.current_platform,
+        "fp8_dtype",
+        lambda: torch.float8_e4m3fn,
+    )
+    fp8_qcfg = FusedMoEQuantConfig.make(
+        quant_dtype=torch.float8_e4m3fn,
+        block_shape=[128, 128],
+    )
+    resolve_out = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize.resolve_output_dtype
+    assert resolve_out("fp8", fp8_qcfg) == "wire"
+    assert resolve_out("fp8", FUSED_MOE_UNQUANTIZED_CONFIG) == "bf16"
+    assert resolve_out("bf16", fp8_qcfg) == "bf16"
+    assert resolve_out("nvfp4", FUSED_MOE_UNQUANTIZED_CONFIG) == "bf16"
+
+    monkeypatch.setattr(rdma_pf_mod.torch, "empty", _counting_empty)
+
+    # 1. With VLLM_DBO_GREEN_CTX=0 (default), __init__ allocates nothing.
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "0")
+    disabled_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(_FakeRdmaBuffer(), _FakeRdmaBuffer()),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache=disabled_cache,
+        prealloc_output_dtype="wire",
+    )
+    assert alloc_calls == 0
+    assert disabled_cache == {}
+
+    # 2. With VLLM_DBO_GREEN_CTX=1 and non-DBO single buffer, __init__ skips prealloc.
+    monkeypatch.setenv("VLLM_DBO_GREEN_CTX", "1")
+    single_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=_FakeRdmaBuffer(),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache=single_cache,
+        prealloc_output_dtype="wire",
+    )
+    assert alloc_calls == 0
+    assert single_cache == {}
+
+    # 3. With VLLM_DBO_GREEN_CTX=1 and two DBO buffers, layer 0 __init__ eagerly
+    # pre-allocates BOTH buf0 and buf1 before determine_available_memory().
+    buf0 = _FakeRdmaBuffer()
+    buf1 = _FakeRdmaBuffer()
+    shared_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    layer0 = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache=shared_cache,
+        prealloc_output_dtype="wire",
+    )
+    assert alloc_calls == 10  # 5 tensors for buf0 + 5 tensors for buf1
+    assert len(shared_cache) == 2
+
+    # Layer 1 __init__ reuses the same shared cache -> 0 new allocations.
+    layer1 = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+        dispatch_out_cache=shared_cache,
+        prealloc_output_dtype="wire",
+    )
+    assert alloc_calls == 10
+
+    # Runtime prepare_async during warmup / forward allocates ZERO new tensors
+    # for both ubatches across all layers!
+    ubatch_state = {"id": 0}
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_green_ctx_streams", lambda: (comm_s, comp_s))
+    monkeypatch.setattr(
+        rdma_pf_mod, "dbo_current_ubatch_id", lambda: ubatch_state["id"]
+    )
+    monkeypatch.setattr(rdma_pf_mod, "dbo_switch_to_comm_sync", lambda: None)
+    monkeypatch.setattr(
+        rdma_pf_mod, "dbo_yield_and_switch_from_comm_to_compute", lambda: None
+    )
+
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    alloc_calls = 0
+
+    for uid in (0, 1):
+        ubatch_state["id"] = uid
+        for layer in (layer0, layer1):
+            recv = layer.prepare_async(
+                a1, topk_weights, topk_ids, 16, None, False, fp8_qcfg, False
+            )
+            assert callable(recv)
+            recv()
+
+    assert alloc_calls == 0
+    assert len(buf0.seen_outs) == 2 and len(buf1.seen_outs) == 2
+    for t0, t1 in zip(buf0.seen_outs[0], buf0.seen_outs[1], strict=True):
+        assert t0 is t1
+    for t0, t1 in zip(buf1.seen_outs[0], buf1.seen_outs[1], strict=True):
+        assert t0 is t1
+    for t_u0, t_u1 in zip(buf0.seen_outs[0], buf1.seen_outs[0], strict=True):
+        assert t_u0 is not t_u1
+        if t_u0.numel() > 0:
+            assert t_u0.data_ptr() != t_u1.data_ptr()

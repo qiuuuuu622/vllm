@@ -536,13 +536,14 @@ def maybe_make_prepare_finalize(
         capacity = FlashInferRdmaPrepareAndFinalize.align_capacity(
             raw_capacity, all2all_manager.world_size
         )
+        dispatch_dtype = FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
+            envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE, quant_config
+        )
         base_args = dict(
             num_max_dispatch_tokens_per_rank=capacity,
             hidden=moe.hidden_dim,
             num_experts=moe.num_experts,
-            dispatch_dtype=FlashInferRdmaPrepareAndFinalize.resolve_dispatch_dtype(
-                envs.VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE, quant_config
-            ),
+            dispatch_dtype=dispatch_dtype,
         )
         use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
         if use_ubatching:
@@ -558,6 +559,9 @@ def maybe_make_prepare_finalize(
         dispatch_out_cache = (
             candidate_cache if isinstance(candidate_cache, dict) else None
         )
+        prealloc_output_dtype = FlashInferRdmaPrepareAndFinalize.resolve_output_dtype(
+            dispatch_dtype, quant_config
+        )
 
         prepare_finalize = FlashInferRdmaPrepareAndFinalize(
             buffers=buffers,
@@ -566,6 +570,7 @@ def maybe_make_prepare_finalize(
             nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
             global_to_physical=global_to_physical,
             dispatch_out_cache=dispatch_out_cache,
+            prealloc_output_dtype=prealloc_output_dtype,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

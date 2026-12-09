@@ -8,7 +8,9 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
@@ -36,6 +38,8 @@ from vllm.v1.worker.ubatching import (
 # RdmaMoeAlltoAll FP8 quantization uses 128-element blocks along hidden_dim.
 RDMA_FP8_QUANT_BLOCK_SHAPE = [128, 128]
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
+
+logger = init_logger(__name__)
 
 # Fallback cache shared across layers holding the same RdmaMoeAlltoAll buffer
 # when a caller does not pass FlashInferRdmaAll2AllManager.get_dispatch_out_cache().
@@ -98,6 +102,17 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return "fp8" if _takes_fp8_block_input(quant_config) else "bf16"
 
     @staticmethod
+    def resolve_output_dtype(
+        dispatch_dtype: str, quant_config: FusedMoEQuantConfig | None
+    ) -> str:
+        """Default dispatch output format for eager buffer pre-allocation."""
+        return (
+            "wire"
+            if dispatch_dtype == "fp8" and _takes_fp8_block_input(quant_config)
+            else "bf16"
+        )
+
+    @staticmethod
     def align_capacity(max_tokens_per_rank: int, world_size: int) -> int:
         """Round capacity up so `world_size * capacity` is divisible by 4."""
         align = 4 // math.gcd(world_size, 4)
@@ -114,6 +129,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
         ) = None,
+        prealloc_output_dtype: str | None = None,
     ):
         super().__init__()
 
@@ -144,6 +160,61 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             return tensor.to(dtype=topk_dtype)
 
         self.global_to_physical = _maybe_cast(global_to_physical)
+        self._maybe_preallocate_dispatch_out(prealloc_output_dtype)
+
+    def _maybe_preallocate_dispatch_out(
+        self, prealloc_output_dtype: str | None
+    ) -> None:
+        """Eagerly allocate persistent dispatch `out=` tuples for both DBO
+        buffers during model loading (before `determine_available_memory()`)
+        when `VLLM_DBO_GREEN_CTX=1`.
+
+        Without eager pre-allocation, KV cache profiling can miss the second
+        microbatch's ~1.4-2.8 GiB persistent dispatch buffer and leave
+        insufficient free VRAM during `kernel_warmup` or the first DBO step.
+        """
+        if not envs.VLLM_DBO_GREEN_CTX:
+            return
+        if self.buffers[0] is self.buffers[1]:
+            return
+        total_bytes = 0
+        allocated_buffers = 0
+        for buf in self.buffers:
+            buf_num_experts = getattr(buf, "num_experts", None)
+            buf_hidden = getattr(buf, "hidden", None)
+            buf_device = getattr(buf, "device", None)
+            if (
+                not isinstance(buf_num_experts, int)
+                or isinstance(buf_num_experts, bool)
+                or not isinstance(buf_hidden, int)
+                or isinstance(buf_hidden, bool)
+                or not isinstance(buf_device, torch.device)
+            ):
+                continue
+            if buf_device.type == "cuda" and _is_current_stream_capturing():
+                continue
+            if prealloc_output_dtype is not None:
+                output_dtype = prealloc_output_dtype
+            else:
+                precision = getattr(buf, "dispatch_dtype", None)
+                output_dtype = "wire" if precision == "fp8" else "bf16"
+            outputs = self._get_dispatch_out(
+                buf,
+                num_experts=buf_num_experts,
+                hidden_size=buf_hidden,
+                output_dtype=output_dtype,
+                device=buf_device,
+            )
+            if outputs is not None:
+                allocated_buffers += 1
+                total_bytes += sum(t.numel() * t.element_size() for t in outputs)
+        if allocated_buffers > 0:
+            logger.info_once(
+                "Pre-allocated %d persistent FlashInfer RDMA DBO dispatch "
+                "output buffer(s) (%.2f GiB total) before KV cache profiling.",
+                allocated_buffers,
+                total_bytes / (1024**3),
+            )
 
     def _buffer(self, a2a_idx: int) -> Any:
         return self.buffers[a2a_idx]
