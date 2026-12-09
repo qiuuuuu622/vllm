@@ -1656,7 +1656,7 @@ def is_dsv41_encoder_only_unused_weight(
     if boundary_layer is None:
         return False
     stripped = name.removeprefix("language_model.").removeprefix("model.")
-    if stripped.startswith(("norm.", "head.", "lm_head.", "mtp.")):
+    if stripped.startswith(("norm.", "head.", "lm_head.", "mtp.", "context_wkv_proj.")):
         return True
     if stripped.startswith("layers."):
         idx_str, dot, rest = stripped[len("layers.") :].partition(".")

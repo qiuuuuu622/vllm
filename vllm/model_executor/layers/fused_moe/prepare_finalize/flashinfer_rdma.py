@@ -27,6 +27,7 @@ from vllm.v1.worker.ubatching import (
 # RdmaMoeAlltoAll FP8 quantization uses 128-element blocks along hidden_dim.
 RDMA_FP8_QUANT_BLOCK_SHAPE = [128, 128]
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
+_NVFP4_LOCAL_PARTIAL_REDUCTION = "nvfp4_local_partial"
 
 
 def _takes_fp8_block_input(quant_config: FusedMoEQuantConfig | None) -> bool:
@@ -322,6 +323,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         hook()
         return receiver()
 
+    @staticmethod
+    def _needs_combine_global_scale(buf: Any) -> bool:
+        return (
+            buf.communication_dtype == "nvfp4"
+            and getattr(buf, "combine_reduction", "fp32")
+            != _NVFP4_LOCAL_PARTIAL_REDUCTION
+        )
+
     def _finalize(
         self,
         output: torch.Tensor,
@@ -364,7 +373,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             combine_topk_weights = combine_topk_weights.to(torch.float32).contiguous()
             global_scale = (
                 self._get_combine_global_scale(expert_out)
-                if buf.communication_dtype == "nvfp4"
+                if self._needs_combine_global_scale(buf)
                 else None
             )
             result = buf.combine(

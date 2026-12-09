@@ -286,6 +286,14 @@ class KVCacheSpec:
         return True
 
     @property
+    def uses_input_block_table(self) -> bool:
+        """Whether attention kernels read the gathered forward-pass block table
+        for this cache. Slot-mapping-only caches (e.g. boundary activation
+        caches) leave `input_block_tables` as a 1-column stub and skip the
+        per-step `_gather_block_tables_kernel` copy."""
+        return True
+
+    @property
     def has_layer_views(self) -> bool:
         """Whether generic allocation creates per-layer cache views.
 
@@ -679,7 +687,11 @@ class MLAAttentionSpec(AttentionSpec):
 class HiddenStateCacheSpec(MLAAttentionSpec):
     """Marker for hidden-state cache layers used by extract_hidden_states."""
 
-    pass
+    uses_input_block_table_flag: bool = True
+
+    @property
+    def uses_input_block_table(self) -> bool:
+        return self.uses_input_block_table_flag
 
 
 @dataclass(frozen=True)
@@ -890,6 +902,10 @@ class KVCacheGroup:
         return self.manager_cls.uses_slot_mapping and any(
             spec.uses_slot_mapping for spec in self.distinct_specs
         )
+
+    @property
+    def uses_input_block_table(self) -> bool:
+        return any(spec.uses_input_block_table for spec in self.distinct_specs)
 
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
         """Blocks one request at `max_model_len` holds in this group."""

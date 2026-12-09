@@ -1111,6 +1111,14 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """Optional partition tag separating sliding-window layers that must not
         share a block table or KV-transfer group (e.g. DeepSeek-V4.1 encoder
         L0..19 SWA vs decoder-local L20..39 SWA vs L20 boundary cache)."""
+        tail_only: bool = False
+        """Back only each allocation's trailing retained window (`num_retained_tokens`),
+        leaving earlier positions in a long prefill chunk unbacked (null). Avoids
+        multi-thousand-block pool bloat for `block_size=1` boundary activation
+        caches (e.g. DeepSeek-V4.1 TP=1) while keeping exact trailing-window
+        parity with NIXL transfer."""
+        max_in_flight_steps: int = 1
+        """Maximum concurrent batches in flight when `tail_only=True`."""
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1157,7 +1165,11 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # +1 because the sliding window may not start from the beginning of
         # the block. E.g. block size 4 and num_token 4 needs two blocks
         # [XXCD][EF] to store the 6-token window [CDEF].
-        return cdiv(num_tokens, block_size) + 1
+        window_blocks = cdiv(num_tokens, block_size) + 1
+        if not params.tail_only:
+            return window_blocks
+        tail_blocks = cdiv(cls.sliding_window_reach(config), block_size) + 1
+        return min(window_blocks, (params.max_in_flight_steps + 1) * tail_blocks)
 
     @classmethod
     def max_allocated_blocks_per_request(
@@ -1181,6 +1193,60 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         assert isinstance(params, SlidingWindowManager.Params)
         self.sliding_window = params.sliding_window
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
+        self._tail_only = params.tail_only
+        # req_id -> length of the block-table prefix known to be all null
+        # (used when `tail_only=True` so earlier chunk tails below new null
+        # runs are still freed cleanly without leaking).
+        self._num_null_prefix_blocks: dict[str, int] = {}
+
+    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+        if not self._tail_only:
+            return 0
+        return (
+            max(num_tokens_main_model - self.num_retained_tokens, 0) // self.block_size
+        )
+
+    def _remove_blocks_in_range(
+        self,
+        request_id: str,
+        first_block: int,
+        last_block: int,
+    ) -> None:
+        if not self._tail_only:
+            super()._remove_blocks_in_range(request_id, first_block, last_block)
+            return
+        assert first_block == 0
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks is None:
+            return
+        last_block = min(last_block, len(blocks))
+        start = self._num_null_prefix_blocks.get(request_id, 0)
+        freed: list[KVCacheBlock] = []
+        for i in range(last_block - 1, start - 1, -1):
+            if not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        if freed:
+            self.block_pool.free_blocks(freed)
+        self._num_null_prefix_blocks[request_id] = max(start, last_block)
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        if self._tail_only:
+            self._num_null_prefix_blocks.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
+        if not self._tail_only:
+            return None
+        assert self.max_admission_blocks_per_request is not None
+        blocks = self.req_to_blocks.get(request_id, ())
+        start = self._num_null_prefix_blocks.get(request_id, 0)
+        num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
+        num_required_blocks = min(
+            cdiv(num_tokens, self.block_size),
+            self.max_admission_blocks_per_request,
+        )
+        return max(num_required_blocks - num_held_blocks, 0)
 
     @property
     def _fine_grained_hits(self) -> bool:
@@ -1556,7 +1622,6 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     class Params(SlidingWindowManager.Params):
         num_speculative_tokens: int = 0
         """Drafts each step verifies; `T` counts them before acceptance."""
-        max_in_flight_steps: int = 1
         num_lookahead_tokens: int = 0
         """Slots each allocation backs past its target tokens for the drafts."""
 
@@ -1605,8 +1670,6 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         params = self.manager_config.params
         assert isinstance(params, DFlashSlidingWindowManager.Params)
         self.tail_tokens = params.tail_tokens
-        # req_id -> length of the block-table prefix known to be all null.
-        self._num_null_prefix_blocks: dict[str, int] = {}
 
     def _remove_blocks_in_range(
         self,
