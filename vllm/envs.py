@@ -284,6 +284,7 @@ if TYPE_CHECKING:
     ] = "fp32"
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
+    VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2297,6 +2298,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # NVFP4 on dispatch or combine.
     "VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE": lambda: float(
         os.getenv("VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE", "256.0")
+    ),
+    # Optional per-rank token cap for FlashInfer RDMA MoE AlltoAll buffers and
+    # BatchedHumming workspaces (0 = unchunked). Batches exceeding this cap are
+    # split in DP/DBO lockstep inside the modular MoE kernel so large prefill
+    # batches (e.g. 3072-4096 tokens) fit within GPU memory without OOM.
+    "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS", "0")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for
