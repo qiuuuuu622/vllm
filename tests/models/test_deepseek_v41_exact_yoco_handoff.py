@@ -465,7 +465,18 @@ def test_exact_yoco_config_verification_and_multi_connector():
         _exact_yoco_config(role="kv_producer", tp=4, speculative_config=None)
     )
 
-    # 4. D(DP=8, EP=8, TP=1) with DSpark AND optional DBO (use_ubatching=True)
+    # 4. P(DP=8, EP=8, TP=1) with DSpark prefill_context_kv_only=True + DBO (#378)
+    p_dp8_dbo = _exact_yoco_config(
+        role="kv_producer",
+        tp=1,
+        dp=8,
+        pcp=1,
+        ubatching=True,
+        speculative_config=_dspark_spec(prefill_context_kv_only=True),
+    )
+    VllmConfig._verify_dsv41_exact_yoco_handoff(p_dp8_dbo)
+
+    # 5. D(DP=8, EP=8, TP=1) with DSpark AND optional DBO (use_ubatching=True)
     d_dp8_tp1 = _exact_yoco_config(
         role="kv_consumer",
         tp=1,
@@ -489,7 +500,6 @@ def test_exact_yoco_config_verification_and_multi_connector():
     invalid_cases = [
         ({"role": "kv_consumer", "pcp": 2}, "prefill context parallelism"),
         ({"role": "kv_producer", "pcp": 2, "ubatching": True}, "with DBO"),
-        ({"role": "kv_producer", "dp": 2, "ubatching": True}, "DecoderReplayLayers"),
         ({"pp": 2}, "requires PP=1"),
         ({"dcp": 2}, "decode context parallelism"),
         ({"bounded_replay": False}, "requires SWA bounded replay"),

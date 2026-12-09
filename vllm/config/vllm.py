@@ -3519,16 +3519,6 @@ class VllmConfig:
         nixl_role, target_window = VllmConfig._verify_dsv41_handoff_common(
             self, "dsv41_exact_yoco_handoff"
         )
-        if (
-            nixl_role == "kv_producer"
-            and self.parallel_config.use_ubatching
-            and getattr(self.parallel_config, "data_parallel_size", 1) > 1
-        ):
-            raise ValueError(
-                "dsv41_exact_yoco_handoff producer does not support DBO or "
-                "microbatching with data_parallel_size > 1 because "
-                "DecoderReplayLayers cannot trim mid-request split microbatches."
-            )
         spec_config = self.speculative_config
         if spec_config is not None:
             draft_config = getattr(spec_config, "draft_model_config", None)
