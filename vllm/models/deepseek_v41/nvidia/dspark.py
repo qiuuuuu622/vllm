@@ -424,12 +424,12 @@ def _insert_context_kv(
     # swa_bytes_per_token once the sliding-window and compressed records can
     # differ). block_size stays the layer's, so the op's size(1) check still
     # cross-checks the two rather than restating the tensor.
-    cache = attn.swa_cache_layer.kv_cache
+    cache = cast(torch.Tensor, attn.swa_cache_layer.kv_cache)
     if getattr(attn, "kv_footer_scales", False) and cache.dtype == torch.uint8:
         rope_quant_insert(
             kv.contiguous(),
             positions.contiguous(),
-            attn.rotary_emb.cos_sin_cache,
+            cast(torch.Tensor, attn.rotary_emb.cos_sin_cache),
             cache,
             slot_mapping.contiguous(),
             1,

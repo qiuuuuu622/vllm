@@ -962,7 +962,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 cache_positions,
                 self.rotary_emb.cos_sin_cache,
                 self.swa_cache_layer.block_size,
-                self._flashinfer_fp8_kv_scale
+                cast(torch.Tensor, self._flashinfer_fp8_kv_scale)
                 if cache.dtype == torch.float8_e4m3fn
                 else None,
             )
@@ -1615,7 +1615,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if self.use_pcp:
             assert self.cp_group is not None
             kv_scale = (
-                self._flashinfer_fp8_kv_scale
+                cast(torch.Tensor, self._flashinfer_fp8_kv_scale)
                 if cache_dtype == torch.float8_e4m3fn
                 else None
             )

@@ -786,7 +786,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     ) -> bool:
         if not getattr(self, "_use_cake_decode", False):
             return False
-        supported_heads = getattr(self, "_cake_supported_heads", frozenset())
+        supported_heads: frozenset[int] = getattr(
+            self, "_cake_supported_heads", frozenset()
+        )
         if (
             q.dtype != torch.bfloat16
             or q.shape[-1] != 512

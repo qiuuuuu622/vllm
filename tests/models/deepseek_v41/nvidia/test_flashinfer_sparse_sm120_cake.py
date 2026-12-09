@@ -395,10 +395,15 @@ def test_cake_decode_safe_fallback_to_sparse_footer(
     )
 
     calls: list[dict[str, Any]] = []
+
+    def _fake_decode(**kw: Any) -> torch.Tensor:
+        calls.append(kw)
+        return kw["out"]
+
     monkeypatch.setattr(
         fi_sparse_mod,
         "flashinfer_trtllm_batch_decode_sparse_mla_dsv4",
-        lambda **kw: calls.append(kw) or kw["out"],
+        _fake_decode,
     )
 
     attn._forward_decode(
@@ -480,10 +485,15 @@ def test_footer_prefill_uses_sparse_backend_and_logical_indices(
     )
 
     calls: list[dict[str, Any]] = []
+
+    def _fake_decode(**kw: Any) -> torch.Tensor:
+        calls.append(kw)
+        return kw["out"]
+
     monkeypatch.setattr(
         fi_sparse_mod,
         "flashinfer_trtllm_batch_decode_sparse_mla_dsv4",
-        lambda **kw: calls.append(kw) or kw["out"],
+        _fake_decode,
     )
 
     attn._forward_prefill(
@@ -561,7 +571,12 @@ def test_swa_and_dspark_writer_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     )  # type: ignore[assignment]
 
     swa_meta = types.SimpleNamespace(slot_mapping=slots, block_size=32)
-    q_out = attn._fused_qnorm_rope_kv_insert(q, kv, positions, {"layer0.swa": swa_meta})
+    q_out = attn._fused_qnorm_rope_kv_insert(
+        q,
+        kv,
+        positions,
+        {"layer0.swa": swa_meta},  # type: ignore[dict-item]
+    )
     assert q_out.shape == (4, 16, 512)
     assert len(fused_calls) == 1
 
@@ -580,7 +595,11 @@ def test_swa_and_dspark_writer_routing(monkeypatch: pytest.MonkeyPatch) -> None:
         cache_positions=None,
     )
     q_pcp = attn._fused_qnorm_rope_kv_insert(
-        q, kv, positions, {"layer0.swa": pcp_meta}, window_kv=kv[:2]
+        q,
+        kv,
+        positions,
+        {"layer0.swa": pcp_meta},  # type: ignore[dict-item]
+        window_kv=kv[:2],
     )
     assert q_pcp.shape == (4, 16, 512)
     assert len(fused_calls) == 2
