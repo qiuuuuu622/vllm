@@ -1973,18 +1973,35 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
-        if (
-            self.prepare_finalize.supports_expert_pipeline()
-            and self.fused_experts.supports_expert_slice()
-            and not dbo_enabled()
-            and not accumulate_output
-            and not apply_router_weight_on_input
-            and getattr(self.fused_experts, "_lora_context", None) is None
-            and eplb_state is None
-            and a1_scale is None
-            and local_num_experts >= 2
-            and local_num_experts % 2 == 0
-        ):
+        if self.prepare_finalize.supports_expert_pipeline():
+            unsupported_reasons: list[str] = []
+            if not self.fused_experts.supports_expert_slice():
+                unsupported_reasons.append(
+                    f"{type(self.fused_experts).__name__} does not support "
+                    "expert slicing"
+                )
+            if dbo_enabled():
+                unsupported_reasons.append("DBO is enabled")
+            if accumulate_output:
+                unsupported_reasons.append("accumulate_output=True")
+            if apply_router_weight_on_input:
+                unsupported_reasons.append("apply_router_weight_on_input=True")
+            if getattr(self.fused_experts, "_lora_context", None) is not None:
+                unsupported_reasons.append("LoRA is active")
+            if eplb_state is not None:
+                unsupported_reasons.append("fused EPLB state was passed")
+            if a1_scale is not None:
+                unsupported_reasons.append("pre-quantized a1_scale was passed")
+            if local_num_experts < 2 or local_num_experts % 2 != 0:
+                unsupported_reasons.append(
+                    f"local_num_experts={local_num_experts} is not even >= 2"
+                )
+            if unsupported_reasons:
+                raise NotImplementedError(
+                    "2-wave expert-partitioned RDMA pipeline cannot fall back "
+                    "to monolithic execution (buffers are sized for E/2 "
+                    "experts): " + ", ".join(unsupported_reasons)
+                )
             return self.prepare_finalize.run_expert_pipeline(
                 output=output,
                 a1=a1,

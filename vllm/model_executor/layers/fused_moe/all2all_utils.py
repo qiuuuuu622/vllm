@@ -547,6 +547,7 @@ def maybe_make_prepare_finalize(
         use_ubatching = get_current_vllm_config().parallel_config.use_ubatching
         use_expert_pipeline = False
         pipeline_comm_stream = None
+        pipeline_dispatch_out_cache = None
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
             if use_ubatching:
                 logger.warning_once(
@@ -602,6 +603,11 @@ def maybe_make_prepare_finalize(
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
             if callable(get_stream):
                 pipeline_comm_stream = get_stream()
+            get_out_cache = getattr(
+                all2all_manager, "get_pipeline_dispatch_out_cache", None
+            )
+            if callable(get_out_cache):
+                pipeline_dispatch_out_cache = get_out_cache()
             logger.info_once(
                 "Enabled FlashInfer RDMA 2-wave expert pipeline "
                 "(E_wave=%d, E_local_wave=%d, buf0 D=%d/C=%d SMs, "
@@ -629,6 +635,7 @@ def maybe_make_prepare_finalize(
             global_to_physical=global_to_physical,
             expert_pipeline=use_expert_pipeline,
             pipeline_comm_stream=pipeline_comm_stream,
+            pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

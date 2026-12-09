@@ -218,6 +218,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         *,
         expert_pipeline: bool = False,
         pipeline_comm_stream: torch.cuda.Stream | None = None,
+        pipeline_dispatch_out_cache: (
+            dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
+        ) = None,
     ):
         super().__init__()
 
@@ -239,6 +242,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._combine_global_scale: torch.Tensor | None = None
         self._expert_pipeline = expert_pipeline
         self._pipeline_comm_stream = pipeline_comm_stream
+        self._pipeline_dispatch_out_cache: dict[
+            tuple[Any, ...], tuple[torch.Tensor, ...]
+        ] = (
+            pipeline_dispatch_out_cache
+            if pipeline_dispatch_out_cache is not None
+            else {}
+        )
+        self._dispatch_out_supported_cache: dict[type, bool] = {}
         self._ev_prep_done: torch.cuda.Event | None = None
         self._ev_d0_done: torch.cuda.Event | None = None
         self._ev_d1_done: torch.cuda.Event | None = None
@@ -254,6 +265,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             self._ev_moe0_done = torch.cuda.Event(enable_timing=False)
             self._ev_moe1_done = torch.cuda.Event(enable_timing=False)
             self._ev_c1_done = torch.cuda.Event(enable_timing=False)
+        self._maybe_preallocate_combine_global_scale()
 
         topk_dtype = self.topk_indices_dtype()
 
@@ -289,10 +301,137 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_expert_pipeline(self) -> bool:
         return self._expert_pipeline
 
-    @staticmethod
-    def _record_stream(tensor: torch.Tensor | None, stream: Any) -> None:
-        if tensor is not None and tensor.is_cuda and stream is not None:
-            tensor.record_stream(stream)
+    def _maybe_preallocate_combine_global_scale(self) -> None:
+        """Eagerly allocate the NVFP4 combine global_scale tensor outside CUDA
+        Graph capture so it is never created inside a throwaway/capture pool."""
+        buf0 = self.buffers[0]
+        if getattr(buf0, "communication_dtype", None) != "nvfp4":
+            return
+        num_experts = getattr(buf0, "num_experts", None)
+        num_ranks = getattr(buf0, "num_ranks", None)
+        device = getattr(buf0, "device", None)
+        if (
+            not isinstance(num_experts, int)
+            or not isinstance(num_ranks, int)
+            or num_ranks <= 0
+            or num_experts % num_ranks != 0
+            or not isinstance(device, torch.device)
+        ):
+            return
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return
+        local_experts = num_experts // num_ranks
+        cap = self.num_dispatchers_ * self.max_tokens_per_rank
+        self._combine_global_scale = torch.full(
+            (local_experts, cap, 1),
+            self.nvfp4_global_scale,
+            dtype=torch.float32,
+            device=device,
+        )
+
+    def _supports_dispatch_out(self, buf: Any) -> bool:
+        buf_type = type(buf)
+        cached = self._dispatch_out_supported_cache.get(buf_type)
+        if cached is not None:
+            return cached
+        dispatch_fn = getattr(buf, "dispatch", None)
+        if dispatch_fn is None:
+            supported = False
+        else:
+            try:
+                params = inspect.signature(dispatch_fn).parameters
+                supported = "out" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supported = False
+        self._dispatch_out_supported_cache[buf_type] = supported
+        return supported
+
+    def _get_wave_dispatch_out(
+        self,
+        buf: Any,
+        *,
+        local_experts: int,
+        hidden_size: int,
+        output_dtype: str,
+        device: torch.device,
+        raw_x: torch.Tensor | None = None,
+        raw_scales: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Return persistent 5-tensor dispatch output buffers for a wave handle.
+
+        Allocated on `compute_stream` and cached outside CUDA Graph capture
+        (shared across all MoE layers via `FlashInferRdmaAll2AllManager`),
+        avoiding per-layer `comm_stream` allocations and cross-stream
+        `record_stream()` inside CUDA Graph pools.
+        """
+        if not self._supports_dispatch_out(buf):
+            return None
+        precision = getattr(buf, "dispatch_dtype", None)
+        if not isinstance(precision, str):
+            return None
+        layout = getattr(buf, "dispatch_layout", None)
+        raw = layout is not None and precision == "raw"
+        hidden = int(getattr(buf, "hidden", hidden_size))
+        cap = self.num_dispatchers_ * self.max_tokens_per_rank
+        prefix = (local_experts, cap)
+
+        if raw:
+            if raw_x is None:
+                return None
+            dequantize = False
+            data_shape = tuple(raw_x.shape[1:])
+            dtype = raw_x.dtype
+            if getattr(layout, "scale_bytes", 0):
+                if raw_scales is None:
+                    return None
+                scale_shape = tuple(raw_scales.shape[1:])
+                scale_dtype = raw_scales.dtype
+            else:
+                scale_shape = (0,)
+                scale_dtype = torch.uint8
+        elif precision in ("bf16", "fp8", "nvfp4"):
+            dequantize = output_dtype == "bf16" and precision != "bf16"
+            width = hidden // 2 if precision == "nvfp4" else hidden
+            scale_width = {
+                "bf16": 0,
+                "fp8": hidden // 128,
+                "nvfp4": hidden // 16,
+            }[precision]
+            dtype = torch.bfloat16 if precision == "bf16" else torch.uint8
+            scale_dtype = torch.float32 if precision == "fp8" else torch.uint8
+            data_shape = (width,)
+            scale_shape = (scale_width,)
+        else:
+            return None
+
+        shapes = (
+            (*prefix, hidden) if dequantize else (*prefix, *data_shape),
+            (*prefix, 0) if dequantize else (*prefix, *scale_shape),
+            (local_experts,),
+            prefix,
+            (local_experts, self.num_dispatchers_),
+        )
+        dtypes = (
+            torch.bfloat16 if dequantize else dtype,
+            torch.uint8 if dequantize else scale_dtype,
+            torch.int32,
+            torch.int32,
+            torch.int64,
+        )
+        key = (id(buf), shapes, dtypes, device)
+        cached = self._pipeline_dispatch_out_cache.get(key)
+        if cached is not None:
+            return cached
+
+        outputs = tuple(
+            torch.empty(shape, dtype=dt, device=device)
+            for shape, dt in zip(shapes, dtypes, strict=True)
+        )
+        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            self._pipeline_dispatch_out_cache[key] = outputs
+        return outputs
 
     def _allocate_pipeline_buffers(
         self,
@@ -404,6 +543,42 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         compute_stream = current_stream() if use_cuda_streams else None
         comm_stream = self._pipeline_comm_stream if use_cuda_streams else None
 
+        # Pre-resolve wave dispatch outputs and NVFP4 combine scales on
+        # compute_stream BEFORE forking comm_stream. All cross-stream tensors
+        # are either persistent outside CUDA Graph capture or allocated on
+        # compute_stream before _ev_prep_done and kept alive until after
+        # compute_stream.wait_event(_ev_c1_done), so no record_stream() calls
+        # or comm_stream output allocations occur inside CUDA Graph capture.
+        wave_out_0 = self._get_wave_dispatch_out(
+            buf0,
+            local_experts=half_local,
+            hidden_size=hidden_size,
+            output_dtype=output_dtype_0,
+            device=a1.device,
+        )
+        wave_out_1 = self._get_wave_dispatch_out(
+            buf1,
+            local_experts=half_local,
+            hidden_size=hidden_size,
+            output_dtype=output_dtype_1,
+            device=a1.device,
+        )
+        combine_scale_shape = (
+            half_local,
+            self.num_dispatchers_ * self.max_tokens_per_rank,
+            1,
+        )
+        global_scale_0 = (
+            self._get_combine_global_scale_for_shape(combine_scale_shape, a1.device)
+            if not planned_0 and buf0.communication_dtype == "nvfp4"
+            else None
+        )
+        global_scale_1 = (
+            self._get_combine_global_scale_for_shape(combine_scale_shape, a1.device)
+            if not planned_1 and buf1.communication_dtype == "nvfp4"
+            else None
+        )
+
         if use_cuda_streams:
             assert compute_stream is not None
             assert comm_stream is not None
@@ -413,11 +588,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert self._ev_moe0_done is not None
             assert self._ev_moe1_done is not None
             assert self._ev_c1_done is not None
-            self._record_stream(x_in, comm_stream)
-            self._record_stream(wave0_ids, comm_stream)
-            self._record_stream(wave1_ids, comm_stream)
-            self._record_stream(weights_f32, comm_stream)
-            self._record_stream(output, comm_stream)
             self._ev_prep_done.record(compute_stream)
 
         def _dispatch_wave(
@@ -425,16 +595,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             wave_ids: torch.Tensor,
             output_dtype: str,
             planned: bool,
+            wave_out: tuple[torch.Tensor, ...] | None,
         ) -> Any:
-            return buf.dispatch(
-                x_in,
-                wave_ids,
+            dispatch_kwargs: dict[str, Any] = dict(
                 input_dtype="bf16",
                 output_dtype=output_dtype,
                 nvfp4_global_scale=self.nvfp4_global_scale,
                 topk_weights=weights_f32 if planned else None,
                 return_recv_hook=False,
             )
+            if wave_out is not None:
+                dispatch_kwargs["out"] = wave_out
+            return buf.dispatch(x_in, wave_ids, **dispatch_kwargs)
 
         def _combine_wave(
             buf: Any,
@@ -442,6 +614,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             handle: Any,
             wave_ids: torch.Tensor,
             planned: bool,
+            global_scale: torch.Tensor | None,
             *,
             accumulate: bool,
             return_recv_hook: bool,
@@ -455,11 +628,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     return_recv_hook=return_recv_hook,
                     accumulate=accumulate,
                 )
-            global_scale = (
-                self._get_combine_global_scale(expert_out_c)
-                if buf.communication_dtype == "nvfp4"
-                else None
-            )
             return buf.combine(
                 expert_out_c,
                 handle,
@@ -479,13 +647,17 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert self._ev_d1_done is not None
             with torch.cuda.stream(comm_stream):
                 comm_stream.wait_event(self._ev_prep_done)
-                d0 = _dispatch_wave(buf0, wave0_ids, output_dtype_0, planned_0)
+                d0 = _dispatch_wave(
+                    buf0, wave0_ids, output_dtype_0, planned_0, wave_out_0
+                )
                 self._ev_d0_done.record(comm_stream)
-                d1 = _dispatch_wave(buf1, wave1_ids, output_dtype_1, planned_1)
+                d1 = _dispatch_wave(
+                    buf1, wave1_ids, output_dtype_1, planned_1, wave_out_1
+                )
                 self._ev_d1_done.record(comm_stream)
         else:
-            d0 = _dispatch_wave(buf0, wave0_ids, output_dtype_0, planned_0)
-            d1 = _dispatch_wave(buf1, wave1_ids, output_dtype_1, planned_1)
+            d0 = _dispatch_wave(buf0, wave0_ids, output_dtype_0, planned_0, wave_out_0)
+            d1 = _dispatch_wave(buf1, wave1_ids, output_dtype_1, planned_1, wave_out_1)
 
         # 2. Overlap shared_experts on compute_stream inside D0 before claiming
         #    shared workspaces.
@@ -513,9 +685,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert compute_stream is not None
             assert self._ev_d0_done is not None
             compute_stream.wait_event(self._ev_d0_done)
-            self._record_stream(d0.data, compute_stream)
-            self._record_stream(d0.scales, compute_stream)
-            self._record_stream(d0.counts, compute_stream)
 
         a1q_0, a1q_scale_0 = self._postprocess_recv(
             d0.data,
@@ -563,6 +732,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     d0.handle,
                     wave0_ids,
                     planned_0,
+                    global_scale_0,
                     accumulate=False,
                     return_recv_hook=True,
                 )
@@ -575,6 +745,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 d0.handle,
                 wave0_ids,
                 planned_0,
+                global_scale_0,
                 accumulate=False,
                 return_recv_hook=True,
             )
@@ -586,9 +757,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert compute_stream is not None
             assert self._ev_d1_done is not None
             compute_stream.wait_event(self._ev_d1_done)
-            self._record_stream(d1.data, compute_stream)
-            self._record_stream(d1.scales, compute_stream)
-            self._record_stream(d1.counts, compute_stream)
 
         a1q_1, a1q_scale_1 = self._postprocess_recv(
             d1.data,
@@ -637,6 +805,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     d1.handle,
                     wave1_ids,
                     planned_1,
+                    global_scale_1,
                     accumulate=True,
                     return_recv_hook=False,
                 )
@@ -649,6 +818,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 d1.handle,
                 wave1_ids,
                 planned_1,
+                global_scale_1,
                 accumulate=True,
                 return_recv_hook=False,
             )
@@ -675,6 +845,27 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and _takes_fp8_block_input(quant_config)
         )
 
+    def _get_combine_global_scale_for_shape(
+        self, expected_shape: tuple[int, int, int], device: torch.device
+    ) -> torch.Tensor:
+        if (
+            self._combine_global_scale is not None
+            and self._combine_global_scale.shape == expected_shape
+            and self._combine_global_scale.device == device
+        ):
+            return self._combine_global_scale
+        scale = torch.full(
+            expected_shape,
+            self.nvfp4_global_scale,
+            dtype=torch.float32,
+            device=device,
+        )
+        # Never retain a tensor allocated from a CUDA Graph capture / throwaway
+        # pool on `self`; its backing storage may be freed after capture ends.
+        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            self._combine_global_scale = scale
+        return scale
+
     def _get_combine_global_scale(
         self, fused_expert_output: torch.Tensor
     ) -> torch.Tensor:
@@ -683,18 +874,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             fused_expert_output.shape[1],
             1,
         )
-        if (
-            self._combine_global_scale is None
-            or self._combine_global_scale.shape != expected_shape
-            or self._combine_global_scale.device != fused_expert_output.device
-        ):
-            self._combine_global_scale = torch.full(
-                expected_shape,
-                self.nvfp4_global_scale,
-                dtype=torch.float32,
-                device=fused_expert_output.device,
-            )
-        return self._combine_global_scale
+        return self._get_combine_global_scale_for_shape(
+            expected_shape, fused_expert_output.device
+        )
 
     def _postprocess_recv(
         self,
@@ -751,6 +933,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
     ) -> tuple[Callable, mk.ReceiverType]:
+        if self._expert_pipeline:
+            raise RuntimeError(
+                "FlashInferRdmaPrepareAndFinalize(expert_pipeline=True) owns "
+                "E/2 wave buffers and must execute via run_expert_pipeline(), "
+                "not monolithic prepare()/finalize()."
+            )
         if a1.dtype != torch.bfloat16:
             raise ValueError(
                 "FlashInfer RDMA MoE AlltoAll requires bfloat16 activations, "
@@ -859,6 +1047,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
         do_async: bool,
     ) -> tuple[Callable | None, Callable]:
+        if self._expert_pipeline:
+            raise RuntimeError(
+                "FlashInferRdmaPrepareAndFinalize(expert_pipeline=True) owns "
+                "E/2 wave buffers and must execute via run_expert_pipeline(), "
+                "not monolithic prepare()/finalize()."
+            )
         assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate), (
             "Weight application and reduction happen in the RDMA combine kernel."
         )

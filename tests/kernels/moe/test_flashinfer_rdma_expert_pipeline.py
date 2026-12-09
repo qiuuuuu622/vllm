@@ -85,6 +85,7 @@ class _SimRdmaMoeAlltoAll:
         output_dtype: str = "wire",
         nvfp4_global_scale: float = 256.0,
         topk_weights: torch.Tensor | None = None,
+        out: tuple[torch.Tensor, ...] | None = None,
         return_recv_hook: bool = False,
     ) -> _SimDispatchResult:
         if self._pending:
@@ -98,23 +99,56 @@ class _SimRdmaMoeAlltoAll:
         else:
             assert topk_weights is None
 
+        num_tokens, top_k = topk_idx.shape
+        cap = self.num_ranks * self.num_max_dispatch_tokens_per_rank
+        expected_shapes = (
+            (self.num_experts, cap, self.hidden),
+            (self.num_experts, cap, 0),
+            (self.num_experts,),
+            (self.num_experts, cap),
+            (self.num_experts, self.num_ranks),
+        )
+        expected_dtypes = (
+            torch.bfloat16,
+            torch.uint8,
+            torch.int32,
+            torch.int32,
+            torch.int64,
+        )
+        if out is not None:
+            assert isinstance(out, (tuple, list)) and len(out) == 5
+            for tensor, shape, dt in zip(
+                out, expected_shapes, expected_dtypes, strict=True
+            ):
+                assert tuple(tensor.shape) == shape
+                assert tensor.dtype == dt
+                assert tensor.device == x.device
+                assert tensor.is_contiguous()
+            data, scales, counts, _, _ = out
+            data.zero_()
+            counts.zero_()
+        else:
+            data = torch.zeros(
+                expected_shapes[0], dtype=expected_dtypes[0], device=x.device
+            )
+            scales = torch.empty(
+                expected_shapes[1], dtype=expected_dtypes[1], device=x.device
+            )
+            counts = torch.zeros(
+                expected_shapes[2], dtype=expected_dtypes[2], device=x.device
+            )
+
         self.dispatch_calls.append(
             dict(
                 topk_idx=topk_idx.clone(),
                 return_recv_hook=return_recv_hook,
                 output_dtype=output_dtype,
+                out_ptrs=(
+                    None if out is None else tuple(tensor.data_ptr() for tensor in out)
+                ),
             )
         )
 
-        num_tokens, top_k = topk_idx.shape
-        cap = self.num_ranks * self.num_max_dispatch_tokens_per_rank
-        data = torch.zeros(
-            (self.num_experts, cap, self.hidden), dtype=torch.bfloat16, device=x.device
-        )
-        scales = torch.empty(
-            (self.num_experts, cap, 0), dtype=torch.uint8, device=x.device
-        )
-        counts = torch.zeros((self.num_experts,), dtype=torch.int32, device=x.device)
         # Map (token, k) -> slot index inside expert e
         token_slots: list[tuple[int, int, int, int]] = []
         for t in range(num_tokens):
@@ -581,11 +615,19 @@ def test_2wave_expert_pipeline_matches_monolithic_numerically(
     torch.testing.assert_close(out_pipe, out_mono, atol=2e-2, rtol=2e-2)
     assert torch.all(out_pipe[-2:] == 0)
 
-    # Verify dispatch / combine contract and non-cooperative C0 hook.
+    # Verify dispatch / combine contract, pre-allocated out=, and non-cooperative
+    # C0 hook.
     assert len(buf0.dispatch_calls) == 1
     assert len(buf1.dispatch_calls) == 1
     assert buf0.dispatch_calls[0]["return_recv_hook"] is False
     assert buf1.dispatch_calls[0]["return_recv_hook"] is False
+    out_ptrs_0 = buf0.dispatch_calls[0]["out_ptrs"]
+    out_ptrs_1 = buf1.dispatch_calls[0]["out_ptrs"]
+    assert out_ptrs_0 is not None and out_ptrs_1 is not None
+    # Non-empty tensors between Wave 0 and Wave 1 must be strictly disjoint.
+    non_empty_0 = {p for p in out_ptrs_0 if p != 0}
+    non_empty_1 = {p for p in out_ptrs_1 if p != 0}
+    assert non_empty_0 and non_empty_0.isdisjoint(non_empty_1)
     assert len(buf0.combine_calls) == 1
     assert len(buf1.combine_calls) == 1
     assert buf0.combine_calls[0]["accumulate"] is False
@@ -993,6 +1035,7 @@ def test_all2all_utils_wires_asymmetric_sm_handles_and_fallbacks(monkeypatch):
         )
         assert isinstance(pf, FlashInferRdmaPrepareAndFinalize)
         assert pf.supports_expert_pipeline() is True
+        assert pf._pipeline_dispatch_out_cache is mgr.get_pipeline_dispatch_out_cache()
         buf0, buf1 = pf.buffers
         assert buf0 is not buf1
         assert buf0.kw["num_experts"] == 192
@@ -1046,3 +1089,495 @@ def test_all2all_utils_wires_asymmetric_sm_handles_and_fallbacks(monkeypatch):
         )
         assert isinstance(pf_old, FlashInferRdmaPrepareAndFinalize)
         assert pf_old.supports_expert_pipeline() is False
+
+
+def test_2wave_pipeline_reuses_dispatch_out_across_layers_without_record_stream(
+    monkeypatch,
+):
+    """Persistent wave dispatch output buffers are shared across MoE layers via
+    the manager cache, cleared on destroy(), and never invoke record_stream."""
+    torch.manual_seed(7)
+    num_tokens = 8
+    top_k = 4
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    ).to(torch.int32)
+    topk_weights = torch.softmax(torch.randn((num_tokens, top_k)), dim=-1)
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=num_tokens,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    def _fake_a2a_init(self: Any, cpu_group: Any, tcp_store_group: Any = None) -> None:
+        self.cpu_group = cpu_group
+        self.world_size = 1
+
+    with (
+        mock.patch(
+            "vllm.distributed.device_communicators.all2all."
+            "has_flashinfer_rdma_moe_alltoall",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.distributed.device_communicators.base_device_communicator."
+            "All2AllManagerBase.__init__",
+            _fake_a2a_init,
+        ),
+    ):
+        mgr = FlashInferRdmaAll2AllManager(mock.MagicMock())
+
+    buf0 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    buf1 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    shared_cache = mgr.get_pipeline_dispatch_out_cache()
+    layer0_pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=num_tokens,
+        num_dispatchers=1,
+        expert_pipeline=True,
+        pipeline_dispatch_out_cache=shared_cache,
+    )
+    layer1_pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=num_tokens,
+        num_dispatchers=1,
+        expert_pipeline=True,
+        pipeline_dispatch_out_cache=shared_cache,
+    )
+    experts = _LinearSliceableBatchedExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, num_tokens, 1
+    )
+    kernel0 = mk.FusedMoEKernel(layer0_pf, experts)
+    kernel1 = mk.FusedMoEKernel(layer1_pf, experts)
+
+    def _forbid_record_stream(self: torch.Tensor, stream: Any) -> None:
+        raise AssertionError("record_stream must not be called in 2-wave pipeline")
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", _forbid_record_stream)
+
+    out0 = kernel0.apply(
+        a1,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    out1 = kernel1.apply(
+        a1,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    assert isinstance(out0, torch.Tensor) and isinstance(out1, torch.Tensor)
+    torch.testing.assert_close(out0, out1)
+
+    # Both layers reuse the exact same persistent wave dispatch buffers.
+    assert len(shared_cache) == 2
+    assert buf0.dispatch_calls[0]["out_ptrs"] == buf0.dispatch_calls[1]["out_ptrs"]
+    assert buf1.dispatch_calls[0]["out_ptrs"] == buf1.dispatch_calls[1]["out_ptrs"]
+    non_empty_0 = {p for p in buf0.dispatch_calls[0]["out_ptrs"] if p != 0}
+    non_empty_1 = {p for p in buf1.dispatch_calls[0]["out_ptrs"] if p != 0}
+    assert non_empty_0 and non_empty_0.isdisjoint(non_empty_1)
+
+    mgr.destroy()
+    assert len(mgr.get_pipeline_dispatch_out_cache()) == 0
+
+
+def test_get_wave_dispatch_out_codec_layouts_and_capture_guard():
+    """Verify exact 5-tensor shapes/dtypes for all FlashInfer dispatch codecs
+    (raw MXFP8, bf16, fp8, nvfp4) and ensure capture-pool tensors are never
+    cached on `self` or the manager cache."""
+
+    @dataclass(frozen=True)
+    class _Layout:
+        data_bytes: int
+        scale_bytes: int
+
+    class _CodecBuf:
+        def __init__(
+            self,
+            dispatch_dtype: str,
+            *,
+            communication_dtype: str = "bf16",
+            dispatch_layout: Any = None,
+            hidden: int = 5120,
+            num_experts: int = 192,
+            num_ranks: int = 16,
+            device: torch.device | None = None,
+        ):
+            self.dispatch_dtype = dispatch_dtype
+            self.communication_dtype = communication_dtype
+            self.dispatch_layout = dispatch_layout
+            self.hidden = hidden
+            self.num_experts = num_experts
+            self.num_ranks = num_ranks
+            self.device = device or torch.device("cpu")
+
+        def dispatch(self, x: Any, topk_idx: Any, *, out: Any = None, **kw: Any) -> Any:
+            return None
+
+    local_e = 12
+    world_size = 16
+    max_tok = 4
+    cap = world_size * max_tok
+    hidden = 5120
+    dev = torch.device("cpu")
+
+    # 1. Raw MXFP8 opaque dispatch (with scales)
+    raw_buf = _CodecBuf(
+        "raw",
+        dispatch_layout=_Layout(data_bytes=hidden, scale_bytes=hidden // 32),
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(raw_buf, _CodecBuf("bf16")),
+        max_tokens_per_rank=max_tok,
+        num_dispatchers=world_size,
+        expert_pipeline=True,
+    )
+    raw_x = torch.empty((2, hidden), dtype=torch.float8_e4m3fn)
+    raw_scales = torch.empty((2, hidden // 128), dtype=torch.int32)
+    out_raw = pf._get_wave_dispatch_out(
+        raw_buf,
+        local_experts=local_e,
+        hidden_size=hidden,
+        output_dtype="wire",
+        device=dev,
+        raw_x=raw_x,
+        raw_scales=raw_scales,
+    )
+    assert out_raw is not None and len(out_raw) == 5
+    assert tuple(t.shape for t in out_raw) == (
+        (local_e, cap, hidden),
+        (local_e, cap, hidden // 128),
+        (local_e,),
+        (local_e, cap),
+        (local_e, world_size),
+    )
+    assert tuple(t.dtype for t in out_raw) == (
+        torch.float8_e4m3fn,
+        torch.int32,
+        torch.int32,
+        torch.int32,
+        torch.int64,
+    )
+
+    # 2. Raw opaque dispatch without scales
+    raw_no_scale_buf = _CodecBuf(
+        "raw", dispatch_layout=_Layout(data_bytes=hidden, scale_bytes=0)
+    )
+    out_raw_ns = pf._get_wave_dispatch_out(
+        raw_no_scale_buf,
+        local_experts=local_e,
+        hidden_size=hidden,
+        output_dtype="wire",
+        device=dev,
+        raw_x=raw_x,
+    )
+    assert out_raw_ns is not None
+    assert out_raw_ns[1].shape == (local_e, cap, 0)
+    assert out_raw_ns[1].dtype == torch.uint8
+
+    # 3. FP8 wire vs FP8 dequantized to BF16
+    fp8_buf = _CodecBuf("fp8")
+    out_fp8_wire = pf._get_wave_dispatch_out(
+        fp8_buf,
+        local_experts=local_e,
+        hidden_size=hidden,
+        output_dtype="wire",
+        device=dev,
+    )
+    assert out_fp8_wire is not None
+    assert (out_fp8_wire[0].shape, out_fp8_wire[0].dtype) == (
+        (local_e, cap, hidden),
+        torch.uint8,
+    )
+    assert (out_fp8_wire[1].shape, out_fp8_wire[1].dtype) == (
+        (local_e, cap, hidden // 128),
+        torch.float32,
+    )
+    out_fp8_bf16 = pf._get_wave_dispatch_out(
+        fp8_buf,
+        local_experts=local_e,
+        hidden_size=hidden,
+        output_dtype="bf16",
+        device=dev,
+    )
+    assert out_fp8_bf16 is not None
+    assert (out_fp8_bf16[0].shape, out_fp8_bf16[0].dtype) == (
+        (local_e, cap, hidden),
+        torch.bfloat16,
+    )
+    assert (out_fp8_bf16[1].shape, out_fp8_bf16[1].dtype) == (
+        (local_e, cap, 0),
+        torch.uint8,
+    )
+
+    # 4. NVFP4 wire vs NVFP4 dequantized to BF16
+    nvfp4_buf = _CodecBuf("nvfp4", communication_dtype="nvfp4")
+    out_nvfp4_wire = pf._get_wave_dispatch_out(
+        nvfp4_buf,
+        local_experts=local_e,
+        hidden_size=hidden,
+        output_dtype="wire",
+        device=dev,
+    )
+    assert out_nvfp4_wire is not None
+    assert (out_nvfp4_wire[0].shape, out_nvfp4_wire[0].dtype) == (
+        (local_e, cap, hidden // 2),
+        torch.uint8,
+    )
+    assert (out_nvfp4_wire[1].shape, out_nvfp4_wire[1].dtype) == (
+        (local_e, cap, hidden // 16),
+        torch.uint8,
+    )
+
+    # 5. Eager NVFP4 combine global_scale pre-allocation in __init__
+    pf_nvfp4 = FlashInferRdmaPrepareAndFinalize(
+        buffers=(nvfp4_buf, _CodecBuf("nvfp4", communication_dtype="nvfp4")),
+        max_tokens_per_rank=max_tok,
+        num_dispatchers=world_size,
+        nvfp4_global_scale=128.0,
+        expert_pipeline=True,
+    )
+    assert pf_nvfp4._combine_global_scale is not None
+    assert pf_nvfp4._combine_global_scale.shape == (local_e, cap, 1)
+    assert float(pf_nvfp4._combine_global_scale[0, 0, 0].item()) == 128.0
+
+    # 6. CUDA Graph capture guard: allocations during capture must NOT be cached
+    capture_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+    cuda_dev = torch.device("cuda", 0)
+    real_empty = torch.empty
+    real_full = torch.full
+
+    def _cpu_empty(
+        shape: Any, *, dtype: Any = None, device: Any = None
+    ) -> torch.Tensor:
+        return real_empty(shape, dtype=dtype, device=torch.device("cpu"))
+
+    def _cpu_full(
+        shape: Any, fill_value: Any, *, dtype: Any = None, device: Any = None
+    ) -> torch.Tensor:
+        return real_full(shape, fill_value, dtype=dtype, device=torch.device("cpu"))
+
+    with (
+        mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        mock.patch("torch.empty", side_effect=_cpu_empty),
+        mock.patch("torch.full", side_effect=_cpu_full),
+    ):
+        pf_cap = FlashInferRdmaPrepareAndFinalize(
+            buffers=(
+                _CodecBuf("bf16", communication_dtype="nvfp4", device=cuda_dev),
+                _CodecBuf("bf16", communication_dtype="nvfp4", device=cuda_dev),
+            ),
+            max_tokens_per_rank=max_tok,
+            num_dispatchers=world_size,
+            expert_pipeline=True,
+            pipeline_dispatch_out_cache=capture_cache,
+        )
+        assert pf_cap._combine_global_scale is None
+        out_cap = pf_cap._get_wave_dispatch_out(
+            pf_cap.buffers[0],
+            local_experts=local_e,
+            hidden_size=hidden,
+            output_dtype="bf16",
+            device=cuda_dev,
+        )
+        assert out_cap is not None
+        assert len(capture_cache) == 0
+
+        gs_cap = pf_cap._get_combine_global_scale_for_shape((local_e, cap, 1), cuda_dev)
+        assert gs_cap.shape == (local_e, cap, 1)
+        assert pf_cap._combine_global_scale is None
+
+
+def test_expert_pipeline_forbids_silent_monolithic_fallback():
+    """Verify half-expert pipeline instances raise explicitly instead of
+    silently falling through to monolithic prepare()/finalize() with full
+    [0, E) topk_ids."""
+    num_tokens = 4
+    top_k = 2
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16)
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 4], [1, 5], [2, 6], [3, 7]], dtype=torch.int32)
+    topk_weights = torch.full((num_tokens, top_k), 0.5, dtype=torch.float32)
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=num_tokens,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    buf0 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    buf1 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    pipe_pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=num_tokens,
+        num_dispatchers=1,
+        expert_pipeline=True,
+    )
+    experts = _LinearSliceableBatchedExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, num_tokens, 1
+    )
+    kernel = mk.FusedMoEKernel(pipe_pf, experts)
+
+    # Direct monolithic prepare/finalize calls must raise RuntimeError.
+    with pytest.raises(RuntimeError, match="run_expert_pipeline"):
+        pipe_pf.prepare(
+            a1,
+            topk_weights,
+            topk_ids,
+            num_experts,
+            None,
+            False,
+            FUSED_MOE_UNQUANTIZED_CONFIG,
+        )
+    with pytest.raises(RuntimeError, match="run_expert_pipeline"):
+        pipe_pf.finalize(
+            torch.empty_like(a1),
+            torch.empty((num_experts // 2, num_tokens, hidden), dtype=torch.bfloat16),
+            topk_weights,
+            topk_ids,
+            False,
+            TopKWeightAndReduceDelegate(),
+        )
+
+    # Unsupported modular-kernel flags must raise NotImplementedError rather
+    # than falling through to monolithic prepare() with full [0, E) ids.
+    with pytest.raises(NotImplementedError, match="apply_router_weight_on_input"):
+        kernel.apply(
+            a1,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=True,
+        )
+    with pytest.raises(NotImplementedError, match="fused EPLB state"):
+        kernel.apply(
+            a1,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+            eplb_state=mock.MagicMock(),
+        )
+    with (
+        mock.patch.object(experts, "supports_expert_slice", return_value=False),
+        pytest.raises(NotImplementedError, match="does not support expert slicing"),
+    ):
+        kernel.apply(
+            a1,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.modular_kernel.dbo_enabled",
+            return_value=True,
+        ),
+        pytest.raises(NotImplementedError, match="DBO is enabled"),
+    ):
+        kernel.apply(
+            a1,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+    # No dispatch should have occurred on half-expert buf0 in any rejected path.
+    assert len(buf0.dispatch_calls) == 0

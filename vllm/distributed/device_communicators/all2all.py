@@ -1488,6 +1488,9 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
         self._pipeline_comm_stream: torch.cuda.Stream | None = None
+        self._pipeline_dispatch_out_cache: dict[
+            tuple[Any, ...], tuple[torch.Tensor, ...]
+        ] = {}
 
     def get_pipeline_comm_stream(self) -> torch.cuda.Stream | None:
         """Return a persistent CUDA stream shared by 2-wave RDMA MoE layers."""
@@ -1496,6 +1499,13 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         if self._pipeline_comm_stream is None:
             self._pipeline_comm_stream = torch.cuda.Stream()
         return self._pipeline_comm_stream
+
+    def get_pipeline_dispatch_out_cache(
+        self,
+    ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+        """Return the persistent per-wave dispatch output buffer cache shared
+        across MoE layers using the same 2-wave RDMA buffer handles."""
+        return self._pipeline_dispatch_out_cache
 
     @staticmethod
     def _get_device_num_sms() -> int | None:
@@ -1651,6 +1661,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         return self.handle_cache.get_or_create(cache_kwargs, _create)
 
     def destroy(self) -> None:
+        self._pipeline_dispatch_out_cache.clear()
         with self.handle_cache._lock:
             handles = list(self.handle_cache._cache.values())
             self.handle_cache._cache.clear()
