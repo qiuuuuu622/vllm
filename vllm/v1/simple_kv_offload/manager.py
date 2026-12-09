@@ -80,6 +80,14 @@ logger = init_logger(__name__)
 # branch point so it stays permanently in normal LRU).
 _FALLBACK_TIP: Final = BlockHash(b"")
 
+# Floor lazy eviction windows to a fraction of the GPU pool so burst CPU hits
+# (e.g. 446K-token sessions consuming 871 blocks in one allocate_slots call)
+# land on already-offloaded blocks instead of evicting hot GPU-only entries.
+_LAZY_POOL_FLOOR_RATIO: Final = 0.05
+_LAZY_POOL_FLOOR_MAX_BLOCKS: Final = 2048
+_LAZY_SSM_POOL_FLOOR_RATIO: Final = 0.08
+_LAZY_SSM_POOL_FLOOR_MAX_BLOCKS: Final = 32
+
 
 @dataclass(slots=True)
 class _SSMStoreTip:
@@ -433,17 +441,36 @@ class SimpleCPUOffloadScheduler:
         self._lazy_walks = 0
         self._lazy_store_walk: dict[int, int] = {}
         self._lazy_store_lags: deque[int] = deque(maxlen=32)
+        self._pending_lazy_burst_demand = 0
+        self._pending_lazy_ssm_burst_demand = 0
+        self._lazy_burst_defer_walks: dict[str, int] = {}
         if self._lazy_mode:
+            self._lazy_step_blocks = self._estimate_lazy_step_blocks(
+                kv_cache_config,
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                self.cp_world_size,
+            )
+            self._base_target_free = self._lazy_step_blocks * 2
             self._target_free = self._estimate_lazy_target_blocks(
                 kv_cache_config,
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.cp_world_size,
             )
-            self._ssm_target_free = (
+            self._ssm_step_blocks = (
+                max(1, 2 * len(self._ssm_group_ids)) if self._ssm_group_ids else 0
+            )
+            self._base_ssm_target_free = (
                 max(2, 4 * len(self._ssm_group_ids)) if self._ssm_group_ids else 0
             )
+            self._ssm_target_free = self._estimate_lazy_ssm_target_blocks(
+                kv_cache_config, self._ssm_group_ids
+            )
         else:
+            self._lazy_step_blocks = 0
+            self._base_target_free = 0
             self._target_free = 0
+            self._ssm_step_blocks = 0
+            self._base_ssm_target_free = 0
             self._ssm_target_free = 0
         self._store_event_to_blocks: dict[int, TransferMeta] = {}
         self._abandoned_store_event_to_blocks: dict[int, TransferMeta] = {}
@@ -556,28 +583,65 @@ class SimpleCPUOffloadScheduler:
         )
 
     @staticmethod
-    def _estimate_lazy_target_blocks(
+    def _estimate_lazy_step_blocks(
         kv_cache_config: "KVCacheConfig",
         max_num_batched_tokens: int,
         cp_world_size: int = 1,
     ) -> int:
-        """GPU blocks to keep available (free/offloaded) per step in lazy mode."""
-        WATERMARK_RATIO = 1.0  # Reserve larger space to avoid running out of GPU blocks
-        target = 0
+        """Estimated GPU blocks allocated per scheduler step."""
+        step = 0
         for g in kv_cache_config.kv_cache_groups:
             block_size = resolve_dcp_kv_block_size(g, cp_world_size)
             if not g.prefix_cacheable:
                 # Bounded-replay SWA (DSV4.1) is never offloaded, but its blocks for
                 # each scheduled token come from the same free queue.
                 if isinstance(g.manager_config.params, SlidingWindowManager.Params):
-                    target += cdiv(max_num_batched_tokens, block_size)
+                    step += cdiv(max_num_batched_tokens, block_size)
             elif is_mamba_group(g):
-                target += 2
+                step += 2
             elif isinstance(p := g.manager_config.params, SlidingWindowManager.Params):
-                target += cdiv(p.sliding_window, block_size) + 1
+                step += cdiv(p.sliding_window, block_size) + 1
             else:
-                target += cdiv(max_num_batched_tokens, block_size)
-        return int(target * (1 + WATERMARK_RATIO))
+                step += cdiv(max_num_batched_tokens, block_size)
+        return step
+
+    @classmethod
+    def _estimate_lazy_target_blocks(
+        cls,
+        kv_cache_config: "KVCacheConfig",
+        max_num_batched_tokens: int,
+        cp_world_size: int = 1,
+    ) -> int:
+        """GPU blocks to keep available (free/offloaded) per step in lazy mode."""
+        WATERMARK_RATIO = 1.0  # Reserve larger space to avoid running out of GPU blocks
+        step = cls._estimate_lazy_step_blocks(
+            kv_cache_config, max_num_batched_tokens, cp_world_size
+        )
+        if step <= 0:
+            return 0
+        base_target = int(step * (1 + WATERMARK_RATIO))
+        pool_floor = min(
+            _LAZY_POOL_FLOOR_MAX_BLOCKS,
+            int(_LAZY_POOL_FLOOR_RATIO * max(0, kv_cache_config.num_blocks)),
+        )
+        return max(base_target, pool_floor)
+
+    @staticmethod
+    def _estimate_lazy_ssm_target_blocks(
+        kv_cache_config: "KVCacheConfig",
+        ssm_group_ids: frozenset[int],
+    ) -> int:
+        """Decoupled GPU SSM blocks to keep available (free/offloaded) in lazy mode."""
+        if not ssm_group_ids:
+            return 0
+        num_groups = len(ssm_group_ids)
+        base_target = max(4, 4 * num_groups)
+        ssm_num_blocks = max(0, kv_cache_config.ssm_num_blocks or 0)
+        pool_floor = min(
+            _LAZY_SSM_POOL_FLOOR_MAX_BLOCKS * num_groups,
+            int(_LAZY_SSM_POOL_FLOOR_RATIO * ssm_num_blocks),
+        )
+        return max(base_target, pool_floor)
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         """Bind GPU block pool so that we can touch blocks during stores.
@@ -862,6 +926,8 @@ class SimpleCPUOffloadScheduler:
             request.shared_prefix_boundary = junction
 
         if hit_length > local_tail:
+            if self._maybe_defer_for_lazy_burst(request, cpu_hit_blocks):
+                return None, False
             if local_tail:
                 if (
                     num_computed_tokens
@@ -922,6 +988,7 @@ class SimpleCPUOffloadScheduler:
     ) -> None:
         """Schedule an SSM-only async H2D load for hybrid cross-tier assembly."""
         req_id = request.request_id
+        self._lazy_burst_defer_walks.pop(req_id, None)
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
 
@@ -1024,6 +1091,7 @@ class SimpleCPUOffloadScheduler:
         num_external_tokens: int,
     ) -> None:
         req_id = request.request_id
+        self._lazy_burst_defer_walks.pop(req_id, None)
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
 
@@ -1292,18 +1360,179 @@ class SimpleCPUOffloadScheduler:
         )
 
     @staticmethod
+    def _count_unoffloaded_at_head(
+        gpu_pool: BlockPool,
+        cpu_pool: BlockPool,
+        window: int,
+    ) -> int:
+        """Count GPU-cached blocks in the leading `window` eviction candidates
+        that are not yet cached in `cpu_pool`."""
+        at_risk = 0
+        for covered, node in enumerate(
+            gpu_pool.free_block_queue.iter_blocks_after(None)
+        ):
+            if covered >= window:
+                break
+            bhash = node.block_hash
+            if (
+                bhash is not None
+                and not node.is_null
+                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
+            ):
+                at_risk += 1
+        return at_risk
+
+    def _maybe_defer_for_lazy_burst(
+        self,
+        request: "Request",
+        cpu_hit_blocks: tuple[list["KVCacheBlock"], ...],
+    ) -> bool:
+        """Defer a burst external CPU load by one or more steps when admitting
+        it now would evict un-offloaded GPU-only blocks at the LRU head.
+
+        Called from `get_num_new_matched_tokens()` BEFORE `allocate_slots()`
+        pops from `free_block_queue`, so `_prepare_lazy_store_transfer()` can
+        widen its scan window and offload the at-risk blocks first.
+        """
+        if not self._lazy_mode or self._gpu_block_pool is None:
+            return False
+
+        load_primary = 0
+        unpinned_primary = 0
+        load_ssm = 0
+        unpinned_ssm = 0
+        for g, grp in enumerate(cpu_hit_blocks):
+            is_ssm = self._is_ssm_group(g)
+            for blk in grp:
+                if blk.is_null:
+                    continue
+                if is_ssm:
+                    load_ssm += 1
+                    if blk.ref_cnt == 0:
+                        unpinned_ssm += 1
+                else:
+                    load_primary += 1
+                    if blk.ref_cnt == 0:
+                        unpinned_primary += 1
+
+        need_primary_check = load_primary > self._lazy_step_blocks
+        need_ssm_check = (
+            load_ssm > self._ssm_step_blocks
+            and self._gpu_ssm_block_pool is not None
+            and self.cpu_ssm_block_pool is not None
+        )
+        if not need_primary_check and not need_ssm_check:
+            self._lazy_burst_defer_walks.pop(request.request_id, None)
+            return False
+
+        primary_at_risk = 0
+        if need_primary_check:
+            in_flight_primary = sum(
+                len(t.gpu_block_ids) for t in self._store_event_to_blocks.values()
+            )
+            if (
+                self._gpu_block_pool.get_num_free_blocks() + in_flight_primary
+                >= load_primary
+            ):
+                at_risk = self._count_unoffloaded_at_head(
+                    self._gpu_block_pool, self.cpu_block_pool, load_primary
+                )
+                if (
+                    at_risk > 0
+                    and self.cpu_block_pool.get_num_free_blocks()
+                    >= unpinned_primary + at_risk
+                ):
+                    primary_at_risk = at_risk
+
+        ssm_at_risk = 0
+        if need_ssm_check:
+            assert self._gpu_ssm_block_pool is not None
+            assert self.cpu_ssm_block_pool is not None
+            in_flight_lazy_ssm = sum(
+                len(t.ssm_lazy_gpu_block_ids)
+                for t in self._store_event_to_blocks.values()
+            )
+            if (
+                self._gpu_ssm_block_pool.get_num_free_blocks() + in_flight_lazy_ssm
+                >= load_ssm
+            ):
+                at_risk = self._count_unoffloaded_at_head(
+                    self._gpu_ssm_block_pool, self.cpu_ssm_block_pool, load_ssm
+                )
+                if (
+                    at_risk > 0
+                    and self.cpu_ssm_block_pool.get_num_free_blocks()
+                    >= unpinned_ssm + at_risk
+                ):
+                    ssm_at_risk = at_risk
+
+        if primary_at_risk == 0 and ssm_at_risk == 0:
+            self._lazy_burst_defer_walks.pop(request.request_id, None)
+            return False
+
+        req_id = request.request_id
+        first_walk = self._lazy_burst_defer_walks.get(req_id)
+        lag = max(self._lazy_store_lags, default=1)
+        max_defer_walks = min(8, max(3, lag + 2))
+        if first_walk is None:
+            self._lazy_burst_defer_walks[req_id] = self._lazy_walks
+        elif self._lazy_walks - first_walk >= max_defer_walks:
+            self._lazy_burst_defer_walks.pop(req_id, None)
+            return False
+
+        # Move this request's CPU hit blocks to the MRU tail so the widened
+        # lazy store evicts colder CPU entries instead of this hit.
+        for g, grp in enumerate(cpu_hit_blocks):
+            blocks = [blk for blk in grp if not blk.is_null]
+            if blocks:
+                pool = self._cpu_pool_for_group(g)
+                pool.touch(blocks)
+                pool.free_blocks(reversed(blocks))
+
+        if primary_at_risk > 0:
+            self._pending_lazy_burst_demand = max(
+                self._pending_lazy_burst_demand, load_primary
+            )
+        if ssm_at_risk > 0:
+            self._pending_lazy_ssm_burst_demand = max(
+                self._pending_lazy_ssm_burst_demand, load_ssm
+            )
+        return True
+
+    @staticmethod
+    def _compute_lazy_window(
+        target_free: int,
+        step_blocks: int,
+        burst_demand: int,
+        in_flight: int,
+        lag: int,
+    ) -> int:
+        """Compute lazy LRU scan depth covering steady-state lag pipeline and
+        burst eviction cushion without double-counting in-flight stores."""
+        pipeline_window = (lag + 1) * step_blocks
+        cushion_target = max(target_free, burst_demand)
+        cushion_window = max(0, cushion_target - in_flight)
+        return max(pipeline_window, cushion_window)
+
+    @staticmethod
     def _scan_lazy_pool(
         gpu_pool: BlockPool,
         cpu_pool: BlockPool,
         window: int,
         skip_block_ids: set[int] | None = None,
+        max_offload_blocks: int | None = None,
     ) -> tuple[list[int], list[int]]:
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        limit = (
+            num_cpu_free
+            if max_offload_blocks is None
+            else min(num_cpu_free, max_offload_blocks)
+        )
         gpu_ids: list[int] = []
         for covered, node in enumerate(
             gpu_pool.free_block_queue.iter_blocks_after(None)
         ):
-            if covered >= window or len(gpu_ids) >= num_cpu_free:
+            if covered >= window or len(gpu_ids) >= limit:
                 break
             bhash = node.block_hash
             if (
@@ -1517,14 +1746,29 @@ class SimpleCPUOffloadScheduler:
 
         self._lazy_walks += 1
         lag = max(self._lazy_store_lags, default=1)
-        window = max(self._target_free, (lag + 1) * (self._target_free // 2))
-        gpu_ids, cpu_ids = self._scan_lazy_pool(gpu_pool, self.cpu_block_pool, window)
+        in_flight_primary = sum(
+            len(t.gpu_block_ids) for t in self._store_event_to_blocks.values()
+        )
+        window = self._compute_lazy_window(
+            self._target_free,
+            self._lazy_step_blocks,
+            self._pending_lazy_burst_demand,
+            in_flight_primary,
+            lag,
+        )
+        self._pending_lazy_burst_demand = 0
+        max_pin = max(self._base_target_free, gpu_pool.get_num_free_blocks() // 2)
+        gpu_ids, cpu_ids = self._scan_lazy_pool(
+            gpu_pool, self.cpu_block_pool, window, max_offload_blocks=max_pin
+        )
 
         ssm_gpu_ids: list[int] = []
         ssm_cpu_ids: list[int] = []
         ssm_store_tips: list[_SSMStoreTip] = []
         ssm_lazy_gpu_ids: frozenset[int] = frozenset()
         req_ids: list[str] = []
+        ssm_burst_demand = self._pending_lazy_ssm_burst_demand
+        self._pending_lazy_ssm_burst_demand = 0
 
         if self._lazy_decoupled_ssm_boundary:
             assert self.cpu_ssm_block_pool is not None
@@ -1546,15 +1790,27 @@ class SimpleCPUOffloadScheduler:
                 ssm_gpu_ids.extend(boundary_ssm_gpu)
                 ssm_cpu_ids.extend(boundary_ssm_cpu)
                 if self._ssm_target_free > 0:
-                    ssm_window = max(
+                    in_flight_lazy_ssm = sum(
+                        len(t.ssm_lazy_gpu_block_ids)
+                        for t in self._store_event_to_blocks.values()
+                    )
+                    ssm_window = self._compute_lazy_window(
                         self._ssm_target_free,
-                        (lag + 1) * (self._ssm_target_free // 2),
+                        self._ssm_step_blocks,
+                        ssm_burst_demand,
+                        in_flight_lazy_ssm,
+                        lag,
+                    )
+                    ssm_max_pin = max(
+                        self._base_ssm_target_free,
+                        self._gpu_ssm_block_pool.get_num_free_blocks() // 2,
                     )
                     lazy_ssm_gpu, lazy_ssm_cpu = self._scan_lazy_pool(
                         self._gpu_ssm_block_pool,
                         self.cpu_ssm_block_pool,
                         ssm_window,
                         skip_block_ids=self._in_flight_store_ssm_gpu_blocks,
+                        max_offload_blocks=ssm_max_pin,
                     )
                     if lazy_ssm_gpu:
                         self._in_flight_store_ssm_gpu_blocks.update(lazy_ssm_gpu)
@@ -1566,11 +1822,26 @@ class SimpleCPUOffloadScheduler:
             and self.cpu_ssm_block_pool is not None
             and self._ssm_target_free > 0
         ):
-            ssm_window = max(
-                self._ssm_target_free, (lag + 1) * (self._ssm_target_free // 2)
+            in_flight_lazy_ssm = sum(
+                len(t.ssm_lazy_gpu_block_ids)
+                for t in self._store_event_to_blocks.values()
+            )
+            ssm_window = self._compute_lazy_window(
+                self._ssm_target_free,
+                self._ssm_step_blocks,
+                ssm_burst_demand,
+                in_flight_lazy_ssm,
+                lag,
+            )
+            ssm_max_pin = max(
+                self._base_ssm_target_free,
+                self._gpu_ssm_block_pool.get_num_free_blocks() // 2,
             )
             ssm_gpu_ids, ssm_cpu_ids = self._scan_lazy_pool(
-                self._gpu_ssm_block_pool, self.cpu_ssm_block_pool, ssm_window
+                self._gpu_ssm_block_pool,
+                self.cpu_ssm_block_pool,
+                ssm_window,
+                max_offload_blocks=ssm_max_pin,
             )
             ssm_lazy_gpu_ids = frozenset(ssm_gpu_ids)
 
@@ -2213,6 +2484,7 @@ class SimpleCPUOffloadScheduler:
         self._release_pending_ssm_state_hit(req_id)
         self._pending_local_hits.pop(req_id, None)
         self._peek_cache.pop(req_id, None)
+        self._lazy_burst_defer_walks.pop(req_id, None)
 
         # Handle load: defer cleanup if load is in-flight
         load_state = self._reqs_to_load.get(req_id)
@@ -2631,6 +2903,9 @@ class SimpleCPUOffloadScheduler:
 
         self._store_event_to_blocks.clear()
         self._lazy_store_walk.clear()
+        self._pending_lazy_burst_demand = 0
+        self._pending_lazy_ssm_burst_demand = 0
+        self._lazy_burst_defer_walks.clear()
         self._in_flight_store_gpu_blocks.clear()
         self._in_flight_store_ssm_gpu_blocks.clear()
         self._ssm_tips.clear()

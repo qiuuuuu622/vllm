@@ -21,18 +21,17 @@ from ..cutedsl.mla.balanced import BalancedMla
 from ..cutedsl.mla.dcp import DcpBox, resolve_partials
 from ..cutedsl.mla.prepared import PreparedMla
 from ..cutedsl.oproj.prepared import PreparedOproj
-from . import ATTENTION_MAX  # at most moe.experts.WIDE_ROWS (1024)
 
 # Decode batches (tokens) prepared when the CUDA-graph capture sizes are unknown;
 # otherwise the captured sizes up to PREPARED_MAX are (`runtime.decode`).
 BATCHES = (*range(1, 9), 16, 32, 64)
 PREPARED_MAX = BATCHES[-1]
 # Rows the attention cores (MLA, DSA, their DCP mailboxes and scratch) can prepare:
-# 96 requests x 5 DSpark verify tokens (`ATTENTION_MAX`, defined in `runtime`).
-# Captured steps of more than PREPARED_MAX requests and up to this many rows run
-# the wide step (specialized attention, stock o-projection, AttnRes and dense
-# MLP); wider steps run the stock layers. The scratch, mailboxes and fused
-# indexer buffers are sized from it when the runtime is built.
+# 96 requests x 5 DSpark verify tokens. Captured steps of more than PREPARED_MAX
+# requests and up to this many rows run the wide step (specialized attention, stock
+# o-projection, AttnRes and dense MLP); wider steps run the stock layers. The scratch,
+# mailboxes and fused indexer buffers are sized from it when the runtime is built.
+ATTENTION_MAX = 480  # at most moe.experts.WIDE_ROWS (1024)
 # Rows up to which the specialized attention layer beats the stock one at every measured
 # context (8K, 32K, 128K, AgentX; GB300, DSpark q5, fp8 KV, input projection through
 # o_proj, us per layer), per (layer kind, DCP):
@@ -193,19 +192,9 @@ class Attention:
         elif kind == "kda":
             mode = lambda b: (1 if b == 1 else 2 if b <= 8 else 0) if tp == 8 else 0
             policies = {b: (pitch, mode(b)) for b in runtime.batches}
-            # Prepare each captured verification width.
-            for q in runtime.queries:
-                if q > 1:
-                    verify = [
-                        b // q
-                        for b in batches
-                        if b % q == 0
-                        and (
-                            runtime.verify_shapes is None
-                            or (b, q) in runtime.verify_shapes
-                        )
-                    ]
-                    policies.update({(b, q): (pitch, int(tp == 8)) for b in verify})
+            # Verify steps: B requests x q tokens, each captured verify width.
+            verify = runtime.verify_keys(batches)
+            policies.update({key: (pitch, int(tp == 8)) for key in verify})
             self.core = PreparedKda(
                 attention, policies, is_conv_state_dim_first(), state_slots=runtime.q
             )

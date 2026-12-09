@@ -15,17 +15,17 @@ instead: rank r owns rows [r R, (r+1) R) of the batch padded to a multiple of
     rows -> one all-gather of the packed routing input -> routed experts on all
     tokens (the layer's own modular kernel) -> latent reduce-scatter by column
     blocks (+ per-row sum of squares) beside the shared experts, whose input is
-    all-gathered beside the routed experts -> RMSNorm of this rank's latent
-    columns and the matching row slice of up_proj, added into the shared
-    partial -> one reduce-scatter to own rows.
+    all-gathered beside the routed experts -> fused [act, RMSNorm(latent block)]
+    + single GEMM with pre-concatenated [down_proj, up_proj] -> one
+    reduce-scatter to own rows.
   The dense layer runs its MLP on all tokens between an all-gather and a
   reduce-scatter.
 
 Ownership is block-cyclic over _CHUNKS chunks of the padded batch (rank r
 owns rows [j C + r C/TP, j C + (r+1) C/TP) of chunk j, C = padded / _CHUNKS),
 so every chunk's collective spans all ranks and the o_proj -> reduce-scatter,
-shared-expert down -> reduce-scatter and all-gather -> KDA input projection
-pairs run as a two-stage pipeline.
+shared+up -> reduce-scatter and all-gather -> KDA input projection pairs run
+as a two-stage pipeline.
 
 The bytes on the links stay about the same; what goes is the replicated
 per-token work, and the collectives partly run beside compute. Every sum is
@@ -41,6 +41,9 @@ import torch
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+from vllm.models.kimi_k3.amd.ops.sp_collectives import ctas_for_world
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 
@@ -53,10 +56,23 @@ logger = init_logger(__name__)
 _CHUNKS = 2
 _ROW_ALIGN = _CHUNKS * 64
 # Workgroups of a collective on the critical path / beside compute.
-_CTAS = 128
-_CTAS_OVERLAP = 96
+# On TP8 (256 CUs, 7 xGMI links): 56 = lcm(8, 7) gives 8 CTAs/remote-peer
+# (22% of GPU, saturating all 7 xGMI links without starving concurrent GEMMs);
+# 112 = 2 * 56 gives 16 CTAs/remote-peer on non-overlapped critical paths
+# (and 112 + 64 sum CTAs = 176 <= 256 CUs).
+_CTAS = 112
+_CTAS_OVERLAP = 56
 
 _state: "_SPState | None" = None
+
+
+def _bf16_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Dispatch unquantized BF16 GEMM through ROCm's tuned-GEMM path (tgemm)
+    on HIP devices so kimik3_bf16_tuned_gemm.csv hits, falling back to
+    F.linear on CPU or non-ROCm devices."""
+    if x.is_cuda and current_platform.is_rocm():
+        return rocm_unquantized_gemm_impl(x, weight, None)
+    return torch.nn.functional.linear(x, weight)
 
 
 @triton.jit
@@ -75,8 +91,93 @@ def _norm_cols(
     tl.store(out_ptr + off, (x * rs[:, None] * w[None, :]).to(tl.bfloat16), mask=m)
 
 
+@triton.jit
+def _norm_cols_concat(
+    act_ptr,
+    act_stride,
+    lat_ptr,
+    ss_ptr,
+    w_ptr,
+    out_ptr,
+    rows,
+    K_ACT,
+    K_LAT,
+    FULL,
+    eps,
+    BR: tl.constexpr,
+    BA: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Write [act, RMSNorm(lat_cols, ss, w)] into a contiguous [rows, K_ACT + K_LAT]
+    buffer in one launch so the fused shared.down_proj + up_proj GEMM reads a
+    single contiguous activation tensor without an intermediate lat_norm copy."""
+    r = tl.program_id(0) * BR + tl.arange(0, BR)
+    rm = r < rows
+    r64 = r[:, None].to(tl.int64)
+    out_stride = K_ACT + K_LAT
+    out_row = r64 * out_stride
+    for a0 in range(0, K_ACT, BA):
+        ca = a0 + tl.arange(0, BA)
+        ma = rm[:, None] & (ca < K_ACT)[None, :]
+        a = tl.load(act_ptr + r64 * act_stride + ca[None, :], mask=ma, other=0.0)
+        tl.store(out_ptr + out_row + ca[None, :], a, mask=ma)
+    c = tl.arange(0, BN)
+    m = rm[:, None] & (c < K_LAT)[None, :]
+    off = r64 * K_LAT + c[None, :]
+    x = tl.load(lat_ptr + off, mask=m, other=0.0).to(tl.float32)
+    rs = tl.rsqrt(tl.load(ss_ptr + r, mask=rm, other=1.0) / FULL + eps)
+    w = tl.load(w_ptr + c, mask=c < K_LAT, other=0.0).to(tl.float32)
+    tl.store(
+        out_ptr + out_row + (K_ACT + c)[None, :],
+        (x * rs[:, None] * w[None, :]).to(tl.bfloat16),
+        mask=m,
+    )
+
+
+def _fused_norm_cols_concat(
+    act: torch.Tensor,
+    lat_cols: torch.Tensor,
+    ss: torch.Tensor,
+    norm_w: torch.Tensor,
+    full_width: int,
+    eps: float,
+) -> torch.Tensor:
+    """Produce contiguous `[act, RMSNorm(lat_cols, ss, norm_w)]` for the fused
+    `shared.down_proj + up_proj` GEMM."""
+    T, cw = lat_cols.shape
+    if act.stride(1) != 1:
+        act = act.contiguous()
+    k_act = act.shape[1]
+    fused_in = torch.empty(T, k_act + cw, dtype=torch.bfloat16, device=act.device)
+    if act.is_cuda:
+        _norm_cols_concat[(triton.cdiv(T, 8),)](
+            act,
+            act.stride(0),
+            lat_cols,
+            ss,
+            norm_w,
+            fused_in,
+            T,
+            k_act,
+            cw,
+            full_width,
+            eps,
+            BR=8,
+            BA=512,
+            BN=triton.next_power_of_2(cw),
+        )
+        return fused_in
+    fused_in[:, :k_act] = act.to(torch.bfloat16)
+    rs = torch.rsqrt(ss.to(torch.float32) / full_width + eps)
+    lat_norm = (
+        lat_cols.to(torch.float32) * rs[:, None] * norm_w.to(torch.float32)[None, :]
+    ).to(torch.bfloat16)
+    fused_in[:, k_act:] = lat_norm
+    return fused_in
+
+
 class _SPState:
-    def __init__(self, max_rows: int):
+    def __init__(self, max_rows: int, max_width: int = 7168):
         from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
         from vllm.models.kimi_k3.amd.ops.sp_collectives import SPCollectives
 
@@ -88,18 +189,29 @@ class _SPState:
         )
         self.dev = torch.device("cuda", torch.accelerator.current_device_index())
         self.max_rows = max_rows
-        # Symmetric buffers: "x" for all-gathers, "p" for reduce-scatter slots
-        # (and legacy routing all-gather), "r" for compact MoE routing all-gather
-        # when barrier optimization is enabled, "v" for the fp32 vector all-reduce.
+        self.ctas = ctas_for_world(_CTAS, self.world)
+        self.ctas_overlap = ctas_for_world(_CTAS_OVERLAP, self.world)
+        # Symmetric buffers: "x" for activation all-gathers, "p" for
+        # reduce-scatter slots (and legacy routing all-gather), "r" for MoE
+        # routing and auxiliary/final all-gathers (full width so aux AG never
+        # dirties "x"), "v" for the fp32 vector all-reduce.
         self.comm = SPCollectives(
             tp.device_group.group_name,
             self.rank,
             self.world,
             max_rows,
             self.dev,
+            max_width=max_width,
             opt_barriers=envs.VLLM_K3_SP_PREFILL_OPT_BARRIERS,
         )
         self.side = torch.cuda.Stream(priority=-1)
+
+    def _ctas_budget(self, overlap: bool = False) -> int:
+        attr = "ctas_overlap" if overlap else "ctas"
+        val = getattr(self, attr, None)
+        if val is None:
+            val = ctas_for_world(_CTAS_OVERLAP if overlap else _CTAS, self.world)
+        return int(val)
 
     def on_side(self, fn) -> torch.cuda.Event:
         """Run fn on the side stream after all work issued so far. Tensors it
@@ -133,11 +245,12 @@ class _SPState:
         """[<= rows, N] partial (all rows ready) -> own rows [R, N] of the sum."""
         R = rows // self.world
         out = torch.empty(R, x.shape[1], dtype=torch.bfloat16, device=self.dev)
+        ctas = self._ctas_budget(overlap=False)
 
         def fn():
             for j in range(_CHUNKS):
                 part = x[self.chunk(j, rows, x.shape[0])]
-                self.comm.rs_chunk(part, "p", _CTAS, j, _CHUNKS, R, out)
+                self.comm.rs_chunk(part, "p", ctas, j, _CHUNKS, R, out)
 
         torch.cuda.current_stream().wait_event(self.on_side(fn))
         return out
@@ -147,13 +260,17 @@ class _SPState:
         j's rows), each chunk reduce-scattered while the next one is produced."""
         R = rows // self.world
         out = torch.empty(R, n, dtype=torch.bfloat16, device=self.dev)
+        ctas_crit = self._ctas_budget(overlap=False)
+        ctas_ovl = self._ctas_budget(overlap=True)
         parts = []
         for j in range(_CHUNKS):
             part = produce(j)
             parts.append(part)  # read on the side stream until the wait below
+            # Chunks j < _CHUNKS - 1 overlap produce(j + 1); last is critical path.
+            ctas = ctas_ovl if j < _CHUNKS - 1 else ctas_crit
             ev = self.on_side(
-                lambda part=part, j=j: self.comm.rs_chunk(
-                    part, "p", _CTAS, j, _CHUNKS, R, out
+                lambda part=part, j=j, ctas=ctas: self.comm.rs_chunk(
+                    part, "p", ctas, j, _CHUNKS, R, out
                 )
             )
         torch.cuda.current_stream().wait_event(ev)
@@ -161,11 +278,27 @@ class _SPState:
         return out
 
     def ag_async(
-        self, x_own: torch.Tensor, name: str, ctas: int = _CTAS, max_width=None
+        self,
+        x_own: torch.Tensor,
+        name: str,
+        ctas: int | None = None,
+        max_width: int | None = None,
+        *,
+        chunked: bool = False,
+        ctas_overlap: int | None = None,
     ):
-        """All-gather of own rows into token order; one event per chunk."""
+        """All-gather of own rows into token order.
+
+        When `chunked=True`, pulls chunk by chunk (critical-path CTA budget for
+        chunk 0, overlap budget for subsequent chunks) with one event per chunk.
+        When `chunked=False`, pulls all chunks in a single kernel launch + event.
+        """
         x_own = x_own.contiguous()
         R = x_own.shape[0]
+        ctas_first = self._ctas_budget(overlap=False) if ctas is None else ctas
+        ctas_rest = (
+            self._ctas_budget(overlap=True) if ctas_overlap is None else ctas_overlap
+        )
         out = torch.empty(
             R * self.world, x_own.shape[1], dtype=torch.bfloat16, device=self.dev
         )
@@ -174,8 +307,16 @@ class _SPState:
         evs: list[torch.cuda.Event] = []
         with torch.cuda.stream(self.side):
             self.comm.ag_stage(x_own, name, max_width=max_width)
-            for j in range(_CHUNKS):
-                self.comm.ag_pull(name, out, j, _CHUNKS, R, ctas)
+            if chunked:
+                for j in range(_CHUNKS):
+                    self.comm.ag_pull(
+                        name, out, j, _CHUNKS, R, ctas_first if j == 0 else ctas_rest
+                    )
+                    ev = torch.cuda.Event()
+                    ev.record(self.side)
+                    evs.append(ev)
+            else:
+                self.comm.ag_pull_all(name, out, _CHUNKS, R, ctas_first)
                 ev = torch.cuda.Event()
                 ev.record(self.side)
                 evs.append(ev)
@@ -192,6 +333,8 @@ class _SPState:
         *,
         max_width1: int | None = None,
         max_width2: int | None = None,
+        chunked1: bool = False,
+        chunked2: bool = False,
     ):
         """All-gather two independent tensors behind one shared staging barrier."""
         x1_own = x1_own.contiguous()
@@ -217,21 +360,34 @@ class _SPState:
                 max_width1=max_width1,
                 max_width2=max_width2,
             )
-            for j in range(_CHUNKS):
-                self.comm.ag_pull(name1, out1, j, _CHUNKS, R1, ctas1)
+            if chunked1:
+                for j in range(_CHUNKS):
+                    self.comm.ag_pull(name1, out1, j, _CHUNKS, R1, ctas1)
+                    ev = torch.cuda.Event()
+                    ev.record(self.side)
+                    evs1.append(ev)
+            else:
+                self.comm.ag_pull_all(name1, out1, _CHUNKS, R1, ctas1)
                 ev = torch.cuda.Event()
                 ev.record(self.side)
                 evs1.append(ev)
-            for j in range(_CHUNKS):
-                self.comm.ag_pull(name2, out2, j, _CHUNKS, R2, ctas2)
+            if chunked2:
+                for j in range(_CHUNKS):
+                    self.comm.ag_pull(name2, out2, j, _CHUNKS, R2, ctas2)
+                    ev = torch.cuda.Event()
+                    ev.record(self.side)
+                    evs2.append(ev)
+            else:
+                self.comm.ag_pull_all(name2, out2, _CHUNKS, R2, ctas2)
                 ev = torch.cuda.Event()
                 ev.record(self.side)
                 evs2.append(ev)
         return out1, evs1, out2, evs2
 
-    def ag(self, x_own, name: str = "x", ctas: int = _CTAS):
+    def ag(self, x_own, name: str = "x", ctas: int | None = None):
         """All-gather of own rows; x_own may be a QuantizedActivation."""
         main = torch.cuda.current_stream()
+        ctas_val = self._ctas_budget(overlap=False) if ctas is None else ctas
         if isinstance(x_own, QuantizedActivation):
             R = x_own.data.shape[0]
             T = R * self.world
@@ -240,11 +396,11 @@ class _SPState:
             sc.view(torch.float32)[:, 0] = x_own.scale.reshape(R).float()
             if self.comm.opt_barriers and name != "p":
                 d_out, _, s_out, s_evs = self.ag_pair_async(
-                    data, name, ctas, sc, "p", ctas
+                    data, name, ctas_val, sc, "p", ctas_val
                 )
             else:
-                d_out, _ = self.ag_async(data, name, ctas)
-                s_out, s_evs = self.ag_async(sc, "p", ctas)
+                d_out, _ = self.ag_async(data, name, ctas_val)
+                s_out, s_evs = self.ag_async(sc, "p", ctas_val)
             main.wait_event(s_evs[-1])
             scale = s_out.view(torch.float32)[:, 0]
             scale = scale.reshape(T, *x_own.scale.shape[1:]).to(x_own.scale.dtype)
@@ -255,7 +411,7 @@ class _SPState:
                 torch.Size((T, *x_own.orig_shape[1:])),
                 x_own.quant_key,
             )
-        out, evs = self.ag_async(x_own, name, ctas)
+        out, evs = self.ag_async(x_own, name, ctas_val)
         main.wait_event(evs[-1])
         return out
 
@@ -293,34 +449,52 @@ def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
     return forward
 
 
+def _pipelined_bf16_chunks(
+    x: torch.Tensor, weight: torch.Tensor, evs: list[torch.cuda.Event], rows: int
+) -> torch.Tensor:
+    """Wait on each chunk's AG event in order and run `torch.mm` per chunk."""
+    T = x.shape[0]
+    main = torch.cuda.current_stream()
+    C = rows // _CHUNKS
+    chunks: list[torch.Tensor] = []
+    wt = weight.t()
+    for j, ev in enumerate(evs):
+        main.wait_event(ev)
+        r = slice(min(j * C, T), min((j + 1) * C, T))
+        if r.start < r.stop:
+            chunks.append(torch.mm(x[r], wt))
+    if not chunks:
+        return torch.empty((0, weight.shape[0]), dtype=x.dtype, device=x.device)
+    if len(chunks) == 1:
+        return chunks[0]
+    return torch.cat(chunks, dim=0)
+
+
 def _pipelined_input_proj(linear, evs, rows: int):
     """Forward of the attention's first projection, consuming its all-gathered
-    input chunk by chunk as the chunks land (unquantized weights only)."""
+    input chunk by chunk as the chunks land."""
 
     def forward(x):
-        T = x.shape[0]
-        out = torch.empty(T, linear.weight.shape[0], dtype=x.dtype, device=x.device)
-        main = torch.cuda.current_stream()
-        C = rows // _CHUNKS
-        for j, ev in enumerate(evs):
-            main.wait_event(ev)
-            r = slice(min(j * C, T), min((j + 1) * C, T))
-            torch.mm(x[r], linear.weight.t(), out=out[r])
+        out = _pipelined_bf16_chunks(x, linear.weight, evs, rows)
         return (out, None) if linear.return_bias else out
 
     return forward
 
 
-def _input_proj(attn):
+def _is_unquantized_bf16_linear(linear: Any) -> bool:
+    return (
+        linear is not None
+        and type(linear.quant_method).__name__ == "UnquantizedLinearMethod"
+        and getattr(linear, "bias", None) is None
+        and isinstance(getattr(linear, "weight", None), torch.Tensor)
+        and linear.weight.dtype == torch.bfloat16
+    )
+
+
+def _input_proj(attn: Any):
     """The KDA input projection when it can consume a chunked all-gather."""
     linear = getattr(attn, "in_proj_qkvgfab", None)
-    if (
-        linear is None
-        or type(linear.quant_method).__name__ != "UnquantizedLinearMethod"
-        or getattr(linear, "bias", None) is not None
-        or linear.weight.dtype != torch.bfloat16
-        or envs.VLLM_BATCH_INVARIANT
-    ):
+    if not _is_unquantized_bf16_linear(linear) or envs.VLLM_BATCH_INVARIANT:
         return None
     return linear
 
@@ -370,18 +544,80 @@ def _moe_supported(moe) -> bool:
     )
 
 
-def _up_proj_rows(sp: _SPState, runner) -> torch.Tensor:
-    """This rank's [hidden, latent / TP] slice of up_proj (the columns that
-    multiply its latent block), gathered once from the column shards."""
-    w = getattr(runner, "_k3_sp_up_proj", None)
-    if w is None:
-        t = runner.routed_output_transform
-        full = sp.tp.all_gather(t.up_proj.weight.contiguous(), dim=0)
+def _can_fuse_down_up(mlp: Any) -> bool:
+    down = mlp.down_proj
+    return (
+        _is_unquantized_bf16_linear(down)
+        and down.weight.ndim == 2
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
+def _down_up_weights(
+    sp: _SPState, runner: Any, mlp: Any
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+    """Return `(down_up_fused, norm_weight, up_only)` for this rank's MoE tail.
+
+    When `mlp.down_proj` is unquantized BF16 without bias, pre-concatenates
+    `[mlp.down_proj.weight, up_proj_cols]` into a single contiguous
+    `[H, K_down + cw]` weight (reusing storage on weight reload) and leaves
+    `up_only = None` so no redundant `[H, cw]` copy stays resident in HBM.
+    """
+    t = runner.routed_output_transform
+    up_src: torch.Tensor = t.up_proj.weight
+    norm_w: torch.Tensor = t.norm.weight
+    fuse = _can_fuse_down_up(mlp)
+    if fuse:
+        down_w: torch.Tensor = mlp.down_proj.weight
+        key: tuple[Any, ...] = (
+            True,
+            down_w.data_ptr(),
+            down_w._version,
+            up_src.data_ptr(),
+            up_src._version,
+            norm_w.data_ptr(),
+            norm_w._version,
+        )
+    else:
+        key = (
+            False,
+            up_src.data_ptr(),
+            up_src._version,
+            norm_w.data_ptr(),
+            norm_w._version,
+        )
+    if getattr(runner, "_k3_sp_tail_key", None) != key:
+        full = sp.tp.all_gather(up_src.contiguous(), dim=0)
         cw = full.shape[1] // sp.world
         cols = slice(sp.rank * cw, (sp.rank + 1) * cw)
-        w = runner._k3_sp_up_proj = full[:, cols].contiguous()
-        runner._k3_sp_norm_weight = t.norm.weight[cols].contiguous()
-    return w
+        up_slice = full[:, cols]
+        runner._k3_sp_norm_weight = norm_w[cols].contiguous()
+        if fuse:
+            down_w = mlp.down_proj.weight
+            target_shape = (down_w.shape[0], down_w.shape[1] + cw)
+            prev = getattr(runner, "_k3_sp_down_up_weight", None)
+            if (
+                prev is not None
+                and prev.shape == target_shape
+                and prev.dtype == down_w.dtype
+                and prev.device == down_w.device
+            ):
+                prev[:, : down_w.shape[1]].copy_(down_w)
+                prev[:, down_w.shape[1] :].copy_(up_slice)
+            else:
+                runner._k3_sp_down_up_weight = torch.cat(
+                    [down_w, up_slice], dim=1
+                ).contiguous()
+            runner._k3_sp_up_proj = None
+        else:
+            runner._k3_sp_up_proj = up_slice.contiguous()
+            runner._k3_sp_down_up_weight = None
+        runner._k3_sp_tail_key = key
+    return (
+        runner._k3_sp_down_up_weight,
+        runner._k3_sp_norm_weight,
+        runner._k3_sp_up_proj,
+    )
 
 
 def _moe(sp: _SPState, moe, y: torch.Tensor, rows: int) -> torch.Tensor:
@@ -396,6 +632,8 @@ def _moe(sp: _SPState, moe, y: torch.Tensor, rows: int) -> torch.Tensor:
     R, H = y.shape
     T = R * sp.world
     main = torch.cuda.current_stream()
+    ctas_crit = sp._ctas_budget(overlap=False)
+    ctas_ovl = sp._ctas_budget(overlap=True)
 
     # Router, top-k and the routed input projection on own rows; one
     # all-gather carries the MXFP4 latent, its scales and the routing.
@@ -423,20 +661,21 @@ def _moe(sp: _SPState, moe, y: torch.Tensor, rows: int) -> torch.Tensor:
         # Both `packed` and `y` are already ready: stage both into separate
         # quiescent buffers behind a single barrier, wait only for routing, and
         # let the shared-expert pull continue beside the routed experts.
+        # Buffer "r" stays full-width (max_width=None) so aux/final AGs can
+        # reuse it without colliding with "x".
         gathered, ev_r, x, ev_x = sp.ag_pair_async(
             packed,
             "r",
-            _CTAS,
+            ctas_crit,
             y,
             "x",
-            _CTAS_OVERLAP,
-            max_width1=packed.shape[1],
+            ctas_ovl,
         )
         main.wait_event(ev_r[-1])
     else:
         gathered = sp.ag(packed, "p")
         # The shared experts' input, gathered beside the routed experts.
-        x, ev_x = sp.ag_async(y, "x", _CTAS_OVERLAP)
+        x, ev_x = sp.ag_async(y, "x", ctas_ovl)
     gb, o, parts = gathered.view(torch.uint8), 0, []
     for n in widths:
         parts.append(gb[:, o : o + n].contiguous())
@@ -465,34 +704,51 @@ def _moe(sp: _SPState, moe, y: torch.Tensor, rows: int) -> torch.Tensor:
         del proj.min_sharded_tokens
     lat = lat[..., : runner.moe_config.hidden_dim].contiguous()
 
-    up = _up_proj_rows(sp, runner)
+    mlp = moe.shared_experts
+    down_up, norm_w, up = _down_up_weights(sp, runner, mlp)
     cw = lat.shape[1] // sp.world
     lat_cols = torch.empty(T, cw, dtype=torch.bfloat16, device=sp.dev)
     ss_part = torch.empty(T, dtype=torch.float32, device=sp.dev)
     ss = torch.empty(T, dtype=torch.float32, device=sp.dev)
 
     def latent_rs(lat=lat):
-        sp.comm.rs_cols(lat, "p", _CTAS_OVERLAP, out=lat_cols, ss=ss_part)
+        sp.comm.rs_cols(lat, "p", ctas_crit, out=lat_cols, ss=ss_part)
         sp.comm.allreduce_vec(ss_part, "v", out=ss)
 
     ev_lat = sp.on_side(latent_rs)
     main.wait_event(ev_x[-1])
-    mlp = moe.shared_experts
     act = mlp.act_fn(mlp.gate_up_proj(x)[0])
     main.wait_event(ev_lat)
-    lat_norm = torch.empty_like(lat_cols)
     norm = runner.routed_output_transform.norm
-    _norm_cols[(triton.cdiv(T, 8),)](
-        lat_cols, ss, runner._k3_sp_norm_weight, lat_norm, T, cw, lat.shape[1],
-        norm.variance_epsilon, BR=8, BN=triton.next_power_of_2(cw),
-    )  # fmt: skip
+    if down_up is not None:
+        fused_in = _fused_norm_cols_concat(
+            act, lat_cols, ss, norm_w, lat.shape[1], norm.variance_epsilon
+        )
 
-    def shared_and_up(j):
-        # Chunk j of the shared experts' down projection (partial: no
-        # all-reduce) plus this rank's latent block times its up_proj slice.
-        r = sp.chunk(j, rows)
-        part = mlp.down_proj.quant_method.apply(mlp.down_proj, act[r], None)
-        return part.addmm_(lat_norm[r], up.t())
+        def shared_and_up(j):
+            return _bf16_mm(fused_in[sp.chunk(j, rows)], down_up)
+    else:
+        assert up is not None
+        lat_norm = torch.empty_like(lat_cols)
+        _norm_cols[(triton.cdiv(T, 8),)](
+            lat_cols,
+            ss,
+            norm_w,
+            lat_norm,
+            T,
+            cw,
+            lat.shape[1],
+            norm.variance_epsilon,
+            BR=8,
+            BN=triton.next_power_of_2(cw),
+        )
+
+        def shared_and_up(j):
+            # Chunk j of the shared experts' down projection (partial: no
+            # all-reduce) plus this rank's latent block times its up_proj slice.
+            r = sp.chunk(j, rows)
+            part = mlp.down_proj.quant_method.apply(mlp.down_proj, act[r], None)
+            return part.addmm_(lat_norm[r], up.t())
 
     out = sp.rs_pipelined(rows, H, shared_and_up)
     # packed, gathered, x and lat were read on the side stream; the waits above
@@ -534,7 +790,7 @@ def _layer(
     in_proj = _input_proj(attn) if not isinstance(x, QuantizedActivation) else None
     override_in: contextlib.AbstractContextManager[Any]
     if in_proj is not None:
-        x_all, evs = sp.ag_async(x, "x")
+        x_all, evs = sp.ag_async(x, "x", chunked=True)
         override_in = _Override(in_proj, _pipelined_input_proj(in_proj, evs, rows))
     else:
         x_all, override_in = _first_rows(sp.ag(x), T), contextlib.nullcontext()
@@ -627,7 +883,9 @@ def forward(
         # Symmetric buffers are collective allocations: this first call must
         # be eager (the profile run's max-size batch), never under capture.
         mnbt = get_current_vllm_config().scheduler_config.max_num_batched_tokens
-        _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
+        _state = _SPState(
+            cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN, max_width=max(7168, H)
+        )
     sp = _state
     assert rows <= sp.max_rows, (rows, sp.max_rows)
     R = rows // sp.world
@@ -647,7 +905,7 @@ def forward(
             sp, lin, layer, positions, h, residual, prefix_delta, T, rows
         )
         if (layer_idx + 1) in model.aux_hidden_state_layers:
-            aux.append(sp.ag(h + prefix_delta)[:T])
+            aux.append(sp.ag(h + prefix_delta, "r")[:T])
     out = lin._apply_attn_res(
         h,
         residual,
@@ -658,7 +916,8 @@ def forward(
     )
     if lin.akr_final.applied(model):  # compute_logits skips the final norm then
         out = model.norm(out, None)
-    out = sp.ag(out)[:T]
+    final_buf = "x" if model.end_layer in model.aux_hidden_state_layers else "r"
+    out = sp.ag(out, final_buf)[:T]
     if aux:
         return out, aux
     return out
