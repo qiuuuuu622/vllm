@@ -579,3 +579,254 @@ def test_ubatch_runner_wires_green_ctx_streams_and_eager_sync(
 
     finish()
     assert caller_s.waited_streams == [comp_s]
+
+
+@pytest.mark.parametrize(
+    ("combine_reduction", "comm_dtype"),
+    [
+        ("bf16_local_partial_planned", "bf16"),
+        ("bf16", "nvfp4"),
+    ],
+)
+def test_flashinfer_rdma_dbo_green_ctx_uses_comm_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    combine_reduction: str,
+    comm_dtype: str,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceDelegate,
+    )
+
+    events: list[str] = []
+    dispatch_kwargs: list[dict[str, Any]] = []
+    combine_kwargs: list[dict[str, Any]] = []
+
+    class _FakeRdmaBuffer:
+        dispatch_dtype = "bf16"
+        communication_dtype = comm_dtype
+
+        def __init__(self) -> None:
+            self.combine_reduction = combine_reduction
+
+        def dispatch(
+            self, x: torch.Tensor, topk_ids: torch.Tensor, **kwargs: Any
+        ) -> Any:
+            events.append(f"dispatch(hook={kwargs['return_recv_hook']})")
+            dispatch_kwargs.append(kwargs)
+            return SimpleNamespace(
+                data=torch.zeros(2, 4, x.size(1), dtype=torch.bfloat16),
+                scales=torch.ones(2, 4, 1, dtype=torch.float32),
+                counts=torch.tensor([2, 2], dtype=torch.int32),
+                handle="fake-handle",
+                recv_hook=None if not kwargs["return_recv_hook"] else (lambda: None),
+            )
+
+        def combine(self, expert_out: torch.Tensor, handle: Any, **kwargs: Any) -> Any:
+            events.append(f"combine(hook={kwargs['return_recv_hook']})")
+            combine_kwargs.append(kwargs)
+            return SimpleNamespace(
+                recv_hook=None if not kwargs["return_recv_hook"] else (lambda: None),
+            )
+
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(rdma_pf_mod, "dbo_green_ctx_streams", lambda: (comm_s, comp_s))
+    monkeypatch.setattr(rdma_pf_mod, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_maybe_run_recv_hook",
+        lambda: events.append("maybe_run_recv_hook"),
+    )
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_switch_to_comm_sync",
+        lambda: events.append("switch_to_comm_sync"),
+    )
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_switch_to_comm",
+        lambda: events.append("switch_to_comm"),
+    )
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_switch_to_compute",
+        lambda: events.append("switch_to_compute"),
+    )
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_yield_and_switch_from_comm_to_compute",
+        lambda: events.append("yield_comm_to_compute"),
+    )
+
+    pf = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(_FakeRdmaBuffer(), _FakeRdmaBuffer()),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+    )
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    qcfg = FUSED_MOE_UNQUANTIZED_CONFIG
+
+    prep_ret = pf.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, qcfg, defer_input_quant=True
+    )
+    assert callable(prep_ret) and not isinstance(prep_ret, tuple)
+    assert dispatch_kwargs[-1]["return_recv_hook"] is False
+    assert events == ["switch_to_comm_sync", "dispatch(hook=False)"]
+
+    expert_x, expert_x_scale, meta, _, _ = prep_ret()
+    assert expert_x.shape == (2, 4, 4096)
+    assert expert_x_scale is None
+    assert meta is not None
+    assert events == [
+        "switch_to_comm_sync",
+        "dispatch(hook=False)",
+        "yield_comm_to_compute",
+    ]
+
+    events.clear()
+    out = torch.empty_like(a1)
+    fin_ret = pf.finalize_async(
+        out,
+        expert_x,
+        topk_weights,
+        topk_ids,
+        False,
+        TopKWeightAndReduceDelegate(),
+    )
+    assert callable(fin_ret) and not isinstance(fin_ret, tuple)
+    assert combine_kwargs[-1]["return_recv_hook"] is False
+    # Switched back to compute_stream immediately for parallel shared_experts.
+    assert events == [
+        "switch_to_comm_sync",
+        "combine(hook=False)",
+        "switch_to_compute",
+    ]
+    assert "maybe_run_recv_hook" not in events
+
+    events.append("shared_experts_on_compute")
+    fin_ret()
+    assert events == [
+        "switch_to_comm_sync",
+        "combine(hook=False)",
+        "switch_to_compute",
+        "shared_experts_on_compute",
+        "switch_to_comm",
+        "yield_comm_to_compute",
+    ]
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_flashinfer_rdma_without_green_ctx_or_during_capture_keeps_recv_hook(
+    monkeypatch: pytest.MonkeyPatch, capturing: bool
+) -> None:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        flashinfer_rdma as rdma_pf_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceDelegate,
+    )
+
+    events: list[str] = []
+
+    class _FakeRdmaBuffer:
+        dispatch_dtype = "bf16"
+        communication_dtype = "bf16"
+        combine_reduction = "bf16_local_partial_planned"
+
+        def dispatch(
+            self, x: torch.Tensor, topk_ids: torch.Tensor, **kwargs: Any
+        ) -> Any:
+            events.append(f"dispatch(hook={kwargs['return_recv_hook']})")
+            return SimpleNamespace(
+                data=torch.zeros(2, 4, x.size(1), dtype=torch.bfloat16),
+                scales=torch.ones(2, 4, 1, dtype=torch.float32),
+                counts=torch.tensor([2, 2], dtype=torch.int32),
+                handle="fake-handle",
+                recv_hook=lambda: events.append("dispatch_recv_hook"),
+            )
+
+        def combine(self, expert_out: torch.Tensor, handle: Any, **kwargs: Any) -> Any:
+            events.append(f"combine(hook={kwargs['return_recv_hook']})")
+            return SimpleNamespace(
+                recv_hook=lambda: events.append("combine_recv_hook"),
+            )
+
+    comm_s = _FakeStream("comm")
+    comp_s = _FakeStream("compute")
+    monkeypatch.setattr(rdma_pf_mod, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(rdma_pf_mod, "_is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_green_ctx_streams",
+        (lambda: (comm_s, comp_s)) if capturing else (lambda: None),
+    )
+    monkeypatch.setattr(rdma_pf_mod, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(
+        rdma_pf_mod,
+        "dbo_maybe_run_recv_hook",
+        lambda: events.append("maybe_run_recv_hook"),
+    )
+    for forbidden in (
+        "dbo_switch_to_comm_sync",
+        "dbo_switch_to_comm",
+        "dbo_switch_to_compute",
+        "dbo_yield_and_switch_from_comm_to_compute",
+    ):
+        monkeypatch.setattr(
+            rdma_pf_mod,
+            forbidden,
+            lambda name=forbidden: pytest.fail(f"{name} must not run"),
+        )
+
+    pf = rdma_pf_mod.FlashInferRdmaPrepareAndFinalize(
+        buffers=(_FakeRdmaBuffer(), _FakeRdmaBuffer()),
+        max_tokens_per_rank=4,
+        num_dispatchers=8,
+    )
+    a1 = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    topk_weights = torch.ones(4, 2, dtype=torch.float32)
+    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
+    qcfg = FUSED_MOE_UNQUANTIZED_CONFIG
+
+    prep_ret = pf.prepare_async(
+        a1, topk_weights, topk_ids, 16, None, False, qcfg, defer_input_quant=True
+    )
+    assert isinstance(prep_ret, tuple)
+    hook, receiver = prep_ret
+    hook()
+    expert_x, _, _, _, _ = receiver()
+
+    out = torch.empty_like(a1)
+    fin_ret = pf.finalize_async(
+        out,
+        expert_x,
+        topk_weights,
+        topk_ids,
+        False,
+        TopKWeightAndReduceDelegate(),
+    )
+    assert isinstance(fin_ret, tuple)
+    fin_hook, fin_receiver = fin_ret
+    fin_hook()
+    fin_receiver()
+
+    assert events == [
+        "dispatch(hook=True)",
+        "dispatch_recv_hook",
+        "maybe_run_recv_hook",
+        "combine(hook=True)",
+        "combine_recv_hook",
+    ]

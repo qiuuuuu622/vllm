@@ -18,15 +18,32 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.ubatching import (
+    _is_current_stream_capturing,
     dbo_current_ubatch_id,
     dbo_enabled,
+    dbo_green_ctx_streams,
     dbo_maybe_run_recv_hook,
+    dbo_switch_to_comm,
+    dbo_switch_to_comm_sync,
+    dbo_switch_to_compute,
+    dbo_yield_and_switch_from_comm_to_compute,
 )
 
 # RdmaMoeAlltoAll FP8 quantization uses 128-element blocks along hidden_dim.
 RDMA_FP8_QUANT_BLOCK_SHAPE = [128, 128]
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
+
+
+def _record_current_stream(*tensors: Any) -> None:
+    """Inform the caching allocator that the current CUDA stream uses tensors."""
+    stream = current_stream()
+    if not isinstance(stream, torch.cuda.Stream):
+        return
+    for tensor in tensors:
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            tensor.record_stream(stream)
 
 
 def _takes_fp8_block_input(quant_config: FusedMoEQuantConfig | None) -> bool:
@@ -128,6 +145,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_async(self) -> bool:
         return True
 
+    @staticmethod
+    def _use_dbo_comm_stream() -> bool:
+        """Use hardware-isolated DBO comm_stream when Green Contexts are active."""
+        return (
+            dbo_enabled()
+            and not _is_current_stream_capturing()
+            and dbo_green_ctx_streams() is not None
+        )
+
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
         if self.global_to_physical is None:
             return topk_ids
@@ -213,7 +239,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             x_scales = normalize_batched_scales_shape(x_scales, num_experts)
         return x_q, x_scales
 
-    def prepare_async(
+    def _prepare(
         self,
         a1: torch.Tensor,
         topk_weights: torch.Tensor,
@@ -223,7 +249,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
-    ) -> tuple[Callable, mk.ReceiverType]:
+    ) -> tuple[Callable | None, mk.ReceiverType]:
         if a1.dtype != torch.bfloat16:
             raise ValueError(
                 "FlashInfer RDMA MoE AlltoAll requires bfloat16 activations, "
@@ -270,6 +296,40 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             dispatch_weights = w.to(torch.float32).contiguous()
 
+        use_comm_stream = self._use_dbo_comm_stream()
+        if use_comm_stream:
+            dbo_switch_to_comm_sync()
+            _record_current_stream(x_in, dispatch_topk_ids, dispatch_weights)
+            result = buf.dispatch(
+                x_in,
+                dispatch_topk_ids,
+                input_dtype="bf16",
+                output_dtype=output_dtype,
+                nvfp4_global_scale=self.nvfp4_global_scale,
+                topk_weights=dispatch_weights,
+                return_recv_hook=False,
+            )
+            self.handles[a2a_idx] = result.handle
+
+            def _comm_stream_receiver() -> mk.PrepareResultType:
+                dbo_yield_and_switch_from_comm_to_compute()
+                _record_current_stream(result.data, result.scales, result.counts)
+                expert_x, expert_x_scale = self._postprocess_recv(
+                    result.data,
+                    result.scales,
+                    result.counts,
+                    quant_config,
+                    defer_input_quant,
+                    wire_fp8,
+                )
+                expert_tokens_meta = mk.ExpertTokensMetadata(
+                    expert_num_tokens=result.counts,
+                    expert_num_tokens_cpu=None,
+                )
+                return expert_x, expert_x_scale, expert_tokens_meta, None, None
+
+            return None, _comm_stream_receiver
+
         result = buf.dispatch(
             x_in,
             dispatch_topk_ids,
@@ -298,6 +358,31 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         return result.recv_hook, _receiver
 
+    def prepare_async(
+        self,
+        a1: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        num_experts: int,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+    ) -> tuple[Callable, mk.ReceiverType] | mk.ReceiverType:
+        recv_hook, receiver = self._prepare(
+            a1,
+            topk_weights,
+            topk_ids,
+            num_experts,
+            expert_map,
+            apply_router_weight_on_input,
+            quant_config,
+            defer_input_quant=defer_input_quant,
+        )
+        if recv_hook is None:
+            return receiver
+        return recv_hook, receiver
+
     def prepare(
         self,
         a1: torch.Tensor,
@@ -309,7 +394,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
     ) -> mk.PrepareResultType:
-        hook, receiver = self.prepare_async(
+        recv_hook, receiver = self._prepare(
             a1,
             topk_weights,
             topk_ids,
@@ -319,7 +404,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             quant_config,
             defer_input_quant=defer_input_quant,
         )
-        hook()
+        if recv_hook is not None:
+            recv_hook()
         return receiver()
 
     def _finalize(
@@ -340,19 +426,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         buf = self._buffer(a2a_idx)
         handle = self.handles[a2a_idx]
         assert handle is not None
-        do_recv_hook = dbo_enabled() or do_async
+        use_comm_stream = self._use_dbo_comm_stream()
+        do_recv_hook = False if use_comm_stream else (dbo_enabled() or do_async)
 
-        dbo_maybe_run_recv_hook()
+        if not use_comm_stream:
+            dbo_maybe_run_recv_hook()
         expert_out = fused_expert_output.contiguous()
 
-        if buf.combine_reduction == _PLANNED_REDUCTION:
-            result = buf.combine(
-                expert_out,
-                handle,
-                out=output,
-                return_recv_hook=do_recv_hook,
-            )
-        else:
+        planned = buf.combine_reduction == _PLANNED_REDUCTION
+        combine_topk_ids: torch.Tensor | None = None
+        combine_topk_weights: torch.Tensor | None = None
+        global_scale: torch.Tensor | None = None
+        if not planned:
             combine_topk_ids = (
                 self._map_global_to_physical_ids(topk_ids).to(torch.int32).contiguous()
             )
@@ -367,6 +452,25 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if buf.communication_dtype == "nvfp4"
                 else None
             )
+
+        if use_comm_stream:
+            dbo_switch_to_comm_sync()
+            _record_current_stream(
+                expert_out,
+                combine_topk_ids,
+                combine_topk_weights,
+                global_scale,
+                output,
+            )
+
+        if planned:
+            result = buf.combine(
+                expert_out,
+                handle,
+                out=output,
+                return_recv_hook=do_recv_hook,
+            )
+        else:
             result = buf.combine(
                 expert_out,
                 handle,
@@ -376,6 +480,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 out=output,
                 return_recv_hook=do_recv_hook,
             )
+
+        if use_comm_stream:
+            # Switch back to compute_stream immediately so modular_kernel runs
+            # shared_experts on compute SMs in parallel with RDMA combine.
+            dbo_switch_to_compute()
+
+            def _comm_stream_finalize_receiver() -> None:
+                dbo_switch_to_comm()
+                dbo_yield_and_switch_from_comm_to_compute()
+                _record_current_stream(output)
+
+            return None, _comm_stream_finalize_receiver
 
         return result.recv_hook, lambda: None
 
@@ -387,7 +503,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         topk_ids: torch.Tensor,
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
-    ) -> tuple[Callable, Callable]:
+    ) -> tuple[Callable, Callable] | Callable:
         recv_hook, receiver = self._finalize(
             output,
             fused_expert_output,
@@ -397,7 +513,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             weight_and_reduce_impl,
             do_async=True,
         )
-        assert recv_hook is not None
+        if recv_hook is None:
+            return receiver
         return recv_hook, receiver
 
     def finalize(
@@ -409,7 +526,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
-        self._finalize(
+        _, receiver = self._finalize(
             output,
             fused_expert_output,
             topk_weights,
@@ -418,3 +535,4 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             weight_and_reduce_impl,
             do_async=False,
         )
+        receiver()
