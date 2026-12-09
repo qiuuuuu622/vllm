@@ -777,3 +777,143 @@ def test_dspark_mxfp4_draft_falls_back_from_nvfp4_only_target_moe_backend(
 
     draft_cfg = dspark_utils.build_dspark_draft_vllm_config(fake_vllm_cfg)  # type: ignore[arg-type]
     assert draft_cfg.kernel_config.moe_backend == expected_draft_backend
+
+
+def test_humming_mxfp4_runs_small_calls_on_nosync(monkeypatch):
+    """With the nosync kernel built, a call takes it when it fits (decided
+    rank-uniformly by the kernel), and the Humming modular kernel otherwise."""
+    monkeypatch.setattr(Mxfp4MoEMethod, "apply", lambda self, *args: "humming")
+    method = object.__new__(quantization.HummingMxfp4MoEMethod)
+    args = (torch.zeros(4, 8), "weights", "ids", "shared", "shared input")
+    assert method.apply("layer", *args) == "humming"
+    fits = [True]
+    method._nosync = SimpleNamespace(
+        runs=lambda num_tokens: fits[0], apply=lambda *call: ("nosync", call)
+    )
+    assert method.apply("layer", *args) == ("nosync", args)
+    fits[0] = False
+    assert method.apply("layer", *args) == "humming"
+
+
+@pytest.mark.parametrize(
+    ("case", "events", "logged"),
+    [
+        ("target", ["tc", "copy", "humming", "build", "warmup"], []),
+        ("off", ["humming"], []),
+        ("draft", ["humming"], [("the DSpark/MTP draft layers", True)]),
+        ("unsupported", ["humming"], [("the routed experts", False)]),
+        ("fallback", ["tc", "copy", "humming"], [("the routed experts", False)]),
+        ("rejected", ["tc", "copy", "humming"], [("the routed experts", False)]),
+    ],
+)
+def test_humming_mxfp4_builds_nosync_after_loading(monkeypatch, case, events, logged):
+    """The kernel copies the checkpoint's experts before Humming converts
+    them, and is built and warmed up once the Humming kernel exists; every
+    unsupported layer keeps Humming with one log line."""
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+        NosyncSettings,
+    )
+
+    seen: list[str] = []
+    logs: list[tuple[str, bool]] = []
+
+    def humming(self, layer):
+        seen.append("humming")
+        self.moe_kernel = SimpleNamespace(fused_experts=object())
+
+    class FakeNosync:
+        capacity = 224
+        weight_bytes = 2**20
+
+        def __init__(self, moe, settings, weights):
+            if case == "rejected":
+                raise ValueError("FlashInfer geometry check")
+            assert weights == "copied experts"
+            seen.append("build")
+
+        def warmup(self):
+            seen.append("warmup")
+
+    monkeypatch.setattr(Mxfp4MoEMethod, "process_weights_after_loading", humming)
+    monkeypatch.setattr(
+        quantization,
+        "unsupported_reasons",
+        lambda layer, settings: ("EPLB",) if case == "unsupported" else (),
+    )
+    monkeypatch.setattr(
+        quantization,
+        "fallback_unsupported_reasons",
+        lambda kernel: ("unreduced",) if case == "fallback" else (),
+    )
+    monkeypatch.setattr(
+        quantization, "warn_if_gin_traffic_class_unset", lambda s: seen.append("tc")
+    )
+    monkeypatch.setattr(
+        quantization,
+        "nosync_expert_weights",
+        lambda *tensors: seen.append("copy") or "copied experts",
+    )
+    monkeypatch.setattr(
+        quantization,
+        "log_nosync_off",
+        lambda subject, reasons, info=False: logs.append((subject, info)),
+    )
+    monkeypatch.setattr(quantization, "FlashInferNosyncMoE", FakeNosync)
+
+    method = object.__new__(quantization.HummingMxfp4MoEMethod)
+    if case != "off":
+        method._nosync_settings = NosyncSettings("auto", 224)
+    method._num_target_layers = 43
+    method.moe = SimpleNamespace(ep_size=16)
+    tensor = torch.zeros(1)
+    layer = SimpleNamespace(
+        layer_name=f"model.layers.{43 if case == 'draft' else 42}.ffn.experts",
+        w13_weight=tensor,
+        w2_weight=tensor,
+        w13_weight_scale=tensor,
+        w2_weight_scale=tensor,
+    )
+    method.process_weights_after_loading(layer)
+    assert seen == events
+    assert logs == logged
+    assert isinstance(method._nosync, FakeNosync) == (case == "target")
+    if case == "target":
+        with pytest.raises(NotImplementedError, match="reloading weights"):
+            method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize("capability", [90, 100])
+def test_nosync_off_outside_sm12x_and_for_nvfp4(monkeypatch, capability):
+    """Other GPUs and NVFP4 experts keep their methods and say why once."""
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+        NosyncSettings,
+    )
+
+    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
+    monkeypatch.setattr(
+        quantization, "nosync_settings", lambda: NosyncSettings("auto", 224)
+    )
+    monkeypatch.setattr(
+        quantization, "device_capability", lambda: divmod(capability, 10)
+    )
+    logs: list[tuple[str, tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        quantization,
+        "log_nosync_off",
+        lambda subject, reasons, info=False: logs.append((subject, tuple(reasons))),
+    )
+    monkeypatch.setattr(
+        Mxfp4MoEMethod,
+        "__init__",
+        lambda self, moe, activation_key=None: setattr(self, "experts_cls", None),
+    )
+    quantization.mxfp4_moe_method(SimpleNamespace(moe_backend="auto"))
+    major, minor = divmod(capability, 10)
+    assert logs == [
+        ("the routed experts", (f"compute capability {major}.{minor}, needs 12.0",))
+    ]
+    monkeypatch.setattr(
+        quantization, "ModelOptNvFp4FusedMoE", lambda quant_config, moe_config: None
+    )
+    quantization.nvfp4_moe_method(None, SimpleNamespace())  # type: ignore[arg-type]
+    assert logs[-1][0] == "the NVFP4 routed experts"

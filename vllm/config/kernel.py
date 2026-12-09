@@ -342,6 +342,9 @@ LinearBackend = Literal[
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 FlashInferMoeEpCombineDtype = Literal["bf16", "int8"]
 FlashInferMoeEpRowSchedule = Literal["auto", "m64", "m128"]
+FlashInferMoeEpNosyncTransport = Literal["auto", "p2p", "nic"]
+# Rows per rank the SM120 nosync MegaMoE workspace holds at most.
+FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS = 224
 
 
 @config
@@ -648,6 +651,32 @@ class KernelConfig:
     """Expert tile row schedule for FlashInfer SM120 Cake MegaMoE (`"auto"`
     per-GPU tile-count model, `"m64"`, or `"m128"`)."""
 
+    flashinfer_moe_ep_nosync: bool = False
+    """Run expert-parallel MoE calls of at most
+    `flashinfer_moe_ep_nosync_max_tokens` tokens per rank on FlashInfer's SM120
+    nosync MegaMoE (`sm120_mxfp4_mxfp8_bf16_nosync`: route exchange, MXFP8
+    dispatch, FC1/SwiGLU/FC2 and BF16 combine in one persistent kernel per
+    layer); larger calls keep `moe_backend` and `--all2all-backend`. Applies to
+    the DeepSeek-V4.1 MXFP4 routed experts on SM120 under DP+EP with at most 32
+    EP ranks and EPLB off; other deployments keep the configured path and log
+    why. The kernel holds its own copy of the routed expert weights."""
+
+    flashinfer_moe_ep_nosync_transport: FlashInferMoeEpNosyncTransport = "auto"
+    """How the nosync MegaMoE ranks reach each other: `"auto"` (PCIe
+    peer-to-peer where NCCL maps a pair, NCCL GIN over the NIC elsewhere, e.g.
+    across sockets and hosts), `"p2p"` (peer-to-peer only, one host) or
+    `"nic"` (NCCL GIN for every pair). GIN needs NCCL >= 2.30.7 with the Device
+    API and takes its RoCE traffic class from `NCCL_GIN_IB_TC`, else
+    `NCCL_IB_TC`."""
+
+    flashinfer_moe_ep_nosync_max_tokens: int = Field(
+        default=FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS,
+        ge=1,
+        le=FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS,
+    )
+    """Most tokens per rank a call may have to run on the nosync MegaMoE; it
+    also sizes the kernel's workspace."""
+
     pcie_ipc_ar_codec: Literal["bf16", "int8", "auto"] = "bf16"
     """Wire codec for FlashInfer PCIe IPC all-reduce (`"bf16"` native precision
     default, `"int8"` block-128 symmetric INT8 hypercube on TP4/TP8 BF16/FP16
@@ -711,6 +740,7 @@ class KernelConfig:
     @field_validator(
         "flashinfer_moe_ep_combine_dtype",
         "flashinfer_moe_ep_row_schedule",
+        "flashinfer_moe_ep_nosync_transport",
         "pcie_ipc_rs_codec",
         mode="before",
     )

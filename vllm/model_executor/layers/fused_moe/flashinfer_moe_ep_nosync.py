@@ -1,0 +1,439 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""FlashInfer's SM120 nosync MegaMoE for the small calls of an expert-parallel
+MoE layer (`KernelConfig.flashinfer_moe_ep_nosync`).
+
+`sm120_mxfp4_mxfp8_bf16_nosync` runs a layer's routed experts as one
+persistent kernel: it exchanges the routes, sends each token's MXFP8 row to the
+ranks holding its experts (PCIe peer-to-peer stores, or NCCL GIN puts over the
+NIC), runs FC1, clamped SwiGLU and FC2 there, and sums the BF16 partials it
+gets back with the routing weights. Its workspace holds at most 224 tokens per
+rank, and a group spans at most 32 ranks.
+
+`FlashInferNosyncMoE` runs the kernel as a plain `MoEEpMegaLayer` beside the
+layer's modular kernel, which keeps every call the kernel does not take (the
+pairing FlashInfer's `MoEEpLayer(nosync=NosyncOptions())` makes with its own
+backends). Every EP rank must take the same kernel for a call, so the choice
+depends only on values all of them share (`max_rank_tokens`).
+
+Adapted from vllm-project/vllm#69147.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
+
+import torch
+
+from vllm.config import get_current_vllm_config_or_none
+from vllm.config.kernel import FlashInferMoeEpNosyncTransport
+from vllm.distributed import get_ep_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
+from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_moe_ep_nosync
+from vllm.utils.import_utils import _get_runtime_nccl_version
+
+if TYPE_CHECKING:
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+
+logger = init_logger(__name__)
+
+# Limits of the kernel (flashinfer/moe_ep/backends/mega/kernel/sm120/
+# mxfp4_mxfp8_bf16_nosync). Groups of more than 8 ranks load its 32-rank build,
+# which holds fewer experts per rank.
+_CAPABILITY = (12, 0)
+_MAX_RANKS = 32
+_ONE_HOST_BUILD_RANKS = 8
+_MAX_LOCAL_EXPERTS = 256
+_MAX_LOCAL_EXPERTS_WIDE = 64
+_MAX_TOP_K = 8
+_MAX_HIDDEN = 7936
+_ALIGNMENT = 256
+# GIN puts need the NCCL Device API; NCCL takes the traffic class of their
+# queue pairs from the first of these variables that is set.
+_GIN_MIN_NCCL_VERSION = 23007  # 2.30.7
+_GIN_TRAFFIC_CLASS_ENVS = ("NCCL_GIN_IB_TC", "NCCL_IB_TC")
+
+
+@dataclass(frozen=True)
+class NosyncSettings:
+    """`KernelConfig.flashinfer_moe_ep_nosync*` and the parallel options the
+    kernel depends on, read while the model is built."""
+
+    transport: FlashInferMoeEpNosyncTransport
+    max_tokens_per_rank: int
+    microbatching: bool = False
+    elastic_ep: bool = False
+
+    @property
+    def uses_gin(self) -> bool:
+        """Whether some pairs of ranks may talk over NCCL GIN."""
+        return self.transport != "p2p"
+
+
+def nosync_settings(vllm_config: VllmConfig | None = None) -> NosyncSettings | None:
+    """The opt-in of the current config, or None when it is off."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    if not getattr(kernel_config, "flashinfer_moe_ep_nosync", False):
+        return None
+    assert vllm_config is not None
+    parallel_config = vllm_config.parallel_config
+    return NosyncSettings(
+        transport=kernel_config.flashinfer_moe_ep_nosync_transport,
+        max_tokens_per_rank=kernel_config.flashinfer_moe_ep_nosync_max_tokens,
+        microbatching=parallel_config.use_ubatching,
+        elastic_ep=parallel_config.enable_elastic_ep,
+    )
+
+
+def log_nosync_off(subject: str, reasons: Sequence[str], *, info: bool = False) -> None:
+    """Say once why `subject` keeps the configured MoE path."""
+    log = logger.info_once if info else logger.warning_once
+    log(
+        "flashinfer_moe_ep_nosync: %s keep the configured MoE path (%s).",
+        subject,
+        "; ".join(reasons),
+    )
+
+
+def device_capability() -> tuple[int, int] | None:
+    """This GPU's compute capability."""
+    capability = current_platform.get_device_capability()
+    return None if capability is None else (capability.major, capability.minor)
+
+
+def capability_reason(capability: tuple[int, int] | None) -> str:
+    """The reason a GPU of another compute capability gives."""
+    found = "unknown" if capability is None else f"{capability[0]}.{capability[1]}"
+    return f"compute capability {found}, needs 12.0"
+
+
+def deployment_unsupported_reasons(
+    moe: FusedMoEConfig,
+    settings: NosyncSettings,
+    *,
+    capability: tuple[int, int] | None,
+    spans_hosts: bool,
+) -> tuple[str, ...]:
+    """Why the deployment's MoE layers cannot run the kernel; empty when they
+    can. Every input is the same on every EP rank, so all ranks agree."""
+    reasons: list[str] = []
+    if capability != _CAPABILITY:
+        reasons.append(capability_reason(capability))
+    parallel = moe.moe_parallel_config
+    ep_size = parallel.ep_size
+    if not parallel.use_all2all_kernels:
+        reasons.append("no expert-parallel all2all, needs DP+EP")
+    elif ep_size > _MAX_RANKS:
+        reasons.append(f"{ep_size} EP ranks, at most {_MAX_RANKS}")
+    if parallel.pcp_size > 1:
+        reasons.append("prefill context parallelism")
+    if parallel.enable_eplb or moe.num_experts != moe.num_logical_experts:
+        reasons.append("EPLB")
+    if settings.microbatching:
+        reasons.append("microbatching (DBO)")
+    if settings.elastic_ep:
+        reasons.append("elastic EP")
+    if moe.is_lora_enabled:
+        reasons.append("LoRA")
+    if moe.activation != MoEActivation.SILU:
+        reasons.append(f"{moe.activation.value} activation, needs SwiGLU")
+    if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
+        reasons.append("SwiGLU alpha or beta")
+    if moe.has_bias:
+        reasons.append("expert bias")
+    if moe.in_dtype != torch.bfloat16:
+        reasons.append(f"{moe.in_dtype} activations, needs bfloat16")
+    if moe.experts_per_token > _MAX_TOP_K:
+        reasons.append(f"top-{moe.experts_per_token} routing, at most {_MAX_TOP_K}")
+    if moe.hidden_dim % _ALIGNMENT or moe.hidden_dim > _MAX_HIDDEN:
+        reasons.append(
+            f"hidden size {moe.hidden_dim}, needs a multiple of {_ALIGNMENT} "
+            f"up to {_MAX_HIDDEN}"
+        )
+    if moe.intermediate_size_per_partition % _ALIGNMENT:
+        reasons.append(
+            f"intermediate size {moe.intermediate_size_per_partition}, needs a "
+            f"multiple of {_ALIGNMENT}"
+        )
+    local_experts, remainder = divmod(moe.num_experts, ep_size)
+    max_local = (
+        _MAX_LOCAL_EXPERTS
+        if ep_size <= _ONE_HOST_BUILD_RANKS
+        else _MAX_LOCAL_EXPERTS_WIDE
+    )
+    if remainder:
+        reasons.append(f"{moe.num_experts} experts over {ep_size} EP ranks")
+    elif local_experts > max_local:
+        reasons.append(
+            f"{local_experts} experts per rank, at most {max_local} with "
+            f"{ep_size} ranks"
+        )
+    if settings.transport == "p2p" and spans_hosts:
+        reasons.append("transport 'p2p' across hosts, needs 'auto' or 'nic'")
+    return tuple(reasons)
+
+
+def runtime_unsupported_reasons(settings: NosyncSettings) -> tuple[str, ...]:
+    """What this process lacks to run the kernel with `settings.transport`."""
+    reasons: list[str] = []
+    if not has_flashinfer_moe_ep_nosync():
+        reasons.append("FlashInfer without sm120_mxfp4_mxfp8_bf16_nosync")
+    if settings.uses_gin:
+        version = _get_runtime_nccl_version()
+        if version is None or version < _GIN_MIN_NCCL_VERSION:
+            found = (
+                "unknown"
+                if version is None
+                else f"{version // 10000}.{version // 100 % 100}.{version % 100}"
+            )
+            reasons.append(f"NCCL {found}, GIN needs 2.30.7 or newer")
+        process_group_nccl = getattr(torch.distributed, "ProcessGroupNCCL", None)
+        if not hasattr(process_group_nccl, "_comm_ptr"):
+            reasons.append("ProcessGroupNCCL without _comm_ptr, which GIN needs")
+    return tuple(reasons)
+
+
+def layer_unsupported_reasons(layer: RoutedExperts) -> tuple[str, ...]:
+    """Why a layer's experts cannot run the kernel; empty when they can."""
+    reasons: list[str] = []
+    if is_weights_pre_processed():
+        reasons.append("pre-processed weights, needs the checkpoint's tensors")
+    if layer.expert_placement_strategy != "linear":
+        reasons.append(f"{layer.expert_placement_strategy} expert placement")
+    if layer.apply_router_weight_on_input:
+        reasons.append("router weights applied to the input")
+    return tuple(reasons)
+
+
+def unsupported_reasons(
+    layer: RoutedExperts, settings: NosyncSettings
+) -> tuple[str, ...]:
+    """Every reason a layer cannot run the kernel; empty when it can."""
+    moe = layer.moe_config
+    spans_hosts = (
+        settings.transport == "p2p"
+        and moe.moe_parallel_config.use_all2all_kernels
+        and ep_group_spans_hosts()
+    )
+    return (
+        deployment_unsupported_reasons(
+            moe, settings, capability=device_capability(), spans_hosts=spans_hosts
+        )
+        + layer_unsupported_reasons(layer)
+        + runtime_unsupported_reasons(settings)
+    )
+
+
+def fallback_unsupported_reasons(
+    moe_kernel: mk.FusedMoEKernel | None,
+) -> tuple[str, ...]:
+    """Why the layer's modular kernel cannot share calls with the nosync kernel.
+
+    A call takes either of them, so both must take the same unquantized rows
+    and hand the runner the same output: the routed experts' weighted sum for
+    this rank's rows, which an all2all combine returns as already reduced.
+    """
+    if moe_kernel is None or moe_kernel.is_monolithic:
+        return ("no modular MoE kernel to fall back to",)
+    reasons: list[str] = []
+    if not moe_kernel.output_is_reduced():
+        reasons.append(
+            f"{type(moe_kernel.prepare_finalize).__name__} leaves the routed "
+            "output unreduced"
+        )
+    if moe_kernel.input_quant_key() is not None:
+        reasons.append("pre-quantized expert input")
+    return tuple(reasons)
+
+
+def warn_if_gin_traffic_class_unset(settings: NosyncSettings) -> None:
+    """GIN queue pairs take no traffic class from the kernel. On the port's
+    default, lossy class, FC2 partials get dropped under load and the layer
+    stalls (flashinfer#9657), so ask for the lossless one."""
+    if not settings.uses_gin or any(os.environ.get(n) for n in _GIN_TRAFFIC_CLASS_ENVS):
+        return
+    logger.warning_once(
+        "flashinfer_moe_ep_nosync: transport %r may send over NCCL GIN, but "
+        "neither NCCL_GIN_IB_TC nor NCCL_IB_TC is set, so its RoCE queue pairs "
+        "use the port's default traffic class, where dropped FC2 partials stall "
+        "the layer. Set one of them to the lossless class "
+        "(VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS does not apply to this kernel).",
+        settings.transport,
+    )
+
+
+def ep_group_spans_hosts() -> bool:
+    """Whether the EP group spans hosts, as its all2all manager found at start
+    (True when the group has none)."""
+    communicator = get_ep_group().device_communicator
+    manager = getattr(communicator, "all2all_manager", None)
+    return bool(getattr(manager, "internode", True))
+
+
+def nosync_expert_weights(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> Any:
+    """The kernel's copy of a layer's MXFP4 experts.
+
+    Takes the checkpoint layout (packed E2M1 `[E, 2I, H/2]` gate rows then up
+    rows and `[E, H, I/2]`, UE8M0 scales per 32) and returns FlashInfer's
+    `NosyncMegaWeights`, which share no storage with the inputs: the layer's
+    own backend converts those next.
+    """
+    import flashinfer.moe_ep as fi
+
+    weights = fi.preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights(
+        fi.PrequantizedMoEWeights(
+            w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale
+        ),
+        hidden_size=w13.shape[2] * 2,
+        intermediate_size=w2.shape[2] * 2,
+    )
+    if weights.w2.untyped_storage().data_ptr() == w2.untyped_storage().data_ptr():
+        weights = replace(weights, w2=weights.w2.clone())
+    return weights
+
+
+def max_rank_tokens(num_tokens: int, cpu_group: Any, ep_size: int) -> int:
+    """The largest token count any EP rank has in this call, the same on every
+    rank.
+
+    DP and SP steps carry every DP rank's token count, synchronized before the
+    step (`DPMetadata`). A CUDA graph keeps the kernel chosen while it was
+    captured: every rank captures the same padded sizes, and before each step
+    the DP ranks agree on the graph mode and pad to the same size, so a
+    FULL_DECODE_ONLY bucket runs the nosync kernel on every rank exactly when
+    its padded size fits the workspace, and an eager step decides from the
+    same synchronized counts. Other eager calls ask the EP group with one host
+    all-reduce.
+    """
+    if is_forward_context_available():
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is not None:
+            return int(dp_metadata.num_tokens_across_dp_cpu.max())
+    if ep_size == 1 or current_platform.is_current_stream_capturing():
+        return num_tokens
+    largest = torch.tensor([num_tokens], dtype=torch.int64)
+    torch.distributed.all_reduce(
+        largest, op=torch.distributed.ReduceOp.MAX, group=cpu_group
+    )
+    return int(largest.item())
+
+
+class FlashInferNosyncMoE:
+    """A MoE layer's nosync kernel, beside its modular kernel.
+
+    The layers share one workspace, which the first `warmup` allocates. Both
+    and every call are collective over the EP group: all ranks build and warm
+    up the same layers in the same order and take the same kernel per call.
+    """
+
+    def __init__(
+        self, moe: FusedMoEConfig, settings: NosyncSettings, weights: Any
+    ) -> None:
+        import flashinfer.moe_ep as fi
+
+        ep_group = get_ep_group()
+        # Fixed for the process: CUDA graphs capture the workspace's buffers.
+        self.capacity = min(settings.max_tokens_per_rank, moe.max_num_tokens)
+        limit = moe.swiglu_limit
+        self._layer = fi.MoEEpMegaLayer(
+            fi.BootstrapConfig(
+                world_size=ep_group.world_size,
+                rank=ep_group.rank_in_group,
+                device=torch.accelerator.current_device_index(),
+                process_group=ep_group.device_group,
+            ),
+            fi.FleetParams(
+                num_experts=moe.num_experts,
+                max_tokens_per_rank=self.capacity,
+                token_hidden_size=moe.hidden_dim,
+            ),
+            None,
+            fi.MegaConfig(
+                megakernel=fi.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
+                    intermediate_size=weights.w2.shape[2] * 2,
+                    top_k=moe.experts_per_token,
+                    swiglu_limit=math.inf if limit is None else float(limit),
+                    transport=settings.transport,
+                ),
+                quantize_input=True,
+                preprocess_weights=False,
+                transformed_weights=weights,
+            ),
+        )
+        self._tensors = fi.MoEEpTensors
+        self._cpu_group = ep_group.cpu_group
+        self._ep_size = ep_group.world_size
+        self.weight_bytes = sum(
+            t.nbytes
+            for t in (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale)
+        )
+
+    def warmup(self) -> None:
+        """Run one call so that CUDA graphs can capture the kernel.
+
+        A kernel gives up on peers that do not arrive within 30 s, so the ranks
+        first finish their queued work and meet.
+        """
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=self._cpu_group)
+        self._layer.warmup()
+
+    def runs(self, num_tokens: int) -> bool:
+        """Whether this call runs on the kernel."""
+        bound = max_rank_tokens(num_tokens, self._cpu_group, self._ep_size)
+        return bound <= self.capacity
+
+    def apply(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: SharedExpertsInput | None,
+    ) -> torch.Tensor:
+        """The routed experts' weighted sum for this rank's rows, in a tensor
+        of its own (not a view of the shared workspace)."""
+        if hidden_states.shape[0] > self.capacity:
+            raise RuntimeError(
+                f"{hidden_states.shape[0]} rows on this rank exceed the nosync "
+                f"MegaMoE workspace ({self.capacity}) its peers agreed on"
+            )
+        output = self._layer.forward(
+            self._tensors(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids.to(torch.int64),
+                topk_weights=topk_weights.to(torch.float32),
+            )
+        )
+        if shared_experts is not None:
+            # Where the all2all modular kernel runs them, after its combine.
+            assert shared_experts_input is not None
+            shared_experts(
+                shared_experts_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+            )
+        return output

@@ -12,6 +12,8 @@ the MXFP8 linear layers and of the MXFP4 routed experts:
   size to a multiple of 64 instead of 128, and leave their top-k reduction to
   the next mHC boundary. vLLM picks the experts' backend: Marlin on A100,
   Humming on H100 unless `--moe-backend marlin` is given.
+- On SM120 with `flashinfer_moe_ep_nosync`, the MXFP4 experts run the DP+EP
+  calls that fit FlashInfer's nosync MegaMoE on it.
 
 Every other GPU gets the stock methods.
 """
@@ -22,9 +24,10 @@ import copy
 import functools
 from typing import TYPE_CHECKING, Any
 
+import regex as re
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -33,6 +36,18 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
     fused_marlin_moe,
+)
+from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+    FlashInferNosyncMoE,
+    NosyncSettings,
+    capability_reason,
+    device_capability,
+    fallback_unsupported_reasons,
+    log_nosync_off,
+    nosync_expert_weights,
+    nosync_settings,
+    unsupported_reasons,
+    warn_if_gin_traffic_class_unset,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
@@ -50,16 +65,24 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig, RoutedExperts
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         ExpertTokensMetadata,
         FusedMoEExperts,
     )
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
 logger = init_logger(__name__)
+
+# The decoder layer index in a routed-experts layer's name.
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def mxfp8_linear_as_bf16() -> bool:
@@ -403,12 +426,120 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
     """The MXFP4 routed experts on SM12x: prefer Humming's indexed experts
     (`DeferringHummingExperts`) under `moe_backend="auto"` so SM12x MXFP4 layers
     (including MTP/DSpark draft layers) run native MXFP8 W4A8 with deferred
-    top-k finalize instead of falling through to `DeepGemmFP4Experts`."""
+    top-k finalize instead of falling through to `DeepGemmFP4Experts`.
+
+    With `flashinfer_moe_ep_nosync`, the target model's layers run every call
+    that fits FlashInfer's SM120 nosync MegaMoE on it (`FlashInferNosyncMoE`),
+    the DP+EP decode steps; prefill, larger steps and the DSpark/MTP draft
+    layers keep the Humming experts behind the all2all backend."""
+
+    _nosync_settings: NosyncSettings | None = None
+    _nosync: FlashInferNosyncMoE | None = None
+    # DSpark draft layers come after the target's (`DeepseekV4MoE`).
+    _num_target_layers: int | None = None
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
         if self.experts_cls is HummingIndexedExperts:
             self.experts_cls = DeferringHummingExperts
+        vllm_config = get_current_vllm_config_or_none()
+        self._nosync_settings = nosync_settings(vllm_config)
+        self._num_target_layers = getattr(
+            getattr(getattr(vllm_config, "model_config", None), "hf_config", None),
+            "num_hidden_layers",
+            None,
+        )
+
+    def _is_draft_layer(self, layer_name: str) -> bool:
+        match = _LAYER_INDEX_RE.search(layer_name)
+        return (
+            match is not None
+            and self._num_target_layers is not None
+            and int(match.group(1)) >= self._num_target_layers
+        )
+
+    def _nosync_weights(self, layer: RoutedExperts) -> Any | None:
+        """The nosync kernel's copy of the layer's MXFP4 experts, taken before
+        Humming converts them; None when every call keeps Humming."""
+        settings = self._nosync_settings
+        if settings is None:
+            return None
+        if self._nosync is not None:
+            raise NotImplementedError(
+                "reloading weights is not supported with flashinfer_moe_ep_nosync"
+            )
+        if self._is_draft_layer(layer.layer_name):
+            log_nosync_off(
+                "the DSpark/MTP draft layers",
+                ("the nosync kernel serves the target model's layers",),
+                info=True,
+            )
+            return None
+        reasons = unsupported_reasons(layer, settings)
+        if reasons:
+            log_nosync_off("the routed experts", reasons)
+            return None
+        warn_if_gin_traffic_class_unset(settings)
+        return nosync_expert_weights(
+            layer.w13_weight.data,
+            layer.w2_weight.data,
+            layer.w13_weight_scale.data,
+            layer.w2_weight_scale.data,
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        weights = self._nosync_weights(layer)
+        super().process_weights_after_loading(layer)
+        if weights is None:
+            return
+        assert self._nosync_settings is not None
+        reasons = fallback_unsupported_reasons(self.moe_kernel)
+        if reasons:
+            log_nosync_off("the routed experts", reasons)
+            return
+        try:
+            nosync = FlashInferNosyncMoE(self.moe, self._nosync_settings, weights)
+        except ValueError as error:  # FlashInfer's own geometry checks
+            log_nosync_off("the routed experts", (str(error),))
+            return
+        nosync.warmup()
+        self._nosync = nosync
+        assert self.moe_kernel is not None
+        logger.info_once(
+            "flashinfer_moe_ep_nosync: calls of up to %d tokens per rank run on "
+            "FlashInfer's SM120 nosync MegaMoE over %d EP ranks (transport %r), "
+            "the others on %s; it holds a %.0f MiB copy of each layer's experts.",
+            nosync.capacity,
+            self.moe.ep_size,
+            self._nosync_settings.transport,
+            type(self.moe_kernel.fused_experts).__name__,
+            nosync.weight_bytes / 2**20,
+        )
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        nosync = self._nosync
+        if nosync is not None and nosync.runs(x.shape[0]):
+            return nosync.apply(
+                x, topk_weights, topk_ids, shared_experts, shared_experts_input
+            )
+        return super().apply(
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+            eplb_state,
+        )
 
     def _select_backend(
         self,
@@ -504,6 +635,8 @@ def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
         method_cls = MarlinMxfp4MoEMethod
     elif current_platform.is_device_capability_family(120):
         method_cls = HummingMxfp4MoEMethod
+    if method_cls is not HummingMxfp4MoEMethod and nosync_settings() is not None:
+        log_nosync_off("the routed experts", (capability_reason(device_capability()),))
     return method_cls(moe, activation_key=kMxfp8Dynamic)
 
 
@@ -514,6 +647,10 @@ def nvfp4_moe_method(
     """The method of the NVFP4 routed experts: `HummingModelOptNvFp4MoEMethod`
     on SM12x (upgrading `HummingIndexedExperts` to `DeferringHummingExperts`),
     the stock `ModelOptNvFp4FusedMoE` elsewhere."""
+    if nosync_settings() is not None:
+        log_nosync_off(
+            "the NVFP4 routed experts", ("the nosync kernel takes MXFP4 weights",)
+        )
     if current_platform.is_device_capability_family(120):
         return HummingModelOptNvFp4MoEMethod(quant_config=quant_config, moe_config=moe)
     return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)
