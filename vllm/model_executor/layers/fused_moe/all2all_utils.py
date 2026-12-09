@@ -561,8 +561,82 @@ def maybe_make_prepare_finalize(
             ),
             use_ubatching=use_ubatching,
         )
-        if use_ubatching:
+        use_expert_pipeline = False
+        pipeline_comm_stream = None
+        pipeline_dispatch_out_cache = None
+        if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
+            if use_ubatching:
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 is incompatible "
+                    "with DBO (use_ubatching=True); falling back to monolithic "
+                    "FlashInfer RDMA."
+                )
+            elif (
+                moe.num_local_experts < 2
+                or moe.num_local_experts % 2 != 0
+                or moe.num_experts % 2 != 0
+            ):
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 requires an even "
+                    "num_local_experts >= 2 (got num_experts=%d, "
+                    "num_local_experts=%d); falling back to monolithic "
+                    "FlashInfer RDMA.",
+                    moe.num_experts,
+                    moe.num_local_experts,
+                )
+            elif not FlashInferRdmaPrepareAndFinalize.supports_combine_accumulate():
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 requires FlashInfer "
+                    "RdmaMoeAlltoAll.combine(..., accumulate=True); falling "
+                    "back to monolithic FlashInfer RDMA."
+                )
+            else:
+                use_expert_pipeline = True
+
+        if use_expert_pipeline:
+            wave_experts = moe.num_experts // 2
+            full_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
+            overlap_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS
+            wave_args = {**base_args, "num_experts": wave_experts}
             buffers: Any = (
+                all2all_manager.get_handle(
+                    {
+                        **wave_args,
+                        "slot_id": 0,
+                        "dispatch_num_sms": full_sms,
+                        "combine_num_sms": overlap_sms,
+                    }
+                ),
+                all2all_manager.get_handle(
+                    {
+                        **wave_args,
+                        "slot_id": 1,
+                        "dispatch_num_sms": overlap_sms,
+                        "combine_num_sms": full_sms,
+                    }
+                ),
+            )
+            get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
+            if callable(get_stream):
+                pipeline_comm_stream = get_stream()
+            get_out_cache = getattr(
+                all2all_manager, "get_pipeline_dispatch_out_cache", None
+            )
+            if callable(get_out_cache):
+                pipeline_dispatch_out_cache = get_out_cache()
+            logger.info_once(
+                "Enabled FlashInfer RDMA 2-wave expert pipeline "
+                "(E_wave=%d, E_local_wave=%d, buf0 D=%d/C=%d SMs, "
+                "buf1 D=%d/C=%d SMs).",
+                wave_experts,
+                moe.num_local_experts // 2,
+                full_sms,
+                overlap_sms,
+                overlap_sms,
+                full_sms,
+            )
+        elif use_ubatching:
+            buffers = (
                 all2all_manager.get_handle({**base_args, "slot_id": 0}),
                 all2all_manager.get_handle({**base_args, "slot_id": 1}),
             )
@@ -575,6 +649,9 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.world_size,
             nvfp4_global_scale=envs.VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE,
             global_to_physical=global_to_physical,
+            expert_pipeline=use_expert_pipeline,
+            pipeline_comm_stream=pipeline_comm_stream,
+            pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

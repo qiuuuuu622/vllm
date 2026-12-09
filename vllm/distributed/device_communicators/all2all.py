@@ -1472,7 +1472,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     Uses NCCL GIN/GDAKI via `flashinfer.comm.RdmaMoeAlltoAll` with a Gloo
     control group for collective setup and teardown. Buffers are shared across
     MoE layers via `handle_cache`, with an optional `slot_id` dimension so DBO
-    microbatches each own an independent buffer without pending-hook conflicts.
+    microbatches or 2-wave expert pipelines each own an independent buffer
+    without pending-hook conflicts.
     """
 
     # Default SM cap for DBO microbatch overlap (~17% of SM120's 188 SMs,
@@ -1489,6 +1490,25 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         )
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
+        self._pipeline_comm_stream: torch.cuda.Stream | None = None
+        self._pipeline_dispatch_out_cache: dict[
+            tuple[Any, ...], tuple[torch.Tensor, ...]
+        ] = {}
+
+    def get_pipeline_comm_stream(self) -> torch.cuda.Stream | None:
+        """Return a persistent CUDA stream shared by 2-wave RDMA MoE layers."""
+        if not torch.cuda.is_available():
+            return None
+        if self._pipeline_comm_stream is None:
+            self._pipeline_comm_stream = torch.cuda.Stream()
+        return self._pipeline_comm_stream
+
+    def get_pipeline_dispatch_out_cache(
+        self,
+    ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
+        """Return the persistent per-wave dispatch output buffer cache shared
+        across MoE layers using the same 2-wave RDMA buffer handles."""
+        return self._pipeline_dispatch_out_cache
 
     @staticmethod
     def _get_device_num_sms() -> int | None:
@@ -1551,6 +1571,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         num_local_experts: int | None = None,
         capacity: int | None = None,
         use_ubatching: bool = False,
+        dispatch_num_sms: int | None = None,
+        combine_num_sms: int | None = None,
         device_num_sms: int | None = None,
     ) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAllConfig
@@ -1569,12 +1591,16 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             ),
         }
 
-        dispatch_num_sms = envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
-        combine_num_sms = envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
+        explicit_dispatch_sms = dispatch_num_sms is not None
+        explicit_combine_sms = combine_num_sms is not None
+        if dispatch_num_sms is None:
+            dispatch_num_sms = envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
+        if combine_num_sms is None:
+            combine_num_sms = envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
         dispatch_mode_override = envs.VLLM_FLASHINFER_RDMA_DISPATCH_MODE
         dbo_capped = False
 
-        if use_ubatching:
+        if use_ubatching or explicit_dispatch_sms or explicit_combine_sms:
             effective_comm_mode = "legacy" if comm_mode == "auto" else comm_mode
             opaque_small_cap = (
                 dispatch_dtype == "mxfp8"
@@ -1588,18 +1614,34 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                 if opaque_small_cap
                 else (dispatch_mode_override or effective_comm_mode)
             )
-            if dispatch_num_sms is None:
+            effective_combine_mode = (
+                envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE or effective_comm_mode
+            )
+            if explicit_dispatch_sms and dispatch_num_sms is not None:
+                dispatch_num_sms = cls.clamp_num_sms(
+                    dispatch_num_sms,
+                    num_experts=num_experts,
+                    comm_mode=effective_dispatch_mode,
+                    device_num_sms=device_num_sms,
+                )
+            elif use_ubatching and dispatch_num_sms is None:
                 dispatch_num_sms = cls.resolve_dbo_num_sms(
                     num_experts=num_experts,
                     comm_mode=effective_dispatch_mode,
                     device_num_sms=device_num_sms,
                 )
                 dbo_capped = True
-            if combine_num_sms is None:
+            if explicit_combine_sms and combine_num_sms is not None:
+                combine_num_sms = cls.clamp_num_sms(
+                    combine_num_sms,
+                    num_experts=num_experts,
+                    comm_mode=effective_combine_mode,
+                    device_num_sms=device_num_sms,
+                )
+            elif use_ubatching and combine_num_sms is None:
                 combine_num_sms = cls.resolve_dbo_num_sms(
                     num_experts=num_experts,
-                    comm_mode=envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE
-                    or effective_comm_mode,
+                    comm_mode=effective_combine_mode,
                     device_num_sms=device_num_sms,
                 )
                 dbo_capped = True
@@ -1697,6 +1739,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             num_local_experts=num_local_experts,
             capacity=capacity,
             use_ubatching=use_ubatching,
+            dispatch_num_sms=kwargs.get("dispatch_num_sms"),
+            combine_num_sms=kwargs.get("combine_num_sms"),
             device_num_sms=self._get_device_num_sms(),
         )
 
@@ -1746,6 +1790,7 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         return 0
 
     def destroy(self) -> None:
+        self._pipeline_dispatch_out_cache.clear()
         with self.handle_cache._lock:
             handles = list(self.handle_cache._cache.values())
             self.handle_cache._cache.clear()
