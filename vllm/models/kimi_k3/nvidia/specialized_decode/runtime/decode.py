@@ -15,7 +15,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.worker.ubatching import dbo_enabled
 
 from ...ops import attn_res
 from ..cutedsl.attn_res.prepared import (
@@ -434,7 +433,7 @@ class SpecializedDecode:
 
     def embed_input_ids(self, ids):
         rows = ids.shape[0] if ids.ndim == 1 and ids.is_contiguous() else 0
-        if dbo_enabled() or self.dep or self.hybrid or not 1 <= rows <= PREPARED_MAX:
+        if self.dep or self.hybrid or not 1 <= rows <= PREPARED_MAX:
             return self.backbone.embed_input_ids(ids)
         table = self.backbone.embed_tokens.weight
         return self.embedding.run(ids, table.new_empty((ids.shape[0], table.shape[1])))
@@ -461,11 +460,7 @@ class SpecializedDecode:
         """
         b = positions.shape[0]
         wide = b in self.wide
-        if (
-            dbo_enabled()
-            or intermediate_tensors is not None
-            or not (b in self.batches or wide)
-        ):
+        if intermediate_tensors is not None or not (b in self.batches or wide):
             return None
         if not self.kv_prepared:  # KV cache not prepared (memory profiling)
             return None

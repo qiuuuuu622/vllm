@@ -119,7 +119,6 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream, is_meta_module
-from vllm.v1.worker.ubatching import dbo_enabled
 
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
@@ -669,7 +668,6 @@ class KimiMoE(nn.Module):
                 self._down_proj_events[1],
                 self._down_proj_stream
                 if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
-                and not dbo_enabled("all-reduce-overlap")
                 else None,
             )
         )

@@ -10,9 +10,6 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 SPECIALIZED = "latency_specialized"
-# Maximum rows served by the specialized decode cores (attention mailboxes and
-# scratch; re-exported by `providers.py`).
-ATTENTION_MAX = 480
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,17 +180,7 @@ def unsupported(vllm_config) -> str | None:
             parallel.tensor_parallel_size == 1 and not dsa,
             "TP1 (DEP) without DSA layers (Kimi K3 MLA)",
         ),
-        # Specialized decode runs only in non-DBO decode steps (up to
-        # ATTENTION_MAX rows); allow prefill-only all-reduce-overlap DBO when
-        # decode stays below the DBO threshold.
-        (
-            parallel.use_ubatching
-            and (
-                getattr(parallel, "dbo_schedule", None) != "all-reduce-overlap"
-                or parallel.dbo_decode_token_threshold <= ATTENTION_MAX
-            ),
-            "DBO (dual-batch overlap) on decode",
-        ),
+        (parallel.use_ubatching, "DBO"),
         (
             parallel.decode_context_parallel_size
             not in (1, parallel.tensor_parallel_size),
