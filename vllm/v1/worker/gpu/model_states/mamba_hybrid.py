@@ -243,6 +243,21 @@ class MambaHybridModelState(DefaultModelState):
                 num_reqs=num_reqs,
             )
 
+    def _aligned_state_seq_lens(
+        self,
+        input_batch: InputBatch,
+        num_reqs: int,
+        *,
+        for_capture: bool,
+    ) -> torch.Tensor:
+        seq_lens = input_batch.seq_lens
+        if input_batch.last_req_tokens_after:
+            # A prefill split across microbatches runs both parts in
+            # its chunk's running slot, the one its full length gives.
+            seq_lens = seq_lens.clone()
+            seq_lens[input_batch.num_reqs - 1] += input_batch.last_req_tokens_after
+        return seq_lens
+
     def prepare_attn(
         self,
         input_batch: InputBatch,
@@ -331,14 +346,9 @@ class MambaHybridModelState(DefaultModelState):
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
-                seq_lens = input_batch.seq_lens
-                if input_batch.last_req_tokens_after:
-                    # A prefill split across microbatches runs both parts in
-                    # its chunk's running slot, the one its full length gives.
-                    seq_lens = seq_lens.clone()
-                    seq_lens[input_batch.num_reqs - 1] += (
-                        input_batch.last_req_tokens_after
-                    )
+                seq_lens = self._aligned_state_seq_lens(
+                    input_batch, num_reqs, for_capture=for_capture
+                )
                 all_group_indices = ctx.compute_aligned_state_indices(
                     seq_lens,
                     num_reqs,
@@ -449,9 +459,13 @@ class MambaHybridModelState(DefaultModelState):
 
         # Save the running state at a crossed block boundary when spec-decode
         # acceptance leaves the sequence non-block-aligned. num_computed_tokens
-        # already holds the post-step advanced count.
+        # already holds the post-step advanced count. RecoverSSM owns boundary
+        # commits and resets state_idx / num_accepted_tokens to 1 above (and
+        # non-spec rows already have num_accepted=1 with src==dst), so running
+        # postprocess_mamba_fused_kernel would be a guaranteed no-op.
         if (
             self.prefix_caching
+            and self.recoverssm is None
             and num_computed_tokens is not None
             and self._mamba_ctx is not None
         ):

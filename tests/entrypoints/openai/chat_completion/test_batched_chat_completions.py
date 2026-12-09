@@ -579,10 +579,10 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
 
 
 @pytest.mark.skip_global_cleanup
-def test_batch_rejects_kv_transfer_rendered_prompt():
-    """One rendered prompt cannot stand in for every conversation."""
+def test_batch_rejects_kv_transfer_prompt_token_ids():
+    """One pre-tokenized prompt cannot stand in for every conversation."""
     with pytest.raises(
-        VLLMValidationError, match=r"parameter=kv_transfer_params\.rendered_prompt"
+        VLLMValidationError, match=r"parameter=kv_transfer_params\.prompt_token_ids"
     ):
         BatchChatCompletionRequest(
             model="test-model",
@@ -590,7 +590,7 @@ def test_batch_rejects_kv_transfer_rendered_prompt():
                 [{"role": "user", "content": "first"}],
                 [{"role": "user", "content": "second"}],
             ],
-            kv_transfer_params={"rendered_prompt": {"token_ids": "CgAAAA=="}},
+            kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
         )
 
 

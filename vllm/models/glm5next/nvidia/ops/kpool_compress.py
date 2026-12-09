@@ -21,43 +21,6 @@ from vllm.v1.attention.ops.common import pack_ue8m0_x4
 
 # The GLM-5.3-Flash indexer head dimension is fixed at 128.
 INDEX_HEAD_DIM = 128
-MXFP4_BLOCK_SIZE = 32
-
-
-@triton.jit
-def _fp32x2_to_fp4x2(x_lo, x_hi):
-    """Pack two FP32 values into one E2M1 byte (low nibble = x_lo, high = x_hi)."""
-    return tl.inline_asm_elementwise(
-        """
-        {
-            .reg .b8 tmp;
-            cvt.rn.satfinite.e2m1x2.f32 tmp, $1, $2;
-            cvt.u32.u8 $0, tmp;
-        }
-        """,
-        constraints="=r,f,f",
-        args=[x_hi, x_lo],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    ).to(tl.uint8)
-
-
-@triton.jit
-def _mxfp4_quant_128(x):
-    """Quantize a 128-wide FP32 row to MXFP4 (4 blocks of 32).
-
-    Returns `(packed [64] uint8, ue8m0 [4] uint8)` matching FlashInfer's
-    `sm120_dsa_indexer` and DeepGEMM's MXFP4 layout.
-    """
-    x_lo, x_hi = tl.split(tl.reshape(x, (4, 16, 2)))
-    amax = tl.maximum(tl.max(tl.abs(x_lo), axis=1), tl.max(tl.abs(x_hi), axis=1))
-    amax = tl.maximum(amax, 6.0 * (2.0**-126))
-    log2_scale = tl.ceil(tl.log2(amax * (1.0 / 6.0)))
-    log2_scale = tl.minimum(tl.maximum(log2_scale, -127.0), 127.0)
-    inv_scale = (1.0 / tl.exp2(log2_scale))[:, None]
-    packed = _fp32x2_to_fp4x2(x_lo * inv_scale, x_hi * inv_scale)
-    return tl.reshape(packed, (64,)), (log2_scale + 127.0).to(tl.uint8)
 
 
 # Hadamard-128 rotation
@@ -125,76 +88,6 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q_fp8, q_scale
 
 
-@triton.jit
-def _fwht_quant_mxfp4_kernel(
-    q_ptr,
-    qout_ptr,
-    sout_ptr,
-    n_rows,
-    BLOCK_R: tl.constexpr,
-):
-    """Fused Hadamard-128 rotation + per-32 MXFP4 (E2M1 + UE8M0) quant."""
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
-    rmask = rows < n_rows
-    offs = tl.arange(0, 128)
-    x = tl.load(
-        q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0
-    ).to(tl.float32)
-
-    x = normalized_fwht(x, BLOCK_R, 7)
-
-    x = x.to(tl.bfloat16).to(tl.float32)
-    x_lo, x_hi = tl.split(tl.reshape(x, (BLOCK_R * 4, 16, 2)))
-    amax = tl.maximum(tl.max(tl.abs(x_lo), axis=1), tl.max(tl.abs(x_hi), axis=1))
-    amax = tl.maximum(amax, 6.0 * (2.0**-126))
-    log2_scale = tl.ceil(tl.log2(amax * (1.0 / 6.0)))
-    log2_scale = tl.minimum(tl.maximum(log2_scale, -127.0), 127.0)
-    inv_scale = (1.0 / tl.exp2(log2_scale))[:, None]
-    packed = _fp32x2_to_fp4x2(x_lo * inv_scale, x_hi * inv_scale)
-    packed = tl.reshape(packed, (BLOCK_R, 64))
-    ue8m0 = tl.reshape((log2_scale + 127.0).to(tl.uint8), (BLOCK_R, 4))
-
-    q_offs = tl.arange(0, 64)
-    s_offs = tl.arange(0, 4)
-    tl.store(
-        qout_ptr + rows[:, None] * 64 + q_offs[None, :],
-        packed,
-        mask=rmask[:, None],
-    )
-    tl.store(
-        sout_ptr + rows[:, None] * 4 + s_offs[None, :],
-        ue8m0,
-        mask=rmask[:, None],
-    )
-
-
-def fwht128_quant_mxfp4(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rotate each 128-wide row by Hadamard-128, then quantize to MXFP4.
-
-    Args:
-        q: `[rows, 128]` bf16 — one head vector per row.
-
-    Returns:
-        `(q_fp4 [rows, 64] uint8 packed E2M1, q_scale [rows, 4] uint8 UE8M0)`.
-
-    """
-    assert q.ndim == 2 and q.shape[1] == 128, q.shape
-    assert q.dtype == torch.bfloat16
-    assert q.is_contiguous()
-    n_rows = q.shape[0]
-    q_fp4 = torch.empty((n_rows, 64), dtype=torch.uint8, device=q.device)
-    q_scale = torch.empty((n_rows, 4), dtype=torch.uint8, device=q.device)
-    if n_rows == 0:
-        return q_fp4, q_scale
-    BLOCK_R = 32
-    grid = (triton.cdiv(n_rows, BLOCK_R),)
-    _fwht_quant_mxfp4_kernel[grid](
-        q, q_fp4, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=2
-    )
-    return q_fp4, q_scale
-
-
 # Fused pool compression and cache write.
 
 
@@ -221,7 +114,6 @@ def _kpool_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
     MX_SCALE: tl.constexpr,
-    USE_FP4: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     RETURN_COMPRESSED: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
@@ -283,33 +175,6 @@ def _kpool_softmax_rotate_write_cache_kernel(
     # Match the unfused pooled-K path's bf16 precision before quantization.
     x = normalized_fwht(x, 1, 7).to(tl.bfloat16).to(tl.float32)
 
-    if USE_FP4:
-        tl.static_assert(HEAD_DIM == 128)
-        packed, ue8m0 = _mxfp4_quant_128(x)
-        q_offs = tl.arange(0, 64)
-        s_offs = tl.arange(0, 4)
-        if WRITE_CACHE:
-            loc = tl.load(loc_ptr + row, mask=do_write, other=0)
-            loc_page_index = loc // PAGE_SIZE
-            loc_token_offset_in_page = loc % PAGE_SIZE
-            out_k_offsets = (
-                loc_page_index * BUF_NUMEL_PER_PAGE
-                + loc_token_offset_in_page * 64
-                + q_offs
-            )
-            out_s_offsets = (
-                loc_page_index * BUF_NUMEL_PER_PAGE
-                + S_OFFSET_NBYTES_IN_PAGE
-                + loc_token_offset_in_page * 4
-                + s_offs
-            )
-            tl.store(buf_fp8_ptr + out_k_offsets, packed, mask=do_write)
-            tl.store(buf_fp8_ptr + out_s_offsets, ue8m0, mask=do_write)
-        if RETURN_COMPRESSED:
-            tl.store(compressed_k_ptr + row * 64 + q_offs, packed)
-            tl.store(compressed_scale_ptr + row * 4 + s_offs, ue8m0)
-        return
-
     # --- per-vector absmax fp8 quant ---
     fp8_max = 448.0
     fp8_max_inv = 1.0 / fp8_max
@@ -367,13 +232,11 @@ def kpool_compress_and_write_cache(
     round_scale: bool = True,
     return_compressed: bool = False,
     write_cache: bool = True,
-    use_fp4_cache: bool = False,
 ):
-    """Compress `pool_size` tokens into one quantized K and write at `loc`.
+    """Compress `pool_size` tokens into one fp8 K and write at `loc`.
 
     Args:
-        kv_cache: indexer K cache `[num_blocks, block_size, row_bytes]` uint8
-            (`head_dim + 4` for FP8, `head_dim // 2 + head_dim // 32` for MXFP4).
+        kv_cache: indexer K cache `[num_blocks, block_size, head_dim+4]` uint8.
         slot_k: `[n_pools, pool_size, head_dim]` bf16 — raw per-token K.
         slot_score: `[n_pools, pool_size, head_dim]` — per-token gate score.
         ape: `[pool_size, head_dim]` fp32 — per-slot position bias.
@@ -384,7 +247,6 @@ def kpool_compress_and_write_cache(
         round_scale: Round each fp8 scale down to a power of two.
         return_compressed: Also return the compressed K and scales.
         write_cache: Write the compressed result into `kv_cache`.
-        use_fp4_cache: Store packed MXFP4 (64B E2M1 + 4B UE8M0 = 68 B/pool).
 
     """
     assert slot_k.ndim == 3
@@ -396,9 +258,6 @@ def kpool_compress_and_write_cache(
     assert kv_cache.dtype == torch.uint8
     assert loc.dtype == torch.int64
     assert write_cache or return_compressed
-    if use_fp4_cache:
-        assert head_dim == INDEX_HEAD_DIM
-        assert kv_cache.shape[-1] == head_dim // 2 + head_dim // MXFP4_BLOCK_SIZE
 
     page_size = kv_cache.shape[1]
     buf = kv_cache
@@ -417,17 +276,6 @@ def kpool_compress_and_write_cache(
 
     if slot_k.shape[0] == 0:
         if return_compressed:
-            if use_fp4_cache:
-                return (
-                    torch.empty(
-                        (0, head_dim // 2), dtype=torch.uint8, device=slot_k.device
-                    ),
-                    torch.empty(
-                        (0, head_dim // MXFP4_BLOCK_SIZE),
-                        dtype=torch.uint8,
-                        device=slot_k.device,
-                    ),
-                )
             return (
                 torch.empty(
                     (0, head_dim),
@@ -438,47 +286,29 @@ def kpool_compress_and_write_cache(
             )
         return None
 
-    if use_fp4_cache:
-        buf_k = buf
-        buf_s = buf
-        mx_scale = False
-        s_offset_nbytes_in_page = page_size * (head_dim // 2)
-    else:
-        buf_k = buf.view(torch.float8_e4m3fn)
-        buf_s = buf.view(torch.float32)
-        mx_scale = write_cache and mqa_logits_use_mx_scales()
-        s_offset_nbytes_in_page = page_size * head_dim
+    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp32 = buf.view(torch.float32)
+    mx_scale = write_cache and mqa_logits_use_mx_scales()
     # bytes per page (last dim of kv_cache) viewed as uint8
     buf_numel_per_page = buf.stride(0)
+    s_offset_nbytes_in_page = page_size * head_dim
 
     if return_compressed:
-        if use_fp4_cache:
-            compressed_k = torch.empty(
-                (slot_k.shape[0], head_dim // 2),
-                dtype=torch.uint8,
-                device=slot_k.device,
-            )
-            compressed_scale = torch.empty(
-                (slot_k.shape[0], head_dim // MXFP4_BLOCK_SIZE),
-                dtype=torch.uint8,
-                device=slot_k.device,
-            )
-        else:
-            compressed_k = torch.empty(
-                (slot_k.shape[0], head_dim),
-                dtype=torch.float8_e4m3fn,
-                device=slot_k.device,
-            )
-            compressed_scale = torch.empty(
-                (slot_k.shape[0],), dtype=torch.float32, device=slot_k.device
-            )
+        compressed_k = torch.empty(
+            (slot_k.shape[0], head_dim),
+            dtype=torch.float8_e4m3fn,
+            device=slot_k.device,
+        )
+        compressed_scale = torch.empty(
+            (slot_k.shape[0],), dtype=torch.float32, device=slot_k.device
+        )
     else:
-        compressed_k = buf_k
-        compressed_scale = buf_s
+        compressed_k = buf_fp8
+        compressed_scale = buf_fp32
 
     _kpool_softmax_rotate_write_cache_kernel[(slot_k.shape[0],)](
-        buf_k,
-        buf_s,
+        buf_fp8,
+        buf_fp32,
         slot_k,
         slot_score,
         ape,
@@ -499,7 +329,6 @@ def kpool_compress_and_write_cache(
         # MX scales need power-of-two scales.
         ROUND_SCALE=round_scale or mx_scale,
         MX_SCALE=mx_scale,
-        USE_FP4=use_fp4_cache,
         HAS_WRITE_MASK=has_write_mask,
         RETURN_COMPRESSED=return_compressed,
         WRITE_CACHE=write_cache,
@@ -618,7 +447,6 @@ def _kpool_decode_update_batched_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
     MX_SCALE: tl.constexpr,
-    USE_FP4: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     """One program per request; iterates its NEXT_N verify tokens in order.
@@ -721,53 +549,36 @@ def _kpool_decode_update_batched_kernel(
             x = (acc / denom).to(tl.bfloat16).to(tl.float32)
             x = normalized_fwht(x, 1, 7).to(tl.bfloat16).to(tl.float32)
 
+            fp8_max = 448.0
+            fp8_max_inv = 1.0 / fp8_max
+            absmax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
+            if ROUND_SCALE:
+                scale = tl.exp2(tl.ceil(tl.log2(absmax * fp8_max_inv)))
+            else:
+                scale = absmax * fp8_max_inv
+            quantized = tl.minimum(tl.maximum(x / scale, -fp8_max), fp8_max)
+
             loc = cache_loc.to(tl.int64)
             loc_page_index = loc // PAGE_SIZE
             loc_token_offset_in_page = loc % PAGE_SIZE
-            if USE_FP4:
-                tl.static_assert(HEAD_DIM == 128)
-                packed, ue8m0 = _mxfp4_quant_128(x)
-                out_k_offsets = (
-                    loc_page_index * BUF_NUMEL_PER_PAGE
-                    + loc_token_offset_in_page * 64
-                    + tl.arange(0, 64)
+            out_k_offsets = (
+                loc_page_index * BUF_NUMEL_PER_PAGE
+                + loc_token_offset_in_page * HEAD_DIM
+                + offs
+            )
+            out_s_offset = (
+                loc_page_index * BUF_NUMEL_PER_PAGE // 4
+                + S_OFFSET_NBYTES_IN_PAGE // 4
+                + loc_token_offset_in_page
+            )
+            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            if MX_SCALE:
+                tl.store(
+                    buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
+                    pack_ue8m0_x4(scale),
                 )
-                out_s_offsets = (
-                    loc_page_index * BUF_NUMEL_PER_PAGE
-                    + S_OFFSET_NBYTES_IN_PAGE
-                    + loc_token_offset_in_page * 4
-                    + tl.arange(0, 4)
-                )
-                tl.store(buf_fp8_ptr + out_k_offsets, packed)
-                tl.store(buf_fp8_ptr + out_s_offsets, ue8m0)
             else:
-                fp8_max = 448.0
-                fp8_max_inv = 1.0 / fp8_max
-                absmax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
-                if ROUND_SCALE:
-                    scale = tl.exp2(tl.ceil(tl.log2(absmax * fp8_max_inv)))
-                else:
-                    scale = absmax * fp8_max_inv
-                quantized = tl.minimum(tl.maximum(x / scale, -fp8_max), fp8_max)
-
-                out_k_offsets = (
-                    loc_page_index * BUF_NUMEL_PER_PAGE
-                    + loc_token_offset_in_page * HEAD_DIM
-                    + offs
-                )
-                out_s_offset = (
-                    loc_page_index * BUF_NUMEL_PER_PAGE // 4
-                    + S_OFFSET_NBYTES_IN_PAGE // 4
-                    + loc_token_offset_in_page
-                )
-                tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
-                if MX_SCALE:
-                    tl.store(
-                        buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
-                        pack_ue8m0_x4(scale),
-                    )
-                else:
-                    tl.store(buf_fp32_ptr + out_s_offset, scale)
+                tl.store(buf_fp32_ptr + out_s_offset, scale)
 
         # Stash the current token AFTER any completion read so the completion
         # uses prior stashes (and the current token's own key/score via
@@ -798,7 +609,6 @@ def kpool_decode_update_and_maybe_write_cache_batched(
     pool_size: int,
     head_dim: int = INDEX_HEAD_DIM,
     round_scale: bool = True,
-    use_fp4_cache: bool = False,
 ) -> None:
     """Batched decode-step kpool update for spec verify (`next_n > 1`).
 
@@ -811,8 +621,7 @@ def kpool_decode_update_and_maybe_write_cache_batched(
     to a single-iteration loop.
 
     Args:
-        kv_cache: indexer K cache `[num_blocks, block_size, row_bytes]` uint8
-            (`head_dim + 4` for FP8, `head_dim // 2 + head_dim // 32` for MXFP4).
+        kv_cache: indexer K cache `[num_blocks, block_size, head_dim+4]` uint8.
         tail_kv_cache: paged tail cache `[num_blocks, 2, pool_size, head_dim]`
             bf16 (K at half 0, gate score at half 1).
         tail_slot_mapping: `[num_requests, next_n]` int32.
@@ -824,7 +633,6 @@ def kpool_decode_update_and_maybe_write_cache_batched(
         pool_size: Number of tokens compressed into one cache entry.
         head_dim: Indexer head dimension.
         round_scale: Round each fp8 scale down to a power of two.
-        use_fp4_cache: Store packed MXFP4 (64B E2M1 + 4B UE8M0 = 68 B/pool).
 
     """
     num_requests, next_n = key.shape[0], key.shape[1]
@@ -846,22 +654,11 @@ def kpool_decode_update_and_maybe_write_cache_batched(
     assert slot_score.dtype == torch.bfloat16
     assert ape.dtype == torch.float32
     assert kv_cache.dtype == torch.uint8
-    if use_fp4_cache:
-        assert head_dim == INDEX_HEAD_DIM
-        assert kv_cache.shape[-1] == head_dim // 2 + head_dim // MXFP4_BLOCK_SIZE
 
     page_size = kv_cache.shape[1]
     buf = kv_cache
-    if use_fp4_cache:
-        buf_k = buf
-        buf_s = buf
-        mx_scale = False
-        s_offset_nbytes_in_page = page_size * (head_dim // 2)
-    else:
-        buf_k = buf.view(torch.float8_e4m3fn)
-        buf_s = buf.view(torch.float32)
-        mx_scale = mqa_logits_use_mx_scales()
-        s_offset_nbytes_in_page = page_size * head_dim
+    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp32 = buf.view(torch.float32)
 
     # The kernel indexes the int tensors as ``req * next_n + t`` (row-major),
     # so they must be contiguous. Callers pass either a view of a contiguous
@@ -872,8 +669,8 @@ def kpool_decode_update_and_maybe_write_cache_batched(
     positions = positions.contiguous()
 
     _kpool_decode_update_batched_kernel[(num_requests,)](
-        buf_k,
-        buf_s,
+        buf_fp8,
+        buf_fp32,
         tail_kv_cache,
         tail_slot_mapping,
         key,
@@ -894,11 +691,10 @@ def kpool_decode_update_and_maybe_write_cache_batched(
         TAIL_BLOCK_ELEMS=tail_kv_cache.stride(0),
         KPOOL_HEAD=tail_kv_cache.stride(1),
         HEAD_DIM=head_dim,
-        S_OFFSET_NBYTES_IN_PAGE=s_offset_nbytes_in_page,
+        S_OFFSET_NBYTES_IN_PAGE=page_size * head_dim,
         # MX scales need power-of-two scales.
-        ROUND_SCALE=round_scale or mx_scale,
-        MX_SCALE=mx_scale,
-        USE_FP4=use_fp4_cache,
+        ROUND_SCALE=round_scale or mqa_logits_use_mx_scales(),
+        MX_SCALE=mqa_logits_use_mx_scales(),
         BLOCK_D=triton.next_power_of_2(head_dim),
     )
 

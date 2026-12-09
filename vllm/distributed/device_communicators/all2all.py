@@ -1472,8 +1472,16 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     Uses NCCL GIN/GDAKI via `flashinfer.comm.RdmaMoeAlltoAll` with a Gloo
     control group for collective setup and teardown. Buffers are shared across
     MoE layers via `handle_cache`, with an optional `slot_id` dimension so DBO
-    microbatches each own an independent buffer without pending-hook conflicts.
+    microbatches or 2-wave expert pipelines each own an independent buffer
+    without pending-hook conflicts.
     """
+
+    # Default SM cap for DBO microbatch overlap (~17% of SM120's 188 SMs,
+    # leaving ~83% free for the paired microbatch's Dense/MLA/MoE GEMMs).
+    _DEFAULT_DBO_NUM_SMS = 32
+    # FlashInfer `legacy` GIN kernels enforce `ceil(num_experts / num_sms) < 15`
+    # and `num_ctas > 1`.
+    _LEGACY_MAX_EXPERTS_PER_SM = 14
 
     def __init__(self, cpu_group, tcp_store_group=None):
         assert has_flashinfer_rdma_moe_alltoall(), (
@@ -1482,32 +1490,99 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         )
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
+        self._pipeline_comm_stream: torch.cuda.Stream | None = None
         self._green_ctx_comm_sms: int | None = None
-        self._dispatch_out_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+        self._pipeline_dispatch_out_cache: dict[
+            tuple[Any, ...], tuple[torch.Tensor, ...]
+        ] = {}
 
-    def max_sms_used(self) -> int | None:
-        return self._green_ctx_comm_sms
+    def get_pipeline_comm_stream(self) -> torch.cuda.Stream | None:
+        """Return a persistent CUDA stream shared by 2-wave RDMA MoE layers."""
+        if not torch.cuda.is_available():
+            return None
+        if self._pipeline_comm_stream is None:
+            self._pipeline_comm_stream = torch.cuda.Stream()
+        return self._pipeline_comm_stream
 
     def get_dispatch_out_cache(
         self,
     ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
         """Return persistent per-buffer dispatch output cache shared across
         MoE layers using the same RDMA buffer handles."""
-        return self._dispatch_out_cache
+        return self._pipeline_dispatch_out_cache
 
     def get_pipeline_dispatch_out_cache(
         self,
     ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
         """Alias of ``get_dispatch_out_cache()`` so DBO and 2-wave pipeline
         callers share the exact same persistent per-buffer dispatch cache."""
-        return self._dispatch_out_cache
+        return self._pipeline_dispatch_out_cache
 
     @staticmethod
-    def _build_config(
-        dispatch_dtype: str,
+    def _get_device_num_sms() -> int | None:
+        if not torch.cuda.is_available():
+            return None
+        try:
+            props = torch.cuda.get_device_properties(
+                torch.accelerator.current_device_index()
+            )
+            return int(props.multi_processor_count)
+        except Exception:
+            return None
+
+    @classmethod
+    def clamp_num_sms(
+        cls,
+        requested_sms: int,
         *,
+        num_experts: int | None,
+        comm_mode: str,
+        device_num_sms: int | None = None,
+    ) -> int:
+        """Clamp an RDMA SM budget to satisfy FlashInfer's launch constraints."""
+        sms = max(1, int(requested_sms))
+        if comm_mode == "legacy" and num_experts is not None and num_experts >= 2:
+            min_legacy_sms = max(
+                2, math.ceil(num_experts / cls._LEGACY_MAX_EXPERTS_PER_SM)
+            )
+            sms = max(sms, min_legacy_sms)
+        if device_num_sms is not None and device_num_sms > 0:
+            sms = min(sms, device_num_sms)
+        return sms
+
+    @classmethod
+    def resolve_dbo_num_sms(
+        cls,
+        *,
+        num_experts: int | None,
+        comm_mode: str,
+        device_num_sms: int | None = None,
+    ) -> int:
+        """Compute a DBO-friendly SM cap for FlashInfer RDMA comm kernels."""
+        if "VLLM_DBO_COMM_SMS" in os.environ and envs.VLLM_DBO_COMM_SMS > 0:
+            target_sms = envs.VLLM_DBO_COMM_SMS
+        else:
+            target_sms = cls._DEFAULT_DBO_NUM_SMS
+        return cls.clamp_num_sms(
+            target_sms,
+            num_experts=num_experts,
+            comm_mode=comm_mode,
+            device_num_sms=device_num_sms,
+        )
+
+    @classmethod
+    def _build_config(
+        cls,
+        dispatch_dtype: str,
+        hidden: int = 0,
+        *,
+        num_local_experts: int | None = None,
         num_experts: int | None = None,
         capacity: int | None = None,
+        use_ubatching: bool = False,
+        dispatch_num_sms: int | None = None,
+        combine_num_sms: int | None = None,
+        device_num_sms: int | None = None,
         green_ctx_comm_sms: int | None = None,
     ) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAllConfig
@@ -1516,38 +1591,157 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         comm_mode = envs.VLLM_FLASHINFER_RDMA_COMM_MODE
         combine_reduction = envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION
         traffic_class = envs.VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS
-        extra_kwargs: dict[str, Any] = {}
-        if green_ctx_comm_sms is not None:
-            sig = inspect.signature(RdmaMoeAlltoAllConfig)
-            if "num_sms" in sig.parameters:
-                extra_kwargs["num_sms"] = green_ctx_comm_sms
-                if comm_mode == "auto":
-                    needs_coalesced = (
-                        num_experts is not None
-                        and math.ceil(num_experts / green_ctx_comm_sms) >= 15
-                    ) or (
-                        dispatch_dtype in ("nvfp4", "raw", "mxfp8")
-                        and capacity is not None
-                        and capacity <= 32
-                    )
-                    comm_mode = "coalesced" if needs_coalesced else "legacy"
-                    logger.info_once(
-                        "VLLM_DBO_GREEN_CTX active (comm_sms=%d): resolved "
-                        "VLLM_FLASHINFER_RDMA_COMM_MODE='auto' to '%s' to "
-                        "match the comm Green Context SM partition.",
-                        green_ctx_comm_sms,
-                        comm_mode,
-                    )
-        return RdmaMoeAlltoAllConfig(
-            communication_dtype=combine_dtype,
-            communication_mode=comm_mode,
-            traffic_class=traffic_class,
-            combine_reduction=combine_reduction,
-            dispatch_dtype=(
+        kwargs: dict[str, Any] = {
+            "communication_dtype": combine_dtype,
+            "communication_mode": comm_mode,
+            "traffic_class": traffic_class,
+            "combine_reduction": combine_reduction,
+        }
+        if dispatch_dtype == "mxfp8":
+            from flashinfer.comm import RdmaDispatchLayout
+
+            if hidden <= 0 or hidden % 128 != 0:
+                raise ValueError(
+                    "FlashInfer RDMA MXFP8 dispatch requires hidden divisible "
+                    f"by 128, got {hidden}."
+                )
+            kwargs["dispatch_layout"] = RdmaDispatchLayout(
+                data_bytes=hidden,
+                scale_bytes=hidden // 32,
+            )
+        else:
+            kwargs["dispatch_dtype"] = (
                 None if dispatch_dtype == combine_dtype else dispatch_dtype
-            ),
-            **extra_kwargs,
-        )
+            )
+
+        dispatch_mode_override = envs.VLLM_FLASHINFER_RDMA_DISPATCH_MODE
+        combine_mode_override = envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE
+        if dispatch_num_sms is None:
+            dispatch_num_sms = envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
+        if combine_num_sms is None:
+            combine_num_sms = envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
+        if green_ctx_comm_sms is not None:
+            if dispatch_num_sms is None:
+                dispatch_num_sms = green_ctx_comm_sms
+            else:
+                dispatch_num_sms = min(dispatch_num_sms, green_ctx_comm_sms)
+            if combine_num_sms is None:
+                combine_num_sms = green_ctx_comm_sms
+            else:
+                combine_num_sms = min(combine_num_sms, green_ctx_comm_sms)
+        dbo_capped = False
+
+        if use_ubatching or dispatch_num_sms is not None or combine_num_sms is not None:
+            effective_comm_mode = "legacy" if comm_mode == "auto" else comm_mode
+            opaque_small_cap = (
+                dispatch_dtype == "mxfp8"
+                and capacity is not None
+                and capacity <= 32
+                and comm_mode == "auto"
+                and dispatch_mode_override is None
+            )
+            effective_dispatch_mode = (
+                "coalesced"
+                if opaque_small_cap
+                else (dispatch_mode_override or effective_comm_mode)
+            )
+            effective_combine_mode = combine_mode_override or effective_comm_mode
+            effective_max_sms = (
+                min(device_num_sms, green_ctx_comm_sms)
+                if device_num_sms is not None and green_ctx_comm_sms is not None
+                else (green_ctx_comm_sms or device_num_sms)
+            )
+            if dispatch_num_sms is not None:
+                dispatch_num_sms = cls.clamp_num_sms(
+                    dispatch_num_sms,
+                    num_experts=num_experts,
+                    comm_mode=effective_dispatch_mode,
+                    device_num_sms=effective_max_sms,
+                )
+            elif use_ubatching:
+                dispatch_num_sms = cls.resolve_dbo_num_sms(
+                    num_experts=num_experts,
+                    comm_mode=effective_dispatch_mode,
+                    device_num_sms=effective_max_sms,
+                )
+                dbo_capped = True
+            if combine_num_sms is not None:
+                combine_num_sms = cls.clamp_num_sms(
+                    combine_num_sms,
+                    num_experts=num_experts,
+                    comm_mode=effective_combine_mode,
+                    device_num_sms=effective_max_sms,
+                )
+            elif use_ubatching:
+                combine_num_sms = cls.resolve_dbo_num_sms(
+                    num_experts=num_experts,
+                    comm_mode=effective_combine_mode,
+                    device_num_sms=effective_max_sms,
+                )
+                dbo_capped = True
+            if opaque_small_cap:
+                dispatch_mode_override = "coalesced"
+
+        optional_overrides: dict[str, Any] = {
+            "dispatch_mode": dispatch_mode_override,
+            "combine_mode": combine_mode_override,
+            "dispatch_num_sms": dispatch_num_sms,
+            "combine_num_sms": combine_num_sms,
+            "dispatch_num_contexts": envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS,
+            "combine_num_contexts": envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS,
+        }
+        explicit_overrides = {
+            k: v for k, v in optional_overrides.items() if v is not None
+        }
+        applied_overrides: dict[str, Any] = {}
+        if explicit_overrides:
+            params = inspect.signature(RdmaMoeAlltoAllConfig).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            for key, value in explicit_overrides.items():
+                if not (accepts_var_kw or key in params):
+                    logger.warning_once(
+                        "Installed FlashInfer RdmaMoeAlltoAllConfig does not "
+                        "support %r; ignoring override %r.",
+                        key,
+                        value,
+                    )
+                    continue
+                if (
+                    key in ("dispatch_num_contexts", "combine_num_contexts")
+                    and num_local_experts is not None
+                    and num_local_experts > 0
+                    and value > num_local_experts
+                ):
+                    logger.warning_once(
+                        "Clamping FlashInfer RDMA %s from %d to "
+                        "num_local_experts=%d (required by FlashInfer "
+                        "RdmaMoeAlltoAll).",
+                        key,
+                        value,
+                        num_local_experts,
+                    )
+                    value = num_local_experts
+                kwargs[key] = value
+                applied_overrides[key] = value
+            if applied_overrides and kwargs["communication_mode"] == "auto":
+                kwargs["communication_mode"] = "legacy"
+            if dbo_capped and (
+                "dispatch_num_sms" in applied_overrides
+                or "combine_num_sms" in applied_overrides
+            ):
+                logger.info_once(
+                    "Capping FlashInfer RDMA MoE AlltoAll SMs under DBO "
+                    "(dispatch_num_sms=%s, combine_num_sms=%s, "
+                    "num_experts=%s, communication_mode=%s) to enable "
+                    "microbatch compute-communication overlap.",
+                    applied_overrides.get("dispatch_num_sms"),
+                    applied_overrides.get("combine_num_sms"),
+                    num_experts,
+                    kwargs["communication_mode"],
+                )
+        return RdmaMoeAlltoAllConfig(**kwargs)
 
     def get_handle(self, kwargs: dict[str, Any]) -> Any:
         from flashinfer.comm import RdmaMoeAlltoAll
@@ -1556,8 +1750,15 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         hidden = int(kwargs["hidden"])
         num_experts = int(kwargs["num_experts"])
         slot_id = int(kwargs.get("slot_id", 0))
-        use_ubatching = bool(kwargs.get("use_ubatching", True))
-
+        world_size = getattr(self, "world_size", None)
+        num_local_experts = (
+            num_experts // world_size
+            if isinstance(world_size, int)
+            and world_size > 0
+            and num_experts >= world_size
+            else None
+        )
+        use_ubatching = bool(kwargs.get("use_ubatching", False))
         green_ctx_comm_sms: int | None = None
         if envs.VLLM_DBO_GREEN_CTX and use_ubatching:
             from vllm.utils.cuda_green_ctx import (
@@ -1576,8 +1777,14 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
 
         config = kwargs.get("config") or self._build_config(
             kwargs["dispatch_dtype"],
+            hidden=hidden,
+            num_local_experts=num_local_experts,
             num_experts=num_experts,
             capacity=capacity,
+            use_ubatching=use_ubatching,
+            dispatch_num_sms=kwargs.get("dispatch_num_sms"),
+            combine_num_sms=kwargs.get("combine_num_sms"),
+            device_num_sms=self._get_device_num_sms(),
             green_ctx_comm_sms=green_ctx_comm_sms,
         )
 
@@ -1591,18 +1798,41 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         logger.debug("FlashInfer RDMA all2all args %s", cache_kwargs)
 
         def _create(**kw: Any) -> Any:
-            return RdmaMoeAlltoAll(
+            handle = RdmaMoeAlltoAll(
                 group=self.cpu_group,
                 num_max_dispatch_tokens_per_rank=kw["num_max_dispatch_tokens_per_rank"],
                 hidden=kw["hidden"],
                 num_experts=kw["num_experts"],
                 config=kw["config"],
             )
+            if getattr(self, "rank", 0) == 0 and callable(
+                getattr(handle, "backend_info", None)
+            ):
+                try:
+                    info = handle.backend_info()
+                except Exception as exc:
+                    logger.debug(
+                        "FlashInfer RDMA all2all backend_info() failed: %s", exc
+                    )
+                else:
+                    logger.info(
+                        "FlashInfer RDMA MoE AlltoAll initialized "
+                        "(capacity=%d, hidden=%d, num_experts=%d, slot=%d): %s",
+                        kw["num_max_dispatch_tokens_per_rank"],
+                        kw["hidden"],
+                        kw["num_experts"],
+                        slot_id,
+                        info,
+                    )
+            return handle
 
         return self.handle_cache.get_or_create(cache_kwargs, _create)
 
+    def max_sms_used(self) -> int | None:
+        return self._green_ctx_comm_sms or 0
+
     def destroy(self) -> None:
-        self._dispatch_out_cache.clear()
+        self._pipeline_dispatch_out_cache.clear()
         with self.handle_cache._lock:
             handles = list(self.handle_cache._cache.values())
             self.handle_cache._cache.clear()

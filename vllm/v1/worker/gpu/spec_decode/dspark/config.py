@@ -7,6 +7,7 @@ from vllm.config.speculative import (
     _QWEN3_OMNI_DSPARK_ARCHITECTURE,
     _validate_qwen3_omni_dspark,
 )
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.config import (
@@ -15,6 +16,8 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+
+logger = init_logger(__name__)
 
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
@@ -128,13 +131,26 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
+        hf_config = spec.draft_model_config.hf_config
+        block_size = getattr(hf_config, "block_size", None)
+        if block_size is None:
+            block_size = getattr(hf_config, "dspark_block_size", None)
         if spec.num_speculative_tokens is None:
             # DSpark's parallel width is independent of MTP stages.
-            hf_config = spec.draft_model_config.hf_config
-            block_size = getattr(hf_config, "block_size", None)
-            if block_size is None:
-                block_size = getattr(hf_config, "dspark_block_size", None)
             spec.num_speculative_tokens = block_size
+        elif (
+            isinstance(block_size, int)
+            and block_size > 0
+            and spec.num_speculative_tokens > block_size
+        ):
+            logger.warning_once(
+                "DSpark num_speculative_tokens=%d exceeds the checkpoint's "
+                "native block size (%d); draft positions beyond %d extrapolate "
+                "past the trained parallel block width.",
+                spec.num_speculative_tokens,
+                block_size,
+                block_size,
+            )
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
