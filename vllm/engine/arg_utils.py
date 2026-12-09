@@ -714,6 +714,7 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    prefill_target_tpot_ms: float | None = SchedulerConfig.prefill_target_tpot_ms
     enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
@@ -1895,6 +1896,10 @@ class EngineArgs:
             **scheduler_kwargs["prefill_schedule_interval"],
         )
         scheduler_group.add_argument(
+            "--prefill-target-tpot-ms",
+            **scheduler_kwargs["prefill_target_tpot_ms"],
+        )
+        scheduler_group.add_argument(
             "--enable-prefill-hold",
             **scheduler_kwargs["enable_prefill_hold"],
         )
@@ -2817,6 +2822,7 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            prefill_target_tpot_ms=self.prefill_target_tpot_ms,
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             prefill_hold_max_wait=self.prefill_hold_max_wait,

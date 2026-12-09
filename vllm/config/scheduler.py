@@ -280,6 +280,21 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    prefill_target_tpot_ms: float | None = Field(default=None, gt=0)
+    """Target time-per-output-token (TPOT) budget in milliseconds for
+    closed-loop adaptive prefill cadence.
+
+    When set, the scheduler paces prefill steps with an ITL debt bucket driven
+    by measured wall-clock step durations and an EWMA of generated tokens per
+    decoding step (covering both standard and speculative decoding). Prefill
+    steps exceeding the per-step budget accumulate debt and defer subsequent
+    prefills until pure-decode steps pay it down; fast or prefix-cached
+    prefills within budget add zero debt.
+
+    Cannot be combined with `enable_prefill_hold=True` or
+    `prefill_schedule_interval > 1`. `None` (default) disables adaptive ITL
+    budgeting."""
+
     enable_prefill_hold: bool = False
     """Hold prefills across data-parallel MoE ranks and release them together.
 
@@ -424,6 +439,7 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "prefill_target_tpot_ms",
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
@@ -484,6 +500,17 @@ class SchedulerConfig:
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
             )
+        if self.prefill_target_tpot_ms is not None:
+            if self.enable_prefill_hold:
+                raise ValueError(
+                    "prefill_target_tpot_ms cannot be combined with "
+                    "enable_prefill_hold."
+                )
+            if self.prefill_schedule_interval > 1:
+                raise ValueError(
+                    "prefill_target_tpot_ms cannot be combined with "
+                    "prefill_schedule_interval > 1."
+                )
 
         self.verify_max_model_len(max_model_len)
 

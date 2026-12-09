@@ -50,6 +50,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.itl_prefill_budget import PrefillItlBudgetController
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -127,6 +128,7 @@ class Scheduler(SchedulerInterface):
     _pending_prefill_steps: deque[tuple[float, int]] | None = None
     dynamic_spec_controller: DynamicSpeculationController | None = None
     is_dsv41_encoder_only_prefill: bool = False
+    itl_prefill_budget: PrefillItlBudgetController | None = None
 
     def __init__(
         self,
@@ -516,6 +518,14 @@ class Scheduler(SchedulerInterface):
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
+        self.itl_prefill_budget = (
+            PrefillItlBudgetController(
+                target_tpot_ms=self.scheduler_config.prefill_target_tpot_ms,
+                num_spec_tokens=self.num_spec_tokens,
+            )
+            if self.scheduler_config.prefill_target_tpot_ms is not None
+            else None
+        )
         # When dp_size == 1 and VLLM_PREFILL_INTERVAL_CHUNKED_ONLY is set, hold
         # prefills only between unfinished chunks of a long prefill so short
         # cache-hit turns enter with zero cadence wait. DP > 1 keeps its
@@ -526,7 +536,6 @@ class Scheduler(SchedulerInterface):
             and self.parallel_config.data_parallel_size == 1
         )
         self._chunked_prefill_throttle_remaining = 0
-        self.prefill_cadence_no_escape = envs.VLLM_PREFILL_CADENCE_NO_ESCAPE
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -963,14 +972,17 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.new_step_starts()
 
+        has_decoding_reqs = any(not r.is_prefill_chunk for r in self.running)
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
-        # all prefill compute unless saturated (unless cadence no-escape is set).
-        capacity_escape = (
-            self.prefill_capacity_bound and not self.prefill_cadence_no_escape
-        )
+        # all prefill compute unless saturated.
         hold = self.prefill_hold
+        itl_budget = self.itl_prefill_budget
         if hold is not None:
             should_defer_prefills = hold.hold
+        elif itl_budget is not None:
+            should_defer_prefills = itl_budget.on_step_start(
+                scheduled_timestamp, has_decoding_reqs
+            )
         elif self.prefill_interval_chunked_only:
             has_unfinished_chunk = any(r.is_prefill_chunk for r in self.running)
             if not has_unfinished_chunk:
@@ -978,13 +990,13 @@ class Scheduler(SchedulerInterface):
             should_defer_prefills = (
                 has_unfinished_chunk
                 and self._chunked_prefill_throttle_remaining > 0
-                and not capacity_escape
+                and not self.prefill_capacity_bound
             )
         else:
-            should_defer_prefills = throttle_prefills and not capacity_escape
-        defer_prefills = should_defer_prefills and any(
-            not r.is_prefill_chunk for r in self.running
-        )
+            should_defer_prefills = (
+                throttle_prefills and not self.prefill_capacity_bound
+            )
+        defer_prefills = should_defer_prefills and has_decoding_reqs
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -2425,6 +2437,20 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+        if itl_budget is not None:
+            step_ran_prefill = (
+                prefill_scheduled
+                or bool(scheduled_encoder_inputs)
+                or any(
+                    r.num_tokens - r.num_computed_tokens > 1 for r in scheduled_new_reqs
+                )
+            )
+            itl_budget.on_step_scheduled(
+                scheduled_timestamp,
+                total_num_scheduled_tokens,
+                step_ran_prefill,
+                step_token=scheduler_output,
+            )
         if use_slack_srpt and total_num_scheduled_tokens > 0:
             self._record_scheduled_prefill_step(
                 scheduled_timestamp,
@@ -3118,6 +3144,15 @@ class Scheduler(SchedulerInterface):
 
         if self.prefill_hold is not None:
             self.prefill_hold.on_step_finished(scheduler_output)
+        itl_budget = self.itl_prefill_budget
+        itl_step_done_ts = time.monotonic() if itl_budget is not None else 0.0
+        itl_new_req_ids = (
+            {r.req_id for r in scheduler_output.scheduled_new_reqs}
+            if itl_budget is not None and scheduler_output.scheduled_new_reqs
+            else set()
+        )
+        itl_decoding_reqs = 0
+        itl_generated_tokens = 0
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -3285,6 +3320,17 @@ class Scheduler(SchedulerInterface):
             prefill_stats = None
             watermarking = None
             status_before_stop = request.status
+
+            if (
+                itl_budget is not None
+                and not output_is_stale
+                and generated_token_ids
+                and req_id not in itl_new_req_ids
+                and request.num_output_tokens > 0
+                and num_tokens_scheduled <= 1 + len(scheduled_spec_token_ids or ())
+            ):
+                itl_decoding_reqs += 1
+                itl_generated_tokens += len(generated_token_ids)
 
             # Check for stop and update request status.
             if self.is_dsv41_encoder_only_prefill:
@@ -3470,6 +3516,12 @@ class Scheduler(SchedulerInterface):
                 num_accepted=step_accepted_spec_tokens,
                 num_drafted=step_verified_spec_tokens,
             )
+        if itl_budget is not None:
+            if itl_decoding_reqs > 0:
+                itl_budget.on_decode_tokens_observed(
+                    itl_decoding_reqs, itl_generated_tokens
+                )
+            itl_budget.on_step_finished(itl_step_done_ts, scheduler_output)
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.

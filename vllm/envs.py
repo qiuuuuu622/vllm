@@ -441,7 +441,6 @@ if TYPE_CHECKING:
     VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
     VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = False
     VLLM_PREFILL_INTERVAL_CHUNKED_ONLY: bool = False
-    VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
     VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
 
@@ -2946,12 +2945,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY": lambda: (
         os.getenv("VLLM_PREFILL_INTERVAL_CHUNKED_ONLY", "0").lower() in ("true", "1")
     ),
-    # Keep --prefill-schedule-interval throttling active even when a release
-    # step leaves waiting requests (suppresses prefill_capacity_bound escape
-    # while decode requests are running; work-conserving when no decode runs).
-    "VLLM_PREFILL_CADENCE_NO_ESCAPE": lambda: (
-        os.getenv("VLLM_PREFILL_CADENCE_NO_ESCAPE", "0").lower() in ("true", "1")
-    ),
     # Deprioritize superseded ancestor SSM states along single-session chains
     # in SimpleCPUOffloadScheduler to avoid evicting active session tails.
     "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM": lambda: (
@@ -3084,7 +3077,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS",
         "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS",
         "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY",
-        "VLLM_PREFILL_CADENCE_NO_ESCAPE",
         "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM",
         "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
