@@ -342,7 +342,6 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_PCIE_IPC_CODEC: str = "bf16"
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
-    VLLM_STREAM_EMPTY_DELTAS: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
     VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
     VLLM_AR_PCIE_DMA_MIN_MB: float = 0.0
@@ -2437,12 +2436,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # score any request) and all-gather the selected indices.
     "VLLM_SPARSE_INDEXER_TP_SPLIT": lambda: bool(
         int(os.getenv("VLLM_SPARSE_INDEXER_TP_SPLIT", "0"))
-    ),
-    # Streaming chat completions send an empty delta for every step that
-    # generated tokens, even when the parser emits no text (e.g. while it
-    # withholds tool-call markup), so the stream never goes silent.
-    "VLLM_STREAM_EMPTY_DELTAS": lambda: bool(
-        int(os.getenv("VLLM_STREAM_EMPTY_DELTAS", "0"))
     ),
     # Rows per FlashInfer SM120 sparse-MLA split-K decode call: larger batches
     # (e.g. MTP verify rows) go in chunks of this size to stay on the split-K
