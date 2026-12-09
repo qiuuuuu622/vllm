@@ -434,10 +434,6 @@ def test_indexer_wq_b_forwards_online_quant_targets_when_quant_config_none(
         lambda *a, **k: None,
     )
     monkeypatch.setattr(
-        "vllm.models.glm5next.common.attention.dsa_indexer_uses_fp4",
-        lambda _: False,
-    )
-    monkeypatch.setattr(
         "vllm.models.glm5next.common.attention.Glm5NextIndexerCache",
         lambda **k: torch.nn.Identity(),
     )

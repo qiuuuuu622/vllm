@@ -8,8 +8,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.distributed import parallel_state
 from vllm.model_executor.layers.fused_moe.l2_prefetch import (
     L2Prefetcher,
     get_l2_prefetcher,
@@ -19,8 +17,6 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEKernelModularImpl,
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
-from vllm.model_executor.models.utils import PPMissingLayer, compute_skip_topk_layers
-from vllm.models.deepseek_v32.nvidia import model as deepseek_v32_model
 
 pytestmark = pytest.mark.skipif(
     not L2Prefetcher.supported(), reason="TMA bulk prefetch needs SM90+"
@@ -248,131 +244,6 @@ def test_finalize_prefetch_noop_when_disabled_or_empty(
                 enabled_mk._finalize(buf, buf, buf, buf, buf, False, unwarmed, None)
         assert unwarmed._prefetch_after_table is None
         assert events == ["finalize"]
-
-
-@pytest.mark.parametrize(
-    "pp_rank,pp_size",
-    [(0, 1), (0, 2), (1, 2)],
-    ids=["pp1", "pp2-stage0", "pp2-stage1"],
-)
-def test_deepseek_v32_model_wires_next_attention_prefetch(
-    monkeypatch, pp_rank: int, pp_size: int
-):
-    """DeepseekV32Model wires next-attention L2 prefetch across full-indexer
-    and shared-indexer layers while respecting PP stage boundaries."""
-    config = SimpleNamespace(
-        vocab_size=64,
-        hidden_size=64,
-        num_hidden_layers=8,
-        first_k_dense_replace=1,
-        rms_norm_eps=1e-6,
-        index_topk=8,
-        index_topk_freq=4,
-        index_skip_topk_offset=3,
-    )
-    skip_layers = compute_skip_topk_layers(config)
-    assert skip_layers == {3, 4, 5, 7}
-
-    class _StubV32Attention(torch.nn.Module):
-        def __init__(self, has_indexer: bool):
-            super().__init__()
-            self.fused_qkv_a_proj = torch.nn.Linear(64, 64, bias=False, device="cuda")
-            self.indexer = (
-                torch.nn.Linear(64, 32, bias=False, device="cuda")
-                if has_indexer
-                else None
-            )
-
-    class _StubV32Layer(torch.nn.Module):
-        def __init__(self, vllm_config, prefix, **kwargs):
-            super().__init__()
-            layer_idx = int(prefix.rsplit(".", 1)[-1])
-            self.layer_idx = layer_idx
-            self.self_attn = _StubV32Attention(has_indexer=layer_idx not in skip_layers)
-            if layer_idx < config.first_k_dense_replace:
-                self.mlp = torch.nn.Identity()
-            else:
-                self.mlp = SimpleNamespace(
-                    experts=SimpleNamespace(shared_experts=_make_shared_experts())
-                )
-
-    pp_group = SimpleNamespace(
-        rank_in_group=pp_rank,
-        world_size=pp_size,
-        is_first_rank=(pp_rank == 0),
-        is_last_rank=(pp_rank == pp_size - 1),
-    )
-    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
-    monkeypatch.setattr(deepseek_v32_model, "get_pp_group", lambda: pp_group)
-    monkeypatch.setattr(deepseek_v32_model, "DeepseekV32DecoderLayer", _StubV32Layer)
-    monkeypatch.setattr(
-        deepseek_v32_model,
-        "make_input_embedding",
-        lambda *args, **kwargs: torch.nn.Identity(),
-    )
-    monkeypatch.setattr(
-        deepseek_v32_model, "has_full_vocab_on_rank", lambda *args: False
-    )
-    monkeypatch.setattr(
-        deepseek_v32_model,
-        "get_sparse_mla_index_group_max_rows",
-        lambda *args: 16,
-    )
-    monkeypatch.setattr(
-        deepseek_v32_model,
-        "SparseMLAIndexGroupBuilder",
-        lambda *args, **kwargs: None,
-    )
-
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=config),
-        quant_config=None,
-        parallel_config=SimpleNamespace(
-            use_sequence_parallel_moe=False,
-            tensor_parallel_size=1,
-            pipeline_parallel_size=pp_size,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-            eplb_config=SimpleNamespace(num_redundant_experts=0),
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-        speculative_config=None,
-        attention_config=SimpleNamespace(hisparse_config=None),
-        lora_config=None,
-    )
-
-    with set_current_vllm_config(VllmConfig()):
-        model = deepseek_v32_model.DeepseekV32Model(vllm_config=vllm_config)
-
-    for idx in range(config.num_hidden_layers):
-        layer = model.layers[idx]
-        if idx < model.start_layer or idx >= model.end_layer:
-            assert isinstance(layer, PPMissingLayer)
-            continue
-        if idx < config.first_k_dense_replace:
-            assert isinstance(layer.mlp, torch.nn.Identity)
-            continue
-
-        shared = layer.mlp.experts.shared_experts
-        if idx == model.end_layer - 1:
-            assert shared.prefetch_after == ()
-            assert shared.prefetch_after_table() is None
-            continue
-
-        next_attn = model.layers[idx + 1].self_attn
-        assert shared.prefetch_after == (next_attn,)
-        table = shared.prefetch_after_table()
-        assert table is not None
-        expected_bytes = sum(
-            p.untyped_storage().nbytes() // 16 * 16 for p in next_attn.parameters()
-        )
-        assert table.nbytes == expected_bytes
-        if (idx + 1) in skip_layers:
-            assert next_attn.indexer is None
-            assert table.nbytes == 64 * 64 * 4
-        else:
-            assert next_attn.indexer is not None
-            assert table.nbytes == (64 * 64 + 64 * 32) * 4
 
 
 def test_combine_prefetch_includes_next_eplb_slices():
