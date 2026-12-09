@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -234,7 +234,8 @@ class DeepseekV32Attention(MLAAttention):
         )
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
         if indexer is not None:
-            indexer.k_cache.use_sp_shardq = self.use_sp_shardq
+            k_cache = cast(Any, indexer.k_cache)
+            k_cache.use_sp_shardq = self.use_sp_shardq
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
@@ -459,7 +460,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_norm_bias,
             indexer_k_norm_eps,
             indexer_k_rope_cos_sin_cache,
-            self.topk_indices_buffer,
+            cast(torch.Tensor, self.topk_indices_buffer),
             slot_mapping=mla_slot,
             indexer_slot_mapping=indexer_slot,
             indexer_k_cache=indexer_k_cache,
@@ -492,7 +493,9 @@ class DeepseekV32Attention(MLAAttention):
             q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
-            weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
+            weight = cast(
+                torch.Tensor, self.W_UK_T_sp if sequence_parallel else self.W_UK_T
+            )
             ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
         else:
             ql_nope = q_nope
@@ -578,7 +581,7 @@ class DeepseekV32Attention(MLAAttention):
                 self.indexer.head_dim,
                 self.indexer.max_model_len,
                 self.indexer.max_total_seq_len,
-                self.topk_indices_buffer,
+                cast(torch.Tensor, self.topk_indices_buffer),
                 skip_k_cache_insert=not self.use_pcp,
                 use_pcp=self.use_pcp,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
@@ -754,6 +757,6 @@ class DeepseekV32Attention(MLAAttention):
             .view(num_actual, self.num_local_heads, self.v_head_dim)
             .transpose(0, 1)
         )
-        torch.bmm(x, self.W_UV, out=out)
+        torch.bmm(x, cast(torch.Tensor, self.W_UV), out=out)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()
