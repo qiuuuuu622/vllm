@@ -452,7 +452,9 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 valid_ns = async_tensor_h2d(
                     ns_rows[valid], dtype=torch.int64, device=rows.device
                 )
-                rows.index_copy_(0, valid_pos, slots.index_select(0, valid_ns))
+                rows.index_copy_(
+                    0, valid_pos, slots.index_select(0, valid_ns).to(rows.dtype)
+                )
         else:
             live = min(total, slots.shape[0])
             rows[:live].copy_(slots[:live], non_blocking=True)

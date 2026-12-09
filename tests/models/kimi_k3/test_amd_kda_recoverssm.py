@@ -722,3 +722,25 @@ def test_rocm_deferred_commit_context_validates_and_reuses_triton() -> None:
     assert issubclass(ROCmKDADeferredCommitContext, object)
     assert hasattr(ROCmKDADeferredCommitContext, "commit")
     assert hasattr(ROCmKDADeferredCommitContext, "flush")
+
+
+def test_build_non_spec_deferred_casts_int64_slots_to_int32_rows() -> None:
+    from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDAMetadataBuilder
+
+    builder = object.__new__(KimiK3ROCmKDAMetadataBuilder)
+    builder.recoverssm_pending = torch.zeros(8, dtype=torch.int32)
+    # RecoverSSMState allocates request_slots as int64 while record_rows is int32.
+    builder.recoverssm_request_slots = torch.tensor([3, 5, 7], dtype=torch.int64)
+    builder.recoverssm_non_spec_record_rows = torch.full((8,), -1, dtype=torch.int32)
+    builder.recoverssm_context = object()  # type: ignore[assignment]
+    spec_mask = torch.tensor([True, False, False], dtype=torch.bool)
+    ns_state_indices = torch.tensor([10, 11], dtype=torch.int32)
+
+    deferred = builder._build_non_spec_deferred(
+        m=SimpleNamespace(),  # type: ignore[arg-type]
+        spec_sequence_masks_cpu=spec_mask,
+        non_spec_state_indices=ns_state_indices,
+    )
+    assert deferred is not None
+    assert deferred.record_rows[:2].tolist() == [5, 7]
+    assert deferred.record_rows.dtype == torch.int32
