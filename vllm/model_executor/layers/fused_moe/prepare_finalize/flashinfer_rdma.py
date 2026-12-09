@@ -129,6 +129,45 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_async(self) -> bool:
         return True
 
+    def prefers_multi_stream_shared_experts(self) -> bool:
+        # FlashInfer GIN dispatch/combine phase=1 calls gin_finish_peer()
+        # before returning, so MK_INTERNAL_OVERLAPPED runs shared_experts
+        # serially after combine send RTT. Outside DBO, running shared_experts
+        # on the aux stream overlaps it with router + quant + dispatch on the
+        # idle SMs with 1.0x weight reads and full CUDA graph safety.
+        return not dbo_enabled()
+
+    def supports_sync_single_launch(self) -> bool:
+        return True
+
+    def supports_token_chunking(self) -> bool:
+        return True
+
+    def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            BatchedHummingGroupedExperts,
+        )
+
+        if not isinstance(fused_experts, BatchedHummingGroupedExperts):
+            return
+        buf = self._buffer(0)
+        dispatch_dtype = getattr(buf, "dispatch_dtype", None)
+        wire_mxfp8 = (
+            getattr(buf, "dispatch_layout", None) is not None
+            and dispatch_dtype == "raw"
+        )
+        wire_fp8 = (
+            not wire_mxfp8
+            and isinstance(dispatch_dtype, str)
+            and self._use_wire_fp8_output(
+                dispatch_dtype,
+                fused_experts.quant_config,
+                fused_experts.expects_unquantized_inputs,
+            )
+        )
+        if wire_mxfp8 or wire_fp8:
+            fused_experts.skip_w13_input_quant_workspace = True
+
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
         if self.global_to_physical is None:
             return topk_ids
@@ -214,7 +253,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             x_scales = normalize_batched_scales_shape(x_scales, num_experts)
         return x_q, x_scales
 
-    def prepare_async(
+    def _prepare(
         self,
         a1: torch.Tensor,
         topk_weights: torch.Tensor,
@@ -223,8 +262,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
         quant_config: FusedMoEQuantConfig,
-        defer_input_quant: bool = False,
-    ) -> tuple[Callable, mk.ReceiverType]:
+        defer_input_quant: bool,
+        do_async: bool,
+    ) -> tuple[Callable | None, mk.ReceiverType]:
         if a1.dtype != torch.bfloat16:
             raise ValueError(
                 "FlashInfer RDMA MoE AlltoAll requires bfloat16 activations, "
@@ -244,6 +284,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         a2a_idx = dbo_current_ubatch_id()
         buf = self._buffer(a2a_idx)
+        do_recv_hook = dbo_enabled() or do_async
 
         if apply_router_weight_on_input:
             if topk_ids.size(1) != 1:
@@ -278,7 +319,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             output_dtype=output_dtype,
             nvfp4_global_scale=self.nvfp4_global_scale,
             topk_weights=dispatch_weights,
-            return_recv_hook=True,
+            return_recv_hook=do_recv_hook,
         )
         self.handles[a2a_idx] = result.handle
 
@@ -299,6 +340,31 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         return result.recv_hook, _receiver
 
+    def prepare_async(
+        self,
+        a1: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        num_experts: int,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+    ) -> tuple[Callable, mk.ReceiverType]:
+        recv_hook, receiver = self._prepare(
+            a1,
+            topk_weights,
+            topk_ids,
+            num_experts,
+            expert_map,
+            apply_router_weight_on_input,
+            quant_config,
+            defer_input_quant=defer_input_quant,
+            do_async=True,
+        )
+        assert recv_hook is not None
+        return recv_hook, receiver
+
     def prepare(
         self,
         a1: torch.Tensor,
@@ -310,7 +376,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
     ) -> mk.PrepareResultType:
-        hook, receiver = self.prepare_async(
+        hook, receiver = self._prepare(
             a1,
             topk_weights,
             topk_ids,
@@ -319,8 +385,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             apply_router_weight_on_input,
             quant_config,
             defer_input_quant=defer_input_quant,
+            do_async=False,
         )
-        hook()
+        if hook is not None:
+            hook()
         return receiver()
 
     @staticmethod

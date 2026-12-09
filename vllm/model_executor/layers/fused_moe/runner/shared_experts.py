@@ -49,6 +49,7 @@ class SharedExperts(torch.nn.Module):
         moe_config: FusedMoEConfig,
         enable_dbo: bool,
         mk_can_overlap_shared_experts: Callable[[], bool],
+        mk_prefers_multi_stream_shared_experts: Callable[[], bool] | None = None,
     ):
         super().__init__()
 
@@ -62,6 +63,11 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
+        self._mk_prefers_multi_stream_shared_experts = (
+            mk_prefers_multi_stream_shared_experts
+            if mk_prefers_multi_stream_shared_experts is not None
+            else (lambda: False)
+        )
         # Modules executed right after this MoE layer (e.g. next layer's
         # attention); their weights are staged in L2 during EP combine.
         self.prefetch_after: tuple[torch.nn.Module, ...] = ()
@@ -144,12 +150,13 @@ class SharedExperts(torch.nn.Module):
         if self._lora_fully_sharded:
             return True
 
-        # Both these comm backends have been shown to be safe for shared expert overlap.
+        # These comm backends have been shown to be safe for shared expert overlap.
         _EPLB_OVERLAP_SAFE_BACKENDS = (
             "allgather_reducescatter",
             "deepep_v2",
             "flashinfer_nvlink_one_sided",
             "flashinfer_ep_low_latency",
+            "flashinfer_rdma",
         )
 
         parallel_config = self._moe_config.moe_parallel_config
@@ -168,9 +175,6 @@ class SharedExperts(torch.nn.Module):
         if self._disable_shared_experts_overlap:
             return SharedExpertsOrder.NO_OVERLAP
 
-        if self._mk_can_overlap_shared_experts():
-            return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
-
         num_tokens = (
             hidden_states.orig_shape[0]
             if isinstance(hidden_states, QuantizedActivation)
@@ -182,10 +186,27 @@ class SharedExperts(torch.nn.Module):
             and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         )
 
+        if (
+            self._mk_prefers_multi_stream_shared_experts()
+            and should_run_shared_in_aux_stream
+        ):
+            return SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+
+        if self._mk_can_overlap_shared_experts():
+            return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+
         if should_run_shared_in_aux_stream:
             return SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
         else:
             return SharedExpertsOrder.NO_OVERLAP
+
+    def uses_mk_internal_overlap(
+        self, shared_experts_input: SharedExpertsInput
+    ) -> bool:
+        return (
+            self._determine_shared_experts_order(shared_experts_input)
+            == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+        )
 
     def maybe_forward_async(self, shared_experts_input: SharedExpertsInput) -> bool:
         """Enqueue shared experts on the aux stream without waiting for them.

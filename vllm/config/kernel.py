@@ -667,6 +667,15 @@ class KernelConfig:
     precision default, or `"int8"` 4+4 hierarchical block-128 symmetric INT8
     on TP8 BF16 shapes divisible by 128)."""
 
+    token_parallel_row_codec: Literal["nvfp4", "bf16"] = "nvfp4"
+    """Row codec of the DeepSeek-V4.1 token-parallel MoE all-gather
+    (`VLLM_DSV41_TOKEN_PARALLEL`) for routed experts taking NVFP4 input:
+    `"nvfp4"` gathers each row quantized to NVFP4 with its top-k (~3.5x fewer
+    bytes than BF16) and hands the shared expert the dequantized rows, while
+    `"bf16"` gathers BF16 rows. Every step uses the one codec, so a token's
+    expert inputs do not depend on the batch; only the transport carrying the
+    rows (PCIe DMA ring, IPC or NCCL) is chosen per gather."""
+
     mla_kv_b_proj_mxfp8: bool = False
     """Quantize absorbed MLA `kv_b_proj` (`W_UK` / `W_UV`) weights to
     rowwise-MXFP8 for the SM120 `b12x.gemm` BMM kernel."""
@@ -719,6 +728,7 @@ class KernelConfig:
         "flashinfer_moe_ep_combine_dtype",
         "flashinfer_moe_ep_row_schedule",
         "pcie_ipc_rs_codec",
+        "token_parallel_row_codec",
         mode="before",
     )
     @classmethod

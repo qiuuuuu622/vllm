@@ -321,11 +321,15 @@ class MoERunner(MoERunnerInterface):
         self._shared_experts: SharedExperts | None = None
         if shared_experts is not None:
             can_overlap = lambda: self._quant_method.mk_can_overlap_shared_experts
+            prefers_multi_stream = lambda: (
+                self._quant_method.mk_prefers_multi_stream_shared_experts
+            )
             self._shared_experts = SharedExperts(
                 shared_experts,
                 moe_config=moe_config,
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
+                mk_prefers_multi_stream_shared_experts=prefers_multi_stream,
             )
 
         # Needed for string -> MoERunner layer lookup in custom ops.
@@ -422,6 +426,12 @@ class MoERunner(MoERunnerInterface):
         ):
             return None
         return kernel.input_quant_key()
+
+    @property
+    def _expected_routed_input_quant_key(self) -> QuantKey | None:
+        """QuantKey accepted by `_forward_impl` for `hidden_states` after any
+        `routed_input_transform` has already run."""
+        return self.routed_input_quant_key
 
     def apply_routed_input_transform(
         self,
@@ -1282,7 +1292,7 @@ class MoERunner(MoERunnerInterface):
         # TODO(bnell): this can be removed after MK migration is complete.
         self.routed_experts._ensure_moe_quant_config_init()
         if isinstance(hidden_states, QuantizedActivation):
-            assert hidden_states.quant_key == self.routed_input_quant_key, (
+            assert hidden_states.quant_key == self._expected_routed_input_quant_key, (
                 f"The routed experts take no {hidden_states.quant_key} input."
             )
 

@@ -2488,9 +2488,13 @@ def test_engram_dp_shared_memory_requires_cpu_offload():
         (False, False, None, 2, False, False),
         (True, False, None, 1, False, False),
         (True, False, None, 2, True, False),
-        # use_thp backs private tables; sharing would silently ignore it.
-        (True, True, None, 2, False, False),
+        # use_thp is compatible with dp_shared_memory on DP > 1; private THP
+        # still applies on DP == 1, elastic EP, or explicit dp_shared_memory=False.
+        (True, True, None, 2, False, True),
+        (True, True, None, 1, False, False),
+        (True, True, None, 2, True, False),
         (True, True, False, 2, False, False),
+        (True, True, True, 2, False, True),
     ],
 )
 def test_engram_dp_shared_memory_defaults_when_supported(
@@ -2509,11 +2513,12 @@ def test_engram_dp_shared_memory_defaults_when_supported(
 
 
 @pytest.mark.skip_global_cleanup
-def test_engram_thp_rejects_explicit_shared_memory():
-    with pytest.raises(
-        ValueError, match="use_thp requires cpu_offload=True and dp_shared_memory=False"
-    ):
-        EngramConfig(use_thp=True, dp_shared_memory=True)
+def test_engram_thp_allows_shared_memory_and_requires_cpu_offload():
+    cfg = EngramConfig(use_thp=True, dp_shared_memory=True)
+    assert cfg.use_thp is True
+    assert cfg.dp_shared_memory is True
+    with pytest.raises(ValueError, match="use_thp requires cpu_offload=True"):
+        EngramConfig(cpu_offload=False, use_thp=True)
 
 
 _PEER_GROUP = {
@@ -2769,7 +2774,6 @@ def test_engram_config_defaults_to_none():
 @pytest.mark.parametrize(
     "architecture",
     [
-        "DeepseekV41ForCausalLM",
         "HYV4FlashForCausalLM",
         "HYV4FlashVLForConditionalGeneration",
     ],
@@ -2790,7 +2794,7 @@ def test_engram_rejects_microbatching(architecture, explicit, enable_dbo, ubatch
             parallel_config=ParallelConfig(
                 enable_dbo=enable_dbo,
                 ubatch_size=ubatch_size,
-                data_parallel_size=2 if architecture == "DeepseekV41ForCausalLM" else 1,
+                data_parallel_size=1,
             ),
         ),
     )
@@ -2798,6 +2802,66 @@ def test_engram_rejects_microbatching(architecture, explicit, enable_dbo, ubatch
         ValueError, match="Engram does not support DBO or microbatching"
     ):
         VllmConfig._resolve_and_verify_engram_config(config)
+
+
+@pytest.mark.parametrize("enable_dbo,ubatch_size", [(True, 0), (False, 2)])
+@pytest.mark.parametrize(
+    ("engram_config", "error_match"),
+    [
+        (None, None),
+        (EngramConfig(cpu_offload=True, dp_shared_memory=True, use_thp=False), None),
+        (EngramConfig(cpu_offload=True, dp_shared_memory=False, use_thp=False), None),
+        (EngramConfig(cpu_offload=False, embedding_across_dp=False), None),
+        (
+            EngramConfig(cpu_offload=False, embedding_across_dp=True),
+            "embedding_across_dp does not support DBO or microbatching",
+        ),
+        (
+            EngramConfig(
+                cpu_offload=True,
+                peer_group_size=2,
+                peer_group_store="/tmp/engram-pool",
+            ),
+            "Engram pool \\(peer_group_size\\) does not support DBO or microbatching",
+        ),
+    ],
+    ids=[
+        "default-dp-shm",
+        "explicit-dp-shm",
+        "cpu-private",
+        "gpu-local-dp",
+        "reject-embedding-across-dp",
+        "reject-peer-group-pool",
+    ],
+)
+def test_dsv41_engram_dp_microbatching_validation(
+    monkeypatch, enable_dbo, ubatch_size, engram_config, error_match
+):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "has_device_capability", lambda _cap: True)
+    config = cast(
+        VllmConfig,
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM",
+                hf_text_config=SimpleNamespace(engram_layer_ids=[1, 14]),
+            ),
+            speculative_config=None,
+            engram_config=engram_config,
+            parallel_config=ParallelConfig(
+                enable_dbo=enable_dbo,
+                ubatch_size=ubatch_size,
+                data_parallel_size=2,
+                distributed_executor_backend="mp",
+            ),
+        ),
+    )
+    if error_match is None:
+        VllmConfig._resolve_and_verify_engram_config(config)
+        assert config.engram_config is not None
+    else:
+        with pytest.raises(ValueError, match=error_match):
+            VllmConfig._resolve_and_verify_engram_config(config)
 
 
 @pytest.mark.parametrize("threshold,expected", [(7, 8), (8, 8), (16, 16)])

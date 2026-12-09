@@ -672,11 +672,13 @@ compile. The file cache uses `CUTE_DSL_CACHE_DIR`, defaulting to
 `<VLLM_CACHE_ROOT>/cute_dsl`. This feature is off by default.
 
 Kernels are still traced to compute the key; only compilation is skipped.
-The key does not cover the TVM-FFI argument spec attached after compilation;
-calls with identical IR but different specs could reuse the first call's
-wrapper. The key includes the paths of the CuTe DSL runtime libraries, so
-entries only hit for the same installation location. `CUTE_DSL_NO_CACHE`,
-`CUTE_DSL_KEEP*` and `CUTE_DSL_DISABLE_FILE_CACHING` keep their meaning.
+For TVM-FFI compiles the key also covers the argument spec the wrapper is
+built from (dtypes, shapes and strides with their shared symbolic dimensions,
+alignment, devices, streams and keyword arguments), so calls whose specs
+differ do not share an entry. The key includes the paths of the CuTe DSL
+runtime libraries, so entries only hit for the same installation location.
+`CUTE_DSL_NO_CACHE`, `CUTE_DSL_KEEP*` and `CUTE_DSL_DISABLE_FILE_CACHING` keep
+their meaning.
 
 To see file-cache hits and misses, enable CuTe DSL's own logging with
 `CUTE_DSL_LOG_TO_CONSOLE=1` and `CUTE_DSL_LOG_LEVEL=20`. It logs

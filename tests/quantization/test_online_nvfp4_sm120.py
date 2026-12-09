@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for online per-token NVFP4 (W4A4) MoE on SM120 via Humming."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -132,6 +135,129 @@ def test_humming_executed_activation_key_nvfp4_per_token(monkeypatch) -> None:
         current_platform, "is_device_capability_family", lambda f: f == 90
     )
     assert executed(kNvfp4Static, kNvfp4DynamicToken) is None
+
+
+class _FakeHummingInputSchema:
+    """Humming's input schema, reduced to the config it is built from."""
+
+    def __init__(self, **config) -> None:
+        self.config = config
+
+    @classmethod
+    def from_config(cls, config: dict) -> "_FakeHummingInputSchema":
+        return cls(**config)
+
+
+@pytest.mark.parametrize(
+    ("capability", "use_a16", "per_token", "env_cfg", "expected", "warns"),
+    [
+        # W4A4 checkpoint, nothing requested (6000D GLM decode): W4A16.
+        (120, False, False, None, "bf16", True),
+        # PRO 6000 DSv4.1 decode: the env skips the experts, W4A16.
+        (120, False, False, '{"ignore": ["experts"]}', "bf16", False),
+        # An input schema in the env is an explicit W4A8 request.
+        (120, False, False, '{"dtype": "float8e4m3"}', "float8e4m3", False),
+        # quantization_config.moe.activation=nvfp4_per_token runs W4A4 and
+        # takes precedence over the env.
+        (120, False, True, None, "nvfp4_per_token", False),
+        (120, False, True, '{"ignore": ["experts"]}', "nvfp4_per_token", False),
+        # W4A16 checkpoint or nvfp4_weight_only.
+        (120, True, False, None, "bf16", False),
+        (100, False, False, None, "bf16", False),
+    ],
+)
+def test_humming_nvfp4_activation_is_explicit(
+    monkeypatch, capability, use_a16, per_token, env_cfg, expected, warns
+) -> None:
+    """The activation precision of SM120 Humming NVFP4 MoE comes from explicit
+    configuration; a W4A4 checkpoint defaults to W4A16 with a warning."""
+    import vllm.utils.humming as humming_facade
+    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+    from vllm.model_executor.layers.quantization.utils import humming
+    from vllm.model_executor.layers.quantization.utils.humming import moe
+
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda f: f == capability
+    )
+    if env_cfg is None:
+        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", env_cfg)
+    monkeypatch.setitem(
+        humming_facade.__dict__, "HummingInputSchema", _FakeHummingInputSchema
+    )
+    monkeypatch.setitem(
+        humming_facade.__dict__,
+        "BaseWeightSchema",
+        Mock(from_config=Mock(return_value=None)),
+    )
+    monkeypatch.setattr(
+        humming,
+        "quant_key_to_input_schema",
+        lambda key: _FakeHummingInputSchema(key=key),
+    )
+    resolved: dict = {}
+
+    def convert(layer, *, quant_config, input_schema, allow_input_schema_fallback):
+        # The real schema resolution, which consults the env when the layer's
+        # request leaves the schema open.
+        _, resolved["schema"], _, resolved["allow_fallback"] = (
+            moe._resolve_moe_schemas_and_sublayers(
+                layer,
+                quant_config=quant_config,
+                sublayer_configs={},
+                input_schema=input_schema,
+                allow_input_schema_fallback=allow_input_schema_fallback,
+            )
+        )
+
+    monkeypatch.setattr(humming, "convert_to_humming_moe_kernel_format", convert)
+    logger = Mock()
+    monkeypatch.setattr(nvfp4_oracle, "logger", logger)
+
+    layer = SimpleNamespace(
+        layer_name="model.layers.3.ffn.experts",
+        **{
+            f"{w}_{name}": torch.empty(1)
+            for w in ("w13", "w2")
+            for name in ("weight", "weight_scale", "weight_scale_2")
+        },
+    )
+    convert_to_nvfp4_moe_kernel_format(
+        nvfp4_backend=NvFp4MoeBackend.HUMMING,
+        layer=layer,
+        w13=layer.w13_weight,
+        w13_scale=layer.w13_weight_scale,
+        w13_scale_2=layer.w13_weight_scale_2,
+        a13_scale=None,
+        w2=layer.w2_weight,
+        w2_scale=layer.w2_weight_scale,
+        w2_scale_2=layer.w2_weight_scale_2,
+        a2_scale=None,
+        is_act_and_mul=True,
+        use_a16=use_a16,
+        per_token_activation=per_token,
+    )
+
+    config = resolved["schema"].config
+    if "key" in config:
+        assert config["key"] == kNvfp4DynamicToken
+        actual = "nvfp4_per_token"
+    else:
+        actual = config.get("dtype", "bf16")
+    assert actual == expected
+    assert logger.warning_once.called is warns
+    if per_token:
+        assert resolved["allow_fallback"] is False
+    if env_cfg is None:
+        # The experts report the activations they are converted for.
+        requested = (
+            None if use_a16 else kNvfp4DynamicToken if per_token else kNvfp4Dynamic
+        )
+        executed = HummingIndexedExperts.executed_activation_key(
+            kNvfp4Static, requested
+        )
+        assert (executed is None) == (actual == "bf16")
 
 
 def test_nvfp4_per_token_rejects_non_blackwell(monkeypatch) -> None:

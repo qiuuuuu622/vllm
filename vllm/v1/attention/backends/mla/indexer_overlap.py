@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Batch-planned decode indexer overlap with runtime stream constraints."""
+"""Batch-planned decode indexer overlap."""
 
 from enum import Enum, auto
 
@@ -32,24 +32,3 @@ class IndexerOverlapPlan(Enum):
         ):
             return cls.DECODE
         return cls.DISABLED
-
-    def permits_execution(
-        self,
-        *,
-        dbo_active: bool,
-        compiling: bool,
-        piecewise_capture: bool,
-        attention_reads_sparse_indices: bool,
-        attention_has_tokens: bool,
-        attention_gathers_context: bool,
-    ) -> bool:
-        """Evaluate state finalized after metadata construction."""
-        return (
-            self is IndexerOverlapPlan.DECODE
-            and not dbo_active
-            and not compiling
-            and not piecewise_capture
-            and attention_reads_sparse_indices
-            and attention_has_tokens
-            and not attention_gathers_context
-        )

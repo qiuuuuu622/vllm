@@ -91,6 +91,10 @@ def _get_tuned_standalone_max_size(
     backend: str,
     group: ProcessGroup,
 ) -> int | None:
+    if (override_mb := envs.VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB) is not None:
+        if override_mb <= 0:
+            raise ValueError("VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB must be positive")
+        return int(override_mb * MiB)
     if backend != "mnnvl":
         return None
     capability = current_platform.get_device_capability()

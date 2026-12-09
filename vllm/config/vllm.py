@@ -1272,6 +1272,7 @@ class VllmConfig:
             draft is not None
             and draft is not self.parallel_config
             and draft.enable_expert_parallel
+            and self.parallel_config.enable_expert_parallel
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
 
@@ -1279,10 +1280,7 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or (
-                not speculative_config.uses_dynamic_speculative_decoding()
-                and speculative_config.draft_confidence_threshold is None
-            )
+            or speculative_config.draft_confidence_threshold is None
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1290,16 +1288,16 @@ class VllmConfig:
         ):
             return
 
+        # Batch-size dynamic SD schedules (`num_speculative_tokens_per_batch_size`
+        # and `dynamic_speculative_tokens`) are synchronized across DP ranks in
+        # `dp_utils.sync_cudagraph_and_dp_padding`. Confidence-based early exit
+        # still runs an autoregressive GPU loop that can diverge per rank.
         logger.warning_once(
-            "Dynamic speculative decoding is not supported with data "
-            "parallelism for MoE models because data-parallel ranks can select "
-            "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling dynamic draft depth and confidence-based early "
-            "exit; using static num_speculative_tokens=%d.",
-            speculative_config.num_speculative_tokens,
+            "Confidence-based speculative early exit is not supported with "
+            "data parallelism for MoE models because data-parallel ranks can "
+            "stop drafting at different steps, causing DP divergence and "
+            "deadlocks. Disabling draft_confidence_threshold."
         )
-        speculative_config.num_speculative_tokens_per_batch_size = None
-        speculative_config.dynamic_speculative_tokens = False
         speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
@@ -1667,18 +1665,12 @@ class VllmConfig:
             model_config is not None
             and model_config.architecture
             in (
-                "DeepseekV41ForCausalLM",
                 "HYV4FlashForCausalLM",
                 "HYV4FlashVLForConditionalGeneration",
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
-            and (
-                model_config.architecture != "DeepseekV41ForCausalLM"
-                or self.parallel_config.data_parallel_size > 1
-            )
         ):
-            # Single-rank DeepSeek V4.1 carries the Engram lookback.
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
                 "microbatching. "
@@ -1691,6 +1683,28 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
+        if (
+            model_config is not None
+            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and self.parallel_config.use_ubatching
+        ):
+            if (
+                self.engram_config.embedding_across_dp
+                and self.parallel_config.data_parallel_size > 1
+            ):
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram with embedding_across_dp "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0, or "
+                    "disable embedding_across_dp."
+                )
+            if self.engram_config.peer_group_size:
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram pool (peer_group_size) "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0."
+                )
         if (
             self.engram_config.peer_group_size
             and model_config is not None
@@ -3969,18 +3983,14 @@ class VllmConfig:
         model_config = self.model_config
         parallel_config = self.parallel_config
 
-        schedule = parallel_config.dbo_schedule
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
             unsupported.append("dual batch overlap with pipeline parallelism")
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
-        if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
-            or model_config.is_encoder_decoder
-        ):
-            unsupported.append("dual batch overlap with multimodal models")
+        if model_config is not None and model_config.is_encoder_decoder:
+            unsupported.append("dual batch overlap with encoder-decoder models")
         if (
             model_config is not None
             and model_config.is_hybrid

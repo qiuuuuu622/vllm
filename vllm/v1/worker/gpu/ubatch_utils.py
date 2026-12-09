@@ -393,7 +393,20 @@ def _slice_input_batch(
     prefill_len_np = input_batch.prefill_len_np[req_start:req_stop]
     is_prefilling_np = input_batch.is_prefilling_np[req_start:req_stop]
     has_prefill = input_batch.has_prefill
-    tokens_before = max(0, tok_start - int(input_batch.query_start_loc_np[req_start]))
+    first_req_len = (
+        int(input_batch.query_start_loc_np[req_start + 1])
+        - int(input_batch.query_start_loc_np[req_start])
+        if num_reqs
+        else 0
+    )
+    tokens_before = (
+        min(
+            max(0, tok_start - int(input_batch.query_start_loc_np[req_start])),
+            first_req_len,
+        )
+        if num_reqs
+        else 0
+    )
     if tokens_before and num_reqs:
         num_computed_tokens_np = num_computed_tokens_np.copy()
         num_computed_tokens_np[0] += tokens_before
@@ -466,6 +479,7 @@ def _slice_input_batch(
             num_scheduled_tokens,
         ),
         req_offset=input_batch.req_offset + req_start,
+        first_req_tokens_before=tokens_before,
         last_req_tokens_after=tokens_truncated if num_reqs else 0,
     )
 
@@ -612,7 +626,11 @@ def _should_serialize_dbo_comm(tp_group: Any, device: torch.device) -> bool:
 
     On shared-bus interconnects (e.g. PCIe without NVLink), concurrent
     collectives from peer microbatches contend for the same bus and copy
-    engines. Fully-connected NVLink/XGMI domains keep independent streams."""
+    engines. Fully-connected NVLink/XGMI domains keep independent streams.
+
+    Without an active PCIe transport this probes the topology with
+    collectives on the TP CPU group. Errors propagate: a rank that skipped
+    the remaining collectives would leave its peers blocked in them."""
     world_size = getattr(tp_group, "world_size", 1)
     if world_size <= 1:
         return False
@@ -623,19 +641,17 @@ def _should_serialize_dbo_comm(tp_group: Any, device: torch.device) -> bool:
     cpu_group = getattr(tp_group, "cpu_group", None)
     if not (current_platform.is_cuda() and device.type == "cuda" and cpu_group):
         return False
-    with contextlib.suppress(Exception):
-        if all(in_the_same_node_as(cpu_group, source_rank=0)):
-            dev_idx = (
-                device.index
-                if device.index is not None
-                else torch.accelerator.current_device_index()
-            )
-            phys = current_platform.visible_device_id_to_physical_device_id(dev_idx)
-            ids: list[int] = [0] * world_size
-            dist.all_gather_object(ids, phys, group=cpu_group)
-            return not current_platform.is_fully_connected(ids)
+    if not all(in_the_same_node_as(cpu_group, source_rank=0)):
         return not has_cross_node_nvlink(cpu_group)
-    return False
+    dev_idx = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    phys = current_platform.visible_device_id_to_physical_device_id(dev_idx)
+    ids: list[int] = [0] * world_size
+    dist.all_gather_object(ids, phys, group=cpu_group)
+    return not current_platform.is_fully_connected(ids)
 
 
 @dataclass(slots=True)

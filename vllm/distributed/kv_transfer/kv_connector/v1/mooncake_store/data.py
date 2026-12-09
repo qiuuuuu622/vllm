@@ -290,6 +290,17 @@ class BoundaryPut(NamedTuple):
     num_tokens: int
 
 
+class BlockRef(NamedTuple):
+    """A scheduler block of pool `pool` (see `KVCacheConfig.block_pool_ids`).
+
+    Block IDs are unique within a pool only: a decoupled SSM state slot and a
+    device KV block may share an ID.
+    """
+
+    pool: int
+    block_id: int
+
+
 @dataclass
 class ReqMeta:
     """Per-request metadata for store put/get operations."""

@@ -78,6 +78,8 @@ class UBatchContext:
         self.handoff_taken: bool | None = None
         # Times this microbatch has yielded to its peer (`dbo_yield_count`).
         self.num_yields = 0
+        # Whether this microbatch has queued work onto `comm_stream`.
+        self.comm_stream_used = False
 
     def __enter__(self):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
@@ -140,6 +142,7 @@ class UBatchContext:
         self._restore_context()
 
     def switch_to_comm(self):
+        self.comm_stream_used = True
         self.update_stream(self.comm_stream)
 
     def switch_to_compute(self):
@@ -149,6 +152,7 @@ class UBatchContext:
         """With `schedule`, a no-op unless that schedule is running."""
         if schedule is not None and schedule != self.schedule:
             return
+        self.comm_stream_used = True
         self._signal_compute_done()
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
@@ -170,6 +174,7 @@ class UBatchContext:
 
     def yield_and_switch_from_compute_to_comm(self):
         assert current_stream() == self.compute_stream
+        self.comm_stream_used = True
         self._signal_compute_done()
         self._cpu_yield()
         assert self.current_stream == self.compute_stream
@@ -268,10 +273,15 @@ def _current_ubatch_context() -> UBatchContext:
 
 def dbo_wait_comm_stream() -> None:
     """Make the calling microbatch's compute stream wait for every collective
-    queued on the comm stream so far, its peer's included; no-op without DBO.
-    Collectives captured in a CUDA graph then never run beside a peer's."""
+    queued on the comm stream so far, its peer's included; no-op without DBO
+    or when no microbatch has used the comm stream (e.g. NIC-driven RDMA)."""
     ctx = _current_ubatch_context_or_none()
     if ctx is None:
+        return
+    if not any(
+        c is not None and getattr(c, "comm_stream_used", True)
+        for c in _CURRENT_CONTEXTS
+    ):
         return
     ctx.compute_stream.wait_stream(ctx.comm_stream)
 
@@ -325,6 +335,7 @@ def dbo_serialize_on_comm_stream(
         and caller_stream == ctx.compute_stream
     ):
         return dbo_comm_handoff(collective, *args, schedule=schedule, **kwargs)
+    ctx.comm_stream_used = True
     ctx.gpu_inline_comm_in_event.record(caller_stream)
     ctx.comm_stream.wait_event(ctx.gpu_inline_comm_in_event)
     torch.cuda.set_stream(ctx.comm_stream)

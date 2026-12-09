@@ -18,8 +18,6 @@ from typing import Literal
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.distributed import get_tp_group
-from vllm.distributed.device_communicators.pcie_transport import TransportContext
 from vllm.triton_utils import tl, triton
 from vllm.utils import humming as _hm
 from vllm.utils.math_utils import next_power_of_2
@@ -36,34 +34,6 @@ def row_bytes(hidden: int, top_k: int, *, per_token_scale: bool = False) -> int:
     when `per_token_scale` is set for Humming DynamicGroupToken)."""
     extra = 4 if per_token_scale else 0
     return -(-(hidden // 2 + hidden // GROUP + extra + 8 * top_k) // 16) * 16
-
-
-def gathers_on_ring(
-    x: torch.Tensor, top_k: int, *, per_token_scale: bool = False
-) -> bool:
-    """Whether the TP all-gather of `x`'s packed NVFP4 rows should use the
-    DMA ring path."""
-    router = getattr(get_tp_group().device_communicator, "pcie", None)
-    if router is None:
-        return False
-    world = get_tp_group().world_size
-    ctx = TransportContext.current()
-    packed_numel = (
-        x.shape[0]
-        * world
-        * row_bytes(x.shape[1], top_k, per_token_scale=per_token_scale)
-        // 2
-    )
-    if router.use_dma(x, packed_numel, "all_gather", ctx):
-        return True
-    # Keep packing when a calibrated NCCL dip rejects the smaller packed
-    # payload while the ~3.5x larger BF16 payload would still hit the ring.
-    ring = router.dma_ring
-    return (
-        ring is not None
-        and ring.supports_sharded(x, packed_numel, min_bytes=ring.sharded_min_bytes)
-        and router.use_dma(x, x.numel() * world, "all_gather", ctx)
-    )
 
 
 @triton.jit

@@ -132,7 +132,8 @@ def status_to_returncode(status: int) -> int:
 
 
 def bind_unix_socket(socket_path: str) -> socket.socket:
-    """Bind a listening AF_UNIX socket, removing stale files safely."""
+    """Bind a listening AF_UNIX socket only its owner can connect to, removing
+    stale files safely."""
     parent_dir = os.path.dirname(os.path.abspath(socket_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -150,6 +151,8 @@ def bind_unix_socket(socket_path: str) -> socket.socket:
             probe.close()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(socket_path)
+    # Restrict the file before listening, independent of the umask.
+    os.chmod(socket_path, 0o600)
     srv.listen(64)
     return srv
 
