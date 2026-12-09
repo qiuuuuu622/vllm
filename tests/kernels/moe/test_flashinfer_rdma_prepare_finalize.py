@@ -1380,7 +1380,9 @@ def test_batched_humming_skips_dead_w13_quant_workspace_and_clamps_valid_m():
         dispatch_dtype="raw",
         communication_dtype="nvfp4",
     )
-    buf_mxfp8.dispatch_layout = SimpleNamespace(data_bytes=5120, scale_bytes=160)
+    buf_mxfp8.dispatch_layout = SimpleNamespace(  # type: ignore[attr-defined]
+        data_bytes=5120, scale_bytes=160
+    )
     pf_mxfp8 = FlashInferRdmaPrepareAndFinalize(
         buffers=buf_mxfp8, max_tokens_per_rank=1024, num_dispatchers=8
     )
