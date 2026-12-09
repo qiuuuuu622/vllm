@@ -7,13 +7,15 @@ import json
 import os
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -25,8 +27,13 @@ from vllm.entrypoints.warm_pool import PRELOAD_DEPS, PRELOAD_VLLM, WarmPoolDaemo
 from vllm.entrypoints.warm_pool_protocol import (
     ENV_WARM_POOL_SOCKET,
     ENV_WARM_POOL_STRICT,
+    check_peer_is_self,
+    peer_uid,
+    recv_frame,
+    send_frame,
     try_exec_via_warm_pool,
 )
+from vllm.entrypoints.warm_pool_runtime import bind_unix_socket
 
 _DAEMON_SCRIPT = """
 import json, os, signal, sys, time
@@ -717,3 +724,113 @@ def test_prefork_device_capability_reuses_subprocess_probe(
     assert probe_calls == [1]
     assert observed == {"probe": (True, 8), "cap": (12, 0)}
     assert wpp.get_prefork_device_capability() is None
+
+
+needs_peercred = pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED"), reason="needs SO_PEERCRED (Linux)"
+)
+
+
+def _peer_runs_as(uid: int) -> Callable[..., Any]:
+    """`socket.getsockopt` reporting every peer as running under `uid`."""
+    getsockopt = socket.socket.getsockopt
+
+    def fake(self: socket.socket, level: int, option: int, *args: Any) -> Any:
+        if level == socket.SOL_SOCKET and option == socket.SO_PEERCRED:
+            return struct.pack("iII", 1, uid, uid)
+        return getsockopt(self, level, option, *args)
+
+    return fake
+
+
+def test_daemon_socket_is_private_to_its_owner(tmp_path: Path) -> None:
+    sock_path = tmp_path / "pool.sock"
+    umask = os.umask(0)
+    try:
+        srv = bind_unix_socket(str(sock_path))
+    finally:
+        os.umask(umask)
+    with srv:
+        assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
+
+
+@needs_peercred
+@pytest.mark.parametrize("other_user", [False, True])
+def test_daemon_only_hands_off_requests_of_its_own_user(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, other_user: bool
+) -> None:
+    daemon = WarmPoolDaemon(socket_path=str(tmp_path / "pool.sock"))
+    handoffs: list[list[str]] = []
+
+    def handoff(req: dict[str, Any], fds: list[int]) -> int:
+        handoffs.append(req["argv"])
+        return 4242
+
+    monkeypatch.setattr(daemon._pool, "handoff", handoff)
+    monkeypatch.setattr(daemon, "_replenish", lambda: None)
+    daemon._server_sock = bind_unix_socket(daemon.socket_path)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    read_fd, write_fd = os.pipe()
+    try:
+        client.connect(daemon.socket_path)
+        request = {"type": "exec", "argv": ["vllm", "serve", "m"], "env": {}}
+        send_frame(client, request, fds=[read_fd, write_fd, write_fd])
+        if other_user:
+            monkeypatch.setattr(
+                socket.socket, "getsockopt", _peer_runs_as(os.geteuid() + 1)
+            )
+        daemon._accept_client()
+        client.settimeout(5.0)
+        if other_user:
+            with pytest.raises((EOFError, ConnectionError)):
+                recv_frame(client)
+            assert handoffs == []
+        else:
+            assert recv_frame(client)[0] == {"type": "started", "pid": 4242}
+            assert handoffs == [["vllm", "serve", "m"]]
+    finally:
+        for job in daemon._active_jobs.values():
+            if job.client_sock is not None:
+                job.client_sock.close()
+        daemon._server_sock.close()
+        client.close()
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+@needs_peercred
+@pytest.mark.parametrize("strict", [False, True])
+def test_client_only_hands_off_to_a_daemon_of_its_own_user(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    strict: bool,
+) -> None:
+    """The request carries the client's whole environment, so a daemon of
+    another user gets nothing."""
+    sock_path = str(tmp_path / "pool.sock")
+    monkeypatch.setenv(ENV_WARM_POOL_SOCKET, sock_path)
+    if strict:
+        monkeypatch.setenv(ENV_WARM_POOL_STRICT, "1")
+    else:
+        monkeypatch.delenv(ENV_WARM_POOL_STRICT, raising=False)
+    with bind_unix_socket(sock_path) as srv:
+        monkeypatch.setattr(
+            socket.socket, "getsockopt", _peer_runs_as(os.geteuid() + 1)
+        )
+        assert try_exec_via_warm_pool(["vllm", "serve", "m1"]) == (
+            1 if strict else None
+        )
+        assert f"uid {os.geteuid() + 1}" in capsys.readouterr().err
+        conn, _ = srv.accept()
+        with conn:
+            assert conn.recv(1) == b""
+
+
+def test_peer_check_without_peer_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Platforms without SO_PEERCRED rely on the socket file's permissions."""
+    monkeypatch.delattr(socket, "SO_PEERCRED", raising=False)
+    left, right = socket.socketpair()
+    with left, right:
+        assert peer_uid(left) is None
+        check_peer_is_self(left)
