@@ -252,15 +252,16 @@ class EngineCore:
             and parallel_config.pipeline_parallel_size > 1
             and parallel_config.data_parallel_size == 1
         )
-        # A KV consumer under async scheduling without PP (a P/D decode instance)
-        # settles a step that starts KV loads before scheduling the next one.
+        # A connector that settles async KV load steps under async scheduling
+        # without PP (P/D decode or SimpleCPUOffload) settles a step that
+        # starts KV loads before scheduling the next one.
         kv_transfer_config = vllm_config.kv_transfer_config
         self._settles_kv_load_steps = (
             self.batch_queue_size > 1
             and parallel_config.pipeline_parallel_size == 1
             and kv_transfer_config is not None
-            and kv_transfer_config.is_kv_consumer
-            and not kv_transfer_config.is_kv_producer
+            and kv_connector is not None
+            and kv_connector.settles_kv_load_steps
         )
 
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
@@ -731,6 +732,8 @@ class EngineCore:
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
+        if envs.VLLM_PREFILL_INTERVAL_CHUNKED_ONLY:
+            return False
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 

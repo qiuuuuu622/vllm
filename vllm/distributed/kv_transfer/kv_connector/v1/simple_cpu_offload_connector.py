@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -77,6 +78,16 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_transfer_polling(self) -> bool:
         return True
+
+    @property
+    def settles_kv_load_steps(self) -> bool:
+        # Runs as kv_both, but H2D host loads typically complete within the
+        # step that launches them; settling admits loaded requests on the
+        # immediately following schedule().
+        return (
+            self._kv_transfer_config.is_kv_consumer
+            and envs.VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS
+        )
 
     @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:

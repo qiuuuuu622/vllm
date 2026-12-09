@@ -80,7 +80,7 @@ logger = init_logger(__name__)
 AITER_SPARSE_MLA_HEAD_TILE = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _pack_valid_rows(
     source,
     stride,
@@ -186,6 +186,36 @@ def _compact_dcp_indices(
             rows_const,
         )
     return indptr, packed
+
+
+def warm_pack_valid_rows(topk: int, device: torch.device) -> None:
+    """Compile every `ROWS` specialization of `_pack_valid_rows` eagerly.
+
+    Covers `ROWS=0` (`counts is None`), `ROWS in (16, 32, 64, 128, 256, 512)`
+    (`counts is not None` and `rows <= 512`), and `ROWS=-1` (`rows > 512`).
+    `_pack_valid_rows` uses `do_not_specialize=["rows"]`, so warming each
+    constexpr bucket once eliminates lazy compiles on live prefill/decode steps.
+    """
+    if topk <= 0:
+        return
+    max_rows = 513
+    indices = torch.full((max_rows, topk), -1, dtype=torch.int32, device=device)
+    counts = torch.zeros(max_rows, dtype=torch.int32, device=device)
+    out_indptr = torch.empty(max_rows + 1, dtype=torch.int32, device=device)
+    out_packed = torch.empty(max_rows * topk, dtype=torch.int32, device=device)
+    _compact_dcp_indices(
+        indices[:1],
+        None,
+        out_indptr=out_indptr[:2],
+        out_packed=out_packed[:topk],
+    )
+    for rows in (16, 32, 64, 128, 256, 512, max_rows):
+        _compact_dcp_indices(
+            indices[:rows],
+            counts[:rows],
+            out_indptr=out_indptr[: rows + 1],
+            out_packed=out_packed[: rows * topk],
+        )
 
 
 @triton.jit
@@ -1431,6 +1461,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             and sinks is None
             and parallel_config.prefill_context_parallel_size == 1
         )
+        self.supports_dcp_mixed_prefill_gather: bool = self.supports_dcp_prefill_gather
         self.dcp_gather_workspace: DCPGatherWorkspace | None = None
         if self.supports_dcp_prefill_gather:
             self.dcp_gather_workspace = get_dcp_gather_workspace(
@@ -1886,6 +1917,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             or self.dcp_world_size <= 1
             or self.topk_indices_buffer is None
             or self.dcp_scores is None
+            or attn_metadata.dcp_prefill_gather is not None
             or num_actual_toks <= 0
         ):
             return False
@@ -2058,11 +2090,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
 
         assert self.topk_indices_buffer is not None
-        topk_start = attn_metadata.topk_start
+        token_offset = gather.num_decode_tokens
+        topk_start = attn_metadata.topk_start + token_offset
         topk = dbo_token_rows(self.topk_indices_buffer)[
             topk_start : topk_start + num_tokens
         ]
-        req_ids = attn_metadata.req_id_per_token[:num_tokens]
+        req_ids = attn_metadata.req_id_per_token[
+            token_offset : token_offset + num_tokens
+        ]
         gathered_topk, valid_counts = cast(
             tuple[torch.Tensor, torch.Tensor],
             convert_dcp_gathered_req_index(
@@ -2158,11 +2193,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     and ubatch_id < len(self._dcp_scores_prefill_state)
                     else False
                 )
-                score_only = dcp_scores_buf is not None and (
-                    not attn_metadata.num_prefills
-                    or (
-                        prefill_score_state
-                        and num_actual_toks <= dcp_scores_buf.shape[0]
+                score_only = (
+                    dcp_scores_buf is not None
+                    and attn_metadata.dcp_prefill_gather is None
+                    and (
+                        not attn_metadata.num_prefills
+                        or (
+                            prefill_score_state
+                            and num_actual_toks <= dcp_scores_buf.shape[0]
+                        )
                     )
                 )
                 # VLLM_ROCM_DSA_MULTISTREAM: the aux stream already gathered and

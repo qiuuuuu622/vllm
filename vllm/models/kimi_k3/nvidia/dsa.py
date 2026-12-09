@@ -72,6 +72,11 @@ from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
 )
+from vllm.v1.worker.ubatching import (
+    dbo_enabled,
+    dbo_handoff_slot,
+    dbo_token_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -317,7 +322,7 @@ class KimiK3DSAIndexer(nn.Module):
             norm.eps,
             metadata.slot_mapping,
             kv_cache,
-            self.topk_indices_buffer,
+            dbo_token_rows(self.topk_indices_buffer),
             num_tokens,
         )
 
@@ -385,33 +390,39 @@ class KimiK3DSAIndexer(nn.Module):
         # under a dummy run kv_cache is an empty placeholder and the op takes
         # the workspace-reservation path internally, so kv_cache[0] indexing
         # is not allowed here).
-        return torch.ops.vllm.sparse_attn_indexer(
-            hidden_states,
-            _encode_layer_name(self.k_cache.prefix),
-            self.k_cache.kv_cache,
-            q_quant,
-            q_scale,  # None for fp8 Q: its scale is folded into the weights
-            index_k,
-            weights,
-            self.quant_block_size,
-            self.scale_fmt,
-            self.topk_tokens,
-            self.index_head_dim,
-            self.max_model_len,
-            self.max_total_seq_len,
-            self.topk_indices_buffer,
-            self.use_fused_k_insert,  # skip_k_cache_insert
-            self.use_pcp,
-            self._parallel_config.pcp_shard_decode_requests,
-            _encode_layer_name(self.dense_mha_metadata_layer_name),
-            self.use_fp4_cache,
-            self.dcp_rank,
-            self.dcp_world_size,
-            self.cp_kv_cache_interleave_size,
-            skip_topk_buffer_clear=self.use_fused_k_insert,
-            topk_backend=self.topk_backend,
-            logits_dtype=self.logits_dtype,
+        topk_buffer = (
+            None
+            if self.topk_indices_buffer is None
+            else dbo_token_rows(self.topk_indices_buffer)
         )
+        with dbo_handoff_slot(self.dcp_world_size > 1):
+            return torch.ops.vllm.sparse_attn_indexer(
+                hidden_states,
+                _encode_layer_name(self.k_cache.prefix),
+                self.k_cache.kv_cache,
+                q_quant,
+                q_scale,  # None for fp8 Q: its scale is folded into the weights
+                index_k,
+                weights,
+                self.quant_block_size,
+                self.scale_fmt,
+                self.topk_tokens,
+                self.index_head_dim,
+                self.max_model_len,
+                self.max_total_seq_len,
+                topk_buffer,
+                self.use_fused_k_insert,  # skip_k_cache_insert
+                self.use_pcp,
+                self._parallel_config.pcp_shard_decode_requests,
+                _encode_layer_name(self.dense_mha_metadata_layer_name),
+                self.use_fp4_cache,
+                self.dcp_rank,
+                self.dcp_world_size,
+                self.cp_kv_cache_interleave_size,
+                skip_topk_buffer_clear=self.use_fused_k_insert,
+                topk_backend=self.topk_backend,
+                logits_dtype=self.logits_dtype,
+            )
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -753,6 +764,7 @@ class KimiK3DSAAttention(nn.Module):
         if (
             self._gate_events is not None
             and hidden_states.shape[0] < _GATE_MULTI_STREAM_TOKEN_THRESHOLD
+            and not dbo_enabled("all-reduce-overlap")
         ):
             attn_out, gate = maybe_execute_in_parallel(
                 lambda: self._fused_attention(hidden_states),
@@ -818,7 +830,7 @@ class KimiK3DSAAttention(nn.Module):
             k_norm.weight,
             k_norm.bias,
             k_norm.eps,
-            indexer.topk_indices_buffer,
+            dbo_token_rows(indexer.topk_indices_buffer),
             *caches,
         )
 

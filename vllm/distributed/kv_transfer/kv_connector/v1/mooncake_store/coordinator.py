@@ -425,11 +425,15 @@ class MooncakeStoreCoordinator:
         is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
             self.attention_groups[0].manager_cls, FullAttentionManager
         )
+        num_full_groups = sum(
+            issubclass(g.manager_cls, FullAttentionManager)
+            for g in self.attention_groups
+        )
 
         while True:
             curr_hit_length = hit_length
 
-            for group in self.attention_groups:
+            for idx, group in enumerate(self.attention_groups):
                 cached = hit_blocks_by_group[group.group_ids[0]]
                 if (
                     issubclass(group.manager_cls, FullAttentionManager)
@@ -448,7 +452,11 @@ class MooncakeStoreCoordinator:
                 curr_hit_length = _new_hit_length
                 for gid, blocks in zip(group.group_ids, hit_blocks, strict=True):
                     hit_blocks_by_group[gid] = blocks
-                longest_hit_length = max(longest_hit_length, curr_hit_length)
+                # Full-attention groups come first; intersect all of them before
+                # recording the shared-prefix junction so every full-attention
+                # group backs the checkpoint boundary.
+                if idx + 1 >= num_full_groups:
+                    longest_hit_length = max(longest_hit_length, curr_hit_length)
 
             if curr_hit_length >= hit_length:
                 break

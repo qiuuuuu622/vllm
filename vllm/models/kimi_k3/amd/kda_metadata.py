@@ -7,6 +7,7 @@ The request classification and cudagraph staging intentionally mirror
 differently on device rather than on the host.
 """
 
+import os
 from dataclasses import replace
 
 import torch
@@ -15,7 +16,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
-from vllm.models.kimi_k3.amd import akr_kda_prefill
+from vllm.models.kimi_k3.amd import akr_kda, akr_kda_prefill
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
@@ -131,7 +132,88 @@ def _adaptive_verification_enabled(vllm_config: VllmConfig) -> bool:
     )
 
 
+def mixed_spec_fused_enabled() -> bool:
+    """Whether fused spec-decode is enabled on contiguous mixed batches.
+
+    Controlled by ``VLLM_ROCM_KDA_MIXED_SPEC_FUSED`` (default ``1``); set to
+    ``0`` for silicon A/B against the stock ``index_select`` unfused path.
+    """
+    return os.environ.get("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "1").strip().lower() in (
+        "1",
+        "true",
+    )
+
+
+def attach_contiguous_spec_slices(
+    attn_metadata: GDNAttentionMetadata,
+    query_start_loc_cpu: torch.Tensor,
+    *,
+    adaptive_verification: bool = False,
+) -> None:
+    """Detect contiguous spec / non-spec token partitions on CPU (no GPU sync).
+
+    Sets ``spec_token_start`` and ``non_spec_token_start`` on ``attn_metadata``
+    when a mixed batch places all active spec-decode tokens in one contiguous
+    slice and all active non-spec tokens in the complementary contiguous slice
+    of ``[0, num_actual_tokens)``. Otherwise both stay ``None`` so the layer
+    falls back to ``index_select`` / ``index_copy_``.
+    """
+    attn_metadata.spec_token_start = None  # type: ignore[attr-defined]
+    attn_metadata.non_spec_token_start = None  # type: ignore[attr-defined]
+
+    if (
+        adaptive_verification
+        or attn_metadata.spec_sequence_masks_cpu is None
+        or attn_metadata.num_spec_decodes <= 0
+        or (attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0)
+    ):
+        return
+
+    num_spec_tokens = attn_metadata.num_spec_decode_tokens
+    num_non_spec_tokens = (
+        attn_metadata.num_prefill_tokens + attn_metadata.num_decode_tokens
+    )
+    total_query_tokens = int(query_start_loc_cpu[-1].item())
+    if (
+        num_spec_tokens <= 0
+        or num_non_spec_tokens <= 0
+        or num_spec_tokens + num_non_spec_tokens != total_query_tokens
+        or total_query_tokens != attn_metadata.num_actual_tokens
+    ):
+        return
+
+    query_lens_cpu = query_start_loc_cpu.diff()
+    spec_mask_cpu = attn_metadata.spec_sequence_masks_cpu
+    if spec_mask_cpu.numel() != query_lens_cpu.numel():
+        return
+    # Require every speculative request to carry at least one token so
+    # spec_query_start_loc has no zero-length entries in fused spec kernels.
+    if bool(torch.any(query_lens_cpu[spec_mask_cpu] <= 0)):
+        return
+
+    active_spec_mask = spec_mask_cpu[query_lens_cpu > 0]
+    if active_spec_mask.numel() < 2:
+        return
+    if int((active_spec_mask[1:] != active_spec_mask[:-1]).sum().item()) != 1:
+        return
+
+    spec_first = bool(active_spec_mask[0].item())
+    attn_metadata.spec_token_start = 0 if spec_first else num_non_spec_tokens  # type: ignore[attr-defined]
+    attn_metadata.non_spec_token_start = num_spec_tokens if spec_first else 0  # type: ignore[attr-defined]
+
+
 class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        cols = self.num_spec + 1
+        if cols > 0:
+            extra_rows = (3 + cols - 1) // cols
+            self.spec_state_indices_tensor = torch.empty(
+                (self.decode_cudagraph_max_bs + extra_rows, cols),
+                dtype=self.spec_state_indices_tensor.dtype,
+                device=self.spec_state_indices_tensor.device,
+            )[: self.decode_cudagraph_max_bs]
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(
         cls: type["KimiK3ROCmKDAMetadataBuilder"],
@@ -191,6 +273,18 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         akr_kda_prefill.attach_chunk_counts(
             attn_metadata, common_attn_metadata.query_start_loc_cpu
         )
+        attach_contiguous_spec_slices(
+            attn_metadata,
+            common_attn_metadata.query_start_loc_cpu,
+            adaptive_verification=_adaptive_verification_enabled(self.vllm_config),
+        )
+        if (
+            attn_metadata.spec_state_indices_tensor is not None
+            and attn_metadata.num_spec_decodes > 0
+        ):
+            attn_metadata.spec_state_indices_tensor = akr_kda.pad_spec_state_indices(
+                attn_metadata.spec_state_indices_tensor
+            )
         return attn_metadata
 
     def _build_checkpoint_metadata(

@@ -33,21 +33,29 @@ from .warp_splitk import (
 
 WARP_ROWS = 16  # warp split-K up to here
 SPLIT_K_ROWS = 64  # cluster split-K up to here; cuBLAS past it
+# Reserve headroom on single-CTA-per-SM launches so a PDL predecessor
+# (e.g. ClusterAttnRes, ~3 KB SMEM) can co-reside on the same SM without
+# blocking tail CTAs from early PDL weight staging.
+_PDL_PREDECESSOR_SMEM = 4096
 
 
 def warp_tactic(m, n, k, sms):
-    """Warp split-K tactic of `m` rows of an [n, k] weight: 32-row output tiles
-    when they fill at most two waves, the smallest token tile holding `m`, 256-wide
-    K tiles and the deepest ring that keeps every wave's CTAs resident on an SM."""
-    output = 32 if n % 32 == 0 and n // 32 <= 2 * sms else 16
+    """Warp split-K tactic of `m` rows of an [n, k] weight: 16-row output tiles
+    when they fit in one wave (doubling active SMs vs 32-row tiles) or when
+    32-row tiles would exceed two waves, else 32-row output tiles; the smallest
+    token tile holding `m`, 256-wide K tiles and the deepest ring that keeps
+    every wave's CTAs resident on an SM (leaving headroom for PDL predecessor
+    co-residency on single-CTA-per-SM launches)."""
+    output = 32 if n % 32 == 0 and sms < n // 16 and n // 32 <= 2 * sms else 16
     token = 8 if m <= 8 else 16 if m <= 16 else 32
     k_tile = 256 if k % 256 == 0 and k // 256 != 2 else 128
     ctas = (n // output) * -(-m // token)
     resident = -(-ctas // sms)
+    smem_budget = _SM_SMEM_BYTES - (_PDL_PREDECESSOR_SMEM if resident == 1 else 0)
     best = None
     for stages in range(2, min(16, k // k_tile) + 1):
         t = WarpSplitKTactic(output, token, k_tile, stages, 2)
-        if resident * (_smem_bytes(t) + _CTA_RESERVED_SMEM) <= _SM_SMEM_BYTES:
+        if resident * (_smem_bytes(t) + _CTA_RESERVED_SMEM) <= smem_budget:
             best = t
     if best is None:
         best = WarpSplitKTactic(output, token, k_tile, 2, 2)

@@ -435,7 +435,13 @@ if TYPE_CHECKING:
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_K3_SP_PREFILL_OPT_BARRIERS: bool = True
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
+    VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM: bool = False
+    VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
+    VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = False
+    VLLM_PREFILL_INTERVAL_CHUNKED_ONLY: bool = False
+    VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
 
 def get_default_cache_root():
@@ -2911,8 +2917,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),
+    "VLLM_K3_SP_PREFILL_OPT_BARRIERS": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_PREFILL_OPT_BARRIERS", "1"))
+    ),
     "VLLM_ROCM_DSA_MULTISTREAM": lambda: (
         os.getenv("VLLM_ROCM_DSA_MULTISTREAM", "0").lower() in ("true", "1")
+    ),
+    # Overlap Kimi-K3.1 amd_kernels router_fused_e896 on aux_stream with
+    # bf16_latent_down_mxfp4_quant on the main stream (chaining shared_experts
+    # right after the router on aux_stream with a single fork).
+    "VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM": lambda: (
+        os.getenv("VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM", "0").lower() in ("true", "1")
+    ),
+    "VLLM_DCP_MIXED_PREFILL_GATHER": lambda: bool(
+        int(os.getenv("VLLM_DCP_MIXED_PREFILL_GATHER", "1"))
+    ),
+    # Settle async scheduling steps that launch SimpleCPUOffloadConnector H2D
+    # KV loads before scheduling the next step (opt-in; default off because
+    # high CPU-hit C=64 AgentX regresses TPOT +1.0ms under async bubbles).
+    "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS": lambda: (
+        os.getenv("VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS", "0").lower()
+        in ("true", "1")
+    ),
+    # Restrict --prefill-schedule-interval throttling (when dp_size == 1) to
+    # periods with an unfinished chunked prefill, letting short cache-hit turns
+    # enter without cadence wait while protecting decode ITL between chunks.
+    "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY": lambda: (
+        os.getenv("VLLM_PREFILL_INTERVAL_CHUNKED_ONLY", "0").lower() in ("true", "1")
+    ),
+    # Deprioritize superseded ancestor SSM states along single-session chains
+    # in SimpleCPUOffloadScheduler to avoid evicting active session tails.
+    "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM": lambda: (
+        os.getenv("VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM", "1").lower()
+        in ("true", "1")
     ),
 }
 
@@ -3038,6 +3075,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MOONCAKE_STORE_TIER_LOG",
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
         "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS",
+        "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS",
+        "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY",
+        "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM",
         "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",

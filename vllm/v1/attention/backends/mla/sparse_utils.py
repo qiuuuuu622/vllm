@@ -321,8 +321,13 @@ class ConvertReqIndexToGlobalIndexKernel(
         vllm_config: VllmConfig,
         *,
         block_stride_rows: int,
+        block_size: int | None = None,
     ) -> list[CompileKey]:
-        block_size = vllm_config.cache_config.block_size
+        block_size = (
+            block_size
+            if block_size is not None
+            else vllm_config.cache_config.block_size
+        )
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         dcp_interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
         dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
@@ -346,13 +351,11 @@ class ConvertReqIndexToGlobalIndexKernel(
                 )
                 for count_valid in (False, True)
             )
-        pcp_dcp_combos = []
-        if (
-            vllm_config.parallel_config.prefill_context_parallel_size > 1
-            and dcp_size > 1
-        ):
-            # PCP + DCP attends prefill rows over a DCP-gathered workspace.
-            pcp_dcp_combos.append(
+        dcp_prefill_combos = []
+        if dcp_size > 1:
+            # PCP + DCP and ROCm DCP gathered prefill (even at PCP == 1) attend
+            # prefill rows over a DCP-gathered workspace.
+            dcp_prefill_combos.append(
                 dict(
                     HAS_PREFILL_WORKSPACE=True,
                     HAS_IDX_MAPPING=False,
@@ -410,7 +413,7 @@ class ConvertReqIndexToGlobalIndexKernel(
                     DCP_RANK=dcp_rank,
                     DCP_INTERLEAVE=dcp_interleave,
                 ),
-                *pcp_dcp_combos,
+                *dcp_prefill_combos,
                 *hisparse_combos,
             ),
             BLOCK_SIZE=block_size,

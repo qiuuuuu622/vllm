@@ -89,10 +89,6 @@ class SimpleCPUOffloadWorker:
         # after the metadata is cleared, for get_finished() between steps.
         self._load_event_to_reqs: dict[int, list[str]] = {}
 
-        # Compute-done event recorded before each store; reused across steps
-        # (get_finished runs once per step, copy queue is FIFO).
-        self._store_compute_done: torch.Event | None = None
-
         # Pending event index sets, populated in bind_connector_metadata
         self._pending_load_event_indices: set[int] = set()
         self._pending_store_event_indices: set[int] = set()
@@ -426,9 +422,8 @@ class SimpleCPUOffloadWorker:
         ):
             backend = self._backend
             assert backend is not None
-            if self._store_compute_done is None:
-                self._store_compute_done = torch.Event()
-            self._store_compute_done.record(torch.cuda.current_stream())
+            compute_done = torch.Event()
+            compute_done.record(torch.cuda.current_stream())
             if isinstance(backend, DmaCopyBackend):
                 backend.launch_copy(
                     metadata.store_gpu_blocks,
@@ -436,7 +431,7 @@ class SimpleCPUOffloadWorker:
                     is_store=True,
                     event_idx=metadata.store_event,
                     events_list=self._store_events,
-                    wait_event=self._store_compute_done,
+                    wait_event=compute_done,
                     ssm_src_blocks=metadata.store_ssm_gpu_blocks,
                     ssm_dst_blocks=metadata.store_ssm_cpu_blocks,
                 )
@@ -447,7 +442,7 @@ class SimpleCPUOffloadWorker:
                     is_store=True,
                     event_idx=metadata.store_event,
                     events_list=self._store_events,
-                    wait_event=self._store_compute_done,
+                    wait_event=compute_done,
                 )
 
     def get_finished(

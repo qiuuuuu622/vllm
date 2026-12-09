@@ -40,7 +40,7 @@ def layer_unsupported_reason(layer) -> str | None:
         return "no width-major decode conv weight"
     if layer.gate_lower_bound is None:
         return "needs the safe-gate lower bound"
-    if not layer.use_full_rank_gate:
+    if not getattr(layer, "use_full_rank_gate", True):
         return "needs the full-rank gate"
     return None
 
@@ -58,6 +58,37 @@ def setup(layer) -> bool:
     return True
 
 
+def pad_spec_state_indices(
+    spec_state_indices: torch.Tensor,
+    n_seq: int | None = None,
+) -> torch.Tensor:
+    """Ensure trailing storage past the last row for amd_kernels' 16-byte loads.
+
+    ``kda_decode_fb_gate_spec`` reads each sequence's ``t`` state indices with
+    unbounded ``vec_width=4`` (16-byte) scalar buffer loads. When ``t % 4 != 0``
+    and ``spec_state_indices`` has exact-sized backing storage (for example, a
+    mixed-batch ``index_select`` of shape ``(51, 5)``), the final sequence's
+    last load reads up to 12 bytes past the tensor end, causing a GPU memory
+    access fault whenever that allocation sits at a 2 MiB HIP segment boundary.
+    """
+    rows = spec_state_indices.shape[0] if n_seq is None else n_seq
+    idx = spec_state_indices[:rows]
+    if rows <= 0 or idx.dim() != 2:
+        return idx
+    cols = idx.shape[1]
+    if cols <= 0:
+        return idx
+    need_elems = (
+        idx.storage_offset() + (rows - 1) * idx.stride(0) + ((cols + 3) // 4) * 4
+    )
+    if need_elems * idx.element_size() <= idx.untyped_storage().nbytes():
+        return idx
+    extra_rows = (3 + cols - 1) // cols
+    padded = torch.empty((rows + extra_rows, cols), dtype=idx.dtype, device=idx.device)
+    padded[:rows].copy_(idx)
+    return padded[:rows]
+
+
 def run(
     layer,
     proj: torch.Tensor,
@@ -66,11 +97,13 @@ def run(
     m,
     num_accepted_tokens: torch.Tensor | None,
     core_attn_out: torch.Tensor,
+    spec_slice: slice | None = None,
 ) -> bool:
-    """Run the kernel for a spec-only decode batch (`m` = GDNAttentionMetadata); False
-    (nothing launched) when this call does not fit it. `proj` is the fused in_proj
-    output [rows, >= 6288] (q|k|v|gate|f_a|beta); the results land in `core_attn_out`
-    [1, rows, 12, 128] (gate, norm and all) and the conv / recurrent states in place."""
+    """Run the kernel for a spec-decode batch (or the contiguous spec slice of a
+    mixed batch when `spec_slice` is provided); False (nothing launched) when this
+    call does not fit it. `proj` is the fused in_proj output [rows, >= 6288]
+    (q|k|v|gate|f_a|beta); the results land in `core_attn_out` [1, rows, 12, 128]
+    (gate, norm and all) and the conv / recurrent states in place."""
     spec_state_indices = m.spec_state_indices_tensor
     spec_cu = m.spec_query_start_loc
     n_seq = m.num_spec_decodes
@@ -82,11 +115,29 @@ def run(
     ):
         return False
     lib = _lib()
-    n_rows = m.num_actual_tokens
+    if spec_slice is None:
+        n_rows = m.num_actual_tokens
+        proj_slice = proj[:n_rows]
+        out_slice = core_attn_out[0, :n_rows]
+    else:
+        n_rows = m.num_spec_decode_tokens
+        if (
+            spec_slice.step not in (None, 1)
+            or spec_slice.start is None
+            or spec_slice.stop is None
+            or spec_slice.start < 0
+            or spec_slice.stop - spec_slice.start != n_rows
+            or n_rows <= 0
+            or spec_slice.stop > proj.shape[0]
+            or spec_slice.stop > core_attn_out.shape[1]
+        ):
+            return False
+        proj_slice = proj[spec_slice]
+        out_slice = core_attn_out[0, spec_slice]
     t = spec_state_indices.shape[1]
     uniform = m.uniform_spec_sequence_length == t and n_rows == n_seq * t
     args = (
-        proj[:n_rows],  # (graph padding rows past the step's tokens are not read)
+        proj_slice,  # (graph padding rows past the step's tokens are not read)
         layer.f_b_proj.weight,
         layer.A_log,
         layer.dt_bias,
@@ -95,11 +146,11 @@ def run(
         conv_state,
         recurrent_state,
         spec_cu[: n_seq + 1],
-        spec_state_indices[:n_seq],
+        pad_spec_state_indices(spec_state_indices, n_seq),
         num_accepted_tokens[:n_seq],
         layer.o_norm.weight,
         layer.o_norm.eps,
-        core_attn_out[0, :n_rows],
+        out_slice,
     )
     reason = lib.kda_decode_fb_gate_spec_unsupported_reason(*args, uniform=uniform)
     if akr_config.call_unsupported("kda", reason):
@@ -124,7 +175,7 @@ def warm_up(layer, tokens_per_seq: int) -> None:
         -1, -2
     )
     state = torch.zeros(2, h, d, d, dtype=torch.float32, device=dev)
-    idx = torch.zeros(1, t, dtype=torch.int32, device=dev)
+    idx = pad_spec_state_indices(torch.zeros(1, t, dtype=torch.int32, device=dev))
     acc = torch.ones(1, dtype=torch.int32, device=dev)
     cu = torch.tensor([0, t], dtype=torch.int32, device=dev)
     out = torch.empty(rows, h, d, dtype=torch.bfloat16, device=dev)

@@ -80,7 +80,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.engine import CheckpointState, FinishReason
-from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.core import DPEngineCoreProc, EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -1895,6 +1895,229 @@ def test_throttle_capacity_bound_guard_admits():
     # off and `b` is admitted rather than stalling the backlog.
     output = scheduler.schedule(throttle_prefills=True)
     assert "b" in output.num_scheduled_tokens
+
+
+def _feed_decode_step(scheduler, output, req_ids: list[str]) -> None:
+    """Return one sampled token for decodes and empty for partial prefills."""
+    sampled = [
+        [] if scheduler.requests[rid].is_prefill_chunk else [0] for rid in req_ids
+    ]
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=sampled,
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+def test_prefill_interval_chunked_only_short_turns_zero_wait(monkeypatch):
+    """Under VLLM_PREFILL_INTERVAL_CHUNKED_ONLY with dp_size == 1, short turns
+    that complete in one step never arm the prefill throttle cooldown and incur
+    zero cadence wait while decodes are running."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY", True)
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=64,
+        enable_chunked_prefill=True,
+        prefill_schedule_interval=4,
+    )
+    assert scheduler.prefill_interval_chunked_only is True
+
+    # Start one decode request.
+    (dec,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=50, req_ids=["dec0"]
+    )
+    scheduler.add_request(dec)
+    out = scheduler.schedule()
+    assert "dec0" in out.num_scheduled_tokens
+    _feed_decode_step(scheduler, out, ["dec0"])
+    assert not dec.is_prefill_chunk
+
+    # Back-to-back short turns (fit in single step) admit immediately every step.
+    for i in range(4):
+        req_id = f"short{i}"
+        (short_req,) = create_requests(
+            num_requests=1, num_tokens=16, max_tokens=50, req_ids=[req_id]
+        )
+        scheduler.add_request(short_req)
+        out = scheduler.schedule(throttle_prefills=True)
+        assert req_id in out.num_scheduled_tokens
+        assert not short_req.is_prefill_chunk
+        assert scheduler._chunked_prefill_throttle_remaining == 0
+        _feed_decode_step(scheduler, out, list(out.num_scheduled_tokens))
+
+
+def test_prefill_interval_chunked_only_protects_decode_between_chunks(monkeypatch):
+    """Under VLLM_PREFILL_INTERVAL_CHUNKED_ONLY, a multi-chunk prefill yields
+    interval - 1 decode-only steps between chunks while decodes run, does not
+    decrement cooldown on empty schedules, and clears immediately once the
+    final chunk finishes or the chunked request is aborted."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY", True)
+    interval = 4
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=50,
+        max_model_len=256,
+        enable_chunked_prefill=True,
+        prefill_schedule_interval=interval,
+    )
+    # Seed a decode request.
+    (dec,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=100, req_ids=["dec0"]
+    )
+    scheduler.add_request(dec)
+    out = scheduler.schedule()
+    _feed_decode_step(scheduler, out, ["dec0"])
+
+    # Add a 120-token prompt (takes 3 chunks under 50-token budget with 1 decode).
+    (long_req,) = create_requests(
+        num_requests=1, num_tokens=120, max_tokens=10, req_ids=["long0"]
+    )
+    scheduler.add_request(long_req)
+
+    # Chunk 1 runs immediately; leaves long0 unfinished and arms interval - 1 steps.
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["long0"] == 49
+    assert long_req.is_prefill_chunk
+    assert scheduler._chunked_prefill_throttle_remaining == interval - 1
+    _feed_decode_step(scheduler, out, list(out.num_scheduled_tokens))
+
+    # Next interval - 1 steps must be decode-only (long0 deferred).
+    for expected_rem in range(interval - 2, -1, -1):
+        out = scheduler.schedule()
+        assert "long0" not in out.num_scheduled_tokens
+        assert out.num_scheduled_tokens == {"dec0": 1}
+        assert scheduler._chunked_prefill_throttle_remaining == expected_rem
+        _feed_decode_step(scheduler, out, ["dec0"])
+
+    # Release step: Chunk 2 runs and re-arms cooldown because chunk 3 remains.
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["long0"] == 49
+    assert long_req.is_prefill_chunk
+    assert scheduler._chunked_prefill_throttle_remaining == interval - 1
+    _feed_decode_step(scheduler, out, list(out.num_scheduled_tokens))
+
+    # Next interval - 1 steps decode-only again.
+    for _ in range(interval - 1):
+        out = scheduler.schedule()
+        assert "long0" not in out.num_scheduled_tokens
+        assert out.num_scheduled_tokens == {"dec0": 1}
+        _feed_decode_step(scheduler, out, ["dec0"])
+
+    # Final chunk (22 tokens) finishes prefill -> cooldown resets to 0 immediately.
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["long0"] == 22
+    assert not long_req.is_prefill_chunk
+    assert scheduler._chunked_prefill_throttle_remaining == 0
+    _feed_decode_step(scheduler, out, list(out.num_scheduled_tokens))
+
+    # Next short turn enters on the very next step with zero wait.
+    (short_req,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=10, req_ids=["short_after"]
+    )
+    scheduler.add_request(short_req)
+    out = scheduler.schedule()
+    assert "short_after" in out.num_scheduled_tokens
+    _feed_decode_step(scheduler, out, list(out.num_scheduled_tokens))
+
+    # Aborting an unfinished chunked prefill clears the cooldown immediately.
+    (aborted_long,) = create_requests(
+        num_requests=1, num_tokens=120, max_tokens=10, req_ids=["abort0"]
+    )
+    scheduler.add_request(aborted_long)
+    out = scheduler.schedule()
+    assert aborted_long.is_prefill_chunk
+    assert scheduler._chunked_prefill_throttle_remaining == interval - 1
+    _feed_decode_step(scheduler, out, list(out.num_scheduled_tokens))
+
+    scheduler.finish_requests(["abort0"], RequestStatus.FINISHED_ABORTED)
+    (after_abort,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=10, req_ids=["after_abort"]
+    )
+    scheduler.add_request(after_abort)
+    out = scheduler.schedule()
+    assert "after_abort" in out.num_scheduled_tokens
+    assert scheduler._chunked_prefill_throttle_remaining == 0
+
+
+def test_prefill_interval_chunked_only_empty_schedule_and_dp_fallback(monkeypatch):
+    """Empty async schedules must not decrement cooldown, and dp_size > 1 must
+    remain on the synchronized global cadence regardless of the env flag."""
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_PREFILL_INTERVAL_CHUNKED_ONLY", True)
+
+    # 1. EngineCore (dp=1) disables global modulo throttle; DP keeps it.
+    from types import SimpleNamespace
+
+    core = SimpleNamespace(prefill_schedule_interval=4, num_executed_steps=1)
+    assert EngineCore._should_throttle_prefills(core) is False  # type: ignore[arg-type]
+
+    dp_core = SimpleNamespace(prefill_schedule_interval=4, step_counter=0)
+    assert DPEngineCoreProc._should_throttle_prefills(dp_core) is False  # type: ignore[arg-type]
+    dp_core.step_counter = 1
+    assert DPEngineCoreProc._should_throttle_prefills(dp_core) is True  # type: ignore[arg-type]
+    dp_core.step_counter = 4
+    assert DPEngineCoreProc._should_throttle_prefills(dp_core) is False  # type: ignore[arg-type]
+
+    # 2. Scheduler with dp_size > 1 ignores chunked-only and honors throttle.
+    dp_sched = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=64,
+        enable_chunked_prefill=True,
+        prefill_schedule_interval=4,
+        data_parallel_size=2,
+    )
+    assert dp_sched.prefill_interval_chunked_only is False
+    (dec,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=50, req_ids=["dp_dec"]
+    )
+    dp_sched.add_request(dec)
+    out = dp_sched.schedule()
+    _feed_decode_step(dp_sched, out, ["dp_dec"])
+
+    (short_req,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=50, req_ids=["dp_short"]
+    )
+    dp_sched.add_request(short_req)
+    out = dp_sched.schedule(throttle_prefills=True)
+    assert "dp_short" not in out.num_scheduled_tokens
+    assert "dp_dec" in out.num_scheduled_tokens
+
+    # 3. Empty schedule() under async_scheduling does not burn cooldown steps.
+    async_sched = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=50,
+        max_model_len=256,
+        enable_chunked_prefill=True,
+        async_scheduling=True,
+        prefill_schedule_interval=4,
+    )
+    (dec_a,) = create_requests(
+        num_requests=1, num_tokens=16, max_tokens=2, req_ids=["adec"]
+    )
+    async_sched.add_request(dec_a)
+    out = async_sched.schedule()
+    _feed_decode_step(async_sched, out, ["adec"])
+    (long_a,) = create_requests(
+        num_requests=1, num_tokens=120, max_tokens=10, req_ids=["along"]
+    )
+    async_sched.add_request(long_a)
+    out = async_sched.schedule()
+    assert async_sched._chunked_prefill_throttle_remaining == 3
+    # Next call has dec_a at max_tokens placeholders (unschedulable) and long_a
+    # deferred -> 0 scheduled tokens -> cooldown must stay at 3.
+    empty_out = async_sched.schedule()
+    assert empty_out.total_num_scheduled_tokens == 0
+    assert async_sched._chunked_prefill_throttle_remaining == 3
 
 
 def test_same_step_duplicate_encoder_input_stays_cached():
@@ -9605,10 +9828,14 @@ def _create_hybrid_mamba_connector_scheduler(
     block_size: int = 16,
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
+    model: str = "facebook/opt-125m",
+    prefix_cache_retention_interval: int | None = None,
+    connector_name: str = "MockKVConnector",
+    lookup_async: bool = False,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
     model_config = ModelConfig(
-        model="facebook/opt-125m", dtype="float16", seed=42, skip_tokenizer_init=True
+        model=model, dtype="float16", seed=42, skip_tokenizer_init=True
     )
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -9625,11 +9852,12 @@ def _create_hybrid_mamba_connector_scheduler(
             enable_prefix_caching=True,
         ),
         kv_transfer_config=KVTransferConfig(
-            kv_connector="MockKVConnector",
+            kv_connector=connector_name,
             kv_role="kv_both",
             kv_connector_extra_config={
                 "matched_tokens": matched_tokens,
                 "is_async": False,
+                "lookup_async": lookup_async,
                 "supports_divergent_local_hybrid_hits": supports_divergent_hits,
             },
         ),
@@ -9638,6 +9866,7 @@ def _create_hybrid_mamba_connector_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["fa"],
@@ -11529,3 +11758,109 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize("wait", ["none", "lookup", "allocation"])
+def test_mooncake_store_junction_survives_gpu_eviction_retry(
+    monkeypatch, tmp_path, wait
+):
+    """A MooncakeStore shared_prefix_boundary hint must create a reusable
+    Mamba checkpoint even after local GPU prefix eviction during retries."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        scheduler as mooncake_scheduler,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        MooncakeLookupResult,
+    )
+
+    class ExternalLookupService:
+        prefetch_enabled = False
+
+        def __init__(self, *args):
+            self.replies = iter(
+                [None, MooncakeLookupResult(0, shared_prefix_boundary=64)]
+                if wait == "lookup"
+                else [MooncakeLookupResult(0, shared_prefix_boundary=64)] * 2
+            )
+
+        def is_pending(self, *args, **kwargs):
+            return False
+
+        def prefetch(self, *args, **kwargs):
+            return False
+
+        def lookup(self, *args, **kwargs):
+            return next(self.replies)
+
+        def discard(self, *args, **kwargs):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mooncake_scheduler, "LookupKeyClient", ExternalLookupService)
+    model_path = tmp_path / "model"
+    OPTConfig(
+        architectures=["OPTForCausalLM"], max_position_embeddings=8192
+    ).save_pretrained(model_path)
+    scheduler = _create_hybrid_mamba_connector_scheduler(
+        0,
+        model=str(model_path),
+        prefix_cache_retention_interval=0,
+        supports_divergent_hits=False,
+        connector_name="MooncakeStoreConnector",
+        lookup_async=wait == "lookup",
+    )
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    null_id = pool.null_block.block_id
+    held = []
+    fa_ids = []
+    if wait != "none":
+        (fill,) = create_requests(
+            num_requests=1,
+            num_tokens=64,
+            same_prompt=True,
+            block_size=16,
+            req_ids=["mooncake-fill"],
+        )
+        manager.allocate_slots(fill, 64)
+        fill.num_computed_tokens = 64
+        fa_ids, mamba_ids = manager.get_block_ids(fill.request_id)
+        manager.free(fill)
+        pool.evict_blocks(set(mamba_ids) - {null_id})
+        if wait == "allocation":
+            fa_blocks = [pool.blocks[i] for i in fa_ids if i != null_id]
+            pool.touch(fa_blocks)
+            held = pool.get_new_blocks(pool.get_num_free_blocks())
+            pool.free_blocks(fa_blocks)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=112,
+        same_prompt=True,
+        block_size=16,
+        req_ids=["mooncake-replay"],
+    )
+    scheduler.add_request(request)
+    if wait != "none":
+        assert not scheduler.schedule().num_scheduled_tokens
+        pool.evict_blocks(set(fa_ids) - {null_id})
+        if held:
+            pool.free_blocks(held)
+        _, local, shared = manager.get_computed_blocks(request)
+        assert local == shared == 0
+    output = scheduler.schedule()
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 0
+    assert output.num_scheduled_tokens[request.request_id] == 64
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+    )
+    (sibling,) = create_requests(
+        num_requests=1,
+        num_tokens=112,
+        same_prompt=True,
+        block_size=16,
+        req_ids=["mooncake-sibling"],
+    )
+    assert manager.get_computed_blocks(sibling)[1] == 64

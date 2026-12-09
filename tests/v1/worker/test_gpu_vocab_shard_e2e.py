@@ -16,6 +16,7 @@ from tests.v1.worker.test_gpu_vocab_shard import (
     shard_logits,
 )
 from tests.v1.worker.test_gpu_vocab_shard_rejection import _make_sharded_draft_caches
+from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.model_executor.layers.logits_processor import _topk
 from vllm.sampling_params import SamplingParams
@@ -285,3 +286,91 @@ def test_statistical_equivalence_block_rejection_distribution():
     empirical = counts / n_trials
     tv_dist = 0.5 * float(np.abs(empirical - expected_probs).sum())
     assert tv_dist < 0.025, f"TV distance too large: {tv_dist:.4f}"
+
+
+@requires_cuda
+def test_e2e_rejection_sampler_vocab_sharded_synthetic():
+    """End-to-end `RejectionSampler.verify_vocab_sharded` vs unsharded `__call__`
+    in synthetic mode (K=5, acceptance_length=3.59) with mixed greedy/top-p and
+    hard -inf masked logits."""
+    _topk(torch.randn(2, 64, device=DEVICE), 2)
+    torch.manual_seed(55)
+    org_vocab, tp_size, b, k_spec = 4103, 4, 8, 5
+    m = b * (k_spec + 1)
+    infos, sw = make_shard_infos(org_vocab, tp_size)
+
+    sampler = _make_minimal_sampler(b, org_vocab)
+    specs = [
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=0.8, top_p=0.95, seed=101),
+        SamplingParams(temperature=1.0, top_k=32, top_p=0.95, seed=102),
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=0.6, top_p=0.9, seed=104),
+        SamplingParams(temperature=0.9, min_p=0.05, seed=105),
+        SamplingParams(temperature=0.7, top_k=16, seed=106),
+        SamplingParams(temperature=0.0),
+    ]
+    for i, sp in enumerate(specs):
+        _add_req(sampler, i, sp)
+
+    idx_np = np.arange(b, dtype=np.int32)
+    idx_gpu = torch.arange(b, dtype=torch.int32, device=DEVICE)
+    rates = SpeculativeConfig._resolve_synthetic_acceptance_rates(k_spec, None, 3.59)
+    spec_cfg = SimpleNamespace(
+        num_speculative_tokens=k_spec,
+        enable_adaptive_verification=False,
+        rejection_sample_method="synthetic",
+        fly_entropy_threshold=None,
+        fly_entropy_top_k=None,
+        fly_window_size=None,
+        synthetic_acceptance_rates=rates,
+    )
+    rs = RejectionSampler(sampler, spec_cfg, DEVICE)
+    batch_r = InputBatch.__new__(InputBatch)
+    batch_r.num_reqs = b
+    batch_r.idx_mapping = idx_gpu
+    batch_r.idx_mapping_np = idx_np
+    batch_r.expanded_idx_mapping = idx_gpu.repeat_interleave(k_spec + 1)
+    batch_r.expanded_local_pos = torch.arange(
+        k_spec + 1, dtype=torch.int32, device=DEVICE
+    ).repeat(b)
+    batch_r.cu_num_logits = torch.arange(
+        0, m + 1, k_spec + 1, dtype=torch.int32, device=DEVICE
+    )
+    batch_r.cu_num_logits_np = np.arange(0, m + 1, k_spec + 1, dtype=np.int32)
+    batch_r.logits_indices = torch.arange(m, dtype=torch.int32, device=DEVICE)
+    batch_r.positions = torch.arange(m, dtype=torch.int64, device=DEVICE) + 30
+    batch_r.input_ids = torch.randint(
+        0, org_vocab, (m,), dtype=torch.int64, device=DEVICE
+    )
+    batch_r.seq_lens = torch.full((b,), 40, dtype=torch.int32, device=DEVICE)
+    batch_r.seq_lens_cpu_upper_bound = torch.full((b,), 40, dtype=torch.int32)
+
+    logits_r = torch.randn(m, org_vocab, dtype=torch.bfloat16, device=DEVICE) * 2.5
+    hard_mask = torch.rand(m, org_vocab, device=DEVICE) < 0.2
+    hard_mask[:, 0] = False
+    logits_r[hard_mask] = float("-inf")
+
+    ref_r = rs(logits_r.clone(), batch_r, None)
+
+    sh_r = shard_logits(logits_r, infos, sw)
+    unsharded_dc = DraftLogitsCache.__new__(DraftLogitsCache)
+    unsharded_dc.row_mapping = None
+    unsharded_dc.values = torch.empty(0, device=DEVICE)
+    unsharded_dc.vocab_sharded = False
+
+    assert rs.can_verify_vocab_sharded(m, batch_r, None, infos[0])
+    assert rs.can_verify_vocab_sharded(m, batch_r, unsharded_dc, infos[0])
+    got_r = run_tp_sim(
+        tp_size,
+        lambda r: rs.verify_vocab_sharded(sh_r[r], batch_r, unsharded_dc, infos[r]),
+        extra_modules=(vocab_shard_rejection,),
+    )
+    for r in range(tp_size):
+        assert torch.equal(got_r[r].num_sampled, ref_r.num_sampled)
+        assert torch.equal(got_r[r].num_rejected, ref_r.num_rejected)
+        for req in range(b):
+            n = int(ref_r.num_sampled[req].item())
+            assert torch.equal(
+                got_r[r].sampled_token_ids[req, :n], ref_r.sampled_token_ids[req, :n]
+            )

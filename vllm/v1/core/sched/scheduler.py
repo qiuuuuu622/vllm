@@ -9,6 +9,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any, NamedTuple
 
+import vllm.envs as envs
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.config.kv_transfer import Dsv41ReplayBudget
 from vllm.distributed.aux_output_connector.connector import (
@@ -515,6 +516,16 @@ class Scheduler(SchedulerInterface):
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
+        # When dp_size == 1 and VLLM_PREFILL_INTERVAL_CHUNKED_ONLY is set, hold
+        # prefills only between unfinished chunks of a long prefill so short
+        # cache-hit turns enter with zero cadence wait. DP > 1 keeps its
+        # globally synchronized cadence.
+        self.prefill_interval_chunked_only = (
+            envs.VLLM_PREFILL_INTERVAL_CHUNKED_ONLY
+            and self.scheduler_config.prefill_schedule_interval > 1
+            and self.parallel_config.data_parallel_size == 1
+        )
+        self._chunked_prefill_throttle_remaining = 0
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -954,11 +965,24 @@ class Scheduler(SchedulerInterface):
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         hold = self.prefill_hold
-        defer_prefills = (
-            hold.hold
-            if hold is not None
-            else throttle_prefills and not self.prefill_capacity_bound
-        ) and any(not r.is_prefill_chunk for r in self.running)
+        if hold is not None:
+            should_defer_prefills = hold.hold
+        elif self.prefill_interval_chunked_only:
+            has_unfinished_chunk = any(r.is_prefill_chunk for r in self.running)
+            if not has_unfinished_chunk:
+                self._chunked_prefill_throttle_remaining = 0
+            should_defer_prefills = (
+                has_unfinished_chunk
+                and self._chunked_prefill_throttle_remaining > 0
+                and not self.prefill_capacity_bound
+            )
+        else:
+            should_defer_prefills = (
+                throttle_prefills and not self.prefill_capacity_bound
+            )
+        defer_prefills = should_defer_prefills and any(
+            not r.is_prefill_chunk for r in self.running
+        )
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -2409,6 +2433,22 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self.prefill_interval_chunked_only and total_num_scheduled_tokens > 0:
+            if defer_prefills:
+                if any(r.is_prefill_chunk for r in self.running):
+                    self._chunked_prefill_throttle_remaining = max(
+                        0, self._chunked_prefill_throttle_remaining - 1
+                    )
+                else:
+                    self._chunked_prefill_throttle_remaining = 0
+            elif (
+                prefill_scheduled or any(r.is_prefill_chunk for r in scheduled_new_reqs)
+            ) and any(r.is_prefill_chunk for r in self.running):
+                self._chunked_prefill_throttle_remaining = (
+                    self.scheduler_config.prefill_schedule_interval - 1
+                )
+            else:
+                self._chunked_prefill_throttle_remaining = 0
         if (
             self.skip_idle_steps
             and not total_num_scheduled_tokens

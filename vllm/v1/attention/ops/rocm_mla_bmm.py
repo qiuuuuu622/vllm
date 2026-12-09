@@ -17,7 +17,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _wuk_bmm_cat_pe_kernel(
     q_ptr,
     w_ptr,
@@ -97,7 +97,7 @@ def _wuk_bmm_cat_pe_kernel(
         tl.store(o_r_ptrs, pe, mask=pe_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _wuv_bmm_kernel(
     a_ptr,
     b_ptr,
@@ -322,6 +322,108 @@ def _can_use_rocm_mla_wuv_bmm(
     )
 
 
+def _select_wuv_tile(n: int, b: int, v: int) -> tuple[int, int, int, int]:
+    """Return `(block_m, block_v, block_k, num_warps)` for `_wuv_bmm_kernel`."""
+    if n >= 48:
+        if b <= 64:
+            return 16, 64 if v >= 64 else 32, 128, 4
+        if b <= 2048:
+            return 64, 64 if v >= 64 else 32, 64, 4
+        return 64, 128 if v >= 128 else 64, 64, 8
+    if b <= 128:
+        return 16, 32, 128, 2
+    if b <= 256:
+        return 16, 64 if v >= 64 else 32, 128, 4
+    if b <= 2048:
+        return 64, 64 if v >= 64 else 32, 64, 4
+    return 64, 128 if v >= 128 else 64, 64, 8
+
+
+def warm_rocm_mla_wuv_bmm(
+    w_uv: torch.Tensor,
+    *,
+    dcp_world_size: int = 1,
+    has_gate: bool = False,
+) -> None:
+    """Eagerly compile all `(BLOCK_M, BLOCK_V, BLOCK_K, num_warps, HAS_GATE)`
+    variants of `_wuv_bmm_kernel` reachable by `w_uv` on gfx950.
+
+    Uses tiny `b=1` scratch buffers against `w_uv`'s real layout strides;
+    `_wuv_bmm_kernel` marks `M` as `do_not_specialize` and all live stride
+    dimensions (`K % 128 == 0`, `V % 32 == 0`) share the `% 16 == 0` / `== 1`
+    specialization class.
+    """
+    if not current_platform.is_rocm() or envs.VLLM_BATCH_INVARIANT:
+        return
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return
+    if (
+        not w_uv.is_cuda
+        or w_uv.dtype != torch.bfloat16
+        or w_uv.ndim != 3
+        or w_uv.shape[1] % 128 != 0
+        or not (0 < w_uv.shape[2] <= 256)
+        or w_uv.shape[2] % 32 != 0
+    ):
+        return
+
+    n, k, v = w_uv.shape
+    dev = w_uv.device
+    x = torch.zeros((n, 1, k), dtype=torch.bfloat16, device=dev)
+    out = torch.empty((1, n, v), dtype=torch.bfloat16, device=dev)
+    gate = (
+        torch.zeros((1, n * v), dtype=torch.bfloat16, device=dev) if has_gate else None
+    )
+
+    seen: set[tuple[int, int, int, int, bool]] = set()
+    gate_modes = (False, True) if has_gate else (False,)
+    head_counts = [n]
+    if dcp_world_size > 1:
+        head_counts.append(n * dcp_world_size)
+
+    for heads in head_counts:
+        sample_bs = (1, 65, 2049) if heads >= 48 else (1, 129, 257, 2049)
+        for sample_b in sample_bs:
+            bm, bv, bk, nw = _select_wuv_tile(heads, sample_b, v)
+            for use_gate in gate_modes:
+                if use_gate and heads != n:
+                    continue
+                key = (bm, bv, bk, nw, use_gate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                g_ptr = gate if (use_gate and gate is not None) else out
+                g_stride0 = gate.stride(0) if (use_gate and gate is not None) else 0
+                grid = (n, 1, triton.cdiv(v, bv))
+                _wuv_bmm_kernel[grid](
+                    x,
+                    w_uv,
+                    g_ptr,
+                    out,
+                    1,
+                    K=k,
+                    V=v,
+                    stride_ah=x.stride(0),
+                    stride_am=x.stride(1),
+                    stride_ak=x.stride(2),
+                    stride_bh=w_uv.stride(0),
+                    stride_bk=w_uv.stride(1),
+                    stride_bv=w_uv.stride(2),
+                    stride_gm=g_stride0,
+                    stride_om=out.stride(0),
+                    stride_oh=out.stride(1),
+                    stride_ov=out.stride(2),
+                    HAS_GATE=use_gate,
+                    BLOCK_M=bm,
+                    BLOCK_V=bv,
+                    BLOCK_K=bk,
+                    num_warps=nw,
+                    num_stages=2,
+                )
+
+
 def maybe_rocm_mla_wuv_bmm(
     x: torch.Tensor,
     w_uv: torch.Tensor,
@@ -361,21 +463,7 @@ def maybe_rocm_mla_wuv_bmm(
         g_ptr = out
         g_stride0 = 0
 
-    if n >= 48:
-        if b <= 64:
-            bm, bv, bk, nw = 16, 64 if v >= 64 else 32, 128, 4
-        elif b <= 2048:
-            bm, bv, bk, nw = 64, 64 if v >= 64 else 32, 64, 4
-        else:
-            bm, bv, bk, nw = 64, 128 if v >= 128 else 64, 64, 8
-    elif b <= 128:
-        bm, bv, bk, nw = 16, 32, 128, 2
-    elif b <= 256:
-        bm, bv, bk, nw = 16, 64 if v >= 64 else 32, 128, 4
-    elif b <= 2048:
-        bm, bv, bk, nw = 64, 64 if v >= 64 else 32, 64, 4
-    else:
-        bm, bv, bk, nw = 64, 128 if v >= 128 else 64, 64, 8
+    bm, bv, bk, nw = _select_wuv_tile(n, b, v)
 
     grid = (n, triton.cdiv(b, bm), triton.cdiv(v, bv))
     _wuv_bmm_kernel[grid](

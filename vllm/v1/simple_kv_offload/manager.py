@@ -7,8 +7,9 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
@@ -26,6 +27,7 @@ from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     ExternalBlockHash,
     get_block_hash,
@@ -70,6 +72,22 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Sentinel value in `SimpleCPUOffloadScheduler._ssm_tips` marking a cached SSM
+# tip that has already been extended once (kept in normal LRU as a 1-turn
+# fallback and fork detector; a second extension or hit pops it as a shared
+# branch point so it stays permanently in normal LRU).
+_FALLBACK_TIP: Final = BlockHash(b"")
+
+
+@dataclass(slots=True)
+class _SSMStoreTip:
+    """Tip-chain transition captured when scheduling a Mamba boundary store."""
+
+    group_id: int
+    hit_hash: BlockHash | None
+    tip_hash: BlockHash
+    junction_hash: BlockHash | None
+
 
 @dataclass(slots=True)
 class BlockStoreMeta:
@@ -96,6 +114,7 @@ class TransferMeta:
     ssm_gpu_block_ids: list[int] = field(default_factory=list)
     ssm_cpu_block_ids: list[int] = field(default_factory=list)
     ssm_block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
+    ssm_store_tips: list[_SSMStoreTip] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -313,6 +332,16 @@ class SimpleCPUOffloadScheduler:
         self.prefix_cacheable_group_ids = (
             self.cpu_kv_cache_config.prefix_cacheable_group_ids
         )
+        self._deprioritize_superseded_ssm = (
+            envs.VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM
+        )
+        self._mamba_group_ids: frozenset[int] = frozenset(
+            g_idx
+            for g_idx, g in enumerate(self.cpu_kv_cache_config.kv_cache_groups)
+            if is_mamba_group(g) and g_idx in self.prefix_cacheable_group_ids
+        )
+        self._ssm_tips: dict[int, dict[BlockHash, BlockHash | None]] = {}
+        self._in_flight_ssm_store_hashes: dict[int, dict[BlockHash, int]] = {}
         self.kv_event_medium = MEDIUM_STORAGE if disk_capacity_bytes > 0 else MEDIUM_CPU
         # Must track kv_event_medium.
         self._info_labelvalues: tuple[str, ...] = (
@@ -722,10 +751,17 @@ class SimpleCPUOffloadScheduler:
                 num_stored_blocks=[0] * num_groups,
             )
 
+        if (
+            self._deprioritize_superseded_ssm
+            and self._mamba_group_ids
+            and request.shared_prefix_boundary > 0
+        ):
+            self._protect_ssm_junction(request)
+
         if num_local_tokens := self._pending_local_hits.pop(req_id, None):
             # Eager CPU is inclusive: a GPU prefix hit also uses the CPU copy,
             # but eager stores skip it, so move it to the MRU end here.
-            self._requeue_cpu_prefix(request, num_local_tokens)
+            self._requeue_cpu_prefix(request, num_local_tokens, mark_ssm_hits=True)
 
         # Pop the CPU hit cached by get_num_new_matched_tokens(). The
         # found blocks were pinned there to survive LRU eviction in the window
@@ -804,6 +840,8 @@ class SimpleCPUOffloadScheduler:
                 # Skip null blocks (e.g. sliding window or mamba padding).
                 if cpu_blk.is_null:
                     continue
+                if g in self._mamba_group_ids:
+                    self._mark_ssm_prefix_hit(g, cpu_blk)
                 if is_ssm:
                     ssm_gpu_block_ids.append(group_gpu_ids[gpu_ext_start + i])
                     ssm_cpu_block_ids.append(cpu_blk.block_id)
@@ -858,11 +896,14 @@ class SimpleCPUOffloadScheduler:
         store_ssm_gpu = store_transfer.ssm_gpu_block_ids
         store_ssm_cpu = store_transfer.ssm_cpu_block_ids
         store_ssm_meta = store_transfer.ssm_block_meta
+        store_ssm_tips = store_transfer.ssm_store_tips
         for transfer in self._pending_finished_stores.values():
             store_gpu.extend(transfer.gpu_block_ids)
             store_cpu.extend(transfer.cpu_block_ids)
             store_ssm_gpu.extend(transfer.ssm_gpu_block_ids)
             store_ssm_cpu.extend(transfer.ssm_cpu_block_ids)
+            if transfer.ssm_store_tips:
+                store_ssm_tips.extend(transfer.ssm_store_tips)
             if store_meta is not None:
                 assert transfer.block_meta is not None
                 store_meta.extend(transfer.block_meta)
@@ -883,6 +924,7 @@ class SimpleCPUOffloadScheduler:
                 ssm_gpu_block_ids=store_ssm_gpu,
                 ssm_cpu_block_ids=store_ssm_cpu,
                 ssm_block_meta=store_ssm_meta,
+                ssm_store_tips=store_ssm_tips,
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -1032,6 +1074,7 @@ class SimpleCPUOffloadScheduler:
         merged_cpu_block_ids: list[int] = []
         merged_ssm_gpu_block_ids: list[int] = []
         merged_ssm_cpu_block_ids: list[int] = []
+        merged_ssm_tips: list[_SSMStoreTip] = []
         req_ids: list[str] = []
         merged_block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = (
             [] if self.enable_kv_cache_events else None
@@ -1083,9 +1126,7 @@ class SimpleCPUOffloadScheduler:
                 stats.dropped_request_gone += len(entries)
                 continue
             scheduled_for_req = False
-            # ``boundary_tokens`` is not needed here: the cache key comes from
-            # the handed-off block itself, not from the offered boundary.
-            for group_id, gpu_block_id, _ in entries:
+            for group_id, gpu_block_id, boundary_tokens in entries:
                 stats.published += 1
                 is_ssm = self._is_ssm_group(group_id)
                 pool_gpu = self._gpu_ssm_block_pool if is_ssm else gpu_block_pool
@@ -1128,6 +1169,31 @@ class SimpleCPUOffloadScheduler:
                         merged_block_meta.append({})
                     in_flight.add(gpu_block_id)
                     num_free -= 1
+                if (
+                    self._deprioritize_superseded_ssm
+                    and group_id in self._mamba_group_ids
+                ):
+                    assert gpu_block.block_hash is not None
+                    tip_hash = get_block_hash(gpu_block.block_hash)
+                    tip_tokens = gpu_block.block_hash_num_tokens or boundary_tokens
+                    hit_hash = self._find_ssm_predecessor(
+                        store_state.request, group_id, tip_tokens
+                    )
+                    junction_hash = self._get_ssm_junction_hash(
+                        store_state.request, group_id
+                    )
+                    in_flight_hashes = self._in_flight_ssm_store_hashes.setdefault(
+                        group_id, {}
+                    )
+                    in_flight_hashes[tip_hash] = in_flight_hashes.get(tip_hash, 0) + 1
+                    merged_ssm_tips.append(
+                        _SSMStoreTip(
+                            group_id=group_id,
+                            hit_hash=hit_hash,
+                            tip_hash=tip_hash,
+                            junction_hash=junction_hash,
+                        )
+                    )
                 pool_gpu.touch([gpu_block])
                 stats.stored += 1
                 scheduled_for_req = True
@@ -1212,6 +1278,7 @@ class SimpleCPUOffloadScheduler:
                 ssm_gpu_block_ids=merged_ssm_gpu_block_ids,
                 ssm_cpu_block_ids=merged_ssm_cpu_block_ids,
                 ssm_block_meta=merged_ssm_block_meta,
+                ssm_store_tips=merged_ssm_tips,
             ),
             req_ids,
         )
@@ -1491,6 +1558,8 @@ class SimpleCPUOffloadScheduler:
                 transfer.ssm_block_meta,
                 ssm=True,
             )
+        if transfer.ssm_store_tips:
+            self._on_ssm_store_completed(transfer.ssm_store_tips)
         logger.debug(
             "Store event %d completed: cached %d primary + %d ssm blocks to CPU",
             event_idx,
@@ -1902,7 +1971,11 @@ class SimpleCPUOffloadScheduler:
         )
 
     def _requeue_cpu_prefix(
-        self, request: "Request", max_length: int | None = None
+        self,
+        request: "Request",
+        max_length: int | None = None,
+        *,
+        mark_ssm_hits: bool = False,
     ) -> None:
         """Requeue the CPU prefix a lookup of `request` would hit as most recent.
 
@@ -1919,9 +1992,125 @@ class SimpleCPUOffloadScheduler:
         for g, grp in enumerate(hit):
             blocks = [blk for blk in grp if not blk.is_null]
             if blocks:
+                if mark_ssm_hits and g in self._mamba_group_ids:
+                    self._mark_ssm_prefix_hit(g, blocks[-1])
                 pool = self._cpu_pool_for_group(g)
                 pool.touch(blocks)
                 pool.free_blocks(reversed(blocks))
+
+    def _get_ssm_junction_hash(
+        self, request: "Request", group_id: int
+    ) -> BlockHash | None:
+        if request.shared_prefix_boundary <= 0:
+            return None
+        mgr = self.cpu_coordinator.single_type_managers[group_id]
+        align = mgr.cache_hit_alignment_tokens
+        j_idx = (
+            request.shared_prefix_boundary // align * align // self.hash_block_size - 1
+        )
+        if 0 <= j_idx < len(request.block_hashes):
+            return request.block_hashes[j_idx]
+        return None
+
+    def _protect_ssm_junction(self, request: "Request") -> None:
+        for group_id in self._mamba_group_ids:
+            tips = self._ssm_tips.get(group_id)
+            if not tips:
+                continue
+            junction_hash = self._get_ssm_junction_hash(request, group_id)
+            if junction_hash is not None:
+                tips.pop(junction_hash, None)
+
+    def _mark_ssm_prefix_hit(self, group_id: int, block: "KVCacheBlock") -> None:
+        if (
+            not self._deprioritize_superseded_ssm
+            or group_id not in self._mamba_group_ids
+            or block.block_hash is None
+        ):
+            return
+        tips = self._ssm_tips.get(group_id)
+        if not tips:
+            return
+        block_hash = get_block_hash(block.block_hash)
+        if tips.get(block_hash) == _FALLBACK_TIP:
+            # Another session hit an already-extended tip: treat as a shared
+            # fork so it stays in normal LRU even without storing a new state.
+            tips.pop(block_hash, None)
+
+    def _find_ssm_predecessor(
+        self, request: "Request", group_id: int, tip_tokens: int
+    ) -> BlockHash | None:
+        if tip_tokens <= self.hash_block_size:
+            return None
+        pool_cpu = self._cpu_pool_for_group(group_id)
+        in_flight = self._in_flight_ssm_store_hashes.get(group_id)
+        if not pool_cpu.cached_block_hash_to_block and not in_flight:
+            return None
+        tip_idx = min(
+            tip_tokens // self.hash_block_size - 1,
+            len(request.block_hashes),
+        )
+        cached = pool_cpu.cached_block_hash_to_block
+        for idx in range(tip_idx - 1, -1, -1):
+            candidate = request.block_hashes[idx]
+            if (in_flight and candidate in in_flight) or cached.get_one_block(
+                make_block_hash_with_group_id(candidate, group_id)
+            ) is not None:
+                return candidate
+        return None
+
+    def _on_ssm_store_completed(self, ssm_tips: list[_SSMStoreTip]) -> None:
+        for entry in ssm_tips:
+            in_flight = self._in_flight_ssm_store_hashes.get(entry.group_id)
+            if in_flight is not None:
+                cnt = in_flight.get(entry.tip_hash, 0) - 1
+                if cnt <= 0:
+                    in_flight.pop(entry.tip_hash, None)
+                else:
+                    in_flight[entry.tip_hash] = cnt
+            self._update_ssm_tip_chain(entry)
+
+    def _update_ssm_tip_chain(self, entry: _SSMStoreTip) -> None:
+        group_id = entry.group_id
+        pool = self._cpu_pool_for_group(group_id)
+        gids = [group_id]
+        tips = self._ssm_tips.setdefault(group_id, {})
+
+        junction_hash = entry.junction_hash
+        if junction_hash is not None:
+            tips.pop(junction_hash, None)
+
+        hit_hash = entry.hit_hash
+        tip_hash = entry.tip_hash
+        if tip_hash in (hit_hash, junction_hash):
+            return
+        if tip_hash in tips:
+            # Concurrent duplicate store of the same prefix: leave in normal LRU.
+            tips.pop(tip_hash, None)
+            return
+
+        if hit_hash is None or hit_hash not in tips:
+            tips[tip_hash] = None
+        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
+            # Shared fork point: stop tracking so it stays in normal LRU.
+            tips.pop(hit_hash)
+            tips[tip_hash] = None
+        else:
+            tips[hit_hash] = _FALLBACK_TIP
+            tips[tip_hash] = hit_hash
+            if (
+                prev is not None
+                and tips.pop(prev, None) is not None
+                and (stale := pool.get_cached_block(prev, gids))
+            ):
+                pool.deprioritize_blocks(stale)
+
+        if len(tips) > pool.num_gpu_blocks:
+            self._ssm_tips[group_id] = {
+                h: v
+                for h, v in tips.items()
+                if pool.get_cached_block(h, gids) is not None
+            }
 
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.
@@ -1973,6 +2162,8 @@ class SimpleCPUOffloadScheduler:
         self._lazy_store_walk.clear()
         self._in_flight_store_gpu_blocks.clear()
         self._in_flight_store_ssm_gpu_blocks.clear()
+        self._ssm_tips.clear()
+        self._in_flight_ssm_store_hashes.clear()
 
         # Loads that have not been sent to the worker cannot have running DMA.
         # In-flight loads stay pinned and are cleaned up on completion.
