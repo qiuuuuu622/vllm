@@ -369,6 +369,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # amd_kernels kda route: spec-only decode runs f_b + conv + recurrence + norm
         # in one launch (g1 is then only computed for batches that take the stock path).
         self._akr_decode = akr_kda.setup(self)
+        # amd_kernels gemm route: row-major split-K BF16 GEMM for in_proj (M <= 320).
+        self._akr_in_proj = akr_kda.setup_in_proj(self)
         self.recoverssm_records: KDARecoverSSMRecords | None = None
         self.use_deferred_recoverssm = False
         if self.use_recoverssm:
@@ -431,6 +433,16 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.in_proj_qkvgfab)
 
+    def _project_in_proj(
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        if getattr(self, "_akr_in_proj", False):
+            out = akr_kda.run_in_proj(self, hidden_states)
+            if out is not None:
+                return out
+        return self.in_proj_qkvgfab(hidden_states)[0]
+
     def _project_f_b(self, f_a: torch.Tensor) -> torch.Tensor:
         # f_a is a strided [M, head_dim] slice of projected_qkvgfab. On ROCm,
         # AITER's gemm_a16w16_asm requires contiguous inputs and launches a
@@ -460,7 +472,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor | QuantizedActivation,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
+        projected_qkvgfab = self._project_in_proj(hidden_states)
         num_tokens = projected_qkvgfab.shape[0]
 
         split_sizes = [
