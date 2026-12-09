@@ -51,6 +51,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
     FlashInferFP8ScaledMMLinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
     PerTensorTorchFP8ScaledMMLinearKernel,
@@ -78,6 +79,7 @@ from vllm.platforms import current_platform
 SUPPORTING = {
     CutlassFP8ScaledMMLinearKernel,
     CutlassFp8BlockScaledMMKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
     FlashInferFP8ScaledMMLinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
