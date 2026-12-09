@@ -496,6 +496,7 @@ def test_prepare_replay_batch_dp_dbo_empty_u0_and_mixed_filtering_cpu(monkeypatc
     assert rb0.forward_context.is_padding.tolist() == [True]
     assert rb0.forward_context.dp_metadata is not None
     assert rb0.forward_context.dp_metadata.num_tokens_across_dp_cpu.tolist() == [1, 1]
+    assert isinstance(rb0.forward_context.slot_mapping, dict)
     assert torch.all(rb0.forward_context.slot_mapping["swa"] == PAD_SLOT_ID)
 
     # u1: exact trailing 128 rows [640..767] of u1 (positions 10872..10999).
