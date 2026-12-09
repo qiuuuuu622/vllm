@@ -136,9 +136,6 @@ from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
     unpack_rows,
 )
 from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
-    gathers_on_ring as nvfp4_gathers_on_ring,
-)
-from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
     pack_rows as pack_nvfp4_rows,
 )
 from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (
@@ -263,6 +260,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         self.takes_nvfp4_rows = False
         self.takes_nvfp4_token_rows = False
         self._nvfp4_shared_mxfp8 = False
+        self.token_parallel_row_codec = (
+            vllm_config.kernel_config.token_parallel_row_codec
+        )
 
     def _nvfp4_a1_gscale(self) -> torch.Tensor | None:
         routed = getattr(self.experts, "routed_experts", None)
@@ -284,11 +284,12 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         experts as they are, once loaded:
         - `kMxfp8Dynamic` routed experts (MXFP4/NVFP4 W4A8 Humming) + b12x
           MXFP8 shared expert take MXFP8 rows directly (`mxfp8_row_gather`).
-        - `kNvfp4Dynamic` routed experts (`FlashInferCuteDSLSm12xExperts`) with
-          a shared `a1_gscale`, or `kNvfp4DynamicToken` routed experts (SM120
-          Humming NVFP4 W4A4 `DeferringHummingExperts`/`HummingIndexedExperts`),
-          take 4-bit NVFP4 rows (`nvfp4_row_gather`) and reconstruct MXFP8 (for
-          b12x shared expert) or BF16 in the unpack pass.
+        - Under the `nvfp4` `token_parallel_row_codec`, `kNvfp4Dynamic` routed
+          experts (`FlashInferCuteDSLSm12xExperts`) with a shared `a1_gscale`,
+          or `kNvfp4DynamicToken` routed experts (SM120 Humming NVFP4 W4A4
+          `DeferringHummingExperts`/`HummingIndexedExperts`), take 4-bit NVFP4
+          rows (`nvfp4_row_gather`) and reconstruct MXFP8 (for b12x shared
+          expert) or BF16 in the unpack pass.
         Otherwise the gather keeps BF16 rows."""
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             B12xMxfp8LinearKernel,
@@ -299,13 +300,16 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         routed_key = getattr(self.experts, "routed_input_quant_key", None)
         shared_is_b12x_mxfp8 = type(kernel) is B12xMxfp8LinearKernel
         self.takes_mxfp8_rows = routed_key == kMxfp8Dynamic and shared_is_b12x_mxfp8
+        nvfp4_rows = (
+            self.token_parallel_row_codec == "nvfp4" and not self.takes_mxfp8_rows
+        )
         self.takes_nvfp4_rows = (
-            not self.takes_mxfp8_rows
+            nvfp4_rows
             and routed_key == kNvfp4Dynamic
             and self._nvfp4_a1_gscale() is not None
         )
         self.takes_nvfp4_token_rows = (
-            not self.takes_mxfp8_rows
+            nvfp4_rows
             and not self.takes_nvfp4_rows
             and routed_key == kNvfp4DynamicToken
         )
@@ -379,9 +383,11 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
     ) -> torch.Tensor | MoEOutput:
         """The TP-partial MoE output of all `num_tokens` rows of a token-parallel
         layer from this rank's rows `x`, open where the experts defer their
-        finalize. When the gather runs on the DMA ring, the rows are routed
-        here and travel packed with their top-k as MXFP8 (`mxfp8_row_gather`)
-        or NVFP4 (`nvfp4_row_gather`), which the experts take directly.
+        finalize. Rows the experts take quantized are routed here and travel
+        packed with their top-k, which the experts take directly: as NVFP4
+        (`nvfp4_row_gather`) on every step, whatever transport carries them,
+        and as MXFP8 (`mxfp8_row_gather`) when the gather runs on the DMA ring,
+        the experts quantizing BF16 rows to the same MXFP8 otherwise.
 
         When `output_row_multiple > 1` and the backend supports row-aligned
         outputs, trailing rows `[num_tokens:round_up(num_tokens, output_row_multiple)]`
@@ -407,11 +413,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         if can_route_locally:
             if self.takes_mxfp8_rows and gathers_on_ring(x, top_k):
                 gather_mode = "mxfp8"
-            elif self.takes_nvfp4_rows and nvfp4_gathers_on_ring(x, top_k):
+            elif self.takes_nvfp4_rows:
                 gather_mode = "nvfp4"
-            elif self.takes_nvfp4_token_rows and nvfp4_gathers_on_ring(
-                x, top_k, per_token_scale=True
-            ):
+            elif self.takes_nvfp4_token_rows:
                 gather_mode = "nvfp4_token"
         if gather_mode is None:
             gathered = sp_all_gather(x)
@@ -447,7 +451,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         assert front is not None
         logger.info_once(
             "DSV4.1 token-parallel MoE: rows routed locally and gathered as %s "
-            "with their top-k on the DMA ring.",
+            "with their top-k.",
             gather_mode.upper(),
         )
         router_logits, _ = self.gate(x)
