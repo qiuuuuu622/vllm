@@ -606,9 +606,9 @@ class Scheduler(SchedulerInterface):
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
         # Request id -> (fence_seq, num_external_tokens, connector prefix cache
-        # queries, hits): async KV loads started once processed_step_seq >=
-        # fence_seq.
-        self.deferred_loads: dict[str, tuple[int, int, int, int]] = {}
+        # queries, hits, hybrid_ssm_state_tokens): async KV loads started once
+        # processed_step_seq >= fence_seq.
+        self.deferred_loads: dict[str, tuple[int, int, int, int, int]] = {}
 
         self.perf_metrics: ModelMetrics | None = None
         if self.collect_stats and vllm_config.observability_config.enable_mfu_metrics:
@@ -1552,6 +1552,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 num_external_computed_tokens = 0
+                hybrid_ssm_state_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
@@ -1574,12 +1575,41 @@ class Scheduler(SchedulerInterface):
                         if self.aux_output_connector is not None
                         else None
                     )
-                    (
-                        new_computed_blocks,
-                        num_new_local_computed_tokens,
-                        request.shared_prefix_boundary,
-                        hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    hybrid_assembly = (
+                        self.connector is not None
+                        and getattr(
+                            self.connector, "supports_hybrid_state_assembly", False
+                        )
+                        is True
+                    )
+                    full_local_blocks: KVCacheBlocks | None = None
+                    full_local_hit_tokens = 0
+                    if hybrid_assembly:
+                        kv_mgr = self.kv_cache_manager
+                        (
+                            non_mamba_blocks,
+                            num_new_local_computed_tokens,
+                            full_local_blocks,
+                            full_local_hit_tokens,
+                        ) = kv_mgr.get_computed_blocks_for_hybrid_assembly(
+                            request, max_cache_hit_length
+                        )
+                        request.shared_prefix_boundary = 0
+                        hit_diverged = (
+                            num_new_local_computed_tokens > full_local_hit_tokens
+                        )
+                        new_computed_blocks = (
+                            non_mamba_blocks if hit_diverged else full_local_blocks
+                        )
+                    else:
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            request.shared_prefix_boundary,
+                            hit_diverged,
+                        ) = self._get_local_prefix_cache_hit(
+                            request, max_cache_hit_length
+                        )
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1657,16 +1687,60 @@ class Scheduler(SchedulerInterface):
                             load_kv_async &= num_external_computed_tokens > 0
 
                         if hit_diverged and num_external_computed_tokens == 0:
-                            # No external tokens back the deeper local hit, so its
-                            # resume boundary would have no valid Mamba state.
-                            # Reconcile to the boundary every group agrees on.
-                            (
-                                new_computed_blocks,
-                                num_new_local_computed_tokens,
-                                request.shared_prefix_boundary,
-                            ) = self.kv_cache_manager.get_computed_blocks(
-                                request, max_cache_hit_length
-                            )
+                            if hybrid_assembly and not request.skip_reading_external_kv:
+                                ssm_boundary, ssm_async = (
+                                    self.connector.match_divergent_hybrid_state(
+                                        request,
+                                        max_local_tokens=num_new_local_computed_tokens,
+                                        min_local_tokens=full_local_hit_tokens,
+                                    )
+                                )
+                                if ssm_boundary > full_local_hit_tokens:
+                                    kv_mgr = self.kv_cache_manager
+                                    assembled = kv_mgr.slice_hybrid_assembly_blocks(
+                                        new_computed_blocks,
+                                        ssm_boundary,
+                                        request,
+                                    )
+                                    if assembled is not None:
+                                        if ssm_boundary < num_new_local_computed_tokens:
+                                            request.shared_prefix_boundary = max(
+                                                request.shared_prefix_boundary,
+                                                num_new_local_computed_tokens,
+                                            )
+                                        new_computed_blocks = assembled
+                                        num_new_local_computed_tokens = ssm_boundary
+                                        request.local_prefix_tail_tokens = (
+                                            ssm_boundary % self.block_size
+                                        )
+                                        hybrid_ssm_state_tokens = ssm_boundary
+                                        load_kv_async = ssm_async
+                            if hybrid_ssm_state_tokens == 0:
+                                if hybrid_assembly:
+                                    assert full_local_blocks is not None
+                                    request.shared_prefix_boundary = max(
+                                        request.shared_prefix_boundary,
+                                        num_new_local_computed_tokens,
+                                    )
+                                    new_computed_blocks = full_local_blocks
+                                    num_new_local_computed_tokens = (
+                                        full_local_hit_tokens
+                                    )
+                                    request.local_prefix_tail_tokens = (
+                                        full_local_hit_tokens % self.block_size
+                                    )
+                                else:
+                                    # No external tokens back the deeper local hit, so
+                                    # its resume boundary would have no valid Mamba
+                                    # state. Reconcile to the boundary every group
+                                    # agrees on.
+                                    (
+                                        new_computed_blocks,
+                                        num_new_local_computed_tokens,
+                                        request.shared_prefix_boundary,
+                                    ) = self.kv_cache_manager.get_computed_blocks(
+                                        request, max_cache_hit_length
+                                    )
 
                         connector_prefix_cache_queries = (
                             request.num_tokens - num_new_local_computed_tokens
@@ -1698,6 +1772,7 @@ class Scheduler(SchedulerInterface):
                         )
                         num_new_local_computed_tokens = 0
                         num_external_computed_tokens = 0
+                        hybrid_ssm_state_tokens = 0
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
@@ -1793,7 +1868,9 @@ class Scheduler(SchedulerInterface):
                 )
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
-                    assert num_external_computed_tokens > 0
+                    assert (
+                        num_external_computed_tokens > 0 or hybrid_ssm_state_tokens > 0
+                    )
                     num_new_tokens = 0
                 elif (
                     defer_prefills
@@ -2046,6 +2123,7 @@ class Scheduler(SchedulerInterface):
                         new_computed_blocks=new_computed_blocks,
                         num_lookahead_tokens=effective_lookahead_tokens,
                         num_external_computed_tokens=num_external_computed_tokens,
+                        allocate_external_mamba_state=hybrid_ssm_state_tokens > 0,
                         delay_cache_blocks=load_kv_async,
                         skip_zeroing_group_ids=(
                             self.connector.get_loaded_kv_cache_group_ids(request)
@@ -2088,6 +2166,13 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                             connector_prefix_cache_queries,
                             connector_prefix_cache_hits,
+                            hybrid_ssm_state_tokens,
+                        )
+                    elif hybrid_ssm_state_tokens > 0:
+                        self.connector.update_hybrid_state_after_alloc(
+                            request,
+                            self.kv_cache_manager.get_blocks(request_id),
+                            hybrid_ssm_state_tokens,
                         )
                     else:
                         self.connector.update_state_after_alloc(
@@ -2154,7 +2239,7 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
                 self.running.append(request)
-                if num_external_computed_tokens > 0:
+                if num_external_computed_tokens > 0 or hybrid_ssm_state_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
                 if self.collect_stats:
@@ -4393,17 +4478,28 @@ class Scheduler(SchedulerInterface):
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
-        for request_id, (fence, num_tokens, queries, hits) in list(
-            self.deferred_loads.items()
-        ):
+        for request_id, (
+            fence,
+            num_tokens,
+            queries,
+            hits,
+            hybrid_ssm_tokens,
+        ) in list(self.deferred_loads.items()):
             if fence > self.processed_step_seq:
                 break
             del self.deferred_loads[request_id]
             assert self.connector is not None
             request = self.requests[request_id]
-            self.connector.update_state_after_alloc(
-                request, self.kv_cache_manager.get_blocks(request_id), num_tokens
-            )
+            if hybrid_ssm_tokens > 0:
+                self.connector.update_hybrid_state_after_alloc(
+                    request,
+                    self.kv_cache_manager.get_blocks(request_id),
+                    hybrid_ssm_tokens,
+                )
+            else:
+                self.connector.update_state_after_alloc(
+                    request, self.kv_cache_manager.get_blocks(request_id), num_tokens
+                )
             if self.connector_prefix_cache_stats is not None and queries != 0:
                 preempted = request.num_preemptions > 0
                 self.connector_prefix_cache_stats.record(
