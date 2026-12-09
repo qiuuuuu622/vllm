@@ -37,6 +37,7 @@ from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
+    CommConfig,
     CompilationConfig,
     ConfigType,
     DeviceConfig,
@@ -785,6 +786,7 @@ class EngineArgs:
     engram_config: EngramConfig | None = VllmConfig.engram_config
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
+    comm_config: CommConfig = get_field(VllmConfig, "comm_config")
     enable_flashinfer_autotune: bool = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
@@ -918,6 +920,8 @@ class EngineArgs:
             self.mamba_config = MambaConfig(**self.mamba_config)
         if isinstance(self.kernel_config, dict):
             self.kernel_config = KernelConfig(**self.kernel_config)
+        if isinstance(self.comm_config, dict):
+            self.comm_config = CommConfig(**self.comm_config)
         if isinstance(self.ec_manager_config, dict):
             self.ec_manager_config = EncoderCacheManagerConfig(**self.ec_manager_config)
         if isinstance(self.eplb_config, dict):
@@ -2011,6 +2015,7 @@ class EngineArgs:
         vllm_group.add_argument("--engram-config", **vllm_kwargs["engram_config"])
         vllm_group.add_argument("--reasoning-config", **vllm_kwargs["reasoning_config"])
         vllm_group.add_argument("--kernel-config", **vllm_kwargs["kernel_config"])
+        vllm_group.add_argument("--comm-config", **vllm_kwargs["comm_config"])
         vllm_group.add_argument(
             "--additional-config", **vllm_kwargs["additional_config"]
         )
@@ -3048,6 +3053,7 @@ class EngineArgs:
             engram_config=self.engram_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
+            comm_config=self.comm_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
             watermark_config=watermark_config,

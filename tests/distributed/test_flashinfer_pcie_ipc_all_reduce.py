@@ -11,10 +11,17 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-import vllm.envs as envs
+from vllm.config.comm import CommConfig
 from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
+)
+from vllm.distributed.device_communicators.collectives.all_reduce import (
+    build_all_reduce_selector,
+)
+from vllm.distributed.device_communicators.collectives.backend import (
+    CollectiveOp,
+    Regime,
 )
 from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     _DEFAULT_CUDAGRAPH_BURST_OPS,
@@ -162,26 +169,46 @@ def test_capture_rebinds_workspace_even_on_error(monkeypatch):
     assert comm.workspace.rebind_stream.call_count == 2
 
 
-def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(monkeypatch):
+def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer():
+    ipc = _uninitialized_comm()
+    ipc.widths = frozenset({4096})
+    ipc.dtype = torch.bfloat16
+    ipc.ar_codec = "bf16"
+    ipc.workspace = Mock()
+    ipc.workspace.supports.return_value = True
+    fi_ar_comm = Mock()
     communicator = cuda_communicator.CudaCommunicator.__new__(
         cuda_communicator.CudaCommunicator
     )
-    communicator.pynccl_comm = Mock(world_size=4)
-    communicator.qr_comm = None
-    communicator.fi_pcie_ipc_ar_comm = Mock()
-    communicator.fi_pcie_ipc_ar_comm.should_use.return_value = True
-    expected = object()
-    communicator.fi_pcie_ipc_ar_comm.all_reduce.return_value = expected
-    communicator.fi_ar_comm = Mock()
-    communicator.aiter_ar_comm = None
-    communicator.ca_comm = None
-    communicator.symm_mem_comm = None
-    monkeypatch.setattr(
-        cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
+    communicator.__dict__.update(
+        world_size=4,
+        unique_name="tp:0",
+        device_group=object(),
+        pynccl_comm=Mock(disabled=False, world_size=4),
+        qr_comm=None,
+        fi_pcie_ipc_ar_comm=ipc,
+        _owns_fi_pcie_ipc_comms=True,
+        fi_ar_comm=fi_ar_comm,
+        use_aiter_allreduce=False,
+        aiter_ar_comm=None,
+        ca_comm=None,
+        symm_mem_comm=None,
+        _owns_pcie_dma_ring=False,
+        pcie=PcieCollectiveRouter(4, None, ipc, None),
     )
+    selector = build_all_reduce_selector(communicator, CommConfig())
+    inp = SimpleNamespace(
+        is_cuda=True,
+        is_contiguous=lambda: True,
+        dim=lambda: 2,
+        shape=(16, 4096),
+        dtype=torch.bfloat16,
+        nbytes=16 * 4096 * 2,
+    )
+    regime = Regime(graph=False, sm_contended=False)
 
-    assert communicator.all_reduce(object()) is expected
-    communicator.fi_ar_comm.should_use_fi_ar.assert_not_called()
+    assert selector.choose(CollectiveOp.ALL_REDUCE, inp, regime).name == "pcie_ipc"
+    fi_ar_comm.should_use_fi_ar.assert_not_called()
 
 
 def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):
@@ -1686,7 +1713,7 @@ def test_ar_envelope_calibration_benchmarks_against_min_nccl_dma_no_inflation(
 ) -> None:
     """Slow DMA must never inflate IPC's AR envelope above what beats NCCL.
 
-    Reproduces #273: with `VLLM_AR_PCIE_DMA_MIN_MB=0.5` and an uncalibrated
+    Reproduces #273: with a 0.5 MiB DMA all-reduce floor and an uncalibrated
     `PcieDmaRing` that is slower than NCCL (`370 us` vs `180 us`), IPC
     (`90 us <= 165`, `240 us > 165`) must still cap at `165` against
     `min(nccl, dma)` instead of inflating to `288`/`384`.
@@ -2485,17 +2512,10 @@ def test_setup_passes_thinned_tune_batches_while_preparing_all_shapes_and_calibr
     assert comm.ar_max_rows[5120] == 112
 
 
-def test_pcie_ipc_ar_codec_env_and_kernel_config_validation(monkeypatch) -> None:
-    """`VLLM_ALLREDUCE_PCIE_IPC_CODEC` and `KernelConfig.pcie_ipc_ar_codec`
-    normalize `bf16`/`native`/`int8`/`auto` and fail loudly on invalid values."""
-    from pydantic import ValidationError
-
-    from vllm.config.kernel import KernelConfig
-
-    monkeypatch.delenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", raising=False)
-    assert envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC == "bf16"
-    assert KernelConfig().pcie_ipc_ar_codec == "bf16"
-
+def test_pcie_ipc_ar_codec_request_validation() -> None:
+    """Requested workspace codecs normalize `bf16`/`native`/`int8`/`auto`,
+    default to `bf16` and fail loudly on invalid values."""
+    assert pcie_ipc._normalize_ar_codec(None) == "bf16"
     for raw, expected in (
         ("", "bf16"),
         ("bf16", "bf16"),
@@ -2507,16 +2527,9 @@ def test_pcie_ipc_ar_codec_env_and_kernel_config_validation(monkeypatch) -> None
         ("auto", "auto"),
         (" Auto ", "auto"),
     ):
-        monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", raw)
-        assert envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC == expected  # noqa: SIM300
-        cfg = KernelConfig(pcie_ipc_ar_codec=raw)  # type: ignore[arg-type]
-        assert cfg.pcie_ipc_ar_codec == expected
-
-    monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", "fp8")
-    with pytest.raises(ValueError, match="VLLM_ALLREDUCE_PCIE_IPC_CODEC"):
-        _ = envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC
-    with pytest.raises(ValidationError):
-        KernelConfig(pcie_ipc_ar_codec="fp8")  # type: ignore[arg-type]
+        assert pcie_ipc._normalize_ar_codec(raw) == expected
+    with pytest.raises(ValueError, match="Unsupported PCIe IPC all-reduce codec"):
+        pcie_ipc._normalize_ar_codec("fp8")
 
 
 def test_pcie_ipc_ar_codec_int8_auto_and_fallbacks(monkeypatch, tmp_path) -> None:
@@ -2545,7 +2558,6 @@ def test_pcie_ipc_ar_codec_int8_auto_and_fallbacks(monkeypatch, tmp_path) -> Non
         world_size: int = 8,
         fi_supports_int8: bool = True,
         batch_invariant: bool = False,
-        env_codec: str | None = None,
         tune_cache_name: str = "pcie_ipc_allreduce_tp_8.json",
         int8_tune_version: int = 1,
         capture_sizes: Sequence[int] = (8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384),
@@ -2553,10 +2565,6 @@ def test_pcie_ipc_ar_codec_int8_auto_and_fallbacks(monkeypatch, tmp_path) -> Non
         hidden_dim: int = 5120,
     ):
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
-        if env_codec is None:
-            monkeypatch.delenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", raising=False)
-        else:
-            monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", env_codec)
 
         ws_kwargs_captured: dict[str, Any] = {}
         dispatched: list[tuple[tuple[int, int], str | None]] = []
@@ -2641,11 +2649,9 @@ def test_pcie_ipc_ar_codec_int8_auto_and_fallbacks(monkeypatch, tmp_path) -> Non
     comm_b.all_reduce(_cuda_proxy(64, 5120))
     assert disp_b == [((64, 5120), None)]
 
-    # 2. Explicit int8 via env var: single workspace with codec='int8', extends
-    #    envelope to M=256, rejects non-128-multiple shapes cleanly.
-    comm_i, ws_i, kw_i, disp_i, _ = _run_setup(
-        ar_codec=None, env_codec="int8", widths=[64]
-    )
+    # 2. Explicit int8: single workspace with codec='int8', extends envelope
+    #    to M=256, rejects non-128-multiple shapes cleanly.
+    comm_i, ws_i, kw_i, disp_i, _ = _run_setup(ar_codec="int8", widths=[64])
     assert comm_i.ar_codec == "int8"
     assert kw_i["codec"] == "int8"
     ws_i.tune.assert_called_once()
@@ -2975,12 +2981,11 @@ def test_all_gather_and_sp_setup_thin_tune_batches_while_refining_dense_envelope
 def test_explicit_int8_codec_prepares_bf16_for_all_reduce_moe_capture(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    """Explicit `VLLM_ALLREDUCE_PCIE_IPC_CODEC=int8` must prepare BF16 launch
-    configs in both `setup()` and `prepare_for_cudagraph_capture()` so
-    `all_reduce_moe` (BF16 STAGED) never fails inside CUDA Graph capture."""
+    """An explicit `int8` codec must prepare BF16 launch configs in both
+    `setup()` and `prepare_for_cudagraph_capture()` so `all_reduce_moe` (BF16
+    STAGED) never fails inside CUDA Graph capture."""
     monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
     monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: False)
-    monkeypatch.setenv("VLLM_ALLREDUCE_PCIE_IPC_CODEC", "int8")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
 
     prepared: dict[str, set[tuple[int, int]]] = {"bf16": set(), "int8": set()}
@@ -3027,6 +3032,7 @@ def test_explicit_int8_codec_prepares_bf16_for_all_reduce_moe_capture(
     comm = _uninitialized_comm()
     comm.world_size = 8
     comm.device = torch.device("cpu")
+    comm._requested_ar_codec = "int8"
     comm.setup(
         hidden_dim=5120,
         dtype=torch.bfloat16,

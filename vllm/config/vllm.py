@@ -29,6 +29,7 @@ from vllm.utils.math_utils import cdiv
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import CacheConfig
+from .comm import CommConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -486,6 +487,8 @@ class VllmConfig:
     """Mamba configuration."""
     kernel_config: KernelConfig = Field(default_factory=KernelConfig)
     """Kernel configuration."""
+    comm_config: CommConfig = Field(default_factory=CommConfig)
+    """Collective communication configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
@@ -596,6 +599,7 @@ class VllmConfig:
             "load": get_factors(self.load_config),
             "offload": get_factors(self.offload_config),
             "attention": get_factors(self.attention_config),
+            "comm": get_factors(self.comm_config),
             "engram": get_factors(self.engram_config),
             "lora": get_factors(self.lora_config),
             "speculative": get_factors(self.speculative_config),

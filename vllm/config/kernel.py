@@ -648,13 +648,6 @@ class KernelConfig:
     """Expert tile row schedule for FlashInfer SM120 Cake MegaMoE (`"auto"`
     per-GPU tile-count model, `"m64"`, or `"m128"`)."""
 
-    pcie_ipc_ar_codec: Literal["bf16", "int8", "auto"] = "bf16"
-    """Wire codec for FlashInfer PCIe IPC all-reduce (`"bf16"` native precision
-    default, `"int8"` block-128 symmetric INT8 hypercube on TP4/TP8 BF16/FP16
-    shapes divisible by 128, or `"auto"` to calibrate both `"bf16"` and
-    `"int8"` on one shared workspace against NCCL/DMA and pick the fastest per
-    row count)."""
-
     pcie_ipc_rs_codec: Literal["bf16", "int8"] = "bf16"
     """Wire codec for FlashInfer PCIe IPC reduce-scatter (`"bf16"` native
     precision default, or `"int8"` 4+4 hierarchical block-128 symmetric INT8
@@ -696,16 +689,6 @@ class KernelConfig:
     def _normalize_rdna_hybrid_w4a16_prefill_dequant(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
-        return value
-
-    @field_validator("pcie_ipc_ar_codec", mode="before")
-    @classmethod
-    def _normalize_pcie_ipc_ar_codec(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            normalized = value.strip().lower().replace("-", "_")
-            if normalized in ("", "native"):
-                return "bf16"
-            return normalized
         return value
 
     @field_validator(

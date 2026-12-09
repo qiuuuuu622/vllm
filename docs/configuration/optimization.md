@@ -598,10 +598,10 @@ With `VLLM_CUTE_DSL_AOT_CACHE=1`, workers sharing the same local cache directory
 
 ## PCIe DMA Ring
 
-On SM120/SM121 PCIe systems, the FlashInfer B12X DMA ring moves large BF16 tensor-parallel collectives with copy engines. Two thresholds select what runs on it:
+On SM120/SM121 PCIe systems, the FlashInfer B12X DMA ring moves large BF16 tensor-parallel collectives with copy engines. Two settings select what runs on it:
 
 - `VLLM_AG_RS_PCIE_DMA_MIN_MB=N`: dim-0 reduce-scatters and all-gathers whose gathered size is at least N MiB, that is, sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE dispatch and combine. They stay BF16 on the wire.
-- `VLLM_ALLREDUCE_INT8_MIN_MB=N`: all-reduces of at least N MiB. The ring reduces in BF16 and forwards the all-gather payload as INT8 with one FP32 scale per 128 values. Each rank materializes the same payload.
+- `--comm-config '{"pcie_dma_all_reduce": true}'`: all-reduces of at least 512 KiB, where the backend selection below finds the ring faster than NCCL. The ring reduces in BF16; with `lossy_all_reduce` it forwards the all-gather payload as INT8 with one FP32 scale per 128 values, and each rank materializes the same payload.
 
 The transport prepares its execution plan and bounded replay capacities at startup, including exact model token buckets. Active DBO forwards use owned replay buffers. Sequential forwards replay exact model buckets up to 40 MiB and use the prepared native transport for other sizes. Exact buckets preserve the native ring's reduction order while reducing launch overhead. Collectives share an ordered CUDA transport stream that preserves the caller's current-stream state. This path requires FlashInfer's prepared DMA replay API, including `plan`, `extra_elements`, and `use_eager_replay`. Numerical validation and workload-specific latency/throughput measurements accompany backend selection.
 
@@ -611,6 +611,16 @@ uses the configured copy-engine floor. Uniform multi-tensor gathers use
 `UniformAllGather` for aligned byte packing. Preallocated DCP gathers can use
 DMA from 256 KiB when the floor's calibration selects DMA, or during DBO.
 Transport preparation and stream lifetimes remain owned by the communicator.
+
+## Collective Backend Selection
+
+Each `CudaCommunicator` wraps its all-reduce implementations (NCCL, custom all-reduce, FlashInfer MNNVL/TRT-LLM, PyTorch symmetric memory, FlashInfer PCIe IPC, the PCIe DMA ring, AITER, QuickReduce) as `CollectiveBackend`s and asks a `CollectiveSelector` which one runs each call (`vllm/distributed/device_communicators/collectives/`). `--comm-config` controls the choice:
+
+- `all_reduce_selection`: `"tables"` (default) applies the tuned per-architecture size tables and the startup per-point PCIe calibration curves in their priority order. `"cost_model"` additionally times every tensor-parallel backend before CUDA graph capture at about six log-spaced message sizes (at least three per protocol segment), in graph replay and eagerly, fits `alpha + beta * bytes` per backend and execution mode, and sends each call to the feasible backend with the lowest predicted cost. A mode whose fit misses by more than 10% at any probe keeps the tables. Timings are cached per group in `$VLLM_CACHE_ROOT/collectives/all_reduce_<ranks>.json`, keyed by GPU, PCI placement of the group, NCCL version and `NCCL_*` settings, library versions, backends and probe sizes; the log lists the cheapest backend per size range.
+- `lossy_all_reduce`: lets the INT8 codecs (PCIe IPC, PCIe DMA ring, quantized QuickReduce) compete. Off, every all-reduce is lossless.
+- `pcie_dma_all_reduce`: prepares the PCIe DMA ring for all-reduces.
+
+With `VLLM_BATCH_INVARIANT=1` only order-preserving backends (custom all-reduce, the ROCm batch-invariant reduction) compete, falling back to NCCL. None of these settings enters the `torch.compile` cache key.
 
 ## Sparse indexer prefill on Blackwell
 

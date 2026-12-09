@@ -580,6 +580,9 @@ def test_int8_rs_preserves_lse_ag_overlap_and_fp8_forwarding(
 
 def test_cuda_communicator_destroy_closes_v_first_int8_rs_workspaces() -> None:
     """`CudaCommunicator.destroy()` closes and evicts INT8 RS workspaces."""
+    from vllm.distributed.device_communicators.collectives.selector import (
+        CollectiveSelector,
+    )
     from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 
     rs_mod.close_pcie_v_first_int8_rs_workspaces()
@@ -602,6 +605,9 @@ def test_cuda_communicator_destroy_closes_v_first_int8_rs_workspaces() -> None:
         "all2all_manager",
     ):
         setattr(comm, attr, None)
+    comm.collectives = CollectiveSelector(
+        (), Mock(), allow_lossy=False, require_deterministic=False
+    )
     comm.destroy()
 
     fake_ws.close.assert_called_once()
