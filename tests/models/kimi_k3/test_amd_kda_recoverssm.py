@@ -751,7 +751,7 @@ def test_build_non_spec_deferred_casts_int64_slots_to_int32_rows() -> None:
     builder.recoverssm_non_spec_record_rows = torch.full((8,), -1, dtype=torch.int32)
     builder.recoverssm_context = object()  # type: ignore[assignment]
     builder._get_recoverssm_context = (  # type: ignore[method-assign]
-        lambda: builder.recoverssm_context
+        lambda: cast(ROCmKDADeferredCommitContext, builder.recoverssm_context)
     )
     spec_mask = torch.tensor([True, False, False], dtype=torch.bool)
     ns_state_indices = torch.tensor([10, 11], dtype=torch.int32)
