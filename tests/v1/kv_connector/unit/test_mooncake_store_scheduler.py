@@ -3064,3 +3064,57 @@ def test_finished_partial_tail_throttle_pin_lifecycle(computed, expect_pinned):
         assert not scheduler._pinned_saves
         assert not scheduler.has_pending_push_work()
         assert {b.block_id: b.ref_cnt for b in [*attention, state_block]} == pre_refs
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        SamplingParams(max_tokens=1, skip_reading_prefix_cache=True),
+        SamplingParams(max_tokens=1, prompt_logprobs=1),
+    ],
+)
+def test_store_junction_skipped_when_skip_reading_external_kv(
+    monkeypatch: pytest.MonkeyPatch, params: SamplingParams
+) -> None:
+    """Requests excluding external KV must neither look up nor pin a junction."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        scheduler as scheduler_module,
+    )
+
+    lookup_calls = 0
+
+    class _LookupService:
+        prefetch_enabled = False
+
+        def __init__(self, *args):
+            pass
+
+        def lookup(self, *args, **kwargs):
+            nonlocal lookup_calls
+            lookup_calls += 1
+            return MooncakeLookupResult(0, shared_prefix_boundary=64)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(scheduler_module, "LookupKeyClient", _LookupService)
+    scheduler = MooncakeStoreScheduler(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+            ),
+        ),
+        _make_mamba_hybrid_kv_cache_config(),
+    )
+    request = Request(
+        request_id="bounded-prefix",
+        prompt_token_ids=list(range(96)),
+        sampling_params=params,
+        pooling_params=None,
+    )
+    assert request.skip_reading_external_kv
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert lookup_calls == 0
+    assert request.shared_prefix_boundary == 0

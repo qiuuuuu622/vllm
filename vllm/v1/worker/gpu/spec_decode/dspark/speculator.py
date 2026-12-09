@@ -62,6 +62,7 @@ from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
     sharded_gumbel_sample,
 )
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.fused_markov import FusedMarkovChainSampler
 from vllm.v1.worker.gpu.spec_decode.dspark.suffix_hybrid import DSparkSuffixHybrid
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
     build_dspark_draft_vllm_config,
@@ -127,6 +128,9 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+        # Generalized fused inverse-CDF Markov chain sampler (probabilistic & greedy).
+        self._fused_markov_sampler: FusedMarkovChainSampler | None = None
+
         # Opt-in GPU suffix-copy hybrid overlay at the same verify width K.
         self._suffix_hybrid: DSparkSuffixHybrid | None = None
         suffix_min_n = envs.VLLM_DSPARK_SUFFIX_MIN_N
@@ -171,6 +175,7 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
         )
+        self._fused_markov_sampler = FusedMarkovChainSampler.maybe_create(self)
         if current_platform.is_rocm():
             from vllm.models.kimi_k3.amd import akr_draft
 
@@ -513,6 +518,21 @@ class DSparkSpeculator(DFlashSpeculator):
                 prev_indices=prev_indices,
             )
             if fused_embeds is not None:
+                return self._confidence(hidden, fused_embeds, out_tokens.shape)
+        if self._fused_markov_sampler is not None:
+            ran_fused, fused_embeds = self._fused_markov_sampler.run(
+                self,
+                base_logits,
+                hidden,
+                prev,
+                idx_map,
+                sample_pos,
+                out_tokens,
+                prev_indices=prev_indices,
+            )
+            if ran_fused:
+                if fused_embeds is None:
+                    return None
                 return self._confidence(hidden, fused_embeds, out_tokens.shape)
         if prev_indices is not None:
             prev = prev[prev_indices]

@@ -599,6 +599,28 @@ def test_junction_marks_full_attention_hit_cut_by_mamba():
     assert (hit, junction) == (64, 0)
 
 
+def test_junction_intersects_all_full_attention_groups():
+    """With multiple full-attention groups, the junction must not exceed the
+    shortest full-attention hit."""
+    groups = [
+        _group(["fa0"], _full(16)),
+        _group(["fa1"], _full(32)),
+        _group(["ssm"], _mamba_align(16)),
+    ]
+    coord = _make_coord(groups, hash_block_size=16)
+    hs = _hashes(8)
+    cmap = ExternalCachedBlockPool(
+        16,
+        {
+            *((0, bytes(h)) for h in hs),
+            (1, bytes(hs[1])),
+            (1, bytes(hs[3])),
+        },
+    )
+    _masks, hit, junction = coord.find_cache_hit_and_junction(hs, 128, cmap)
+    assert (hit, junction) == (0, 64)
+
+
 @pytest.mark.cpu_test
 def test_lookup_and_store_masks_match():
     groups = [
