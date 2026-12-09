@@ -40,6 +40,7 @@ impl DataParallelRendezvous {
                 .iter()
                 .map(port)
                 .collect::<std::io::Result<_>>()?,
+            coord_store_port: None,
             data_parallel_size,
         })
     }
