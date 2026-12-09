@@ -19,6 +19,7 @@ from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
 from vllm.distributed.device_communicators.pcie_ipc_envelope import EnvelopeDecision
+from vllm.platforms import current_platform as dcp_platform
 from vllm.v1.attention.ops import dcp
 from vllm.v1.attention.ops.dcp_combine_policy import default_v_first_preferred
 from vllm.v1.attention.ops.dcp_comm_calibration import (
@@ -828,6 +829,7 @@ def test_warmup_dcp_combine_policy_deduplicates_layers_and_calibrates_a2a(
 
     monkeypatch.setattr(cal_mod, "calibrate_dcp_combine_policy", _wrapped_cal)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(dcp_platform, "is_cuda", lambda: True)
     # Pretend device.type == "cuda" only for discovery filter, keep CPU tensors.
     layer0.dcp_manager.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
     layer1.dcp_manager.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
