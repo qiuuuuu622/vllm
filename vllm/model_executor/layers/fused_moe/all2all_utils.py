@@ -755,6 +755,10 @@ def maybe_make_prepare_finalize(
                 {**base_args, "slot_id": 0, "use_ubatching": False}
             )
 
+        prealloc_output_dtype = FlashInferRdmaPrepareAndFinalize.resolve_output_dtype(
+            base_args["dispatch_dtype"], quant_config
+        )
+
         prepare_finalize = FlashInferRdmaPrepareAndFinalize(
             buffers=buffers,
             max_tokens_per_rank=capacity,
@@ -766,6 +770,7 @@ def maybe_make_prepare_finalize(
             pipeline_comm_stream=pipeline_comm_stream,
             pipeline_comm_stream_wave1=pipeline_comm_stream_wave1,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
+            prealloc_output_dtype=prealloc_output_dtype,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:
