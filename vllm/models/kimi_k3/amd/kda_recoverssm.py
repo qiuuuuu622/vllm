@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
@@ -83,24 +84,105 @@ def _prepare_rocm_flush_plan_kernel(
     tl.store(boundary_recovery_lens_ptr + spec_idx, 0)
 
 
+@triton.jit
+def _defer_commit_boundary_only_kernel(
+    state_indices_ptr,
+    commit_lens_ptr,
+    final_state_indices_ptr,
+    boundary_state_indices_ptr,
+    record_rows_ptr,
+    pending_ptr,
+    eager_ptr,
+    null_block_id,
+    stride_state_indices,
+):
+    """Deferred RecoverSSM after an align commit plan: commit row ``b`` eagerly
+    only when ``eager[b] != 0`` AND the row actually crossed a mamba block
+    boundary (``boundary_state_indices[b] > null_block_id``) OR migrated its
+    final state slot away from ``state_indices[b]``
+    (``final_state_indices[b] != source_state_idx``). Every other row defers its
+    ``commit_len`` into ``pending[record_row]`` and zeroes ``commit_lens[b]``."""
+    spec_idx = tl.program_id(0)
+    record_row = tl.load(record_rows_ptr + spec_idx)
+    source_state_idx = tl.load(state_indices_ptr + spec_idx * stride_state_indices).to(
+        tl.int64
+    )
+    if (record_row < 0) | (source_state_idx <= null_block_id):
+        return
+    commit_len = tl.load(commit_lens_ptr + spec_idx)
+    eager = tl.load(eager_ptr + spec_idx) != 0
+    needs_commit = False
+    if eager:
+        final_state_idx = tl.load(final_state_indices_ptr + spec_idx).to(tl.int64)
+        boundary_state_idx = tl.load(boundary_state_indices_ptr + spec_idx).to(tl.int64)
+        needs_commit = (commit_len > 0) & (
+            (boundary_state_idx > null_block_id) | (final_state_idx != source_state_idx)
+        )
+    if needs_commit:
+        tl.store(pending_ptr + record_row, 0)
+    else:
+        tl.store(pending_ptr + record_row, commit_len)
+        tl.store(commit_lens_ptr + spec_idx, 0)
+
+
 def compute_eager_boundary_mask(
     seq_lens_cpu_upper_bound: torch.Tensor | None,
     query_lens_cpu: torch.Tensor,
     spec_rows: torch.Tensor,
     block_size: int,
     num_spec: int,
+    *,
+    max_in_flight_steps: int = 1,
+    adaptive_verification: bool = False,
 ) -> torch.Tensor:
-    """Return a CPU bool mask of speculative rows whose window (plus rejection
-    margin) may reach a mamba block boundary and must therefore commit eagerly
-    after sampling to populate prefix-cache / offload checkpoints."""
+    """Return a CPU bool mask of speculative rows whose step window may cross a
+    mamba block boundary (or migrate between block slots) and must therefore
+    enter the boundary-aware commit path after sampling.
+
+    ``seq_lens_cpu_upper_bound`` is ``c_cpu + q_upper`` (optimistic pre-step
+    computed count plus pre-compaction scheduled tokens). With at most
+    ``max_in_flight_steps`` unsettled prior steps (each rejecting at most
+    ``num_spec`` drafts), the true GPU pre-step ``c_gpu`` and post-step
+    ``c_gpu + q_gpu`` satisfy::
+
+        max(0, end - q_bound - max_in_flight_steps * num_spec)
+            <= c_gpu < c_gpu + q_gpu <= max(0, end)
+
+    so a block boundary ``m * block_size`` (``m >= 1``) can lie in
+    ``(c_gpu, c_gpu + q_gpu]`` only when ``low // block_size != high // block_size``.
+    """
     num_spec_decodes = int(spec_rows.numel())
     if seq_lens_cpu_upper_bound is None:
         return torch.ones(num_spec_decodes, dtype=torch.bool)
-    margin = 2 * (num_spec + 1)
+    if num_spec_decodes == 0:
+        return torch.zeros(0, dtype=torch.bool)
     end = seq_lens_cpu_upper_bound[spec_rows].to(torch.int64)
-    low = end - query_lens_cpu[spec_rows].to(torch.int64) - margin
-    high = end + margin
-    return (low < 0) | (low.clamp(min=0) // block_size != high // block_size)
+    q_bound = query_lens_cpu[spec_rows].to(torch.int64)
+    if adaptive_verification:
+        q_bound = q_bound.clamp(min=num_spec + 1)
+    lag = max(max_in_flight_steps, 0) * max(num_spec, 0)
+    low = (end - q_bound - lag).clamp(min=0)
+    high = end.clamp(min=0)
+    return (low // block_size) != (high // block_size)
+
+
+def compute_pre_step_precopy_mask(
+    num_computed_tokens_np: np.ndarray,
+    block_size: int,
+    num_spec: int,
+    *,
+    max_in_flight_steps: int = 1,
+) -> np.ndarray:
+    """Return a CPU bool mask of RecoverSSM spec rows whose true GPU
+    ``num_computed`` may equal a positive multiple of ``block_size``, where
+    pre-step slot ``c_gpu // block_size`` advances past ``(c_gpu - 1) // block_size``
+    and requires copying the committed boundary block into the new running slot."""
+    if num_computed_tokens_np.size == 0:
+        return np.zeros(0, dtype=np.bool_)
+    c_cpu = num_computed_tokens_np.astype(np.int64, copy=False)
+    lag = max(max_in_flight_steps, 0) * max(num_spec, 0)
+    low_minus_one = np.maximum(c_cpu - lag - 1, 0)
+    return (low_minus_one // block_size) != (c_cpu // block_size)
 
 
 @dataclass(slots=True)
@@ -112,6 +194,7 @@ class ROCmKDARecoverSSMDeferred:
     eager: torch.Tensor | None
     context: "ROCmKDADeferredCommitContext" = field(repr=False, compare=False)
     state_indices: torch.Tensor = field(repr=False, compare=False)
+    eager_rows: torch.Tensor | None = None
     flushed: bool = False
 
     def flush(self) -> None:
@@ -157,6 +240,7 @@ class ROCmDeferredStepCommit:
             record_rows=self.deferred.record_rows,
             pending=self.deferred.pending,
             eager=self.deferred.eager,
+            eager_rows=self.deferred.eager_rows,
         )
 
 
@@ -193,6 +277,7 @@ class ROCmKDADeferredCommitContext(KDARecoverSSMCommitContext):
         record_rows: torch.Tensor | None = None,
         pending: torch.Tensor | None = None,
         eager: torch.Tensor | None = None,
+        eager_rows: torch.Tensor | None = None,
     ) -> None:
         if pending is None:
             super().commit(
@@ -256,19 +341,39 @@ class ROCmKDADeferredCommitContext(KDARecoverSSMCommitContext):
             SPEC_QUERY_LEN=self.spec_query_len,
             num_warps=1,
         )
-        _defer_commit_kernel[(batch,)](
-            state_indices,
-            self.commit_lens,
-            record_rows,
-            pending,
-            eager,
-            NULL_BLOCK_ID,
-            state_indices.stride(0),
-            num_warps=1,
-        )
+        if block_table is not None and eager is not None:
+            _defer_commit_boundary_only_kernel[(batch,)](
+                state_indices,
+                self.commit_lens,
+                self.final_state_indices,
+                self.boundary_state_indices,
+                record_rows,
+                pending,
+                eager,
+                NULL_BLOCK_ID,
+                state_indices.stride(0),
+                num_warps=1,
+            )
+        else:
+            _defer_commit_kernel[(batch,)](
+                state_indices,
+                self.commit_lens,
+                record_rows,
+                pending,
+                eager,
+                NULL_BLOCK_ID,
+                state_indices.stride(0),
+                num_warps=1,
+            )
         if eager is None:
             return
-        self._fold(state_indices, batch, block_table is not None, record_rows)
+        self._fold(
+            state_indices,
+            batch,
+            block_table is not None,
+            record_rows,
+            active_rows=eager_rows,
+        )
 
     def flush(
         self,
@@ -302,12 +407,17 @@ class ROCmKDADeferredCommitContext(KDARecoverSSMCommitContext):
         batch: int,
         align: bool,
         record_rows: torch.Tensor | None = None,
+        active_rows: torch.Tensor | None = None,
     ) -> None:
+        grid_batch = batch if active_rows is None else int(active_rows.shape[0])
+        if grid_batch == 0:
+            return
         num_layers = len(self.checkpoints)
         conv_ref = self.conv_states[0]
         conv_dim = conv_ref.shape[1]
         block_history = triton.next_power_of_2(self.conv_history_len)
-        _compact_conv_state_kernel[(triton.cdiv(conv_dim, 256), batch, num_layers)](
+        conv_grid = (triton.cdiv(conv_dim, 256), grid_batch, num_layers)
+        _compact_conv_state_kernel[conv_grid](
             conv_ref,
             self.conv_state_base_addrs,
             self.conv_state_block_strides,
@@ -325,6 +435,8 @@ class ROCmKDADeferredCommitContext(KDARecoverSSMCommitContext):
             BLOCK_D=256,
             BLOCK_HISTORY=block_history,
             ALIGN_MODE=align,
+            HAS_ACTIVE_ROWS=active_rows is not None,
+            active_rows_ptr=active_rows,
             num_warps=4,
         )
         state_ref = self.checkpoints[0]
@@ -333,7 +445,7 @@ class ROCmKDADeferredCommitContext(KDARecoverSSMCommitContext):
         block_v = min(triton.next_power_of_2(value_dim), 32)
         grid = (
             triton.cdiv(value_dim, block_v),
-            batch,
+            grid_batch,
             num_layers * num_heads,
         )
         _commit_kda_state_kernel[grid](
@@ -379,6 +491,8 @@ class ROCmKDADeferredCommitContext(KDARecoverSSMCommitContext):
             USE_LOWER_BOUND=self.lower_bound is not None,
             ALIGN_MODE=align,
             HAS_RECORD_ROWS=record_rows is not None,
+            HAS_ACTIVE_ROWS=active_rows is not None,
+            active_rows_ptr=active_rows,
             num_warps=4,
             num_stages=2,
         )
