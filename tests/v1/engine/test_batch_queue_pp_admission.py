@@ -107,3 +107,65 @@ def test_kv_load_admitted_the_step_after_it_starts(settles):
     EngineCore.step_with_batch_queue(core)
     next_step = core.batch_queue[0][1]
     assert (remote.request_id in next_step.num_scheduled_tokens) == settles
+
+
+def test_kv_load_settling_does_not_stall_when_no_loads_started():
+    """When _settles_kv_load_steps is enabled (e.g. SimpleCPUOffloadConnector),
+    steps with starts_async_kv_loads=False keep full async batch-queue overlap
+    and never settle early."""
+    core = MagicMock()
+    core.batch_queue_size = 2
+    core.batch_queue = deque(maxlen=2)
+    core.deferred_step = None
+    core.is_mm_encoder_only = False
+    core.is_pooling_model = False
+    core.num_executed_steps = 0
+    core._pp_admission = False
+    core._settles_kv_load_steps = True
+    core._should_throttle_prefills.return_value = False
+    core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    core._settle_oldest_batch = partial(EngineCore._settle_oldest_batch, core)
+
+    step0_out = SimpleNamespace(
+        total_num_scheduled_tokens=8,
+        pending_structured_output_tokens=False,
+        has_structured_output_spec_decode=False,
+        starts_async_kv_loads=False,
+    )
+    step1_out = SimpleNamespace(
+        total_num_scheduled_tokens=8,
+        pending_structured_output_tokens=False,
+        has_structured_output_spec_decode=False,
+        starts_async_kv_loads=False,
+    )
+    core.scheduler.should_schedule.return_value = True
+    core.scheduler.schedule.side_effect = [step0_out, step1_out]
+    fut0: Future = Future()
+    fut0.set_result(MagicMock())
+    fut1: Future = Future()
+    core.model_executor.execute_model.return_value = Future()
+    core.model_executor.sample_tokens.side_effect = [fut0, fut1]
+    core._wait_for_output.side_effect = lambda f: f.result()
+
+    # Step 0 fills slot 1 without blocking.
+    res0, exec0 = EngineCore.step_with_batch_queue(core)
+    assert res0 is None and exec0 is True
+    assert len(core.batch_queue) == 1
+    core.scheduler.update_from_output.assert_not_called()
+
+    # Step 1 schedules BEFORE settling step 0 (full async overlap preserved).
+    call_order: list[str] = []
+
+    def _record_schedule(*args, **kwargs):
+        call_order.append("schedule")
+        return step1_out
+
+    def _record_update(*args, **kwargs):
+        call_order.append("update")
+        return {}
+
+    core.scheduler.schedule.side_effect = _record_schedule
+    core.scheduler.update_from_output.side_effect = _record_update
+    EngineCore.step_with_batch_queue(core)
+    assert call_order == ["schedule", "update"]
+    assert len(core.batch_queue) == 1

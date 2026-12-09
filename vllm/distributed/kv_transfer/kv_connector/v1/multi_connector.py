@@ -345,6 +345,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def has_unordered_loads(self) -> bool:
         return any(c.has_unordered_loads for c in self._connectors)
 
+    @property
+    def settles_kv_load_steps(self) -> bool:
+        return any(c.settles_kv_load_steps for c in self._connectors)
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         children = [
