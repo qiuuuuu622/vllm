@@ -1686,6 +1686,17 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         return mask if any(mask) else None
 
+    @staticmethod
+    def _dp_cpu_all_reduce_(tensor: torch.Tensor) -> None:
+        """Low-latency CPU SUM all-reduce across DP ranks (recursive doubling
+        over Gloo P2P when available, falling back to `dist.all_reduce`)."""
+        dp_group = get_dp_group()
+        fast_ar = getattr(dp_group, "cpu_all_reduce_", None)
+        if fast_ar is not None:
+            fast_ar(tensor)
+        else:
+            dist.all_reduce(tensor, group=dp_group.cpu_group)
+
     def _agree_boundary_skip_across_dp(
         self,
         has_boundary: bool,
@@ -1727,7 +1738,7 @@ class DeepseekV41ModelState(DefaultModelState):
             ]
         )
         if not should_skip_dp_coordination():
-            dist.all_reduce(agreed, group=get_dp_group().cpu_group)
+            self._dp_cpu_all_reduce_(agreed)
         if not bool(agreed[0].any()):
             return False, False, None, None, False, 0, None, None, False
         any_runs_encoder = bool(agreed[1].any())
@@ -3160,7 +3171,7 @@ class DeepseekV41ModelState(DefaultModelState):
             [needs_replay_batch, num_tokens]
         )
         if not should_skip_dp_coordination():
-            dist.all_reduce(agreed, group=get_dp_group().cpu_group)
+            self._dp_cpu_all_reduce_(agreed)
         if not agreed[0].any():
             return False, None
         return True, agreed[1]
