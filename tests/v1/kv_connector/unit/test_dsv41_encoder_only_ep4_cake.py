@@ -33,7 +33,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_remote_agent_handshake,
 )
 from vllm.forward_context import (
+    BatchDescriptor,
+    ForwardContext,
     cudagraph_capture_warmup,
+    get_forward_context,
     in_cudagraph_capture_warmup,
     in_piecewise_cudagraph_capture_warmup,
 )
@@ -44,10 +47,13 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
 from vllm.models.deepseek_v41.boundary_cache import (
+    BoundarySkipBatch,
     DeepseekV4BoundaryCache,
     boundary_cache_layout,
 )
+from vllm.models.deepseek_v41.common.engram import DEAD_ID
 from vllm.models.deepseek_v41.nvidia.model import (
+    DeepseekV4Model,
     is_dsv41_encoder_only_unused_weight,
 )
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
@@ -954,3 +960,279 @@ def test_b12x_capture_warmup_context_and_release_inner_cudagraphs() -> None:
     cap, exact_m = b12x_plan_capacity(cast(VllmConfig, cfg))
     assert cap == 1024
     assert 160 in exact_m and 256 in exact_m and 384 in exact_m
+
+
+def test_boundary_skip_dummy_inputs_embeds_graph_replay_and_eager_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for live 64-GPU idle DP rank crash in
+    `_forward_with_boundary_skip` when `_dummy_run()` passes `inputs_embeds`
+    with `input_ids=None`:
+    1. `full_is_dummy=True` with captured `encoder_run_graph` synthesizes
+       zero `dec_input_ids` and replays the FULL encoder CUDA graph in lockstep,
+       and `decoder_run_graph` synthesizes zero `input_ids` to replay the
+       PIECEWISE decoder CUDA graph instead of falling back to unpadded eager.
+    2. When eager fallback is actually taken under a padded CUDA graph
+       ForwardContext, both encoder L0..19 and decoder L20..39 pad inputs to
+       `fc.batch_descriptor.num_tokens` (matching `slot_mapping`) and slice
+       outputs back to the unpadded token count.
+    """
+    from vllm.models.deepseek_v41.nvidia import model as model_mod
+
+    monkeypatch.setattr(
+        model_mod,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        model_mod,
+        "mhc_post_tilelang",
+        lambda _x, res, _pm, _rm: res,
+    )
+    monkeypatch.setattr(
+        model_mod,
+        "hc_collapse_triton",
+        lambda h, _pm: h.mean(dim=1),
+    )
+
+    hc_mult, hidden_size = 4, 16
+
+    def _make_model() -> DeepseekV4Model:
+        m = DeepseekV4Model.__new__(DeepseekV4Model)
+        torch.nn.Module.__init__(m)
+        m.boundary_cache = cast(
+            Any,
+            SimpleNamespace(
+                load_full=lambda slots: (
+                    torch.zeros(
+                        (slots.shape[0], hc_mult, hidden_size), dtype=torch.bfloat16
+                    ),
+                    torch.zeros((slots.shape[0], hc_mult), dtype=torch.float32),
+                )
+            ),
+        )
+        m.boundary_layer_idx = 20
+        m.start_layer = 0
+        m.use_native_mega_moe = False
+        m.use_sequence_parallel = False
+        m.fuse_mhc_all_reduce = False
+        m.hc_mult = hc_mult
+        m.config = cast(Any, SimpleNamespace(hidden_size=hidden_size))
+        m.engram_hash = cast(
+            Any,
+            SimpleNamespace(
+                ensure_cache=lambda: False,
+                dummy_hashes=lambda ids: (
+                    torch.full((ids.shape[0], 2, 4), DEAD_ID, dtype=torch.int32),
+                    torch.zeros((ids.shape[0],), dtype=torch.bool),
+                ),
+            ),
+        )
+        m._mtp_hidden_buffer = None
+        m.norm = cast(Any, lambda x: x)
+        return m
+
+    # Case A: idle DP rank `_dummy_run(inputs_embeds=..., input_ids=None)`
+    # replays both FULL encoder graph and PIECEWISE decoder graph in lockstep.
+    model_a = _make_model()
+    enc_calls: list[tuple[torch.Tensor, ...]] = []
+    dec_calls: list[tuple[torch.Tensor, ...]] = []
+
+    def _enc_graph(inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        enc_calls.append(inputs)
+        n = inputs[0].shape[0]
+        return (
+            torch.zeros((n, hc_mult, hidden_size), dtype=torch.bfloat16),
+            torch.zeros((n, hc_mult), dtype=torch.float32),
+        )
+
+    def _dec_graph(inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        dec_calls.append(inputs)
+        n = inputs[0].shape[0]
+        return (
+            torch.zeros((n, hc_mult, hidden_size), dtype=torch.bfloat16),
+            torch.zeros((n, hc_mult), dtype=torch.float32),
+        )
+
+    model_a._run_layers = cast(  # type: ignore[method-assign]
+        Any, Mock(side_effect=AssertionError("should replay enc graph"))
+    )
+    model_a._run_boundary_decoder_subgraph = cast(  # type: ignore[method-assign]
+        Any, Mock(side_effect=AssertionError("should replay dec graph"))
+    )
+
+    enc_fc = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+        batch_descriptor=BatchDescriptor(num_tokens=6, num_reqs=1, uniform=True),
+        is_padding=torch.ones(6, dtype=torch.bool),
+    )
+    dec_fc = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        batch_descriptor=BatchDescriptor(num_tokens=160),
+        is_padding=torch.ones(160, dtype=torch.bool),
+    )
+    bs_a = BoundarySkipBatch(
+        boundary_rows=torch.empty(0, dtype=torch.int64),
+        boundary_slots=torch.empty(0, dtype=torch.int64),
+        full_rows=None,
+        full_forward_context=enc_fc,
+        full_is_dummy=True,
+        encoder_run_graph=cast(Any, _enc_graph),
+        decoder_forward_context=dec_fc,
+        decoder_run_graph=cast(Any, _dec_graph),
+    )
+    out_a = model_a._forward_with_boundary_skip(
+        bs_a,
+        input_ids=None,
+        positions=torch.zeros(6, dtype=torch.int64),
+        inputs_embeds=torch.zeros((6, hidden_size), dtype=torch.bfloat16),
+        lookback_token_ids=None,
+    )
+    assert isinstance(out_a, torch.Tensor)
+    assert out_a.shape == (6, hidden_size)
+    assert len(enc_calls) == 1
+    assert len(enc_calls[0]) == 4
+    assert enc_calls[0][0].shape == (1,) and enc_calls[0][0].dtype == torch.int32
+    assert enc_calls[0][1].shape == (1,)
+    assert enc_calls[0][2].shape == (1, 2, 4)
+    assert enc_calls[0][3].shape == (1,)
+    assert len(dec_calls) == 1
+    assert dec_calls[0][0].shape == (6, hc_mult, hidden_size)
+    assert dec_calls[0][1].shape == (6,)
+    assert dec_calls[0][2].shape == (6,) and dec_calls[0][2].dtype == torch.int32
+    assert dec_calls[0][3].shape == (6, hc_mult)
+
+    # Case B: eager fallback under padded CUDA graph ForwardContext pads both
+    # encoder (2 -> 6) and decoder (4 -> 16) inputs and slices outputs back.
+    model_b = _make_model()
+    engram_prep_shapes: list[tuple[int, ...]] = []
+    enc_layer_obs: dict[str, Any] = {}
+    dec_sub_obs: dict[str, Any] = {}
+
+    def _prep_engram(hashes: torch.Tensor, _layer_end: int) -> None:
+        engram_prep_shapes.append(tuple(hashes.shape))
+
+    def _run_layers_spy(
+        _layer_ids: range,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        *_rest: Any,
+    ) -> tuple[torch.Tensor, ...]:
+        active = get_forward_context()
+        enc_layer_obs["hidden_n"] = hidden.shape[0]
+        enc_layer_obs["pos_n"] = positions.shape[0]
+        enc_layer_obs["ids_n"] = None if input_ids is None else input_ids.shape[0]
+        enc_layer_obs["engram_hashes"] = _rest[5]
+        enc_layer_obs["engram_mask"] = _rest[6]
+        enc_layer_obs["cg_mode"] = active.cudagraph_runtime_mode
+        enc_layer_obs["is_padding_n"] = (
+            None if active.is_padding is None else active.is_padding.shape[0]
+        )
+        n = hidden.shape[0]
+        return (
+            torch.ones((n, hidden_size), dtype=torch.bfloat16),
+            torch.full((n, hc_mult, hidden_size), 3.0, dtype=torch.bfloat16),
+            torch.ones((n, hc_mult), dtype=torch.float32),
+            torch.ones((n, hc_mult, hc_mult), dtype=torch.float32),
+            torch.full((n, hc_mult), 2.0, dtype=torch.float32),
+        )
+
+    def _run_dec_spy(
+        res_20: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        pm_19: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        active = get_forward_context()
+        dec_sub_obs["res_n"] = res_20.shape[0]
+        dec_sub_obs["pos_n"] = positions.shape[0]
+        dec_sub_obs["ids_n"] = None if input_ids is None else input_ids.shape[0]
+        dec_sub_obs["pm_n"] = pm_19.shape[0]
+        dec_sub_obs["cg_mode"] = active.cudagraph_runtime_mode
+        dec_sub_obs["is_padding_n"] = (
+            None if active.is_padding is None else active.is_padding.shape[0]
+        )
+        # First 2 rows came from encoder slice; rows 2..3 from boundary cache.
+        assert torch.allclose(
+            res_20[:2], torch.full((2, hc_mult, hidden_size), 3.0, dtype=torch.bfloat16)
+        )
+        assert torch.allclose(
+            res_20[2:4], torch.zeros((2, hc_mult, hidden_size), dtype=torch.bfloat16)
+        )
+        n = res_20.shape[0]
+        return (
+            torch.ones((n, hc_mult, hidden_size), dtype=torch.bfloat16),
+            torch.ones((n, hc_mult), dtype=torch.float32),
+            torch.ones((n, hidden_size), dtype=torch.bfloat16),
+        )
+
+    model_b._prepare_engram_embeddings = cast(Any, _prep_engram)  # type: ignore[method-assign]
+    model_b._run_layers = cast(Any, _run_layers_spy)  # type: ignore[method-assign]
+    model_b._run_boundary_decoder_subgraph = cast(Any, _run_dec_spy)  # type: ignore[method-assign]
+
+    enc_fc_b = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+        batch_descriptor=BatchDescriptor(num_tokens=6, num_reqs=2, uniform=True),
+        is_padding=torch.tensor([False, False, True, True, True, True]),
+    )
+    dec_fc_b = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        batch_descriptor=BatchDescriptor(num_tokens=16),
+        is_padding=torch.cat(
+            [torch.zeros(4, dtype=torch.bool), torch.ones(12, dtype=torch.bool)]
+        ),
+    )
+    bs_b = BoundarySkipBatch(
+        boundary_rows=torch.tensor([2, 3], dtype=torch.int64),
+        boundary_slots=torch.tensor([10, 11], dtype=torch.int64),
+        full_rows=torch.tensor([0, 1], dtype=torch.int64),
+        full_forward_context=enc_fc_b,
+        full_is_dummy=False,
+        encoder_run_graph=Mock(
+            side_effect=AssertionError("inputs_embeds forces eager")
+        ),
+        decoder_forward_context=dec_fc_b,
+        decoder_run_graph=None,
+    )
+    out_b = model_b._forward_with_boundary_skip(
+        bs_b,
+        input_ids=torch.tensor([11, 12, 13, 14], dtype=torch.int32),
+        positions=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+        inputs_embeds=torch.ones((4, hidden_size), dtype=torch.bfloat16),
+        lookback_token_ids=None,
+    )
+    assert isinstance(out_b, tuple)
+    hidden_b, aux_b = out_b
+    assert hidden_b.shape == (4, hidden_size)
+    assert len(aux_b) == 1 and aux_b[0].shape == (4, hidden_size)
+    assert engram_prep_shapes == [(6, 2, 4)]
+    assert enc_layer_obs["hidden_n"] == 6
+    assert enc_layer_obs["pos_n"] == 6
+    assert enc_layer_obs["ids_n"] == 6
+    assert enc_layer_obs["cg_mode"] == CUDAGraphMode.NONE
+    assert enc_layer_obs["is_padding_n"] == 6
+    assert enc_layer_obs["engram_hashes"].shape == (6, 2, 4)
+    assert bool((enc_layer_obs["engram_hashes"][2:] == DEAD_ID).all())
+    assert enc_layer_obs["engram_mask"].shape == (6,)
+    assert not bool(enc_layer_obs["engram_mask"][2:].any())
+    assert dec_sub_obs == {
+        "res_n": 16,
+        "pos_n": 16,
+        "ids_n": 16,
+        "pm_n": 16,
+        "cg_mode": CUDAGraphMode.NONE,
+        "is_padding_n": 16,
+    }
