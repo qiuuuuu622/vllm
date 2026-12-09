@@ -362,6 +362,9 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     )
     assert engine.kv_cache_manager.get_computed_blocks(query)[1] == boundary
     assert sched.get_num_new_matched_tokens(query, 0) == (boundary, True)
+    # A shorter GPU tail can still be replaced by the longer CPU checkpoint.
+    query.local_prefix_tail_tokens = 4
+    assert sched.get_num_new_matched_tokens(query, 0) == (boundary, True)
     changed = list(range(prompt_len))
     changed[boundary] = 100
     divergent = Request(
@@ -3515,7 +3518,9 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert len(finish_meta.store_cpu_blocks) == len(stored)
 
 
-def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
+def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group(
+    caplog_vllm,
+) -> None:
     """A fine-grained CPU hit needs the prompt tail of every attention group:
     here the prompt ends inside a block of both the sharded target group and
     the replicated draft group."""
@@ -3526,8 +3531,82 @@ def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
     assert boundary % BLOCK_SIZE != 0
 
     assert _run_engine_request(engine, prompt) == 0
+    # Same partial checkpoint on both tiers: keep GPU copy without pinning CPU
+    # blocks or emitting stale-pin warnings, both when prompt ends at the hit
+    # and when it extends past it.
+    with caplog_vllm.at_level(logging.WARNING):
+        assert _run_engine_request(engine, prompt) == boundary
+        assert _run_engine_request(engine, prompt + list(range(500, 520))) == boundary
+    assert "pending CPU hit" not in caplog_vllm.text
     assert engine.reset_prefix_cache(reset_connector=False)
     assert _run_engine_request(engine, prompt + list(range(1000, 1024))) == boundary
+
+
+def test_partial_tail_skips_redundant_cpu_hit_and_pins_strictly_longer(
+    caplog_vllm,
+) -> None:
+    """When GPU already holds a sub-block prefix tail, SimpleCPUOffloadScheduler
+    must skip pinning when CPU hit <= local_prefix_tail_tokens (while still
+    refreshing CPU LRU for the full local hit) and pin normally when CPU hit is
+    strictly longer."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+
+    prompt = list(range(150))
+    boundary = 148
+    sched_block = 2 * BLOCK_SIZE
+    block_aligned = (boundary // sched_block) * sched_block
+    partial_tail = boundary - block_aligned
+    assert partial_tail > 0
+
+    # Prime GPU + CPU with `prompt` (checkpoint at 148).
+    assert _run_engine_request(engine, prompt) == 0
+
+    # Case 1: prompt extends past `boundary` (so CPU lookup actually runs) and
+    # CPU hit == local_prefix_tail_tokens -> returns (0, False), records no
+    # pending CPU hit, refreshes inclusive CPU LRU, and emits zero warnings.
+    extended = Request(
+        "partial-tail-equal",
+        prompt + list(range(500, 540)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    extended.local_prefix_tail_tokens = partial_tail
+    assert sched.get_num_new_matched_tokens(extended, block_aligned) == (0, False)
+    assert extended.request_id not in sched._pending_cpu_hits
+    assert sched._pending_local_hits[extended.request_id] == boundary
+    with caplog_vllm.at_level(logging.WARNING):
+        sched.update_state_after_alloc(
+            extended, KVCacheBlocks(blocks=([], [], [])), num_external_tokens=0
+        )
+    assert "pending CPU hit" not in caplog_vllm.text
+    assert extended.request_id not in sched._pending_local_hits
+    assert all(b.ref_cnt == 0 for b in sched.cpu_block_pool.blocks)
+
+    # Case 2: shorter GPU tail -> CPU hit (partial_tail) > local_tail -> pins
+    # and returns (partial_tail, True) for external reload.
+    shorter_tail = partial_tail - (BLOCK_SIZE // 4)
+    assert shorter_tail > 0
+    longer_cpu = Request(
+        "partial-tail-longer",
+        prompt + list(range(600, 640)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    longer_cpu.local_prefix_tail_tokens = shorter_tail
+    assert sched.get_num_new_matched_tokens(longer_cpu, block_aligned) == (
+        partial_tail,
+        True,
+    )
+    assert longer_cpu.request_id in sched._pending_cpu_hits
+    assert sched._pending_local_hits[longer_cpu.request_id] == block_aligned
+    sched.request_finished(longer_cpu, [])
+    assert longer_cpu.request_id not in sched._pending_cpu_hits
+    assert all(b.ref_cnt == 0 for b in sched.cpu_block_pool.blocks)
 
 
 def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
