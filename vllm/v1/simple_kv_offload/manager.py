@@ -661,14 +661,16 @@ class SimpleCPUOffloadScheduler:
         if request.skip_reading_external_kv:
             return 0, False
 
+        local_tail = getattr(request, "local_prefix_tail_tokens", 0)
+        local_hit = num_computed_tokens + local_tail
         if (
-            num_computed_tokens
+            local_hit
             and not self._lazy_mode
             and not self._is_dsv41_encoder_only_prefill
         ):
             # Refreshed at admission: a request waiting for blocks repeats
             # this lookup every step.
-            self._pending_local_hits[request.request_id] = num_computed_tokens
+            self._pending_local_hits[request.request_id] = local_hit
 
         if num_computed_tokens % self.block_size != 0:
             # Transfers are whole-block copies, so an external suffix cannot
@@ -693,16 +695,18 @@ class SimpleCPUOffloadScheduler:
             ):
                 return 0, False
 
-        num_skipped_hashes = num_computed_tokens // self.hash_block_size
-        remaining_hashes = request.block_hashes[num_skipped_hashes:]
-
-        if not remaining_hashes:
+        # The scheduler replaces a GPU sub-block only for a strictly longer
+        # external hit. Skip the lookup when no later hash can be consumed.
+        hash_size = self.hash_block_size
+        last_hash = min(
+            len(request.block_hashes), (request.num_tokens - 1) // hash_size
+        )
+        if last_hash * hash_size <= local_hit:
             return 0, False
+        remaining_hashes = request.block_hashes[num_computed_tokens // hash_size :]
         # Must recompute at least the last token, matching the logic in
         # kv_cache_manager.get_computed_blocks().
         max_hit_len = request.num_tokens - 1 - num_computed_tokens
-        if max_hit_len <= 0:
-            return 0, False
         cpu_hit_blocks, hit_length, num_uncached = (
             self.cpu_coordinator.find_longest_cache_hit(remaining_hashes, max_hit_len)
         )
@@ -716,7 +720,15 @@ class SimpleCPUOffloadScheduler:
         ):
             request.shared_prefix_boundary = junction
 
-        if hit_length > 0:
+        if hit_length > local_tail:
+            if local_tail:
+                if (
+                    num_computed_tokens
+                    and request.request_id in self._pending_local_hits
+                ):
+                    self._pending_local_hits[request.request_id] = num_computed_tokens
+                else:
+                    self._pending_local_hits.pop(request.request_id, None)
             for g, grp in enumerate(cpu_hit_blocks):
                 pin_blocks = [blk for blk in grp if not blk.is_null]
                 if pin_blocks:
