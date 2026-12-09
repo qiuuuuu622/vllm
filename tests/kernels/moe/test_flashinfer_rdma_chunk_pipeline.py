@@ -1960,9 +1960,12 @@ def test_chunk_pipeline_3slot_cuda_stream_event_hazards():
     )
     pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
     pf._ev_rest_quant_done = _FakeEvent("ev_rest_q")  # type: ignore[assignment]
-    pf._ev_chunk_d = [_FakeEvent(f"ev_d{i}") for i in range(num_chunks)]  # type: ignore[assignment]
-    pf._ev_chunk_moe = [_FakeEvent(f"ev_moe{i}") for i in range(num_chunks)]  # type: ignore[assignment]
-    pf._ev_chunk_c = [_FakeEvent(f"ev_c{i}") for i in range(num_chunks)]  # type: ignore[assignment]
+    ev_d: list[Any] = [_FakeEvent(f"ev_d{i}") for i in range(num_chunks)]
+    ev_moe: list[Any] = [_FakeEvent(f"ev_moe{i}") for i in range(num_chunks)]
+    ev_c: list[Any] = [_FakeEvent(f"ev_c{i}") for i in range(num_chunks)]
+    pf._ev_chunk_d = ev_d
+    pf._ev_chunk_moe = ev_moe
+    pf._ev_chunk_c = ev_c
 
     experts = _TrackingBatchedExperts(
         moe_cfg,
@@ -2242,7 +2245,10 @@ def test_chunk_pipeline_moe_sm_budget_and_humming_tuning_config(monkeypatch):
     assert pf._resolve_chunk_moe_sms(2, 6, True, cuda_dev) is None
 
     # Humming tuning_config interval table injection does not mutate input
-    base_cfg = [[1, 64, {"block_m": 64, "use_pdl": True}], [65, 256, {"block_m": 128}]]
+    base_cfg: list[list[Any]] = [
+        [1, 64, {"block_m": 64, "use_pdl": True}],
+        [65, 256, {"block_m": 128}],
+    ]
     updated = _with_num_sms_in_tuning_config(base_cfg, 168)
     assert "num_sms" not in base_cfg[0][2]
     assert updated[0][2]["num_sms"] == 168

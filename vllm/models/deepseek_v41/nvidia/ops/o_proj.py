@@ -3,6 +3,7 @@
 """DSV4.1 output projection with a small-batch SM100/SM103 fusion."""
 
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from torch import nn
@@ -147,14 +148,15 @@ def dsv41_o_proj(
             QuantizedActivation(q, scales, o.dtype, q.shape, kMxfp8Dynamic)
         )
     if use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, int(o.shape[0])):
+        attn_layer: Any = layer
         z_q = apply_b12x_mxfp8_inv_rope(
-            layer.wo_a.b12x_mxfp8_packed_weight,
+            attn_layer.wo_a.b12x_mxfp8_packed_weight,
             o,
             positions,
-            cos_sin_cache,
-            heads_per_group=layer.n_local_heads // layer.n_local_groups,
-            nope_dim=layer.nope_head_dim,
-            rope_dim=layer.rope_head_dim,
+            attn_layer.rotary_emb.cos_sin_cache,
+            heads_per_group=attn_layer.n_local_heads // attn_layer.n_local_groups,
+            nope_dim=attn_layer.nope_head_dim,
+            rope_dim=attn_layer.rope_head_dim,
             return_mxfp8_mma=True,
         )
         if z_q is not None:

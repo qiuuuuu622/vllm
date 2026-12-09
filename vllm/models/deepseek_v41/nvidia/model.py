@@ -59,7 +59,10 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     flush_pending_chunk_combine,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    MoERunner,
+    _unpack,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -1257,7 +1260,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 getattr(packed_b, "in_features", None) == total_k
                 and getattr(packed_b, "padded_in_features", None) == total_k
             ):
-                wo_b.prequantized_input = True
+                setattr(wo_b, "prequantized_input", True)
 
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
@@ -2399,6 +2402,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         and successor is not None
                         and getattr(successor, "engram", None) is None
                         and successor is not finalize_boundary_layer
+                        and isinstance(layer.ffn.experts, MoERunner)
                     ):
                         layer.ffn.experts._defer_last_combine_to_next_mhc = True
         if self.token_parallel_end not in (0, self.decoder_replay_start):
