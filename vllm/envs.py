@@ -292,6 +292,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -746,7 +748,7 @@ def _parse_comm_green_ctx_sms() -> int | float | None:
             raise ValueError(
                 "VLLM_COMM_GREEN_CTX_SMS fractional value must be in (0, 1); "
                 f"use an integer for an explicit SM count, got {raw!r}."
-            )
+            ) from None
         return frac
 
 
@@ -2364,6 +2366,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in the 2-wave expert-partitioned RDMA decode pipeline.
     "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS", "24")
+    ),
+    # Enable the cross-chunk double-buffer RDMA MoE pipeline for multi-chunk
+    # batches (num_chunks >= 2, e.g. prefill with
+    # VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS). Overlaps Dispatch(c+1) and
+    # Combine(c-1) on a high-priority comm_stream with MoE(c) on compute_stream
+    # without static GreenCtx SM partitioning or extra expert weight reads.
+    # Falls back with zero overhead when num_chunks == 1.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE", "0").lower()
+        in ("true", "1")
+    ),
+    # SM budget for Dispatch/Combine on comm_stream in the cross-chunk RDMA MoE
+    # pipeline (automatically clamped in legacy mode to satisfy FlashInfer's
+    # ceil(num_experts / num_sms) < 15 constraint).
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS", "32")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for

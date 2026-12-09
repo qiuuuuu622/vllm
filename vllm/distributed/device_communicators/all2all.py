@@ -1472,8 +1472,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     Uses NCCL GIN/GDAKI via `flashinfer.comm.RdmaMoeAlltoAll` with a Gloo
     control group for collective setup and teardown. Buffers are shared across
     MoE layers via `handle_cache`, with an optional `slot_id` dimension so DBO
-    microbatches or 2-wave expert pipelines each own an independent buffer
-    without pending-hook conflicts.
+    microbatches, 2-wave expert pipelines, or cross-chunk double-buffer
+    pipelines each own an independent buffer without pending-hook conflicts.
     """
 
     # Default SM cap for DBO microbatch overlap (~17% of SM120's 188 SMs,
@@ -1490,19 +1490,28 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         )
         super().__init__(cpu_group, tcp_store_group)
         self.handle_cache = Cache()
-        self._pipeline_comm_stream: torch.cuda.Stream | None = None
+        self._pipeline_comm_streams: dict[int, torch.cuda.Stream] = {}
         self._green_ctx_comm_sms: int | None = None
         self._pipeline_dispatch_out_cache: dict[
             tuple[Any, ...], tuple[torch.Tensor, ...]
         ] = {}
 
-    def get_pipeline_comm_stream(self) -> torch.cuda.Stream | None:
-        """Return a persistent CUDA stream shared by 2-wave RDMA MoE layers."""
+    def get_pipeline_comm_stream(
+        self, *, priority: int = 0
+    ) -> torch.cuda.Stream | None:
+        """Return a persistent CUDA stream shared by pipelined RDMA MoE layers.
+
+        Pass ``priority=-1`` for cross-chunk RDMA pipelining so comm CTAs
+        preempt normal-priority compute GEMMs without static GreenCtx SM
+        partitioning.
+        """
         if not torch.cuda.is_available():
             return None
-        if self._pipeline_comm_stream is None:
-            self._pipeline_comm_stream = torch.cuda.Stream()
-        return self._pipeline_comm_stream
+        stream = self._pipeline_comm_streams.get(priority)
+        if stream is None:
+            stream = torch.cuda.Stream(priority=priority)
+            self._pipeline_comm_streams[priority] = stream
+        return stream
 
     def get_dispatch_out_cache(
         self,
@@ -1514,8 +1523,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
     def get_pipeline_dispatch_out_cache(
         self,
     ) -> dict[tuple[Any, ...], tuple[torch.Tensor, ...]]:
-        """Alias of ``get_dispatch_out_cache()`` so DBO and 2-wave pipeline
-        callers share the exact same persistent per-buffer dispatch cache."""
+        """Alias of ``get_dispatch_out_cache()`` so DBO, 2-wave, and cross-chunk
+        pipeline callers share the exact same persistent per-buffer cache."""
         return self._pipeline_dispatch_out_cache
 
     @staticmethod
