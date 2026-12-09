@@ -40,7 +40,11 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -86,6 +90,7 @@ from vllm.utils.host_memory import (
 )
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_current_ubatch_token_offset,
@@ -2108,6 +2113,13 @@ class EngramBatch:
         self.layers = layers
         table = layers[0].embed_tokens
         device = layers[0].staged_rows.device
+        vllm_config = get_current_vllm_config_or_none()
+        num_ubatches = (
+            get_num_ubatches(vllm_config.parallel_config)
+            if vllm_config is not None
+            else 1
+        )
+        self.num_ubatches = max(1, int(num_ubatches))
         self.packed_rows = torch.empty(
             max_tokens * table.dp_size,
             len(layers),
@@ -2121,9 +2133,15 @@ class EngramBatch:
         self.exchanged_rows = torch.empty_like(self.packed_rows)
         width = table.n_hash_cols * table.dim
         self.fp8_values = torch.empty(
-            len(layers), max_tokens, width, dtype=torch.uint8, device=device
+            self.num_ubatches,
+            len(layers),
+            max_tokens,
+            width,
+            dtype=torch.uint8,
+            device=device,
         )
         self.fp8_scales = torch.empty(
+            self.num_ubatches,
             len(layers),
             mxfp8_scale_bytes(max_tokens, width),
             dtype=torch.uint8,
@@ -2214,14 +2232,17 @@ class EngramBatch:
             torch.distributed.all_to_all_single(rows, sent, group=group.device_group)
         table = self.layers[0].embed_tokens
         heads = table.n_hash_cols
+        ubatch_idx = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
+        fp8_values = self.fp8_values[ubatch_idx]
+        fp8_scales = self.fp8_scales[ubatch_idx]
         grid = (triton.cdiv(slot, 128) * 128 * heads // 16, len(self.layers))
         _engram_unpack_fp8_kernel[grid](
             rows,
-            self.fp8_values,
-            self.fp8_scales,
+            fp8_values,
+            fp8_scales,
             slot,
-            self.fp8_values.stride(0),
-            self.fp8_scales.stride(0),
+            fp8_values.stride(0),
+            fp8_scales.stride(0),
             HEADS=heads,
             LOCAL_HEADS=table.part_n_hash_cols,
             LAYERS=len(self.layers),
@@ -2232,11 +2253,16 @@ class EngramBatch:
         )
 
     def wkv_input(self, layer: "Engram", num_tokens: int) -> QuantizedActivation:
+        ubatch_idx = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
         index = layer.layer_hash_index - self.layers[0].layer_hash_index
-        values = self.fp8_values[index, :num_tokens].view(torch.float8_e4m3fn)
+        values = self.fp8_values[ubatch_idx, index, :num_tokens].view(
+            torch.float8_e4m3fn
+        )
         return QuantizedActivation(
             values,
-            self.fp8_scales[index, : mxfp8_scale_bytes(num_tokens, values.shape[1])],
+            self.fp8_scales[
+                ubatch_idx, index, : mxfp8_scale_bytes(num_tokens, values.shape[1])
+            ],
             torch.bfloat16,
             values.shape,
             kMxfp8Dynamic,
@@ -2436,7 +2462,7 @@ class Engram(nn.Module):
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        start = dbo_current_ubatch_token_offset()
+        start = dbo_current_ubatch_token_offset() * self.embed_tokens.dp_size
         rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
@@ -2484,7 +2510,7 @@ class Engram(nn.Module):
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
             self._finish_prefetch(self.prefetch_event())
-        start = dbo_current_ubatch_token_offset()
+        start = dbo_current_ubatch_token_offset() * self.embed_tokens.dp_size
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[start : start + slot * self.embed_tokens.dp_size]
