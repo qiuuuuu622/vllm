@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for SM120 GlmMoeDsa DCP defaults and DCP prefill gather workspace."""
+"""Tests for the SM120 DCP prefill gather workspace."""
 
 from types import SimpleNamespace
 
@@ -13,7 +13,6 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     DCPPrefillGather,
     dcp_prefill_gather_shard_rows,
 )
-from vllm.model_executor.models.config import GlmMoeDsaForCausalLM
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla import (
     flashinfer_mla_sparse_sm120 as sm120_mod,
@@ -23,24 +22,6 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
     _dcp_gather_workspace,
     _DCPGatherWorkspace,
 )
-
-
-def _make_glm_vllm_config(
-    *,
-    dcp_comm_backend: str | None = None,
-    dcp_q_replicate: bool | None = None,
-    cache_dtype: str = "auto",
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
-        parallel_config=ParallelConfig(
-            tensor_parallel_size=8,
-            decode_context_parallel_size=8,
-            dcp_comm_backend=dcp_comm_backend,
-            dcp_q_replicate=dcp_q_replicate,
-            distributed_executor_backend="external_launcher",
-        ),
-    )
 
 
 def _make_gather_rows_config(
@@ -71,81 +52,6 @@ def _make_gather_rows_config(
             distributed_executor_backend="external_launcher",
         ),
     )
-
-
-@pytest.mark.parametrize(
-    ("is_cuda", "family", "expected_backend", "expected_qrep", "expected_cache"),
-    [
-        (True, 120, "ag_rs", False, "auto"),
-        (True, 100, "a2a", True, "fp8_e4m3"),
-        (True, 90, "a2a", True, "auto"),
-        (False, 120, "a2a", True, "auto"),
-    ],
-)
-def test_glm_moe_dsa_dcp_defaults_by_platform(
-    monkeypatch: pytest.MonkeyPatch,
-    is_cuda: bool,
-    family: int,
-    expected_backend: str,
-    expected_qrep: bool,
-    expected_cache: str,
-) -> None:
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
-    monkeypatch.setattr(
-        current_platform,
-        "is_device_capability_family",
-        lambda cap, device_id=0: cap == family,
-    )
-    cfg = _make_glm_vllm_config()
-    GlmMoeDsaForCausalLM.verify_and_update_config(cfg)  # type: ignore[arg-type]
-    assert cfg.parallel_config.dcp_comm_backend == expected_backend
-    assert cfg.parallel_config.dcp_q_replicate is expected_qrep
-    assert cfg.cache_config.cache_dtype == expected_cache
-
-
-@pytest.mark.parametrize(
-    ("family", "user_backend", "user_qrep", "expected_backend", "expected_qrep"),
-    [
-        (120, "a2a", None, "a2a", False),
-        (120, None, True, "ag_rs", True),
-        (120, "a2a", True, "a2a", True),
-        (100, "ag_rs", None, "ag_rs", True),
-        (100, None, False, "a2a", False),
-        (100, "ag_rs", False, "ag_rs", False),
-    ],
-)
-def test_glm_moe_dsa_dcp_defaults_preserve_user_overrides(
-    monkeypatch: pytest.MonkeyPatch,
-    family: int,
-    user_backend: str | None,
-    user_qrep: bool | None,
-    expected_backend: str,
-    expected_qrep: bool,
-) -> None:
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform,
-        "is_device_capability_family",
-        lambda cap, device_id=0: cap == family,
-    )
-    cfg = _make_glm_vllm_config(
-        dcp_comm_backend=user_backend,
-        dcp_q_replicate=user_qrep,
-    )
-    GlmMoeDsaForCausalLM.verify_and_update_config(cfg)  # type: ignore[arg-type]
-    assert cfg.parallel_config.dcp_comm_backend == expected_backend
-    assert cfg.parallel_config.dcp_q_replicate is expected_qrep
-
-
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(120),
-    reason="SM120 hardware default check",
-)
-def test_glm_moe_dsa_dcp_defaults_on_sm120_hardware() -> None:
-    cfg = _make_glm_vllm_config()
-    GlmMoeDsaForCausalLM.verify_and_update_config(cfg)  # type: ignore[arg-type]
-    assert cfg.parallel_config.dcp_comm_backend == "ag_rs"
-    assert cfg.parallel_config.dcp_q_replicate is False
 
 
 def test_dcp_prefill_gather_shard_rows_accounts_for_auto_interleave() -> None:

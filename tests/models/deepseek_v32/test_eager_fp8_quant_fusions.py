@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Dispatch and contract tests for DeepseekV32 eager FP8 activation fusions."""
+"""Dispatch and contract tests for DeepSeek eager FP8 activation fusions."""
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -12,8 +11,6 @@ import torch
 
 import vllm.model_executor.layers.fusion.fused_act_quant as faq_mod
 import vllm.model_executor.models.deepseek_v2 as ds2_mod
-import vllm.models.deepseek_v32.attention as v32_attn_mod
-import vllm.models.deepseek_v32.nvidia.model as v32_model_mod
 from vllm.config import (
     DeviceConfig,
     VllmConfig,
@@ -38,7 +35,6 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     FP8_E4M3_MIN_SCALE,
     QuantizedActivation,
 )
-from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
@@ -124,8 +120,8 @@ def test_deepseek_v2_mlp_explicit_quant_activation_and_act_quant(monkeypatch):
 
 @pytest.mark.parametrize("mk_overlap", [False, True])
 def test_moe_runner_explicit_shared_experts_quant_activation(mk_overlap):
-    """QuantizedActivation flows explicitly through DeepseekV2MoE -> MoERunner
-    -> SharedExperts (NO_OVERLAP and MK_INTERNAL_OVERLAPPED) -> DeepseekV2MLP."""
+    """QuantizedActivation flows explicitly through MoERunner -> SharedExperts
+    (NO_OVERLAP and MK_INTERNAL_OVERLAPPED) -> DeepseekV2MLP."""
     shared_mlp = object.__new__(ds2_mod.DeepseekV2MLP)
     torch.nn.Module.__init__(shared_mlp)
     shared_mlp.gate_up_proj = _DummyLinear(32, fp8=True)
@@ -239,16 +235,10 @@ def test_moe_runner_explicit_shared_experts_quant_activation(mk_overlap):
         forward_modular=_forward_modular,
     )
 
-    moe = object.__new__(ds2_mod.DeepseekV2MoE)
-    torch.nn.Module.__init__(moe)
-    moe.is_sequence_parallel = False
-    moe.shared_experts = shared_mlp
-    moe.experts = runner
-
     x = torch.randn(4, 16, dtype=torch.bfloat16)
     qa = _make_qa(x)
     with set_forward_context(None, get_current_vllm_config()):
-        out = moe(x, shared_experts_input=qa)
+        out = runner(hidden_states=x, router_logits=x, shared_experts_input=qa)
     assert out.shape == (4, 16)
     assert shared_mlp.gate_up_proj.seen[-1] is qa
 
@@ -276,327 +266,3 @@ def test_fused_act_quant_support_guards(monkeypatch):
     assert not faq_mod._silu_and_mul_fp8_dynamic_token_supported(act, x, linear_non_par)
     linear.input_scale_ub = torch.tensor([1.0])
     assert not faq_mod._silu_and_mul_fp8_dynamic_token_supported(act, x, linear)
-
-
-@pytest.mark.parametrize("skip_topk", [False, True])
-@pytest.mark.parametrize("use_sp", [False, True])
-def test_decoder_layer_input_and_post_norm_fusion(monkeypatch, skip_topk, use_sp):
-    """DeepseekV32DecoderLayer fuses input & post norms and clears prequant safely."""
-    layer = object.__new__(v32_model_mod.DeepseekV32DecoderLayer)
-    torch.nn.Module.__init__(layer)
-    layer.hidden_size = 16
-    layer.use_sequence_parallel = use_sp
-    layer.input_layernorm = RMSNorm(16)
-    layer.post_attention_layernorm = RMSNorm(16)
-
-    attn_calls: list[tuple[object, object]] = []
-    attn = object.__new__(v32_attn_mod.DeepseekV32Attention)
-    torch.nn.Module.__init__(attn)
-    attn.fused_qkv_a_proj = _DummyLinear(24, fp8=True)
-    attn.indexer = SimpleNamespace(wk_weights_proj=_DummyLinear(8, fp8=False))
-    attn.skip_topk = skip_topk
-
-    def _attn_forward(positions, hidden_states, hidden_states_quant=None):
-        attn_calls.append((hidden_states, hidden_states_quant))
-        rows = (
-            hidden_states.orig_shape[0]
-            if isinstance(hidden_states, QuantizedActivation)
-            else hidden_states.shape[0]
-        )
-        return torch.ones((rows, 16), dtype=torch.bfloat16)
-
-    attn.forward = _attn_forward  # type: ignore[method-assign]
-    layer.self_attn = attn
-
-    shared = object.__new__(ds2_mod.DeepseekV2MLP)
-    torch.nn.Module.__init__(shared)
-    shared.gate_up_proj = _DummyLinear(32, fp8=True)
-    shared.down_proj = _DummyLinear(16, fp8=True)
-    shared.act_fn = SiluAndMul()
-
-    moe = object.__new__(ds2_mod.DeepseekV2MoE)
-    torch.nn.Module.__init__(moe)
-    moe.shared_experts = shared
-    moe_seen: list[object] = []
-
-    def _moe_forward(x, already_sequence_parallel=False, shared_experts_input=None):
-        moe_seen.append((x, already_sequence_parallel, shared_experts_input))
-        return shared(shared_experts_input if shared_experts_input is not None else x)
-
-    moe.forward = _moe_forward  # type: ignore[method-assign]
-    layer.mlp = moe
-
-    norm_calls: list[tuple[bool, bool]] = []
-
-    def _fake_add_norm(x, residual, weight, eps, write_y=True):
-        norm_calls.append((residual is not None, write_y))
-        res_out = x if residual is None else residual
-        y = torch.ones_like(x) if write_y else None
-        return y, res_out, _make_qa(x)
-
-    def _fake_ar_norm(x, residual, norm, write_y=True):
-        return _fake_add_norm(x, residual, norm.weight, norm.variance_epsilon, write_y)
-
-    monkeypatch.setattr(v32_model_mod, "can_fused_rms_norm_fp8_quant", lambda *a: True)
-    monkeypatch.setattr(v32_model_mod, "fused_add_rms_norm_fp8_quant", _fake_add_norm)
-    monkeypatch.setattr(
-        v32_model_mod, "fused_allreduce_rms_norm_fp8_quant", _fake_ar_norm
-    )
-    monkeypatch.setattr(v32_model_mod, "sp_reduce_scatter", lambda x: x)
-
-    positions = torch.arange(4, dtype=torch.long)
-    x = torch.randn(4, 16, dtype=torch.bfloat16)
-    residual = torch.randn(4, 16, dtype=torch.bfloat16)
-    out, _ = layer(positions, x, residual)
-    assert out.shape == (4, 16)
-
-    # input_layernorm skips BF16 y when skip_topk=True; post_attention_layernorm
-    # always writes BF16 y for MoE router/experts and hands FP8 qa to shared_experts.
-    assert norm_calls == [(True, not skip_topk), (True, True)]
-    if skip_topk:
-        assert isinstance(attn_calls[0][0], QuantizedActivation)
-        assert attn_calls[0][1] is None
-    else:
-        assert isinstance(attn_calls[0][0], torch.Tensor)
-        assert isinstance(attn_calls[0][1], QuantizedActivation)
-    assert isinstance(moe_seen[-1][2], QuantizedActivation)  # type: ignore[index]
-    assert shared.gate_up_proj.seen[-1] is moe_seen[-1][2]  # type: ignore[index]
-
-    # Dense layer passes post_qa directly to DeepseekV2MLP without writing BF16 y.
-    dense_mlp = object.__new__(ds2_mod.DeepseekV2MLP)
-    torch.nn.Module.__init__(dense_mlp)
-    dense_mlp.gate_up_proj = _DummyLinear(32, fp8=True)
-    dense_mlp.down_proj = _DummyLinear(16, fp8=True)
-    dense_mlp.act_fn = SiluAndMul()
-    layer.mlp = dense_mlp
-    norm_calls.clear()
-    out_dense, _ = layer(positions, x, residual)
-    assert out_dense.shape == (4, 16)
-    assert norm_calls[-1] == (True, False)
-    assert isinstance(dense_mlp.gate_up_proj.seen[-1], QuantizedActivation)
-
-
-def test_attention_shared_q_c_and_dcp_o_proj_fp8(monkeypatch):
-    """DeepseekV32Attention shares q_c QuantizedActivation and routes DCP FP8 o_proj."""
-    attn = object.__new__(v32_attn_mod.DeepseekV32Attention)
-    torch.nn.Module.__init__(attn)
-    attn.layer_name = "layer0"
-    attn.q_lora_rank = 16
-    attn.kv_lora_rank = 8
-    attn.qk_nope_head_dim = 4
-    attn.qk_rope_head_dim = 4
-    attn.qk_head_dim = 8
-    attn.v_head_dim = 8
-    attn.num_local_heads = 2
-    attn.dcp_q_replicate = False
-    attn.sequence_parallel_moe = False
-    attn.skip_topk = False
-    attn.use_pcp = False
-    attn.pcp_shard_decode_requests = False
-    attn._fp8_query = False
-    attn._fp8_kv_needs_view = False
-    attn._fuse_mla_cache_write = True
-    attn._index_rope_interleave = False
-    attn._k_scale = None
-    attn._q_scale = None
-    attn._k_scale_float = 1.0
-    attn._dense_mha_metadata_layer_name = ""
-    attn.kv_cache_dtype = "auto"
-    attn.kv_cache = torch.empty(0)
-    attn.W_UK_T = torch.ones((2, 4, 8), dtype=torch.bfloat16)
-    attn.W_UK_T_mxfp8 = None
-    attn.W_UV_dcp = torch.ones((4, 8, 8), dtype=torch.bfloat16)
-    attn.topk_indices_buffer = torch.zeros((8, 4), dtype=torch.int32)
-    attn.fused_qkv_a_proj = _DummyLinear(28, fp8=True)
-    attn.q_a_layernorm = RMSNorm(16)
-    attn.kv_a_layernorm = RMSNorm(8)
-    attn.q_b_proj = _DummyLinear(16, fp8=True)
-    attn.o_proj = _DummyLinear(16, fp8=True)
-    attn.rotary_emb = SimpleNamespace(cos_sin_cache=torch.ones((16, 4)))
-    attn.indexer_rope_emb = SimpleNamespace(cos_sin_cache=torch.ones((16, 4)))
-    attn.indexer = SimpleNamespace(
-        head_dim=8,
-        n_head=2,
-        softmax_scale=1.0,
-        quant_block_size=128,
-        scale_fmt="ue8m0",
-        topk_tokens=4,
-        max_model_len=64,
-        max_total_seq_len=64,
-        wk_weights_proj=_DummyLinear(10, fp8=False),
-        wq_b=_DummyLinear(16, fp8=True),
-        k_norm=SimpleNamespace(weight=torch.ones(8), bias=torch.zeros(8), eps=1e-6),
-        k_cache=SimpleNamespace(
-            prefix="idx0", kv_cache=torch.empty(0), uses_shuffled_layout=False
-        ),
-        indexer_op=SimpleNamespace(topk_backend="auto", logits_dtype=torch.float32),
-    )
-
-    v_up_calls: list[dict[str, object]] = []
-
-    def _fake_v_up_proj_combine(
-        attn_out, lse, w_uv, out, seq_lens=None, query_start_loc=None, out_fp8=None
-    ):
-        v_up_calls.append({"out": out, "out_fp8": out_fp8})
-        return None
-
-    attn.dcp_manager = SimpleNamespace(
-        group=SimpleNamespace(rank_in_group=0),
-        v_first_int8_rs=SimpleNamespace(max_tokens=16),
-        v_up_proj_combine=_fake_v_up_proj_combine,
-        query_gather=lambda q: q,
-    )
-    attn._vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=2, cp_kv_cache_interleave_size=1
-        )
-    )
-    attn.impl = SimpleNamespace(
-        dcp_world_size=2,
-        pcp_world_size=1,
-        prepare_for_batch=lambda _m: None,
-        record_logical_topk_ready=lambda: None,
-        forward_mqa=lambda q, kv, m, layer: (
-            torch.ones((q.shape[0], 4, 8), dtype=torch.bfloat16),
-            torch.zeros((q.shape[0], 4), dtype=torch.float32),
-        ),
-    )
-    attn._use_sparse_mha = lambda _m: False  # type: ignore[method-assign]
-
-    norm_rope_kwargs: list[dict[str, object]] = []
-
-    def _fake_norm_rope(*args, **kwargs):
-        norm_rope_kwargs.append(kwargs)
-        return None if not kwargs.get("write_q_c_out", True) else args[1]
-
-    def _fake_fused_q(pos, q_pe, *a, q_pe_out=None, **k):
-        return (
-            torch.zeros((pos.shape[0], 2, 8), dtype=torch.float8_e4m3fn),
-            torch.ones((pos.shape[0], 2), dtype=torch.float32),
-            q_pe_out,
-        )
-
-    @contextmanager
-    def _noop_slot(*_a, **_k):
-        yield
-
-    meta = SimpleNamespace(num_actual_tokens=4, shardq=None, dcp_prefill_gather=None)
-    fwd_ctx = SimpleNamespace(
-        slot_mapping={}, attn_metadata={"layer0": meta}, cudagraph_runtime_mode=None
-    )
-    monkeypatch.setattr(v32_attn_mod, "get_forward_context", lambda: fwd_ctx)
-    monkeypatch.setattr(
-        v32_attn_mod,
-        "get_attention_context",
-        lambda _n: (meta, attn, torch.empty(0), None),
-    )
-    monkeypatch.setattr(v32_attn_mod, "fused_norm_rope", _fake_norm_rope)
-    monkeypatch.setattr(v32_attn_mod, "fused_q", _fake_fused_q)
-    monkeypatch.setattr(v32_attn_mod, "sparse_attn_indexer", lambda *a, **k: None)
-    monkeypatch.setattr(v32_attn_mod, "dbo_handoff_slot", _noop_slot)
-    monkeypatch.setattr(
-        v32_attn_mod, "can_pdl_fp8_token_quant", lambda consumer, dim: True
-    )
-    monkeypatch.setattr(
-        v32_attn_mod.current_platform, "has_device_capability", lambda cap: True
-    )
-    # Bypass CUDA check on CPU test tensors for q_c_can_fp8.
-    orig_is_cuda = torch.Tensor.is_cuda
-
-    # Exercise Site (a), (c), and (d) directly by testing _use_fused_dcp_o_proj_fp8
-    # and the shared QuantizedActivation plumbing with CUDA-capability mocked.
-    assert attn._use_fused_dcp_o_proj_fp8(4, torch.bfloat16)
-    assert not attn._use_fused_dcp_o_proj_fp8(32, torch.bfloat16)
-    # MXFP8 W_UV_dcp_mxfp8 must also enable Site (c) when W_UV_dcp is None.
-    orig_w_uv_dcp = attn.W_UV_dcp
-    attn.W_UV_dcp = None
-    attn.W_UV_dcp_mxfp8 = None
-    assert not attn._use_fused_dcp_o_proj_fp8(4, torch.bfloat16)
-    attn.W_UV_dcp_mxfp8 = object()  # type: ignore[assignment]
-    assert attn._use_fused_dcp_o_proj_fp8(4, torch.bfloat16)
-    attn.W_UV_dcp_mxfp8 = None
-    attn.W_UV_dcp = orig_w_uv_dcp
-
-    x = torch.randn(4, 16, dtype=torch.bfloat16)
-    qa = _make_qa(x)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-    try:
-        out = attn.forward(torch.arange(4), x, hidden_states_quant=qa)
-    finally:
-        monkeypatch.setattr(torch.Tensor, "is_cuda", orig_is_cuda)
-
-    assert out.shape == (4, 16)
-    assert attn.indexer is not None
-    # Site (a): fused_qkv_a_proj consumed qa, wk_weights_proj consumed BF16 x.
-    assert attn.fused_qkv_a_proj.seen[-1] is qa
-    assert attn.indexer.wk_weights_proj.seen[-1] is x
-    # Site (d): fused_norm_rope skipped BF16 q_c write; q_b_proj and wq_b shared 1 qa.
-    assert norm_rope_kwargs[-1]["write_q_c_out"] is False
-    assert isinstance(attn.q_b_proj.seen[-1], QuantizedActivation)
-    assert attn.q_b_proj.seen[-1] is attn.indexer.wq_b.seen[-1]
-    # Site (c): v_up_proj_combine received out=None + out_fp8; o_proj received qa.
-    assert v_up_calls[-1]["out"] is None
-    assert v_up_calls[-1]["out_fp8"] is not None
-    assert isinstance(attn.o_proj.seen[-1], QuantizedActivation)
-
-
-@pytest.mark.parametrize("has_indexer", [False, True])
-def test_attention_sp_pack_widths_and_dispatch(monkeypatch, has_indexer: bool):
-    """DeepseekV32Attention advertises packed uint8 widths and routes SP pack."""
-    from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (
-        all_gather_widths,
-    )
-
-    attn = object.__new__(v32_attn_mod.DeepseekV32Attention)
-    torch.nn.Module.__init__(attn)
-    attn.layer_name = "layer3"
-    attn._tp_size = 8
-    attn._is_mtp_layer = False
-    attn.sequence_parallel_moe = True
-    monkeypatch.setattr(attn, "supports_dense_mha_prefill", False)
-    attn.q_lora_rank = 2048
-    attn.kv_lora_rank = 512
-    attn.qk_nope_head_dim = 192
-    attn.qk_rope_head_dim = 64
-    attn.qk_head_dim = 256
-    attn.v_head_dim = 256
-    attn.num_local_heads = 8
-    attn.dcp_q_replicate = True
-    attn.skip_topk = False
-    attn.use_pcp = False
-    attn.hisparse_cache = None
-    attn._fuse_mla_cache_write = False
-    attn.kv_cache_dtype = "nvfp4_ds_mla"
-    attn.attn_backend = SimpleNamespace(get_name=lambda: "FLASHINFER_MLA_SPARSE_SM120")
-    attn.q_a_layernorm = RMSNorm(2048)
-    attn.kv_a_layernorm = RMSNorm(512)
-    attn.q_b_proj = _DummyLinear(2048, fp8=True)
-    attn.rotary_emb = SimpleNamespace(cos_sin_cache=torch.ones((16, 64)))
-    attn.indexer = (
-        SimpleNamespace(head_dim=128, n_head=32, wq_b=_DummyLinear(4096, fp8=True))
-        if has_indexer
-        else None
-    )
-
-    monkeypatch.setattr(v32_attn_mod, "HAS_TRITON", True)
-    monkeypatch.setattr(v32_attn_mod.current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        v32_attn_mod.current_platform, "has_device_capability", lambda cap: True
-    )
-    monkeypatch.setattr(
-        v32_attn_mod, "can_pdl_fp8_token_quant", lambda consumer, dim: True
-    )
-    monkeypatch.setattr(v32_attn_mod.envs, "VLLM_BATCH_INVARIANT", False)
-
-    expected_bytes = 2800 if has_indexer else 2480
-    assert attn.tp_all_gather_widths == ((expected_bytes, torch.uint8),)
-    assert all_gather_widths([attn], torch.bfloat16) == {expected_bytes // 2}
-
-    # MTP layer advertises both non-indexer and indexer packed widths.
-    if has_indexer:
-        attn._is_mtp_layer = True
-        assert attn.tp_all_gather_widths == (
-            (2480, torch.uint8),
-            (2800, torch.uint8),
-        )
-        assert all_gather_widths([attn], torch.bfloat16) == {1240, 1400}
