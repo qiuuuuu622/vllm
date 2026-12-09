@@ -1043,14 +1043,14 @@ def test_flashinfer_rdma_dbo_dispatch_out_prealloc_and_layer_reuse(
         (
             "fp8",
             False,
-            ((2, 32, 4096), (2, 32, 0), (2,), (2, 32), (2, 8)),
-            (torch.bfloat16, torch.uint8, torch.int32, torch.int32, torch.int64),
+            ((2, 32, 4096), (2, 32, 32), (2,), (2, 32), (2, 8)),
+            (torch.uint8, torch.float32, torch.int32, torch.int32, torch.int64),
         ),
         (
             "nvfp4",
             False,
-            ((2, 32, 4096), (2, 32, 0), (2,), (2, 32), (2, 8)),
-            (torch.bfloat16, torch.uint8, torch.int32, torch.int32, torch.int64),
+            ((2, 32, 2048), (2, 32, 256), (2,), (2, 32), (2, 8)),
+            (torch.uint8, torch.uint8, torch.int32, torch.int32, torch.int64),
         ),
     ],
 )

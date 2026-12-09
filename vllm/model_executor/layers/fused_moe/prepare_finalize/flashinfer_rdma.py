@@ -1708,7 +1708,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dispatch_out = (
                 self._get_wave_dispatch_out(
                     buf,
-                    local_experts=buf.num_experts // buf.num_ranks,
+                    local_experts=num_experts
+                    // getattr(buf, "num_ranks", self.num_dispatchers_),
                     hidden_size=hidden_size,
                     output_dtype="wire",
                     device=a1.device,
@@ -1747,7 +1748,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dispatch_out = (
                 self._get_wave_dispatch_out(
                     buf,
-                    local_experts=buf.num_experts // buf.num_ranks,
+                    local_experts=num_experts
+                    // getattr(buf, "num_ranks", self.num_dispatchers_),
                     hidden_size=hidden_size,
                     output_dtype="wire",
                     device=a1.device,
