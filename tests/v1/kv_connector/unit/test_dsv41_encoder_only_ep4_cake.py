@@ -584,6 +584,11 @@ def test_cake_encoder_only_nixl_hash_tp1_roundtrip_and_unused_weights() -> None:
     worker._dcp_replicated_groups = set()
     worker._TRANSFER_MODE = "pull"
     worker._decoupled_ssm_num_blocks = None
+    worker.use_host_buffer = False
+    worker.kv_cache_layout = "BLHNC"
+    worker._layer_specs = {}
+    worker.backend_name = "FLASHINFER_MLA"
+    worker.dst_num_blocks = {"p-ep4-tp1": 128}
     worker._groups_match = lambda _eid: True  # type: ignore[method-assign]
     worker.transfer_topo = cast(
         Any,
@@ -603,6 +608,14 @@ def test_cake_encoder_only_nixl_hash_tp1_roundtrip_and_unused_weights() -> None:
             block_size=64,
             physical_blocks_per_group=[1],
             ssm_num_blocks=None,
+            kv_cache_layout="BLHNC",
+            attn_backend_name="FLASHINFER_MLA",
+            num_blocks=128,
+            kv_caches_base_addr=[0],
+            region_num_blocks=None,
+            block_strides=[45_056],
+            region_group_ids=None,
+            region_mem_types=None,
         ),
     )
     validate_remote_agent_handshake(
