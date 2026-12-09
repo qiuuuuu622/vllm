@@ -1986,8 +1986,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_mult = config.hc_mult
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
-        self.encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
-        self.exact_yoco_prefill = vllm_config.is_dsv41_exact_yoco_prefill
+        self.encoder_only_prefill = bool(
+            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False)
+        )
+        self.exact_yoco_prefill = bool(
+            getattr(vllm_config, "is_dsv41_exact_yoco_prefill", False)
+        )
         self.encoder_only_boundary_layer: int | None = None
         if self.encoder_only_prefill:
             self.encoder_only_boundary_layer = dsv41_encoder_only_boundary_layer(config)

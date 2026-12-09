@@ -178,7 +178,7 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
                     ]
                 },
             },
-            "MooncakeStoreConnector only",
+            "MooncakeStoreConnector or SimpleCPUOffloadConnector only",
         ),
         ({"role": "kv_both"}, "dedicated kv_producer or kv_consumer"),
         ({"architecture": "LlamaForCausalLM"}, "DeepseekV41ForCausalLM only"),

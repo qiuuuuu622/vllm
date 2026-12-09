@@ -966,9 +966,7 @@ def test_exact_yoco_and_boundary_heterogeneous_nixl_compat_and_shards():
             worker, _meta(f"e_{l_tp}_{r_tp}", l_tp, r_tp), remote_tp_size=r_tp
         )
     with pytest.raises(NotImplementedError, match="divisible local and remote TP"):
-        validate_remote_agent_handshake(
-            worker, _meta("bad_tp", 6, 4), remote_tp_size=4
-        )
+        validate_remote_agent_handshake(worker, _meta("bad_tp", 6, 4), remote_tp_size=4)
     with pytest.raises(NotImplementedError, match="requires DCP=1"):
         validate_remote_agent_handshake(
             worker, _meta("bad_dcp", 1, 4, dcp=2), remote_tp_size=4, remote_dcp_size=2
@@ -1529,13 +1527,12 @@ def test_global_cache_writer_and_boundary_cache_pcp_gather(monkeypatch):
     writer.rotary_emb = "rope"  # type: ignore[assignment]
     writer.indexer_rotary_emb = "idx_rope"  # type: ignore[assignment]
     writer._compressor_kv_score = lambda h: h  # type: ignore[method-assign]
+
     class _FakeCompressor:
         def __call__(self, kv_score: torch.Tensor, _pos: torch.Tensor) -> torch.Tensor:
             return kv_score * 2
 
-        def insert_cache(
-            self, lat: torch.Tensor, pos: torch.Tensor, _r: Any
-        ) -> None:
+        def insert_cache(self, lat: torch.Tensor, pos: torch.Tensor, _r: Any) -> None:
             recorded["comp"] = (lat, pos)
 
     writer.compressor = _FakeCompressor()  # type: ignore[assignment]
@@ -1798,3 +1795,323 @@ def test_load_dspark_model_skips_omitted_lm_head_on_exact_yoco_prefill(monkeypat
     )
     assert out is fake_draft
     assert share_called == []
+
+
+# ---------------------------------------------------------------------------
+# 6. SimpleCPUOffloadConnector Compatibility & Pre-Capture b12x Warmup
+# ---------------------------------------------------------------------------
+
+
+def test_exact_yoco_multi_connector_simple_cpu_offload_validation_and_propagation():
+    for nixl_role, dspark_ctx_only in (("kv_producer", True), ("kv_consumer", False)):
+        cfg = _exact_yoco_config(
+            connector="MultiConnector",
+            role="kv_both",
+            extra_config={
+                "connectors": [
+                    {"kv_connector": "NixlConnector", "kv_role": nixl_role},
+                    {
+                        "kv_connector": "SimpleCPUOffloadConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 30},
+                    },
+                ]
+            },
+            tp=4 if nixl_role == "kv_producer" else 1,
+            dp=1 if nixl_role == "kv_producer" else 8,
+            speculative_config=_dspark_spec(prefill_context_kv_only=dspark_ctx_only),
+        )
+        VllmConfig._verify_dsv41_exact_yoco_handoff(cfg)
+
+    # SimpleCPUOffloadConnector MUST use kv_role='kv_both' so unordered H2D
+    # loads keep defer_block_free active.
+    for bad_role in ("kv_producer", "kv_consumer"):
+        bad_cfg = _exact_yoco_config(
+            connector="MultiConnector",
+            role="kv_both",
+            extra_config={
+                "connectors": [
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                    {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": bad_role},
+                ]
+            },
+        )
+        with pytest.raises(
+            ValueError, match="SimpleCPUOffloadConnector to use kv_role='kv_both'"
+        ):
+            VllmConfig._verify_dsv41_exact_yoco_handoff(bad_cfg)
+
+    # Unsupported aux connectors remain rejected.
+    unsupported_cfg = _exact_yoco_config(
+        connector="MultiConnector",
+        role="kv_both",
+        extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "SharedStorageConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="SimpleCPUOffloadConnector only"):
+        VllmConfig._verify_dsv41_exact_yoco_handoff(unsupported_cfg)
+
+    # MultiConnector propagates dsv41_exact_yoco_handoff to NixlConnector ONLY.
+    mc_cfg = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            dsv41_exact_yoco_handoff=True,
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                    {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"},
+                ]
+            },
+        )
+    )
+    children = MultiConnector._get_connector_classes_and_configs(
+        cast(VllmConfig, mc_cfg)
+    )
+    assert len(children) == 2
+    assert children[0][1].kv_transfer_config.kv_connector == "NixlConnector"
+    assert children[0][1].kv_transfer_config.dsv41_exact_yoco_handoff is True
+    assert children[1][1].kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector"
+    assert children[1][1].kv_transfer_config.dsv41_exact_yoco_handoff is False
+
+
+def test_exact_yoco_simple_cpu_offload_kv_cache_group_isolation():
+    """SimpleCPUOffloadConnector built on the full 40L exact-YOCO KVCacheConfig
+    caches only prefix-cacheable Global Main-KV/Indexer-K groups and never
+    touches SWA, compressor rings, or DSpark draft SWA groups."""
+    from vllm.distributed.kv_transfer.kv_connector.v1 import (
+        simple_cpu_offload_connector as cpu_offload_mod,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    SimpleCPUOffloadConnector = cpu_offload_mod.SimpleCPUOffloadConnector
+
+    planning_cfg = _make_planning_vllm_config(
+        is_producer=True, exact_yoco_handoff=True, tp_size=4, with_dspark=True
+    )
+    layer_configs = _build_dsv41_exact_yoco_layer_configs(
+        exact_yoco_handoff=True, kv_format="nvfp4_fp8idx", with_dspark=True
+    )
+    global_groups = get_global_kv_cache_groups(planning_cfg, [layer_configs])
+    kv_cache_config = get_kv_cache_configs(
+        planning_cfg, [layer_configs], [4 * (1 << 30)], global_groups
+    )[0]
+
+    # Exact-YOCO KVCacheConfig contains Global (group 0, 8 layers: L2/8/14/20
+    # Main-KV + Indexer-K, prefix_cacheable=True) plus non-prefix-cacheable
+    # target_swa, compressor rings, and draft_swa groups.
+    prefix_cacheable_ids = tuple(
+        gid
+        for gid, grp in enumerate(kv_cache_config.kv_cache_groups)
+        if grp.prefix_cacheable
+    )
+    non_prefix_ids = tuple(
+        gid
+        for gid, grp in enumerate(kv_cache_config.kv_cache_groups)
+        if not grp.prefix_cacheable
+    )
+    assert prefix_cacheable_ids == (0,)
+    assert len(kv_cache_config.kv_cache_groups[0].layer_names) == 8
+    assert len(non_prefix_ids) >= 7
+    assert kv_cache_config.prefix_cacheable_group_ids == prefix_cacheable_ids
+
+    connector_vllm_cfg = cast(
+        VllmConfig,
+        SimpleNamespace(
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="SimpleCPUOffloadConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"cpu_bytes_to_use": 256 << 20},
+            ),
+            kv_events_config=None,
+            cache_config=CacheConfig(
+                block_size=64,
+                enable_prefix_caching=True,
+                swa_bounded_replay=True,
+            ),
+            parallel_config=ParallelConfig(),
+            model_config=SimpleNamespace(max_model_len=8192),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=8192,
+                max_num_seqs=32,
+            ),
+            num_hash_lookahead_tokens=0,
+            max_in_flight_tokens=8192,
+        ),
+    )
+    connector = SimpleCPUOffloadConnector(
+        connector_vllm_cfg, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    assert isinstance(connector, SupportsHMA)
+    assert connector.scheduler_manager is not None
+    # Scheduler tracks only prefix-cacheable Global KV groups.
+    assert set(connector.scheduler_manager.prefix_cacheable_group_ids) == set(
+        prefix_cacheable_ids
+    )
+    assert set(connector.scheduler_manager.prefix_cacheable_group_ids).isdisjoint(
+        non_prefix_ids
+    )
+    # get_loaded_kv_cache_group_ids returns only Global KV (not SWA), so a CPU
+    # hit leaves window_loaded=False and cleanly triggers SWA replay fallback.
+    dummy_req = cast(Request, SimpleNamespace(request_id="req-cpu-offload"))
+    loaded_ids = set(connector.get_loaded_kv_cache_group_ids(dummy_req))
+    assert loaded_ids == set(prefix_cacheable_ids)
+    assert loaded_ids.isdisjoint(non_prefix_ids)
+
+
+def test_cudagraph_capture_warmup_prevents_indexer_short_circuit(monkeypatch):
+    """During pre-capture eager warmup, DeepseekV4Indexer must NOT take the
+    short-context bypass so forward_q (wq_b / b12x blockscaled GEMM) prepares
+    every shape before CUDA graph capture."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.forward_context import (
+        cudagraph_capture_warmup,
+        in_cudagraph_capture_warmup,
+        in_piecewise_cudagraph_capture_warmup,
+        override_forward_context,
+    )
+    from vllm.models.deepseek_v41 import attention as attn_mod
+
+    assert not in_cudagraph_capture_warmup()
+    assert not in_piecewise_cudagraph_capture_warmup()
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        assert in_cudagraph_capture_warmup()
+        assert not in_piecewise_cudagraph_capture_warmup()
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        cudagraph_capture_warmup(CUDAGraphMode.PIECEWISE),
+    ):
+        assert in_cudagraph_capture_warmup()
+        assert in_piecewise_cudagraph_capture_warmup()
+        raise RuntimeError("boom")
+    assert not in_cudagraph_capture_warmup()
+    assert not in_piecewise_cudagraph_capture_warmup()
+
+    indexer = object.__new__(attn_mod.DeepseekV4Indexer)
+    nn.Module.__init__(indexer)
+    indexer.compress_ratio = 2
+    indexer.topk_tokens = 2048
+    indexer.owns_k = False
+    indexer.k_cache = SimpleNamespace(prefix="idx_k")
+    indexer.topk_indices_buffer = torch.zeros((4, 2048), dtype=torch.int32)
+
+    q_calls: list[int] = []
+    indexer.forward_q = lambda qr, *_a, **_kw: (
+        q_calls.append(qr.shape[0]) or (qr, None, None)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    short_meta = SimpleNamespace(
+        max_seq_len=128, num_decode_tokens=0, num_prefill_tokens=0
+    )
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"idx_k": short_meta},
+        slot_mapping={},
+    )
+    qr = torch.zeros((8, 64))
+    latent = torch.zeros((8, 64))
+    weights = torch.zeros((8, 32))
+    positions = torch.arange(8)
+
+    with override_forward_context(ctx):
+        # Normal eager short-context bypasses forward_q.
+        out = indexer.forward(qr, latent, weights, positions, nn.Identity())
+        assert out == (None, None, None)
+        assert q_calls == []
+
+        # PIECEWISE and FULL capture warmups both execute forward_q.
+        with cudagraph_capture_warmup(CUDAGraphMode.PIECEWISE):
+            out_pw = indexer.forward(qr, latent, weights, positions, nn.Identity())
+            assert out_pw[0] is qr
+        with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+            out_full = indexer.forward(qr, latent, weights, positions, nn.Identity())
+            assert out_full[0] is qr
+    assert q_calls == [8, 8]
+
+
+def test_decoder_replay_layers_warms_write_batch_kv_during_piecewise_warmup():
+    """Outer PIECEWISE capture warmup runs write_batch_kv eagerly when the
+    graph size will break out to the replay batch (`num_tokens >= trim_threshold`)."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.forward_context import (
+        BatchDescriptor,
+        cudagraph_capture_warmup,
+        override_forward_context,
+    )
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+
+    events: list[tuple[str, int]] = []
+
+    def _run_layers(hidden, positions, *rest):
+        events.append(("run_layers", positions.shape[0]))
+        return (hidden,)
+
+    def _write_batch_kv(hidden, positions, *rest):
+        events.append(("write_batch_kv", positions.shape[0]))
+
+    layers = DecoderReplayLayers(128, _run_layers, _write_batch_kv, set(), "swa")
+    layers.trim_threshold = 128
+
+    def _invoke(num_tokens: int) -> None:
+        hidden = torch.zeros((num_tokens, 8))
+        positions = torch.arange(num_tokens)
+        ctx = ForwardContext(
+            no_compile_layers={},
+            attn_metadata={},
+            slot_mapping={},
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+        )
+        with override_forward_context(ctx):
+            layers(hidden, positions)
+
+    # Normal eager: no write_batch_kv when replay_batch is None.
+    _invoke(256)
+    assert events == [("run_layers", 256)]
+
+    # FULL warmup: FULL graphs do not trim; skip write_batch_kv.
+    events.clear()
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        _invoke(256)
+    assert events == [("run_layers", 256)]
+
+    # PIECEWISE warmup below trim_threshold: graph does not trim; skip write_batch_kv.
+    events.clear()
+    with cudagraph_capture_warmup(CUDAGraphMode.PIECEWISE):
+        _invoke(64)
+    assert events == [("run_layers", 64)]
+
+    # PIECEWISE warmup at/above trim_threshold: warms write_batch_kv before run_layers.
+    events.clear()
+    with cudagraph_capture_warmup(CUDAGraphMode.PIECEWISE):
+        _invoke(256)
+    assert events == [("write_batch_kv", 256), ("run_layers", 256)]
+
+
+def test_model_state_release_inner_cudagraphs_releases_replay_cudagraphs():
+    """DeepseekV41ModelState.release_inner_cudagraphs must release replay graphs
+    so profiling teardown clears DecoderReplayCudaGraphManager._warmed_sizes."""
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+
+    released: list[str] = []
+
+    def _fake_cg(name: str) -> SimpleNamespace:
+        return SimpleNamespace(release_graphs=lambda: released.append(name))
+
+    state = object.__new__(DeepseekV41ModelState)
+    state.replay_cudagraphs = [_fake_cg("replay_0"), _fake_cg("replay_1")]
+    state.boundary_encoder_cudagraphs = [_fake_cg("enc_0")]
+    state.boundary_decoder_cudagraphs = [_fake_cg("dec_0")]
+    state._encoder_prefix_attn_groups = [[]]
+    state._boundary_decoder_attn_groups = [[]]
+
+    state.release_inner_cudagraphs()
+
+    assert released == ["replay_0", "replay_1", "enc_0", "dec_0"]
+    assert state._encoder_prefix_attn_groups is None
+    assert state._boundary_decoder_attn_groups is None

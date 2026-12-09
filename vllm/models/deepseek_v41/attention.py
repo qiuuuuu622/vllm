@@ -64,7 +64,7 @@ from vllm.distributed.parallel_state import (
     GroupCoordinator,
     get_token_parallel_group,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_cudagraph_capture_warmup
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
     low_batch_bf16_gemm,
@@ -2335,6 +2335,7 @@ class DeepseekV4Indexer(nn.Module):
             if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
+                and not in_cudagraph_capture_warmup()
             ):
                 # candidates num smaller than topk, every candidate is selected
                 # but we still need to build k cache

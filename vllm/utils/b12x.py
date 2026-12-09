@@ -156,7 +156,14 @@ def b12x_plan_capacity(vllm_config: "VllmConfig") -> tuple[int, tuple[int, ...]]
     capture. On GB10 that crashed NVFP4 W4A16 Nemotron-3.5-Bolt; it does not
     reproduce with b12x alone yet, so there is no upstream issue to link."""
     scheduler = vllm_config.scheduler_config
-    capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
+    capture_sizes = list(vllm_config.compilation_config.cudagraph_capture_sizes or ())
+    replay_sizes = getattr(
+        vllm_config.compilation_config,
+        "decoder_replay_cudagraph_capture_sizes",
+        None,
+    )
+    if replay_sizes:
+        capture_sizes.extend(replay_sizes)
     capacity = max(
         scheduler.max_num_batched_tokens,
         scheduler.max_num_scheduled_tokens or 0,

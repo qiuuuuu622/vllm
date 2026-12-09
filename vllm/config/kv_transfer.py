@@ -185,7 +185,8 @@ class KVTransferConfig:
 
     dsv41_encoder_only_prefill: bool = False
     """DeepSeek-V4.1 encoder-only P/D handoff on NixlConnector (or
-    MultiConnector pairing NixlConnector with MooncakeStoreConnector).
+    MultiConnector pairing NixlConnector with MooncakeStoreConnector or
+    SimpleCPUOffloadConnector).
 
     Both P and D instances must enable this option. The producer omits
     decoder-only replay weights past L20's global-cache producer and completes
@@ -196,7 +197,8 @@ class KVTransferConfig:
 
     dsv41_exact_yoco_handoff: bool = False
     """DeepSeek-V4.1 YOCO exact trailing-128 SWA P/D handoff on NixlConnector
-    (or MultiConnector pairing NixlConnector with MooncakeStoreConnector).
+    (or MultiConnector pairing NixlConnector with MooncakeStoreConnector or
+    SimpleCPUOffloadConnector).
 
     Both P and D instances must enable this option (mutually exclusive with
     `dsv41_encoder_only_prefill`). The producer runs L0..19 on all prompt

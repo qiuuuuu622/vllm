@@ -3367,9 +3367,7 @@ class VllmConfig:
             )
         mm_config.mm_encoder_only = True
 
-    def _verify_dsv41_handoff_common(
-        self, mode_name: str
-    ) -> tuple[str, int]:
+    def _verify_dsv41_handoff_common(self, mode_name: str) -> tuple[str, int]:
         """Validate connector, architecture, and base topology shared by
         DeepSeek-V4.1 cache-only P/D handoff modes.
 
@@ -3380,7 +3378,10 @@ class VllmConfig:
         assert kv_config is not None
 
         nixl_connectors = ("NixlConnector", "NixlPullConnector")
-        supported_aux_connectors = ("MooncakeStoreConnector",)
+        supported_aux_connectors = (
+            "MooncakeStoreConnector",
+            "SimpleCPUOffloadConnector",
+        )
         if kv_config.kv_connector in nixl_connectors:
             nixl_role = kv_config.kv_role
         elif kv_config.kv_connector == "MultiConnector":
@@ -3400,13 +3401,24 @@ class VllmConfig:
             ):
                 raise ValueError(
                     f"{mode_name} MultiConnector currently supports "
-                    "one NixlConnector paired with MooncakeStoreConnector only."
+                    "one NixlConnector paired with MooncakeStoreConnector or "
+                    "SimpleCPUOffloadConnector only."
+                )
+            if any(
+                child.get("kv_connector") == "SimpleCPUOffloadConnector"
+                and child.get("kv_role") != "kv_both"
+                for child in children
+            ):
+                raise ValueError(
+                    f"{mode_name} requires SimpleCPUOffloadConnector "
+                    "to use kv_role='kv_both'."
                 )
             nixl_role = nixl_children[0].get("kv_role")
         else:
             raise ValueError(
                 f"{mode_name} currently supports NixlConnector "
-                "or MultiConnector[NixlConnector + MooncakeStoreConnector] only."
+                "or MultiConnector[NixlConnector + "
+                "MooncakeStoreConnector|SimpleCPUOffloadConnector] only."
             )
 
         if nixl_role not in ("kv_producer", "kv_consumer"):
@@ -3444,8 +3456,7 @@ class VllmConfig:
         target_window = getattr(model_config.hf_text_config, "sliding_window", None)
         if target_window != 128:
             raise ValueError(
-                f"{mode_name} currently requires the validated "
-                "128-token target window."
+                f"{mode_name} currently requires the validated 128-token target window."
             )
         dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
         return nixl_role, target_window

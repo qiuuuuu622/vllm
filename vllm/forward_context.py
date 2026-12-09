@@ -223,6 +223,30 @@ def in_piecewise_cudagraph() -> bool:
     )
 
 
+_cudagraph_capture_warmup_modes: list[CUDAGraphMode] = []
+
+
+def in_cudagraph_capture_warmup() -> bool:
+    """Whether the current eager forward is warming kernels before CUDA graph
+    capture."""
+    return bool(_cudagraph_capture_warmup_modes)
+
+
+def in_piecewise_cudagraph_capture_warmup() -> bool:
+    """Whether the current eager forward is warming a piecewise CUDA graph."""
+    return CUDAGraphMode.PIECEWISE in _cudagraph_capture_warmup_modes
+
+
+@contextmanager
+def cudagraph_capture_warmup(cg_mode: CUDAGraphMode):
+    """Mark an eager pre-capture warmup pass for `cg_mode`."""
+    _cudagraph_capture_warmup_modes.append(cg_mode)
+    try:
+        yield
+    finally:
+        _cudagraph_capture_warmup_modes.pop()
+
+
 def create_forward_context(
     attn_metadata: Any,
     vllm_config: VllmConfig,

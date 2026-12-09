@@ -2524,9 +2524,11 @@ class DeepseekV41ModelState(DefaultModelState):
         return tuple(sorted(sizes))
 
     def release_inner_cudagraphs(self) -> None:
-        for enc_cg in self.boundary_encoder_cudagraphs:
+        for replay_cg in getattr(self, "replay_cudagraphs", ()):
+            replay_cg.release_graphs()
+        for enc_cg in getattr(self, "boundary_encoder_cudagraphs", ()):
             enc_cg.release_graphs()
-        for dec_cg in self.boundary_decoder_cudagraphs:
+        for dec_cg in getattr(self, "boundary_decoder_cudagraphs", ()):
             dec_cg.release_graphs()
         self._encoder_prefix_attn_groups = None
         self._boundary_decoder_attn_groups = None
