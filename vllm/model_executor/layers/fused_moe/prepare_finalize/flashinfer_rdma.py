@@ -1528,7 +1528,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_end=half_local,
         )
 
-        if prefetching_w0:
+        if prefetching_w0 and l2_prefetcher is not None:
             l2_prefetcher.join()
 
         # 4. Launch Wave 0 combine on comm_stream_0 (send + recv overlaps with
