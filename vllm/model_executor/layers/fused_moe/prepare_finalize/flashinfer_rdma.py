@@ -32,6 +32,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.ubatching import (
+    _is_current_stream_capturing,
     dbo_current_ubatch_id,
     dbo_enabled,
     dbo_green_ctx_streams,
@@ -787,7 +788,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             or not isinstance(device, torch.device)
         ):
             return
-        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        if device.type == "cuda" and _is_current_stream_capturing():
             return
         local_experts = num_experts // num_ranks
         cap = num_ranks * self._resolve_buf_capacity(buf0)
@@ -827,7 +828,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or not isinstance(buf_device, torch.device)
             ):
                 continue
-            if buf_device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            if buf_device.type == "cuda" and _is_current_stream_capturing():
                 continue
             precision = getattr(buf, "dispatch_dtype", None)
             if precision == "raw":
@@ -1094,9 +1095,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             torch.empty(shape, dtype=dt, device=target_device)
             for shape, dt in zip(shapes, dtypes, strict=True)
         )
-        if not (
-            target_device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-        ):
+        if not (target_device.type == "cuda" and _is_current_stream_capturing()):
             cache[key] = outputs
         return outputs
 
@@ -1651,7 +1650,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         defer_input_quant: bool,
         do_async: bool,
     ) -> tuple[Callable | None, mk.ReceiverType]:
-        if self._expert_pipeline:
+        if getattr(self, "_expert_pipeline", False):
             raise RuntimeError(
                 "FlashInferRdmaPrepareAndFinalize(expert_pipeline=True) owns "
                 "E/2 wave buffers and must execute via run_expert_pipeline(), "
@@ -1679,7 +1678,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use_comm_stream = (
             do_async
             and dbo_enabled()
-            and not torch.cuda.is_current_stream_capturing()
+            and not _is_current_stream_capturing()
             and dbo_green_ctx_streams() is not None
         )
         do_recv_hook = (dbo_enabled() or do_async) and not use_comm_stream
@@ -1864,7 +1863,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
         do_async: bool,
     ) -> tuple[Callable | None, Callable]:
-        if self._expert_pipeline:
+        if getattr(self, "_expert_pipeline", False):
             raise RuntimeError(
                 "FlashInferRdmaPrepareAndFinalize(expert_pipeline=True) owns "
                 "E/2 wave buffers and must execute via run_expert_pipeline(), "
@@ -1881,7 +1880,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         use_comm_stream = (
             do_async
             and dbo_enabled()
-            and not torch.cuda.is_current_stream_capturing()
+            and not _is_current_stream_capturing()
             and dbo_green_ctx_streams() is not None
         )
         do_recv_hook = (dbo_enabled() or do_async) and not use_comm_stream
