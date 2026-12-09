@@ -164,12 +164,17 @@ def test_dp_step_with_batch_queue_preserves_async_overlap_and_idle_settle() -> N
     assert len(core.batch_queue) == 1
 
     call_order: list[str] = []
-    core.scheduler.schedule.side_effect = lambda *_a, **_kw: (
-        call_order.append("schedule") or step1_out
-    )
-    core.scheduler.update_from_output.side_effect = lambda *_a, **_kw: (
-        call_order.append("update") or {}
-    )
+
+    def _rec_schedule(*_a, **_kw):
+        call_order.append("schedule")
+        return step1_out
+
+    def _rec_update(*_a, **_kw):
+        call_order.append("update")
+        return {}
+
+    core.scheduler.schedule.side_effect = _rec_schedule
+    core.scheduler.update_from_output.side_effect = _rec_update
     EngineCore.step_with_batch_queue(core)
     assert call_order == ["schedule", "update"]
     assert len(core.batch_queue) == 1
