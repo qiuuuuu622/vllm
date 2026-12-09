@@ -658,6 +658,19 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        """Read-only probe of additional cached tokens beyond
+        `num_computed_tokens` available from this connector.
+
+        Must be strictly side-effect free: no block pinning, LRU mutation,
+        pending state updates, or network/async I/O.
+        """
+        return 0
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

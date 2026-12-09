@@ -325,6 +325,21 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             self.scheduler_manager.bind_gpu_block_pool(gpu_block_pool)
 
+    def set_encoder_only_prefill(self, enabled: bool) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.set_encoder_only_prefill(enabled)
+
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.peek_num_cached_tokens(
+                request, num_computed_tokens
+            )
+        return 0
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",

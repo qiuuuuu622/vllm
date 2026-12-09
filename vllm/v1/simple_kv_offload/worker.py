@@ -367,8 +367,9 @@ class SimpleCPUOffloadWorker:
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
         self._connector_metadata = metadata
         self._load_event_to_reqs = metadata.load_event_to_reqs
-        if metadata.load_event >= 0:
-            self._pending_load_event_indices.add(metadata.load_event)
+        for spec in metadata.loads:
+            if spec.load_event >= 0:
+                self._pending_load_event_indices.add(spec.load_event)
         if metadata.store_event >= 0:
             self._pending_store_event_indices.add(metadata.store_event)
 
@@ -381,27 +382,29 @@ class SimpleCPUOffloadWorker:
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
         # issued in wait_for_save().
         metadata = self._connector_metadata
-        if metadata is not None and (
-            metadata.load_cpu_blocks or metadata.load_ssm_cpu_blocks
-        ):
-            backend = self._backend
-            assert backend is not None
+        if metadata is None or not metadata.loads:
+            return
+        backend = self._backend
+        assert backend is not None
+        for spec in metadata.loads:
+            if not spec.cpu_blocks and not spec.ssm_cpu_blocks:
+                continue
             if isinstance(backend, DmaCopyBackend):
                 backend.launch_copy(
-                    metadata.load_cpu_blocks,
-                    metadata.load_gpu_blocks,
+                    spec.cpu_blocks,
+                    spec.gpu_blocks,
                     is_store=False,
-                    event_idx=metadata.load_event,
+                    event_idx=spec.load_event,
                     events_list=self._load_events,
-                    ssm_src_blocks=metadata.load_ssm_cpu_blocks,
-                    ssm_dst_blocks=metadata.load_ssm_gpu_blocks,
+                    ssm_src_blocks=spec.ssm_cpu_blocks,
+                    ssm_dst_blocks=spec.ssm_gpu_blocks,
                 )
             else:
                 backend.launch_copy(
-                    metadata.load_cpu_blocks,
-                    metadata.load_gpu_blocks,
+                    spec.cpu_blocks,
+                    spec.gpu_blocks,
                     is_store=False,
-                    event_idx=metadata.load_event,
+                    event_idx=spec.load_event,
                     events_list=self._load_events,
                 )
 

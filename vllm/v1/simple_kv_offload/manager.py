@@ -49,6 +49,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.simple_kv_offload.metadata import (
+    LoadSpec,
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
@@ -165,6 +166,124 @@ class BoundaryStoreStats:
     skipped_in_flight: int = 0
     dropped_null_block: int = 0
     dropped_not_hashed: int = 0
+
+
+@dataclass(slots=True)
+class _BlockStoredBatch:
+    """Accumulator for coalescing a parent-child chain of BlockStored events."""
+
+    block_hashes: list[ExternalBlockHash]
+    seen_hashes: set[ExternalBlockHash]
+    parent_block_hash: ExternalBlockHash | None
+    token_ids: list[int]
+    block_size: int
+    lora_id: int | None
+    lora_name: str | None
+    extra_keys: tuple[Any, ...] | None
+    group_idx: int
+    kv_cache_spec_kind: str
+    kv_cache_spec_sliding_window: int | None
+    lookahead_token_ids: list[list[int]] | None
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        event_hash: ExternalBlockHash,
+        parent_block_hash: ExternalBlockHash | None,
+        token_ids: list[int],
+        block_size: int,
+        lora_id: int | None,
+        lora_name: str | None,
+        extra_keys: tuple[Any, ...] | None,
+        group_idx: int,
+        kv_cache_spec_kind: str,
+        kv_cache_spec_sliding_window: int | None,
+        lookahead: list[int] | None,
+    ) -> "_BlockStoredBatch":
+        seen: set[ExternalBlockHash] = {event_hash}
+        if parent_block_hash is not None:
+            seen.add(parent_block_hash)
+        return cls(
+            block_hashes=[event_hash],
+            seen_hashes=seen,
+            parent_block_hash=parent_block_hash,
+            token_ids=list(token_ids),
+            block_size=block_size,
+            lora_id=lora_id,
+            lora_name=lora_name,
+            extra_keys=extra_keys,
+            group_idx=group_idx,
+            kv_cache_spec_kind=kv_cache_spec_kind,
+            kv_cache_spec_sliding_window=kv_cache_spec_sliding_window,
+            lookahead_token_ids=[lookahead] if lookahead is not None else None,
+        )
+
+    def can_append(
+        self,
+        *,
+        event_hash: ExternalBlockHash,
+        parent_block_hash: ExternalBlockHash | None,
+        token_ids: list[int],
+        block_size: int,
+        lora_id: int | None,
+        lora_name: str | None,
+        extra_keys: tuple[Any, ...] | None,
+        group_idx: int,
+        kv_cache_spec_kind: str,
+        kv_cache_spec_sliding_window: int | None,
+        lookahead: list[int] | None,
+    ) -> bool:
+        return (
+            self.block_size > 0
+            and len(self.token_ids) == len(self.block_hashes) * self.block_size
+            and block_size == self.block_size
+            and len(token_ids) == block_size
+            and parent_block_hash is not None
+            and parent_block_hash == self.block_hashes[-1]
+            and event_hash not in self.seen_hashes
+            and group_idx == self.group_idx
+            and kv_cache_spec_kind == self.kv_cache_spec_kind
+            and kv_cache_spec_sliding_window == self.kv_cache_spec_sliding_window
+            and lora_id == self.lora_id
+            and lora_name == self.lora_name
+            and extra_keys == self.extra_keys
+            and (lookahead is not None) == (self.lookahead_token_ids is not None)
+        )
+
+    def append(
+        self,
+        event_hash: ExternalBlockHash,
+        token_ids: list[int],
+        lookahead: list[int] | None,
+    ) -> None:
+        self.block_hashes.append(event_hash)
+        self.seen_hashes.add(event_hash)
+        self.token_ids.extend(token_ids)
+        if self.lookahead_token_ids is not None:
+            assert lookahead is not None
+            self.lookahead_token_ids.append(lookahead)
+
+    def build(self, medium: str) -> BlockStored:
+        return BlockStored(
+            block_hashes=self.block_hashes,
+            parent_block_hash=self.parent_block_hash,
+            token_ids=self.token_ids,
+            block_size=self.block_size,
+            lora_id=self.lora_id,
+            medium=medium,
+            lora_name=self.lora_name,
+            extra_keys=(
+                to_event_extra_keys([self.extra_keys] * len(self.block_hashes))
+                if self.extra_keys
+                else None
+            ),
+            group_idx=self.group_idx,
+            kv_cache_spec_kind=self.kv_cache_spec_kind,
+            kv_cache_spec_sliding_window=self.kv_cache_spec_sliding_window,
+            locality="LOCAL",
+            lookahead_token_ids=self.lookahead_token_ids,
+        )
 
 
 class SimpleCPUOffloadScheduler:
@@ -328,6 +447,16 @@ class SimpleCPUOffloadScheduler:
         self._expected_worker_count = vllm_config.parallel_config.world_size
         self._store_event_pending_counts: dict[int, int] = {}
 
+        # Cache-only encoder-only prefill completes milliseconds after admission,
+        # so skip the redundant admission-time CPU prefix LRU scan and refresh
+        # once at request_finished() / store completion.
+        self._is_dsv41_encoder_only_prefill: bool = (
+            getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        )
+        # Per-version memoization for read-only peek_num_cached_tokens() probes.
+        self._peek_cache_version: int = -1
+        self._peek_cache: dict[str, tuple[int, int, int, bytes, int]] = {}
+
     @staticmethod
     def _derive_cpu_config(
         gpu_config: "KVCacheConfig",
@@ -437,6 +566,72 @@ class SimpleCPUOffloadScheduler:
         """Bind decoupled GPU SSM block pool when decouple_ssm_kv_pages is active."""
         self._gpu_ssm_block_pool = gpu_ssm_block_pool
 
+    def set_encoder_only_prefill(self, enabled: bool) -> None:
+        """Mark whether the owning engine runs cache-only encoder-only prefill."""
+        self._is_dsv41_encoder_only_prefill = enabled
+
+    @property
+    def _cpu_prefix_cache_version(self) -> int:
+        version = self.cpu_block_pool.cached_block_hash_to_block.version
+        if self.cpu_ssm_block_pool is not None:
+            version += self.cpu_ssm_block_pool.cached_block_hash_to_block.version
+        return version
+
+    def peek_num_cached_tokens(
+        self, request: "Request", num_computed_tokens: int = 0
+    ) -> int:
+        """Read-only probe of CPU cache hits beyond `num_computed_tokens`.
+
+        Never pins blocks, mutates LRU order, or updates pending state.
+        """
+        if request.skip_reading_external_kv:
+            return 0
+        if num_computed_tokens % self.block_size != 0:
+            return 0
+        for group_id in self.prefix_cacheable_group_ids:
+            config = self.cpu_kv_cache_config.kv_cache_groups[group_id].manager_config
+            if (
+                isinstance(config.params, ChunkedLocalAttentionManager.Params)
+                and num_computed_tokens % config.params.attention_chunk_size
+            ):
+                return 0
+        num_skipped_hashes = num_computed_tokens // self.hash_block_size
+        block_hashes = request.block_hashes
+        if num_skipped_hashes >= len(block_hashes):
+            return 0
+        max_hit_len = request.num_tokens - 1 - num_computed_tokens
+        if max_hit_len <= 0:
+            return 0
+
+        version = self._cpu_prefix_cache_version
+        if version != self._peek_cache_version:
+            self._peek_cache_version = version
+            self._peek_cache.clear()
+        tail_hash = block_hashes[-1]
+        req_id = request.request_id
+        cached = self._peek_cache.get(req_id)
+        if (
+            cached is not None
+            and cached[0] == num_computed_tokens
+            and cached[1] == request.num_tokens
+            and cached[2] == len(block_hashes)
+            and cached[3] == tail_hash
+        ):
+            return cached[4]
+
+        remaining_hashes = block_hashes[num_skipped_hashes:]
+        _, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
+            remaining_hashes, max_hit_len
+        )
+        self._peek_cache[req_id] = (
+            num_computed_tokens,
+            request.num_tokens,
+            len(block_hashes),
+            tail_hash,
+            hit_length,
+        )
+        return hit_length
+
     def _is_ssm_group(self, group_id: int) -> bool:
         return group_id in self._ssm_group_ids
 
@@ -466,7 +661,11 @@ class SimpleCPUOffloadScheduler:
         if request.skip_reading_external_kv:
             return 0, False
 
-        if num_computed_tokens and not self._lazy_mode:
+        if (
+            num_computed_tokens
+            and not self._lazy_mode
+            and not self._is_dsv41_encoder_only_prefill
+        ):
             # Refreshed at admission: a request waiting for blocks repeats
             # this lookup every step.
             self._pending_local_hits[request.request_id] = num_computed_tokens
@@ -735,34 +934,38 @@ class SimpleCPUOffloadScheduler:
                         store_state.store_events.add(store_event)
 
         # --- Loads ---
-        load_event = -1
-        load_gpu: list[int] = []
-        load_cpu: list[int] = []
-        load_ssm_gpu: list[int] = []
-        load_ssm_cpu: list[int] = []
-        load_req_ids: list[str] = []
+        # Emit one LoadSpec per request sorted shortest-load-first so small
+        # CPU hits complete and unblock without waiting behind huge loads.
+        pending_loads: list[tuple[int, str, LoadRequestState]] = []
         for req_id, load_state in self._reqs_to_load.items():
             if load_state.load_event is not None:
                 continue
             assert load_state.transfer_meta is not None
-            load_gpu.extend(load_state.transfer_meta.gpu_block_ids)
-            load_cpu.extend(load_state.transfer_meta.cpu_block_ids)
-            load_ssm_gpu.extend(load_state.transfer_meta.ssm_gpu_block_ids)
-            load_ssm_cpu.extend(load_state.transfer_meta.ssm_cpu_block_ids)
-            load_req_ids.append(req_id)
-        if load_req_ids:
+            num_blocks = len(load_state.transfer_meta.gpu_block_ids) + len(
+                load_state.transfer_meta.ssm_gpu_block_ids
+            )
+            pending_loads.append((num_blocks, req_id, load_state))
+        pending_loads.sort(key=lambda item: item[0])
+
+        loads: list[LoadSpec] = []
+        for _, req_id, load_state in pending_loads:
             load_event = self._load_event_counter
             self._load_event_counter += 1
-            for req_id in load_req_ids:
-                self._reqs_to_load[req_id].load_event = load_event
-            self._load_event_to_reqs[load_event] = load_req_ids
+            load_state.load_event = load_event
+            self._load_event_to_reqs[load_event] = [req_id]
+            transfer = load_state.transfer_meta
+            loads.append(
+                LoadSpec(
+                    load_event=load_event,
+                    gpu_blocks=list(transfer.gpu_block_ids),
+                    cpu_blocks=list(transfer.cpu_block_ids),
+                    ssm_gpu_blocks=list(transfer.ssm_gpu_block_ids),
+                    ssm_cpu_blocks=list(transfer.ssm_cpu_block_ids),
+                )
+            )
 
         result = SimpleCPUOffloadMetadata(
-            load_event=load_event,
-            load_gpu_blocks=load_gpu,
-            load_cpu_blocks=load_cpu,
-            load_ssm_gpu_blocks=load_ssm_gpu,
-            load_ssm_cpu_blocks=load_ssm_cpu,
+            loads=loads,
             load_event_to_reqs={
                 event_idx: list(req_ids)
                 for event_idx, req_ids in self._load_event_to_reqs.items()
@@ -1396,6 +1599,7 @@ class SimpleCPUOffloadScheduler:
         assert cpu_pool is not None and gpu_pool is not None
         cpu_blocks = [cpu_pool.blocks[bid] for bid in cpu_block_ids]
 
+        pending_event: _BlockStoredBatch | None = None
         for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
             gpu_block = gpu_pool.blocks[gpu_block_id]
             primary_hash = gpu_block.block_hash
@@ -1444,42 +1648,63 @@ class SimpleCPUOffloadScheduler:
                         # (e.g. Mamba+DCP where capture uses spec.block_size *
                         # cp_world_size but the event emits spec.block_size * 1).
                         # Emit empty metadata until #49962 fixes the sizing.
-                        token_ids = []
-                        parent_block_hash = None
-                        extra_keys = None
+                        token_ids: list[int] = []
+                        parent_block_hash: ExternalBlockHash | None = None
+                        extra_keys: tuple[Any, ...] | None = None
                     else:
                         token_ids = meta.token_ids if meta else []
                         parent_block_hash = meta.parent_block_hash if meta else None
                         extra_keys = meta.extra_keys if meta else None
-                    cpu_pool.kv_event_queue.append(
-                        BlockStored(
-                            block_hashes=[
-                                maybe_convert_block_hash(get_block_hash(block_hash))
-                            ],
+                    event_hash = maybe_convert_block_hash(get_block_hash(block_hash))
+                    lora_id = meta.lora_id if meta else None
+                    lora_name = meta.lora_name if meta else None
+                    spec_kind = get_kv_cache_kind(
+                        group.manager_config, group.distinct_specs
+                    ).value
+                    sliding_window = getattr(
+                        group.manager_config.params, "sliding_window", None
+                    )
+                    lookahead = (
+                        meta.lookahead_token_ids
+                        if token_ids
+                        and meta is not None
+                        and meta.lookahead_token_ids is not None
+                        else None
+                    )
+                    if pending_event is not None and pending_event.can_append(
+                        event_hash=event_hash,
+                        parent_block_hash=parent_block_hash,
+                        token_ids=token_ids,
+                        block_size=event_block_size,
+                        lora_id=lora_id,
+                        lora_name=lora_name,
+                        extra_keys=extra_keys,
+                        group_idx=group_idx,
+                        kv_cache_spec_kind=spec_kind,
+                        kv_cache_spec_sliding_window=sliding_window,
+                        lookahead=lookahead,
+                    ):
+                        pending_event.append(event_hash, token_ids, lookahead)
+                    else:
+                        if pending_event is not None:
+                            cpu_pool.kv_event_queue.append(
+                                pending_event.build(self.kv_event_medium)
+                            )
+                        pending_event = _BlockStoredBatch.start(
+                            event_hash=event_hash,
                             parent_block_hash=parent_block_hash,
                             token_ids=token_ids,
                             block_size=event_block_size,
-                            lora_id=meta.lora_id if meta else None,
-                            medium=self.kv_event_medium,
-                            lora_name=meta.lora_name if meta else None,
-                            extra_keys=to_event_extra_keys(extra_keys and [extra_keys]),
+                            lora_id=lora_id,
+                            lora_name=lora_name,
+                            extra_keys=extra_keys,
                             group_idx=group_idx,
-                            kv_cache_spec_kind=get_kv_cache_kind(
-                                group.manager_config, group.distinct_specs
-                            ).value,
-                            kv_cache_spec_sliding_window=getattr(
-                                group.manager_config.params, "sliding_window", None
-                            ),
-                            locality="LOCAL",
-                            lookahead_token_ids=(
-                                [meta.lookahead_token_ids]
-                                if token_ids
-                                and meta is not None
-                                and meta.lookahead_token_ids is not None
-                                else None
-                            ),
+                            kv_cache_spec_kind=spec_kind,
+                            kv_cache_spec_sliding_window=sliding_window,
+                            lookahead=lookahead,
                         )
-                    )
+        if pending_event is not None:
+            cpu_pool.kv_event_queue.append(pending_event.build(self.kv_event_medium))
 
         # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
         # Lazy stores come from the GPU eviction end; return them there.
@@ -1537,6 +1762,7 @@ class SimpleCPUOffloadScheduler:
         if pending is not None:
             self._free_pending_cpu_hit(pending)
         self._pending_local_hits.pop(req_id, None)
+        self._peek_cache.pop(req_id, None)
 
         # Handle load: defer cleanup if load is in-flight
         load_state = self._reqs_to_load.get(req_id)
@@ -1925,6 +2151,7 @@ class SimpleCPUOffloadScheduler:
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
         self._pending_local_hits.clear()
+        self._peek_cache.clear()
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
         for transfer in self._pending_finished_stores.values():

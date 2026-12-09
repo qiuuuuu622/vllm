@@ -649,3 +649,163 @@ def test_residual_sjf_failed_reservation_does_not_stall_resident_prefill():
     out2 = scheduler.schedule()
     assert out2.num_scheduled_tokens == {"decode": 1, "long": 31}
     assert long_req.num_preemptions == 0
+
+
+def test_residual_sjf_prefers_external_cpu_hit_over_cold_prompt():
+    """A long prompt cached in SimpleCPUOffloadConnector (0 local GPU hit) must
+    rank ahead of a shorter cold prompt without pinning or mutating CPU LRU."""
+    import torch
+
+    from tests.v1.kv_connector.unit.offloading_connector.utils import (
+        make_kv_cache_group,
+    )
+    from vllm.config import (
+        CacheConfig,
+        KVTransferConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
+        SimpleCPUOffloadConnector,
+    )
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheConfig,
+        KVCacheTensor,
+    )
+    from vllm.v1.simple_kv_offload.metadata import (
+        SimpleCPUOffloadMetadata,
+        SimpleCPUOffloadWorkerMetadata,
+    )
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    block_size = 16
+    num_blocks = 32
+    page_bytes = block_size * 2 * 16 * 2
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.float16,
+    )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=page_bytes * num_blocks,
+                layers=["layer0"],
+                layer_stride=page_bytes * num_blocks,
+                block_stride=page_bytes,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", max_model_len=512),
+        cache_config=CacheConfig(block_size=block_size, enable_prefix_caching=True),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=64,
+            max_num_seqs=1,
+            max_model_len=512,
+            is_encoder_decoder=False,
+            enable_chunked_prefill=True,
+            policy="residual_sjf",
+            watermark=0.0,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": page_bytes * num_blocks},
+        ),
+    )
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=block_size,
+    )
+    assert isinstance(scheduler.connector, SimpleCPUOffloadConnector)
+    mgr = scheduler.connector.scheduler_manager
+    assert mgr is not None
+
+    # Populate CPU cache with a 65-token prompt (4 full blocks = 64 cached tokens).
+    warm, cpu_hit = create_requests(
+        num_requests=2,
+        num_tokens=65,
+        same_prompt=True,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["warm", "cpu-hit"],
+    )
+    scheduler.add_request(warm)
+    while not warm.is_finished():
+        step = scheduler.schedule()
+        meta = step.kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        if meta.store_event >= 0:
+            mgr.update_connector_output(
+                KVConnectorOutput(
+                    kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                        completed_store_events={meta.store_event: 1}
+                    )
+                )
+            )
+        _finish_step(scheduler, step)
+    # Trigger final eager store flush for finished warm request.
+    flush_step = scheduler.schedule()
+    flush_meta = flush_step.kv_connector_metadata
+    assert isinstance(flush_meta, SimpleCPUOffloadMetadata)
+    if flush_meta.store_event >= 0:
+        mgr.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                    completed_store_events={flush_meta.store_event: 1}
+                )
+            )
+        )
+    # Evict GPU cache so cpu_hit has 0 GPU cached tokens and 64 CPU cached tokens.
+    assert scheduler.kv_cache_manager.reset_prefix_cache()
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(cpu_hit) == 0
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.request import Request
+
+    cold = Request(
+        request_id="cold",
+        prompt_token_ids=list(range(1000, 1030)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+
+    # Peek must report residual=1 for cpu_hit vs residual=30 for cold, read-only.
+    refs_before = [b.ref_cnt for b in mgr.cpu_block_pool.blocks]
+    assert scheduler._get_residual_sjf_tokens(cpu_hit) == 1
+    assert scheduler._get_residual_sjf_tokens(cold) == 30
+    assert [b.ref_cnt for b in mgr.cpu_block_pool.blocks] == refs_before
+    assert cpu_hit.request_id not in mgr._pending_cpu_hits
+
+    # Verify prefix_replay_tokens rewind accounting (e.g. DSV4.1 sliding_window=128).
+    scheduler.prefix_replay_tokens = 16
+    assert scheduler._get_residual_sjf_tokens(cpu_hit) == 17  # 65 - (64 - 16)
+    scheduler.prefix_replay_tokens = 0
+
+    # Add cold first, then cpu_hit: residual_sjf must place cpu_hit at the
+    # queue head and start its async CPU load immediately even under
+    # max_num_seqs=1 (if cold ran first, the single slot would block cpu_hit).
+    scheduler.add_request(cold)
+    scheduler.add_request(cpu_hit)
+    assert scheduler.waiting.peek_request() is cpu_hit
+    out3 = scheduler.schedule()
+    meta3 = out3.kv_connector_metadata
+    assert isinstance(meta3, SimpleCPUOffloadMetadata)
+    assert len(meta3.loads) == 1
+    assert meta3.load_event_to_reqs[meta3.loads[0].load_event] == ["cpu-hit"]
+    assert cpu_hit.status == RequestStatus.WAITING_FOR_REMOTE_KVS
