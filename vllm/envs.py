@@ -2252,9 +2252,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ).lower(),
     # Optional per-phase launch mode / SM / GIN context overrides for FlashInfer
     # SM120 pure-RDMA MoE AlltoAll (`RdmaMoeAlltoAllConfig`). Passed only when
-    # explicitly set. When VLLM_FLASHINFER_RDMA_COMM_MODE is left at "auto",
-    # any explicit override resolves communication_mode to "legacy"; context
-    # counts are clamped per model to num_local_experts (e.g., smaller draft).
+    # explicitly set. When unset under DBO (`use_ubatching=True`), vLLM
+    # automatically caps RDMA SMs to prevent cooperative RDMA grids from
+    # serializing paired microbatch compute.
     "VLLM_FLASHINFER_RDMA_DISPATCH_MODE": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_DISPATCH_MODE", "").strip().lower() or None
     ),

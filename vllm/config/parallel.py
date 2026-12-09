@@ -1349,10 +1349,20 @@ class ParallelConfig:
                 )
             if not self.enable_elastic_ep:
                 if not self._data_parallel_master_port_list:
-                    self._data_parallel_master_port_list = get_open_ports_list(5)
-                self.data_parallel_master_port = (
-                    self._data_parallel_master_port_list.pop()
-                )
+                    if (
+                        "VLLM_DP_MASTER_PORT" in os.environ
+                        and envs.VLLM_DP_MASTER_PORT > 0
+                    ):
+                        self.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
+                    else:
+                        self._data_parallel_master_port_list = get_open_ports_list(5)
+                        self.data_parallel_master_port = (
+                            self._data_parallel_master_port_list.pop()
+                        )
+                else:
+                    self.data_parallel_master_port = (
+                        self._data_parallel_master_port_list.pop()
+                    )
 
             if not (0 <= self.data_parallel_rank < self.data_parallel_size):
                 raise ValueError(
