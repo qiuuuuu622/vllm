@@ -7,17 +7,12 @@ import time
 from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
     _RemoteStage,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.direct_load import (
-    DirectLoadHolds,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
@@ -39,14 +34,6 @@ logger = init_logger(__name__)
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
-    _direct_loads_state: DirectLoadHolds | None = None
-
-    @property
-    def _direct_loads(self) -> DirectLoadHolds:
-        if self._direct_loads_state is None:
-            self._direct_loads_state = DirectLoadHolds()
-        return self._direct_loads_state
-
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -56,71 +43,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
-
-    def _finish_recved(
-        self, done_recving: set[str], failed_recv_reqs: set[str]
-    ) -> None:
-        for req_id in failed_recv_reqs:
-            self._direct_loads.drop(req_id, report=True)
-        super()._finish_recved(done_recving, failed_recv_reqs)
-        self._post_direct_load_fallbacks()
-
-    def get_transfer_results(self) -> KVConnectorTransferResults:
-        # Pulls posted while collecting these results finish in a later step.
-        fallback_pulls = set(self._direct_loads.fallback_pulls)
-        results = super().get_transfer_results()
-        if done := results.finished_recving & fallback_pulls:
-            self._direct_loads.finish_fallbacks(done, results.failed_recving)
-            results.finished_recving -= done
-            results.failed_recving -= done
-        return results
-
-    def resolve_direct_load(self, req_id: str, ok: bool) -> bool:
-        """Record the Mooncake outcome of a direct-decode split load. Returns
-        whether a failed Mooncake part is replaced by a whole-request pull,
-        reported by `pop_direct_load_fallbacks`."""
-        settle = self._direct_loads.resolve(req_id, ok)
-        if settle is None:
-            return False
-        self._apply_direct_load_settle(req_id, *settle)
-        self._post_direct_load_fallbacks()
-        return not ok
-
-    def pop_direct_load_fallbacks(self) -> KVConnectorTransferResults:
-        return self._direct_loads.pop_results()
-
-    def _apply_direct_load_settle(
-        self, req_id: str, settled: bool, fallback: ReqMeta | None
-    ) -> None:
-        if not settled:
-            return
-        if fallback is None:
-            super()._send_pending_recv_notifs(req_id)
-            return
-        # The whole-request pull reads the same remote ranks and carries the
-        # notifications that the NIXL part held.
-        self._pending_recv_notifs.pop(req_id, None)
-        fallback.local_physical_block_ids = self._logical_to_kernel_block_ids(
-            fallback.local_block_ids, self._physical_blocks_per_group
-        )
-        self._direct_loads.to_post.append((req_id, fallback))
-
-    def _post_direct_load_fallbacks(self) -> None:
-        if not self._direct_loads.to_post:
-            return
-        # The pull rewrites blocks whose receive post-processing may still run.
-        if torch.accelerator.is_available():
-            torch.accelerator.synchronize()
-        fallbacks, self._direct_loads.to_post = self._direct_loads.to_post, []
-        for req_id, meta in fallbacks:
-            self._recving_metadata[req_id] = meta
-            self._read_blocks_for_req(req_id, meta)
-
-    def _send_pending_recv_notifs(self, req_id: str) -> None:
-        if not self._direct_loads.holds(req_id):
-            super()._send_pending_recv_notifs(req_id)
-            return
-        self._apply_direct_load_settle(req_id, *self._direct_loads.on_nixl_done(req_id))
 
     @property
     def _dsv41_handoff(self) -> bool:
@@ -151,12 +73,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids, self._physical_blocks_per_group
             )
-            # A later entry for a held request (eg abort cleanup) supersedes it.
-            if self._direct_loads.holds(req_id):
-                self._direct_loads.drop(req_id, report=False)
-                self._pending_recv_notifs.pop(req_id, None)
-            if meta.fallback_local_block_ids is not None:
-                self._direct_loads.arm(req_id, meta)
             assert meta.remote is not None
             # Remote block IDs are kept logical here; expanded in
             # _read_blocks_for_req using the remote engine's phys ratio.
@@ -528,10 +444,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Remote ranks we handshook with but read nothing from (e.g. replicas of
         # replicated KV) still need to hear that we have the blocks we need, so
         # they can update the request state. Every PP stage of a chosen rank
-        # was already read and notified. A whole-request pull repeats a read
-        # whose sibling ranks were already notified.
-        if req_id in self._direct_loads.fallback_pulls:
-            return
+        # was already read and notified.
         read_ranks = {
             (stage.pp_rank, rank) for rank in reads for stage in stages.values()
         }
@@ -592,13 +505,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # remote stage holds layers of: just notify P that we have the blocks
         # we need.
         if not len(local_block_descs_ids):
-            if self._direct_loads.holds(request_id):
-                self._pending_recv_notifs.setdefault(request_id, []).append(
-                    (agent_name, notif_id)
-                )
-                if awaiting_kvs:
-                    self._recving_transfers.setdefault(request_id, [])
-                return True
             # A full prefix cache hit is indicated with an empty list.
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
@@ -644,9 +550,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 )
                 return True
             # P frees the blocks on this notification, sent once the request's
-            # reads finish (or its split load resolves). A notification attached
-            # to the READ keeps the transfer in progress until P's UCX worker
-            # handles it, so a busy producer would delay D's completion.
+            # reads finish. A notification attached to the READ keeps the
+            # transfer in progress until P's UCX worker handles it, so a busy
+            # producer would delay D's completion.
             self._pending_recv_notifs.setdefault(request_id, []).append(
                 (agent_name, notif_id)
             )

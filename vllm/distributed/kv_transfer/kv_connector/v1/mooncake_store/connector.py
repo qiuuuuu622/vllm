@@ -28,7 +28,6 @@ from vllm.distributed.kv_events import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
-    KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -265,64 +264,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
-        )
-
-    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_last_lookup_hit_tokens(req_id)
-
-    def require_handoff_store_verification(self) -> None:
-        """Look up P/D legs in the Store even when HBM covers their prefix."""
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.verify_handoff_store_prefix = True
-
-    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
-        if self.connector_worker is None:
-            return None
-        return self.connector_worker.get_handshake_metadata()
-
-    def set_xfer_handshake_metadata(
-        self, metadata: dict[int, KVConnectorHandshakeMetadata]
-    ) -> None:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.set_xfer_handshake_metadata(metadata)
-
-    def set_xfer_handshake_metadata_pp_aware(
-        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
-    ) -> None:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.set_xfer_handshake_metadata_pp_aware(metadata)
-
-    def get_direct_read_descriptor(self) -> dict[str, Any] | None:
-        if self.connector_scheduler is None:
-            return None
-        return self.connector_scheduler.get_direct_read_descriptor()
-
-    def cancel_direct_load(self, req_id: str) -> None:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.cancel_direct_load(req_id)
-
-    def prepare_direct_load(
-        self,
-        request: Request,
-        vllm_cached_tokens: int,
-        target_tokens: int,
-        group_ids: tuple[int, ...] | None = None,
-        remote_descriptor: dict[str, Any] | None = None,
-        remote_tp_size: int | None = None,
-        remote_pp_size: int | None = None,
-        memory_only: bool = False,
-    ) -> tuple[int, bool]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.prepare_direct_load(
-            request,
-            vllm_cached_tokens=vllm_cached_tokens,
-            target_tokens=target_tokens,
-            group_ids=group_ids,
-            remote_descriptor=remote_descriptor,
-            remote_tp_size=remote_tp_size,
-            remote_pp_size=remote_pp_size,
-            memory_only=memory_only,
         )
 
     def is_lookup_pending(self, request: Request) -> bool:

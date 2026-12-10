@@ -399,31 +399,6 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
-    # Set for the NIXL part of a Mooncake direct-decode split load: the blocks
-    # a whole-request pull needs if the Mooncake part fails. P is notified only
-    # once the split load is resolved, so its blocks stay readable until then.
-    fallback_local_block_ids: BlockIds | None = None
-    # `local_num_computed_blocks` of that whole-request pull.
-    fallback_local_num_computed_blocks: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True)
-class NixlPushChunkJob:
-    """Prompt blocks of a running request computed in one step, per transfer
-    group. `block_ranges[i]` is `(start_block, total_blocks)` for a
-    full-attention group: its blocks from `start_block`, and the prompt's
-    block count in the group. It is `None` for the other groups, which hold
-    state that the last step completes, so their blocks ride on the `last`
-    job with the request's completion notification to D; in the other jobs
-    they are empty and no notification is sent.
-    """
-
-    request_id: ReqId
-    # The router's id pairing the request with D's registration.
-    transfer_id: TransferId
-    block_ids: BlockIds
-    block_ranges: tuple[tuple[int, int] | None, ...]
-    last: bool
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -448,11 +423,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # transfer_id) to be matched against pending D registrations on the
         # P worker.
         self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
-        # Push mode (P side): computed prompt blocks to send before the request
-        # finishes, and requests preempted in this step, whose chunk WRITEs are
-        # settled before their blocks are reused.
-        self.push_chunk_jobs: list[NixlPushChunkJob] = []
-        self.push_chunk_preemptions: set[ReqId] = set()
 
     def _add_new_req(
         self,
@@ -490,7 +460,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
-        fallback: tuple[BlockIds, tuple[int, ...]] | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -498,11 +467,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             local_num_computed_blocks,
             awaiting_kvs,
         )
-        if fallback is not None:
-            (
-                req.fallback_local_block_ids,
-                req.fallback_local_num_computed_blocks,
-            ) = fallback
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],
