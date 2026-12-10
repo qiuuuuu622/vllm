@@ -150,6 +150,16 @@ class DecodeIndexerMergeState:
     ordered_dcp: bool
 
 
+def _pack_seq_bytes(x: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """`pack_seq_triton` over `x`'s raw bytes, padded with zero bytes and
+    returned in `x`'s dtype and trailing shape. The uint8 kernel is the one the
+    MXFP4 cache warms, and integer scales such as int32-packed UE8M0 have no
+    float pad."""
+    rows = x.reshape(x.shape[0], -1).contiguous().view(torch.uint8)
+    packed = pack_seq_triton(rows, lengths, pad_value=0)
+    return packed.view(x.dtype).view(*packed.shape[:2], *x.shape[1:])
+
+
 def run_decode_indexer_local(
     attn_metadata_narrowed: DeepseekV32IndexerMetadata,
     kv_cache: torch.Tensor,
@@ -193,9 +203,7 @@ def run_decode_indexer_local(
             padded_q_quant_decode_tokens = pack_seq_triton(
                 q_quant[:num_decode_tokens], decode_lens, pad_value=0
             )
-            padded_q_scale = pack_seq_triton(
-                q_scale[:num_decode_tokens], decode_lens, pad_value=0
-            )
+            padded_q_scale = _pack_seq_bytes(q_scale[:num_decode_tokens], decode_lens)
         else:
             padded_q_quant_decode_tokens = pack_seq_triton(
                 q_quant[:num_decode_tokens], decode_lens

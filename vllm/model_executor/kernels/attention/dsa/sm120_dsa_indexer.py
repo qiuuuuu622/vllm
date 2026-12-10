@@ -63,13 +63,16 @@ def can_use_sm120_dcp_kv_gather(
 def warmup_sm120_dsa_indexer_decode(
     device: torch.device,
     max_decode_rows: int,
+    *,
+    has_candidate_source: bool = False,
 ) -> None:
     """Eagerly allocate SM120 paged-decode long-row state outside graph capture.
 
     `flashinfer.experimental.sm120_dsa_indexer` allocates and zeroes a
-    per-device long-row selection workspace on first use and forbids doing so
-    inside CUDA graph capture. Pre-allocating it during the profiling dummy run
-    keeps subsequent graph captures self-contained.
+    per-device long-row selection workspace on first use (slot 0 for row top-k,
+    slot 1 for candidate-source block top-k) and forbids doing so inside CUDA
+    graph capture. Pre-allocating it during the profiling dummy run keeps
+    subsequent graph captures self-contained.
     """
     if max_decode_rows <= 0 or device.type != "cuda":
         return
@@ -79,6 +82,8 @@ def warmup_sm120_dsa_indexer_decode(
         from flashinfer.experimental.sm120_dsa_indexer._api import _decode_long_ws
 
         _decode_long_ws(device, max_decode_rows)
+        if has_candidate_source:
+            _decode_long_ws(device, max_decode_rows, slot=1)
     except Exception:
         logger.debug(
             "Skipping eager SM120 DSA indexer decode workspace pre-allocation.",
@@ -98,6 +103,10 @@ def sm120_dsa_indexer_prefill(
     max_seqlen_k: int,
     topk_dst: torch.Tensor,
     q_scale: torch.Tensor | None = None,
+    *,
+    candidate_blocks: torch.Tensor | None = None,
+    candidate_out: torch.Tensor | None = None,
+    candidate_block_size: int = 8,
 ) -> None:
     """Fused SM120 ragged prefill scoring + exact top-k (indices only)."""
     from flashinfer.dsa_indexer import dsa_indexer_det_topk
@@ -109,6 +118,11 @@ def sm120_dsa_indexer_prefill(
         topk_dst.shape[1],
         ratio,
     )
+    extra_kwargs: dict[str, object] = {}
+    if candidate_blocks is not None or candidate_out is not None:
+        extra_kwargs["candidate_blocks"] = candidate_blocks
+        extra_kwargs["candidate_out"] = candidate_out
+        extra_kwargs["candidate_block_size"] = candidate_block_size
     dsa_indexer_det_topk(
         q,
         k,
@@ -124,6 +138,7 @@ def sm120_dsa_indexer_prefill(
         indices=topk_dst,
         return_scores=False,
         backend="sm120",
+        **extra_kwargs,
     )
 
 
