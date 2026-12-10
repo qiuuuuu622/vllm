@@ -34,7 +34,7 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
-    _validate_mxfp4_experts_config,
+    _validate_mxfp4_experts_with_quant_config,
     select_deepseek_v4_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.quantization import mxfp4 as mxfp4_quant
@@ -207,7 +207,7 @@ def test_sm120_official_mxfp4_ep_prefill_selects_grouped_contiguous(
             input_quant_mode=_FakeQuantMode.DynamicGroup,
         ),
     )
-    _validate_mxfp4_experts_config(
+    _validate_mxfp4_experts_with_quant_config(
         HummingGroupedExperts,
         moe,
         Mxfp4MoeBackend.HUMMING,
@@ -267,7 +267,7 @@ def test_sm120_w4a16_ignore_experts_stays_indexed_and_validates(
             input_quant_mode=_FakeQuantMode.Disabled,
         ),
     )
-    _validate_mxfp4_experts_config(
+    _validate_mxfp4_experts_with_quant_config(
         DeferringHummingExperts,
         moe,
         Mxfp4MoeBackend.HUMMING,
@@ -297,7 +297,7 @@ def test_deferring_humming_experts_auto_fallback_and_strict_conflict_guards(
             monkeypatch.delenv("VLLM_HUMMING_MOE_GEMM_TYPE", raising=False)
         else:
             monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", env_val)
-        _validate_mxfp4_experts_config(
+        _validate_mxfp4_experts_with_quant_config(
             DeferringHummingExperts,
             ep_moe,
             Mxfp4MoeBackend.HUMMING,
@@ -309,7 +309,7 @@ def test_deferring_humming_experts_auto_fallback_and_strict_conflict_guards(
     assert select_deepseek_v4_mxfp4_moe_backend(
         ep_moe, activation_key=kMxfp8Dynamic
     ) == (Mxfp4MoeBackend.HUMMING, HummingIndexedExperts)
-    _validate_mxfp4_experts_config(
+    _validate_mxfp4_experts_with_quant_config(
         DeferringHummingExperts,
         ep_moe,
         Mxfp4MoeBackend.HUMMING,
@@ -319,7 +319,7 @@ def test_deferring_humming_experts_auto_fallback_and_strict_conflict_guards(
     # Explicit contradicting pin VLLM_HUMMING_MOE_GEMM_TYPE=grouped fails closed.
     monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", "grouped")
     with pytest.raises(ValueError, match="grouped_contiguous != supported.*indexed"):
-        _validate_mxfp4_experts_config(
+        _validate_mxfp4_experts_with_quant_config(
             DeferringHummingExperts,
             ep_moe,
             Mxfp4MoeBackend.HUMMING,
@@ -339,7 +339,7 @@ def test_deferring_humming_experts_auto_fallback_and_strict_conflict_guards(
     )
     assert batched_moe.activation_format == mk.FusedMoEActivationFormat.BatchedExperts
     with pytest.raises(ValueError, match="DeferringHummingExperts"):
-        _validate_mxfp4_experts_config(
+        _validate_mxfp4_experts_with_quant_config(
             DeferringHummingExperts,
             batched_moe,
             Mxfp4MoeBackend.HUMMING,
