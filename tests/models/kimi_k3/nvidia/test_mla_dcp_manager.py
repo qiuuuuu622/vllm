@@ -77,7 +77,6 @@ def _manager(monkeypatch, v_head_dim):
     for name in (
         "get_direct_dcp_a2a_workspace",
         "get_direct_dcp_q_gather_workspace",
-        "get_b12x_pcie_dcp_a2a",
     ):
         monkeypatch.setattr(dcp, name, MagicMock(return_value=None))
     config = MagicMock()

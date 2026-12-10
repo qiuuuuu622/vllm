@@ -231,12 +231,9 @@ if TYPE_CHECKING:
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DCP_Q_REPLICATE: bool = False
-    VLLM_DCP_OVERLAP_LSE_AG: bool = True
-    VLLM_DCP_V_FIRST_INT8_RS: bool = True
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
-    VLLM_USE_B12X_PCIE_DCP_A2A: bool = False
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -1900,15 +1897,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt-in MLA DCP query replication: skip the decode query all-gather.
     "VLLM_DCP_Q_REPLICATE": lambda: bool(int(os.getenv("VLLM_DCP_Q_REPLICATE", "0"))),
-    # Overlap MLA DCP LSE all-gather with the W_UV_dcp BMM on ag_rs_v_first.
-    "VLLM_DCP_OVERLAP_LSE_AG": lambda: bool(
-        int(os.getenv("VLLM_DCP_OVERLAP_LSE_AG", "1"))
-    ),
-    # Use fused LSE-weighted per-row symmetric INT8 PCIe IPC ReduceScatter on
-    # the ag_rs_v_first decode path.
-    "VLLM_DCP_V_FIRST_INT8_RS": lambda: bool(
-        int(os.getenv("VLLM_DCP_V_FIRST_INT8_RS", "1"))
-    ),
     # DeepGemm JITs the kernels on-demand. The warmup attempts to make DeepGemm
     # JIT all the required kernels before model execution so there is no
     # JIT'ing in the hot-path. However, this warmup increases the engine
@@ -2949,11 +2937,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
-    ),
-    # Opt-in b12x native PCIe IPC DCP All-to-All (fused LSE reduce-scatter and
-    # zero-transpose head all-gather) for intra-node SM12x DCP groups.
-    "VLLM_USE_B12X_PCIE_DCP_A2A": lambda: bool(
-        int(os.getenv("VLLM_USE_B12X_PCIE_DCP_A2A", "0"))
     ),
     # Whether to enable dual cuda streams for LoRA computation
     # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
