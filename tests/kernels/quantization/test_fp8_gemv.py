@@ -17,7 +17,7 @@
 * Clamped SwiGLU on a gate/up-paired copy: bitwise the plain GEMV of the same
   split followed by the Triton activation kernel, in both output stages.
 * A linear layer's copy (`decode_gemv.py`): the row-count dispatch in eager
-  mode and in a compiled graph, the policy's split bounds, the weights and
+  mode and in a compiled graph, the policy's pinned splits, the weights and
   steps it declines, reloads under a captured graph, gate/up pairing, and the
   b12x kernels on SM12x.
 
@@ -451,20 +451,25 @@ def test_layer_dispatch(compiled: bool):
         assert torch.equal(apply(x), want)
 
 
-def test_layer_split_bounds():
-    """A shape's bounds pick the split up to their last row count; past it
-    the layer's own kernel runs."""
+def test_layer_pinned_split():
+    """A pin picks the split for its row counts, `default_config` the others;
+    past `max_rows` the layer's own kernel runs."""
     from vllm.model_executor.kernels.linear import decode_gemv
     from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+    from vllm.model_executor.kernels.linear.tactic_pins import Pin
 
     n, k = 576, 1024
     layer = _layer(n, k, seed=1)
-    _attach(layer, max_rows=24, splits={(n, k): ((6, (2, 2, 4)),)})
+    pins = {(n, k, False): (Pin(1, 6, gemv.GemvConfig(2, 2, 4)),)}
+    _attach(layer, max_rows=12, pins=pins)
     copy = layer.decode_gemv
     x = torch.randn(6, k, device=DEVICE).to(torch.bfloat16)
     want = gemv.fp8_gemv(x, copy.blocks, copy.scales, config=gemv.GemvConfig(2, 2, 4))
     assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), want)
     x = torch.randn(7, k, device=DEVICE).to(torch.bfloat16)
+    want = gemv.fp8_gemv(x, copy.blocks, copy.scales)
+    assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), want)
+    x = torch.randn(13, k, device=DEVICE).to(torch.bfloat16)
     assert torch.equal(decode_gemv.apply_decode_gemv(layer, x), _cublas(layer, x, None))
 
 
@@ -533,14 +538,17 @@ def test_layer_gated_silu(compiled: bool):
     plain call takes the layer's own kernel; a reload is paired again."""
     from vllm.model_executor.kernels.linear import decode_gemv
     from vllm.model_executor.kernels.linear.cute_dsl import fp8_gemv as gemv
+    from vllm.model_executor.kernels.linear.tactic_pins import Pin
     from vllm.model_executor.layers.activation import silu_and_mul_with_clamp
 
     n, k, limit = 576, 1024, 3.0
     # The same K split for both copies: the rows' sums match bit for bit.
     policy = dict(
         max_rows=24,
-        splits={(n, k): ((24, (2, 4, 4)),)},
-        gated_splits={(n, k): ((24, (4, 4, 4)),)},
+        pins={
+            (n, k, False): (Pin(1, 24, gemv.GemvConfig(2, 4, 4)),),
+            (n, k, True): (Pin(1, 24, gemv.GemvConfig(4, 4, 4)),),
+        },
     )
     layer = _layer(n, k, seed=8)
     _attach(layer, **policy)

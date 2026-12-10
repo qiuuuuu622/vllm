@@ -3,12 +3,14 @@
 """Host-only PTPC occupancy decisions and resource bounds."""
 
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.kernels.linear.cost_model import DeviceSpec
 from vllm.model_executor.kernels.linear.cute_dsl import (
     fp8_ptpc_gemm as ptpc_mod,
 )
@@ -46,6 +48,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import weights_already_processed
 
+# RTX 6000D: SM120 with 156 SMs.
+RTX_6000D = DeviceSpec(156, 102400, 101376, 65536, 1536, 128 << 20, 1.792e12, 2.43e9)
+
 
 @pytest.mark.parametrize(
     "n,k,tiles,expected",
@@ -59,7 +64,7 @@ from vllm.model_executor.utils import weights_already_processed
     ],
 )
 def test_occupancy_policy_preserves_6000d_configurations(n, k, tiles, expected):
-    config = select_config(n, k, tiles, 156, 101376)
+    config = select_config(n, k, tiles, RTX_6000D)
     assert config == expected
     if config is not None:
         layout = PtpcLayout(n, k, tiles, config)
@@ -69,7 +74,8 @@ def test_occupancy_policy_preserves_6000d_configurations(n, k, tiles, expected):
 
 
 def test_insufficient_shared_memory_has_no_eligible_config():
-    assert select_config(4096, 2048, 1, 156, 1024) is None
+    tiny = replace(RTX_6000D, smem_per_sm=2048, smem_per_block=1024)
+    assert select_config(4096, 2048, 1, tiny) is None
 
 
 @pytest.mark.parametrize(
@@ -77,7 +83,7 @@ def test_insufficient_shared_memory_has_no_eligible_config():
 )
 def test_warmup_covers_the_dispatch_row_limit(n, k, rows):
     assert max_rows_for_shape(n, k) == rows
-    assert select_config(n, k, rows // 8, 156, 101376) is not None
+    assert select_config(n, k, rows // 8, RTX_6000D) is not None
 
 
 class _FakeCudaTensor:

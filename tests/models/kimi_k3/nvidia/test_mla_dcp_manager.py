@@ -43,25 +43,31 @@ def test_kimi_mla_passes_v_head_dim_to_dcp_manager(monkeypatch):
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(kimi_mla, "get_current_vllm_config", lambda: vllm_config)
+    dcp_group = SimpleNamespace(device=torch.device("cpu"))
+    monkeypatch.setattr(kimi_mla, "get_dcp_group", lambda: dcp_group)
     manager_cls = MagicMock()
     monkeypatch.setattr(kimi_mla, "MLADCPManager", manager_cls)
 
-    layer = kimi_mla.MultiHeadLatentAttention(
-        SimpleNamespace(rms_norm_eps=1e-6),
-        hidden_size=64,
-        num_heads=LOCAL_HEADS,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=V_HEAD_DIM,
-        q_lora_rank=32,
-        kv_lora_rank=KV_LORA_RANK,
-        prefix="model.layers.0.self_attn",
-    )
+    # Built on meta, as under the weight-cache loader.
+    with torch.device("meta"):
+        layer = kimi_mla.MultiHeadLatentAttention(
+            SimpleNamespace(rms_norm_eps=1e-6),
+            hidden_size=64,
+            num_heads=LOCAL_HEADS,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=V_HEAD_DIM,
+            q_lora_rank=32,
+            kv_lora_rank=KV_LORA_RANK,
+            prefix="model.layers.0.self_attn",
+        )
 
     assert layer.dcp_manager is manager_cls.return_value
     kwargs = manager_cls.call_args.kwargs
     assert kwargs["output_head_dim"] == KV_LORA_RANK
     assert kwargs["v_head_dim"] == V_HEAD_DIM
+    # The collective workspaces go on the DCP group's device.
+    assert kwargs["device"] == dcp_group.device
 
 
 def _manager(monkeypatch, v_head_dim):
