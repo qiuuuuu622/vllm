@@ -229,19 +229,27 @@ def config_identity(
     scheduler = config.scheduler_config
     parallel = config.parallel_config
     # EPLB rebalances at run time; at load every rank holds the initial
-    # placement, which the redundant expert counts determine.
+    # placement, which the redundant expert counts (and any initial placement
+    # plan) determine.
     eplb = parallel.eplb_config if parallel.enable_eplb else None
+    eplb_identity: dict[str, Any] | None = None
+    if eplb is not None:
+        eplb_identity = {
+            "num_redundant_experts": eplb.num_redundant_experts,
+            "draft_num_redundant_experts": eplb.draft_num_redundant_experts,
+            "draft_enable_eplb": getattr(spec, "draft_enable_eplb", None),
+        }
+        if eplb.initial_placement is not None:
+            from vllm.distributed.eplb import initial_placement
+
+            eplb_identity["initial_placement_sha"] = initial_placement.load(
+                initial_placement.resolve(eplb.initial_placement)
+            ).sha
     identity: dict[str, Any] = {
         "role": role,
         "prefix": prefix,
         "method": spec.method if spec is not None else None,
-        "eplb": None
-        if eplb is None
-        else {
-            "num_redundant_experts": eplb.num_redundant_experts,
-            "draft_num_redundant_experts": eplb.draft_num_redundant_experts,
-            "draft_enable_eplb": getattr(spec, "draft_enable_eplb", None),
-        },
+        "eplb": eplb_identity,
         "model": {
             **_select(model_config.compile_factors(), _MODEL_FIELDS),
             "convert": getattr(model_config, "convert", None),

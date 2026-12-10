@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import regex as re
@@ -525,6 +525,7 @@ def fused_moe_make_expert_params_mapping(
     num_experts: int,
     num_redundant_experts: int = 0,
     routed_experts_prefix: str = "routed_experts",
+    physical_to_logical_map: Sequence[int] | None = None,
 ) -> list[tuple[str, str, int, str]]:
     """Delegate to EPLB manager."""
     return RoutedExperts.make_expert_params_mapping(
@@ -535,4 +536,5 @@ def fused_moe_make_expert_params_mapping(
         num_experts,
         num_redundant_experts,
         routed_experts_prefix,
+        physical_to_logical_map=physical_to_logical_map,
     )

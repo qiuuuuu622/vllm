@@ -1953,6 +1953,7 @@ class SpeculativeConfig:
             eplb_config=replace(
                 draft_parallel_config.eplb_config,
                 num_redundant_experts=self.resolved_draft_num_redundant_experts,
+                initial_placement=None,
             ),
         )
 
@@ -1966,12 +1967,14 @@ class SpeculativeConfig:
     def _apply_draft_eplb_override(
         self, parallel_config: ParallelConfig
     ) -> ParallelConfig:
-        """Return the parallel config with the draft EPLB settings applied."""
+        """Return the parallel config with the draft EPLB settings applied.
+        The target's `initial_placement` never applies to the draft."""
         if not self.draft_enable_eplb:
             if (
                 not parallel_config.enable_eplb
                 and not parallel_config.enable_elastic_ep
                 and parallel_config.eplb_config.num_redundant_experts == 0
+                and parallel_config.eplb_config.initial_placement is None
             ):
                 return parallel_config
             return replace(
@@ -1981,26 +1984,34 @@ class SpeculativeConfig:
                 eplb_config=replace(
                     parallel_config.eplb_config,
                     num_redundant_experts=0,
+                    initial_placement=None,
                 ),
             )
-        if (
-            not parallel_config.enable_eplb
-            or self.resolved_draft_num_redundant_experts is None
-            or self.resolved_draft_num_redundant_experts
-            == parallel_config.eplb_config.num_redundant_experts
+        eplb_config = parallel_config.eplb_config
+        num_redundant = self.resolved_draft_num_redundant_experts
+        if num_redundant is None:
+            num_redundant = eplb_config.num_redundant_experts
+        if not parallel_config.enable_eplb or (
+            num_redundant == eplb_config.num_redundant_experts
+            and eplb_config.initial_placement is None
         ):
             return parallel_config
         return replace(
             parallel_config,
             eplb_config=replace(
-                parallel_config.eplb_config,
-                num_redundant_experts=self.resolved_draft_num_redundant_experts,
+                eplb_config,
+                num_redundant_experts=num_redundant,
+                initial_placement=None,
             ),
         )
 
     def apply_draft_eplb_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Apply draft-only EPLB settings without changing the target config."""
-        if self.draft_enable_eplb and self.resolved_draft_num_redundant_experts is None:
+        if (
+            self.draft_enable_eplb
+            and self.resolved_draft_num_redundant_experts is None
+            and vllm_config.parallel_config.eplb_config.initial_placement is None
+        ):
             return vllm_config
         parallel_config = vllm_config.parallel_config
         draft_parallel_config = SpeculativeConfig._apply_draft_eplb_override(

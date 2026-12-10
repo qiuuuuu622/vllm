@@ -147,6 +147,13 @@ def _get_dspark_parallel_config(
         overrides["eplb_config"] = replace(
             parallel_config.eplb_config,
             num_redundant_experts=0,
+            initial_placement=None,
+        )
+    elif getattr(parallel_config.eplb_config, "initial_placement", None) is not None:
+        # The target's EPLB initial placement never applies to the draft.
+        overrides["eplb_config"] = replace(
+            parallel_config.eplb_config,
+            initial_placement=None,
         )
 
     return replace(parallel_config, **overrides)

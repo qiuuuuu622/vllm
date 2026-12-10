@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import islice
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -1652,6 +1653,15 @@ class DeepseekV4MixtureOfExperts(MixtureOfExperts):
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_shared_experts = example_moe.n_shared_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
+
+    def initial_physical_to_logical_map(self) -> torch.Tensor | None:
+        """The EPLB initial placement (`EPLBConfig.initial_placement`) the
+        MegaMoE experts loaded their weights in, or None for the default."""
+        rows = [getattr(moe.experts, "phys2log", None) for moe in self.moe_mlp_layers]
+        if not rows or all(r is None for r in rows):
+            return None
+        assert all(r is not None for r in rows)
+        return torch.from_numpy(np.stack(rows))
 
     def update_physical_experts_metadata(
         self,
