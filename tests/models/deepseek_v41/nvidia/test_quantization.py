@@ -692,3 +692,205 @@ def test_dspark_mxfp4_draft_falls_back_from_nvfp4_only_target_moe_backend(
 
     draft_cfg = dspark_utils.build_dspark_draft_vllm_config(fake_vllm_cfg)  # type: ignore[arg-type]
     assert draft_cfg.kernel_config.moe_backend == expected_draft_backend
+
+
+def test_humming_mxfp4_nosync_layer_takes_every_call(monkeypatch):
+    """A layer on the nosync kernel takes every call there, has no modular
+    kernel quant config, and keeps the runner from gathering the DP ranks'
+    rows around it; other layers keep Humming."""
+    monkeypatch.setattr(Mxfp4MoEMethod, "apply", lambda self, *args: "humming")
+    monkeypatch.setattr(
+        Mxfp4MoEMethod, "get_fused_moe_quant_config", lambda self, layer: "humming"
+    )
+    method = object.__new__(quantization.HummingMxfp4MoEMethod)
+    method.moe_kernel = None
+    args = (torch.zeros(4, 8), "weights", "ids", "shared", "shared input")
+    assert method.apply("layer", *args) == "humming"
+    assert method.get_fused_moe_quant_config("layer") == "humming"
+    assert not method.supports_internal_mk
+    method._nosync = SimpleNamespace(apply=lambda *call: ("nosync", call))
+    assert method.apply("layer", *args) == ("nosync", args[:3])
+    assert method.get_fused_moe_quant_config("layer") is None
+    assert method.supports_internal_mk
+
+
+def _expert_layer(layer_index: int) -> torch.nn.Module:
+    """A routed-experts layer with MXFP4 parameters in the checkpoint layout."""
+    layer = torch.nn.Module()
+    layer.layer_name = f"model.layers.{layer_index}.ffn.experts"
+    for name, shape in (
+        ("w13_weight", (2, 512, 256)),
+        ("w2_weight", (2, 512, 128)),
+        ("w13_weight_scale", (2, 512, 16)),
+        ("w2_weight_scale", (2, 512, 8)),
+    ):
+        data = torch.randint(0, 255, shape, dtype=torch.uint8)
+        layer.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+    return layer
+
+
+_EXPERT_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+
+
+def _patch_nosync_loading(monkeypatch, case: str, seen: list, logs: list):
+    """Stand-ins for the checks, FlashInfer and Humming's conversion."""
+
+    def humming(self, layer):
+        seen.append("humming")
+        self.moe_kernel = "Humming modular kernel"
+
+    def rearrange(layer):
+        seen.append("copy")
+        return SimpleNamespace(
+            w13=layer.w13_weight.data.flip(1).contiguous(),
+            w2=layer.w2_weight.data,
+            w13_scale=layer.w13_weight_scale.data.reshape(2, -1).clone(),
+            w2_scale=layer.w2_weight_scale.data.reshape(2, -1).clone(),
+        )
+
+    class FakeNosync:
+        capacity = 224
+
+        def __init__(self, moe, settings, weights):
+            if case == "rejected":
+                raise ValueError("FlashInfer geometry check")
+            self.weights = weights
+            seen.append("build")
+
+        def warmup(self):
+            seen.append("warmup")
+
+    monkeypatch.setattr(Mxfp4MoEMethod, "process_weights_after_loading", humming)
+    monkeypatch.setattr(
+        quantization,
+        "unsupported_reasons",
+        lambda layer, settings: ("EPLB",) if case == "unsupported" else (),
+    )
+    monkeypatch.setattr(
+        quantization, "warn_if_gin_traffic_class_unset", lambda s: seen.append("tc")
+    )
+    monkeypatch.setattr(quantization, "nosync_expert_weights", rearrange)
+    monkeypatch.setattr(
+        quantization,
+        "log_nosync_off",
+        lambda subject, reasons, info=False: logs.append((subject, info)),
+    )
+    monkeypatch.setattr(quantization, "FlashInferNosyncMoE", FakeNosync)
+    return FakeNosync
+
+
+def _nosync_method(case: str) -> quantization.HummingMxfp4MoEMethod:
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+        NosyncSettings,
+    )
+
+    method = object.__new__(quantization.HummingMxfp4MoEMethod)
+    method.moe_kernel = None
+    if case != "off":
+        method._nosync_settings = NosyncSettings("auto", 224)
+    method._num_target_layers = 43
+    method.moe = SimpleNamespace(ep_size=16)
+    return method
+
+
+@pytest.mark.parametrize(
+    ("case", "events", "logged"),
+    [
+        ("target", ["copy", "build", "tc", "warmup"], []),
+        ("off", ["humming"], []),
+        ("draft", ["humming"], [("the DSpark/MTP draft layers", True)]),
+        ("unsupported", ["humming"], [("the routed experts", False)]),
+        ("rejected", ["copy", "humming"], [("the routed experts", False)]),
+    ],
+)
+def test_humming_mxfp4_layers_hold_one_expert_layout(monkeypatch, case, events, logged):
+    """A target layer the kernel serves gets its experts in the kernel's
+    layout, which releases the checkpoint's, and no Humming conversion or
+    modular kernel. Every other layer, the draft layers among them, gets
+    Humming alone, with one log line."""
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    seen: list[str] = []
+    logs: list[tuple[str, bool]] = []
+    fake = _patch_nosync_loading(monkeypatch, case, seen, logs)
+    method = _nosync_method(case)
+    layer = _expert_layer(43 if case == "draft" else 42)
+    checkpoint = [getattr(layer, n).data_ptr() for n in _EXPERT_PARAMS]
+    storages = [
+        StorageWeakRef(getattr(layer, n).untyped_storage()) for n in _EXPERT_PARAMS
+    ]
+    method.process_weights_after_loading(layer)
+    assert seen == events
+    assert logs == logged
+    params = [getattr(layer, n).data for n in _EXPERT_PARAMS]
+    if case != "target":
+        assert method._nosync is None
+        assert [p.data_ptr() for p in params] == checkpoint
+        return
+    assert isinstance(method._nosync, fake) and method.moe_kernel is None
+    kernel = method._nosync.weights
+    held = (kernel.w13, kernel.w2, kernel.w13_scale, kernel.w2_scale)
+    assert [p.data_ptr() for p in params] == [t.data_ptr() for t in held]
+    del params, kernel, held
+    # Only w2 keeps the checkpoint's storage, whose layout the kernel shares.
+    assert [s.expired() for s in storages] == [True, False, True, True]
+    with pytest.raises(NotImplementedError, match="reloading weights"):
+        method.process_weights_after_loading(layer)
+
+
+def test_humming_mxfp4_nosync_rejects_pre_processed_weights(monkeypatch):
+    """Weights processed elsewhere (the IPC weight cache, a kernel-format
+    reload) hold Humming's layout or another process's: a layer bound for the
+    nosync kernel refuses them at load, while Humming layers take them."""
+    from vllm.model_executor.utils import weights_already_processed
+
+    seen: list[str] = []
+    _patch_nosync_loading(monkeypatch, "target", seen, [])
+    method = _nosync_method("target")
+    with (
+        weights_already_processed(),
+        pytest.raises(ValueError, match="cannot take weights processed elsewhere"),
+    ):
+        method.process_weights_after_loading(_expert_layer(42))
+    assert seen == []
+    with weights_already_processed():
+        method.process_weights_after_loading(_expert_layer(43))
+        _nosync_method("off").process_weights_after_loading(_expert_layer(42))
+    assert seen == ["humming", "humming"]
+
+
+@pytest.mark.parametrize("capability", [90, 100])
+def test_nosync_off_outside_sm12x_and_for_nvfp4(monkeypatch, capability):
+    """Other GPUs and NVFP4 experts keep their methods and say why once."""
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+        NosyncSettings,
+    )
+
+    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
+    monkeypatch.setattr(
+        quantization, "nosync_settings", lambda: NosyncSettings("auto", 224)
+    )
+    monkeypatch.setattr(
+        quantization, "device_capability", lambda: divmod(capability, 10)
+    )
+    logs: list[tuple[str, tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        quantization,
+        "log_nosync_off",
+        lambda subject, reasons, info=False: logs.append((subject, tuple(reasons))),
+    )
+    monkeypatch.setattr(
+        Mxfp4MoEMethod,
+        "__init__",
+        lambda self, moe, activation_key=None: setattr(self, "experts_cls", None),
+    )
+    quantization.mxfp4_moe_method(SimpleNamespace(moe_backend="auto"))
+    major, minor = divmod(capability, 10)
+    assert logs == [
+        ("the routed experts", (f"compute capability {major}.{minor}, needs 12.0",))
+    ]
+    monkeypatch.setattr(
+        quantization, "ModelOptNvFp4FusedMoE", lambda quant_config, moe_config: None
+    )
+    quantization.nvfp4_moe_method(None, SimpleNamespace())  # type: ignore[arg-type]
+    assert logs[-1][0] == "the NVFP4 routed experts"
