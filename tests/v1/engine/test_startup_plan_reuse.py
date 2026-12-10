@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """When engine boots reuse a startup plan (`VLLM_ENABLE_STARTUP_PLAN`): every
-data-parallel rank together or none, and only under the same sizing settings."""
+rank of the world group together or none, and only under the same sizing
+settings."""
 
 import logging
 import multiprocessing as mp
@@ -28,27 +29,17 @@ from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.startup_plan import compute_plan_fingerprint
 
 RESULT_TIMEOUT_S = 240
-NUM_RANKS = 3
 RECORDED_FREE_MEMORY = 40 * GiB_bytes
 RECORDED_KV_BYTES = 20 * GiB_bytes
-# Free memory of each DP rank on the boots after the one that records the
-# plans; None drops that rank's plan.
-BOOTS: dict[str, list[int | None]] = {
-    "every rank fits": [RECORDED_FREE_MEMORY] * NUM_RANKS,
-    "rank 1 is short": [RECORDED_FREE_MEMORY, 39 * GiB_bytes, RECORDED_FREE_MEMORY],
-    "rank 1 is 2 MiB short": [
-        RECORDED_FREE_MEMORY,
-        RECORDED_FREE_MEMORY - (2 << 20),
-        RECORDED_FREE_MEMORY,
-    ],
-    "rank 2 has no plan": [RECORDED_FREE_MEMORY, RECORDED_FREE_MEMORY, None],
-}
-# What follows the decision: skipping profiling, or running its collectives.
-EXPECTED_PATH = {
-    "every rank fits": "pinned_kv_cache",
-    "rank 1 is short": "profile_run",
-    "rank 1 is 2 MiB short": "pinned_kv_cache",
-    "rank 2 has no plan": "profile_run",
+# Free memory of rank 1 on the boots after the one that records the plans (the
+# other ranks have RECORDED_FREE_MEMORY), and the path every rank must take:
+# skipping profiling, or running its collectives. In the last boot the last
+# rank has lost its plan.
+BOOTS = {
+    "every rank fits": (RECORDED_FREE_MEMORY, "pinned_kv_cache"),
+    "rank 1 is short": (39 * GiB_bytes, "profile_run"),
+    "rank 1 is 2 MiB short": (RECORDED_FREE_MEMORY - (2 << 20), "pinned_kv_cache"),
+    "last rank has no plan": (RECORDED_FREE_MEMORY, "profile_run"),
 }
 COLLECTIVES = (
     "all_reduce",
@@ -69,8 +60,15 @@ class _PlanLog(logging.Handler):
             self.lines.append(record.getMessage())
 
 
-def _boot_dp_rank(dp_rank: int, master_port: int, cache_root: str, result: Queue):
-    """Record this DP rank's plan, then boot through BOOTS and report, per boot,
+def _boot_rank(
+    rank: int,
+    data_parallel_size: int,
+    tensor_parallel_size: int,
+    port: int,
+    cache_root: str,
+    result: Queue,
+):
+    """Record this rank's plan, then boot through BOOTS and report, per boot,
     the collectives the plan decision ran, the path it took and the log lines."""
     try:
         os.environ["VLLM_ENABLE_STARTUP_PLAN"] = "1"
@@ -84,22 +82,33 @@ def _boot_dp_rank(dp_rank: int, master_port: int, cache_root: str, result: Queue
         )
         from vllm.v1.worker import startup_plan
 
+        num_ranks = data_parallel_size * tensor_parallel_size
+        dp_rank, engine_rank = divmod(rank, tensor_parallel_size)
         parallel_config = ParallelConfig(
-            data_parallel_size=NUM_RANKS, data_parallel_rank=dp_rank
+            data_parallel_size=data_parallel_size,
+            data_parallel_rank=dp_rank,
+            tensor_parallel_size=tensor_parallel_size,
         )
+        # A data-parallel world joins through the DP master address rather than
+        # the init method below.
         parallel_config.data_parallel_master_ip = "127.0.0.1"
-        parallel_config._data_parallel_master_port_list = [master_port]
+        parallel_config._data_parallel_master_port_list = [port]
         vllm_config = VllmConfig(parallel_config=parallel_config)
         with set_current_vllm_config(vllm_config):
             init_distributed_environment(
-                world_size=1, rank=0, local_rank=0, backend="gloo"
+                world_size=tensor_parallel_size,
+                rank=engine_rank,
+                distributed_init_method=f"tcp://127.0.0.1:{port}",
+                local_rank=engine_rank,
+                backend="gloo",
             )
         cpu_group = get_world_group().cpu_group
+        assert get_world_group().world_size == num_ranks
 
         def worker(free_memory: int) -> SimpleNamespace:
             return SimpleNamespace(
                 vllm_config=vllm_config,
-                rank=0,
+                rank=engine_rank,
                 parallel_config=parallel_config,
                 init_snapshot=SimpleNamespace(free_memory=free_memory),
                 cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
@@ -109,7 +118,9 @@ def _boot_dp_rank(dp_rank: int, master_port: int, cache_root: str, result: Queue
         startup_plan.maybe_save_startup_plan(
             worker(RECORDED_FREE_MEMORY), RECORDED_KV_BYTES
         )
-        plan_path = startup_plan._plan_path(compute_plan_fingerprint(vllm_config, 0, 1))
+        plan_path = startup_plan._plan_path(
+            compute_plan_fingerprint(vllm_config, engine_rank, tensor_parallel_size)
+        )
 
         trace: list[str] = []
 
@@ -130,12 +141,11 @@ def _boot_dp_rank(dp_rank: int, master_port: int, cache_root: str, result: Queue
         vllm_logger.setLevel(logging.INFO)
 
         outcomes = {}
-        for boot, free_memories in BOOTS.items():
-            free_memory = free_memories[dp_rank]
+        for boot, (rank_1_free_memory, _) in BOOTS.items():
+            free_memory = rank_1_free_memory if rank == 1 else RECORDED_FREE_MEMORY
             dist.barrier(group=cpu_group)
-            if free_memory is None:
+            if boot == "last rank has no plan" and rank == num_ranks - 1:
                 os.remove(plan_path)
-                free_memory = RECORDED_FREE_MEMORY
             dist.barrier(group=cpu_group)
             trace.clear()
             log.lines.clear()
@@ -144,26 +154,45 @@ def _boot_dp_rank(dp_rank: int, master_port: int, cache_root: str, result: Queue
             pinned = booted.cache_config.kv_cache_memory_bytes == RECORDED_KV_BYTES
             trace.append("pinned_kv_cache" if pinned else "profile_run")
             outcomes[boot] = (list(trace), list(log.lines))
-        result.put((dp_rank, outcomes, None))
+        result.put((rank, outcomes, None))
     except Exception:
-        result.put((dp_rank, None, traceback.format_exc()))
+        result.put((rank, None, traceback.format_exc()))
 
 
 @pytest.mark.skipif(
     not torch.distributed.is_gloo_available(), reason="gloo backend required"
 )
-def test_dp_ranks_apply_their_plans_together_or_not_at_all(tmp_path):
+@pytest.mark.parametrize(
+    ("data_parallel_size", "tensor_parallel_size"),
+    # The DP/EP world of a data-parallel MoE engine (PRO 6000 DeepSeek-V4.1),
+    # and the TP world of one engine (B300 Kimi-K3.1 runs TP8 x DCP8).
+    [(3, 1), (1, 8)],
+    ids=["dp3", "tp8"],
+)
+def test_ranks_apply_their_plans_together_or_not_at_all(
+    tmp_path, data_parallel_size: int, tensor_parallel_size: int
+):
     """A rank that applies its plan skips profile_run(), whose collectives the
-    other ranks run, so one rank that cannot apply its plan makes all of them
-    profile. Each DP rank keeps its own plan, and a 2 MiB shortfall is noise."""
+    other ranks of the world group run, so one rank that cannot apply its plan
+    makes all of them profile. Each rank keeps its own plan, and a 2 MiB
+    shortfall is noise."""
+    num_ranks = data_parallel_size * tensor_parallel_size
     ctx = mp.get_context("spawn")
     result: Queue = ctx.Queue()
-    master_port = get_open_port()
+    port = get_open_port()
     procs = [
         ctx.Process(
-            target=_boot_dp_rank, args=(dp_rank, master_port, str(tmp_path), result)
+            target=_boot_rank,
+            args=(
+                rank,
+                data_parallel_size,
+                tensor_parallel_size,
+                port,
+                str(tmp_path),
+                result,
+            ),
         )
-        for dp_rank in range(NUM_RANKS)
+        for rank in range(num_ranks)
     ]
     for proc in procs:
         proc.start()
@@ -180,21 +209,21 @@ def test_dp_ranks_apply_their_plans_together_or_not_at_all(tmp_path):
                 proc.kill()
 
     outcomes: dict[int, dict] = {}
-    for dp_rank, outcome, error in reports:
-        assert outcome is not None, f"DP rank {dp_rank} failed:\n{error}"
-        outcomes[dp_rank] = outcome
-    for boot, path in EXPECTED_PATH.items():
-        traces = [outcomes[dp_rank][boot][0] for dp_rank in range(NUM_RANKS)]
-        assert traces == [traces[0]] * NUM_RANKS, f"{boot}: {traces}"
+    for rank, outcome, error in reports:
+        assert outcome is not None, f"rank {rank} failed:\n{error}"
+        outcomes[rank] = outcome
+    for boot, (_, path) in BOOTS.items():
+        traces = [outcomes[rank][boot][0] for rank in range(num_ranks)]
+        assert traces == [traces[0]] * num_ranks, f"{boot}: {traces}"
         assert traces[0][-1] == path, f"{boot}: {traces[0]}"
 
     # The first rank logs one line naming the rank that forced the fallback.
-    logs = [outcomes[dp_rank]["rank 1 is short"][1] for dp_rank in range(NUM_RANKS)]
-    assert logs[1:] == [[]] * (NUM_RANKS - 1), logs
+    logs = [outcomes[rank]["rank 1 is short"][1] for rank in range(num_ranks)]
+    assert logs[1:] == [[]] * (num_ranks - 1), logs
     assert len(logs[0]) == 1, logs[0]
     assert "rank 1 has 39.0 GiB free, less than the 40.0 GiB" in logs[0][0]
-    # Every rank kept its own plan; rank 2 dropped its one.
-    assert len(os.listdir(tmp_path / "startup_plan")) == NUM_RANKS - 1
+    # Every rank kept its own plan; the last one dropped it.
+    assert len(os.listdir(tmp_path / "startup_plan")) == num_ranks - 1
 
 
 @pytest.mark.parametrize(
