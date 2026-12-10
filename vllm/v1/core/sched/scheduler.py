@@ -1518,6 +1518,15 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
+                if (
+                    not loads_only
+                    and prefill_limits.get(request_id) == 0
+                ):
+                    # Deferred for this step by dual-lane residual_sjf so fresh
+                    # express turns behind an unserved aged request can admit.
+                    skip_request(request_queue)
+                    continue
+
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.

@@ -265,9 +265,13 @@ def get_prefill_token_limits(
     # that can finish within a single chunk/step. Cap concurrent multi-chunk
     # resident prefills so incoming giant cold prompts do not bloat KV/SSM,
     # while single-chunk express requests always pass through immediately.
+    # Also scan past aged multi-chunk requests at the head of `pending` (marking
+    # their step limit 0 so the waiting loop skips them cleanly) so an unserved
+    # aged waiting request cannot HOL-block fresh express turns behind it.
     active_multi_chunk = sum(
         1 for r in prefills if (r.num_tokens - r.num_computed_tokens) > avail
     )
+    skipped_aged_waiting: list[Request] = []
     express_running = deque(
         sorted(
             (
@@ -284,6 +288,16 @@ def get_prefill_token_limits(
     )
     while token_budget > 0 and input_budget > draft_slots:
         skip_leading_async_loads()
+        while (
+            pending
+            and not _is_recovering(pending[0])
+            and is_aged(pending[0])
+            and residual_tokens_fn(pending[0]) > single_step_cap
+        ):
+            aged_req = pending.popleft()
+            skipped_aged_waiting.append(aged_req)
+            limits.setdefault(aged_req.request_id, 0)
+            skip_leading_async_loads()
         while express_running and remaining_running_demand(express_running[0]) <= 0:
             express_running.popleft()
         has_run = bool(express_running)
@@ -294,10 +308,6 @@ def get_prefill_token_limits(
         has_wait = (
             bool(pending)
             and free_slots > 0
-            and (
-                not is_aged(pending[0])
-                or residual_tokens_fn(pending[0]) <= single_step_cap
-            )
             and not (
                 wait_is_multi_chunk
                 and max_concurrent_multi_chunk_prefills > 0
@@ -318,6 +328,10 @@ def get_prefill_token_limits(
             if not grant_running(req, token_budget):
                 break
 
+    # Restore skipped aged waiting requests in original order for Phase 3 overflow.
+    for aged_req in reversed(skipped_aged_waiting):
+        pending.appendleft(aged_req)
+
     # Phase 3: work-conserving overflow returns unused express budget to
     # remaining aged prefills, then any remaining waiting requests.
     if token_budget > 0 and input_budget > 0:
@@ -328,5 +342,13 @@ def get_prefill_token_limits(
                 break
             if not grant_waiting_head(token_budget):
                 break
+
+    # Drop zero-limit placeholders for waiting requests unless a later waiting
+    # request was actually reserved (otherwise the waiting loop does not need
+    # to skip past them).
+    if not reserved_waiting:
+        for aged_req in skipped_aged_waiting:
+            if limits.get(aged_req.request_id) == 0:
+                del limits[aged_req.request_id]
 
     return limits, reserved_waiting, has_async_load
