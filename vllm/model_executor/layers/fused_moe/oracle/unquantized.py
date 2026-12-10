@@ -9,7 +9,7 @@ import torch
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS, MoEBackend
+from vllm.config.kernel import MoEBackend
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -317,19 +317,18 @@ def select_unquantized_moe_backend(
         return oracle.return_or_raise(UnquantizedMoeBackend.MOONEP, AVAILABLE_BACKENDS)
 
     runner_backend = moe_config.moe_backend
-    # 'humming', 'marlin', 'b12x', RDNA3 int4, and FlashInfer MoE-EP backends
-    # are quantization-only; an unquantized layer (e.g. excluded via
-    # modules_to_not_convert, or an unquantized MTP draft of a quantized model)
-    # falls through to auto instead of erroring.
-    if runner_backend not in (
+    # 'humming', 'marlin', 'b12x' and the RDNA3 int4 backends are quantization-only; an
+    # unquantized layer (e.g. excluded via modules_to_not_convert, or an
+    # unquantized MTP draft of a quantized model) falls through to auto instead
+    # of erroring.
+    if runner_backend not in [
         "auto",
         "humming",
         "marlin",
         "b12x",
         "rdna3",
         "rdna3_int4_int8",
-        *FLASHINFER_MOE_EP_BACKENDS,
-    ):
+    ]:
         requested_backend = map_unquantized_backend(runner_backend)
         if (
             moe_config.activation_format.is_batched

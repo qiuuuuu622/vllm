@@ -20,7 +20,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.eplb import initial_placement
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
@@ -843,13 +842,6 @@ class DeepseekV4MoE(nn.Module):
                 vllm_config,
                 num_experts=self.n_physical_experts,
                 num_logical_experts=self.n_logical_experts,
-                phys2log=initial_placement.layer_row(
-                    parallel_config,
-                    extract_layer_index(prefix),
-                    self.n_logical_experts,
-                    self.n_physical_experts,
-                    ep_size,
-                ),
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.hidden_size,
                 intermediate_size=config.moe_intermediate_size,

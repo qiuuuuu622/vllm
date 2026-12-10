@@ -16,7 +16,6 @@ from dataclasses import dataclass, replace
 from inspect import signature
 from typing import Any, ClassVar, Literal
 
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -319,7 +318,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         weight_format: MegaMoEWeightFormat,
         shared_experts: nn.Module | None = None,
         num_logical_experts: int | None = None,
-        phys2log: np.ndarray | None = None,
         fast_math: bool = True,
         max_num_tokens: int | None = None,
         l2_input_scale: float | None = None,
@@ -353,7 +351,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.num_logical_experts = (
             num_logical_experts if num_logical_experts is not None else num_experts
         )
-        self.phys2log = phys2log
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -550,16 +547,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
-        return [
-            p - self.experts_start_idx
-            for p in range(self.experts_start_idx, self.experts_end_idx)
-            if (
-                int(self.phys2log[p])
-                if self.phys2log is not None
-                else p % self.num_logical_experts
-            )
-            == expert_id
-        ]
+        physical_ids: list[int] = []
+        for p in range(self.experts_start_idx, self.experts_end_idx):
+            if p % self.num_logical_experts == expert_id:
+                physical_ids.append(p - self.experts_start_idx)
+        return physical_ids
 
     def weight_loader(
         self,

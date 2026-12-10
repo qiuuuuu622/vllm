@@ -4,7 +4,6 @@
 
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -138,14 +137,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         swiglu_limit: float | None,
         fuse_shared_expert: bool = False,
         num_logical_experts: int | None = None,
-        phys2log: np.ndarray | None = None,
         prefix: str = "",
     ):
         """`num_experts` counts physical routed experts across EP ranks,
         EPLB redundant slots included; `num_logical_experts` the checkpoint's.
-        `phys2log`: the logical expert of every physical slot in the EPLB
-        initial placement the weights load in; None is the default placement
-        (physical `p` holds `p % num_logical`).
         """
         super().__init__()
         ep_group = get_ep_group()
@@ -174,7 +169,6 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
         self.prefix = prefix
         self.eplb_state = EplbLayerState()
-        self.phys2log = phys2log
 
         def make_param(rows: int, cols: int) -> nn.Parameter:
             param = nn.Parameter(
@@ -217,17 +211,13 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank
-        under EPLB's initial placement."""
+        under EPLB's initial placement (physical `p` holds `p % num_logical`).
+        """
         start = self.experts_start_idx
         return [
             p - start
             for p in range(start, start + self.num_routed_local_experts)
-            if (
-                int(self.phys2log[p])
-                if self.phys2log is not None
-                else p % self.num_logical_experts
-            )
-            == expert_id
+            if p % self.num_logical_experts == expert_id
         ]
 
     def load_shared_expert(self, shared_experts: nn.Module) -> None:

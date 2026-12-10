@@ -1185,11 +1185,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             )
         ):
             can_fold = (
-                self.nvfp4_backend
-                in (
-                    NvFp4MoeBackend.MARLIN,
-                    NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
-                )
+                self.nvfp4_backend == NvFp4MoeBackend.MARLIN
                 and layer.activation
                 in (MoEActivation.SILU, MoEActivation.GELU, MoEActivation.GELU_TANH)
                 and getattr(layer, "swiglu_alpha", None) in (None, 1.0)
@@ -1200,16 +1196,6 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 ratio = fold_w13_global_scale_into_w2(
                     layer.w13_weight_scale_2.data, layer.w2_weight_scale_2.data
                 )
-                if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE:
-                    # The up half comes out scaled by 1 / ratio before FC2
-                    # requantization, so scale w2_input_scale by 1 / ratio to
-                    # keep the intermediate quantization range aligned and avoid
-                    # E4M3 overflow when ratio < 1.
-                    w2_in = layer.w2_input_scale.data
-                    safe_ratio = torch.where(
-                        ratio > 0, ratio, torch.ones_like(ratio)
-                    ).to(w2_in.dtype)
-                    w2_in.div_(safe_ratio)
                 logger.info_once(
                     "NVFP4 MoE: w1/w3 global scales differ (gs_up/gs_gate "
                     "%.4g..%.4g); folded the ratio into the w2 global scale "

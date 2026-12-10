@@ -249,10 +249,8 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             gate_outside_runner=gate_outside_runner,
         )
         self.routing_front: RoutingFront | None = None
-        if (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
-            and not self.use_native_mega_moe
+        if current_platform.is_cuda() and current_platform.is_device_capability_family(
+            120
         ):
             from .ops import routing_front
 
@@ -398,8 +396,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
 
     def _can_pad_token_parallel_output(self) -> bool:
         return (
-            not getattr(self, "use_native_mega_moe", False)
-            and hasattr(self.experts, "supports_padded_output_rows")
+            hasattr(self.experts, "supports_padded_output_rows")
             and self.experts.supports_padded_output_rows()
         )
 
@@ -408,7 +405,6 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         x: torch.Tensor,
         num_tokens: int,
         input_ids: torch.Tensor | None,
-        mega_gate_metadata: MegaGateRoutingMetadata | None = None,
         *,
         output_row_multiple: int = 1,
     ) -> torch.Tensor | MoEOutput:
@@ -478,7 +474,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                     shared_experts_input=shared_in,
                     output_row_multiple=output_row_multiple,
                 )
-            return self(hidden_states, input_ids, mega_gate_metadata)
+            return self(hidden_states, input_ids)
         assert front is not None
         logger.info_once(
             "DSV4.1 token-parallel MoE: rows routed locally and gathered as %s "
@@ -1503,7 +1499,6 @@ class DeepseekV4DecoderLayer(nn.Module):
                 x,
                 positions.shape[0],
                 input_ids,
-                mega_gate_metadata,
                 output_row_multiple=tp_size,
             )
             if isinstance(out, MoEOutput):
@@ -1517,9 +1512,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             if self.ffn.finalize_in_layer:
                 x = moe_all_reduce(x)
         elif self.token_parallel:
-            x = tensor_model_parallel_all_reduce(
-                self.ffn(x, input_ids, mega_gate_metadata)
-            )
+            x = tensor_model_parallel_all_reduce(self.ffn(x, input_ids))
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
@@ -2442,7 +2435,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.parallel_config.tensor_parallel_size == 1
                 and not self.use_sequence_parallel
                 and not self.fuse_mhc_all_reduce
-                and not self.use_native_mega_moe
             ):
                 for layer, successor in zip(local_layers, [*local_layers[1:], None]):
                     if (
@@ -2698,9 +2690,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         assert self.boundary_cache is not None and self.boundary_layer_idx is not None
         assert get_pp_group().is_first_rank
-        ids_dtype = torch.int64 if self.use_native_mega_moe else torch.int32
-        if self.use_native_mega_moe and input_ids is not None:
-            input_ids = input_ids.to(torch.int64)
 
         full_num_tokens = positions.shape[0]
         boundary_layer = self.boundary_layer_idx
@@ -2734,7 +2723,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     # `_dummy_run()` supplies `inputs_embeds` with `input_ids=None`;
                     # synthesize a zero token id so idle DP ranks replay the
                     # captured encoder CUDA graph in lockstep with active peers.
-                    dec_input_ids = positions.new_zeros(1, dtype=ids_dtype)
+                    dec_input_ids = positions.new_zeros(1, dtype=torch.int32)
                     dec_inputs_embeds = None
                 else:
                     dec_input_ids = (
@@ -2940,7 +2929,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     and not self.use_sequence_parallel
                 ):
                     dec_run_input_ids = (
-                        positions.new_zeros(full_num_tokens, dtype=ids_dtype)
+                        positions.new_zeros(full_num_tokens, dtype=torch.int32)
                         if run_input_ids is None
                         else run_input_ids
                     )
