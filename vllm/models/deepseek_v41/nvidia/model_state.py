@@ -76,6 +76,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.gpu.tail_window import tail_window_mask
 from vllm.v1.worker.ubatch_utils import UBatchSlice, get_num_ubatches
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -679,20 +680,14 @@ def token_parallel_window_rows(
     row's request, feed the window of that share's first queries. The rows are
     local to the share, in order.
     """
-    need = np.zeros(tp_size * shard + 1, dtype=np.int32)
+    rows = tail_window_mask(query_start_loc, tp_size * shard, window)
     starts, ends = query_start_loc[:-1], query_start_loc[1:]
-    np.add.at(need, np.maximum(starts, ends - window), 1)
-    np.add.at(need, ends, -1)
     for rank in range(1, tp_size):
         first = rank * shard
         if first >= num_tokens:
             break
         req = int(np.searchsorted(ends, first, side="right"))
-        lo = max(int(starts[req]), first - window)
-        if lo < first:
-            need[lo] += 1
-            need[first] -= 1
-    rows = np.cumsum(need[:-1]) > 0
+        rows[max(int(starts[req]), first - window) : first] = True
     return [np.flatnonzero(rows[r * shard : (r + 1) * shard]) for r in range(tp_size)]
 
 

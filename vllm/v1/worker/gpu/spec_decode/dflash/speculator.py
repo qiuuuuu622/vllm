@@ -38,6 +38,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
+from vllm.v1.worker.gpu.tail_window import tail_window_mask
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
@@ -52,20 +53,12 @@ def _sliding_window_tail_rows(
     rows, or `None` when every request already fits inside `window`."""
     if num_reqs <= 0 or window <= 0:
         return None
-    starts = query_start_loc_np[:num_reqs]
-    ends = query_start_loc_np[1 : num_reqs + 1]
-    query_lens = ends - starts
-    if not (query_lens > window).any():
+    query_start_loc = query_start_loc_np[: num_reqs + 1]
+    if not (np.diff(query_start_loc) > window).any():
         return None
-    tail_starts = np.maximum(starts, ends - window)
-    slices = [
-        np.arange(int(s), int(e), dtype=np.int64)
-        for s, e in zip(tail_starts, ends)
-        if e > s
-    ]
-    if not slices:
-        return None
-    return np.concatenate(slices)
+    return np.flatnonzero(
+        tail_window_mask(query_start_loc, int(query_start_loc[-1]), window)
+    )
 
 
 class DFlashSpeculator(DraftModelSpeculator):

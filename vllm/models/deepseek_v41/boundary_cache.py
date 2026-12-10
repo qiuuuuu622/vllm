@@ -59,6 +59,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
 )
+from vllm.v1.worker.gpu.tail_window import tail_window_mask
 
 # Page-size ceiling chosen below the smallest DeepSeek-V4.1 Global Group
 # anchor page (`58,368 B` for `nvfp4_ds_mla` + MXFP4 indexer, `68,608 B` for
@@ -184,16 +185,8 @@ def token_parallel_tail_rows(
 ) -> list[np.ndarray]:
     """Per TP rank, local shard indices of each request's trailing `window`
     rows (the only boundary rows Decode can ever rewind over)."""
-    total_slots = tp_size * shard
-    need = np.zeros(total_slots + 1, dtype=np.int32)
-    starts = query_start_loc[:-1]
-    ends = np.minimum(query_start_loc[1:], num_tokens)
-    tail_starts = np.maximum(starts, ends - window)
-    valid = tail_starts < ends
-    if valid.any():
-        np.add.at(need, tail_starts[valid], 1)
-        np.add.at(need, ends[valid], -1)
-    mask = np.cumsum(need[:-1]) > 0
+    mask = np.zeros(tp_size * shard, dtype=bool)
+    mask[:num_tokens] = tail_window_mask(query_start_loc, num_tokens, window)
     return [np.flatnonzero(mask[r * shard : (r + 1) * shard]) for r in range(tp_size)]
 
 
