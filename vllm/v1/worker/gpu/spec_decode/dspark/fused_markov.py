@@ -275,8 +275,7 @@ class FusedMarkovChainSampler:
     and greedy (`temperature == 0`) requests in the same batch, replicated and
     batch-sharded `DraftLogitsCache`, narrowed draft blocks (`n_spec <=
     num_steps`), `DSparkConfidenceHead`, arbitrary `markov_rank`, and
-    recurrent Markov heads. Vocab-sharded drafting is excluded (it uses its
-    own TP-sharded sampler).
+    recurrent Markov heads.
     """
 
     def __init__(
@@ -332,8 +331,6 @@ class FusedMarkovChainSampler:
             return None
         if (
             spec.draft_logits is None
-            or getattr(spec, "vocab_shard_info", None) is not None
-            or getattr(spec.draft_logits, "vocab_sharded", False)
             or spec._d2t_scatter_index is not None
             or spec.draft_watermarker is not None
             or spec.acceptance_estimator is not None
@@ -392,10 +389,6 @@ class FusedMarkovChainSampler:
 
         """
         assert spec.draft_logits is not None
-        if getattr(spec, "vocab_shard_info", None) is not None or getattr(
-            spec.draft_logits, "vocab_sharded", False
-        ):
-            return False, None
         num_rows, n_spec, vocab_size = base_logits.shape
         if (
             num_rows == 0

@@ -231,9 +231,6 @@ def test_post_load_kv_cache_updates_sync_detached_draft_configs(
         def _validate_local_argmax_reduction(self) -> None:
             pass
 
-        def _resolve_vocab_shard_info(self, target_model: nn.Module):
-            return None
-
         def load_draft_model(
             self, target_model: nn.Module, target_attn_layer_names: set[str]
         ) -> nn.Module:

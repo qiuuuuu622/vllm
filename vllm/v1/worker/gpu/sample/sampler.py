@@ -36,12 +36,6 @@ from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
-from vllm.v1.worker.gpu.sample.vocab_shard import VocabShardInfo
-from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
-    apply_sharded_min_p,
-    sharded_gumbel_sample,
-)
-from vllm.v1.worker.gpu.sample.vocab_shard_topk import apply_sharded_top_k_top_p
 from vllm.v1.worker.gpu.states import RequestState
 
 
@@ -71,16 +65,15 @@ class Sampler:
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
-        self.logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
-        self.bad_words_state = BadWordsState(vllm_config, lp_req_state)
-        self.has_custom_logits_processors = bool(custom_logits_processors)
+        logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
+        bad_words_state = BadWordsState(vllm_config, lp_req_state)
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
         self.logits_processors: list[LogitsProcessor] = [
-            self.logit_bias_state,
+            logit_bias_state,
             self.penalties_state,
-            self.bad_words_state,
+            bad_words_state,
             *custom_logits_processors,
         ]
 
@@ -360,112 +353,3 @@ class Sampler:
                 use_fp64=self.use_fp64_gumbel,
             )
         return sampled, processed_logits
-
-    def can_sample_vocab_sharded(self, idx_mapping_np: np.ndarray) -> bool:
-        """Pure-CPU check whether this batch can stay vocab-sharded end-to-end."""
-        if (
-            self.return_sampling_mask
-            or self.compute_nans
-            or self.has_custom_logits_processors
-            or self.get_logprobs_dims(idx_mapping_np) is not None
-        ):
-            return False
-        if idx_mapping_np.size == 0:
-            return True
-        if np.any(self.logit_bias_state.use_logit_bias[idx_mapping_np]):
-            return False
-        if np.any(self.penalties_state.use_penalty[idx_mapping_np]):
-            return False
-        if int(self.bad_words_state.num_bad_words.np[idx_mapping_np].max()) > 0:
-            return False
-        return not (
-            self.thinking_budget_state.enabled
-            and np.any(self.thinking_budget_state.use_thinking_budget[idx_mapping_np])
-        )
-
-    def apply_sharded_sampling_params(
-        self,
-        local_logits: torch.Tensor,
-        expanded_idx_mapping: torch.Tensor,
-        idx_mapping_np: np.ndarray,
-        shard_info: VocabShardInfo,
-    ) -> torch.Tensor:
-        """Apply temperature, min_p, top_k, and top_p to vocab-sharded logits."""
-        if not np.any(self.needs_logits_processing[idx_mapping_np]):
-            return local_logits
-        local_logits = torch.empty_like(local_logits, dtype=torch.float32).copy_(
-            local_logits
-        )
-        self.sampling_states.apply_temperature(
-            local_logits, expanded_idx_mapping, idx_mapping_np
-        )
-        if not np.all(self.sampling_states.min_p.np[idx_mapping_np] == 0.0):
-            apply_sharded_min_p(
-                local_logits,
-                expanded_idx_mapping,
-                self.sampling_states.min_p.gpu,
-                shard_info,
-            )
-        top_k, top_p = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np
-        )
-        if top_k is not None or top_p is not None:
-            vocab_size = shard_info.org_vocab_size
-            top_k_np = self.sampling_states.top_k.np[idx_mapping_np]
-            top_p_np = self.sampling_states.top_p.np[idx_mapping_np]
-            active_k = top_k_np[top_k_np < vocab_size]
-            max_active_k = int(active_k.max()) if active_k.size > 0 else 0
-            apply_sharded_top_k_top_p(
-                local_logits,
-                top_k,
-                top_p,
-                shard_info,
-                max_active_k=max_active_k,
-                has_topp_only_rows=bool(
-                    np.any((top_k_np >= vocab_size) & (top_p_np < 1.0))
-                ),
-            )
-        return local_logits
-
-    def sample_vocab_sharded(
-        self,
-        local_logits: torch.Tensor,
-        input_batch: InputBatch,
-        shard_info: VocabShardInfo,
-    ) -> SamplerOutput:
-        """Sample directly from `[M, shard_width]` logits without full all-gather."""
-        expanded_idx_mapping = input_batch.expanded_idx_mapping
-        idx_mapping = input_batch.idx_mapping
-        idx_mapping_np = input_batch.idx_mapping_np
-        pos = input_batch.positions[input_batch.logits_indices]
-        processed = self.apply_sharded_sampling_params(
-            local_logits, expanded_idx_mapping, idx_mapping_np, shard_info
-        )
-        sampled = sharded_gumbel_sample(
-            processed,
-            expanded_idx_mapping,
-            self.sampling_states.temperature.gpu,
-            self.sampling_states.seeds.gpu,
-            pos,
-            shard_info=shard_info,
-            apply_temperature=False,
-            is_drafting=False,
-            use_fp64=self.use_fp64_gumbel,
-        )
-        if self.trace_replay_state is not None:
-            self.trace_replay_state.apply_trace(sampled, idx_mapping)
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(input_batch.num_reqs),
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len.gpu,
-        )
-        return SamplerOutput(
-            sampled_token_ids=sampled.view(-1, 1),
-            logprobs_tensors=None,
-            num_nans=None,
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
-            sampling_mask_tensors=None,
-        )

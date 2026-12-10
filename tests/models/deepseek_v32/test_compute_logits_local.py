@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for DeepSeek V2/V3.2 & MTP compute_logits_local and vocab sharding."""
 
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,19 +21,12 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV3ForCausalLM,
     GlmMoeDsaForCausalLM,
 )
-from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.models.deepseek_v32.amd.model import (
     DeepseekV32ForCausalLM as AmdDeepseekV32ForCausalLM,
 )
 from vllm.models.deepseek_v32.nvidia.model import (
     DeepseekV32ForCausalLM as NvidiaDeepseekV32ForCausalLM,
 )
-from vllm.v1.worker.gpu.sample.vocab_shard import (
-    VocabShardInfo,
-    _find_lm_head_and_processor,
-    get_vocab_shard_info,
-)
-from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
 )
@@ -189,12 +181,11 @@ def test_causal_lm_compute_logits_local_matches_shard(
     )
     full_logits = models[0].compute_logits(hidden)
     assert full_logits is not None and full_logits.shape == (3, vocab_size)
-    for m, local in zip(models, local_shards):
-        info = get_vocab_shard_info(m)
-        assert info is not None and local.shape == (3, info.shard_width)
+    for rank, local in enumerate(local_shards):
+        start = rank * local.shape[1]
+        valid = min(local.shape[1], vocab_size - start)
         torch.testing.assert_close(
-            local[:, : info.valid_width],
-            full_logits[:, info.vocab_start : info.vocab_start + info.valid_width],
+            local[:, :valid], full_logits[:, start : start + valid]
         )
 
 
@@ -258,99 +249,12 @@ def test_mtp_compute_logits_local_matches_shard(
         )
         full_logits = models[0].compute_logits(hidden, spec_step_idx=step)
         assert full_logits is not None
-        for m, local in zip(models, local_shards):
-            info = get_vocab_shard_info(m)
-            assert info is not None
+        for rank, local in enumerate(local_shards):
+            start = rank * local.shape[1]
+            valid = min(local.shape[1], vocab_size - start)
             torch.testing.assert_close(
-                local[:, : info.valid_width],
-                full_logits[:, info.vocab_start : info.vocab_start + info.valid_width],
+                local[:, :valid], full_logits[:, start : start + valid]
             )
-
-
-@pytest.mark.parametrize(
-    "wrapper_cls,predictor_cls",
-    [(DeepSeekMTP, DeepSeekMultiTokenPredictor)],
-)
-def test_vocab_shard_info_target_and_mtp(
-    monkeypatch: pytest.MonkeyPatch,
-    wrapper_cls: type[nn.Module],
-    predictor_cls: type[nn.Module],
-) -> None:
-    vocab_size, hidden_size, tp_size, tp_rank = 154880, 16, 8, 3
-    mk = lambda v=vocab_size, r=tp_rank, s=tp_size: _make_tp_head(  # noqa: E731
-        monkeypatch, v, hidden_size, r, s, padding_size=64
-    )
-    target = _build_causal_lm(
-        NvidiaDeepseekV32ForCausalLM, mk(), _make_processor(vocab_size)
-    )
-    target_info = get_vocab_shard_info(target)
-    assert target_info == VocabShardInfo(3, 8, 3 * 19360, 19360, 19360, 154880)
-
-    mtp_standalone = _build_mtp_model(
-        wrapper_cls, predictor_cls, [mk()], _make_processor(vocab_size)
-    )
-    assert get_vocab_shard_info(mtp_standalone) == target_info
-    assert get_vocab_shard_info(mtp_standalone.model) == target_info
-
-    quant_copy_head = mk()
-    mtp_shared = _build_mtp_model(
-        wrapper_cls,
-        predictor_cls,
-        [quant_copy_head],
-        _make_processor(vocab_size),
-        attach_top_lm_head=quant_copy_head,
-    )
-    assert _find_lm_head_and_processor(mtp_shared) == (
-        quant_copy_head,
-        mtp_shared.model.logits_processor,
-    )
-    assert get_vocab_shard_info(mtp_shared) == target_info
-
-    for draft_model in (mtp_standalone, mtp_shared):
-        spec = MTPSpeculator.__new__(MTPSpeculator)
-        spec.vllm_config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                enable_vocab_sharded_sampling=True,
-                prefill_context_parallel_size=1,
-            )
-        )
-        spec.draft_watermarker = None
-        spec.use_acceptance_estimator = False
-        spec.draft_confidence_threshold = None
-        spec.model = draft_model
-        assert spec._resolve_vocab_shard_info(target) == target_info
-
-    assert (
-        get_vocab_shard_info(
-            _build_causal_lm(
-                NvidiaDeepseekV32ForCausalLM,
-                PPMissingLayer(),
-                _make_processor(vocab_size),
-            )
-        )
-        is None
-    )
-    assert (
-        get_vocab_shard_info(
-            _build_causal_lm(
-                NvidiaDeepseekV32ForCausalLM,
-                mk(r=0, s=1),
-                _make_processor(vocab_size),
-            )
-        )
-        is None
-    )
-    assert (
-        get_vocab_shard_info(
-            _build_mtp_model(
-                wrapper_cls,
-                predictor_cls,
-                [mk(), mk(v=vocab_size - 64)],
-                _make_processor(vocab_size),
-            )
-        )
-        is None
-    )
 
 
 def test_multi_module_mtp_speculator_forwards_spec_step_idx() -> None:

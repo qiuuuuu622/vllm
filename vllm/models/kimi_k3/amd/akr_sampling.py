@@ -119,8 +119,6 @@ def _markov_reason(spec) -> str | None:
         return "reduced draft vocabulary or output logit transform"
     if spec.draft_logits is None:
         return "no draft logits cache (greedy drafting)"
-    if getattr(spec.draft_logits, "vocab_sharded", False):
-        return "vocab-sharded draft logits cache"
     return None
 
 
