@@ -531,11 +531,12 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
         self._nosync = nosync
         logger.info_once(
             "flashinfer_moe_ep_nosync: the routed experts run on FlashInfer's SM120 "
-            "nosync MegaMoE over %d EP ranks (transport %r) in calls of up to %d "
-            "tokens per rank, larger batches in chunks; each layer holds its "
-            "experts once, %.0f MiB in the kernel's layout.",
+            "nosync MegaMoE over %d EP ranks (transport %r, activation %r) in calls "
+            "of up to %d tokens per rank, larger batches in chunks; each layer holds "
+            "its experts once, %.0f MiB in the kernel's layout.",
             self.moe.ep_size,
             settings.transport,
+            settings.activation,
             nosync.capacity,
             expert_bytes / 2**20,
         )

@@ -343,6 +343,7 @@ RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 FlashInferMoeEpCombineDtype = Literal["bf16", "int8"]
 FlashInferMoeEpRowSchedule = Literal["auto", "m64", "m128"]
 FlashInferMoeEpNosyncTransport = Literal["auto", "p2p", "nic"]
+FlashInferMoeEpNosyncActivation = Literal["mxfp8", "mxfp4"]
 # Rows per rank the SM120 nosync MegaMoE workspace holds at most.
 FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS = 224
 
@@ -686,6 +687,12 @@ class KernelConfig:
     """Tokens per rank of one nosync MegaMoE call, which sizes the kernel's
     workspace; larger calls run as chunks of this size."""
 
+    flashinfer_moe_ep_nosync_activation: FlashInferMoeEpNosyncActivation = "mxfp8"
+    """Activation format of the SM120 nosync MegaMoE GEMMs over the same
+    MXFP4 weights: `"mxfp8"` (default, W4A8) or `"mxfp4"` (opt-in W4A4:
+    quantizes staged inputs and SwiGLU outputs to E2M1 with UE8M0 per-32
+    scales, halving dispatched rows and intermediate activations)."""
+
     pcie_ipc_ar_codec: Literal["bf16", "int8", "auto"] = "bf16"
     """Wire codec for FlashInfer PCIe IPC all-reduce (`"bf16"` native precision
     default, `"int8"` block-128 symmetric INT8 hypercube on TP4/TP8 BF16/FP16
@@ -759,6 +766,7 @@ class KernelConfig:
         "flashinfer_moe_ep_combine_dtype",
         "flashinfer_moe_ep_row_schedule",
         "flashinfer_moe_ep_nosync_transport",
+        "flashinfer_moe_ep_nosync_activation",
         "pcie_ipc_rs_codec",
         "token_parallel_row_codec",
         mode="before",

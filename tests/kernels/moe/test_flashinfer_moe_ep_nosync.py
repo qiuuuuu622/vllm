@@ -75,16 +75,21 @@ def test_kernel_config_fields():
     assert not default.flashinfer_moe_ep_nosync
     assert default.flashinfer_moe_ep_nosync_transport == "auto"
     assert default.flashinfer_moe_ep_nosync_max_tokens == 224
+    assert default.flashinfer_moe_ep_nosync_activation == "mxfp8"
     config = KernelConfig(
         flashinfer_moe_ep_nosync=True,
         flashinfer_moe_ep_nosync_transport=" NIC ",
         flashinfer_moe_ep_nosync_max_tokens=192,
+        flashinfer_moe_ep_nosync_activation=" MXFP4 ",
     )
     assert config.flashinfer_moe_ep_nosync_transport == "nic"
+    assert config.flashinfer_moe_ep_nosync_activation == "mxfp4"
     for bad in (
         {"flashinfer_moe_ep_nosync_max_tokens": 0},
         {"flashinfer_moe_ep_nosync_max_tokens": 225},
         {"flashinfer_moe_ep_nosync_transport": "lsa"},
+        {"flashinfer_moe_ep_nosync_activation": "nvfp4"},
+        {"flashinfer_moe_ep_nosync_activation": "fp8"},
     ):
         with pytest.raises(ValidationError):
             KernelConfig(**bad)
@@ -96,7 +101,10 @@ def test_kernel_config_fields():
         kv_transfer_config=_kv("NixlConnector", "kv_consumer"),
     )
     assert nosync.nosync_settings(vllm_config) == nosync.NosyncSettings(
-        transport="nic", max_tokens_per_rank=192, microbatching=True
+        transport="nic",
+        max_tokens_per_rank=192,
+        activation="mxfp4",
+        microbatching=True,
     )
     vllm_config.kernel_config = default
     assert nosync.nosync_settings(vllm_config) is None
@@ -150,6 +158,11 @@ def test_only_decode_instances_run_nosync(monkeypatch, kv_transfer_config, role)
     [
         ({}, AUTO, True),  # DP16 x EP16 over two hosts
         ({"ep_size": 8, "dp_size": 8}, P2P, False),  # EP8 on one host
+        (
+            {"ep_size": 24, "dp_size": 24},
+            nosync.NosyncSettings("auto", 224, activation="mxfp4"),
+            True,
+        ),  # DP24 x EP24 (16 local experts/rank) W4A4
         ({"ep_size": 32, "dp_size": 32}, nosync.NosyncSettings("nic", 224), True),
     ],
 )
@@ -196,18 +209,39 @@ def test_unsupported_deployments_keep_the_configured_path(change, expected):
 
 
 @pytest.mark.parametrize(
-    ("settings", "api", "nccl", "comm_ptr", "expected"),
+    ("settings", "api", "act_api", "nccl", "comm_ptr", "expected"),
     [
-        (AUTO, True, 23007, True, ()),
-        (P2P, True, 22803, False, ()),  # no GIN, no NCCL Device API needed
-        (P2P, False, 23007, True, ("FlashInfer without",)),
-        (AUTO, True, 22803, True, ("NCCL 2.28.3, GIN needs 2.30.7",)),
-        (AUTO, True, None, True, ("NCCL unknown",)),
-        (AUTO, True, 23007, False, ("without _comm_ptr",)),
+        (AUTO, True, False, 23007, True, ()),
+        (
+            dataclasses.replace(AUTO, activation="mxfp4"),
+            True,
+            True,
+            23007,
+            True,
+            (),
+        ),
+        (
+            dataclasses.replace(AUTO, activation="mxfp4"),
+            True,
+            False,
+            23007,
+            True,
+            ("activation='mxfp4'",),
+        ),
+        (P2P, True, False, 22803, False, ()),  # no GIN, no NCCL Device API needed
+        (P2P, False, False, 23007, True, ("FlashInfer without",)),
+        (AUTO, True, True, 22803, True, ("NCCL 2.28.3, GIN needs 2.30.7",)),
+        (AUTO, True, True, None, True, ("NCCL unknown",)),
+        (AUTO, True, True, 23007, False, ("without _comm_ptr",)),
     ],
 )
-def test_runtime_prerequisites(monkeypatch, settings, api, nccl, comm_ptr, expected):
+def test_runtime_prerequisites(
+    monkeypatch, settings, api, act_api, nccl, comm_ptr, expected
+):
     monkeypatch.setattr(nosync, "has_flashinfer_moe_ep_nosync", lambda: api)
+    monkeypatch.setattr(
+        nosync, "has_flashinfer_moe_ep_nosync_activation", lambda: act_api
+    )
     monkeypatch.setattr(nosync, "_get_runtime_nccl_version", lambda: nccl)
     process_group = type(
         "ProcessGroupNCCL", (), {"_comm_ptr": None} if comm_ptr else {}
@@ -450,7 +484,12 @@ def test_flashinfer_layer_and_calls(
     assert pack is None and backend.transformed_weights is weights
     assert backend.quantize_input and not backend.preprocess_weights
     kernel = backend.megakernel
-    assert (kernel.intermediate_size, kernel.top_k, kernel.transport) == (256, 6, "nic")
+    assert (
+        kernel.intermediate_size,
+        kernel.top_k,
+        kernel.transport,
+        kernel.activation,
+    ) == (256, 6, "nic", "mxfp8")
     assert kernel.swiglu_limit == (math.inf if swiglu_limit is None else 10.0)
 
     events: list[Any] = []
@@ -515,3 +554,88 @@ def test_rows_beyond_the_agreed_calls_fail_loudly(monkeypatch, flashinfer):
     with pytest.raises(RuntimeError, match="its peers agreed on"):
         layer.apply(x, torch.rand(225, 6), torch.zeros(225, 6, dtype=torch.int64))
     assert not flashinfer.layers[0].calls
+
+
+def test_ep24_mxfp4_activation_eligibility_and_forwarding(monkeypatch, flashinfer):
+    """Non-power-of-2 EP=24 (384 experts -> 16 local experts/rank) with opt-in
+    W4A4 (`activation="mxfp4"`) passes eligibility checks and forwards both
+    `world_size=24` and `activation="mxfp4"` to FlashInfer."""
+    moe = _moe(
+        ep_size=24,
+        dp_size=24,
+        num_experts=384,
+        hidden_dim=5120,
+        intermediate_size=2304,
+    )
+    assert moe.num_local_experts == 16
+    settings = nosync.NosyncSettings(
+        transport="auto", max_tokens_per_rank=224, activation="mxfp4"
+    )
+    assert (
+        nosync.deployment_unsupported_reasons(
+            moe, settings, capability=(12, 0), spans_hosts=True
+        )
+        == ()
+    )
+    monkeypatch.setattr(nosync, "has_flashinfer_moe_ep_nosync", lambda: True)
+    monkeypatch.setattr(nosync, "has_flashinfer_moe_ep_nosync_activation", lambda: True)
+    monkeypatch.setattr(nosync, "_get_runtime_nccl_version", lambda: 23007)
+    monkeypatch.setattr(
+        torch.distributed,
+        "ProcessGroupNCCL",
+        type("ProcessGroupNCCL", (), {"_comm_ptr": None}),
+        raising=False,
+    )
+    assert nosync.runtime_unsupported_reasons(settings) == ()
+
+    ep24_group = SimpleNamespace(
+        world_size=24, rank_in_group=17, device_group="nccl", cpu_group="gloo"
+    )
+    monkeypatch.setattr(nosync, "get_ep_group", lambda: ep24_group)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 1)
+
+    weights = nosync.nosync_expert_weights(
+        _expert_layer(experts=16, hidden=5120, intermediate=2304)
+    )
+    layer = nosync.FlashInferNosyncMoE(moe, settings, weights)
+    bootstrap, fleet, pack, backend = flashinfer.layers[0].args
+    assert (bootstrap.world_size, bootstrap.rank) == (24, 17)
+    assert (
+        fleet.num_experts,
+        fleet.max_tokens_per_rank,
+        fleet.token_hidden_size,
+    ) == (384, 224, 5120)
+    assert pack is None and backend.quantize_input and not backend.preprocess_weights
+    kernel = backend.megakernel
+    assert kernel.intermediate_size == 2304
+    assert kernel.top_k == 6
+    assert kernel.transport == "auto"
+    assert kernel.activation == "mxfp4"
+
+    monkeypatch.setattr(nosync, "max_rank_tokens", lambda num_tokens, *_: num_tokens)
+    x = torch.randn(4, 5120, dtype=torch.bfloat16)
+    ids = torch.randint(0, 384, (4, 6), dtype=torch.int32)
+    out = layer.apply(x, torch.rand(4, 6, dtype=torch.bfloat16), ids)
+    assert torch.equal(out, x * 2)
+
+
+def test_legacy_megakernel_config_without_activation_param(flashinfer):
+    """Older FlashInfer builds without `activation` on the megakernel config
+    still run the default `"mxfp8"` path without passing `activation=`."""
+
+    @dataclasses.dataclass
+    class LegacyConfig:
+        intermediate_size: int
+        top_k: int
+        swiglu_limit: float = 10.0
+        transport: str = "p2p"
+
+    flashinfer.module.__dict__["Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig"] = (
+        LegacyConfig
+    )
+    moe = _moe(ep_size=4, dp_size=4, num_experts=8, hidden_dim=512)
+    weights = nosync.nosync_expert_weights(_expert_layer())
+    nosync.FlashInferNosyncMoE(moe, nosync.NosyncSettings("auto", 224), weights)
+    kernel = flashinfer.layers[0].args[3].megakernel
+    assert isinstance(kernel, LegacyConfig)
+    assert kernel.transport == "auto"

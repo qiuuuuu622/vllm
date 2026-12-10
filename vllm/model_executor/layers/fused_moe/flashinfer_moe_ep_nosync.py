@@ -21,6 +21,7 @@ Adapted from vllm-project/vllm#69147.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from collections.abc import Sequence
@@ -30,13 +31,19 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
-from vllm.config.kernel import FlashInferMoeEpNosyncTransport
+from vllm.config.kernel import (
+    FlashInferMoeEpNosyncActivation,
+    FlashInferMoeEpNosyncTransport,
+)
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_moe_ep_nosync
+from vllm.utils.flashinfer import (
+    has_flashinfer_moe_ep_nosync,
+    has_flashinfer_moe_ep_nosync_activation,
+)
 from vllm.utils.import_utils import _get_runtime_nccl_version
 
 if TYPE_CHECKING:
@@ -72,6 +79,7 @@ class NosyncSettings:
 
     transport: FlashInferMoeEpNosyncTransport
     max_tokens_per_rank: int
+    activation: FlashInferMoeEpNosyncActivation = "mxfp8"
     microbatching: bool = False
     elastic_ep: bool = False
 
@@ -117,6 +125,7 @@ def nosync_settings(vllm_config: VllmConfig | None = None) -> NosyncSettings | N
     return NosyncSettings(
         transport=kernel_config.flashinfer_moe_ep_nosync_transport,
         max_tokens_per_rank=kernel_config.flashinfer_moe_ep_nosync_max_tokens,
+        activation=kernel_config.flashinfer_moe_ep_nosync_activation,
         microbatching=parallel_config.use_ubatching,
         elastic_ep=parallel_config.enable_elastic_ep,
     )
@@ -211,10 +220,17 @@ def deployment_unsupported_reasons(
 
 
 def runtime_unsupported_reasons(settings: NosyncSettings) -> tuple[str, ...]:
-    """What this process lacks to run the kernel with `settings.transport`."""
+    """What this process lacks to run the kernel with `settings`."""
     reasons: list[str] = []
     if not has_flashinfer_moe_ep_nosync():
         reasons.append("FlashInfer without sm120_mxfp4_mxfp8_bf16_nosync")
+    elif (
+        settings.activation != "mxfp8" and not has_flashinfer_moe_ep_nosync_activation()
+    ):
+        reasons.append(
+            "FlashInfer without sm120_mxfp4_mxfp8_bf16_nosync "
+            f"activation={settings.activation!r}"
+        )
     if settings.uses_gin:
         version = _get_runtime_nccl_version()
         if version is None or version < _GIN_MIN_NCCL_VERSION:
@@ -338,6 +354,17 @@ def max_rank_tokens(num_tokens: int, cpu_group: Any, ep_size: int) -> int:
     return int(largest.item())
 
 
+def _config_accepts_activation(config_cls: Any) -> bool:
+    """Whether FlashInfer's nosync megakernel config accepts `activation=`."""
+    try:
+        params = inspect.signature(config_cls).parameters
+    except (TypeError, ValueError):
+        return False
+    return "activation" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class FlashInferNosyncMoE:
     """A MoE layer's routed experts on the nosync kernel.
 
@@ -355,6 +382,15 @@ class FlashInferNosyncMoE:
         # Fixed for the process: CUDA graphs capture the workspace's buffers.
         self.capacity = min(settings.max_tokens_per_rank, moe.max_num_tokens)
         limit = moe.swiglu_limit
+        megakernel_cls: Any = fi.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig
+        megakernel_kwargs: dict[str, Any] = {
+            "intermediate_size": weights.w2.shape[2] * 2,
+            "top_k": moe.experts_per_token,
+            "swiglu_limit": math.inf if limit is None else float(limit),
+            "transport": settings.transport,
+        }
+        if settings.activation != "mxfp8" or _config_accepts_activation(megakernel_cls):
+            megakernel_kwargs["activation"] = settings.activation
         self._layer = fi.MoEEpMegaLayer(
             fi.BootstrapConfig(
                 world_size=ep_group.world_size,
@@ -370,12 +406,7 @@ class FlashInferNosyncMoE:
             # No source pack: FlashInfer takes the transformed weights instead.
             cast(Any, None),
             fi.MegaConfig(
-                megakernel=fi.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
-                    intermediate_size=weights.w2.shape[2] * 2,
-                    top_k=moe.experts_per_token,
-                    swiglu_limit=math.inf if limit is None else float(limit),
-                    transport=settings.transport,
-                ),
+                megakernel=megakernel_cls(**megakernel_kwargs),
                 quantize_input=True,
                 preprocess_weights=False,
                 transformed_weights=weights,
