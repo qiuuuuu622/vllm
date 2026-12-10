@@ -221,7 +221,6 @@ if TYPE_CHECKING:
     VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS: int | None = None
     VLLM_DSV41_MXFP8_KV: bool = False
     VLLM_DSV41_ENGRAM_SHARD_WKV: bool = True
-    VLLM_MHC_TILELANG_L2_CHUNK_TOKENS: int = 0
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -2030,9 +2029,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # passes (`mhc_pre_tilelang` and `_mhc_fused_post_pre_tilelang_impl`).
     # 0 keeps the default policy; a positive integer chunks batches larger than
     # the configured token count.
-    "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS": lambda: int(
-        os.getenv("VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", "0")
-    ),
     # Forbid kernels that run a different activation quantization than the
     # checkpoint or quantization config requests (e.g. Marlin running FP8 W8A8
     # layers as W8A16). Otherwise such fallbacks are allowed with a warning.

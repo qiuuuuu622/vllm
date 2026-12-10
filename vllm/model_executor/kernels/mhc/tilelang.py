@@ -4,7 +4,6 @@ import functools
 
 import torch
 
-import vllm.envs as envs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -19,24 +18,6 @@ def _l2_token_chunk(device: torch.device, row_bytes: int) -> int:
     """
     l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
     return max(256, l2_bytes // (2 * row_bytes) // 256 * 256)
-
-
-def _resolve_mhc_l2_chunk_tokens(
-    num_tokens: int,
-    *,
-    default_chunk: int | None = None,
-) -> int | None:
-    """Resolve the active L2 token chunk size for TileLang mHC kernels.
-
-    A positive `VLLM_MHC_TILELANG_L2_CHUNK_TOKENS` overrides `default_chunk`
-    when `num_tokens` exceeds the requested chunk size. Returns `None` for
-    single-pass execution.
-    """
-    override = envs.VLLM_MHC_TILELANG_L2_CHUNK_TOKENS
-    chunk = override if override > 0 else default_chunk
-    if chunk is None or chunk <= 0 or num_tokens <= chunk:
-        return None
-    return chunk
 
 
 def _hc_prenorm_gemm_outputs(
@@ -674,45 +655,29 @@ def mhc_pre_tilelang(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
     )
 
-    chunk = _resolve_mhc_l2_chunk_tokens(num_tokens)
-    step = max(num_tokens, 1) if chunk is None else chunk
-    for start in range(0, num_tokens, step):
-        end = num_tokens if chunk is None else min(start + chunk, num_tokens)
-        if chunk is None:
-            residual_part = residual_flat
-            post_part = post_mix
-            comb_part = comb_mix
-            layer_input_part = layer_input
-        else:
-            residual_part = residual_flat[start:end]
-            if not residual_part.is_contiguous():
-                residual_part = residual_part.contiguous()
-            post_part = post_mix[start:end]
-            comb_part = comb_mix[start:end]
-            layer_input_part = layer_input[start:end]
-        gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
-            residual_part.view(end - start, hc_hidden_size),
-            fn,
-            hidden_size=hidden_size,
-            hc_mult=hc_mult,
-        )
-        _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
-            gemm_out_mul,
-            gemm_out_sqrsum,
-            hc_scale,
-            hc_base,
-            residual_part,
-            post_part,
-            comb_part,
-            layer_input_part,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
-        )
+    gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
+        residual_flat.view(num_tokens, hc_mult * hidden_size),
+        fn,
+        hidden_size=hidden_size,
+        hc_mult=hc_mult,
+    )
+    _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(
+        gemm_out_mul,
+        gemm_out_sqrsum,
+        hc_scale,
+        hc_base,
+        residual_flat,
+        post_mix,
+        comb_mix,
+        layer_input,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+    )
 
     return (
         post_mix.view(*outer_shape, hc_mult, 1),
@@ -1018,14 +983,10 @@ def _mhc_fused_post_pre_tilelang_impl(
         residual_cur = (
             residual_flat if reuse_residual else torch.empty_like(residual_flat)
         )
-        default_chunk = (
-            None
-            if envs.VLLM_MHC_TILELANG_L2_CHUNK_TOKENS > 0
-            else _l2_token_chunk(
-                residual.device, hc_hidden_size * residual.element_size()
-            )
+        l2_chunk = _l2_token_chunk(
+            residual.device, hc_hidden_size * residual.element_size()
         )
-        chunk = _resolve_mhc_l2_chunk_tokens(num_tokens, default_chunk=default_chunk)
+        chunk = None if num_tokens <= l2_chunk else l2_chunk
         step = max(num_tokens, 1) if chunk is None else chunk
         for start in range(0, num_tokens, step):
             end = num_tokens if chunk is None else min(start + chunk, num_tokens)
@@ -1388,40 +1349,34 @@ def mhc_pre_tilelang_fp8(
         scale_ret = scale_arg
 
     if num_tokens > 0:
-        chunk = _resolve_mhc_l2_chunk_tokens(num_tokens)
-        step = max(num_tokens, 1) if chunk is None else chunk
-        for start in range(0, num_tokens, step):
-            end = num_tokens if chunk is None else min(start + chunk, num_tokens)
-            res_p = residual_flat if chunk is None else residual_flat[start:end]
-            if not res_p.is_contiguous():
-                res_p = res_p.contiguous()
-            gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
-                res_p.view(end - start, hc_hidden_size),
-                fn,
-                hidden_size=hidden_size,
-                hc_mult=hc_mult,
-            )
-            _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL(
-                gemm_out_mul,
-                gemm_out_sqrsum,
-                hc_scale,
-                hc_base,
-                res_p,
-                post_mix if chunk is None else post_mix[start:end],
-                comb_mix if chunk is None else comb_mix[start:end],
-                dummy_li if chunk is None else dummy_li[start:end],
-                fp8_arg if chunk is None else fp8_arg[start:end],
-                scale_arg if chunk is None else scale_arg[start:end],
-                norm_weight,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-                norm_eps,
-                scale_col=scale_col,
-                write_bf16=write_bf16,
-            )
+        res_p = residual_flat.contiguous()
+        gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
+            res_p.view(num_tokens, hc_hidden_size),
+            fn,
+            hidden_size=hidden_size,
+            hc_mult=hc_mult,
+        )
+        _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL(
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            hc_scale,
+            hc_base,
+            res_p,
+            post_mix,
+            comb_mix,
+            dummy_li,
+            fp8_arg,
+            scale_arg,
+            norm_weight,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
+            scale_col=scale_col,
+            write_bf16=write_bf16,
+        )
 
     return (
         post_mix.view(*outer_shape, hc_mult, 1),
@@ -1609,16 +1564,10 @@ def mhc_fused_post_pre_tilelang_fp8(
             )
         else:
             residual_cur = torch.empty_like(residual_flat)
-            default_chunk = (
-                None
-                if envs.VLLM_MHC_TILELANG_L2_CHUNK_TOKENS > 0
-                else _l2_token_chunk(
-                    residual.device, hc_hidden_size * residual.element_size()
-                )
+            l2_chunk = _l2_token_chunk(
+                residual.device, hc_hidden_size * residual.element_size()
             )
-            chunk = _resolve_mhc_l2_chunk_tokens(
-                num_tokens, default_chunk=default_chunk
-            )
+            chunk = None if num_tokens <= l2_chunk else l2_chunk
             step = max(num_tokens, 1) if chunk is None else chunk
             for start in range(0, num_tokens, step):
                 end = num_tokens if chunk is None else min(start + chunk, num_tokens)
