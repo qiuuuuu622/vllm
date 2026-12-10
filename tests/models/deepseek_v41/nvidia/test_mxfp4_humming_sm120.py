@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from enum import Enum
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 import torch
@@ -86,19 +86,22 @@ class _FakeDtype:
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _FakeDtype) and self.name == other.name
 
+    def __str__(self) -> str:
+        return self.name
+
 
 _FAKE_DTYPES = SimpleNamespace(
-    float16=_FakeDtype("fp16", 16),
-    bfloat16=_FakeDtype("bf16", 16),
-    float32=_FakeDtype("fp32", 32),
-    float8e3m4=_FakeDtype("fp8e3m4", 8),
-    float8e4m3=_FakeDtype("fp8e4m3", 8),
-    float8e5m2=_FakeDtype("fp8e5m2", 8),
-    float8e8m0=_FakeDtype("fp8e8m0", 8),
-    int8=_FakeDtype("i8", 8),
-    int4=_FakeDtype("i4", 4),
-    float4e0m3=_FakeDtype("fp4e0m3", 4),
-    float4e2m1=_FakeDtype("fp4e2m1", 4),
+    float16=_FakeDtype("float16", 16),
+    bfloat16=_FakeDtype("bfloat16", 16),
+    float32=_FakeDtype("float32", 32),
+    float8e3m4=_FakeDtype("float8e3m4", 8),
+    float8e4m3=_FakeDtype("float8e4m3", 8),
+    float8e5m2=_FakeDtype("float8e5m2", 8),
+    float8e8m0=_FakeDtype("float8e8m0", 8),
+    int8=_FakeDtype("int8", 8),
+    int4=_FakeDtype("int4", 4),
+    float4e0m3=_FakeDtype("float4e0m3", 4),
+    float4e2m1=_FakeDtype("float4e2m1", 4),
 )
 
 
@@ -344,19 +347,28 @@ def test_deferring_humming_experts_auto_fallback_and_strict_conflict_guards(
         )
 
 
-def _make_grouped_experts(
+_ExpertsT = TypeVar("_ExpertsT", bound=HummingExpertsBase)
+
+
+def _make_grouped_experts(**kwargs: Any) -> HummingGroupedExperts:
+    return _make_humming_experts(HummingGroupedExperts, **kwargs)
+
+
+def _make_humming_experts(
+    experts_cls: type[_ExpertsT],
     *,
     hidden_dim: int = 5120,
     intermediate_dim: int = 2304,
     num_experts: int = 16,
     w13_mode: _FakeQuantMode = _FakeQuantMode.DynamicGroup,
     w1_hadamard: int | None = None,
-) -> HummingGroupedExperts:
-    obj = object.__new__(HummingGroupedExperts)
+) -> _ExpertsT:
+    obj = object.__new__(experts_cls)
     obj.num_experts = num_experts
     obj.global_num_experts = num_experts * 8
-    obj.max_num_tokens = None
-    obj.num_dispatchers = None
+    # Batched experts: 4 tokens per dispatcher, 2 dispatchers.
+    obj.max_num_tokens = 4 if experts_cls.is_batched() else None
+    obj.num_dispatchers = 2 if experts_cls.is_batched() else None
     obj.use_pdl = True
     obj.compute_config = {"gemm_type": "grouped_contiguous"}
     obj.compute_config_str = '{"gemm_type": "grouped_contiguous"}'
@@ -541,6 +553,231 @@ def test_humming_grouped_experts_input_quant_key_and_prequant_apply(
     assert fwd_calls[0][1]["input_scale"].dtype == torch.int32
     assert fwd_calls[0][1]["input_scale_2"].shape == (M * topk, 1)
     assert unpermute_called == [True]
+
+
+def _make_batched_experts(**kwargs: Any) -> BatchedHummingGroupedExperts:
+    return _make_humming_experts(
+        BatchedHummingGroupedExperts,
+        hidden_dim=256,
+        intermediate_dim=128,
+        num_experts=4,
+        **kwargs,
+    )
+
+
+def test_batched_humming_experts_take_mxfp8_rows_into_gemm1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BatchedHummingGroupedExperts advertises kMxfp8Dynamic for dynamic
+    group-32 UE8M0 inputs only, and hands dispatched MXFP8 rows with a 1-byte
+    `[E, M, K / 32]` scale to GEMM1 as they are, the scale viewed as Humming's
+    int32 rows (four groups each, low byte first)."""
+    _patch_sm120_humming(monkeypatch)
+    assert _make_batched_experts().input_quant_key() == kMxfp8Dynamic
+    for kwargs in (
+        {"w13_mode": _FakeQuantMode.DynamicGroupToken},
+        {"w13_mode": _FakeQuantMode.Disabled},
+        {"w1_hadamard": 32},
+    ):
+        assert _make_batched_experts(**kwargs).input_quant_key() is None
+    m_major = _make_batched_experts()
+    m_major.compute_config["use_m_major_input_scale"] = True
+    assert m_major.input_quant_key() is None
+
+    experts = _make_batched_experts()
+    experts.estimate_local_valid_shape_m = lambda topk_ids, num_experts=None: 8  # type: ignore[method-assign]
+    fwd_calls: list[tuple[str, dict[str, Any]]] = []
+    experts.humming_forward = lambda sub, **kw: fwd_calls.append((sub, kw))  # type: ignore[method-assign]
+    orig_process = experts.process_input
+
+    def _spy_process(sub, **kw):
+        if sub == "w2":
+            return kw["quanted_input"], kw["group_scales"], None
+        return orig_process(sub, **kw)
+
+    experts.process_input = _spy_process  # type: ignore[method-assign]
+
+    num_experts, rows, hidden = 4, 8, 256
+    ws1_s, ws2_s, out_s = experts._workspace_shapes(rows, 2, MoEActivation.SILU)
+    a1q = torch.zeros((num_experts, rows, hidden), dtype=torch.float8_e4m3fn)
+    a1q_scale = (
+        torch.arange(num_experts * rows * hidden // 32, dtype=torch.int32)
+        .remainder(251)
+        .to(torch.uint8)
+        .view(num_experts, rows, hidden // 32)
+    )
+    expert_num_tokens = torch.tensor([0, 3, rows, 1], dtype=torch.int32)
+    experts.apply(
+        torch.empty(out_s, dtype=torch.bfloat16),
+        a1q,
+        torch.empty(0),
+        torch.empty(0),
+        torch.ones((rows, 2)),
+        torch.zeros((rows, 2), dtype=torch.int32),
+        MoEActivation.SILU,
+        32,
+        None,
+        a1q_scale,
+        None,
+        torch.empty(ws1_s, dtype=torch.bfloat16),
+        torch.empty(ws2_s, dtype=torch.bfloat16),
+        mk.ExpertTokensMetadata(
+            expert_num_tokens=expert_num_tokens, expert_num_tokens_cpu=None
+        ),
+        False,
+    )
+
+    assert [sub for sub, _ in fwd_calls] == ["w13", "w2"]
+    w13 = fwd_calls[0][1]
+    assert w13["inputs"].data_ptr() == a1q.data_ptr()
+    assert w13["inputs"].shape == (num_experts * rows, hidden)
+    assert w13["input_scale"].dtype == torch.int32
+    assert w13["input_scale"].shape == (num_experts * rows, hidden // 128)
+    assert torch.equal(
+        w13["input_scale"].view(torch.uint8).view(a1q_scale.shape), a1q_scale
+    )
+    assert w13["input_scale_2"] is None
+    assert w13["expert_layout"] is expert_num_tokens
+
+
+def test_batched_humming_w2_input_masked_mxfp8_on_sm120_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On SM120 the batched w2 input (gated activation + dynamic MXFP8) covers
+    each expert's valid rows only (`masked_gated_activation_mxfp8`), writing
+    the workspace scales GEMM2 reads. Other GPUs (SM100/SM103), Hadamard,
+    static input scales, unmatched workspace scales, valid-token masks and
+    ungated activations keep Humming's full-capacity `may_process_input`."""
+    import vllm.utils.humming as humming_utils
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        masked_activation,
+    )
+
+    _patch_sm120_humming(monkeypatch)
+    masked: list[tuple[Any, ...]] = []
+    humming: list[dict[str, Any]] = []
+
+    def _fake_masked(x, out, scales, tokens, params):
+        masked.append((x, out, scales, tokens, params))
+        return out, scales
+
+    def _fake_may_process_input(config, **kw):
+        humming.append(kw)
+        return kw["outputs"], kw["group_scales"], kw["token_scales"]
+
+    monkeypatch.setattr(
+        masked_activation, "masked_gated_activation_mxfp8", _fake_masked
+    )
+    monkeypatch.setitem(
+        humming_utils.__dict__, "may_process_input", _fake_may_process_input
+    )
+
+    experts = _make_batched_experts()
+    ws1_s, ws2_s, _ = experts._workspace_shapes(8, 2, MoEActivation.SILU)
+    buffers = experts.prepare_buffers(
+        torch.empty(ws1_s, dtype=torch.bfloat16),
+        torch.empty(ws2_s, dtype=torch.bfloat16),
+        8,
+        2,
+        MoEActivation.SILU,
+    )
+    gate_up = buffers["gate_up_output"]
+    quanted = buffers["quanted_down_input"]
+    scales = buffers["w2_group_scales"]
+    tokens = torch.tensor([0, 3, 8, 1], dtype=torch.int32)
+
+    def w2_input(**kwargs: Any) -> tuple[Any, ...]:
+        kwargs = {"group_scales": scales, "activation": MoEActivation.SILU} | kwargs
+        masked.clear()
+        humming.clear()
+        return experts.process_input(
+            "w2",
+            inputs=gate_up,
+            quanted_input=quanted,
+            expert_tokens=tokens,
+            **kwargs,
+        )
+
+    out, scale, scale2 = w2_input()
+    assert out is quanted and scale is scales and scale2 is None
+    ((x, out_buf, scales_buf, tok, params),) = masked
+    assert x is gate_up and out_buf is quanted and scales_buf is scales
+    assert tok is tokens and params == (False, 0.0, 1.0, 0.0)
+    assert not humming
+
+    def assert_humming(**kwargs: Any) -> None:
+        w2_input(**kwargs)
+        assert not masked and len(humming) == 1
+
+    assert_humming(num_valid_tokens=torch.tensor([12]))
+    assert_humming(group_scales=scales[:1])
+    assert_humming(activation=MoEActivation.GELU)
+    for name, value in (
+        ("w2_input_scale", torch.ones(1)),
+        ("w2_hadamard_block_size", 32),
+    ):
+        setattr(experts.quant_config, name, value)
+        assert_humming()
+        setattr(experts.quant_config, name, None)
+    monkeypatch.setattr(
+        type(current_platform),
+        "is_device_capability_family",
+        classmethod(lambda cls, fam: fam == 100),
+    )
+    assert_humming()
+
+
+@pytest.mark.parametrize(
+    ("w13_mode", "chunk_pipeline", "marked"),
+    [
+        (_FakeQuantMode.DynamicGroup, True, True),
+        (_FakeQuantMode.DynamicGroup, False, False),
+        (_FakeQuantMode.DynamicGroupToken, True, False),
+    ],
+)
+def test_batched_humming_mxfp8_rows_mark_shared_gate_up_for_chunk_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    w13_mode: _FakeQuantMode,
+    chunk_pipeline: bool,
+    marked: bool,
+) -> None:
+    """MXFP8 BatchedHumming experts behind a chunk-pipelined FlashInfer RDMA
+    prepare/finalize mark the b12x MXFP8 shared gate_up `prequantized_input`,
+    so `run_chunk_pipeline` hands the shared expert the dispatch's MXFP8 rows.
+    The routed rows stay BF16: the RDMA prepare/finalize takes no
+    caller-quantized input, so the routed key stays None."""
+    from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (  # noqa: E501
+        FlashInferRdmaPrepareAndFinalize,
+    )
+    from vllm.models.deepseek_v41.nvidia import model
+
+    _patch_sm120_humming(monkeypatch)
+    experts = _make_batched_experts(w13_mode=w13_mode)
+    prepare_finalize = object.__new__(FlashInferRdmaPrepareAndFinalize)
+    prepare_finalize._chunk_pipeline = chunk_pipeline
+    moe_kernel = SimpleNamespace(
+        prepare_finalize=prepare_finalize, fused_experts=experts
+    )
+    routed_key = mk.FusedMoEKernelModularImpl.input_quant_key(moe_kernel)
+    assert routed_key is None
+
+    gate_up = SimpleNamespace(
+        quant_method=SimpleNamespace(kernel=object.__new__(B12xMxfp8LinearKernel))
+    )
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(
+            routed_input_quant_key=routed_key,
+            routed_experts=SimpleNamespace(
+                quant_method=SimpleNamespace(moe_kernel=moe_kernel)
+            ),
+        ),
+        shared_experts=SimpleNamespace(gate_up_proj=gate_up),
+        token_parallel_row_codec="nvfp4",
+    )
+    model.DeepseekV4MoE.take_mxfp8_rows(moe)
+    assert moe.takes_mxfp8_rows is False
+    assert getattr(gate_up, "prequantized_input", False) is marked
 
 
 def test_humming_grouped_experts_warm_tuning_buckets_and_humming_warmup(
