@@ -15,6 +15,8 @@ from vllm.models.kimi_k3.amd import akr_config
 SWITCHES: dict[str, str] = {
     # attention/kda_common.kda_decode_fb_gate_spec (f_b + spec decode)
     "KDA_DECODE": "kda",
+    # gemm/bf16_kda_in_proj_n6288_k7168 (row-major split-K KDA in_proj, M <= 320)
+    "KDA_IN_PROJ": "gemm",
     "ROUTER": "moe",  # moe/latent_moe_common.router_sigmoid_bias_topk (+ aux sort)
     # moe/latent_moe_common.mxfp4_moe_experts (own routed experts chain)
     "EXPERTS": "moe",

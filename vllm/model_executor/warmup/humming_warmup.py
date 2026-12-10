@@ -163,6 +163,25 @@ def _iter_humming_indexed_layers(
     return found
 
 
+def _iter_humming_grouped_layers(
+    models: tuple[torch.nn.Module | None, ...],
+) -> list[tuple[torch.nn.Module, Any]]:
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingGroupedExperts,
+    )
+
+    found: list[tuple[torch.nn.Module, Any]] = []
+    for model in models:
+        if model is None:
+            continue
+        for module in model.modules():
+            qm = getattr(module, "quant_method", None)
+            experts = getattr(getattr(qm, "moe_kernel", None), "fused_experts", None)
+            if isinstance(experts, HummingGroupedExperts):
+                found.append((module, experts))
+    return found
+
+
 _QUANT_TENSOR_ATTRS: tuple[str, ...] = (
     "w1_scale",
     "w2_scale",
@@ -299,22 +318,23 @@ def _warm_humming_indexed_buckets(
 
 
 def humming_warmup(worker: Worker) -> None:
-    """Warm SM120 Humming indexed activation Triton kernels and GEMM buckets."""
+    """Warm SM120 Humming indexed/grouped MoE Triton kernels and GEMM buckets."""
     if (
         not current_platform.is_cuda()
         or not current_platform.is_device_capability_family(120)
         or not has_humming()
     ):
         return
-    layers = _iter_humming_indexed_layers(
-        (worker.get_model(), worker.get_draft_model())
-    )
-    if not layers:
+    models = (worker.get_model(), worker.get_draft_model())
+    indexed_layers = _iter_humming_indexed_layers(models)
+    grouped_layers = _iter_humming_grouped_layers(models)
+    bucket_layers = indexed_layers + grouped_layers
+    if not bucket_layers:
         return
 
     start, triton_jobs = time.perf_counter(), 0
-    if HAS_TRITON:
-        specs = _collect_indexed_activation_specs(layers)
+    if HAS_TRITON and indexed_layers:
+        specs = _collect_indexed_activation_specs(indexed_layers)
         jobs = schedule_warmup_items_for_rank(
             [j for s in specs for j in build_indexed_activation_warmup_jobs(s)],
             weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
@@ -339,7 +359,7 @@ def humming_warmup(worker: Worker) -> None:
         max_tokens = max(max_tokens, int(max_sched))
 
     with torch.inference_mode():
-        buckets_warmed = _warm_humming_indexed_buckets(layers, max_tokens)
+        buckets_warmed = _warm_humming_indexed_buckets(bucket_layers, max_tokens)
 
     if triton_jobs or buckets_warmed:
         logger.info_once(

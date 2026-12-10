@@ -138,8 +138,14 @@ class InputBatch:
     # Row of this batch's first request in the step's batch. Nonzero only for
     # a DBO microbatch after the first.
     req_offset: int = 0
+    # Tokens of a DBO microbatch's first request that earlier microbatches ran.
+    first_req_tokens_before: int = 0
     # Tokens of a DBO microbatch's last request that later microbatches run.
     last_req_tokens_after: int = 0
+
+    # True for synthetic batches created by `make_dummy` (DP idle ranks,
+    # profiling, CUDA graph capture).
+    is_dummy: bool = False
 
     @classmethod
     def make_dummy(
@@ -248,6 +254,7 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            is_dummy=True,
         )
 
 

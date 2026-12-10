@@ -149,6 +149,51 @@ def b12x_warmup_token_counts(
     return tuple(sorted(counts))
 
 
+def _dsv41_boundary_subgraph_plan_sizes(vllm_config: "VllmConfig") -> tuple[int, ...]:
+    """Return boundary-skip encoder/decoder CUDA graph sizes for Decode so
+    load-time `b12x` regime planning covers them even under FULL_DECODE_ONLY."""
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is not True:
+        return ()
+    if getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
+        return ()
+    model_config = getattr(vllm_config, "model_config", None)
+    if getattr(model_config, "enforce_eager", False):
+        return ()
+    scheduler = vllm_config.scheduler_config
+    max_num_seqs = getattr(scheduler, "max_num_seqs", None)
+    max_num_tokens = getattr(scheduler, "max_num_batched_tokens", None)
+    if (
+        not isinstance(max_num_seqs, int)
+        or max_num_seqs <= 0
+        or not isinstance(max_num_tokens, int)
+        or max_num_tokens <= 0
+    ):
+        return ()
+    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
+        boundary_subgraph_capture_sizes,
+    )
+
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    window = int(
+        getattr(hf_text_config, "sliding_window", None)
+        or getattr(hf_config, "sliding_window", None)
+        or 128
+    )
+    num_spec = int(getattr(vllm_config, "num_scheduled_spec_tokens", 0) or 0)
+    max_decode_tokens = min(max_num_seqs * (1 + num_spec), max_num_tokens)
+    max_decoder_tokens = min(max_decode_tokens + 2 * window, max_num_tokens)
+    sizes = set(boundary_subgraph_capture_sizes(max_decode_tokens, window=window))
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    get_custom = getattr(kv_cfg, "get_dsv41_boundary_decoder_cudagraph_sizes", None)
+    custom_decoder_sizes = get_custom() if callable(get_custom) else None
+    if custom_decoder_sizes is not None:
+        sizes.update(int(s) for s in custom_decoder_sizes if int(s) > 0)
+    else:
+        sizes.update(boundary_subgraph_capture_sizes(max_decoder_tokens, window=window))
+    return tuple(sorted(sizes))
+
+
 def b12x_plan_capacity(vllm_config: "VllmConfig") -> tuple[int, tuple[int, ...]]:
     """Return the largest row count the scheduler can send to a linear and the
     CUDA graph capture sizes below it. Planning these at load time keeps b12x
@@ -164,6 +209,7 @@ def b12x_plan_capacity(vllm_config: "VllmConfig") -> tuple[int, tuple[int, ...]]
     )
     if replay_sizes:
         capture_sizes.extend(replay_sizes)
+    capture_sizes.extend(_dsv41_boundary_subgraph_plan_sizes(vllm_config))
     capacity = max(
         scheduler.max_num_batched_tokens,
         scheduler.max_num_scheduled_tokens or 0,

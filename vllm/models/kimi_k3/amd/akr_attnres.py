@@ -20,6 +20,8 @@ is launched (data dependencies), so no other kernel is resident while it runs; i
 only ever launched on the compute stream.
 """
 
+import sys
+
 import torch
 
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -45,6 +47,19 @@ def enabled(vllm_config) -> bool:
     if not akr_switch.on("ATTNRES_AR"):
         return False
     return not akr_config.unsupported_reason("norm", unsupported_reason(vllm_config))
+
+
+def max_rows(comm=None) -> int | None:
+    """Maximum row count accepted by `comm` (or the process-wide AttnRes comm)."""
+    comm = akr_runtime.attnres_comm if comm is None else comm
+    if comm is None:
+        return None
+    for cls in type(comm).__mro__:
+        mod = sys.modules.get(cls.__module__)
+        cap = getattr(mod, "MAX_ROWS", None)
+        if isinstance(cap, int) and cap > 0:
+            return cap
+    return None
 
 
 def _args(

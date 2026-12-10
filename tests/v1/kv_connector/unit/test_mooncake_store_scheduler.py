@@ -27,10 +27,15 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
+    MooncakeStoreConnector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+    BlockRef,
     BoundaryPut,
     LoadSpec,
     MooncakeLookupResult,
@@ -62,6 +67,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.kv_cache_interface import (
+    SSM_BLOCK_POOL,
     AttentionSpec,
     KVCacheConfig,
 )
@@ -72,7 +78,6 @@ pytestmark = pytest.mark.cpu_test
 
 
 class _TestMooncakeStoreScheduler(MooncakeStoreScheduler):
-    _gpu_block_pool: BlockPool
     _store_coord: MooncakeStoreCoordinator
 
 
@@ -99,6 +104,7 @@ def _make_bare_scheduler(
     scheduler.kv_cache_config = SimpleNamespace()
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
+    scheduler._store_group_pool_ids = (0, 0)
     scheduler.load_specs = {}
     scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
@@ -106,9 +112,11 @@ def _make_bare_scheduler(
     scheduler._request_trackers = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler._finished_lookahead_metas = {}
-    scheduler._gpu_block_pool = BlockPool(
-        num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
-    )
+    scheduler._gpu_block_pools = {
+        0: BlockPool(
+            num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
+        )
+    }
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
@@ -1475,9 +1483,9 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert req_meta.block_ids == ([0],)
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
-    assert scheduler._gpu_block_pool.blocks[0].ref_cnt == 0
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
+    assert scheduler._pinned_saves[store_job_id][0] == [BlockRef(0, 7)]
+    assert scheduler._gpu_block_pools[0].blocks[0].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 1
     tracker = scheduler._request_trackers["req-0"]
     assert tracker.prefix_state.num_saved_tokens == 0
     assert tracker.has_pending_offload is True
@@ -1523,7 +1531,7 @@ def test_finished_partial_tail_is_pre_pinned_as_store_job(
         token_ids=list(range(prompt_tokens)),
         prefill_end_tokens=prompt_tokens,
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
     owned_ids = attention_ids + [50]
     pool.touch([pool.blocks[i] for i in owned_ids])
 
@@ -1576,7 +1584,9 @@ def test_finished_partial_tail_is_pre_pinned_as_store_job(
         )
     ] + [(1, 50, 44)]
     assert req_meta.store_job_id is not None
-    assert set(scheduler._pinned_saves[req_meta.store_job_id][0]) == {50, *expected}
+    assert set(scheduler._pinned_saves[req_meta.store_job_id][0]) == {
+        BlockRef(0, i) for i in [50, *expected]
+    }
     assert all(pool.blocks[i].ref_cnt == 1 for i in expected + [50])
     assert scheduler._finished_partial_tail_metas == {}
 
@@ -1753,7 +1763,7 @@ def test_decode_boundary_state_offload_dropped_unclaimed():
 
     assert meta.requests == []
     assert scheduler._pinned_saves == {}
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
     assert scheduler._request_trackers["req-0"].has_pending_offload is False
 
 
@@ -1824,7 +1834,7 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     assert meta.requests[0].boundary_puts == [(1, 7, 16), (1, 9, 32)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 9]
+    assert scheduler._pinned_saves[store_job_id][0] == [BlockRef(0, 7), BlockRef(0, 9)]
 
 
 def test_boundary_state_job_pins_exact_blocks_once():
@@ -1846,15 +1856,19 @@ def test_boundary_state_job_pins_exact_blocks_once():
     ]
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 8, 9]
-    assert [scheduler._gpu_block_pool.blocks[i].ref_cnt for i in (7, 8, 9)] == [
+    assert scheduler._pinned_saves[store_job_id][0] == [
+        BlockRef(0, 7),
+        BlockRef(0, 8),
+        BlockRef(0, 9),
+    ]
+    assert [scheduler._gpu_block_pools[0].blocks[i].ref_cnt for i in (7, 8, 9)] == [
         1,
         1,
         1,
     ]
 
     scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
-    assert [scheduler._gpu_block_pool.blocks[i].ref_cnt for i in (7, 8, 9)] == [
+    assert [scheduler._gpu_block_pools[0].blocks[i].ref_cnt for i in (7, 8, 9)] == [
         0,
         0,
         0,
@@ -1897,7 +1911,7 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
             offloads=[(1, 8, 16)],
         ),
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
 
     meta = scheduler.build_connector_meta(out)
 
@@ -1906,7 +1920,12 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
     assert req_meta.block_ids == current_block_ids
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [8, 7, 2, 6]
+    assert scheduler._pinned_saves[store_job_id][0] == [
+        BlockRef(0, 8),
+        BlockRef(0, 7),
+        BlockRef(0, 2),
+        BlockRef(0, 6),
+    ]
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[5].ref_cnt == 0
     assert [pool.blocks[i].ref_cnt for i in (21, 22, 23, 24, 25, 26)] == [
@@ -1936,8 +1955,8 @@ def test_boundary_state_release_is_per_store_job():
 
     scheduler.update_connector_output(_make_worker_output({first_job_id: 1}))
 
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
-    assert scheduler._gpu_block_pool.blocks[8].ref_cnt == 1
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[8].ref_cnt == 1
     assert first_job_id not in scheduler._pinned_saves
     assert second_job_id in scheduler._pinned_saves
 
@@ -1950,7 +1969,7 @@ def test_preemption_and_request_id_reuse_do_not_release_inflight_job():
     assert first_job_id is not None
 
     _preempt(scheduler)
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 1
     assert first_job_id in scheduler._pinned_saves
 
     _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
@@ -1960,8 +1979,8 @@ def test_preemption_and_request_id_reuse_do_not_release_inflight_job():
     assert second.requests[0].boundary_puts == [(1, 8, 32)]
 
     scheduler.update_connector_output(_make_worker_output({first_job_id: 1}))
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
-    assert scheduler._gpu_block_pool.blocks[8].ref_cnt == 1
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[8].ref_cnt == 1
     assert second_job_id in scheduler._pinned_saves
 
 
@@ -1974,7 +1993,7 @@ def test_boundary_state_never_claimed_without_a_send_thread():
 
     assert scheduler.build_connector_meta(out).requests == []
     assert scheduler._pinned_saves == {}
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
 
 
 def test_decode_consumer_claims_only_decode_boundary_state():
@@ -1992,7 +2011,7 @@ def test_decode_consumer_claims_only_decode_boundary_state():
     assert meta.requests[0].boundary_puts == [(1, 9, 16)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [9]
+    assert scheduler._pinned_saves[store_job_id][0] == [BlockRef(0, 9)]
 
 
 def test_resumed_partial_tail_uses_exact_boundary():
@@ -2073,7 +2092,7 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
         block_hashes=[b"h0", b"h1", b"h2"],
         block_ids=([0],),
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
 
     meta = scheduler.build_connector_meta(out)
 
@@ -2081,7 +2100,7 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
     assert store_job_id is not None
     # It leads the list, as in `pop_blocks_for_free`, so that the reversed free
     # puts it last in eviction priority.
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
+    assert scheduler._pinned_saves[store_job_id][0] == [BlockRef(0, 7)]
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[7].ref_cnt == 1
 
@@ -2102,7 +2121,7 @@ def test_store_job_blocks_are_released_once_every_rank_reports():
         block_hashes=[b"h0", b"h1", b"h2"],
         prefill_end_tokens=48,
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
     assert scheduler.has_pending_push_work() is False
 
     meta = scheduler.build_connector_meta(
@@ -2677,7 +2696,7 @@ def test_verified_store_prefix_advances_save_start_for_full_attention(
         scheduler_block_size=16,
         hash_block_size=16,
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
     blocks = pool.get_new_blocks(3)
     block_ids = [b.block_id for b in blocks]
     request = SimpleNamespace(
@@ -2748,7 +2767,7 @@ def test_same_step_preemption_and_readmission_prefix_state_isolation(fresh_looku
         16,
         16,
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
     blocks1 = pool.get_new_blocks(3)
     block_ids1 = [b.block_id for b in blocks1]
     req = SimpleNamespace(
@@ -3052,11 +3071,14 @@ def test_finished_partial_tail_throttle_pin_lifecycle(computed, expect_pinned):
         assert len(scheduler._pinned_saves) == 1
         assert scheduler.has_pending_push_work()
         (job_id,) = scheduler._pinned_saves.keys()
-        pinned_ids, remaining = scheduler._pinned_saves[job_id]
+        pinned, remaining = scheduler._pinned_saves[job_id]
         assert remaining == 4
-        assert set(pinned_ids) == {attn_ids[6], state_block.block_id}
-        for bid in pinned_ids:
-            assert pool.blocks[bid].ref_cnt == pre_refs[bid] + 1
+        assert set(pinned) == {
+            BlockRef(0, attn_ids[6]),
+            BlockRef(0, state_block.block_id),
+        }
+        for ref in pinned:
+            assert pool.blocks[ref.block_id].ref_cnt == pre_refs[ref.block_id] + 1
         for _ in range(3):
             scheduler.update_connector_output(_make_worker_output({job_id: 1}))
             assert scheduler.has_pending_push_work()
@@ -3118,3 +3140,121 @@ def test_store_junction_skipped_when_skip_reading_external_kv(
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     assert lookup_calls == 0
     assert request.shared_prefix_boundary == 0
+
+
+def test_decoupled_ssm_store_job_pins_blocks_in_their_own_pools():
+    """With decoupled SSM pages, Mamba states come from the SSM pool, whose
+    block IDs overlap the device pool's. A store job references each block in
+    its own pool and releases it there, leaving same-ID blocks untouched."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        ssm_num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            make_kv_cache_group(
+                ["mamba"],
+                mamba_layer(
+                    block_size=16,
+                    shapes=((1,),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+                ssm_state_pool=True,
+            ),
+        ],
+    )
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+        ),
+    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler."
+        "LookupKeyClient"
+    ):
+        connector = MooncakeStoreConnector(
+            config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+    manager = KVCacheManager(
+        kv_cache_config,
+        max_model_len=256,
+        enable_caching=True,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    connector.bind_kv_cache_manager(manager)
+    scheduler = connector.connector_scheduler
+    assert scheduler is not None
+    ssm_pool = manager.ssm_block_pool
+    assert ssm_pool is not None
+    pools = {0: manager.block_pool, SSM_BLOCK_POOL: ssm_pool}
+
+    def allocate(req_id: str) -> tuple[Request, KVCacheBlocks]:
+        request = Request(
+            req_id,
+            list(range(32)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hashes=[BlockHash(f"{req_id}{i}".encode()) for i in range(2)],
+        )
+        blocks = manager.allocate_slots(request, num_new_tokens=32)
+        assert blocks is not None
+        return request, blocks
+
+    # The first request owns device block 2; the saving request's Mamba state
+    # is SSM block 2.
+    allocate("owner")
+    request, blocks = allocate("saver")
+    block_ids = blocks.get_block_ids()
+    assert block_ids == ([3, 4], [0, 2])
+
+    def ref_counts() -> dict[int, list[int]]:
+        return {
+            pool_id: [block.ref_cnt for block in pool.blocks]
+            for pool_id, pool in pools.items()
+        }
+
+    before = ref_counts()
+    num_free = {pool_id: pool.get_num_free_blocks() for pool_id, pool in pools.items()}
+    scheduler.update_state_after_alloc(request, blocks, 0)
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData.from_request(request, block_ids, request.all_token_ids)
+    ]
+    output.num_scheduled_tokens = {request.request_id: 32}
+    output.total_num_scheduled_tokens = 32
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids={request.request_id},
+        resolve_block_ids=lambda _: block_ids,
+        boundary_state_offloads={request.request_id: [(1, 2, 32)]},
+    )
+
+    meta = scheduler.build_connector_meta(output)
+
+    (req_meta,) = meta.requests
+    assert req_meta.boundary_puts == [BoundaryPut(1, 2, 32)]
+    assert req_meta.store_job_id is not None
+    assert scheduler._pinned_saves[req_meta.store_job_id] == (
+        [BlockRef(SSM_BLOCK_POOL, 2), BlockRef(0, 3), BlockRef(0, 4)],
+        1,
+    )
+    expected = {pool_id: list(counts) for pool_id, counts in before.items()}
+    for pool_id, block_id in ((0, 3), (0, 4), (SSM_BLOCK_POOL, 2)):
+        expected[pool_id][block_id] += 1
+    assert ref_counts() == expected
+
+    scheduler.update_connector_output(_make_worker_output({req_meta.store_job_id: 1}))
+
+    assert not scheduler.has_pending_push_work()
+    assert ref_counts() == before
+    assert {
+        pool_id: pool.get_num_free_blocks() for pool_id, pool in pools.items()
+    } == num_free

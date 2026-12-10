@@ -17,8 +17,7 @@
    `AttnMetadataCudaGraphs` compatibility.
 5. Scheduler exact `<= 128` rewind (no `+63` waste), short-prompt `H <= 128`
    handling, `load_failed`/preemption/Mooncake fallback, `requires_eager` fix,
-   and co-running burst-arrival chunking (`max_num_partial_prefills` and
-   `dsv41_max_replay_tokens_per_step`).
+   and co-running burst-arrival chunking (`dsv41_max_replay_tokens_per_step`).
 """
 
 from __future__ import annotations
@@ -2106,7 +2105,6 @@ def _make_dsv41_scheduler(
     *,
     connector: _FakeBoundaryConnector,
     long_prefill_token_threshold: int = 0,
-    max_num_partial_prefills: int | None = None,
     max_replay_tokens_per_step: int | None = None,
     replay_target_total_tokens: int | None = None,
     min_replay_tokens_per_step: int | None = None,
@@ -2190,7 +2188,6 @@ def _make_dsv41_scheduler(
         enable_chunked_prefill=enable_chunked_prefill,
         disable_chunked_mm_input=disable_chunked_mm_input,
         long_prefill_token_threshold=long_prefill_token_threshold,
-        max_num_partial_prefills=max_num_partial_prefills,
         max_num_inflight_kv_loads=max_num_inflight_kv_loads,
     )
     cache_cfg = CacheConfig(block_size=64, enable_prefix_caching=True)
@@ -2391,18 +2388,15 @@ def test_scheduler_load_failed_preemption_and_mooncake_only_clear_boundary_end()
     assert r_pre.replay_start == 0
 
 
-@pytest.mark.parametrize("mode", ["max_partial_prefills", "max_replay_tokens"])
-def test_scheduler_burst_chunked_replay_isolates_corunning_decodes(mode):
+def test_scheduler_burst_chunked_replay_isolates_corunning_decodes():
     """Under co-running decodes + 4 simultaneous arriving P->D replay requests,
-    both `--max-num-partial-prefills 1` and `dsv41_max_replay_tokens_per_step=32`
-    prevent multi-arrival pileups (<= 32 replay tokens/step) while keeping ALL
-    decodes scheduled and continuing async KV loads without stalling."""
+    `dsv41_max_replay_tokens_per_step=32` prevents multi-arrival pileups
+    (<= 32 replay tokens/step) while keeping ALL decodes scheduled and
+    continuing async KV loads without stalling."""
     conn = _FakeBoundaryConnector(loaded_groups=(0, 1, 3), async_load=True)
     sched = _make_dsv41_scheduler(
         connector=conn,
-        long_prefill_token_threshold=32 if mode == "max_partial_prefills" else 0,
-        max_num_partial_prefills=1 if mode == "max_partial_prefills" else None,
-        max_replay_tokens_per_step=32 if mode == "max_replay_tokens" else None,
+        max_replay_tokens_per_step=32,
         max_num_inflight_kv_loads=8,
     )
 
@@ -2413,7 +2407,6 @@ def test_scheduler_burst_chunked_replay_isolates_corunning_decodes(mode):
         conn.per_req_matched[d_req.request_id] = 0
         sched.add_request(d_req)
         decode_ids.append(d_req.request_id)
-    # Under `max_num_partial_prefills=1`, admitting 4 prompts takes 4 steps.
     for _ in range(len(decode_ids)):
         sched.schedule()
         for r in sched.running:

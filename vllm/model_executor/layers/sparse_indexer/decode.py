@@ -59,6 +59,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
+    dbo_wait_comm_stream,
 )
 
 
@@ -291,7 +292,6 @@ def run_decode_indexer_local(
             dcp_world_size == 1
             and decode_metadata.indices is None
             and seq_lens.shape[1] == next_n
-            and not dbo_enabled()
             and _fused_sm120_indexer()
         ):
             topk_rows, candidate_rows, padded_rows = _decode_output_rows(
@@ -309,6 +309,11 @@ def run_decode_indexer_local(
             grouped = decode_metadata.flattened and (
                 candidate_blocks is None or candidate_write
             )
+            if dbo_enabled():
+                # Drain any peer collectives queued on comm_stream before the
+                # cooperative SM120 indexer takes the full GPU; no-op for
+                # NIC-driven RDMA backends that never touch comm_stream.
+                dbo_wait_comm_stream()
             _fused_sm120_decode_topk(
                 padded_q_quant_cast,
                 padded_q_scale,

@@ -64,6 +64,7 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
 )
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
 from vllm.v1.simple_kv_offload.metadata import (
+    LoadSpec,
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
@@ -314,7 +315,15 @@ class _RecordingBackend:
         events_list,
         wait_event=None,
     ) -> None:
-        self.calls.append({"is_store": is_store, "wait_event": wait_event})
+        self.calls.append(
+            {
+                "src_blocks": list(src_blocks),
+                "dst_blocks": list(dst_blocks),
+                "is_store": is_store,
+                "event_idx": event_idx,
+                "wait_event": wait_event,
+            }
+        )
 
 
 def test_load_completion_reported_after_metadata_cleared():
@@ -322,7 +331,10 @@ def test_load_completion_reported_after_metadata_cleared():
     reported, e.g. to a transfer poll."""
     worker = _make_worker(kv_cache_config=None, cpu_capacity_bytes=0)
     worker.bind_connector_metadata(
-        SimpleCPUOffloadMetadata(load_event=0, load_event_to_reqs={0: ["req"]})
+        SimpleCPUOffloadMetadata(
+            loads=[LoadSpec(load_event=0)],
+            load_event_to_reqs={0: ["req"]},
+        )
     )
     worker.clear_connector_metadata()
     done = MagicMock()
@@ -342,9 +354,7 @@ def test_transfer_hooks_pass_wait_event_for_store_only():
     recording = _RecordingBackend()
     worker._backend = recording
     worker._connector_metadata = SimpleCPUOffloadMetadata(
-        load_event=0,
-        load_gpu_blocks=[0],
-        load_cpu_blocks=[0],
+        loads=[LoadSpec(load_event=0, gpu_blocks=[0], cpu_blocks=[0])],
         store_event=1,
         store_gpu_blocks=[1],
         store_cpu_blocks=[1],

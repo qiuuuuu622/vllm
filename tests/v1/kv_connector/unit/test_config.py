@@ -76,13 +76,20 @@ def _dsv41_handoff_config(**overrides) -> VllmConfig:
     )
 
 
-def _dspark_spec(sliding_window: int = 128) -> SimpleNamespace:
+def _dspark_spec(
+    sliding_window: int = 128,
+    *,
+    prefill_context_kv_only: bool = False,
+    target_layer_ids: tuple[int, ...] | None = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
         use_dspark=lambda: True,
+        prefill_context_kv_only=prefill_context_kv_only,
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 sliding_window=sliding_window,
                 layer_types=("sliding_attention",),
+                dspark_target_layer_ids=target_layer_ids,
             )
         ),
     )
@@ -122,17 +129,45 @@ def test_dsv41_encoder_only_handoff_accepts_multi_connector_dbo_and_dspark_consu
     # Production Pro 6000 D: NixlConnector(kv_consumer) + DSpark drafter (window=128)
     d_cfg = _dsv41_handoff_config(
         role="kv_consumer",
-        speculative_config=_dspark_spec(sliding_window=128),
+        speculative_config=_dspark_spec(
+            sliding_window=128, target_layer_ids=(20, 28, 38)
+        ),
     )
     VllmConfig._verify_dsv41_encoder_only_handoff(d_cfg)
 
-    # Heterogeneous P(EP=4, DP=2xCP=2, TP=1) and P(DP=2, DBO) are supported.
+    # Heterogeneous P(EP=4, DP=2xCP=2, TP=1) and P/D(DP>1, DBO) are supported.
     VllmConfig._verify_dsv41_encoder_only_handoff(
         _dsv41_handoff_config(role="kv_producer", dp=2, pcp=2, ubatching=False)
     )
     VllmConfig._verify_dsv41_encoder_only_handoff(
         _dsv41_handoff_config(role="kv_producer", dp=2, pcp=1, ubatching=True)
     )
+    VllmConfig._verify_dsv41_encoder_only_handoff(
+        _dsv41_handoff_config(role="kv_consumer", dp=2, pcp=1, ubatching=True)
+    )
+
+    # MultiConnector[Nixl + SimpleCPUOffload(kv_both)] is also supported.
+    cpu_offload_cfg = _dsv41_handoff_config(
+        connector="MultiConnector",
+        role="kv_both",
+        extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"},
+            ]
+        },
+        dp=4,
+    )
+    VllmConfig._verify_dsv41_encoder_only_handoff(cpu_offload_cfg)
+
+    # Producer carrying prefill_context_kv_only=True DSpark config drops it
+    # cleanly so zero draft weights are loaded on P.
+    p_dspark_ctx_cfg = _dsv41_handoff_config(
+        role="kv_producer",
+        speculative_config=_dspark_spec(prefill_context_kv_only=True),
+    )
+    VllmConfig._verify_dsv41_encoder_only_handoff(p_dspark_ctx_cfg)
+    assert p_dspark_ctx_cfg.speculative_config is None
 
 
 @pytest.mark.skip_global_cleanup
@@ -180,6 +215,22 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
             },
             "MooncakeStoreConnector or SimpleCPUOffloadConnector only",
         ),
+        (
+            {
+                "connector": "MultiConnector",
+                "role": "kv_both",
+                "extra_config": {
+                    "connectors": [
+                        {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                        {
+                            "kv_connector": "SimpleCPUOffloadConnector",
+                            "kv_role": "kv_producer",
+                        },
+                    ]
+                },
+            },
+            "SimpleCPUOffloadConnector to use kv_role='kv_both'",
+        ),
         ({"role": "kv_both"}, "dedicated kv_producer or kv_consumer"),
         ({"architecture": "LlamaForCausalLM"}, "DeepseekV41ForCausalLM only"),
         ({"pp": 2}, "requires PP=1"),
@@ -192,7 +243,6 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
             "does not support prefill context parallelism with DBO",
         ),
         ({"dcp": 2}, "does not support decode context parallelism"),
-        ({"role": "kv_consumer", "ubatching": True, "dp": 2}, "data_parallel_size > 1"),
         ({"bounded_replay": False}, "requires SWA bounded replay"),
         ({"num_layers": 39}, "requires the 40-layer"),
         ({"index_sources": (2, 8, 14)}, "complete Main-KV/Indexer-K sources"),
@@ -211,6 +261,15 @@ def test_dsv41_encoder_only_handoff_separates_producer_compile_factors():
                 "speculative_config": _dspark_spec(sliding_window=256),
             },
             "supports DSpark with sliding_window <= 128 only",
+        ),
+        (
+            {
+                "role": "kv_consumer",
+                "speculative_config": _dspark_spec(
+                    sliding_window=128, target_layer_ids=(14, 24, 38)
+                ),
+            },
+            "must all be >= boundary layer 20",
         ),
     ],
 )

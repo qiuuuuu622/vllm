@@ -1292,6 +1292,7 @@ class VllmConfig:
             draft is not None
             and draft is not self.parallel_config
             and draft.enable_expert_parallel
+            and self.parallel_config.enable_expert_parallel
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
 
@@ -1299,10 +1300,7 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or (
-                not speculative_config.uses_dynamic_speculative_decoding()
-                and speculative_config.draft_confidence_threshold is None
-            )
+            or speculative_config.draft_confidence_threshold is None
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1310,16 +1308,16 @@ class VllmConfig:
         ):
             return
 
+        # Batch-size dynamic SD schedules (`num_speculative_tokens_per_batch_size`
+        # and `dynamic_speculative_tokens`) are synchronized across DP ranks in
+        # `dp_utils.sync_cudagraph_and_dp_padding`. Confidence-based early exit
+        # still runs an autoregressive GPU loop that can diverge per rank.
         logger.warning_once(
-            "Dynamic speculative decoding is not supported with data "
-            "parallelism for MoE models because data-parallel ranks can select "
-            "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling dynamic draft depth and confidence-based early "
-            "exit; using static num_speculative_tokens=%d.",
-            speculative_config.num_speculative_tokens,
+            "Confidence-based speculative early exit is not supported with "
+            "data parallelism for MoE models because data-parallel ranks can "
+            "stop drafting at different steps, causing DP divergence and "
+            "deadlocks. Disabling draft_confidence_threshold."
         )
-        speculative_config.num_speculative_tokens_per_batch_size = None
-        speculative_config.dynamic_speculative_tokens = False
         speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
@@ -1687,18 +1685,12 @@ class VllmConfig:
             model_config is not None
             and model_config.architecture
             in (
-                "DeepseekV41ForCausalLM",
                 "HYV4FlashForCausalLM",
                 "HYV4FlashVLForConditionalGeneration",
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
-            and (
-                model_config.architecture != "DeepseekV41ForCausalLM"
-                or self.parallel_config.data_parallel_size > 1
-            )
         ):
-            # Single-rank DeepSeek V4.1 carries the Engram lookback.
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
                 "microbatching. "
@@ -1711,6 +1703,28 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
+        if (
+            model_config is not None
+            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and self.parallel_config.use_ubatching
+        ):
+            if (
+                self.engram_config.embedding_across_dp
+                and self.parallel_config.data_parallel_size > 1
+            ):
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram with embedding_across_dp "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0, or "
+                    "disable embedding_across_dp."
+                )
+            if self.engram_config.peer_group_size:
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram pool (peer_group_size) "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0."
+                )
         if (
             self.engram_config.peer_group_size
             and model_config is not None
@@ -1782,6 +1796,7 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+        self._resolve_dsv41_encoder_only_prefill_speculative_config()
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
@@ -3367,11 +3382,33 @@ class VllmConfig:
             )
         mm_config.mm_encoder_only = True
 
-    def _verify_dsv41_handoff_common(self, mode_name: str) -> tuple[str, int]:
+    def _resolve_dsv41_encoder_only_prefill_speculative_config(self) -> None:
+        """Drop `prefill_context_kv_only` DSpark config on an encoder-only P
+        so zero draft weights are loaded or validated on P."""
+        if not self.is_dsv41_encoder_only_prefill:
+            return
+        spec_config = self.speculative_config
+        if spec_config is None:
+            return
+        use_dspark = getattr(spec_config, "use_dspark", None)
+        if (
+            callable(use_dspark)
+            and use_dspark()
+            and getattr(spec_config, "prefill_context_kv_only", False)
+        ):
+            logger.warning_once(
+                "dsv41_encoder_only_prefill producer skips L20..39 and does "
+                "not populate DSpark context KV; ignoring "
+                "prefill_context_kv_only DSpark --speculative-config so zero "
+                "draft weights are loaded on P."
+            )
+            self.speculative_config = None
+
+    def _verify_dsv41_handoff_common(self, mode_name: str) -> tuple[str, int, int]:
         """Validate connector, architecture, and base topology shared by
         DeepSeek-V4.1 cache-only P/D handoff modes.
 
-        Returns `(nixl_role, target_window)`.
+        Returns `(nixl_role, target_window, boundary_layer)`.
         """
         kv_config = self.kv_transfer_config
         model_config = self.model_config
@@ -3458,8 +3495,8 @@ class VllmConfig:
             raise ValueError(
                 f"{mode_name} currently requires the validated 128-token target window."
             )
-        dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
-        return nixl_role, target_window
+        boundary_layer = dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
+        return nixl_role, target_window, boundary_layer
 
     def _verify_dsv41_encoder_only_handoff(self) -> None:
         """Fail closed outside the validated DeepSeek-V4.1 encoder-only boundary."""
@@ -3471,21 +3508,26 @@ class VllmConfig:
                 "mutually exclusive; enable at most one."
             )
 
-        nixl_role, target_window = VllmConfig._verify_dsv41_handoff_common(
-            self, "dsv41_encoder_only_prefill"
+        nixl_role, target_window, boundary_layer = (
+            VllmConfig._verify_dsv41_handoff_common(self, "dsv41_encoder_only_prefill")
         )
-        if (
-            nixl_role == "kv_consumer"
-            and self.parallel_config.use_ubatching
-            and getattr(self.parallel_config, "data_parallel_size", 1) > 1
-        ):
-            raise ValueError(
-                "dsv41_encoder_only_prefill does not support DBO or microbatching "
-                "with data_parallel_size > 1 on kv_consumer."
-            )
         spec_config = self.speculative_config
         if spec_config is not None:
+            use_dspark = getattr(spec_config, "use_dspark", None)
             if nixl_role == "kv_producer":
+                if (
+                    callable(use_dspark)
+                    and use_dspark()
+                    and getattr(spec_config, "prefill_context_kv_only", False)
+                ):
+                    logger.warning_once(
+                        "dsv41_encoder_only_prefill producer skips L20..39 and "
+                        "does not populate DSpark context KV; ignoring "
+                        "prefill_context_kv_only DSpark --speculative-config "
+                        "so zero draft weights are loaded on P."
+                    )
+                    self.speculative_config = None
+                    return
                 raise ValueError(
                     "The dsv41_encoder_only_prefill producer does not run a "
                     "speculative drafter; omit --speculative-config on P."
@@ -3494,7 +3536,6 @@ class VllmConfig:
             draft_hf_config = getattr(draft_config, "hf_config", None)
             draft_window = getattr(draft_hf_config, "sliding_window", None)
             draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
-            use_dspark = getattr(spec_config, "use_dspark", None)
             if (
                 not (callable(use_dspark) and use_dspark())
                 or draft_window is None
@@ -3504,6 +3545,17 @@ class VllmConfig:
                 raise ValueError(
                     "dsv41_encoder_only_prefill consumer speculative decoding "
                     "supports DSpark with sliding_window <= 128 only."
+                )
+            draft_target_layers = getattr(
+                draft_hf_config, "dspark_target_layer_ids", None
+            )
+            if draft_target_layers is not None and any(
+                int(layer_id) < boundary_layer for layer_id in draft_target_layers
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill consumer DSpark target layers "
+                    f"must all be >= boundary layer {boundary_layer}; got "
+                    f"{list(draft_target_layers)}."
                 )
 
     def _verify_dsv41_exact_yoco_handoff(self) -> None:
@@ -3516,7 +3568,7 @@ class VllmConfig:
                 "mutually exclusive; enable at most one."
             )
 
-        nixl_role, target_window = VllmConfig._verify_dsv41_handoff_common(
+        nixl_role, target_window, _ = VllmConfig._verify_dsv41_handoff_common(
             self, "dsv41_exact_yoco_handoff"
         )
         spec_config = self.speculative_config
@@ -4002,18 +4054,14 @@ class VllmConfig:
         model_config = self.model_config
         parallel_config = self.parallel_config
 
-        schedule = parallel_config.dbo_schedule
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
             unsupported.append("dual batch overlap with pipeline parallelism")
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
-        if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
-            or model_config.is_encoder_decoder
-        ):
-            unsupported.append("dual batch overlap with multimodal models")
+        if model_config is not None and model_config.is_encoder_decoder:
+            unsupported.append("dual batch overlap with encoder-decoder models")
         if (
             model_config is not None
             and model_config.is_hybrid

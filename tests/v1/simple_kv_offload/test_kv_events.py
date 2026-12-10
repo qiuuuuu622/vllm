@@ -273,7 +273,7 @@ def test_block_stored_per_group_metadata_full_attention(num_lookahead) -> None:
     _, req = _do_eager_store(fix, num_blocks=2)
     events = list(sched.take_events())
     stored = [e for e in events if isinstance(e, BlockStored)]
-    assert len(stored) == 2
+    assert len(stored) == 1
     ev = stored[0]
     assert ev.medium == MEDIUM_CPU
     assert ev.group_idx == 0
@@ -284,24 +284,21 @@ def test_block_stored_per_group_metadata_full_attention(num_lookahead) -> None:
     expected_hash_0 = maybe_convert_block_hash(
         get_block_hash(make_block_hash_with_group_id(req.block_hashes[0], 0))
     )
-    assert ev.block_hashes == [expected_hash_0]
-    assert ev.parent_block_hash is None
-    assert req.prompt_token_ids is not None
-    assert ev.token_ids == req.prompt_token_ids[0:BLOCK_SIZE]
-
-    # Second block's parent_block_hash equals the first block's hash.
-    ev1 = stored[1]
     expected_hash_1 = maybe_convert_block_hash(
         get_block_hash(make_block_hash_with_group_id(req.block_hashes[1], 0))
     )
-    assert ev1.block_hashes == [expected_hash_1]
-    assert ev1.parent_block_hash == expected_hash_0
-    assert ev1.token_ids == req.prompt_token_ids[BLOCK_SIZE : 2 * BLOCK_SIZE]
-    for i, event in enumerate(stored):
-        end = (i + 1) * BLOCK_SIZE
-        assert event.lookahead_token_ids == (
-            [req.prompt_token_ids[end : end + num_lookahead]] if num_lookahead else None
-        )
+    assert ev.block_hashes == [expected_hash_0, expected_hash_1]
+    assert ev.parent_block_hash is None
+    assert req.prompt_token_ids is not None
+    assert ev.token_ids == req.prompt_token_ids[0 : 2 * BLOCK_SIZE]
+    assert ev.lookahead_token_ids == (
+        [
+            req.prompt_token_ids[BLOCK_SIZE : BLOCK_SIZE + num_lookahead],
+            req.prompt_token_ids[2 * BLOCK_SIZE : 2 * BLOCK_SIZE + num_lookahead],
+        ]
+        if num_lookahead
+        else None
+    )
 
 
 def test_eager_store_lora_metadata() -> None:
@@ -536,7 +533,9 @@ def test_block_removed_relabeled_medium_cpu() -> None:
             f"BlockRemoved should be LOCAL, got {ev.locality}"
         )
     stored = [e for e in events if isinstance(e, BlockStored)]
-    assert len(stored) == 2
+    assert len(stored) == 1
+    assert len(stored[0].block_hashes) == 2
+    assert len(stored[0].token_ids) == 2 * BLOCK_SIZE
 
 
 # ---------------------------------------------------------------------------
@@ -743,7 +742,9 @@ def test_disk_mode_block_removed_relabeled_storage() -> None:
             f"BlockRemoved should be LOCAL, got {ev.locality}"
         )
     stored = [e for e in events if isinstance(e, BlockStored)]
-    assert len(stored) == 2
+    assert len(stored) == 1
+    assert len(stored[0].block_hashes) == 2
+    assert len(stored[0].token_ids) == 2 * BLOCK_SIZE
     for ev in stored:
         assert ev.medium == MEDIUM_STORAGE
 
@@ -782,16 +783,18 @@ def test_mamba_align_skips_positional_event_metadata() -> None:
 
     events = list(sched.take_events())
     stored = [e for e in events if isinstance(e, BlockStored)]
-    assert len(stored) == 2
-    assert {ev.group_idx for ev in stored} == {0}
+    assert len(stored) == 1
+    ev = stored[0]
+    assert ev.group_idx == 0
+    assert ev.block_size == vbs
     assert req.prompt_token_ids is not None
-    for idx, ev in enumerate(stored):
-        assert ev.block_size == vbs
-        assert ev.token_ids == req.prompt_token_ids[idx * vbs : (idx + 1) * vbs]
-        expected_hash = maybe_convert_block_hash(
+    assert ev.token_ids == req.prompt_token_ids[: 2 * vbs]
+    assert ev.block_hashes == [
+        maybe_convert_block_hash(
             get_block_hash(make_block_hash_with_group_id(req.block_hashes[idx], 0))
         )
-        assert ev.block_hashes == [expected_hash]
+        for idx in range(2)
+    ]
 
 
 def test_scratch_group_store_emits_events_for_cacheable_groups_only() -> None:
@@ -822,7 +825,139 @@ def test_scratch_group_store_emits_events_for_cacheable_groups_only() -> None:
     simulate_store_completion(sched, meta.store_event)
 
     events = list(sched.take_events())
-    assert len(events) == num_blocks
-    assert all(isinstance(e, BlockStored) for e in events)
-    assert {e.group_idx for e in events} == {0}
-    assert all(len(e.token_ids) == BLOCK_SIZE for e in events)
+    assert len(events) == 1
+    ev = events[0]
+    assert isinstance(ev, BlockStored)
+    assert ev.group_idx == 0
+    assert len(ev.block_hashes) == num_blocks
+    assert len(ev.token_ids) == num_blocks * BLOCK_SIZE
+
+
+# ---------------------------------------------------------------------------
+# S-1: Coalesce consecutive parent-child BlockStored events
+# ---------------------------------------------------------------------------
+def test_coalesce_consecutive_chain_and_lora_extra_keys() -> None:
+    """A multi-block parent-child chain (with matching LoRA extra_keys) emits
+    a single BlockStored whose token_ids and extra_keys align 1:1 with blocks."""
+    fix = make_events_scheduler(num_cpu_blocks=16, num_gpu_blocks=16)
+    sched = fix.scheduler
+    lora = LoRARequest(
+        lora_name="adapter-coalesce",
+        lora_int_id=7,
+        lora_path="/fake/lora",
+    )
+    _, req = _do_eager_store(fix, num_blocks=5, lora_request=lora)
+
+    stored = [e for e in sched.take_events() if isinstance(e, BlockStored)]
+    assert len(stored) == 1
+    ev = stored[0]
+    assert len(ev.block_hashes) == 5
+    assert ev.parent_block_hash is None
+    assert ev.block_size == BLOCK_SIZE
+    assert len(ev.token_ids) == 5 * BLOCK_SIZE
+    assert req.prompt_token_ids is not None
+    assert ev.token_ids == req.prompt_token_ids[: 5 * BLOCK_SIZE]
+    assert ev.lora_id == 7
+    assert ev.lora_name == "adapter-coalesce"
+    assert ev.extra_keys is not None
+    assert len(ev.extra_keys) == 5
+    assert all(k == ("adapter-coalesce",) for k in ev.extra_keys)
+    # All block hashes in the coalesced event must be unique (Dynamo invariant).
+    assert len(set(ev.block_hashes)) == 5
+
+
+def test_coalesce_splits_non_contiguous_chains_and_distinct_requests() -> None:
+    """Blocks from two requests or with a cached gap split into separate events,
+    while each contiguous chain coalesces with the exact chain parent hash."""
+    fix = make_events_scheduler(num_cpu_blocks=32, num_gpu_blocks=32)
+    sched = fix.scheduler
+
+    # Request A: 4 blocks; pre-cache block 1 on CPU so eager store skips block 1
+    # and emits [block 0] (parent=None) + [block 2, block 3] (parent=hash(block 1)).
+    req_a = make_request(num_blocks=4)
+    kv_a = _alloc_and_register(fix, req_a, num_blocks=4)
+    block1_hash = kv_a.blocks[0][1].block_hash
+    assert block1_hash is not None
+    pre_cpu = sched.cpu_block_pool.get_new_blocks(1)[0]
+    sched.cpu_block_pool._insert_block_hash(block1_hash, pre_cpu, num_tokens=BLOCK_SIZE)
+    sched.cpu_block_pool.free_blocks([pre_cpu])
+
+    # Request B: 3 contiguous blocks in the same step.
+    req_b = make_request(num_blocks=3)
+    kv_b = _alloc_and_register(fix, req_b, num_blocks=3)
+
+    sched.update_state_after_alloc(req_a, kv_a, num_external_tokens=0)
+    sched.update_state_after_alloc(req_b, kv_b, num_external_tokens=0)
+    sched_out = make_scheduler_output(
+        {
+            req_a.request_id: 4 * BLOCK_SIZE,
+            req_b.request_id: 3 * BLOCK_SIZE,
+        },
+        new_reqs={
+            req_a.request_id: kv_a.get_block_ids(),
+            req_b.request_id: kv_b.get_block_ids(),
+        },
+    )
+    meta = sched.build_connector_meta(sched_out)
+    assert meta.store_event >= 0
+    simulate_store_completion(sched, meta.store_event)
+
+    stored = [e for e in sched.take_events() if isinstance(e, BlockStored)]
+    assert len(stored) == 3
+
+    def ext_hash(req: Request, idx: int) -> object:
+        return maybe_convert_block_hash(
+            get_block_hash(make_block_hash_with_group_id(req.block_hashes[idx], 0))
+        )
+
+    assert req_a.prompt_token_ids is not None
+    assert req_b.prompt_token_ids is not None
+
+    # Chain 1: req_a block 0
+    assert stored[0].block_hashes == [ext_hash(req_a, 0)]
+    assert stored[0].parent_block_hash is None
+    assert stored[0].token_ids == req_a.prompt_token_ids[:BLOCK_SIZE]
+
+    # Chain 2: req_a blocks 2..3 (parent = req_a block 1)
+    assert stored[1].block_hashes == [ext_hash(req_a, 2), ext_hash(req_a, 3)]
+    assert stored[1].parent_block_hash == ext_hash(req_a, 1)
+    assert (
+        stored[1].token_ids == req_a.prompt_token_ids[2 * BLOCK_SIZE : 4 * BLOCK_SIZE]
+    )
+
+    # Chain 3: req_b blocks 0..2 (parent = None)
+    assert stored[2].block_hashes == [
+        ext_hash(req_b, 0),
+        ext_hash(req_b, 1),
+        ext_hash(req_b, 2),
+    ]
+    assert stored[2].parent_block_hash is None
+    assert stored[2].token_ids == req_b.prompt_token_ids[: 3 * BLOCK_SIZE]
+    for ev in stored:
+        assert len(ev.token_ids) == len(ev.block_hashes) * ev.block_size
+        assert ev.extra_keys is None
+
+
+def test_coalesce_wire_format_msgpack_roundtrip() -> None:
+    """Coalesced BlockStored encodes cleanly to msgspec msgpack with exact
+    Dynamo wire contract: len(token_ids) == len(block_hashes) * block_size."""
+    import msgspec
+
+    fix = make_events_scheduler(num_cpu_blocks=32, num_gpu_blocks=32)
+    sched = fix.scheduler
+    _, req = _do_eager_store(fix, num_blocks=16)
+
+    stored = [e for e in sched.take_events() if isinstance(e, BlockStored)]
+    assert len(stored) == 1
+    ev = stored[0]
+    raw = msgspec.msgpack.encode(ev)
+    decoded = msgspec.msgpack.decode(raw)
+    assert decoded["type"] == "BlockStored"
+    assert len(decoded["block_hashes"]) == 16
+    assert decoded["parent_block_hash"] is None
+    assert decoded["block_size"] == BLOCK_SIZE
+    assert len(decoded["token_ids"]) == 16 * BLOCK_SIZE
+    assert decoded["medium"] == MEDIUM_CPU
+    assert decoded["locality"] == "LOCAL"
+    assert req.prompt_token_ids is not None
+    assert decoded["token_ids"] == req.prompt_token_ids[: 16 * BLOCK_SIZE]

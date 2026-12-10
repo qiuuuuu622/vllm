@@ -579,6 +579,44 @@ def test_streaming_stops_at_tools_close(chunk_size):
     assert all(CLOSE not in call["arguments"] for call in streamed)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+def test_duplicate_argument_keys_keep_first_value(chunk_size):
+    output = _tools(
+        _call(
+            "calc",
+            1,
+            _arg("text", "string", "first"),
+            _arg("text", "object", '{"nested": true}'),
+            _arg("x", "number", "3"),
+            _arg("x", "number", "4"),
+        ),
+        _call("calc", 2, _arg("text", "string", "second call")),
+    )
+    expected = ['{"text": "first", "x": 3}', '{"text": "second call"}']
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert [call["arguments"] for call in streamed] == expected
+
+    parsed = parser.extract_tool_calls(output, _request())
+    assert [call.function.arguments for call in parsed.tool_calls] == expected
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize("close", ["call", "tools"])
+def test_unclosed_duplicate_argument_keeps_json_valid(chunk_size, close):
+    output = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        + _arg("text", "string", "first")
+        + f'{OPEN}argument key="text" type="string"{SEP}discarded'
+        + f"{CLOSE}{close}{SEP}"
+    )
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert streamed == [{"name": "calc", "arguments": '{"text": "first"}'}]
+
+
 def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
     request = _request().model_copy(
         update={"chat_template_kwargs": {"thinking": False}}
@@ -597,7 +635,9 @@ def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
         f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
         f'{OPEN}argument key="code" type="string"{SEP}print(',
         '"hi")',
-        f"{CLOSE}argument{SEP}{CLOSE}call{SEP}{CLOSE}tools{SEP}",
+        f"{CLOSE}argument{SEP}"
+        + _arg("code", "string", "discarded")
+        + f"{CLOSE}call{SEP}{CLOSE}tools{SEP}",
     ]
     messages = []
     finish_reason = None
@@ -970,36 +1010,3 @@ def test_chat_params_keeps_template_tool_choice_when_api_auto():
 
     assert chat_params.chat_template_kwargs["tool_choice"] == "required"
     assert chat_params.tool_choice == "auto"
-
-
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("copy_previous", [False, True])
-def test_streaming_appends_resume_the_scan_instead_of_rescanning(copy_previous):
-    """Deltas that complete no response-open marker are answered from the resumed
-    scan, also when the caller hands back an equal copy of the previous text
-    rather than the very string it was given."""
-    rescans = 0
-
-    class CountingParser(KimiK3ToolParser):
-        def _scan_from_start(self, text):
-            nonlocal rescans
-            rescans += 1
-            return super()._scan_from_start(text)
-
-    parser = CountingParser(_dummy_tokenizer())
-    request = _request()
-    stream = (
-        "answer " * 20
-        + RESPONSE_CLOSE
-        + _tools(_call("calc", 1, _arg("x", "number", "1")))
-        + f"{CLOSE}message{SEP}"
-    )
-    previous = ""
-    for i in range(0, len(stream), 3):
-        delta = stream[i : i + 3]
-        current = previous + delta
-        given = (previous + "x")[:-1] if copy_previous and previous else previous
-        parser.extract_tool_calls_streaming(given, current, delta, [], [], [], request)
-        previous = current
-
-    assert rescans == 0

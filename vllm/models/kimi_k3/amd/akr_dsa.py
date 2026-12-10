@@ -28,6 +28,8 @@ and never overlap each other or the COMBINE.
 """
 
 import os
+import re
+import sys
 from typing import Any
 
 import torch
@@ -49,12 +51,13 @@ SWITCHES: dict[str, str] = {
 }
 
 # rows of the shared gathered-query buffer at most (``ensure_q_buffer``: the server's
-# decode rows)
-Q_BUFFER_ROWS = 256
+# decode rows; clamped to the live amd_kernels communicator cap when lower)
+Q_BUFFER_ROWS = 320
 # the sparse MLA kernel's partials feed the combine kernel, whose communicator takes
-# 256 rows (c48 with 4 speculative tokens: 48 x 5 = 240); past them the stock decode
-# + v_up-first combine run as a pair
-MAX_ROWS_SPARSE = 256
+# up to 320 rows (c64 with 4 speculative tokens: 64 x 5 = 320); past the live kernel
+# cap the stock decode + v_up-first combine run as a pair
+MAX_ROWS_SPARSE = 320
+_RANGE_HI_RE = re.compile(r"\b1\.\.(\d+)\)")
 # rows where the stock FlyDSL 96-head sparse MLA (VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA)
 # beats the kernel: 43-85 by 0.3-0.6 us, 129-215 by 0.5-6 us a layer (MI355X, graph
 # replay, cold inputs); the combine stays ours at every row count
@@ -95,9 +98,10 @@ def _meta(*shape, dtype) -> torch.Tensor:
 def _decode_shape() -> tuple[int, int] | None:
     """(rows, query rows a request) of the server's largest decode batch: `max_num_seqs`
     requests of `max_decode_query_len` (1 + k) rows, the builders' decode / prefill
-    split; rows capped at 256. The decode-only kernels (score + top-k, query gather,
-    combine) never see more rows, so their buffers are sized by it (the entries'
-    reasons guard the bound). None outside a server config."""
+    split; rows capped at ``Q_BUFFER_ROWS``. The decode-only kernels (score + top-k,
+    query gather, combine) never see more rows, so their buffers are sized by it
+    (clamped to the live amd_kernels caps; the entries' reasons guard the bound). None
+    outside a server config."""
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.attention.backend import max_decode_query_len
 
@@ -105,7 +109,78 @@ def _decode_shape() -> tuple[int, int] | None:
     if cfg is None:
         return None
     q = max_decode_query_len(cfg)
-    return max(1, min(256, cfg.scheduler_config.max_num_seqs * q)), q
+    return max(1, min(Q_BUFFER_ROWS, cfg.scheduler_config.max_num_seqs * q)), q
+
+
+def _combine_max_tokens(
+    mla: Any,
+    heads: int,
+    v_head: int,
+    kv_lora: int,
+    world: int,
+    reason: str | None = None,
+) -> int | None:
+    """Live ``MAX_TOKENS`` ceiling of the installed combine communicator."""
+    combine_mod = getattr(mla, "combine", None)
+    key = (heads, v_head, kv_lora, world)
+    pkg = None
+    for attr in ("_COMM_ROUTES", "_ROUTES"):
+        routes = getattr(combine_mod, attr, None)
+        host_fn = getattr(routes, "host", None)
+        if callable(host_fn):
+            pkg = host_fn(key)
+            if pkg is not None:
+                break
+    if pkg is None:
+        shape_host = getattr(combine_mod, "_shape_host", None)
+        if callable(shape_host):
+            pkg = shape_host(key)
+    cap = getattr(getattr(pkg, "host", None), "MAX_TOKENS", None)
+    if isinstance(cap, int) and cap > 0:
+        return cap
+    if reason:
+        m = _RANGE_HI_RE.search(reason)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _qgather_max_rows() -> int | None:
+    """Live ``MAX_ROWS`` ceiling of the installed query-gather communicator."""
+    comm = _comms.qgather
+    if comm is None:
+        return None
+    for cls in type(comm).__mro__:
+        mod = sys.modules.get(cls.__module__)
+        cap = getattr(mod, "MAX_ROWS", None)
+        if isinstance(cap, int) and cap > 0:
+            return cap
+    return None
+
+
+def _score_topk_max_rows(cache: torch.Tensor, out_indices: torch.Tensor) -> int | None:
+    """Live ``MAX_ROWS`` ceiling of the installed score+top-k scratch."""
+    try:
+        from amd_kernels.indexer.mxfp4_indexer_common import paged
+    except ImportError:
+        return None
+    pkg = None
+    scratch_host = getattr(paged, "_scratch_host", None)
+    if callable(scratch_host):
+        pkg = scratch_host(cache, out_indices, need=False)
+    if pkg is None and cache.ndim == 3:
+        routes = getattr(paged, "_ROUTES", None)
+        hosts = getattr(routes, "hosts", None)
+        host_fn = getattr(routes, "host", None)
+        if isinstance(hosts, dict) and callable(host_fn):
+            tail = (out_indices.shape[-1], cache.shape[1])
+            keys = [k for k in hosts if isinstance(k, tuple) and k[2:] == tail]
+            if len(keys) == 1:
+                pkg = host_fn(keys[0])
+    cap = getattr(getattr(pkg, "geometry", None), "MAX_ROWS", None)
+    if isinstance(cap, int) and cap > 0:
+        return cap
+    return 256
 
 
 # ---------------------------------------------------------------------------
@@ -199,17 +274,32 @@ def _create_comms(want, rank, group, device, attn, world) -> None:
         from amd_kernels.attention import mla_decode_common as mla
 
         shape = _decode_shape()
+        heads = attn.num_local_heads * world
+        max_tokens = None if shape is None else shape[0]
+        if max_tokens is not None:
+            cap = _combine_max_tokens(
+                mla, heads, attn.v_head_dim, attn.kv_lora_rank, world
+            )
+            if cap is not None:
+                max_tokens = min(max_tokens, cap)
         kw = dict(
-            heads=attn.num_local_heads * world,
+            heads=heads,
             v_head=attn.v_head_dim,
             kv_lora=attn.kv_lora_rank,
-            max_tokens=None if shape is None else shape[0],
+            max_tokens=max_tokens,
             is_lse_base_on_e=True,
         )
-        if not _fallback(
-            "COMBINE",
-            mla.lse_combine_comm_unsupported_reason(rank, group, device, **kw),
-        ):
+        reason = mla.lse_combine_comm_unsupported_reason(rank, group, device, **kw)
+        if reason is not None and max_tokens is not None:
+            parsed = _combine_max_tokens(
+                mla, heads, attn.v_head_dim, attn.kv_lora_rank, world, reason
+            )
+            if parsed is not None and parsed < max_tokens:
+                kw["max_tokens"] = parsed
+                reason = mla.lse_combine_comm_unsupported_reason(
+                    rank, group, device, **kw
+                )
+        if not _fallback("COMBINE", reason):
             _comms.combine = mla.lse_combine_comm(rank, group, device, **kw)
     logger.info(
         "amd_kernels DSA: comms gather_merge=%s qgather=%s combine=%s",
@@ -327,11 +417,14 @@ def preallocate_score_topk_scratch(w, device, cache, out_indices) -> None:
 
     ms = getattr(w, "ms_comm", None) is not None
     shape = _decode_shape()
+    rows = None if shape is None else shape[0]
+    if rows is not None:
+        cap = _score_topk_max_rows(cache, out_indices)
+        if cap is not None:
+            rows = min(rows, cap)
     kw = dict(cache=cache, out_indices=out_indices)
     if shape is not None and _decode_reason(w, cache, out_indices, shape[1]):
-        paged_score_topk_preallocate(
-            device, [], **kw, rows=shape[0], release_others=True
-        )
+        paged_score_topk_preallocate(device, [], **kw, rows=rows, release_others=True)
         return
     streams = (
         [aux_stream()] if ms else [torch.cuda.current_stream(device), aux_stream()]
@@ -340,7 +433,7 @@ def preallocate_score_topk_scratch(w, device, cache, out_indices) -> None:
         device,
         streams,
         **kw,
-        rows=None if shape is None else shape[0],
+        rows=rows,
         release_others=ms,
     )
 
@@ -440,7 +533,7 @@ def sparse_mla_decode(q, kv_rows, indptr, slots, scale, out_dtype):
     )
 
     args = (q, kv_rows, indptr, slots, scale)
-    if _fallback("SPARSE_MLA", fp8_sparse_mla_decode_unsupported_reason(*args)):
+    if _call_fallback("SPARSE_MLA", fp8_sparse_mla_decode_unsupported_reason(*args)):
         return None
     return fp8_sparse_mla_decode(*args)
 
@@ -887,9 +980,13 @@ def ensure_q_buffer(w) -> torch.Tensor:
     if _q_buffer is None:
         d = _dims(w)
         shape = _decode_shape()
+        rows = Q_BUFFER_ROWS if shape is None else shape[0]
+        cap = _qgather_max_rows()
+        if cap is not None:
+            rows = min(rows, cap)
         _q_buffer = torch.empty(
             (
-                Q_BUFFER_ROWS if shape is None else shape[0],
+                rows,
                 d["heads"],
                 d["kv_lora"] + d["rope"],
             ),

@@ -624,6 +624,31 @@ def has_flashinfer_dsv41_inline_fp4_ca() -> bool:
 
 
 @functools.cache
+def flashinfer_dsv41_cake_mixed_supported_heads() -> frozenset[int]:
+    """Query head counts exported by FlashInfer's SM120 Cake DSv4.1 mixed-cache
+    decode family (`backend="cake"`, `kv_cache_format="fp8_dsv41_fp4_ca"`)."""
+    if not has_flashinfer_sparse_mla_sm120():
+        return frozenset()
+    core = _get_submodule("flashinfer.mla._core")
+    if "fp8_dsv41_fp4_ca" not in getattr(core, "_DSV41_FP4_CA_KV_CACHE_FORMATS", ()):
+        return frozenset()
+    mod = _get_submodule("flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed")
+    fn = getattr(mod, "cake_sparse_mla_sm120_dsv41_mixed_supported_heads", None)
+    if not callable(fn):
+        return frozenset()
+    try:
+        return frozenset(int(h) for h in fn())
+    except (FileNotFoundError, ValueError, RuntimeError):
+        return frozenset()
+
+
+@functools.cache
+def has_flashinfer_dsv41_cake_mixed() -> bool:
+    """Whether FlashInfer ships the SM120 Cake DSv4.1 mixed-cache decode family."""
+    return len(flashinfer_dsv41_cake_mixed_supported_heads()) > 0
+
+
+@functools.cache
 def has_flashinfer_sparse_mla_sm120_config(num_q_heads: int, top_k: int) -> bool:
     """Return whether FlashInfer ships an SM120 DSV4 decode specialization.
 

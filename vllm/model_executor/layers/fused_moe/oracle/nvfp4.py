@@ -224,6 +224,33 @@ def _use_a16(backend: NvFp4MoeBackend, checkpoint_uses_a16: bool) -> bool:
     )
 
 
+def _humming_input_schema(use_a16: bool, per_token_activation: bool) -> Any:
+    """The input schema the layer's request fixes for Humming, or None to let
+    Humming resolve it: from VLLM_HUMMING_INPUT_QUANT_CONFIG when set, else
+    BF16 activations (W4A16).
+
+    SM120 runs W4A4 (per-token NVFP4) only on an explicit request:
+    `quantization_config.moe.activation="nvfp4_per_token"`, the
+    `nvfp4_per_token` online scheme, or a model's per-token QAT key. The
+    request takes precedence over the environment variable.
+    """
+    if not current_platform.is_device_capability_family(120):
+        return None
+    if per_token_activation:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            quant_key_to_input_schema,
+        )
+
+        return quant_key_to_input_schema(kNvfp4DynamicToken)
+    if not use_a16 and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
+        logger.warning_once(
+            "Humming runs this W4A4 NVFP4 MoE checkpoint as W4A16 (BF16 "
+            "activations) on SM120. Set quantization_config.moe.activation="
+            "'nvfp4_per_token' to run it as W4A4."
+        )
+    return None
+
+
 class NvFp4MoEKernelOracle(MoEKernelOracle[NvFp4MoeBackend]):
     """NVFP4 MoE backend selection for one deployment configuration."""
 
@@ -531,25 +558,13 @@ def convert_to_nvfp4_moe_kernel_format(
         else:
             quant_config = {"quant_method": "modelopt", "quant_algo": "nvfp4"}
 
-        input_schema = None
-        allow_input_schema_fallback = True
-        if (
-            not use_a16
-            and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
-            and current_platform.is_device_capability_family(120)
-        ):
-            from vllm.model_executor.layers.quantization.utils.humming import (
-                quant_key_to_input_schema,
-            )
-
-            input_schema = quant_key_to_input_schema(kNvfp4DynamicToken)
-            allow_input_schema_fallback = not per_token_activation
-
+        input_schema = _humming_input_schema(use_a16, per_token_activation)
         convert_to_humming_moe_kernel_format(
             layer,
             quant_config=quant_config,
             input_schema=input_schema,
-            allow_input_schema_fallback=allow_input_schema_fallback,
+            # A requested per-token W4A4 must not fall back to another schema.
+            allow_input_schema_fallback=input_schema is None,
         )
         a13_scale = None
         a2_scale = None

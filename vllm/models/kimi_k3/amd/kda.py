@@ -55,6 +55,10 @@ from vllm.models.kimi_k3.amd.kda_metadata import (
     KimiK3ROCmKDABackend,
     mixed_spec_fused_enabled,
 )
+from vllm.models.kimi_k3.amd.kda_recoverssm import (
+    ROCmKDARecoverSSMDeferred,
+    allocate_records,
+)
 from vllm.models.kimi_k3.amd.ops.kda_checkpoint import (
     KimiK3ROCmKDAPrefillCheckpointExporter,
 )
@@ -69,6 +73,10 @@ from vllm.models.kimi_k3.amd.ops.kda_prefill import chunk_kda_prefill
 from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda,
     fused_recurrent_kda_packed_decode,
+)
+from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
+from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.kernels import (
+    kda_recoverssm_verify,
 )
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
@@ -142,6 +150,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
+
+        self.use_recoverssm = self.cache_config.use_kda_recoverssm
+        if self.cache_config.use_replayssm and not self.use_recoverssm:
+            raise ValueError(
+                "Kimi-K3 supports --use-replayssm only with speculative decoding"
+            )
+        self.spec_query_len = 1 + self.num_spec
 
         kda_config = config.linear_attn_config  # type: ignore[attr-defined]
         assert kda_config is not None, "linear_attn_config must be set"
@@ -354,6 +369,40 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # amd_kernels kda route: spec-only decode runs f_b + conv + recurrence + norm
         # in one launch (g1 is then only computed for batches that take the stock path).
         self._akr_decode = akr_kda.setup(self)
+        # amd_kernels gemm route: row-major split-K BF16 GEMM for in_proj (M <= 320).
+        self._akr_in_proj = akr_kda.setup_in_proj(self)
+        self.recoverssm_records: KDARecoverSSMRecords | None = None
+        self.use_deferred_recoverssm = False
+        if self.use_recoverssm:
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            record_dtype = vllm_config.model_config.dtype
+            assert isinstance(record_dtype, torch.dtype)
+            self.recoverssm_records = allocate_records(
+                max_num_seqs,
+                self.local_num_heads,
+                self.spec_query_len,
+                self.head_dim,
+                record_dtype,
+                self.A_log.device,
+            )
+            records_bytes = len(kda_config["kda_layers"]) * sum(
+                t.numel() * t.element_size()
+                for t in (
+                    self.recoverssm_records.correction,
+                    self.recoverssm_records.key_gate,
+                )
+            )
+            self.use_deferred_recoverssm = (
+                self._akr_decode and akr_kda.deferred_supported()
+            )
+            logger.info_once(
+                "Allocated ROCm KDA RecoverSSM verify records: %.2f GiB in total "
+                "for %d requests (%.2f MiB per request); mode=%s.",
+                records_bytes / 2**30,
+                max_num_seqs,
+                records_bytes / max_num_seqs / 2**20,
+                "fused-deferred" if self.use_deferred_recoverssm else "triton-eager",
+            )
 
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -384,6 +433,16 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.in_proj_qkvgfab)
 
+    def _project_in_proj(
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        if getattr(self, "_akr_in_proj", False):
+            out = akr_kda.run_in_proj(self, hidden_states)
+            if out is not None:
+                return out
+        return self.in_proj_qkvgfab(hidden_states)[0]
+
     def _project_f_b(self, f_a: torch.Tensor) -> torch.Tensor:
         # f_a is a strided [M, head_dim] slice of projected_qkvgfab. On ROCm,
         # AITER's gemm_a16w16_asm requires contiguous inputs and launches a
@@ -413,7 +472,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor | QuantizedActivation,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
+        projected_qkvgfab = self._project_in_proj(hidden_states)
         num_tokens = projected_qkvgfab.shape[0]
 
         split_sizes = [
@@ -428,8 +487,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         mixed_qkv, g_proj_states, f_a, beta = projected[:4]
 
         # akr decode: _forward computes g1 unless the fused decode kernel takes the
-        # batch
-        g1 = None if self._akr_decode else self._fb_proj(f_a)
+        # batch. Under RecoverSSM, only fused-deferred mode consumes proj directly.
+        use_akr = self._akr_decode and (
+            not getattr(self, "use_recoverssm", False)
+            or getattr(self, "use_deferred_recoverssm", False)
+        )
+        g1 = None if use_akr else self._fb_proj(f_a)
         beta = beta.unsqueeze(0)
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
 
@@ -445,8 +508,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
-            proj=projected_qkvgfab if self._akr_decode else None,
-            f_a=f_a if self._akr_decode else None,
+            proj=projected_qkvgfab if use_akr else None,
+            f_a=f_a if use_akr else None,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         return self.o_proj(core_attn_out)[0]
@@ -482,6 +545,72 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         return (
             slice(spec_start, spec_start + n_spec),
             slice(non_spec_start, non_spec_start + n_non_spec),
+        )
+
+    def _recoverssm_verify(
+        self,
+        m: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        raw_g: torch.Tensor,
+        raw_beta: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        out: torch.Tensor | None,
+        deferred: ROCmKDARecoverSSMDeferred | None = None,
+    ) -> torch.Tensor:
+        """Pure-Triton RecoverSSM verify fallback on ROCm: flushes any pending
+        deferred replays into checkpoints before running causal conv1d + KDA
+        verify and writing compact recovery records."""
+        assert m.spec_state_indices_tensor is not None
+        assert m.num_accepted_tokens is not None
+        records = self.recoverssm_records
+        assert records is not None
+        if deferred is not None:
+            deferred.flush()
+        state_indices = m.spec_state_indices_tensor[: m.num_spec_decodes, 0]
+        record_indices = (
+            deferred.record_rows[: m.num_spec_decodes] if deferred is not None else None
+        )
+        spec_conv_out = torch.empty(
+            mixed_qkv.shape,
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv,
+            conv_state,
+            conv_weight,
+            self.conv1d.bias,
+            activation="silu",
+            conv_state_indices=state_indices,
+            num_accepted_tokens=m.num_accepted_tokens[: m.num_spec_decodes],
+            query_start_loc=query_start_loc,
+            max_query_len=self.spec_query_len,
+            validate_data=False,
+            out=spec_conv_out,
+        )
+        q, k, v = (
+            rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
+            for x in mixed_qkv.split(self.local_projection_size, dim=-1)
+        )
+        return kda_recoverssm_verify(
+            q=q,
+            k=k,
+            v=v,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            lower_bound=self.gate_lower_bound,
+            checkpoint_state=recurrent_state,
+            records=records,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            spec_query_len=self.spec_query_len,
+            out=out,
+            record_indices=record_indices,
         )
 
     @eager_break_during_capture
@@ -541,41 +670,75 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         spec_fused = False
         g1_ns_override: torch.Tensor | None = None
+        use_recoverssm = bool(getattr(self, "use_recoverssm", False))
+        use_deferred_recoverssm = bool(getattr(self, "use_deferred_recoverssm", False))
+        deferred: ROCmKDARecoverSSMDeferred | None = (
+            getattr(m, "recoverssm_deferred", None) if use_recoverssm else None
+        )
+        non_spec_deferred: ROCmKDARecoverSSMDeferred | None = (
+            getattr(m, "recoverssm_non_spec_deferred", None) if use_recoverssm else None
+        )
+        can_run_akr = not use_recoverssm or (
+            use_deferred_recoverssm and deferred is not None
+        )
         if g1 is None:
-            # amd_kernels kda route: spec-only decode batch in one launch (f_b included)
-            if (
-                spec_sequence_masks is not None
-                and m.num_prefills == 0
-                and m.num_decodes == 0
-                and proj is not None
-                and akr_kda.run(
+
+            def _run_akr(
+                proj_in: torch.Tensor,
+                slice_: slice | None = None,
+            ) -> bool:
+                if deferred is not None:
+                    return akr_kda.run(
+                        self,
+                        proj_in,
+                        conv_state,
+                        recurrent_state,
+                        m,
+                        num_accepted_tokens,
+                        core_attn_out,
+                        spec_slice=slice_,
+                        deferred=deferred,
+                    )
+                if slice_ is not None:
+                    return akr_kda.run(
+                        self,
+                        proj_in,
+                        conv_state,
+                        recurrent_state,
+                        m,
+                        num_accepted_tokens,
+                        core_attn_out,
+                        spec_slice=slice_,
+                    )
+                return akr_kda.run(
                     self,
-                    proj,
+                    proj_in,
                     conv_state,
                     recurrent_state,
                     m,
                     num_accepted_tokens,
                     core_attn_out,
                 )
+
+            # amd_kernels kda route: spec-only decode batch in one launch (f_b included)
+            if (
+                can_run_akr
+                and spec_sequence_masks is not None
+                and m.num_prefills == 0
+                and m.num_decodes == 0
+                and proj is not None
+                and _run_akr(proj)
             ):
                 return
             # Mixed prefill + spec-decode batch: run the contiguous spec slice
             # through amd_kernels in one launch and project f_b only for the
             # remaining non-spec tokens.
             if (
-                spec_slice is not None
+                can_run_akr
+                and spec_slice is not None
                 and non_spec_slice is not None
                 and proj is not None
-                and akr_kda.run(
-                    self,
-                    proj,
-                    conv_state,
-                    recurrent_state,
-                    m,
-                    num_accepted_tokens,
-                    core_attn_out,
-                    spec_slice=spec_slice,
-                )
+                and _run_akr(proj, spec_slice)
             ):
                 spec_fused = True
                 assert f_a is not None
@@ -607,6 +770,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             and m.num_prefills == 0
             and m.num_decodes > 0
         ):
+            if non_spec_deferred is not None:
+                non_spec_deferred.flush()
             assert g1 is not None
             assert non_spec_state_indices_tensor is not None
             rocm_aiter_ops.kda_fused_recurrent_packed_decode(
@@ -629,6 +794,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         if (
             use_aiter_decode
+            and not use_recoverssm
             and spec_sequence_masks is not None
             and m.num_prefills == 0
             and m.num_decodes == 0
@@ -671,6 +837,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             and m.num_prefills == 0
             and m.num_decodes > 0
         ):
+            if non_spec_deferred is not None:
+                non_spec_deferred.flush()
             assert g1 is not None
             assert non_spec_state_indices_tensor is not None
             ops.fused_kda_decode(
@@ -696,6 +864,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         # through AITER when amd_kernels did not already handle it.
         if (
             not spec_fused
+            and not use_recoverssm
             and spec_slice is not None
             and use_aiter_decode
             and self.decode_conv1d_weight is not None
@@ -790,88 +959,125 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             assert beta_spec is not None
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
-            spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
-            spec_max_query_len = spec_state_indices_tensor.size(-1)
-
-            # Sibling beta and, for full-rank gates, output-gate views remain
-            # live, so write the convolution output separately.
-            spec_conv_out = torch.empty(
-                mixed_qkv_spec.shape,
-                dtype=mixed_qkv_spec.dtype,
-                device=mixed_qkv_spec.device,
-            )
-            mixed_qkv_spec = causal_conv1d_update(
-                mixed_qkv_spec,
-                conv_state,
-                conv_weights,
-                self.conv1d.bias,
-                activation="silu",
-                conv_state_indices=spec_conv_indices,
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
-                max_query_len=spec_max_query_len,
-                validate_data=False,
-                out=spec_conv_out,
-            )
-            q_spec, k_spec, v_spec = (
-                rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
-                for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
-            )
             spec_cu_seqlens = spec_query_start_loc[: m.num_spec_decodes + 1]
-            uniform_sequence_length = m.uniform_spec_sequence_length
-            # Token padding can make the packed tensor larger than the
-            # request-local metadata represented by this length.
-            if (
-                uniform_sequence_length is not None
-                and q_spec.shape[1] != m.num_spec_decodes * uniform_sequence_length
-            ):
-                uniform_sequence_length = None
             # Spec-only and contiguous mixed batches write directly into core_attn_out.
             if spec_slice is not None:
                 spec_out = core_attn_out[:, spec_slice]
             elif m.num_prefills == 0 and m.num_decodes == 0:
-                spec_out = core_attn_out[:, : q_spec.shape[1]]
+                spec_out = core_attn_out[:, : mixed_qkv_spec.shape[0]]
             else:
                 spec_out = None
-            core_attn_out_spec, _ = fused_recurrent_kda(
-                q=q_spec,
-                k=k_spec,
-                v=v_spec,
-                raw_g=g1_spec,
-                raw_beta=beta_spec,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                lower_bound=self.gate_lower_bound,
-                initial_state=recurrent_state,
-                cu_seqlens=spec_cu_seqlens,
-                ssm_state_indices=spec_state_indices_tensor,
-                num_accepted_tokens=num_accepted_tokens,
-                uniform_sequence_length=uniform_sequence_length,
-                out=spec_out,
-            )
+            if use_recoverssm:
+                core_attn_out_spec = self._recoverssm_verify(
+                    m=m,
+                    mixed_qkv=mixed_qkv_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    conv_state=conv_state,
+                    recurrent_state=recurrent_state,
+                    conv_weight=conv_weights,
+                    query_start_loc=spec_cu_seqlens,
+                    out=spec_out,
+                    deferred=deferred,
+                )
+            else:
+                spec_conv_indices = spec_state_indices_tensor[:, 0][
+                    : m.num_spec_decodes
+                ]
+                spec_max_query_len = spec_state_indices_tensor.size(-1)
+
+                # Sibling beta and, for full-rank gates, output-gate views remain
+                # live, so write the convolution output separately.
+                spec_conv_out = torch.empty(
+                    mixed_qkv_spec.shape,
+                    dtype=mixed_qkv_spec.dtype,
+                    device=mixed_qkv_spec.device,
+                )
+                mixed_qkv_spec = causal_conv1d_update(
+                    mixed_qkv_spec,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=spec_conv_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    max_query_len=spec_max_query_len,
+                    validate_data=False,
+                    out=spec_conv_out,
+                )
+                q_spec, k_spec, v_spec = (
+                    rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
+                    for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
+                )
+                uniform_sequence_length = m.uniform_spec_sequence_length
+                # Token padding can make the packed tensor larger than the
+                # request-local metadata represented by this length.
+                if (
+                    uniform_sequence_length is not None
+                    and q_spec.shape[1] != m.num_spec_decodes * uniform_sequence_length
+                ):
+                    uniform_sequence_length = None
+                core_attn_out_spec, _ = fused_recurrent_kda(
+                    q=q_spec,
+                    k=k_spec,
+                    v=v_spec,
+                    raw_g=g1_spec,
+                    raw_beta=beta_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    lower_bound=self.gate_lower_bound,
+                    initial_state=recurrent_state,
+                    cu_seqlens=spec_cu_seqlens,
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    uniform_sequence_length=uniform_sequence_length,
+                    out=spec_out,
+                )
 
         # ---------- non-spec path (prefill or plain decode) ----------
         core_attn_out_non_spec = None
+        non_spec_normed = False
         if mixed_qkv_ns is not None:
+            if non_spec_deferred is not None:
+                non_spec_deferred.flush()
             assert g1_ns is not None and beta_ns is not None
-            if (
-                spec_sequence_masks is None
-                and m.num_prefills > 0
-                and akr_kda_prefill.try_prefill(
+            if m.num_prefills > 0 and akr_kda_prefill.is_supported(m):
+                if spec_sequence_masks is None:
+                    akr_g2_ns = g2[:num_actual_tokens]
+                    akr_out_ns = core_attn_out[:, :num_actual_tokens]
+                elif non_spec_slice is not None:
+                    akr_g2_ns = g2[non_spec_slice]
+                    akr_out_ns = core_attn_out[:, non_spec_slice]
+                else:
+                    assert non_spec_token_indx is not None
+                    akr_g2_ns = g2[:num_actual_tokens].index_select(
+                        0, non_spec_token_indx
+                    )
+                    akr_out_ns = torch.empty(
+                        (1, mixed_qkv_ns.shape[0], self.local_num_heads, self.head_dim),
+                        dtype=core_attn_out.dtype,
+                        device=core_attn_out.device,
+                    )
+                if akr_kda_prefill.try_prefill(
                     self,
                     m,
                     mixed_qkv_ns,
                     g1_ns,
                     beta_ns,
-                    g2,
+                    akr_g2_ns,
                     conv_state,
                     recurrent_state,
-                    core_attn_out,
-                    num_actual_tokens,
-                )
-            ):
-                return
-            if m.num_prefills > 0:
+                    akr_out_ns,
+                ):
+                    if spec_sequence_masks is None or spec_fused:
+                        return
+                    core_attn_out_non_spec = akr_out_ns
+                    non_spec_normed = True
+
+            if non_spec_normed:
+                pass
+            elif m.num_prefills > 0:
                 if self._fused_qkv_conv_fn is not None:
                     # One launch (fused qkv) instead of 3
                     q_ns, k_ns, v_ns = self._fused_qkv_conv_fn(
@@ -1079,6 +1285,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             normed = self.o_norm(non_spec_out, g2[non_spec_slice])
             if normed.data_ptr() != non_spec_out.data_ptr():
                 non_spec_out.copy_(normed)
+            return
+
+        if non_spec_normed:
+            # akr_kda_prefill already wrote gated-normed output for the
+            # non-spec tokens; normalize only the unfused spec tokens here.
+            assert core_attn_out_spec is not None
+            if spec_slice is not None and non_spec_slice is not None:
+                spec_out_view = core_attn_out[:, spec_slice]
+                if core_attn_out_spec.data_ptr() != spec_out_view.data_ptr():
+                    spec_out_view.copy_(core_attn_out_spec)
+                normed_spec = self.o_norm(spec_out_view, g2[spec_slice])
+                if normed_spec.data_ptr() != spec_out_view.data_ptr():
+                    spec_out_view.copy_(normed_spec)
+                return
+            assert core_attn_out_non_spec is not None
+            assert spec_token_indx is not None
+            assert non_spec_token_indx is not None
+            normed_spec = self.o_norm(
+                core_attn_out_spec,
+                g2[:num_actual_tokens].index_select(0, spec_token_indx),
+            )
+            merged = core_attn_out[:, :num_actual_tokens]
+            merged.index_copy_(1, spec_token_indx, normed_spec)
+            merged.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
             return
 
         if spec_slice is not None and non_spec_slice is not None:

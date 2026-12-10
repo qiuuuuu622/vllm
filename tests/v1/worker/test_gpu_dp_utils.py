@@ -90,3 +90,242 @@ def test_dispatch_dp1_microbatches_eager_prefill_batches():
     assert _dispatch_dp1(num_reqs=1, num_tokens=32768) == 2
     assert _dispatch_dp1(num_reqs=2, num_tokens=100) == 1
     assert _dispatch_dp1(num_reqs=8, num_tokens=4096, uniform_decode=True) == 1
+
+
+class _FakeFullAndPiecewiseManager:
+    """Minimal stand-in for CudaGraphManager under FULL_AND_PIECEWISE."""
+
+    def __init__(
+        self,
+        *,
+        full_sizes: tuple[int, ...] = (1, 2, 4, 8, 16, 32),
+        piecewise_sizes: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
+        force_full: bool = False,
+    ) -> None:
+        self.full_sizes = full_sizes
+        self.piecewise_sizes = piecewise_sizes
+        self.force_full = force_full
+        self.calls: list[dict[str, object]] = []
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None = None,
+        num_active_loras: int = 0,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        self.calls.append(
+            {
+                "num_reqs": num_reqs,
+                "num_tokens": num_tokens,
+                "uniform_token_count": uniform_token_count,
+                "max_query_len": max_query_len,
+                "num_ubatches": num_ubatches,
+            }
+        )
+        if self.force_full:
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                uniform_token_count=uniform_token_count,
+                max_query_len=max_query_len,
+                num_ubatches=num_ubatches,
+            )
+        if uniform_token_count is not None or max_query_len is not None:
+            for s in self.full_sizes:
+                if s >= num_tokens:
+                    return BatchExecutionDescriptor(
+                        cg_mode=CUDAGraphMode.FULL,
+                        num_tokens=s,
+                        num_reqs=num_reqs,
+                        uniform_token_count=uniform_token_count,
+                        max_query_len=max_query_len,
+                        num_ubatches=num_ubatches,
+                    )
+        for s in self.piecewise_sizes:
+            if s >= num_tokens:
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.PIECEWISE,
+                    num_tokens=s,
+                    num_reqs=num_reqs,
+                    num_ubatches=num_ubatches,
+                )
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_ubatches=num_ubatches,
+        )
+
+
+def test_dp_sync_piecewise_micro_chunk_does_not_upgrade_and_clears_decode_hints():
+    """When one DP rank runs a micro-chunk prefill (PIECEWISE) and another runs
+    pure decode (FULL), all ranks agree on PIECEWISE with decode-only hints
+    cleared so idle ranks and speculators stay on PIECEWISE."""
+    manager = _FakeFullAndPiecewiseManager()
+
+    # Rank 0: micro-chunk prefill (256 tokens, PIECEWISE); Rank 1: pure decode
+    # (4 tokens, FULL, uniform_token_count=1, max_query_len=1).
+    def fake_all_reduce(tensor):
+        tensor[0][1] = 4
+        tensor[1][1] = CUDAGraphMode.FULL.value
+        tensor[2][1] = 1
+        tensor[3][1] = 1
+        tensor[4][1] = 0
+        tensor[5][1] = 4
+        tensor[6][1] = 0
+
+    local_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=256, num_reqs=2
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        synced_desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=manager,  # type: ignore[arg-type]
+            desired_batch_desc=local_desc,
+            num_tokens=256,
+            num_reqs=2,
+            uniform_token_count=None,
+            max_query_len=None,
+            dp_size=2,
+            dp_rank=0,
+        )
+
+    assert synced_desc.cg_mode == CUDAGraphMode.PIECEWISE
+    assert synced_desc.num_tokens == 256
+    assert sync is not None
+    assert not sync.eager
+    assert sync.uniform_token_count is None
+    assert sync.max_query_len is None
+    assert manager.calls[-1]["uniform_token_count"] is None
+    assert manager.calls[-1]["max_query_len"] is None
+
+
+def test_dp_sync_piecewise_vote_with_residual_uniform_never_upgrades_to_full():
+    """Even when both ranks carry decode hints, a PIECEWISE vote (e.g. from a
+    rank-local mode cap) strips decode hints before dispatch and refuses FULL."""
+    manager = _FakeFullAndPiecewiseManager()
+
+    def fake_all_reduce(tensor):
+        tensor[0][1] = 4
+        tensor[1][1] = CUDAGraphMode.FULL.value
+        tensor[2][1] = 1
+        tensor[3][1] = 1
+        tensor[4][1] = 0
+        tensor[5][1] = 4
+        tensor[6][1] = 0
+
+    local_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=4
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        synced_desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=manager,  # type: ignore[arg-type]
+            desired_batch_desc=local_desc,
+            num_tokens=4,
+            num_reqs=4,
+            uniform_token_count=1,
+            max_query_len=1,
+            dp_size=2,
+            dp_rank=0,
+        )
+
+    assert synced_desc.cg_mode == CUDAGraphMode.PIECEWISE
+    assert manager.calls[-1]["uniform_token_count"] is None
+    assert manager.calls[-1]["max_query_len"] is None
+    assert sync is not None
+    assert sync.uniform_token_count is None
+    assert sync.max_query_len is None
+
+    # Defensive guard: if dispatch unexpectedly returns FULL for a PIECEWISE
+    # vote, fall back to eager NONE rather than diverging across ranks.
+    buggy_manager = _FakeFullAndPiecewiseManager(force_full=True)
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        fallback_desc, fallback_sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=buggy_manager,  # type: ignore[arg-type]
+            desired_batch_desc=local_desc,
+            num_tokens=4,
+            num_reqs=4,
+            uniform_token_count=1,
+            max_query_len=1,
+            dp_size=2,
+            dp_rank=0,
+        )
+    assert fallback_desc.cg_mode == CUDAGraphMode.NONE
+    assert fallback_sync is not None and fallback_sync.eager
+
+
+def test_dp_sync_full_overflow_to_piecewise_clears_decode_hints():
+    """When all ranks vote FULL but max(num_tokens) exceeds FULL decode capture
+    sizes and falls through to PIECEWISE, DPSyncState clears decode hints while
+    pure in-range FULL decode keeps them intact."""
+    manager = _FakeFullAndPiecewiseManager(
+        full_sizes=(4, 8, 16), piecewise_sizes=(4, 8, 16, 64)
+    )
+
+    def all_reduce_overflow(tensor):
+        tensor[0][1] = 48  # exceeds FULL max=16 -> PIECEWISE(64)
+        tensor[1][1] = CUDAGraphMode.FULL.value
+        tensor[2][1] = 1
+        tensor[3][1] = 1
+        tensor[4][1] = 0
+        tensor[5][1] = 48
+        tensor[6][1] = 0
+
+    local_full = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=4,
+        num_reqs=4,
+        uniform_token_count=1,
+        max_query_len=1,
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = all_reduce_overflow
+        desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=manager,  # type: ignore[arg-type]
+            desired_batch_desc=local_full,
+            num_tokens=4,
+            num_reqs=4,
+            uniform_token_count=1,
+            max_query_len=1,
+            dp_size=2,
+            dp_rank=0,
+        )
+    assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+    assert desc.num_tokens == 64
+    assert sync is not None
+    assert sync.uniform_token_count is None
+    assert sync.max_query_len is None
+
+    # Pure decode within FULL capture range stays FULL with decode hints intact.
+    def all_reduce_full(tensor):
+        tensor[0][1] = 8
+        tensor[1][1] = CUDAGraphMode.FULL.value
+        tensor[2][1] = 1
+        tensor[3][1] = 1
+        tensor[4][1] = 0
+        tensor[5][1] = 8
+        tensor[6][1] = 0
+
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = all_reduce_full
+        full_desc, full_sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=manager,  # type: ignore[arg-type]
+            desired_batch_desc=local_full,
+            num_tokens=4,
+            num_reqs=4,
+            uniform_token_count=1,
+            max_query_len=1,
+            dp_size=2,
+            dp_rank=0,
+        )
+    assert full_desc.cg_mode == CUDAGraphMode.FULL
+    assert full_desc.num_tokens == 8
+    assert full_sync is not None
+    assert full_sync.uniform_token_count == 1
+    assert full_sync.max_query_len == 1

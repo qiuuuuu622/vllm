@@ -283,6 +283,11 @@ def compute_nixl_compatibility_hash(
         # DeepSeek-V4.1 on SM12x: V4 (584 B) or V4.1 (528 B) KV records
         "dsv41_mxfp8_kv": envs.VLLM_DSV41_MXFP8_KV,
     }
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    if getattr(kernel_config, "flashinfer_sparse_mla_kernel", "auto") == "cake":
+        # SM12x Cake sparse-MLA stores V4.1 KV scales in a per-page footer
+        # rather than inline per token; peers must agree on the page ABI.
+        factors["dsv41_kv_footer_scales"] = True
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.

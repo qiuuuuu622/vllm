@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -1044,3 +1045,73 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     assert state._mamba_state_idx_gpu.tolist() == expected_state_indices
     expected_accepted = [9, 1, 9, 2, 9]
     assert state.num_accepted_tokens_gpu.tolist() == expected_accepted
+
+
+def test_prepare_attn_keeps_accepted_tokens_per_ubatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second microbatch (ubatch_idx 1) reads its own accepted counts instead
+    of the first microbatch's `_mamba_num_accepted_tokens_batch` rows."""
+    state = object.__new__(mamba_hybrid.MambaHybridModelState)
+    state.num_speculative_tokens = 4
+    state.model_config = cast(Any, SimpleNamespace(max_model_len=4096))
+    state.max_num_reqs = 8
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.recoverssm = None
+    state.num_accepted_tokens_gpu = torch.tensor(
+        [1, 2, 3, 4, 5, 1, 1, 1], dtype=torch.int32
+    )
+    state._mamba_num_accepted_tokens_batch = torch.ones(8, dtype=torch.int32)
+
+    captured: list[torch.Tensor] = []
+
+    def _fake_build_attn_metadata(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs["model_specific_attn_metadata"].num_accepted_tokens)
+        return {}
+
+    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", _fake_build_attn_metadata)
+
+    def _make_batch(idx_mapping: list[int], qlen: int) -> Any:
+        n = len(idx_mapping)
+        return SimpleNamespace(
+            num_reqs=n,
+            num_reqs_after_padding=n,
+            num_tokens=n * qlen,
+            num_tokens_after_padding=n * qlen,
+            query_start_loc=torch.arange(0, (n + 1) * qlen, qlen, dtype=torch.int32),
+            query_start_loc_np=np.arange(0, (n + 1) * qlen, qlen, dtype=np.int32),
+            max_query_len=qlen,
+            seq_lens=torch.full((n,), qlen, dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.full((n,), qlen, dtype=torch.int32),
+            is_prefilling_np=np.zeros(n, dtype=bool),
+            prefill_runs_as_decode_np=None,
+            num_scheduled_tokens=np.full(n, qlen, dtype=np.int32),
+            num_draft_tokens_per_req=np.full(n, 4, dtype=np.int32),
+            idx_mapping=torch.tensor(idx_mapping, dtype=torch.int64),
+            dcp_local_seq_lens=None,
+            positions=torch.arange(n * qlen, dtype=torch.int64),
+            prompt_lens=None,
+            mamba_prefill_checkpoints=None,
+        )
+
+    state.prepare_attn(
+        _make_batch([1, 2], 5),
+        CUDAGraphMode.NONE,
+        (),
+        torch.empty(0),
+        [],
+        cast(Any, SimpleNamespace()),
+        ubatch_idx=0,
+    )
+    state.prepare_attn(
+        _make_batch([3, 4], 5),
+        CUDAGraphMode.NONE,
+        (),
+        torch.empty(0),
+        [],
+        cast(Any, SimpleNamespace()),
+        ubatch_idx=1,
+    )
+    assert captured[0].tolist() == [2, 3]
+    assert captured[1].tolist() == [4, 5]

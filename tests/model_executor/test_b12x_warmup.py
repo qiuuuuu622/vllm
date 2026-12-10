@@ -3,7 +3,7 @@
 
 import importlib
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
@@ -365,3 +365,101 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
         ("second", expected_counts, torch.bfloat16),
         ("draft", expected_counts, torch.bfloat16),
     ]
+
+
+def test_b12x_plan_capacity_includes_replay_and_boundary_subgraph_sizes() -> None:
+    d_config = SimpleNamespace(
+        uses_dsv41_encoder_only_handoff=True,
+        is_dsv41_encoder_only_prefill=False,
+        num_scheduled_spec_tokens=3,
+        model_config=SimpleNamespace(
+            enforce_eager=False,
+            hf_text_config=SimpleNamespace(sliding_window=128),
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=32,
+            max_num_batched_tokens=1024,
+            max_num_scheduled_tokens=None,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32],
+            decoder_replay_cudagraph_capture_sizes=[64, 192],
+        ),
+        kv_transfer_config=SimpleNamespace(
+            get_dsv41_boundary_decoder_cudagraph_sizes=lambda: (160, 288, 512)
+        ),
+    )
+    capacity, exact_m = b12x_plan_capacity(cast(Any, d_config))
+    assert capacity == 1024
+    for expected in (1, 2, 4, 8, 16, 32, 64, 128, 160, 192, 288, 512):
+        assert expected in exact_m
+
+    # Producer does not capture boundary-skip subgraphs.
+    p_config = SimpleNamespace(
+        uses_dsv41_encoder_only_handoff=True,
+        is_dsv41_encoder_only_prefill=True,
+        num_scheduled_spec_tokens=0,
+        model_config=SimpleNamespace(
+            enforce_eager=False,
+            hf_text_config=SimpleNamespace(sliding_window=128),
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=16,
+            max_num_batched_tokens=6144,
+            max_num_scheduled_tokens=None,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 2, 4],
+            decoder_replay_cudagraph_capture_sizes=None,
+        ),
+        kv_transfer_config=None,
+    )
+    assert b12x_plan_capacity(cast(Any, p_config)) == (6144, (1, 2, 4))
+
+
+def test_b12x_warmup_merges_inner_cudagraph_capture_sizes(monkeypatch) -> None:
+    import vllm.model_executor.warmup.b12x_warmup as warmup_mod
+
+    seen_counts: list[tuple[int, ...]] = []
+
+    class Provider:
+        def get_b12x_warmup_unit(self, layer, token_counts, output_dtype):
+            return B12xWarmupUnit(
+                name="fake",
+                key=(type(self), layer.shape, output_dtype),
+                compile=lambda: seen_counts.append(token_counts),
+            )
+
+    layer = SimpleNamespace(shape=(64, 64), b12x_warmup_provider=Provider())
+    worker = SimpleNamespace(
+        get_model=lambda: SimpleNamespace(modules=lambda: iter([layer])),
+        get_draft_model=lambda: None,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=512,
+            max_num_scheduled_tokens=None,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model_runner=SimpleNamespace(
+            model_state=SimpleNamespace(
+                inner_cudagraph_capture_sizes=lambda: (160, 288, 352)
+            )
+        ),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(compile_sizes=None)
+        ),
+    )
+    monkeypatch.setattr(
+        warmup_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda family: family == 120,
+        ),
+    )
+    monkeypatch.setattr(warmup_mod.torch.accelerator, "synchronize", lambda: None)
+
+    b12x_warmup(cast(Any, worker), [1, 2, 4])
+
+    assert len(seen_counts) == 1
+    for expected in (1, 2, 4, 160, 288, 352, 512):
+        assert expected in seen_counts[0]

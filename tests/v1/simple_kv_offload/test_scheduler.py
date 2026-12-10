@@ -362,6 +362,9 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     )
     assert engine.kv_cache_manager.get_computed_blocks(query)[1] == boundary
     assert sched.get_num_new_matched_tokens(query, 0) == (boundary, True)
+    # A shorter GPU tail can still be replaced by the longer CPU checkpoint.
+    query.local_prefix_tail_tokens = 4
+    assert sched.get_num_new_matched_tokens(query, 0) == (boundary, True)
     changed = list(range(prompt_len))
     changed[boundary] = 100
     divergent = Request(
@@ -721,9 +724,10 @@ def test_eager_store_and_load_roundtrip() -> None:
         new_reqs={req2.request_id: block_ids2},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0, "Expected a load event to be assigned"
-    assert len(meta2.load_gpu_blocks) > 0
-    assert len(meta2.load_cpu_blocks) == len(meta2.load_gpu_blocks)
+    assert len(meta2.loads) == 1, "Expected a load event to be assigned"
+    assert meta2.loads[0].load_event >= 0
+    assert len(meta2.loads[0].gpu_blocks) > 0
+    assert len(meta2.loads[0].cpu_blocks) == len(meta2.loads[0].gpu_blocks)
 
 
 def test_prompt_logprobs_skip_cpu_cache_lookup() -> None:
@@ -890,9 +894,10 @@ def test_finished_eager_stores_are_batched() -> None:
             },
         )
     )
-    assert load_meta.load_event >= 0
-    assert len(load_meta.load_gpu_blocks) == 2
-    assert len(load_meta.load_cpu_blocks) == 2
+    assert len(load_meta.loads) == 1
+    assert load_meta.loads[0].load_event >= 0
+    assert len(load_meta.loads[0].gpu_blocks) == 2
+    assert len(load_meta.loads[0].cpu_blocks) == 2
 
 
 def test_finished_eager_store_skips_existing_cpu_cache_entries() -> None:
@@ -1137,8 +1142,9 @@ def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
 
     sched_out2 = make_scheduler_output({req_old2.request_id: 1})
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0, "Expected a load event to be assigned"
-    assert len(meta2.load_gpu_blocks) > 0
+    assert len(meta2.loads) == 1, "Expected a load event to be assigned"
+    assert meta2.loads[0].load_event >= 0
+    assert len(meta2.loads[0].gpu_blocks) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1742,7 +1748,8 @@ def test_cpu_hit_release_requeues_tail_first(via: str) -> None:
                 new_reqs={reader.request_id: kv_reader.get_block_ids()},
             )
         )
-        assert len(meta.load_cpu_blocks) == 4
+        assert len(meta.loads) == 1
+        assert len(meta.loads[0].cpu_blocks) == 4
         simulate_load_completion(sched, {reader.request_id})
     else:
         sched.request_finished(reader, block_ids=[])
@@ -1798,7 +1805,8 @@ def test_preemption_no_cpu_block_leak() -> None:
         new_reqs={req2.request_id: block_ids2},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0
+    assert len(meta2.loads) == 1
+    assert meta2.loads[0].load_event >= 0
 
     # Request finishes BEFORE load completes -> deferred
     sched.request_finished(req2, block_ids=[])
@@ -1892,7 +1900,8 @@ def test_inflight_finish_deferred_cleanup() -> None:
         new_reqs={req2.request_id: block_ids2},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0
+    assert len(meta2.loads) == 1
+    assert meta2.loads[0].load_event >= 0
 
     # Finish before load completes
     sched.request_finished(req2, block_ids=[])
@@ -1973,8 +1982,9 @@ def test_multi_group_null_blocks_skipped() -> None:
     sched_out2 = make_scheduler_output({req2.request_id: 1})
     meta2 = sched.build_connector_meta(sched_out2)
 
-    # Null block's ID should NOT appear in load_gpu_blocks
-    assert null_block_id not in meta2.load_gpu_blocks, (
+    # Null block's ID should NOT appear in load GPU blocks
+    all_load_gpu_blocks = [bid for spec in meta2.loads for bid in spec.gpu_blocks]
+    assert null_block_id not in all_load_gpu_blocks, (
         f"Null block id {null_block_id} should not appear in load transfer pairs"
     )
 
@@ -2032,8 +2042,9 @@ def test_scratch_group_excluded_from_store_and_load() -> None:
         new_reqs={req2.request_id: kv_blocks2.get_block_ids()},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert sorted(meta2.load_gpu_blocks) == sorted(b.block_id for b in fa_blocks2)
-    assert len(meta2.load_cpu_blocks) == num_blocks
+    assert len(meta2.loads) == 1
+    assert sorted(meta2.loads[0].gpu_blocks) == sorted(b.block_id for b in fa_blocks2)
+    assert len(meta2.loads[0].cpu_blocks) == num_blocks
 
 
 # ---------------------------------------------------------------------------
@@ -2257,14 +2268,15 @@ def test_partial_gpu_prefix_plus_cpu_load() -> None:
         new_reqs={req2.request_id: block_ids2},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0, "Expected a load event for partial GPU + CPU hit"
-    assert len(meta2.load_gpu_blocks) == num_ext_blocks
-    assert len(meta2.load_cpu_blocks) == num_ext_blocks
+    assert len(meta2.loads) == 1, "Expected a load event for partial GPU + CPU hit"
+    assert meta2.loads[0].load_event >= 0
+    assert len(meta2.loads[0].gpu_blocks) == num_ext_blocks
+    assert len(meta2.loads[0].cpu_blocks) == num_ext_blocks
 
     # Verify the load targets the ext_comp GPU blocks (positions 2,3),
     # not the comp blocks (0,1) or new blocks (4,5).
     ext_block_ids = [b.block_id for b in gpu_ext_and_new[:num_ext_blocks]]
-    for bid in meta2.load_gpu_blocks:
+    for bid in meta2.loads[0].gpu_blocks:
         assert bid in ext_block_ids, (
             f"Load GPU block {bid} should be an ext_comp block, not a comp or new block"
         )
@@ -2398,11 +2410,12 @@ def test_toctou_cpu_hit_evicted_between_phases_no_crash() -> None:
         new_reqs={req_b.request_id: kv_blocks_b.get_block_ids()},
     )
     meta_b = sched.build_connector_meta(sched_out_b)
-    assert meta_b.load_event >= 0, (
+    assert len(meta_b.loads) == 1, (
         "Phase B should queue a load event using the pinned CPU hit blocks"
     )
-    assert len(meta_b.load_gpu_blocks) == 2
-    assert len(meta_b.load_cpu_blocks) == 2
+    assert meta_b.loads[0].load_event >= 0
+    assert len(meta_b.loads[0].gpu_blocks) == 2
+    assert len(meta_b.loads[0].cpu_blocks) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -2577,7 +2590,8 @@ def test_reset_pending_loads() -> None:
         new_reqs={req2.request_id: block_ids2},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0
+    assert len(meta2.loads) == 1
+    assert meta2.loads[0].load_event >= 0
     assert req2.request_id in sched._reqs_to_load
 
     # Free request block refs (simulates preemption)
@@ -2797,9 +2811,10 @@ def test_cp_eager_store_and_load_roundtrip(
         new_reqs={req2.request_id: kv_blocks2.get_block_ids()},
     )
     meta2 = sched.build_connector_meta(sched_out2)
-    assert meta2.load_event >= 0, "Expected a load event"
-    assert len(meta2.load_gpu_blocks) == num_blocks
-    assert len(meta2.load_cpu_blocks) == num_blocks
+    assert len(meta2.loads) == 1, "Expected a load event"
+    assert meta2.loads[0].load_event >= 0
+    assert len(meta2.loads[0].gpu_blocks) == num_blocks
+    assert len(meta2.loads[0].cpu_blocks) == num_blocks
 
 
 # ---------------------------------------------------------------------------
@@ -2873,10 +2888,11 @@ def test_cp_effective_block_size_store_and_load(
             new_reqs={req3.request_id: kv3.get_block_ids()},
         )
     )
-    assert m3.load_event >= 0
-    assert len(m3.load_gpu_blocks) == expected_blocks
-    assert len(m3.load_cpu_blocks) == expected_blocks
-    assert m3.load_gpu_blocks == [kv3.get_block_ids()[0][0]]
+    assert len(m3.loads) == 1
+    assert m3.loads[0].load_event >= 0
+    assert len(m3.loads[0].gpu_blocks) == expected_blocks
+    assert len(m3.loads[0].cpu_blocks) == expected_blocks
+    assert m3.loads[0].gpu_blocks == [kv3.get_block_ids()[0][0]]
 
 
 # ---------------------------------------------------------------------------
@@ -3152,7 +3168,7 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
         assert isinstance(meta, SimpleCPUOffloadMetadata)
         if meta.store_event >= 0:
             simulate_store_completion(sched, meta.store_event)
-        loaded = {request.request_id} if meta.load_event >= 0 else set()
+        loaded = {request.request_id} if meta.loads else set()
     assert hit_tokens is not None
     return hit_tokens
 
@@ -3360,11 +3376,12 @@ def test_dcp_mixed_cache_loads_fine_grained_external_hit() -> None:
             new_reqs={consumer.request_id: load_blocks.get_block_ids()},
         )
     )
-    assert load_meta.load_gpu_blocks == [
+    assert len(load_meta.loads) == 1
+    assert load_meta.loads[0].gpu_blocks == [
         *(block.block_id for block in load_blocks.blocks[0][2:5]),
         load_blocks.blocks[1][2].block_id,
     ]
-    assert len(load_meta.load_cpu_blocks) == 4
+    assert len(load_meta.loads[0].cpu_blocks) == 4
 
 
 def test_finished_eager_store_caches_fa_partial_tail_for_hybrid_hit() -> None:
@@ -3501,7 +3518,9 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert len(finish_meta.store_cpu_blocks) == len(stored)
 
 
-def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
+def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group(
+    caplog_vllm,
+) -> None:
     """A fine-grained CPU hit needs the prompt tail of every attention group:
     here the prompt ends inside a block of both the sharded target group and
     the replicated draft group."""
@@ -3512,8 +3531,82 @@ def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
     assert boundary % BLOCK_SIZE != 0
 
     assert _run_engine_request(engine, prompt) == 0
+    # Same partial checkpoint on both tiers: keep GPU copy without pinning CPU
+    # blocks or emitting stale-pin warnings, both when prompt ends at the hit
+    # and when it extends past it.
+    with caplog_vllm.at_level(logging.WARNING):
+        assert _run_engine_request(engine, prompt) == boundary
+        assert _run_engine_request(engine, prompt + list(range(500, 520))) == boundary
+    assert "pending CPU hit" not in caplog_vllm.text
     assert engine.reset_prefix_cache(reset_connector=False)
     assert _run_engine_request(engine, prompt + list(range(1000, 1024))) == boundary
+
+
+def test_partial_tail_skips_redundant_cpu_hit_and_pins_strictly_longer(
+    caplog_vllm,
+) -> None:
+    """When GPU already holds a sub-block prefix tail, SimpleCPUOffloadScheduler
+    must skip pinning when CPU hit <= local_prefix_tail_tokens (while still
+    refreshing CPU LRU for the full local hit) and pin normally when CPU hit is
+    strictly longer."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+
+    prompt = list(range(150))
+    boundary = 148
+    sched_block = 2 * BLOCK_SIZE
+    block_aligned = (boundary // sched_block) * sched_block
+    partial_tail = boundary - block_aligned
+    assert partial_tail > 0
+
+    # Prime GPU + CPU with `prompt` (checkpoint at 148).
+    assert _run_engine_request(engine, prompt) == 0
+
+    # Case 1: prompt extends past `boundary` (so CPU lookup actually runs) and
+    # CPU hit == local_prefix_tail_tokens -> returns (0, False), records no
+    # pending CPU hit, refreshes inclusive CPU LRU, and emits zero warnings.
+    extended = Request(
+        "partial-tail-equal",
+        prompt + list(range(500, 540)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    extended.local_prefix_tail_tokens = partial_tail
+    assert sched.get_num_new_matched_tokens(extended, block_aligned) == (0, False)
+    assert extended.request_id not in sched._pending_cpu_hits
+    assert sched._pending_local_hits[extended.request_id] == boundary
+    with caplog_vllm.at_level(logging.WARNING):
+        sched.update_state_after_alloc(
+            extended, KVCacheBlocks(blocks=([], [], [])), num_external_tokens=0
+        )
+    assert "pending CPU hit" not in caplog_vllm.text
+    assert extended.request_id not in sched._pending_local_hits
+    assert all(b.ref_cnt == 0 for b in sched.cpu_block_pool.blocks)
+
+    # Case 2: shorter GPU tail -> CPU hit (partial_tail) > local_tail -> pins
+    # and returns (partial_tail, True) for external reload.
+    shorter_tail = partial_tail - (BLOCK_SIZE // 4)
+    assert shorter_tail > 0
+    longer_cpu = Request(
+        "partial-tail-longer",
+        prompt + list(range(600, 640)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    longer_cpu.local_prefix_tail_tokens = shorter_tail
+    assert sched.get_num_new_matched_tokens(longer_cpu, block_aligned) == (
+        partial_tail,
+        True,
+    )
+    assert longer_cpu.request_id in sched._pending_cpu_hits
+    assert sched._pending_local_hits[longer_cpu.request_id] == block_aligned
+    sched.request_finished(longer_cpu, [])
+    assert longer_cpu.request_id not in sched._pending_cpu_hits
+    assert all(b.ref_cnt == 0 for b in sched.cpu_block_pool.blocks)
 
 
 def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
@@ -3908,9 +4001,10 @@ def test_qsa_ring_group_is_never_stored_or_loaded() -> None:
     sched.update_state_after_alloc(req2, kv_blocks2, num_external_tokens=hit_tokens)
 
     meta2 = sched.build_connector_meta(make_scheduler_output({req2.request_id: 1}))
-    assert set(meta2.load_gpu_blocks) == {block.block_id for block in fa_blocks2}
-    assert ring_block2.block_id not in meta2.load_gpu_blocks
-    assert len(meta2.load_cpu_blocks) == num_blocks
+    assert len(meta2.loads) == 1
+    assert set(meta2.loads[0].gpu_blocks) == {block.block_id for block in fa_blocks2}
+    assert ring_block2.block_id not in meta2.loads[0].gpu_blocks
+    assert len(meta2.loads[0].cpu_blocks) == num_blocks
 
 
 def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
@@ -4005,3 +4099,656 @@ def test_cpu_shared_prefix_hit_pins_junction() -> None:
 
     run_and_evict(fork_1)
     assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)
+
+
+# ---------------------------------------------------------------------------
+# S-2: Read-only CPU cache peek
+# ---------------------------------------------------------------------------
+def test_peek_num_cached_tokens_read_only_and_version_invalidated() -> None:
+    """peek_num_cached_tokens() never touches refcounts, LRU, or pending state,
+    and refreshes automatically when CPU cache contents change."""
+    fix = make_scheduler(num_cpu_blocks=12, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+
+    req_a = make_request(num_blocks=4)
+    _store_and_finish(fix, req_a, num_blocks=4)
+
+    probe = _same_prompt(req_a, "req-peek-probe")
+    free_before = sched.cpu_block_pool.get_num_free_blocks()
+    lru_before = [
+        b.block_id
+        for b in sched.cpu_block_pool.free_block_queue.iter_blocks_after(None)
+    ]
+    refs_before = [b.ref_cnt for b in sched.cpu_block_pool.blocks]
+
+    assert sched.peek_num_cached_tokens(probe) == 4 * BLOCK_SIZE
+    assert sched.peek_num_cached_tokens(probe, num_computed_tokens=BLOCK_SIZE) == (
+        3 * BLOCK_SIZE
+    )
+    # Second call hits versioned cache without mutating pool state.
+    assert sched.peek_num_cached_tokens(probe, num_computed_tokens=BLOCK_SIZE) == (
+        3 * BLOCK_SIZE
+    )
+    # Unaligned local prefix returns 0 (matching get_num_new_matched_tokens).
+    assert sched.peek_num_cached_tokens(probe, num_computed_tokens=BLOCK_SIZE // 2) == 0
+
+    assert sched.cpu_block_pool.get_num_free_blocks() == free_before
+    assert [
+        b.block_id
+        for b in sched.cpu_block_pool.free_block_queue.iter_blocks_after(None)
+    ] == lru_before
+    assert [b.ref_cnt for b in sched.cpu_block_pool.blocks] == refs_before
+    assert probe.request_id not in sched._pending_cpu_hits
+    assert probe.request_id not in sched._pending_local_hits
+
+    # Evicting blocks increments cache version and invalidates the memoized peek.
+    assert sched.reset() is True
+    assert sched.peek_num_cached_tokens(probe) == 0
+
+
+# ---------------------------------------------------------------------------
+# S-3: Per-request shortest-load-first H2D load events & independent unblock
+# ---------------------------------------------------------------------------
+def test_per_request_shortest_load_first_and_independent_worker_completion() -> None:
+    """Multiple CPU loads in the same step get separate monotonic load_events
+    ordered shortest-load-first so a short hit unblocks before a huge hit."""
+    from unittest.mock import MagicMock
+
+    from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
+
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=False)
+    sched = fix.scheduler
+
+    req_large = make_request(num_blocks=6)
+    req_small = make_request(num_blocks=2)
+    req_med = make_request(num_blocks=4)
+    for req, n in ((req_large, 6), (req_small, 2), (req_med, 4)):
+        _store_and_finish(fix, req, num_blocks=n)
+    fix.gpu_block_pool.reset_prefix_cache()
+
+    # Queue in worst-case order: large (6), medium (4), small (2).
+    loads = [
+        (_same_prompt(req_large, "load-large"), 6),
+        (_same_prompt(req_med, "load-med"), 4),
+        (_same_prompt(req_small, "load-small"), 2),
+    ]
+    for req, n in loads:
+        hit, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+        assert (hit, is_async) == (n * BLOCK_SIZE, True)
+        kv = KVCacheBlocks(blocks=(fix.gpu_block_pool.get_new_blocks(n),))
+        sched.update_state_after_alloc(req, kv, num_external_tokens=hit)
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert [len(spec.gpu_blocks) for spec in meta.loads] == [2, 4, 6]
+    assert [spec.load_event for spec in meta.loads] == [0, 1, 2]
+    assert meta.load_event_to_reqs == {
+        0: ["load-small"],
+        1: ["load-med"],
+        2: ["load-large"],
+    }
+
+    # Drive worker with a recording backend and per-request fake CUDA events.
+    worker = SimpleCPUOffloadWorker(None, None, 0)  # type: ignore[arg-type]
+    launched: list[tuple[int, int]] = []
+    fake_events: dict[int, MagicMock] = {}
+
+    class _FakeLoadBackend:
+        def launch_copy(
+            self,
+            src_blocks,
+            dst_blocks,
+            is_store,
+            event_idx,
+            events_list,
+            wait_event=None,
+        ) -> None:
+            assert not is_store
+            assert wait_event is None
+            launched.append((event_idx, len(src_blocks)))
+            ev = MagicMock()
+            ev.query.return_value = False
+            fake_events[event_idx] = ev
+            events_list.append((event_idx, ev))
+
+    worker._backend = _FakeLoadBackend()  # type: ignore[assignment]
+    worker.bind_connector_metadata(meta)
+    worker.start_load_kv()
+    worker.clear_connector_metadata()
+
+    # Worker submitted shortest load first with one CUDA event per request.
+    assert launched == [(0, 2), (1, 4), (2, 6)]
+    assert len(worker._load_events) == 3
+
+    # Small request finishes first while medium and large are still in flight.
+    fake_events[0].query.return_value = True
+    assert worker.get_finished(set()) == (None, {"load-small"})
+    assert len(worker._load_events) == 2
+    assert worker._pending_load_event_indices == {1, 2}
+
+    # Scheduler releases ONLY load-small's refs while med/large remain pinned.
+    sched.update_connector_output(KVConnectorOutput(finished_recving={"load-small"}))
+    assert "load-small" not in sched._reqs_to_load
+    assert set(sched._reqs_to_load) == {"load-med", "load-large"}
+    assert sched._load_event_to_reqs == {1: ["load-med"], 2: ["load-large"]}
+
+    # Medium finishes next; large still running.
+    fake_events[1].query.return_value = True
+    assert worker.get_finished(set()) == (None, {"load-med"})
+    assert len(worker._load_events) == 1
+
+    # Large finishes last; zero events leaked in worker or scheduler.
+    fake_events[2].query.return_value = True
+    assert worker.get_finished(set()) == (None, {"load-large"})
+    assert worker.get_finished(set()) == (None, None)
+    assert worker._load_events == []
+    assert worker._pending_load_event_indices == set()
+
+    sched.update_connector_output(
+        KVConnectorOutput(finished_recving={"load-med", "load-large"})
+    )
+    assert sched._reqs_to_load == {}
+    assert sched._load_event_to_reqs == {}
+    assert all(b.ref_cnt == 0 for b in sched.cpu_block_pool.blocks[1:])
+
+
+# ---------------------------------------------------------------------------
+# S-4: Skip redundant admission-time _requeue_cpu_prefix on encoder-only P
+# ---------------------------------------------------------------------------
+def test_encoder_only_prefill_skips_admission_requeue_and_refreshes_on_finish(
+    monkeypatch,
+) -> None:
+    """On dsv41_encoder_only_prefill, admission skips the redundant prefix
+    LRU requeue while keeping GPU blocks pinned and refreshing on finish."""
+    fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    sched.set_encoder_only_prefill(True)
+
+    # Fill all 4 usable CPU blocks: req_a (LRU), req_b (MRU).
+    req_a = make_request(num_blocks=2)
+    req_b = make_request(num_blocks=2)
+    kv_a = _store_and_finish(fix, req_a, num_blocks=2)
+    _store_and_finish(fix, req_b, num_blocks=2)
+
+    requeue_calls: list[tuple[str, int | None]] = []
+    orig_requeue = sched._requeue_cpu_prefix
+
+    def spy_requeue(request: Request, max_length: int | None = None) -> None:
+        requeue_calls.append((request.request_id, max_length))
+        orig_requeue(request, max_length)
+
+    monkeypatch.setattr(sched, "_requeue_cpu_prefix", spy_requeue)
+
+    # Reuse req_a's full prefix on GPU (simulating a GPU-hit turn).
+    req_a2 = _same_prompt(req_a, "req-a2-enc-only")
+    assert sched.get_num_new_matched_tokens(req_a2, 2 * BLOCK_SIZE) == (0, False)
+    assert req_a2.request_id not in sched._pending_local_hits
+
+    # Active GPU blocks stay pinned by KVCacheManager during prefill.
+    gpu_blocks = kv_a.blocks[0]
+    fix.gpu_block_pool.touch(gpu_blocks)
+    sched.update_state_after_alloc(req_a2, kv_a, num_external_tokens=0)
+
+    # Admission must NOT scan/requeue the CPU prefix.
+    assert requeue_calls == []
+    assert all(b.ref_cnt >= 1 for b in gpu_blocks)
+    assert all(b.ref_cnt == 0 for b in sched.cpu_block_pool.blocks[1:])
+
+    # Finish triggers the single finish-time _requeue_cpu_prefix refresh.
+    sched.request_finished_all_groups(req_a2, kv_a.get_block_ids())
+    fix.gpu_block_pool.free_blocks(reversed(gpu_blocks))
+    assert requeue_calls == [("req-a2-enc-only", None)]
+
+    # Verify req_a's CPU blocks moved to MRU: storing req_c evicts req_b, not req_a.
+    req_c = make_request(num_blocks=2)
+    _store_and_finish(fix, req_c, num_blocks=2)
+    cache_map = sched.cpu_block_pool.cached_block_hash_to_block
+    assert all(
+        cache_map.get_one_block(make_block_hash_with_group_id(h, 0)) is not None
+        for h in req_a.block_hashes[:2]
+    )
+    assert all(
+        cache_map.get_one_block(make_block_hash_with_group_id(h, 0)) is None
+        for h in req_b.block_hashes[:2]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 15D (#416): Lazy eviction window floor + dynamic burst load protection
+# ---------------------------------------------------------------------------
+@pytest.mark.cpu_test
+def test_lazy_target_free_floors_for_large_pool_and_decoupled_ssm() -> None:
+    """Large GPU pools floor _target_free at 5% (capped at 2048), decoupled SSM
+    pools floor _ssm_target_free at 8% (capped at 32/group), tiny pools stay at
+    base_target, and lag expansion does not multiply the burst floor."""
+    # Mirror 8xMI350X Kimi-K3.1-Pro: DCP=8, block_size=64 -> MLA virtual block=512,
+    # SWA=2048/512+1=5, max_num_batched_tokens=6144 -> base_target=34, pool=28856.
+    mla_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+        dcp_sharded=True,
+    )
+    swa_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+        dcp_sharded=True,
+    )
+    large_cfg = KVCacheConfig(
+        num_blocks=28_856,
+        ssm_num_blocks=400,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=mla_spec.page_size_bytes * 28_856,
+                layers=["mla"],
+                layer_stride=mla_spec.page_size_bytes * 28_856,
+                block_stride=mla_spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["mla"], mla_spec),
+            make_kv_cache_group(
+                ["swa"],
+                swa_spec,
+                SlidingWindowManager,
+                SlidingWindowManager.config(sliding_window=2048),
+            ),
+        ],
+    )
+    step = SimpleCPUOffloadScheduler._estimate_lazy_step_blocks(
+        large_cfg, max_num_batched_tokens=6144, cp_world_size=8
+    )
+    assert step == 17  # cdiv(6144, 512) + cdiv(2048, 512) + 1
+    target = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
+        large_cfg, max_num_batched_tokens=6144, cp_world_size=8
+    )
+    assert target == 1442  # int(0.05 * 28856) >> 34, covers 871-block 446K burst
+
+    # Huge pool caps the 5% floor at 2048.
+    huge_cfg = _make_kv_cache_config(num_blocks=100_000)
+    assert (
+        SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
+            huge_cfg, max_num_batched_tokens=64, cp_world_size=1
+        )
+        == 2048
+    )
+
+    # Tiny pool keeps exact base_target (int(0.05 * 16) == 0).
+    tiny_cfg = _make_kv_cache_config(num_blocks=16)
+    assert (
+        SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
+            tiny_cfg, max_num_batched_tokens=64, cp_world_size=1
+        )
+        == 8
+    )
+
+    # Decoupled SSM floor: max(4*n, min(32*n, int(0.08 * ssm_num_blocks))).
+    assert (
+        SimpleCPUOffloadScheduler._estimate_lazy_ssm_target_blocks(
+            large_cfg, frozenset()
+        )
+        == 0
+    )
+    assert (
+        SimpleCPUOffloadScheduler._estimate_lazy_ssm_target_blocks(
+            large_cfg, frozenset({1})
+        )
+        == 32
+    )
+    med_ssm = KVCacheConfig(
+        num_blocks=128, ssm_num_blocks=100, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    assert (
+        SimpleCPUOffloadScheduler._estimate_lazy_ssm_target_blocks(
+            med_ssm, frozenset({1})
+        )
+        == 8
+    )
+    tiny_ssm = KVCacheConfig(
+        num_blocks=16, ssm_num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    assert (
+        SimpleCPUOffloadScheduler._estimate_lazy_ssm_target_blocks(
+            tiny_ssm, frozenset({1})
+        )
+        == 4
+    )
+
+    # Lag scales only the per-step pipeline, never the burst cushion, and
+    # subtracts in-flight lazy blocks from the cushion to prevent over-offload.
+    assert (
+        SimpleCPUOffloadScheduler._compute_lazy_window(
+            target_free=1442,
+            step_blocks=17,
+            burst_demand=0,
+            in_flight=0,
+            lag=10,
+        )
+        == 1442
+    )
+    assert (
+        SimpleCPUOffloadScheduler._compute_lazy_window(
+            target_free=1442,
+            step_blocks=17,
+            burst_demand=0,
+            in_flight=871,
+            lag=2,
+        )
+        == 571
+    )
+
+
+@pytest.mark.cpu_test
+def test_lazy_446k_burst_cpu_hit_preserves_hot_gpu_blocks() -> None:
+    """A 446K-token (871-block) burst CPU hit under lazy_offload=True on a
+    28,856-block GPU pool fits inside the 5% proactive lazy cushion (1,442
+    blocks) and evicts zero un-offloaded hot GPU blocks."""
+    num_gpu_blocks = 28_856
+    num_cpu_blocks = 4096
+    burst_blocks = 871  # 871 * 512 = 445,952 tokens (~446K)
+
+    vllm_cfg = _make_vllm_config(block_size=BLOCK_SIZE)
+    vllm_cfg.scheduler_config.max_num_batched_tokens = 256
+    vllm_cfg.model_config.max_model_len = 500_000
+    fix = make_scheduler(
+        num_cpu_blocks=num_cpu_blocks,
+        num_gpu_blocks=num_gpu_blocks,
+        lazy=True,
+        vllm_config=vllm_cfg,
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    assert sched._target_free == 1442
+    assert sched._target_free >= burst_blocks
+
+    # Seed the 871-block session in CPU cache.
+    req_burst = make_request(num_blocks=burst_blocks, request_id="burst-446k")
+    cpu_seed = _allocate_gpu_blocks(sched.cpu_block_pool, req_burst, burst_blocks)
+    sched.cpu_block_pool.free_blocks(reversed(cpu_seed))
+
+    # Populate GPU LRU head with 3,000 hot GPU-only cached blocks (flushing
+    # uncached blocks out of the front of free_block_queue while keeping
+    # max_pin = 3000 // 2 = 1500 >= _target_free = 1442).
+    hot_blocks = 3000
+    req_hot = make_request(num_blocks=hot_blocks, request_id="hot-gpu-session")
+    gpu_hot = _allocate_gpu_blocks(gpu_pool, req_hot, hot_blocks)
+    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks())
+    gpu_pool.free_blocks(gpu_hot)
+
+    # One steady-state lazy walk proactively offloads the full 1,442-block
+    # cushion (including all 871 blocks at the eviction head) before the burst.
+    meta_lazy = sched.build_connector_meta(make_scheduler_output({}))
+    assert meta_lazy.store_event >= 0
+    assert len(meta_lazy.store_gpu_blocks) == sched._target_free
+    simulate_store_completion(sched, meta_lazy.store_event)
+    gpu_pool.free_blocks(fillers)
+    # Re-consume uncached fillers so the offloaded hot blocks sit at LRU head
+    # (simulating steady-state full-HBM cache residency).
+    fillers2 = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - hot_blocks)
+
+    # Burst 446K-token session arrives: immediate hit (no deferral needed).
+    hit_tokens, is_async = sched.get_num_new_matched_tokens(req_burst, 0)
+    assert hit_tokens == burst_blocks * BLOCK_SIZE
+    assert is_async is True
+
+    # Simulate allocate_slots consuming 871 blocks from GPU LRU head in 1 step.
+    evicted = gpu_pool.get_new_blocks(burst_blocks)
+    evicted_hashes = [
+        make_block_hash_with_group_id(req_hot.block_hashes[i], 0)
+        for i in range(burst_blocks)
+    ]
+    # Every single evicted hot block must already be resident in CPU cache!
+    cpu_cache = sched.cpu_block_pool.cached_block_hash_to_block
+    missing = [h for h in evicted_hashes if cpu_cache.get_one_block(h) is None]
+    assert missing == []
+
+    # Complete admission + cleanup cleanly.
+    kv_burst = KVCacheBlocks(blocks=(evicted,))
+    sched.update_state_after_alloc(req_burst, kv_burst, num_external_tokens=hit_tokens)
+    load_meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(load_meta.loads) == 1
+    assert len(load_meta.loads[0].gpu_blocks) == burst_blocks
+    simulate_load_completion(sched, {req_burst.request_id})
+    if load_meta.store_event >= 0:
+        simulate_store_completion(sched, load_meta.store_event)
+    gpu_pool.free_blocks(evicted + fillers2)
+
+
+@pytest.mark.cpu_test
+def test_lazy_extreme_burst_exceeding_target_free_defers_and_protects_lru_head() -> (
+    None
+):
+    """When a burst external hit exceeds _target_free (e.g. 1M-token / 2048-block
+    hit > 1442 cushion), get_num_new_matched_tokens defers BEFORE allocate_slots,
+    requeues the hit's CPU blocks to MRU, widens the lazy scan to offload the
+    at-risk LRU head without redundant in-flight D2H, and admits cleanly once
+    the head is safe (with a bounded livelock guard)."""
+    fix = make_scheduler(num_cpu_blocks=128, num_gpu_blocks=128, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+    assert sched._target_free == 8
+    assert sched._lazy_step_blocks == 4
+
+    burst_blocks = 32  # 4x larger than _target_free!
+    hot_blocks = 60  # max_pin = 60 // 2 = 30 >= 24 at-risk blocks
+
+    # Fill GPU free queue head with 60 un-offloaded hot blocks.
+    req_hot = make_request(num_blocks=hot_blocks, request_id="hot-gpu-only")
+    gpu_hot = _allocate_gpu_blocks(gpu_pool, req_hot, hot_blocks)
+    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks())
+    gpu_pool.free_blocks(gpu_hot)
+
+    # Steady-state walk only offloads _target_free=8 blocks.
+    meta0 = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta0.store_gpu_blocks) == 8
+    simulate_store_completion(sched, meta0.store_event)
+
+    # Seed CPU so free queue order is [req_burst (LRU head), cpu_cold, meta0 (MRU)]
+    # with zero uncached blocks remaining: lazy D2H for positions 8..31 MUST
+    # evict from CPU LRU head, so req_burst would be destroyed if not requeued
+    # to CPU MRU on deferral.
+    req_burst = make_request(num_blocks=burst_blocks, request_id="burst-1m")
+    cpu_seed = _allocate_gpu_blocks(cpu_pool, req_burst, burst_blocks)
+    cpu_pool.free_blocks(reversed(cpu_seed))
+    cold_cnt = cpu_pool.get_num_free_blocks() - burst_blocks - 8
+    req_cold = make_request(num_blocks=cold_cnt, request_id="cpu-cold-filler")
+    cpu_cold = _allocate_gpu_blocks(cpu_pool, req_cold, cold_cnt)
+    cpu_pool.free_blocks(reversed(cpu_cold))
+    meta0_cpu_blocks = [cpu_pool.blocks[bid] for bid in meta0.store_cpu_blocks]
+    cpu_pool.touch(cpu_cold)
+    cpu_pool.free_blocks(reversed(cpu_cold))
+    cpu_pool.touch(meta0_cpu_blocks)
+    cpu_pool.free_blocks(reversed(meta0_cpu_blocks))
+
+    # Step 1: 32-block burst arrives; positions 8..31 are un-offloaded -> defer!
+    assert sched.get_num_new_matched_tokens(req_burst, 0) == (None, False)
+    assert sched._pending_lazy_burst_demand == burst_blocks
+    assert req_burst.request_id not in sched._pending_cpu_hits
+
+    # End of Step 1: lazy scan widens to 32 and offloads all 24 at-risk blocks!
+    meta1 = sched.build_connector_meta(make_scheduler_output({}))
+    assert meta1.store_event >= 0
+    assert len(meta1.store_gpu_blocks) == burst_blocks - 8
+
+    # Step 2 (all 24 blocks still in-flight): still defers, and
+    # build_connector_meta subtracts in-flight=24 (cushion_window = 32 - 24 = 8)
+    # where positions 0..7 are already offloaded -> ZERO redundant D2H!
+    assert sched.get_num_new_matched_tokens(req_burst, 0) == (None, False)
+    meta2 = sched.build_connector_meta(make_scheduler_output({}))
+    assert meta2.store_gpu_blocks == []
+
+    # Store completes: 24 blocks land in CPU and prepend to GPU eviction head.
+    simulate_store_completion(sched, meta1.store_event)
+
+    # Step 3: all 32 leading GPU blocks are now safe AND req_burst's own CPU
+    # blocks survived eviction (because they were requeued to CPU MRU)!
+    hit_tokens, is_async = sched.get_num_new_matched_tokens(req_burst, 0)
+    assert hit_tokens == burst_blocks * BLOCK_SIZE
+    assert is_async is True
+
+    # Simulate allocate_slots popping 32 blocks: ZERO hot GPU blocks lost!
+    evicted_hashes = [
+        b.block_hash
+        for b in itertools.islice(
+            gpu_pool.free_block_queue.iter_blocks_after(None), burst_blocks
+        )
+    ]
+    allocated = gpu_pool.get_new_blocks(burst_blocks)
+    assert all(
+        h is not None
+        and cpu_pool.cached_block_hash_to_block.get_one_block(h) is not None
+        for h in evicted_hashes
+    )
+
+    # Clean up burst load refs.
+    sched.update_state_after_alloc(
+        req_burst, KVCacheBlocks(blocks=(allocated,)), num_external_tokens=hit_tokens
+    )
+    sched.request_finished(req_burst, [])
+    gpu_pool.free_blocks(allocated + fillers)
+
+    # Livelock guard: if stores never complete across max_defer_walks, admission
+    # proceeds instead of starving forever.
+    fix_guard = make_scheduler(num_cpu_blocks=128, num_gpu_blocks=128, lazy=True)
+    sched_g = fix_guard.scheduler
+    gpu_g = fix_guard.gpu_block_pool
+    req_g = make_request(num_blocks=20, request_id="livelock-guard")
+    seed_g = _allocate_gpu_blocks(sched_g.cpu_block_pool, req_g, 20)
+    sched_g.cpu_block_pool.free_blocks(reversed(seed_g))
+    hot_g = _allocate_gpu_blocks(gpu_g, make_request(num_blocks=60), 60)
+    hold_g = gpu_g.get_new_blocks(gpu_g.get_num_free_blocks())
+    gpu_g.free_blocks(hot_g)
+
+    admitted = False
+    for _ in range(10):
+        matched, is_async = sched_g.get_num_new_matched_tokens(req_g, 0)
+        if matched is not None:
+            assert matched == 20 * BLOCK_SIZE and is_async is True
+            admitted = True
+            break
+        # Advance lazy walk without ever completing stores.
+        sched_g.build_connector_meta(make_scheduler_output({}))
+    assert admitted, "Livelock guard must bound burst deferral"
+    sched_g.request_finished(req_g, [])
+    gpu_g.free_blocks(hold_g)
+
+
+@pytest.mark.cpu_test
+def test_lazy_burst_deferral_end_to_end_with_real_scheduler() -> None:
+    """End-to-end real Scheduler.schedule() test verifying that a burst CPU hit
+    exceeding _target_free defers via (None, False) BEFORE allocate_slots()
+    evicts un-offloaded hot GPU blocks, flushes them in build_connector_meta(),
+    and admits cleanly on the next step with zero lost blocks and zero leaks."""
+    from vllm.v1.request import RequestStatus
+
+    num_gpu_blocks = 64
+    config = _make_vllm_config(block_size=BLOCK_SIZE)
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.max_num_batched_tokens = 64
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "num_cpu_blocks": 128,
+        "cpu_bytes_to_use": _BYTES_PER_BLOCK * 128,
+        "lazy_offload": True,
+    }
+    kv_config = _make_kv_cache_config(num_blocks=num_gpu_blocks)
+    engine = create_scheduler(
+        config,
+        num_blocks=num_gpu_blocks,
+        kv_cache_config=kv_config,
+        hash_block_size=BLOCK_SIZE,
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert isinstance(sched, SimpleCPUOffloadScheduler)
+    assert sched._lazy_mode is True
+    assert sched._target_free == 8
+
+    gpu_pool = engine.kv_cache_manager.block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    # Seed CPU with a 20-block session (> _target_free=8).
+    burst_blocks = 20
+    req_burst = make_request(num_blocks=burst_blocks, request_id="e2e-burst")
+    cpu_seed = _allocate_gpu_blocks(cpu_pool, req_burst, burst_blocks)
+    cpu_pool.free_blocks(reversed(cpu_seed))
+
+    # Place 44 un-offloaded hot cached blocks at the head of GPU free_block_queue
+    # (flushing all uncached blocks out via temporary pinned fillers).
+    hot_blocks = 44
+    req_hot = make_request(num_blocks=hot_blocks, request_id="e2e-hot")
+    gpu_hot = _allocate_gpu_blocks(gpu_pool, req_hot, hot_blocks)
+    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks())
+    gpu_pool.free_blocks(gpu_hot)
+
+    # Step 1: real schedule() defers req_burst BEFORE allocate_slots(),
+    # widens lazy window to 20, and emits store_gpu_blocks for all 20 at-risk
+    # blocks (max_pin = 44 // 2 = 22 >= 20).
+    engine.add_request(req_burst)
+    out1 = engine.schedule()
+    assert req_burst.status == RequestStatus.WAITING
+    meta1 = out1.kv_connector_metadata
+    assert isinstance(meta1, SimpleCPUOffloadMetadata)
+    assert meta1.loads == []
+    assert meta1.store_event >= 0
+    assert len(meta1.store_gpu_blocks) == burst_blocks
+    engine.update_from_output(
+        out1,
+        ModelRunnerOutput(
+            req_ids=[],
+            sampled_token_ids=[],
+            kv_connector_output=KVConnectorOutput(
+                kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                    completed_store_events={meta1.store_event: 1}
+                )
+            ),
+        ),
+    )
+
+    # Step 2: all 20 head GPU blocks are now safely cached in CPU -> req_burst
+    # is admitted for async H2D load with ZERO un-offloaded hot blocks lost!
+    expected_evicted = [
+        b.block_hash
+        for b in itertools.islice(
+            gpu_pool.free_block_queue.iter_blocks_after(None), burst_blocks
+        )
+    ]
+    out2 = engine.schedule()
+    assert req_burst.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    meta2 = out2.kv_connector_metadata
+    assert isinstance(meta2, SimpleCPUOffloadMetadata)
+    assert len(meta2.loads) == 1
+    assert len(meta2.loads[0].gpu_blocks) == burst_blocks
+    assert all(
+        h is not None
+        and cpu_pool.cached_block_hash_to_block.get_one_block(h) is not None
+        for h in expected_evicted
+    )
+
+    # Complete load, finish request, and verify zero refcount leaks.
+    completed_stores = {meta2.store_event: 1} if meta2.store_event >= 0 else {}
+    engine.update_from_output(
+        out2,
+        ModelRunnerOutput(
+            req_ids=[],
+            sampled_token_ids=[],
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={req_burst.request_id},
+                kv_connector_worker_meta=(
+                    SimpleCPUOffloadWorkerMetadata(
+                        completed_store_events=completed_stores
+                    )
+                    if completed_stores
+                    else None
+                ),
+            ),
+        ),
+    )
+    engine.finish_requests([req_burst.request_id], RequestStatus.FINISHED_ABORTED)
+    gpu_pool.free_blocks(fillers)
+    assert all(b.ref_cnt == 0 for b in gpu_pool.blocks if not b.is_null)
+    assert all(b.ref_cnt == 0 for b in cpu_pool.blocks if not b.is_null)
+    assert not sched._lazy_burst_defer_walks

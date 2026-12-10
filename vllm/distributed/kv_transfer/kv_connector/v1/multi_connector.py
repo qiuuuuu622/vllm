@@ -239,6 +239,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # A mapping from request id to the index of the connector chosen to
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
+        self._requests_to_hybrid_connector: dict[str, int] = {}
 
         # Keeps track of *additional* remaining async saves/loads (beyond 1) to
         # be finished per request. Propagated from scheduler to worker side via
@@ -291,6 +292,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Decode side: active split-load plan per request.
         self._split_load_plans: dict[str, DirectDecodeSplitPlan] = {}
 
+        if getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
+            for c in self._connectors:
+                set_encoder_only = getattr(c, "set_encoder_only_prefill", None)
+                if set_encoder_only is not None:
+                    set_encoder_only(True)
+
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
         return list(self._connectors)
@@ -300,6 +307,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return bool(self._connectors) and all(
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
+
+    @property
+    def supports_hybrid_state_assembly(self) -> bool:
+        return any(c.supports_hybrid_state_assembly is True for c in self._connectors)
 
     @property
     def supports_transfer_polling(self) -> bool:
@@ -921,11 +932,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
 
+    def _pop_hybrid_connector(self, req_id: str) -> int:
+        hybrid = getattr(self, "_requests_to_hybrid_connector", None)
+        return hybrid.pop(req_id, -1) if hybrid is not None else -1
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        self._pop_hybrid_connector(request.request_id)
         params = getattr(request, "kv_transfer_params", None)
         if self._is_direct_decode_request(request):
             return self._match_direct_decode_split(
@@ -970,6 +986,57 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if hit_end > 0:
                 self._prefill_mooncake_hit_tokens[request.request_id] = hit_end
         return to_return
+
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        return max(
+            (
+                c.peek_num_cached_tokens(request, num_computed_tokens)
+                for c in self._connectors
+            ),
+            default=0,
+        )
+
+    def match_divergent_hybrid_state(
+        self,
+        request: "Request",
+        max_local_tokens: int,
+        min_local_tokens: int = 0,
+    ) -> tuple[int, bool]:
+        req_id = request.request_id
+        hybrid = getattr(self, "_requests_to_hybrid_connector", None)
+        if hybrid is None:
+            hybrid = {}
+            self._requests_to_hybrid_connector = hybrid
+        hybrid.pop(req_id, None)
+        for i, c in enumerate(self._connectors):
+            if c.supports_hybrid_state_assembly is not True:
+                continue
+            matched, load_async = c.match_divergent_hybrid_state(
+                request, max_local_tokens, min_local_tokens
+            )
+            if matched > min_local_tokens:
+                hybrid[req_id] = i
+                self._requests_to_connector[req_id] = i
+                return matched, load_async
+        return 0, False
+
+    def update_hybrid_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        boundary_tokens: int,
+    ) -> None:
+        chosen_connector = self._pop_hybrid_connector(request.request_id)
+        for i, c in enumerate(self._connectors):
+            if i == chosen_connector:
+                c.update_hybrid_state_after_alloc(request, blocks, boundary_tokens)
+            else:
+                c.update_state_after_alloc(request, blocks, 0)
+        self._sync_prefill_chunked_push_offset(request)
 
     def get_external_cache_hit_sources(
         self,
@@ -1106,9 +1173,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for req_id in scheduler_output.finished_req_ids or ():
             self._split_load_plans.pop(req_id, None)
             self._prefill_mooncake_hit_tokens.pop(req_id, None)
+            self._pop_hybrid_connector(req_id)
         for req_id in scheduler_output.preempted_req_ids or ():
             self._split_load_plans.pop(req_id, None)
             self._prefill_mooncake_hit_tokens.pop(req_id, None)
+            self._pop_hybrid_connector(req_id)
 
         metadata = MultiKVConnectorMetadata(
             metadata=tuple(
@@ -1298,6 +1367,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
+        self._pop_hybrid_connector(request.request_id)
         self._split_load_plans.pop(request.request_id, None)
         self._prefill_mooncake_hit_tokens.pop(request.request_id, None)
 

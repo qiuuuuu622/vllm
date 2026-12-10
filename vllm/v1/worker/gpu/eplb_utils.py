@@ -135,6 +135,13 @@ class EPLBController:
         ):
             return False
 
+        draft_vllm_config = getattr(speculator, "_draft_vllm_config", None)
+        if (
+            draft_vllm_config is not None
+            and not draft_vllm_config.parallel_config.enable_eplb
+        ):
+            return False
+
         draft_model = speculator.model
         draft_moe_model = get_mixture_of_experts_model(draft_model)
         if not draft_model_supports_eplb(speculative_config, draft_moe_model):

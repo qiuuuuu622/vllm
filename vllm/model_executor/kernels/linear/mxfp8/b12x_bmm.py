@@ -9,16 +9,19 @@ import contextlib
 import inspect
 import weakref
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, overload
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import replace_parameter
+from vllm.triton_utils import tl, triton
 from vllm.utils.b12x import (
     B12xWarmupUnit,
     get_b12x_gemm,
@@ -26,6 +29,7 @@ from vllm.utils.b12x import (
     get_b12x_wo_mxfp8,
     reuse_packed_weight_storage,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import current_stream
 
 from .b12x import B12xMxfp8LinearKernel
@@ -162,6 +166,157 @@ def pack_grouped_mxfp8_weight(
     )
 
 
+@triton.jit(do_not_specialize=["num_tokens", "stride_t", "stride_g"])
+def _transpose_quantize_mxfp8_grouped_kernel(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    num_tokens,
+    stride_t,
+    stride_g,
+    N_GROUP: tl.constexpr,
+    K_TILES_PER_GROUP: tl.constexpr,
+    K_TILES: tl.constexpr,
+    TOTAL_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    # Each CTA processes 16 rows within a single (m_tile, r4) band and 1 k_tile
+    # (4 consecutive 32-element MXFP8 groups = 128 contiguous columns) of one
+    # group `g`, reading `[T, N_group, G]` (contiguous along dim 1) and writing
+    # transposed `[T, G * N_group]` E4M3 codes + F8_128x4 swizzled UE8M0 scales
+    # `[m_tiles, k_tiles, 32, 4, 4]`.
+    pid_m = tl.program_id(0)
+    pid_kt = tl.program_id(1)
+
+    m_tile = pid_m // 8
+    sub = pid_m % 8
+    r4 = sub // 2
+    r32 = (sub % 2) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = m_tile * 128 + r4 * 32 + r32
+    row_mask = rows < num_tokens
+
+    g = pid_kt // K_TILES_PER_GROUP
+    kt_in_g = pid_kt % K_TILES_PER_GROUP
+    cols_in_g = kt_in_g * 128 + tl.arange(0, 128)
+
+    rows_i64 = rows.to(tl.int64)
+    in_offs = (
+        rows_i64[:, None] * stride_t + g.to(tl.int64) * stride_g + cols_in_g[None, :]
+    )
+    vals = tl.load(x_ptr + in_offs, mask=row_mask[:, None], other=0.0).to(tl.float32)
+    vals_g = tl.reshape(vals, [BLOCK_M, 4, 32])
+
+    amax = tl.max(tl.abs(vals_g), axis=2)
+    raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
+    bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    inv_scale = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
+    codes_g = (
+        (vals_g * inv_scale[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    )
+    codes = tl.reshape(codes_g, [BLOCK_M, 128])
+
+    out_cols = g.to(tl.int64) * N_GROUP + cols_in_g
+    tl.store(
+        codes_ptr + rows_i64[:, None] * TOTAL_K + out_cols[None, :],
+        codes,
+        mask=row_mask[:, None],
+    )
+
+    # Pad out-of-range rows within the 128-row MMA tile with UE8M0 1.0 (127),
+    # matching b12x `pack_mxfp8_scales_for_dense_gemm`.
+    scale_u8 = tl.where(row_mask[:, None], (bits >> 23).to(tl.uint8), 127)
+    k4 = tl.arange(0, 4)
+    scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
+    scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
+    tl.store(scales_ptr + scale_offs, scale_u8)
+
+
+def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
+    """Fused `[T, N_group, G]` transpose + dynamic MXFP8 quantization +
+    F8_128x4 scale swizzle for direct consumption by `B12xMxfp8LinearKernel`.
+
+    Eliminates both `out_mng.transpose(1, 2).contiguous()` and downstream
+    `wo_b` BF16 -> MXFP8 row quantization + scale packing.
+    """
+    assert out_mng.ndim == 3 and out_mng.stride(1) == 1
+    assert out_mng.dtype in (torch.bfloat16, torch.float16)
+    tokens, n_group, num_groups = map(int, out_mng.shape)
+    assert n_group % _GROUPED_DENSE_ALIGN == 0
+    total_k = num_groups * n_group
+    m_tiles = cdiv(tokens, _GROUPED_DENSE_ALIGN) if tokens > 0 else 0
+    k_tiles = total_k // _GROUPED_DENSE_ALIGN
+    k_tiles_per_group = n_group // _GROUPED_DENSE_ALIGN
+
+    codes = torch.empty(
+        (tokens, total_k), dtype=MXFP8_VALUE_DTYPE, device=out_mng.device
+    )
+    scales_u8 = torch.empty(
+        (m_tiles, k_tiles, 32, 4, 4), dtype=torch.uint8, device=out_mng.device
+    )
+    if tokens == 0:
+        return QuantizedActivation(
+            data=codes,
+            scale=scales_u8.view(torch.float8_e8m0fnu),
+            orig_dtype=out_mng.dtype,
+            orig_shape=torch.Size((0, total_k)),
+            quant_key=kMxfp8Dynamic,
+        )
+
+    if not out_mng.is_cuda:
+        flat = out_mng.transpose(1, 2).contiguous().view(tokens, total_k)
+        sf_k = total_k // MXFP8_BLOCK_SIZE
+        val = flat.to(torch.float32).view(tokens, sf_k, MXFP8_BLOCK_SIZE)
+        amax = val.abs().amax(dim=-1)
+        raw = torch.clamp(amax / 448.0, min=1e-30)
+        bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
+        inv_scale = 1.0 / bits.view(torch.float32)
+        quant_flat = (val * inv_scale[:, :, None]).view(tokens, total_k)
+        codes.copy_(quant_flat.to(MXFP8_VALUE_DTYPE))
+        compact_u8 = (bits >> 23).to(torch.uint8)
+        padded_u8 = torch.full(
+            (m_tiles * _GROUPED_DENSE_ALIGN, sf_k),
+            127,
+            dtype=torch.uint8,
+            device=out_mng.device,
+        )
+        padded_u8[:tokens, :] = compact_u8
+        scales_u8.copy_(
+            padded_u8.view(m_tiles, 4, 32, k_tiles, 4).permute(0, 3, 2, 1, 4)
+        )
+        return QuantizedActivation(
+            data=codes,
+            scale=scales_u8.view(torch.float8_e8m0fnu),
+            orig_dtype=out_mng.dtype,
+            orig_shape=torch.Size((tokens, total_k)),
+            quant_key=kMxfp8Dynamic,
+        )
+
+    block_m = 16
+    grid = (m_tiles * 8, k_tiles)
+    _transpose_quantize_mxfp8_grouped_kernel[grid](
+        out_mng,
+        codes.view(torch.uint8),
+        scales_u8,
+        tokens,
+        out_mng.stride(0),
+        out_mng.stride(2),
+        N_GROUP=n_group,
+        K_TILES_PER_GROUP=k_tiles_per_group,
+        K_TILES=k_tiles,
+        TOTAL_K=total_k,
+        BLOCK_M=block_m,
+        num_warps=4,
+    )
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8.view(torch.float8_e8m0fnu),
+        orig_dtype=out_mng.dtype,
+        orig_shape=torch.Size((tokens, total_k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+@overload
 def _run_grouped_dense_gemm(
     x_q: Any,
     packed: PackedGroupedMxfp8Weight,
@@ -169,7 +324,31 @@ def _run_grouped_dense_gemm(
     tokens: int,
     out_dtype: torch.dtype,
     stream: Any = None,
-) -> torch.Tensor:
+    return_mxfp8_mma: Literal[False] = False,
+) -> torch.Tensor: ...
+
+
+@overload
+def _run_grouped_dense_gemm(
+    x_q: Any,
+    packed: PackedGroupedMxfp8Weight,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    return_mxfp8_mma: bool,
+) -> torch.Tensor | QuantizedActivation: ...
+
+
+def _run_grouped_dense_gemm(
+    x_q: Any,
+    packed: PackedGroupedMxfp8Weight,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    return_mxfp8_mma: bool = False,
+) -> torch.Tensor | QuantizedActivation:
     gemm = get_b12x_gemm()
     assert gemm is not None
     plan = _get_grouped_dense_plan(
@@ -187,6 +366,8 @@ def _run_grouped_dense_gemm(
         out_dtype=out_dtype,
         stream=stream,
     )
+    if return_mxfp8_mma and out_mng.stride(1) == 1:
+        return quantize_grouped_mxfp8_to_mma(out_mng)
     # `[T, N_group, G]` -> `[T, G, N_group]`.
     return out_mng.transpose(1, 2).contiguous()
 
@@ -285,6 +466,7 @@ def _single_group_inv_rope_target(
     return mxfp8, out_features
 
 
+@overload
 def apply_b12x_mxfp8_inv_rope(
     packed: Any,
     o: torch.Tensor,
@@ -295,10 +477,41 @@ def apply_b12x_mxfp8_inv_rope(
     nope_dim: int,
     rope_dim: int,
     stream: Any = None,
-) -> torch.Tensor | None:
+    return_mxfp8_mma: Literal[False] = False,
+) -> torch.Tensor | None: ...
+
+
+@overload
+def apply_b12x_mxfp8_inv_rope(
+    packed: Any,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+    stream: Any = None,
+    return_mxfp8_mma: bool,
+) -> torch.Tensor | QuantizedActivation | None: ...
+
+
+def apply_b12x_mxfp8_inv_rope(
+    packed: Any,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+    stream: Any = None,
+    return_mxfp8_mma: bool = False,
+) -> torch.Tensor | QuantizedActivation | None:
     """Fused inverse-RoPE + MXFP8 quantization + b12x MXFP8 GEMM.
 
-    Supports both multi-group `PackedGroupedMxfp8Weight` (`[T, G, N]`) and
+    Supports both multi-group `PackedGroupedMxfp8Weight` (`[T, G, N]`, or
+    pre-swizzled `QuantizedActivation` when `return_mxfp8_mma=True`) and
     single-group `MXFP8LinearWeight` (`[T, N]`, skipping BF16 materialization
     and `mxfp8_linear`'s separate row-quantization pass). Returns None when
     `b12x` lacks the fused quantizer or the shape requires the unfused path.
@@ -324,6 +537,10 @@ def apply_b12x_mxfp8_inv_rope(
         if int(o.shape[1]) != packed.num_groups * heads_per_group:
             return None
         if tokens == 0:
+            if return_mxfp8_mma:
+                return quantize_grouped_mxfp8_to_mma(
+                    o.new_empty((0, packed.out_features, packed.num_groups))
+                )
             return o.new_empty((0, packed.num_groups, packed.out_features))
         x_q = _quantize_inv_rope_mxfp8(
             quant_fn,
@@ -336,7 +553,12 @@ def apply_b12x_mxfp8_inv_rope(
             rope_dim=rope_dim,
         )
         return _run_grouped_dense_gemm(
-            x_q, packed, tokens=tokens, out_dtype=o.dtype, stream=stream
+            x_q,
+            packed,
+            tokens=tokens,
+            out_dtype=o.dtype,
+            stream=stream,
+            return_mxfp8_mma=return_mxfp8_mma,
         )
 
     single = _single_group_inv_rope_target(
@@ -383,6 +605,7 @@ def _warm_inv_rope_mxfp8(
     heads_per_group, nope_dim, rope_dim = inv_rope_spec
     head_dim = nope_dim + rope_dim
     cos_sin_cache = torch.zeros((1, rope_dim), dtype=torch.float32, device=device)
+    warmed_mma_quant = False
     for tokens in token_counts:
         o = torch.zeros(
             (tokens, groups * heads_per_group, head_dim),
@@ -400,6 +623,25 @@ def _warm_inv_rope_mxfp8(
             rope_dim=rope_dim,
             stream=stream,
         )
+        if (
+            not warmed_mma_quant
+            and isinstance(packed, PackedGroupedMxfp8Weight)
+            and groups > 1
+            and tokens > 0
+            and packed.out_features % _GROUPED_DENSE_ALIGN == 0
+        ):
+            apply_b12x_mxfp8_inv_rope(
+                packed,
+                o,
+                positions,
+                cos_sin_cache,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+                stream=stream,
+                return_mxfp8_mma=True,
+            )
+            warmed_mma_quant = True
 
 
 class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):

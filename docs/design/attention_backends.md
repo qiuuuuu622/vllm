@@ -271,9 +271,6 @@ candidate aggregation.
 - `DcpTopkAggregator` binds rank topology to exact candidate exchange. Metadata
   selects gathered-KV prefill where eligible; local-KV chunks and decode use
   candidate aggregation with the same wire-format bounds.
-- `IndexerOverlapPlan` records batch eligibility during metadata construction.
-  The attention launch validates current DBO, compilation, capture, and query
-  layout constraints before starting side-stream decode scoring.
 
 Shared quantization, cache/logits layouts, and candidate wire specifications
 live in `model_executor/kernels/attention/dsa/` for reuse by model specializations.

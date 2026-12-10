@@ -216,11 +216,6 @@ class AttentionBackend(ABC):
         return DS_MLA_STATE_CONTENT_BYTES.get(kv_cache_dtype)
 
     @classmethod
-    def uses_standard_mla_cache_layout(cls, kv_cache_dtype: str) -> bool:
-        """Whether the model's fused MLA writer can store this backend's rows."""
-        return True
-
-    @classmethod
     def supports_per_head_quant_scales(cls) -> bool:
         return False
 

@@ -10,9 +10,6 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 SPECIALIZED = "latency_specialized"
-# Maximum rows served by the specialized decode cores (attention mailboxes and
-# scratch; re-exported by `providers.py`).
-ATTENTION_MAX = 480
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +77,20 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         dsa=getattr(vllm_config.model_config.hf_text_config, "dsa_config", None)
         is not None,
     )
+
+
+def verify_keys(rows, queries, shapes) -> list[tuple[int, int]]:
+    """The (requests, q) keys of the uniform verify steps among the `rows`-token
+    batches: for each verify query length q of `queries` (those above 1, in
+    order), the batches of whole q-token requests that the decode graphs capture
+    (`shapes`: the captured (rows, q) pairs; None: every such batch)."""
+    return [
+        (b // q, q)
+        for q in queries
+        if q > 1
+        for b in rows
+        if b % q == 0 and (shapes is None or (b, q) in shapes)
+    ]
 
 
 def dsa_fi_kernels(vllm_config) -> tuple[str, ...]:
@@ -183,17 +194,7 @@ def unsupported(vllm_config) -> str | None:
             parallel.tensor_parallel_size == 1 and not dsa,
             "TP1 (DEP) without DSA layers (Kimi K3 MLA)",
         ),
-        # Specialized decode runs only in non-DBO decode steps (up to
-        # ATTENTION_MAX rows); allow prefill-only all-reduce-overlap DBO when
-        # decode stays below the DBO threshold.
-        (
-            parallel.use_ubatching
-            and (
-                getattr(parallel, "dbo_schedule", None) != "all-reduce-overlap"
-                or parallel.dbo_decode_token_threshold <= ATTENTION_MAX
-            ),
-            "DBO (dual-batch overlap) on decode",
-        ),
+        (parallel.use_ubatching, "DBO"),
         (
             parallel.decode_context_parallel_size
             not in (1, parallel.tensor_parallel_size),

@@ -80,6 +80,13 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     @property
+    def supports_hybrid_state_assembly(self) -> bool:
+        return bool(
+            self.scheduler_manager is not None
+            and self.scheduler_manager.supports_hybrid_state_assembly
+        )
+
+    @property
     def settles_kv_load_steps(self) -> bool:
         # Runs as kv_both, but H2D host loads typically complete within the
         # step that launches them; settling admits loaded requests on the
@@ -313,17 +320,38 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         super().bind_kv_cache_manager(kv_cache_manager)
-        if (
-            self.scheduler_manager is not None
-            and kv_cache_manager.coordinator.ssm_block_pool is not None
-        ):
-            self.scheduler_manager.bind_gpu_ssm_block_pool(
-                kv_cache_manager.coordinator.ssm_block_pool
-            )
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.bind_gpu_coordinator(kv_cache_manager.coordinator)
+            if kv_cache_manager.coordinator.ssm_block_pool is not None:
+                self.scheduler_manager.bind_gpu_ssm_block_pool(
+                    kv_cache_manager.coordinator.ssm_block_pool
+                )
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         if self.scheduler_manager is not None:
             self.scheduler_manager.bind_gpu_block_pool(gpu_block_pool)
+
+    def set_encoder_only_prefill(self, enabled: bool) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.set_encoder_only_prefill(enabled)
+
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.peek_num_cached_tokens(
+                request, num_computed_tokens
+            )
+        return 0
+
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        if self.scheduler_manager is not None:
+            loaded = self.scheduler_manager.get_loaded_kv_cache_group_ids(request)
+            if loaded is not None:
+                return loaded
+        return super().get_loaded_kv_cache_group_ids(request)
 
     def get_num_new_matched_tokens(
         self,
@@ -336,6 +364,18 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return 0, False
 
+    def match_divergent_hybrid_state(
+        self,
+        request: "Request",
+        max_local_tokens: int,
+        min_local_tokens: int = 0,
+    ) -> tuple[int, bool]:
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.match_divergent_hybrid_state(
+                request, max_local_tokens, min_local_tokens
+            )
+        return 0, False
+
     def update_state_after_alloc(
         self,
         request: "Request",
@@ -345,6 +385,17 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             self.scheduler_manager.update_state_after_alloc(
                 request, blocks, num_external_tokens
+            )
+
+    def update_hybrid_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        boundary_tokens: int,
+    ) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.update_hybrid_state_after_alloc(
+                request, blocks, boundary_tokens
             )
 
     def build_connector_meta(
@@ -392,6 +443,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             return self.scheduler_manager.get_boundary_store_stats()
         return None
+
+    def get_hybrid_ssm_loads(self) -> int:
+        """Return cumulative count of hybrid SSM-only cross-tier loads."""
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.hybrid_ssm_loads
+        return 0
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         # Worker-side callers may invoke this hook on connectors constructed

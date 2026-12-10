@@ -508,6 +508,19 @@ class DFlashSpeculator(DraftModelSpeculator):
                     )
                 }
 
+    def _is_draft_dp_local(self) -> bool:
+        """Whether the draft model replicates MoE weights locally per DP rank
+        (no DP/EP collectives in the draft forward pass)."""
+        draft_vllm_config = getattr(self, "_draft_vllm_config", None)
+        if draft_vllm_config is None:
+            return False
+        draft_parallel = draft_vllm_config.parallel_config
+        return (
+            self.dp_size > 1
+            and not draft_parallel.enable_expert_parallel
+            and draft_parallel.data_parallel_size == 1
+        )
+
     @torch.inference_mode()
     def _run_model(
         self,
@@ -518,12 +531,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> torch.Tensor:
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
+        if self._is_draft_dp_local():
+            forward_vllm_config = self._draft_vllm_config
+            forward_num_tokens_across_dp = None
+        else:
+            forward_vllm_config = self.vllm_config
+            forward_num_tokens_across_dp = num_tokens_across_dp
         with set_forward_context(
             attn_metadata,
-            self.vllm_config,
+            forward_vllm_config,
             num_tokens=num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
-            num_tokens_across_dp=num_tokens_across_dp,
+            num_tokens_across_dp=forward_num_tokens_across_dp,
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
             is_padding=self.input_buffers.is_padding[:num_tokens],
@@ -841,27 +860,44 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
-        batch_sync, num_batch_tokens = (
-            self._build_uniform_batch_dp_sync(
-                dp_sync_state,
+        if self._is_draft_dp_local():
+            # Draft MoE is replicated locally per DP rank (no DP/EP collectives),
+            # so dispatch CUDA graphs using this rank's own request count.
+            batch_sync = None
+            batch_desc, _ = dispatch_cg_and_sync_dp(
+                self.query_cudagraph_manager,
                 num_reqs,
-                num_query_per_req,
+                num_query_tokens,
+                uniform_token_count=num_query_per_req,
+                dp_size=1,
+                dp_rank=0,
+                need_eager=is_profile,
+                dp_sync_state=None,
+                parallel_config=self._draft_vllm_config.parallel_config,
             )
-            if dp_sync_state is not None
-            else (None, num_query_tokens)
-        )
-        # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
-        batch_desc, batch_sync = dispatch_cg_and_sync_dp(
-            self.query_cudagraph_manager,
-            num_reqs,
-            num_batch_tokens,
-            uniform_token_count=num_query_per_req,
-            dp_size=self.dp_size,
-            dp_rank=self.dp_rank,
-            need_eager=is_profile,
-            dp_sync_state=batch_sync,
-            parallel_config=self.vllm_config.parallel_config,
-        )
+        else:
+            batch_sync, num_batch_tokens = (
+                self._build_uniform_batch_dp_sync(
+                    dp_sync_state,
+                    num_reqs,
+                    num_query_per_req,
+                )
+                if dp_sync_state is not None
+                else (None, num_query_tokens)
+            )
+            # Every DFlash step has exactly num_query_per_req tokens, so we can
+            # use FULL CGs.
+            batch_desc, batch_sync = dispatch_cg_and_sync_dp(
+                self.query_cudagraph_manager,
+                num_reqs,
+                num_batch_tokens,
+                uniform_token_count=num_query_per_req,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+                need_eager=is_profile,
+                dp_sync_state=batch_sync,
+                parallel_config=self.vllm_config.parallel_config,
+            )
         num_tokens_padded = batch_desc.num_tokens
         num_tokens_across_dp = (
             batch_sync.num_tokens_across_dp if batch_sync is not None else None

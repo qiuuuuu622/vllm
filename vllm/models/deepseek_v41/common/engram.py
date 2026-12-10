@@ -40,7 +40,11 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -86,6 +90,7 @@ from vllm.utils.host_memory import (
 )
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_current_ubatch_token_offset,
@@ -1069,6 +1074,7 @@ class DPSharedEngramStorage:
         block_size: int,
         group: GroupCoordinator,
         packed_fp4: bool = False,
+        use_thp: bool = False,
     ) -> None:
         self.group = group
         row_bytes = dim // 2 if packed_fp4 else dim
@@ -1091,13 +1097,13 @@ class DPSharedEngramStorage:
             views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
-        host, gpu = views or self.share_shm_table(num_bytes, group)
+        host, gpu = views or self.share_shm_table(num_bytes, group, use_thp=use_thp)
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
 
     @staticmethod
     def share_shm_file(
-        num_bytes: int, group: GroupCoordinator
+        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
         """Map and register one /dev/shm file across a node-local DP group.
 
@@ -1128,6 +1134,19 @@ class DPSharedEngramStorage:
             try:
                 file = stack.enter_context(open(path, "r+b"))
                 mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+                if (
+                    use_thp
+                    and sys.platform == "linux"
+                    and hasattr(mmap, "MADV_HUGEPAGE")
+                ):
+                    try:
+                        mapping.madvise(mmap.MADV_HUGEPAGE)
+                    except OSError as exc:
+                        logger.warning_once(
+                            "Engram shared-memory MADV_HUGEPAGE failed (%s); "
+                            "continuing with default /dev/shm page size.",
+                            exc,
+                        )
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -1175,14 +1194,16 @@ class DPSharedEngramStorage:
 
     @staticmethod
     def share_shm_table(
-        num_bytes: int, group: GroupCoordinator
+        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map and register one /dev/shm file across a node-local DP group.
 
         Returns CPU and GPU views of the file. Raises on every rank, leaving
         nothing mapped, if any rank fails.
         """
-        host, gpu, backing = DPSharedEngramStorage.share_shm_file(num_bytes, group)
+        host, gpu, backing = DPSharedEngramStorage.share_shm_file(
+            num_bytes, group, use_thp=use_thp
+        )
         backing.close()
         return host, gpu
 
@@ -1490,6 +1511,7 @@ class ParallelEngramEmbedding(nn.Module):
                 self.block_size,
                 group,
                 self.packed_fp4,
+                use_thp=self.use_thp,
             )
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
@@ -1540,7 +1562,7 @@ class ParallelEngramEmbedding(nn.Module):
                     "Cached CPU-offloaded Engram scales must be pinned for UVA lookup."
                 )
             storage = self.weight.untyped_storage()
-            if self.use_thp and storage.nbytes() > 0:
+            if self.use_thp and not self.dp_shared_memory and storage.nbytes() > 0:
                 packed = torch.empty(0, dtype=torch.uint8, device="cpu").set_(storage)
                 self._packed = packed
                 if sys.platform == "linux" and huge_page_bytes() > mmap.PAGESIZE:
@@ -2091,6 +2113,13 @@ class EngramBatch:
         self.layers = layers
         table = layers[0].embed_tokens
         device = layers[0].staged_rows.device
+        vllm_config = get_current_vllm_config_or_none()
+        num_ubatches = (
+            get_num_ubatches(vllm_config.parallel_config)
+            if vllm_config is not None
+            else 1
+        )
+        self.num_ubatches = max(1, int(num_ubatches))
         self.packed_rows = torch.empty(
             max_tokens * table.dp_size,
             len(layers),
@@ -2104,9 +2133,15 @@ class EngramBatch:
         self.exchanged_rows = torch.empty_like(self.packed_rows)
         width = table.n_hash_cols * table.dim
         self.fp8_values = torch.empty(
-            len(layers), max_tokens, width, dtype=torch.uint8, device=device
+            self.num_ubatches,
+            len(layers),
+            max_tokens,
+            width,
+            dtype=torch.uint8,
+            device=device,
         )
         self.fp8_scales = torch.empty(
+            self.num_ubatches,
             len(layers),
             mxfp8_scale_bytes(max_tokens, width),
             dtype=torch.uint8,
@@ -2197,14 +2232,17 @@ class EngramBatch:
             torch.distributed.all_to_all_single(rows, sent, group=group.device_group)
         table = self.layers[0].embed_tokens
         heads = table.n_hash_cols
+        ubatch_idx = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
+        fp8_values = self.fp8_values[ubatch_idx]
+        fp8_scales = self.fp8_scales[ubatch_idx]
         grid = (triton.cdiv(slot, 128) * 128 * heads // 16, len(self.layers))
         _engram_unpack_fp8_kernel[grid](
             rows,
-            self.fp8_values,
-            self.fp8_scales,
+            fp8_values,
+            fp8_scales,
             slot,
-            self.fp8_values.stride(0),
-            self.fp8_scales.stride(0),
+            fp8_values.stride(0),
+            fp8_scales.stride(0),
             HEADS=heads,
             LOCAL_HEADS=table.part_n_hash_cols,
             LAYERS=len(self.layers),
@@ -2215,11 +2253,16 @@ class EngramBatch:
         )
 
     def wkv_input(self, layer: "Engram", num_tokens: int) -> QuantizedActivation:
+        ubatch_idx = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
         index = layer.layer_hash_index - self.layers[0].layer_hash_index
-        values = self.fp8_values[index, :num_tokens].view(torch.float8_e4m3fn)
+        values = self.fp8_values[ubatch_idx, index, :num_tokens].view(
+            torch.float8_e4m3fn
+        )
         return QuantizedActivation(
             values,
-            self.fp8_scales[index, : mxfp8_scale_bytes(num_tokens, values.shape[1])],
+            self.fp8_scales[
+                ubatch_idx, index, : mxfp8_scale_bytes(num_tokens, values.shape[1])
+            ],
             torch.bfloat16,
             values.shape,
             kMxfp8Dynamic,
@@ -2419,7 +2462,7 @@ class Engram(nn.Module):
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        start = dbo_current_ubatch_token_offset()
+        start = dbo_current_ubatch_token_offset() * self.embed_tokens.dp_size
         rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
@@ -2467,7 +2510,7 @@ class Engram(nn.Module):
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
             self._finish_prefetch(self.prefetch_event())
-        start = dbo_current_ubatch_token_offset()
+        start = dbo_current_ubatch_token_offset() * self.embed_tokens.dp_size
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[start : start + slot * self.embed_tokens.dp_size]

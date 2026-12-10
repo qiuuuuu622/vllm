@@ -14,6 +14,8 @@ on how the EPLB algorithm works.
 import numpy as np
 import torch
 
+from vllm import envs
+
 from .abstract import AbstractEplbPolicy, EplbStats
 
 
@@ -171,6 +173,21 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         )
         phy2pphy = pack_index * phy_experts_per_gpu + rank_in_pack
         pphy2phy = inverse(phy2pphy)
+        if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE and phy_experts_per_gpu % 2 == 0:
+            # 2-bin LPT wave balancing: pack each GPU's physical experts into
+            # Wave0 [0:E/2] and Wave1 [E/2:E] with balanced token load so both
+            # waves in the 2-wave RDMA MoE pipeline have ~equal compute/comm.
+            half = phy_experts_per_gpu // 2
+            pphy_w = np.take_along_axis(tokens_per_phy, pphy2phy, axis=1).reshape(
+                -1, phy_experts_per_gpu
+            )
+            wave_idx, wave_slot = cls.balanced_packing(pphy_w, 2)
+            # Invert local permutation [old_slot -> new_wave_slot] to gather pphy2phy
+            local_dest = wave_idx * half + wave_slot
+            local_inv = inverse(local_dest)
+            pphy2phy = np.take_along_axis(
+                pphy2phy.reshape(-1, phy_experts_per_gpu), local_inv, axis=1
+            ).reshape(pphy2phy.shape)
 
         # Reorder node-local logical indices into the post-packing physical order.
         pphy2mlog = np.take_along_axis(phy2mlog, pphy2phy, axis=1)
@@ -302,7 +319,10 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         # Only apply when the number of GPUs and slots per GPU remain unchanged.
         # Helps to avoid unnecessary weight copying when experts move
         # within the same GPU.
-        if old_phy2log_np is not None:
+        if (
+            old_phy2log_np is not None
+            and not envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE
+        ):
             phy2log_np = self.preserve_intragpu_slots(
                 phy2log_np, num_ranks, old_phy2log_np
             )
