@@ -539,7 +539,7 @@ def dp_cost_curve_worker(rank: int, world_size: int, store: str) -> None:
     assert all(c == gathered[0] for c in gathered), gathered
     # Per point, the slowest rank's median replay.
     _, slowest_timings, _ = profiling_manager(cost_scale=1.0 + (world_size - 1) / 10)
-    verify = {}
+    verify: dict[int, list[float]] = {}
     for t in slowest_timings:
         if t.uniform_token_count is None:
             verify.setdefault(t.num_target_tokens, []).append(t.forward_ms)
