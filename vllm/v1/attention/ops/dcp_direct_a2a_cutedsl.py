@@ -38,8 +38,10 @@ _LSE_KINDS = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 _HEAD_DIM = 512
 _PUSH_THREADS = 128
 _COMBINE_WARPS = 4
-# CUDART_L2E_F, so base-e LSEs scale exactly as in the CUDA op.
-_LOG2_E = float(torch.tensor(1.4426950408889634, dtype=torch.float32))
+# CUDART_L2E_F, so base-e LSEs scale exactly as in the CUDA op. Built on the
+# CPU: the first import can run inside model construction under the meta
+# default device (ipc_cache loading), where float() of a tensor raises.
+_LOG2_E = float(torch.tensor(1.4426950408889634, dtype=torch.float32, device="cpu"))
 
 
 @dataclass(frozen=True)
