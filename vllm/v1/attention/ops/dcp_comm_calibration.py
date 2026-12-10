@@ -260,21 +260,6 @@ def calibrate_dcp_combine_policy(
     if not probe_tokens:
         return policy
 
-    ensure_rocm_mb = getattr(manager, "ensure_rocm_mailbox_workspaces", None)
-    if callable(ensure_rocm_mb):
-        ensure_rocm_mb()
-    from vllm.v1.attention.ops.rocm_dcp_mailbox import (
-        lookup_rocm_dcp_mailbox_workspace,
-    )
-
-    h_local = policy.total_heads // world_size
-    rocm_mb_dim_l = lookup_rocm_dcp_mailbox_workspace(group, h_local, policy.head_dim_l)
-    rocm_mb_dim_v = (
-        lookup_rocm_dcp_mailbox_workspace(group, h_local, policy.v_head_dim)
-        if policy.v_head_dim
-        else None
-    )
-
     rs_caps, ag_caps, fi_ws = _fi_pcie_ipc_caps(group)
     env_sig = build_env_signature(
         manager.device, world_size, getattr(group, "cpu_group", None), fi_ws
@@ -296,18 +281,6 @@ def calibrate_dcp_combine_policy(
         "query_dtype": str(policy.query_dtype),
         "fi_pcie_ipc_rs_caps": sorted(rs_caps.items()),
         "fi_pcie_ipc_ag_caps": sorted(ag_caps.items()),
-        **(
-            {
-                "rocm_dcp_mailbox_l": int(rocm_mb_dim_l.max_tokens)
-                if rocm_mb_dim_l is not None
-                else 0,
-                "rocm_dcp_mailbox_v": int(rocm_mb_dim_v.max_tokens)
-                if rocm_mb_dim_v is not None
-                else 0,
-            }
-            if rocm_mb_dim_l is not None or rocm_mb_dim_v is not None
-            else {}
-        ),
         "probe_tokens": list(probe_tokens),
     }
     entry_id = make_cache_entry_id("dcp_combine", key_fields)
