@@ -23,8 +23,8 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.modelopt import KMxfp8Static
-from vllm.models.deepseek_v41.amd import engram as rocm_engram_ops
-from vllm.models.deepseek_v41.amd.engram import RocmEngram
+from vllm.models.deepseek_v41.amd import sharded_engram as rocm_engram_ops
+from vllm.models.deepseek_v41.amd.sharded_engram import RocmEngram
 from vllm.models.deepseek_v41.common import engram as engram_ops
 from vllm.models.deepseek_v41.common.engram import ROW_PARALLEL_WKV_MAX_ROWS, Engram
 from vllm.models.deepseek_v41.nvidia.specialized_decode.engram.prefetch import (
