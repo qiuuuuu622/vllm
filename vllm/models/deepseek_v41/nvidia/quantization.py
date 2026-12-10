@@ -120,6 +120,27 @@ def mxfp8_linear_as_bf16() -> bool:
 GEMV_MAX_ROWS = 24
 
 
+def pack_for_gemv(
+    weight: torch.Tensor, scales: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The GEMV kernel's copy of an MXFP8 weight `[N, K]` with row-expanded
+    UE8M0 scales `[N, K / 32]`, or None for a weight it cannot take: a
+    shape that is not whole 32 x 32 blocks, scales that differ within a block's
+    rows, or a scale above `2^7`."""
+    from .specialized_decode.ampere.gemv import GROUP, MAX_SCALE_CODE, pack_weight
+
+    n, k = weight.shape
+    if weight.element_size() != 1 or n % GROUP or k % GROUP:
+        return None
+    codes = scales[:n, : k // GROUP].contiguous().view(torch.uint8)
+    blocks = codes.view(n // GROUP, GROUP, k // GROUP)
+    if not torch.equal(blocks, blocks[:, :1].expand_as(blocks)):
+        return None
+    if int(codes.max()) > MAX_SCALE_CODE:
+        return None
+    return pack_weight(weight, codes)
+
+
 @functools.cache
 def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     """`ModelOptLinearMethod` with the MXFP8 weights dequantized to BF16 at
