@@ -138,11 +138,11 @@ budget flows between lanes so each step stays work-conserving.
 
 ### GLM-5.3-Flash Kpool Indexer
 
-GLM-5.3-Flash's compressed sparse attention indexer supports chunked prefill
-boundaries within a pool. The indexer combines tokens from the current chunk
-with that request's cached tail before updating the tail for the next step.
-No extra option is required, and `max_num_batched_tokens` does not need to be
-a multiple of the indexer's pool size. This also applies when decode requests
+On CUDA, GLM-5.3-Flash's compressed sparse attention indexer supports chunked
+prefill boundaries within a pool. The indexer combines tokens from the current
+chunk with that request's cached tail before updating the tail for the next
+step. No extra option is required, and `max_num_batched_tokens` does not need to
+be a multiple of the indexer's pool size. This also applies when decode requests
 leave a prefill budget that is not pool-aligned.
 
 The preceding pool members must already be present in the request's tail

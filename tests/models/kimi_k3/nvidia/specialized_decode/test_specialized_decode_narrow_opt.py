@@ -460,9 +460,12 @@ def test_warp_tactic_b300_pdl_headroom_and_narrow_1wave(sms: int, m: int):
         warp_splitk,
     )
 
+    # B300 / GB300 SMs hold 228 KB of shared memory (227 KB per CTA + 1 KB).
+    smem = warp_splitk._SM_SMEM_BYTES
+
     # 1. Narrow projections with N // 16 <= sms (e.g. drafter 1280x7168) pick
     #    output_tile=16 so active SMs double (40 -> 80) while staying 1-wave.
-    t_narrow = decode.warp_tactic(m, 1280, 7168, sms)
+    t_narrow = decode.warp_tactic(m, 1280, 7168, sms, smem)
     assert t_narrow.output_tile == 16
     assert (1280 // t_narrow.output_tile) <= sms
     warp_splitk.check_tactic(t_narrow, 1280, 7168)
@@ -470,7 +473,7 @@ def test_warp_tactic_b300_pdl_headroom_and_narrow_1wave(sms: int, m: int):
     # 2. DSA packed projection (3808x7168) is single-CTA-per-SM (119 CTAs on 148
     #    SMs): must reserve _PDL_PREDECESSOR_SMEM so ClusterAttnRes (~3 KB) can
     #    co-reside without blocking tail CTAs at M=5/10/16.
-    t_dsa = decode.warp_tactic(m, 3808, 7168, sms)
+    t_dsa = decode.warp_tactic(m, 3808, 7168, sms, smem)
     assert t_dsa.output_tile == 32
     dsa_need = warp_splitk._smem_bytes(t_dsa) + warp_splitk._CTA_RESERVED_SMEM
     assert dsa_need <= warp_splitk._SM_SMEM_BYTES - decode._PDL_PREDECESSOR_SMEM
@@ -479,7 +482,7 @@ def test_warp_tactic_b300_pdl_headroom_and_narrow_1wave(sms: int, m: int):
 
     # 3. KDA input projection (6288x7168): 6288 % 32 != 0 -> output_tile=16,
     #    resident=3, retains full 6/4-stage SMEM ring depth.
-    t_kda = decode.warp_tactic(m, 6288, 7168, sms)
+    t_kda = decode.warp_tactic(m, 6288, 7168, sms, smem)
     assert t_kda.output_tile == 16
     assert t_kda.stages == (6 if m <= 8 else 4)
     kda_ctas = 6288 // t_kda.output_tile

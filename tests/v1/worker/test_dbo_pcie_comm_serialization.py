@@ -497,6 +497,55 @@ def test_should_serialize_dbo_comm_topology_matrix(
     assert actual is expected
 
 
+@pytest.mark.parametrize(
+    ("same_node", "failing"),
+    [
+        (True, "in_the_same_node_as"),
+        (True, "visible_device_id_to_physical_device_id"),
+        (True, "all_gather_object"),
+        (True, "is_fully_connected"),
+        (False, "has_cross_node_nvlink"),
+    ],
+)
+def test_should_serialize_dbo_comm_propagates_a_failing_rank(
+    monkeypatch: pytest.MonkeyPatch, same_node: bool, failing: str
+) -> None:
+    """A rank whose topology probe fails raises instead of answering on its
+    own: skipping the rest of the probe would leave its peers blocked in the
+    collectives it skipped, and they would bind other streams."""
+    world_size = 4
+    tp_group = SimpleNamespace(
+        world_size=world_size,
+        cpu_group=object(),
+        device_communicator=SimpleNamespace(pcie=SimpleNamespace(enabled=False)),
+    )
+
+    def all_gather_object(out_list, obj, group=None):
+        out_list[:] = range(len(out_list))
+
+    probes = {
+        (current_platform, "is_cuda"): lambda: True,
+        (current_platform, "visible_device_id_to_physical_device_id"): lambda d: d,
+        (current_platform, "is_fully_connected"): lambda ids: True,
+        (gpu_ubatch_utils, "in_the_same_node_as"): (
+            lambda cpu_group, source_rank=0: [same_node] * world_size
+        ),
+        (gpu_ubatch_utils, "has_cross_node_nvlink"): lambda cpu_group: True,
+        (torch.distributed, "all_gather_object"): all_gather_object,
+    }
+    error = RuntimeError(f"{failing} failed on this rank")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    for (owner, name), probe in probes.items():
+        monkeypatch.setattr(owner, name, fail if name == failing else probe)
+
+    with pytest.raises(RuntimeError) as raised:
+        gpu_ubatch_utils._should_serialize_dbo_comm(tp_group, torch.device("cuda:1"))
+    assert raised.value is error
+
+
 @pytest.mark.parametrize("tp_has_ring", [True, False])
 def test_tpc_group_shares_tp_pcie_dma_ring_without_duplicate(
     monkeypatch: pytest.MonkeyPatch, tp_has_ring: bool

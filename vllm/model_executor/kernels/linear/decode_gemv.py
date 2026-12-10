@@ -15,7 +15,7 @@ the activation (`apply_gated_silu`).
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -24,11 +24,14 @@ import torch
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
+from .cute_dsl._fp8_gemv_layout import GemvConfig, default_config
+from .tactic_pins import Pin, pinned
+
 if TYPE_CHECKING:
     from .cute_dsl.fp8_gemv import GatedSilu, InverseRope
 
-# A work split `(warps_n, warps_k, groups)`, None for `default_config`.
-Split = tuple[int, int, int] | None
+# A work split, None for `default_config`.
+Split = GemvConfig | None
 # The layer's own kernel: `(layer, x [M, K], bias) -> [M, N]`, without bias.
 Fallback = Callable[[torch.nn.Module, torch.Tensor, None], torch.Tensor]
 
@@ -37,36 +40,53 @@ Fallback = Callable[[torch.nn.Module, torch.Tensor, None], torch.Tensor]
 class DecodeGemvPolicy:
     """Which steps of which weights run on the GEMV.
 
-    `splits` maps a weight shape `(N, K)` to `(most rows, split)` bounds in
-    increasing rows; rows past a shape's last bound stay on the layer's own
-    kernel. `gated_splits` holds the bounds of paired copies, whose splits
-    have a multiple of 4 in `warps_n`.
+    Steps of at most `max_rows` rows of a weight of at most
+    `max_weight_bytes` take the GEMV, at the split `default_config` picks.
+    `pins` maps `(N, K, gated)` to splits held over that choice
+    (`tactic_pins`); gated keys are the paired copies.
     """
 
     max_rows: int
     max_weight_bytes: int | None = None
-    splits: dict[tuple[int, int], tuple[tuple[int, Split], ...]] = field(
+    pins: Mapping[tuple[int, int, bool], tuple[Pin[GemvConfig], ...]] = field(
         default_factory=dict
     )
-    gated_splits: dict[tuple[int, int], tuple[tuple[int, Split], ...]] = field(
-        default_factory=dict
-    )
+
+    def split(
+        self, n: int, k: int, rows: int, gated: bool, model: Callable[[], GemvConfig]
+    ) -> tuple[bool, Split]:
+        """Whether a step of `rows` rows of an `n x k` weight takes the GEMV,
+        and its pinned split; `model()` is the split `default_config` picks."""
+        if not 0 < rows <= self.max_rows:
+            return False, None
+        key = (n, k, gated)
+        return True, pinned("decode GEMV", key, rows, self.pins.get(key, ()), model)
 
 
 # RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us
 # at 6 rows and 8.6 -> 5.3 us at 24, a 576 x 5120 weight 5.2 -> 3.1 us at 6.
 # Larger weights keep b12x alone: it streams them near full bandwidth (a
-# 157 MB weight at 1.4 TB/s). The splits beat `default_config` on SM12x. From
-# DRAM, b12x edges out the GEMV on 1792 x 5120 at 24 rows (10.9 vs 11.6 us),
-# but DeepSeek-V4.1 decode prefetches the GEMV copy into L2 for every step up
-# to `max_rows`, where the GEMV wins (C4 decode step 13.84 -> 13.67 ms).
+# 157 MB weight at 1.4 TB/s). The pinned splits beat `default_config` on
+# SM12x. From DRAM, b12x edges out the GEMV on 1792 x 5120 at 24 rows (10.9 vs
+# 11.6 us), but DeepSeek-V4.1 decode prefetches the GEMV copy into L2 for
+# every step up to `max_rows`, where the GEMV wins (C4 decode step 13.84 ->
+# 13.67 ms).
 SM12X_DECODE_GEMV = DecodeGemvPolicy(
     max_rows=24,
     max_weight_bytes=32 << 20,
-    splits={
-        (1792, 5120): ((6, (2, 4, 8)), (12, (4, 4, 8)), (24, None)),
-        (576, 5120): ((6, (2, 2, 10)), (12, (2, 4, 4)), (24, None)),
-        (1024, 4096): ((6, (2, 8, 4)), (12, (2, 4, 8)), (24, None)),
+    pins={
+        (1792, 5120, False): (
+            Pin(1, 6, GemvConfig(2, 4, 8)),
+            Pin(7, 12, GemvConfig(4, 4, 8)),
+        ),
+        (576, 5120, False): (
+            Pin(1, 6, GemvConfig(2, 2, 10)),
+            Pin(7, 12, GemvConfig(2, 4, 4)),
+        ),
+        (1024, 4096, False): (
+            Pin(1, 6, GemvConfig(2, 8, 4)),
+            Pin(7, 12, GemvConfig(2, 4, 8)),
+        ),
     },
 )
 
@@ -124,31 +144,29 @@ class _DecodeGemv:
 
     def rows_split(self, rows: int, k: int, gated: bool = False) -> tuple[bool, Split]:
         """Whether the GEMV takes a step of `rows` rows of `k` columns, and its
-        split."""
-        if not 0 < rows <= self.policy.max_rows:
-            return False, None
-        splits = self.policy.gated_splits if gated else self.policy.splits
-        bounds = splits.get((self.out_features, k))
-        if bounds is None:
-            return True, None
-        for max_rows, split in bounds:
-            if rows <= max_rows:
-                return True, split
-        return False, None
+        pinned split."""
+        n = self.out_features
+        block_scales = self.scales.dtype == torch.float32
+        return self.policy.split(
+            n,
+            k,
+            rows,
+            gated,
+            lambda: default_config(n, k, rows, self.blocks.device, block_scales, gated),
+        )
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
+        from .cute_dsl.fp8_gemv import fp8_gemv
 
         gemv_x = x[:, : self.in_features] if x.shape[-1] > self.in_features else x
         takes, split = self.split(gemv_x)
         if takes and not self.pairs:
             self.forms.add((None, False))
-            config = None if split is None else GemvConfig(*split)
             return fp8_gemv(
                 gemv_x,
                 self.blocks,
                 self.scales,
-                config=config,
+                config=split,
                 counters=self.counters,
                 pdl=True,
             )
@@ -171,7 +189,7 @@ class _DecodeGemv:
         the GEMV for steps it takes, otherwise `fused_fallback(layer)` when
         provided and supported, falling back to the layer's own kernel on
         `rotate()`, the rotated `x [M, K]`."""
-        from .cute_dsl.fp8_gemv import GemvConfig, InverseRope, fp8_gemv
+        from .cute_dsl.fp8_gemv import InverseRope, fp8_gemv
 
         rows, heads, head_dim = o.shape
         x = o.as_strided((rows, heads * head_dim), (o.stride(0), 1))
@@ -190,7 +208,7 @@ class _DecodeGemv:
                 x,
                 self.blocks,
                 self.scales,
-                config=None if split is None else GemvConfig(*split),
+                config=split,
                 counters=self.counters,
                 pdl=True,
                 rope=rope,
@@ -211,7 +229,7 @@ class _DecodeGemv:
         kernel (optionally zero-padded to `padded_width`)."""
         from vllm.model_executor.layers.activation import silu_and_mul_with_clamp
 
-        from .cute_dsl.fp8_gemv import GemvConfig, fp8_gemv
+        from .cute_dsl.fp8_gemv import fp8_gemv
 
         takes, split = self.split(x, gated=True)
         if takes and self.pairs:
@@ -220,7 +238,7 @@ class _DecodeGemv:
                 x,
                 self.blocks,
                 self.scales,
-                config=None if split is None else GemvConfig(*split),
+                config=split,
                 counters=self.counters,
                 pdl=True,
                 gated=act,
@@ -441,7 +459,6 @@ def warm_decode_gemv_rows() -> int:
     if not current_platform.is_cuda():
         return 0
     from .cute_dsl import fp8_gemv
-    from .cute_dsl.fp8_gemv import GemvConfig
 
     before = fp8_gemv.compiled_kernels()
     for ref in _GEMVS:
@@ -459,7 +476,7 @@ def warm_decode_gemv_rows() -> int:
                         k,
                         rows,
                         gemv.blocks.device,
-                        None if split is None else GemvConfig(*split),
+                        split,
                         block_scales,
                         pdl=True,
                         rope=rope,

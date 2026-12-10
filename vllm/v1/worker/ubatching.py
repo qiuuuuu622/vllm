@@ -56,6 +56,7 @@ class UBatchContext:
         schedule: str | None = "default",
         token_offset: int = 0,
         serialize_comm: bool = False,
+        green_ctx_active: bool = False,
     ):
         self.id = id
         self.comm_stream = comm_stream
@@ -72,12 +73,15 @@ class UBatchContext:
         self.schedule = schedule
         self.token_offset = token_offset
         self.serialize_comm = serialize_comm
+        self.green_ctx_active = green_ctx_active
         self.recv_hook = None
         # `dbo_handoff_slot` state: None outside a slot, else whether the
         # slot's hand-off was taken.
         self.handoff_taken: bool | None = None
         # Times this microbatch has yielded to its peer (`dbo_yield_count`).
         self.num_yields = 0
+        # Whether this microbatch has queued work onto `comm_stream`.
+        self.comm_stream_used = False
 
     def __enter__(self):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
@@ -140,6 +144,7 @@ class UBatchContext:
         self._restore_context()
 
     def switch_to_comm(self):
+        self.comm_stream_used = True
         self.update_stream(self.comm_stream)
 
     def switch_to_compute(self):
@@ -149,6 +154,7 @@ class UBatchContext:
         """With `schedule`, a no-op unless that schedule is running."""
         if schedule is not None and schedule != self.schedule:
             return
+        self.comm_stream_used = True
         self._signal_compute_done()
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
@@ -170,6 +176,7 @@ class UBatchContext:
 
     def yield_and_switch_from_compute_to_comm(self):
         assert current_stream() == self.compute_stream
+        self.comm_stream_used = True
         self._signal_compute_done()
         self._cpu_yield()
         assert self.current_stream == self.compute_stream
@@ -268,10 +275,15 @@ def _current_ubatch_context() -> UBatchContext:
 
 def dbo_wait_comm_stream() -> None:
     """Make the calling microbatch's compute stream wait for every collective
-    queued on the comm stream so far, its peer's included; no-op without DBO.
-    Collectives captured in a CUDA graph then never run beside a peer's."""
+    queued on the comm stream so far, its peer's included; no-op without DBO
+    or when no microbatch has used the comm stream (e.g. NIC-driven RDMA)."""
     ctx = _current_ubatch_context_or_none()
     if ctx is None:
+        return
+    if not any(
+        c is not None and getattr(c, "comm_stream_used", True)
+        for c in _CURRENT_CONTEXTS
+    ):
         return
     ctx.compute_stream.wait_stream(ctx.comm_stream)
 
@@ -325,6 +337,7 @@ def dbo_serialize_on_comm_stream(
         and caller_stream == ctx.compute_stream
     ):
         return dbo_comm_handoff(collective, *args, schedule=schedule, **kwargs)
+    ctx.comm_stream_used = True
     ctx.gpu_inline_comm_in_event.record(caller_stream)
     ctx.comm_stream.wait_event(ctx.gpu_inline_comm_in_event)
     torch.cuda.set_stream(ctx.comm_stream)
@@ -427,6 +440,7 @@ def make_ubatch_contexts(
     schedule: str | None = "default",
     token_offsets: list[int] | None = None,
     serialize_comm: bool = False,
+    green_ctx_active: bool = False,
 ) -> list[UBatchContext]:
     global _NUM_UBATCHES, _CURRENT_CONTEXTS, _SCHEDULE
     assert num_micro_batches > 1, "num_micro_batches must be greater than 1"
@@ -459,6 +473,7 @@ def make_ubatch_contexts(
             schedule=schedule,
             token_offset=token_offsets[i] if token_offsets else 0,
             serialize_comm=serialize_comm,
+            green_ctx_active=green_ctx_active,
         )
         ctxs.append(ctx)
 
@@ -469,3 +484,40 @@ def dbo_comm_stream_priority() -> int:
     """Above compute: comm kernels then take SMs as compute CTAs retire, and on
     ROCm comm and compute stay off one serializing hardware queue."""
     return -1
+
+
+def dbo_has_comm_stream() -> bool:
+    """Whether the active DBO microbatch owns a distinct comm CUDA stream."""
+    ctx = _current_ubatch_context_or_none()
+    return (
+        ctx is not None
+        and ctx.comm_stream is not None
+        and ctx.comm_stream != ctx.compute_stream
+    )
+
+
+def dbo_green_ctx_active() -> bool:
+    """Whether the calling microbatch is actively executing on a hardware-
+    partitioned Green Context ``(comm_stream, compute_stream)`` pair."""
+    ctx = _current_ubatch_context_or_none()
+    return ctx is not None and ctx.green_ctx_active
+
+
+def dbo_green_ctx_streams(
+    device: torch.device | int | None = None,
+) -> tuple[torch.cuda.Stream, torch.cuda.Stream] | None:
+    """Return hardware-partitioned ``(comm_stream, compute_stream)`` if active.
+
+    Exposes the cached CUDA Green Context stream pair created for DBO so
+    single-batch overlapped pipelines (e.g. 2-wave expert-partitioned decode)
+    can reuse the same SM partition without duplicating contexts. Returns
+    ``None`` inside a DBO step whose execution window intentionally stays on
+    full-SM streams (e.g. non-overlapping CUDA graph capture).
+    """
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None and not ctx.green_ctx_active:
+        return None
+    from vllm.utils.cuda_green_ctx import get_comm_compute_green_ctx
+
+    green_ctx = get_comm_compute_green_ctx(device)
+    return green_ctx.stream_pair if green_ctx is not None else None

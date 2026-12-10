@@ -254,11 +254,19 @@ class EngineCore:
         )
         # A connector that settles async KV load steps under async scheduling
         # without PP (P/D decode or SimpleCPUOffload) settles a step that
-        # starts KV loads before scheduling the next one.
+        # starts KV loads before scheduling the next one. Under DP > 1 lockstep,
+        # early per-rank settling drains the cluster's async pipeline whenever
+        # any rank starts a load, stalling all peer GPUs; disable by default
+        # unless VLLM_DP_SETTLE_KV_LOAD_STEPS=1 is explicitly requested.
         kv_transfer_config = vllm_config.kv_transfer_config
+        dp_allows_kv_load_settle = (
+            getattr(parallel_config, "data_parallel_size", 1) == 1
+            or envs.VLLM_DP_SETTLE_KV_LOAD_STEPS
+        )
         self._settles_kv_load_steps = (
             self.batch_queue_size > 1
             and parallel_config.pipeline_parallel_size == 1
+            and dp_allows_kv_load_settle
             and kv_transfer_config is not None
             and kv_connector is not None
             and kv_connector.settles_kv_load_steps
@@ -298,6 +306,15 @@ class EngineCore:
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
+        is_dsv41_boundary_decode = (
+            getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+            and getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is not True
+        )
+        self._boundary_replay_coalesce_steps = (
+            max(1, envs.VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS)
+            if is_dsv41_boundary_decode
+            else 1
+        )
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
 
@@ -732,9 +749,12 @@ class EngineCore:
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
-        if envs.VLLM_PREFILL_INTERVAL_CHUNKED_ONLY:
-            return False
-        interval = self.prefill_schedule_interval
+        coalesce = getattr(self, "_boundary_replay_coalesce_steps", 1)
+        interval = (
+            self.prefill_schedule_interval
+            if self.prefill_schedule_interval > 1
+            else coalesce
+        )
         return interval > 1 and self.num_executed_steps % interval != 0
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
@@ -1490,6 +1510,10 @@ class EngineCoreProc(EngineCore):
             self.tensor_ipc_receiver = TensorIpcReceiver(tensor_queue)
             logger.info("Using tensor IPC queue for multimodal tensor sharing")
 
+        # Rank-0 coordination TCPStore retained when adopted by the frontend
+        # (e.g. vllm-rs) so DP group ports are exchanged at bind time.
+        self._coord_store: object | None = None
+
         with self._perform_handshakes(
             handshake_address,
             identity,
@@ -1655,6 +1679,36 @@ class EngineCoreProc(EngineCore):
         # Update config which may have changed from the handshake
         vllm_config.__post_init__()
 
+    @staticmethod
+    def _maybe_create_rank0_coord_store(
+        parallel_config: ParallelConfig | None,
+    ) -> object | None:
+        """Bind a port-0 coordination TCPStore on DP rank 0 before HELLO.
+
+        Allows frontends without an embedded PyTorch TCPStore (such as
+        ``vllm-rs``) to broadcast rank 0's live store port to all DP ranks
+        during handshake so group ports are picked at bind time with zero
+        TOCTOU window.
+        """
+        if (
+            parallel_config is None
+            or parallel_config.data_parallel_size <= 1
+            or parallel_config.data_parallel_rank != 0
+            or parallel_config._coord_store_port
+            or parallel_config.enable_elastic_ep
+            or parallel_config.distributed_executor_backend == "external_launcher"
+        ):
+            return None
+        from vllm.distributed.utils import create_tcp_store
+
+        return create_tcp_store(
+            parallel_config.data_parallel_master_ip,
+            0,
+            is_master=True,
+            world_size=-1,
+            wait_for_workers=False,
+        )
+
     @contextmanager
     def _perform_handshake(
         self,
@@ -1674,10 +1728,36 @@ class EngineCoreProc(EngineCore):
             linger=5000,
             bind=False,
         ) as handshake_socket:
-            # Register engine with front-end.
-            addresses = self.startup_handshake(
-                handshake_socket, local_client, headless, parallel_config_to_update
+            rank0_coord_store = self._maybe_create_rank0_coord_store(
+                parallel_config_to_update
             )
+            coord_store_port = (
+                int(getattr(rank0_coord_store, "port", 0))
+                if rank0_coord_store is not None
+                else None
+            )
+            # Register engine with front-end.
+            if coord_store_port:
+                addresses = self.startup_handshake(
+                    handshake_socket,
+                    local_client,
+                    headless,
+                    parallel_config_to_update,
+                    coord_store_port=coord_store_port,
+                )
+            else:
+                addresses = self.startup_handshake(
+                    handshake_socket, local_client, headless, parallel_config_to_update
+                )
+            if rank0_coord_store is not None:
+                if (
+                    parallel_config_to_update is not None
+                    and parallel_config_to_update._coord_store_port == coord_store_port
+                ):
+                    self._coord_store = rank0_coord_store
+                else:
+                    # Frontend supplied its own store or did not adopt ours.
+                    rank0_coord_store = None
             yield addresses
 
             # Send ready message.
@@ -1710,17 +1790,17 @@ class EngineCoreProc(EngineCore):
         local_client: bool,
         headless: bool,
         parallel_config: ParallelConfig | None = None,
+        coord_store_port: int | None = None,
     ) -> EngineZmqAddresses:
         # Send registration message.
-        handshake_socket.send(
-            msgspec.msgpack.encode(
-                {
-                    "status": "HELLO",
-                    "local": local_client,
-                    "headless": headless,
-                }
-            )
-        )
+        hello_msg: dict[str, Any] = {
+            "status": "HELLO",
+            "local": local_client,
+            "headless": headless,
+        }
+        if coord_store_port:
+            hello_msg["coord_store_port"] = coord_store_port
+        handshake_socket.send(msgspec.msgpack.encode(hello_msg))
 
         # Receive initialization message.
         logger.debug("Waiting for init message from front-end.")
@@ -1758,6 +1838,13 @@ class EngineCoreProc(EngineCore):
         if parallel_config is not None:
             for key, value in init_message.parallel_config.items():
                 setattr(parallel_config, key, value)
+            if (
+                "VLLM_DP_MASTER_PORT" in os.environ
+                and envs.VLLM_DP_MASTER_PORT > 0
+                and not parallel_config._coord_store_port
+            ):
+                parallel_config.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
+                parallel_config._data_parallel_master_port_list = []
             if num_redundant_experts is not None:
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts
@@ -2853,6 +2940,7 @@ class DPEngineCoreProc(EngineCoreProc):
         super().shutdown()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+        self._coord_store = None
 
     def _pause_complete(self) -> bool:
         """Two-phase DP-aware pause.
@@ -2968,13 +3056,17 @@ class DPEngineCoreProc(EngineCoreProc):
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _should_throttle_prefills(self) -> bool:
-        # Throttle new prefills to cadence-aligned steps for DP balancing.
-        # step_counter is identical across DP ranks. On a fresh wave the
-        # counter is 0, so prefills are admitted immediately after idle.
-        return (
-            self.prefill_schedule_interval > 1
-            and self.step_counter % self.prefill_schedule_interval != 0
+        # Throttle new prefills (and coalesced DSv4.1 boundary replays) to
+        # cadence-aligned steps for DP balancing. step_counter is identical
+        # across DP ranks. On a fresh wave the counter is 0, so prefills are
+        # admitted immediately after idle.
+        coalesce = getattr(self, "_boundary_replay_coalesce_steps", 1)
+        interval = (
+            self.prefill_schedule_interval
+            if self.prefill_schedule_interval > 1
+            else coalesce
         )
+        return interval > 1 and self.step_counter % interval != 0
 
     @fault_tolerant_wrapper
     def run_busy_loop(self):

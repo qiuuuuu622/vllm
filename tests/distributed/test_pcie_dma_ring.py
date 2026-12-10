@@ -2020,3 +2020,113 @@ def test_ring_calibration_reprobes_isolated_outlier_and_keys_sharded_topology(
     )
     raw_after = json.loads(cache.read_text(encoding="utf-8"))
     assert len(raw_after) == 4
+
+
+def test_dma_alignment_and_dtype_guards_reject_unaligned_and_complex_tensors():
+    ws = 4
+    ring, dma_calls = _fake_dma_ring(ws, sharded_min_bytes=4096)
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+
+    # 2-, 4-, and 8-byte storage offsets pass old `% 2` checks but violate the
+    # 16-byte DMA alignment requirement; complex dtypes are rejected outright.
+    u8_base = torch.zeros(4096 + 16, dtype=torch.uint8)
+    fp8_base = torch.zeros(4096 + 16, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    e8m0_base = torch.zeros(4096 + 16, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    bf16_base = torch.zeros(2048 + 8, dtype=torch.bfloat16)
+    bad_inputs = [
+        u8_base[2 : 2 + 4096].view(32, 128),
+        u8_base[8 : 8 + 4096].view(32, 128),
+        fp8_base[4 : 4 + 4096].view(32, 128),
+        e8m0_base[2 : 2 + 4096].view(32, 128),
+        bf16_base[1 : 1 + 2048].view(32, 64),  # 2-byte offset
+        torch.zeros((32, 32), dtype=torch.complex64),
+    ]
+    for bad in bad_inputs:
+        assert not comm.pcie.can_dma_gather(bad, TransportContext.SM_FREE)
+        assert comm.pcie.dma_gather(bad, TransportContext.SM_FREE) is None
+    assert len(dma_calls) == 0
+
+    # Unaligned output buffer skips DMA gather cleanly and falls back to PyNccl.
+    aligned_in = torch.randint(0, 255, (32, 128), dtype=torch.uint8)
+    unaligned_out = torch.zeros(4096 * ws + 16, dtype=torch.uint8)[
+        4 : 4 + 4096 * ws
+    ].view(32 * ws, 128)
+    assert (
+        comm.pcie.dma_gather(aligned_in, TransportContext.SM_FREE, out=unaligned_out)
+        is None
+    )
+    assert len(dma_calls) == 0
+
+    # reduce_scatter rejects dim-0 not divisible by world_size and unaligned inputs.
+    rs_bad_shape = torch.zeros((33, 128), dtype=torch.bfloat16)
+    rs_unaligned = torch.zeros(4096 + 8, dtype=torch.bfloat16)[2 : 2 + 4096].view(
+        64, 64
+    )
+    assert comm.pcie.dma_scatter(rs_bad_shape, TransportContext.SM_FREE) is None
+    assert comm.pcie.dma_scatter(rs_unaligned, TransportContext.SM_FREE) is None
+    assert not ring.should_use(rs_unaligned)
+    assert not ring.supports_sharded(rs_unaligned, rs_unaligned.numel(), min_bytes=1)
+
+
+def test_dma_ring_sharded_retries_native_on_retargeted_replay_invalid_value(caplog):
+    ring, _ = _fake_dma_ring(4, sharded_min_bytes=4096)
+    ring.plan = object()
+    ring._disable_sharded_eager_replay = False
+    recorded_kwargs: list[dict[str, Any]] = []
+
+    def flaky_op(inp: torch.Tensor, *, plan: Any, out: torch.Tensor, **kw: Any):
+        recorded_kwargs.append(dict(kw))
+        if kw.get("use_eager_replay", True):
+            raise RuntimeError(
+                "CUDA error: cudaErrorInvalidValue in "
+                "cudaGraphExecMemcpyNodeSetParams1D"
+            )
+        out.fill_(7.0)
+        return out
+
+    ring.runtime = SimpleNamespace(all_gather=flaky_op, reduce_scatter=flaky_op)
+    inp = torch.ones((32, 64), dtype=torch.bfloat16)
+    out = torch.empty((128, 64), dtype=torch.bfloat16)
+
+    with caplog.at_level("WARNING"):
+        res = PcieDmaRing.all_gather(ring, inp, out=out)
+
+    assert res is out
+    assert torch.all(out == 7.0)
+    assert ring._disable_sharded_eager_replay is True
+    assert recorded_kwargs == [{}, {"use_eager_replay": False}]
+
+    # Subsequent calls skip eager replay directly without hitting the error again.
+    out.zero_()
+    PcieDmaRing.all_gather(ring, inp, out=out)
+    assert recorded_kwargs[-1] == {"use_eager_replay": False}
+    assert torch.all(out == 7.0)
+
+
+def test_router_falls_back_to_pynccl_on_dma_runtime_error():
+    ws = 4
+    ring, _ = _fake_dma_ring(ws, sharded_min_bytes=4096, all_reduce_min_bytes=4096)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> torch.Tensor:
+        raise RuntimeError(
+            "cudaErrorInvalidValue in cudaGraphExecMemcpyNodeSetParams1D"
+        )
+
+    ring.all_gather = _boom  # type: ignore[method-assign]
+    ring.reduce_scatter = _boom  # type: ignore[method-assign]
+    ring.all_reduce = _boom  # type: ignore[method-assign]
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+
+    # all_gatherv falls back to PyNccl cleanly when DMA raises RuntimeError.
+    inp_u8 = torch.randint(0, 255, (32, 128), dtype=torch.uint8)
+    out_u8 = comm.all_gatherv(inp_u8, dim=0, sizes=[32] * ws)
+    assert _as_mock(comm.pynccl_comm).all_gather.call_count == 1
+    _assert_gathered_bytes(out_u8, inp_u8, ws)
+
+    # dma_scatter and all_reduce return None (signaling PyNccl fallback).
+    inp_bf16 = torch.ones((64, 64), dtype=torch.bfloat16)
+    assert comm.pcie.dma_scatter(inp_bf16, TransportContext.SM_FREE) is None
+    assert (
+        comm.pcie.all_reduce(inp_bf16, TransportContext.SM_FREE, allow_quantized=True)
+        is None
+    )

@@ -310,3 +310,85 @@ def test_zmq_socket_ctx_propagates_keyboard_interrupt():
         raise KeyboardInterrupt("terminated")
 
     assert sock.closed
+
+
+def test_linux_sysctl_port_range_parsing(tmp_path):
+    port_range_file = tmp_path / "ip_local_port_range"
+    port_range_file.write_text("32768\t60999\n", encoding="utf-8")
+    reserved_file = tmp_path / "ip_local_reserved_ports"
+    reserved_file.write_text("30000-40000, 45000, 50000-50005\n", encoding="utf-8")
+
+    assert network_utils._read_linux_ephemeral_port_range(str(port_range_file)) == (
+        32768,
+        60999,
+    )
+    assert network_utils._read_linux_reserved_ports(str(reserved_file)) == (
+        range(30000, 40001),
+        range(45000, 45001),
+        range(50000, 50006),
+    )
+
+
+def test_get_open_ports_list_avoids_linux_ephemeral_and_reserved_ports(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ephemeral = range(32768, 61000)
+    k8s_reserved = range(30000, 40001)
+    dp_reserved = range(29500, 29510)
+
+    with monkeypatch.context() as m:
+        m.delenv("VLLM_PORT", raising=False)
+        m.setenv("VLLM_DP_MASTER_PORT", "29500")
+        m.setattr(
+            network_utils,
+            "_read_linux_ephemeral_port_range",
+            lambda path=network_utils._LINUX_LOCAL_PORT_RANGE_PATH: (32768, 60999),
+        )
+        m.setattr(
+            network_utils,
+            "_read_linux_reserved_ports",
+            lambda path=network_utils._LINUX_LOCAL_RESERVED_PORTS_PATH: (k8s_reserved,),
+        )
+        ports = _call_with_timeout(lambda: get_open_ports_list(5))
+        assert len(ports) == 5
+        assert len(set(ports)) == 5
+        for p in ports:
+            assert p not in ephemeral
+            assert p not in k8s_reserved
+            assert p not in dp_reserved
+            assert p >= network_utils._NON_EPHEMERAL_MIN_PORT
+
+
+def test_parallel_config_honors_vllm_dp_master_port(monkeypatch: pytest.MonkeyPatch):
+    from vllm.config.parallel import ParallelConfig
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_DP_MASTER_PORT", "29500")
+        called = False
+
+        def _fail_if_called(count: int = 5) -> list[int]:
+            nonlocal called
+            called = True
+            return list(range(40005, 40005 + count))
+
+        m.setattr("vllm.config.parallel.get_open_ports_list", _fail_if_called)
+        pc = ParallelConfig(data_parallel_size=8)
+        assert not called
+        assert pc.data_parallel_master_port == 29500
+        assert [pc.get_next_dp_init_port() for _ in range(5)] == [
+            29500,
+            29501,
+            29502,
+            29503,
+            29504,
+        ]
+
+    # Explicit _data_parallel_master_port_list still takes precedence.
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_DP_MASTER_PORT", "29500")
+        pc_explicit = ParallelConfig(
+            data_parallel_size=4,
+            _data_parallel_master_port_list=[12346, 12345],
+        )
+        assert pc_explicit.data_parallel_master_port == 12345
+        assert pc_explicit.get_next_dp_init_port() == 12346

@@ -30,6 +30,8 @@ _CONNECT_TIMEOUT_S = 5.0
 _HANDOFF_ACK_TIMEOUT_S = 30.0
 _MSG_CMSG_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
 _INT_SIZE = array.array("i").itemsize
+# struct ucred returned by SO_PEERCRED: pid, uid, gid.
+_UCRED = struct.Struct("iII")
 
 
 def send_frame(
@@ -51,6 +53,34 @@ def send_frame(
             sock.sendall(frame[sent:])
     else:
         sock.sendall(frame)
+
+
+def peer_uid(sock: socket.socket) -> int | None:
+    """Effective uid of the process at the other end of a Unix socket, or
+    None where the platform has no `SO_PEERCRED` (it is Linux-only)."""
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None:
+        return None
+    creds = sock.getsockopt(socket.SOL_SOCKET, so_peercred, _UCRED.size)
+    return _UCRED.unpack(creds)[1]
+
+
+def check_peer_is_self(sock: socket.socket) -> None:
+    """Refuse a peer running as another user.
+
+    Exec requests carry argv, the full environment and stdio descriptors, so
+    the daemon and its clients only talk to processes of their own user.
+
+    Raises:
+        PermissionError: The peer runs as another user.
+        OSError: The peer's credentials cannot be read.
+
+    """
+    uid = peer_uid(sock)
+    if uid is not None and uid != os.geteuid():
+        raise PermissionError(
+            f"Warm pool peer runs as uid {uid}, not uid {os.geteuid()}"
+        )
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -184,6 +214,7 @@ def try_exec_via_warm_pool(
     try:
         sock.settimeout(_CONNECT_TIMEOUT_S)
         sock.connect(sock_path)
+        check_peer_is_self(sock)
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(ValueError):
                 prev_handlers[sig] = signal.signal(sig, _on_signal)

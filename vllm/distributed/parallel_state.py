@@ -2235,21 +2235,35 @@ def _engram_dp_shard_size(
     data_parallel_size: int,
     replica_size: int,
 ) -> int:
-    """Size of DP shards aligned with complete replicas and node boundaries."""
+    """Size of DP shards aligned with complete replicas and node boundaries.
+
+    Supports both uniform-node and asymmetric/split-node DP topologies
+    (e.g., 8+8+4 = EP20) by taking the GCD of contiguous per-node replica
+    counts rather than requiring ``world_size % node_count == 0``.
+    """
     node_count = get_node_count()
-    replicas_per_node, remainder = divmod(world_size, node_count * replica_size)
-    if remainder:
-        return 1
-    # Shards must divide both the DP group and each node's replica count.
-    shard_size = gcd(data_parallel_size, replicas_per_node)
-    if shard_size == 1 or node_count == 1:
-        return shard_size
-    ranks_per_node = replicas_per_node * replica_size
-    for start in range(0, world_size, ranks_per_node):
-        same_node = in_the_same_node_as(get_world_group().cpu_group, start)
+    if node_count == 1:
+        replicas_per_node, remainder = divmod(world_size, replica_size)
+        return 1 if remainder else gcd(data_parallel_size, replicas_per_node)
+
+    # Discover contiguous per-node rank runs (supports heterogeneous node counts).
+    cpu_group = get_world_group().cpu_group
+    shard_size = data_parallel_size
+    start = 0
+    while start < world_size:
+        same_node = in_the_same_node_as(cpu_group, start)
         node_ranks = [rank for rank, local in enumerate(same_node) if local]
-        if node_ranks != list(range(start, start + ranks_per_node)):
+        run_len = len(node_ranks)
+        if (
+            run_len == 0
+            or run_len % replica_size != 0
+            or node_ranks != list(range(start, start + run_len))
+        ):
             return 1
+        shard_size = gcd(shard_size, run_len // replica_size)
+        if shard_size == 1:
+            return 1
+        start += run_len
     return shard_size
 
 

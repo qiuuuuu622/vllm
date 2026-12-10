@@ -338,9 +338,13 @@ def _compact_conv_state_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_HISTORY: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
+    HAS_ACTIVE_ROWS: tl.constexpr = False,
+    active_rows_ptr=None,
 ):
     pid_d = tl.program_id(0)
     pid_b = tl.program_id(1)
+    if HAS_ACTIVE_ROWS:
+        pid_b = tl.load(active_rows_ptr + pid_b)
     pid_l = tl.program_id(2)
     source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(
         tl.int64
@@ -376,20 +380,24 @@ def _compact_conv_state_kernel(
         mask=mask,
     )
     if ALIGN_MODE:
-        boundary_values = tl.load(
-            source_ptr
-            + offs_d[:, None] * dim_stride
-            + (boundary_recovery_len - 1 + offs_h[None, :]) * token_stride,
-            mask=mask & (boundary_state_idx > null_block_id),
+        has_boundary = (boundary_state_idx > null_block_id) & (
+            boundary_state_idx != final_state_idx
         )
-        boundary_ptr = conv_state_ptr + boundary_state_idx * block_stride
-        tl.store(
-            boundary_ptr
-            + offs_d[:, None] * dim_stride
-            + offs_h[None, :] * token_stride,
-            boundary_values,
-            mask=mask & (boundary_state_idx > null_block_id),
-        )
+        if has_boundary:
+            boundary_values = tl.load(
+                source_ptr
+                + offs_d[:, None] * dim_stride
+                + (boundary_recovery_len - 1 + offs_h[None, :]) * token_stride,
+                mask=mask,
+            )
+            boundary_ptr = conv_state_ptr + boundary_state_idx * block_stride
+            tl.store(
+                boundary_ptr
+                + offs_d[:, None] * dim_stride
+                + offs_h[None, :] * token_stride,
+                boundary_values,
+                mask=mask,
+            )
     tl.store(
         final_ptr + offs_d[:, None] * dim_stride + offs_h[None, :] * token_stride,
         final_values,
@@ -441,9 +449,13 @@ def _commit_kda_state_kernel(
     USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
     HAS_RECORD_ROWS: tl.constexpr,
+    HAS_ACTIVE_ROWS: tl.constexpr = False,
+    active_rows_ptr=None,
 ):
     pid_v = tl.program_id(0)
     pid_b = tl.program_id(1)
+    if HAS_ACTIVE_ROWS:
+        pid_b = tl.load(active_rows_ptr + pid_b)
     pid_lh = tl.program_id(2)
     pid_l = pid_lh // NUM_HEADS
     pid_h = pid_lh % NUM_HEADS
@@ -519,6 +531,9 @@ def _commit_kda_state_kernel(
     ).to(tl.float32)
     final_decay = tl.full([BK], 1.0, tl.float32)
     final_correction = tl.zeros([BV, BK], tl.float32)
+    has_boundary = (boundary_state_idx > null_block_id) & (
+        boundary_state_idx != final_state_idx
+    )
     boundary_decay = tl.full([BK], 1.0, tl.float32)
     boundary_correction = tl.zeros([BV, BK], tl.float32)
 
@@ -555,30 +570,30 @@ def _commit_kda_state_kernel(
         decay = tl.exp(gate)
         final_correction += update * final_decay[None, :]
         final_decay *= decay
-        if ALIGN_MODE:
-            before_boundary = token_offset < boundary_recovery_len
-            boundary_correction += tl.where(
-                before_boundary,
-                update * boundary_decay[None, :],
-                0.0,
-            )
-            boundary_decay *= tl.where(before_boundary, decay, 1.0)
+        if ALIGN_MODE:  # noqa: SIM102
+            if has_boundary:
+                before_boundary = token_offset < boundary_recovery_len
+                boundary_correction += tl.where(
+                    before_boundary,
+                    update * boundary_decay[None, :],
+                    0.0,
+                )
+                boundary_decay *= tl.where(before_boundary, decay, 1.0)
 
     state = initial_state * final_decay[None, :] + final_correction
-    if ALIGN_MODE:
-        boundary_ptrs = (
-            state_ptr
-            + boundary_state_idx * state_block_stride
-            + pid_h * stride_state_head
-            + offs_v[:, None] * stride_state_v
-            + offs_k[None, :] * stride_state_k
-        )
-        boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
-        tl.store(
-            boundary_ptrs,
-            boundary_state,
-            mask=mask_state & (boundary_state_idx > null_block_id),
-        )
+    if ALIGN_MODE:  # noqa: SIM102
+        if has_boundary:
+            boundary_ptrs = (
+                state_ptr
+                + boundary_state_idx * state_block_stride
+                + pid_h * stride_state_head
+                + offs_v[:, None] * stride_state_v
+                + offs_k[None, :] * stride_state_k
+            )
+            boundary_state = (
+                initial_state * boundary_decay[None, :] + boundary_correction
+            )
+            tl.store(boundary_ptrs, boundary_state, mask=mask_state)
 
     final_ptrs = (
         state_ptr

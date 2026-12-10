@@ -119,7 +119,6 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream, is_meta_module
-from vllm.v1.worker.ubatching import dbo_enabled
 
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
@@ -669,7 +668,6 @@ class KimiMoE(nn.Module):
                 self._down_proj_events[1],
                 self._down_proj_stream
                 if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
-                and not dbo_enabled("all-reduce-overlap")
                 else None,
             )
         )
@@ -1710,14 +1708,6 @@ class KimiLinearForCausalLM(
             hidden_states = self.model.norm(hidden_states, None)
         return self.logits_processor(self.lm_head, hidden_states)
 
-    def compute_logits_local(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor | None:
-        if self.needs_norm_in_logits:
-            hidden_states = self.model.norm(hidden_states, None)
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
@@ -2146,11 +2136,6 @@ class KimiK3ForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
-
-    def compute_logits_local(
-        self, hidden_states: torch.Tensor, **kwargs
-    ) -> torch.Tensor:
-        return self.language_model.compute_logits_local(hidden_states)
 
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()

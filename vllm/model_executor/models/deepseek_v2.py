@@ -421,7 +421,6 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
-        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -429,15 +428,10 @@ class DeepseekV2MoE(nn.Module):
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         if self.is_sequence_parallel and not already_sequence_parallel:
-            assert shared_experts_input is None, (
-                "shared_experts_input requires already_sequence_parallel=True"
-            )
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            router_logits=hidden_states,
-            shared_experts_input=shared_experts_input,
+            hidden_states=hidden_states, router_logits=hidden_states
         )
 
         if self.is_sequence_parallel and not already_sequence_parallel:

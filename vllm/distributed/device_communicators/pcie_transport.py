@@ -10,9 +10,28 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from .pcie_ipc_envelope import StrategyCurve
+
+logger = init_logger(__name__)
+_DMA_BYTE_ALIGN = 16
+
+
+def _is_dma_aligned_bytes(
+    tensor: torch.Tensor, *, align: int = _DMA_BYTE_ALIGN
+) -> bool:
+    """Whether a tensor's raw storage satisfies PCIe DMA alignment and dtype."""
+    return bool(
+        not tensor.dtype.is_complex
+        and tensor.is_contiguous()
+        and tensor.nbytes > 0
+        and tensor.nbytes % align == 0
+        and (tensor.storage_offset() * tensor.element_size()) % align == 0
+        and tensor.data_ptr() % align == 0
+    )
+
 
 if TYPE_CHECKING:
     from .flashinfer_pcie_ipc_all_reduce import (
@@ -262,14 +281,7 @@ class PcieCollectiveRouter:
         allow_subfloor: bool = False,
         subfloor_bytes: int = 256 << 10,
     ) -> bool:
-        if (
-            self.dma_ring is None
-            or not inp.is_contiguous()
-            or inp.dim() == 0
-            or inp.nbytes == 0
-            or inp.nbytes % 2
-            or (inp.storage_offset() * inp.element_size()) % 2
-        ):
+        if self.dma_ring is None or inp.dim() == 0 or not _is_dma_aligned_bytes(inp):
             return False
         eff_allow, eff_subfloor = self._effective_ag_subfloor(
             context, allow_subfloor, subfloor_bytes
@@ -289,22 +301,39 @@ class PcieCollectiveRouter:
         inp: torch.Tensor,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        if self.dma_ring is None or inp.dim() == 0 or not _is_dma_aligned_bytes(inp):
+            return None
         shape = (inp.shape[0] * self.world_size, *inp.shape[1:])
         if out is None:
             out = inp.new_empty(shape)
         elif (
-            not out.is_contiguous()
-            or out.shape != shape
+            out.shape != shape
             or out.dtype != inp.dtype
             or out.device != inp.device
-            or (out.storage_offset() * out.element_size()) % 2
+            or not _is_dma_aligned_bytes(out)
         ):
+            logger.warning_once(
+                "Skipping PCIe DMA all_gather for unsupported/unaligned output "
+                "buffer (shape=%s, dtype=%s, ptr=%#x); falling back to NCCL.",
+                tuple(out.shape),
+                out.dtype,
+                out.data_ptr(),
+            )
             return None
-        assert self.dma_ring is not None
-        self.dma_ring.all_gather(
-            inp.reshape(-1).view(torch.uint8).view(torch.bfloat16),
-            out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
-        )
+        try:
+            self.dma_ring.all_gather(
+                inp.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+                out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+            )
+        except (RuntimeError, ValueError) as exc:
+            logger.warning_once(
+                "PCIe DMA all_gather failed for shape=%s dtype=%s (%s); "
+                "falling back to NCCL.",
+                tuple(inp.shape),
+                inp.dtype,
+                exc,
+            )
+            return None
         return out
 
     def dma_gather(
@@ -382,7 +411,39 @@ class PcieCollectiveRouter:
         context: TransportContext,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        if (
+            inp.dim() == 0
+            or inp.shape[0] % self.world_size != 0
+            or not _is_dma_aligned_bytes(inp)
+        ):
+            return None
+        expected_out_shape = (inp.shape[0] // self.world_size, *inp.shape[1:])
+        if out is not None and (
+            out.shape != expected_out_shape
+            or out.dtype != inp.dtype
+            or out.device != inp.device
+            or not _is_dma_aligned_bytes(out)
+        ):
+            logger.warning_once(
+                "Skipping PCIe DMA reduce_scatter for unsupported/unaligned "
+                "output buffer (shape=%s, dtype=%s, ptr=%#x); falling back to "
+                "NCCL.",
+                tuple(out.shape),
+                out.dtype,
+                out.data_ptr(),
+            )
+            return None
         if self.use_dma(inp, inp.numel(), "reduce_scatter", context):
             assert self.dma_ring is not None
-            return self.dma_ring.reduce_scatter(inp, out=out)
+            try:
+                return self.dma_ring.reduce_scatter(inp, out=out)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning_once(
+                    "PCIe DMA reduce_scatter failed for shape=%s dtype=%s (%s); "
+                    "falling back to NCCL.",
+                    tuple(inp.shape),
+                    inp.dtype,
+                    exc,
+                )
+                return None
         return None

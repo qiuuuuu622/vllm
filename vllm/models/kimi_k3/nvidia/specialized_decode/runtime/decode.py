@@ -15,7 +15,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.worker.ubatching import dbo_enabled
 
 from ...ops import attn_res
 from ..cutedsl.attn_res.prepared import (
@@ -36,6 +35,7 @@ from ..cutedsl.moe.wide import WideMoE, WideScratch, wide_batches
 from ..cutedsl.oproj.prepared import OprojMailbox
 from ..recoverssm.state import install_layers as install_recoverssm_layers
 from ..recoverssm.state import install_model_state as install_recoverssm_model_state
+from . import verify_keys as captured_verify_keys
 from .logits_gather import install_logits_gather
 from .prefetch import PrefetchController
 from .providers import (
@@ -312,6 +312,11 @@ class SpecializedDecode:
                 moe = DepMoe(layer.mlp, self.wide, side)
                 self.wide_moe[layer.layer_idx] = moe
 
+    def verify_keys(self, rows):
+        """The (requests, q) keys of the captured uniform verify steps among the
+        `rows`-token batches (`runtime.verify_keys`)."""
+        return captured_verify_keys(rows, self.queries, self.verify_shapes)
+
     def wide_batches(self, kind):
         """The wide step rows whose `kind` attention layers run the specialized
         projection and core."""
@@ -434,7 +439,7 @@ class SpecializedDecode:
 
     def embed_input_ids(self, ids):
         rows = ids.shape[0] if ids.ndim == 1 and ids.is_contiguous() else 0
-        if dbo_enabled() or self.dep or self.hybrid or not 1 <= rows <= PREPARED_MAX:
+        if self.dep or self.hybrid or not 1 <= rows <= PREPARED_MAX:
             return self.backbone.embed_input_ids(ids)
         table = self.backbone.embed_tokens.weight
         return self.embedding.run(ids, table.new_empty((ids.shape[0], table.shape[1])))
@@ -461,11 +466,7 @@ class SpecializedDecode:
         """
         b = positions.shape[0]
         wide = b in self.wide
-        if (
-            dbo_enabled()
-            or intermediate_tensors is not None
-            or not (b in self.batches or wide)
-        ):
+        if intermediate_tensors is not None or not (b in self.batches or wide):
             return None
         if not self.kv_prepared:  # KV cache not prepared (memory profiling)
             return None

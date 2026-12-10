@@ -41,6 +41,22 @@ SHARDED_OPS = ("all_gather", "reduce_scatter")
 DEFAULT_MAX_BYTES = 256 << 20
 MIN_AUTO_MAX_BYTES = 16 << 20
 DEFAULT_DBO_AG_SUBFLOOR_BYTES = 256 << 10
+_DMA_BYTE_ALIGN = 16
+
+
+def _is_dma_pointer_aligned(tensor: torch.Tensor) -> bool:
+    """Whether a tensor meets the 16-byte alignment required by PCIe DMA."""
+    return bool(
+        tensor.numel() > 0
+        and tensor.is_contiguous()
+        and (tensor.storage_offset() * tensor.element_size()) % _DMA_BYTE_ALIGN == 0
+        and tensor.data_ptr() % _DMA_BYTE_ALIGN == 0
+    )
+
+
+def _is_retargeted_replay_error(exc: BaseException) -> bool:
+    msg = str(exc)
+    return "cudaGraphExecMemcpyNodeSetParams1D" in msg or "cudaErrorInvalidValue" in msg
 
 
 def resolve_pcie_dma_max_bytes(
@@ -156,6 +172,7 @@ class PcieDmaRing:
         self.max_numel = max_bytes // 2
         self.runtime = None
         self._small_replay_numels: frozenset[int] = frozenset()
+        self._disable_sharded_eager_replay = False
         enabled = [b for b in (all_reduce_min_bytes, sharded_min_bytes) if b > 0]
         if not enabled or min(enabled) > max_bytes:
             return
@@ -265,7 +282,7 @@ class PcieDmaRing:
             not self.disabled
             and inp.dtype == torch.bfloat16
             and inp.device == self.device
-            and inp.is_contiguous()
+            and _is_dma_pointer_aligned(inp)
             and 0 < self.all_reduce_min_bytes <= inp.nbytes <= self.max_numel * 2
             and inp.numel() % self.alignment == 0
         )
@@ -305,7 +322,7 @@ class PcieDmaRing:
             not self.disabled
             and inp.dtype == torch.bfloat16
             and inp.device == self.device
-            and inp.is_contiguous()
+            and _is_dma_pointer_aligned(inp)
             and self.sharded_min_bytes > 0
             and 0 < min_bytes <= full_numel * 2 <= self.max_numel * 2
             and full_numel % (self.world_size * 8) == 0
@@ -530,6 +547,11 @@ class PcieDmaRing:
     ) -> torch.Tensor:
         """Dim-0 BF16 reduce-scatter (BF16 or block-INT8 wire codec)."""
         assert self.runtime is not None
+        if inp.dim() < 1 or inp.shape[0] % self.world_size != 0:
+            raise ValueError(
+                f"PCIe DMA reduce_scatter requires dim-0 divisible by "
+                f"world_size={self.world_size}, got shape={tuple(inp.shape)}"
+            )
         if out is None:
             out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.reduce_scatter, inp, out)
@@ -539,6 +561,10 @@ class PcieDmaRing:
     ) -> torch.Tensor:
         """BF16 dim-0 all-gather."""
         assert self.runtime is not None
+        if inp.dim() < 1:
+            raise ValueError(
+                f"PCIe DMA all_gather requires dim >= 1, got shape={tuple(inp.shape)}"
+            )
         if out is None:
             out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.all_gather, inp, out)
@@ -548,7 +574,34 @@ class PcieDmaRing:
         # runs above compute priority. A side stream would need record_stream on
         # every eager hand-off tensor, and with the host running ahead each freed
         # block then waits for the ring, growing the reserved pool by gigabytes.
-        op(inp, plan=self.plan, out=out)
+        if (
+            inp.dtype != torch.bfloat16
+            or out.dtype != torch.bfloat16
+            or not _is_dma_pointer_aligned(inp)
+            or not _is_dma_pointer_aligned(out)
+        ):
+            raise ValueError(
+                "PCIe DMA sharded collective requires 16-byte aligned contiguous "
+                f"bfloat16 tensors; got inp=({inp.dtype}, ptr={inp.data_ptr():#x}, "
+                f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
+                f"nbytes={out.nbytes})"
+            )
+        if getattr(self, "_disable_sharded_eager_replay", False):
+            op(inp, plan=self.plan, out=out, use_eager_replay=False)
+            return out
+        try:
+            op(inp, plan=self.plan, out=out)
+        except RuntimeError as exc:
+            if not _is_retargeted_replay_error(exc):
+                raise
+            logger.warning_once(
+                "PCIe DMA ring retargeted graph replay failed (%s); "
+                "disabling sharded eager replay and falling back to native "
+                "DMA ring launches.",
+                exc,
+            )
+            self._disable_sharded_eager_replay = True
+            op(inp, plan=self.plan, out=out, use_eager_replay=False)
         return out
 
     def should_use_eager_replay(self, inp: torch.Tensor) -> bool:

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -23,6 +24,10 @@ def dsl_stubs(monkeypatch, tmp_path):
     class Setup:
         no_cache: bool = True
         compile_only: bool = True
+        function_name: str = "kernel"
+        sig: object = None
+        canonicalized_args: tuple = ()
+        canonicalized_kwargs: dict = field(default_factory=dict)
 
     compiler = ModuleType("cutlass.base_dsl.compiler")
     options = {}
@@ -43,9 +48,14 @@ def dsl_stubs(monkeypatch, tmp_path):
         def __init__(self):
             self.envar = SimpleNamespace()
             self.compile_options = SimpleNamespace(options=options)
+            self.trace_finalize_hooks = []
 
-        def _prepare_compilation(self, funcBody):
-            return Setup()
+        def _prepare_compilation(self, funcBody, *args):
+            return Setup(canonicalized_args=args)
+
+        def register_trace_finalize_hook(self, hook):
+            if hook not in self.trace_finalize_hooks:
+                self.trace_finalize_hooks.append(hook)
 
     class Context:
         current = None
@@ -74,7 +84,11 @@ def dsl_stubs(monkeypatch, tmp_path):
     monkeypatch.setattr(
         helpers,
         "ir",
-        SimpleNamespace(Context=Context, Module=SimpleNamespace(parse=parse)),
+        SimpleNamespace(
+            Context=Context,
+            Module=SimpleNamespace(parse=parse),
+            StringAttr=SimpleNamespace(get=lambda value, context=None: value),
+        ),
         raising=False,
     )
     dsl = ModuleType("cutlass.base_dsl.dsl")
@@ -189,7 +203,16 @@ def test_file_loads_disable_threading(dsl_stubs, tmp_path, mode):
     assert module == ("module" if mode == "text" else b"module")
 
 
-@pytest.mark.parametrize("hook", ["missing_load", "changed_load", "missing_prepare"])
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "missing_load",
+        "changed_load",
+        "missing_prepare",
+        "missing_trace_hook",
+        "missing_setup_args",
+    ],
+)
 def test_unsupported_hooks_leave_compiles_uncached(
     dsl_stubs, monkeypatch, hook, caplog
 ):
@@ -198,8 +221,18 @@ def test_unsupported_hooks_leave_compiles_uncached(
         monkeypatch.delattr(helpers, "load_ir")
     elif hook == "changed_load":
         monkeypatch.setattr(helpers, "load_ir", lambda file: None)
-    else:
+    elif hook == "missing_prepare":
         monkeypatch.delattr(BaseDSL, "_prepare_compilation")
+    elif hook == "missing_trace_hook":
+        monkeypatch.delattr(BaseDSL, "register_trace_finalize_hook")
+    else:
+
+        @dataclass
+        class OldSetup:
+            no_cache: bool = True
+            compile_only: bool = True
+
+        monkeypatch.setattr(BaseDSL, "_CompilationSetup", OldSetup)
     prepare = getattr(BaseDSL, "_prepare_compilation", None)
     load = getattr(helpers, "load_ir", None)
     assert not compile_cache.maybe_enable_cute_dsl_compile_cache()
@@ -207,6 +240,73 @@ def test_unsupported_hooks_leave_compiles_uncached(
     assert getattr(BaseDSL, "_prepare_compilation", None) is prepare
     assert getattr(helpers, "load_ir", None) is load
     assert "not cached" in caplog.text
+
+
+class _Param:
+    """Stands in for a TVM-FFI spec parameter of CuTe DSL."""
+
+    def __init__(self, kind, *dims):
+        self.kind = kind
+        self.dims = list(dims)
+
+
+_Param.__module__ = "cutlass.base_dsl.tvm_ffi_builder.spec"
+
+
+class _Traced:
+    """A traced module: the IR and the attributes hooks add to it."""
+
+    context = None
+
+    def __init__(self, ir):
+        self.ir = ir
+        self.operation = SimpleNamespace(attributes={})
+
+
+def _cache_key(dsl, *args, ir="func @kernel"):
+    """The module hash CuTe DSL would cache `cute.compile(kernel, *args)`
+    under, or None when the compile stays uncached."""
+    setup = dsl._prepare_compilation(lambda: None, *args)
+    module = _Traced(ir)
+    for hook in dsl.trace_finalize_hooks:
+        hook(dsl, module, setup.function_name)
+    if setup.no_cache:
+        return None
+    hashed = repr((module.ir, sorted(module.operation.attributes.items())))
+    return hashlib.sha256(hashed.encode()).hexdigest()
+
+
+def test_tvm_ffi_spec_is_part_of_the_key(dsl_stubs):
+    """The wrapper comes from the argument spec, not the IR: kernels with the
+    same IR share an entry only when their specs match."""
+    BaseDSL, _, _ = dsl_stubs
+    assert compile_cache.maybe_enable_cute_dsl_compile_cache()
+    dsl = BaseDSL()
+    dsl.compile_options.enable_tvm_ffi = True
+    # Arguments are their own spec here; CuTe DSL derives it from fake tensors.
+    dsl._tvm_ffi_args_spec_converter = lambda name, sig, args, kwargs: (
+        list(args),
+        ([], (), [], {}),
+        [],
+    )
+    x, y = _Param("Tensor", "n0"), _Param("Tensor", "n0")
+    env_stream, stream = _Param("EnvStream"), _Param("Stream")
+
+    key = _cache_key(dsl, x, y, env_stream)
+    assert key is not None
+    assert _cache_key(dsl, x, y, env_stream) == key
+    assert _cache_key(dsl, _Param("Tensor", "n0"), y, env_stream) == key
+    assert _cache_key(dsl, x, y, stream) != key
+    assert _cache_key(dsl, x, _Param("Tensor", "n1"), env_stream) != key
+    assert _cache_key(dsl, x, y, env_stream, ir="func @other") != key
+
+    # A spec without a stable text cannot be keyed, so it stays uncached.
+    assert _cache_key(dsl, x, y, object()) is None
+    with compile_cache._bypass_compile_cache():
+        assert _cache_key(dsl, x, y, env_stream) is None
+
+    plain = BaseDSL()
+    assert _cache_key(plain, x, y, env_stream) == _cache_key(plain, x, y, stream)
 
 
 try:
@@ -315,15 +415,45 @@ def _compile_case() -> None:
     )
 
 
-def _run_compile(cache_root: Path) -> dict:
+def _spec_key_case() -> None:
+    """Module hashes of compiles whose IR matches but whose TVM-FFI specs
+    differ in the stream kind or in a dimension shared between tensors."""
+    from cutlass.base_dsl.dsl import BaseDSL
+    from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+
+    compile_cache.maybe_enable_cute_dsl_compile_cache()
+    hashes = []
+    get_module_hash = BaseDSL.get_module_hash
+
+    def recorded_hash(self, module, function_name):
+        hashes.append(get_module_hash(self, module, function_name))
+        return hashes[-1]
+
+    # A private hook of this test subprocess, not of the production cache.
+    BaseDSL.get_module_hash = recorded_hash
+    kernel = _Double(128)
+    for env_stream, shared in [
+        (True, True),
+        (True, True),
+        (False, True),
+        (True, False),
+    ]:
+        n = cute.sym_int()
+        x = make_fake_compact_tensor(cutlass.Float32, (n,))
+        y = make_fake_compact_tensor(
+            cutlass.Float32, (n if shared else cute.sym_int(),)
+        )
+        stream = make_fake_stream(use_tvm_ffi_env_stream=env_stream)
+        cute.compile(kernel, x, y, 1, stream, options="--enable-tvm-ffi")
+    print(json.dumps(hashes))
+
+
+def _run_case(case: str, cache_root: Path, **env: str):
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
-            (
-                "from tests.utils_.test_cute_dsl_compile_cache import _compile_case; "
-                "_compile_case()"
-            ),
+            f"from tests.utils_.test_cute_dsl_compile_cache import {case}; {case}()",
         ],
         cwd=Path(__file__).resolve().parents[2],
         env={
@@ -331,6 +461,7 @@ def _run_compile(cache_root: Path) -> dict:
             "VLLM_CUTE_DSL_COMPILE_CACHE": "1",
             "VLLM_CACHE_ROOT": str(cache_root),
             "CUTE_DSL_CACHE_DIR": str(cache_root / "cute_dsl"),
+            **env,
         },
         capture_output=True,
         text=True,
@@ -338,6 +469,10 @@ def _run_compile(cache_root: Path) -> dict:
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _run_compile(cache_root: Path) -> dict:
+    return _run_case("_compile_case", cache_root)
 
 
 @pytest.mark.skipif(
@@ -355,3 +490,14 @@ def test_compile_cache_alone_skips_compilation_not_tracing(tmp_path):
     assert second["backend_compiles"] == 0
     if second["llvm_workers"] is not None:
         assert second["llvm_workers"] == 0
+
+
+@pytest.mark.skipif(cute is None, reason="needs CuTe DSL")
+def test_real_tvm_ffi_specs_key_separate_entries(tmp_path):
+    # Tracing and compiling need no GPU once the target is named.
+    env = {} if torch.cuda.is_available() else {"CUTE_DSL_ARCH": "sm_100a"}
+    first, again, explicit_stream, distinct_dims = _run_case(
+        "_spec_key_case", tmp_path, **env
+    )
+    assert again == first
+    assert len({first, explicit_stream, distinct_dims}) == 3

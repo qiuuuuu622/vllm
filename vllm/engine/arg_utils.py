@@ -603,7 +603,6 @@ class EngineArgs:
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
-    max_num_partial_prefills: int | None = SchedulerConfig.max_num_partial_prefills
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
@@ -715,6 +714,7 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    prefill_target_tpot_ms: float | None = SchedulerConfig.prefill_target_tpot_ms
     enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
@@ -777,7 +777,6 @@ class EngineArgs:
     residual_sjf_aged_budget_fraction: float = (
         SchedulerConfig.residual_sjf_aged_budget_fraction
     )
-    ttft_slo_s: float = SchedulerConfig.ttft_slo_s
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
 
     pooler_config: PoolerConfig | None = ModelConfig.pooler_config
@@ -1845,10 +1844,6 @@ class EngineArgs:
             **scheduler_kwargs["long_prefill_token_threshold_adaptive"],
         )
         scheduler_group.add_argument(
-            "--max-num-partial-prefills",
-            **scheduler_kwargs["max_num_partial_prefills"],
-        )
-        scheduler_group.add_argument(
             "--pp-microbatch-min-tokens",
             **scheduler_kwargs["pp_microbatch_min_tokens"],
         )
@@ -1868,10 +1863,6 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--residual-sjf-aged-budget-fraction",
             **scheduler_kwargs["residual_sjf_aged_budget_fraction"],
-        )
-        scheduler_group.add_argument(
-            "--ttft-slo-s",
-            **scheduler_kwargs["ttft_slo_s"],
         )
         scheduler_group.add_argument(
             "--enable-chunked-prefill",
@@ -1897,6 +1888,10 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-target-tpot-ms",
+            **scheduler_kwargs["prefill_target_tpot_ms"],
         )
         scheduler_group.add_argument(
             "--enable-prefill-hold",
@@ -2811,17 +2806,16 @@ class EngineArgs:
             residual_sjf_max_wait_ms=self.residual_sjf_max_wait_ms,
             residual_sjf_preempt_prefills=self.residual_sjf_preempt_prefills,
             residual_sjf_aged_budget_fraction=self.residual_sjf_aged_budget_fraction,
-            ttft_slo_s=self.ttft_slo_s,
             scheduler_cls=self.scheduler_cls,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
-            max_num_partial_prefills=self.max_num_partial_prefills,
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            prefill_target_tpot_ms=self.prefill_target_tpot_ms,
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             prefill_hold_max_wait=self.prefill_hold_max_wait,

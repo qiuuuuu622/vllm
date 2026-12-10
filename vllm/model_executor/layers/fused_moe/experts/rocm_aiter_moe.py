@@ -877,6 +877,28 @@ class AiterMxfp4Experts(AiterExperts):
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
 
+    def input_quant_key(self) -> QuantKey | None:
+        if (
+            self.moe_config.activation == MoEActivation.SITU
+            and rocm_aiter_ops.get_fused_moe_situv2_activation() == "a4w4"
+            and (self.quant_config.use_mxfp4_w4a4 or self.quant_config.use_mxfp4_w4a16)
+            and not self.moe_config.use_mori_epv1_kernels
+            and self.post_gemm2_hook is None
+        ):
+            return kMxfp4Dynamic
+        return None
+
+    def moe_problem_size(self, a1, w1, w2, topk_ids):
+        experts, rows, intermediate, width, topk = super().moe_problem_size(
+            a1, w1, w2, topk_ids
+        )
+        if (
+            a1.dtype == torch.float4_e2m1fn_x2
+            and not self.moe_config.use_mori_epv1_kernels
+        ):
+            width *= 2
+        return experts, rows, intermediate, width, topk
+
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
 

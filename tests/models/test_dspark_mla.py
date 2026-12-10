@@ -69,6 +69,56 @@ def test_dspark_mla_shares_frozen_target_weights_and_skips_training_head():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("rocm", [False, True])
+def test_k3_dspark_logits_strategy(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config, rocm: bool
+):
+    """compute_logits runs the strategy the constructor takes, the platform's
+    by default: the stock LogitsProcessor, or on ROCm the amd_kernels lm_head
+    exchange once its set-up flags the model (stock when it declines a call)."""
+    import vllm.models.kimi_k3.amd as amd
+    from vllm.models.kimi_k3.common.draft_logits import DraftLogits
+
+    class DummyModule(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    stock, exchanged = torch.ones(2, 4), torch.full((2, 4), 2.0)
+    exchange = SimpleNamespace(compute_logits=lambda model, hidden: exchanged)
+    monkeypatch.setattr(amd, "akr_draft", exchange, raising=False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
+    monkeypatch.setattr(dspark_mla, "K3DSparkModel", DummyModule)
+    monkeypatch.setattr(
+        dspark_mla.LogitsProcessor, "forward", lambda self, head, hidden: stock
+    )
+    config = SimpleNamespace(draft_vocab_size=128)
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=config)
+        ),
+        model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 2),
+    )
+    hidden = torch.zeros(2, 8)
+
+    model = K3DSparkForCausalLM(vllm_config=vllm_config)
+    model.lm_head = DummyModule()
+    assert model.compute_logits(hidden) is stock
+    if rocm:  # akr_draft.setup turns the exchange on through the model's flag
+        model._akr_lmhead = True
+        assert model.compute_logits(hidden) is exchanged
+        exchange.compute_logits = lambda model, hidden: None
+        assert model.compute_logits(hidden) is stock
+    else:
+        assert not hasattr(model, "_akr_lmhead")
+
+    given = DraftLogits()
+    model = K3DSparkForCausalLM(vllm_config=vllm_config, logits_strategy=given)
+    model.lm_head = DummyModule()
+    assert model.logits_strategy is given
+    assert model.compute_logits(hidden) is stock
+
+
+@pytest.mark.cpu_test
 def test_dspark_markov_head_is_replicated(
     monkeypatch: pytest.MonkeyPatch,
 ):

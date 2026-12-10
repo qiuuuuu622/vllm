@@ -586,42 +586,21 @@ fn write_cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use serde::Deserialize;
 
     use super::*;
     use crate::protocol::lora::LoraRequest;
     use crate::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 
-    const SHA256_NONE_HASH: &str =
-        "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198";
-    const SHA256_CBOR_NONE_HASH: &str =
-        "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
-    const XXHASH_NONE_HASH: &str = "d98f72b9c430d985211489af307f0229";
-    const XXHASH_CBOR_NONE_HASH: &str = "a4e364baa0791a6f63bbf917db9b700d";
+    const HASH_ALGOS: [&str; 4] = ["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"];
 
+    /// A hasher chaining from an arbitrary `NONE_HASH`, for tests that don't
+    /// compare hashes with the engine's.
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
-        let none_hash = match hash_algo {
-            "sha256" => SHA256_NONE_HASH,
-            "sha256_cbor" => SHA256_CBOR_NONE_HASH,
-            "xxhash" => XXHASH_NONE_HASH,
-            "xxhash_cbor" => XXHASH_CBOR_NONE_HASH,
-            other => panic!("unexpected hash_algo in test: {other}"),
-        };
-        hasher_with_none_hash(hash_algo, block_size, lookahead, none_hash)
-    }
-
-    fn hasher_with_none_hash(
-        hash_algo: &str,
-        block_size: u64,
-        lookahead: u64,
-        none_hash_hex: &str,
-    ) -> PromptBlockHasher {
         PromptBlockHasher::new(&PrefixHashConfig {
             hash_algo: hash_algo.to_string(),
             hash_block_size: block_size,
-            none_hash: BlockHash(hex::decode(none_hash_hex).unwrap()),
+            none_hash: BlockHash(vec![0; 32]),
             num_lookahead_tokens: lookahead,
         })
         .unwrap()
@@ -652,18 +631,21 @@ mod tests {
 
     #[derive(Deserialize)]
     struct Vectors {
-        none_hashes: HashMap<String, String>,
         cases: Vec<VectorCase>,
     }
 
+    /// The prefix hash config an engine reports, a request, and that engine's
+    /// prompt block hashes for it.
     #[derive(Deserialize)]
     struct VectorCase {
         name: String,
         hash_algo: String,
         block_size: u64,
         num_lookahead_tokens: u64,
+        none_hash: String,
         lora: Option<VectorLora>,
         cache_salt: Option<String>,
+        mm_features: Vec<VectorMmFeature>,
         prompt_token_ids: Vec<u32>,
         block_hashes: Vec<String>,
     }
@@ -674,39 +656,125 @@ mod tests {
         path: String,
     }
 
-    /// Plain, LoRA, cache-salt and lookahead requests at several block sizes,
-    /// against `Request.block_hashes` from the real `get_request_block_hasher`
-    /// with `sha256`, `sha256_cbor`, `xxhash`, and `xxhash_cbor`.
+    #[derive(Deserialize)]
+    struct VectorMmFeature {
+        identifier: String,
+        offset: usize,
+        length: usize,
+    }
+
+    impl VectorCase {
+        fn prompt_block_hasher(&self) -> PromptBlockHasher {
+            PromptBlockHasher::new(&PrefixHashConfig {
+                hash_algo: self.hash_algo.clone(),
+                hash_block_size: self.block_size,
+                none_hash: BlockHash(hex::decode(&self.none_hash).unwrap()),
+                num_lookahead_tokens: self.num_lookahead_tokens,
+            })
+            .unwrap_or_else(|| panic!("{} {}: config not supported", self.hash_algo, self.name))
+        }
+
+        fn request(&self) -> EngineCoreRequest {
+            let mm_features = (self.mm_features.iter())
+                .map(|mm| mm_feature(&mm.identifier, mm.offset, mm.length))
+                .collect::<Vec<_>>();
+            EngineCoreRequest {
+                lora_request: (self.lora.as_ref()).map(|lora| lora_request(&lora.name, &lora.path)),
+                cache_salt: self.cache_salt.clone(),
+                mm_features: (!mm_features.is_empty()).then_some(mm_features),
+                ..request(self.prompt_token_ids.clone())
+            }
+        }
+
+        /// This frontend's hashes for the request, or `None` if it leaves
+        /// them to the engine.
+        fn frontend_hashes(&self) -> Option<Vec<String>> {
+            let hashes = self.prompt_block_hasher().hash_request(&self.request())?;
+            Some(hashes.iter().map(|hash| hex::encode(&hash.0)).collect())
+        }
+    }
+
+    fn python_vectors() -> Vectors {
+        serde_json::from_str(PYTHON_VECTORS).unwrap()
+    }
+
+    /// Cases with two multimodal items in one block's keys, where pickle
+    /// would reference the repeated `"mm"` tag, so the engine hashes them.
+    const PICKLE_FALLBACK_CASES: [&str; 2] = [
+        "mm_two_images_one_block",
+        "mm_lookahead_window_spans_two_images",
+    ];
+
+    /// Plain, LoRA, cache-salt, multimodal and lookahead requests, with the
+    /// default and a seeded `NONE_HASH`, against `Request.block_hashes` from
+    /// the real `get_request_block_hasher` with `sha256`, `sha256_cbor`,
+    /// `xxhash`, and `xxhash_cbor`.
     #[test]
     fn prompt_block_hashes_match_python_engine() {
-        let vectors: Vectors = serde_json::from_str(PYTHON_VECTORS).unwrap();
-        // The vectors chain from the engine's default-seed `NONE_HASH`.
-        assert_eq!(vectors.none_hashes["sha256"], SHA256_NONE_HASH);
-        assert_eq!(vectors.none_hashes["sha256_cbor"], SHA256_CBOR_NONE_HASH);
-        assert_eq!(vectors.none_hashes["xxhash"], XXHASH_NONE_HASH);
-        assert_eq!(vectors.none_hashes["xxhash_cbor"], XXHASH_CBOR_NONE_HASH);
-        assert!(!vectors.cases.is_empty());
-        for algo in ["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"] {
+        let vectors = python_vectors();
+        for algo in HASH_ALGOS {
             assert!(
                 vectors.cases.iter().any(|case| case.hash_algo == algo),
                 "missing golden cases for {algo}"
             );
         }
-        for case in vectors.cases {
-            let request = EngineCoreRequest {
-                lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
-                cache_salt: case.cache_salt,
-                ..request(case.prompt_token_ids)
-            };
-            let hashes = hasher(&case.hash_algo, case.block_size, case.num_lookahead_tokens)
-                .hash_request(&request)
-                .unwrap_or_else(|| panic!("{} {}: not hashed", case.hash_algo, case.name));
-            let hashes: Vec<_> = hashes.iter().map(|hash| hex::encode(&hash.0)).collect();
+        for name in PICKLE_FALLBACK_CASES {
+            assert!(
+                vectors.cases.iter().any(|case| case.name == name),
+                "missing golden case {name}"
+            );
+        }
+        for case in &vectors.cases {
+            let hashes = case.frontend_hashes();
+            if case.prompt_block_hasher().encoding == KeyEncoding::Pickle
+                && PICKLE_FALLBACK_CASES.contains(&case.name.as_str())
+            {
+                assert_eq!(hashes, None, "{} {}", case.hash_algo, case.name);
+                continue;
+            }
+            let hashes =
+                hashes.unwrap_or_else(|| panic!("{} {}: not hashed", case.hash_algo, case.name));
             assert_eq!(
                 hashes, case.block_hashes,
                 "{} {}",
                 case.hash_algo, case.name
             );
+        }
+    }
+
+    /// Requests that differ only in their image share the hashes of the
+    /// blocks before it and none from its first block on, so neither reuses
+    /// the other's KV for the image.
+    #[test]
+    fn requests_with_different_images_share_only_blocks_before_them() {
+        let vectors = python_vectors();
+        for algo in HASH_ALGOS {
+            let [a, b] = ["mm_same_prefix_image_a", "mm_same_prefix_image_b"].map(|name| {
+                (vectors.cases.iter())
+                    .find(|case| case.hash_algo == algo && case.name == name)
+                    .unwrap_or_else(|| panic!("missing golden case {algo} {name}"))
+            });
+            let ([image_a], [image_b]) = (&a.mm_features[..], &b.mm_features[..]) else {
+                panic!("{algo}: expected one image per request");
+            };
+            assert_eq!(
+                (a.block_size, &a.prompt_token_ids),
+                (b.block_size, &b.prompt_token_ids)
+            );
+            assert_eq!(
+                (image_a.offset, image_a.length),
+                (image_b.offset, image_b.length)
+            );
+            assert_ne!(image_a.identifier, image_b.identifier);
+
+            let a_hashes = a.frontend_hashes().unwrap();
+            let b_hashes = b.frontend_hashes().unwrap();
+            let image_block = image_a.offset / usize::try_from(a.block_size).unwrap();
+            assert!(0 < image_block && image_block < a_hashes.len(), "{algo}");
+            assert_eq!(a_hashes[..image_block], b_hashes[..image_block], "{algo}");
+            for (a_hash, b_hash) in a_hashes[image_block..].iter().zip(&b_hashes[image_block..]) {
+                assert_ne!(a_hash, b_hash, "{algo}");
+            }
         }
     }
 
@@ -731,41 +799,6 @@ mod tests {
                 "len={}",
                 input.len()
             );
-        }
-    }
-
-    /// Verify `xxhash` and `xxhash_cbor` with an engine-provided random 16-byte
-    /// `NONE_HASH` (the default when `PYTHONHASHSEED` is unset).
-    #[test]
-    fn xxhash_matches_python_with_arbitrary_none_hash() {
-        const RANDOM_NONE_HASH: &str = "0123456789abcdef0123456789abcdef";
-        let edge_tokens = [0, 1, 23, 24, 255, 256, 65535, 65536, 151_645, 0x7fff_ffff];
-        let req = EngineCoreRequest {
-            lora_request: Some(lora_request("lora-r", "/p/r")),
-            cache_salt: Some("rand-salt".to_string()),
-            ..request([edge_tokens.repeat(3), vec![7, 8]].concat())
-        };
-
-        for (algo, expected) in [
-            (
-                "xxhash",
-                [
-                    "5bcdc3a3d98992915569dd2021a86667",
-                    "64887fb48a7d9b0c30e0cf0692497715",
-                ],
-            ),
-            (
-                "xxhash_cbor",
-                [
-                    "975da669eabd10217fba1c8d9a9902c2",
-                    "85ca984de7c0c26a0524ad272425d2d2",
-                ],
-            ),
-        ] {
-            let hashes =
-                hasher_with_none_hash(algo, 16, 0, RANDOM_NONE_HASH).hash_request(&req).unwrap();
-            let hashes: Vec<_> = hashes.iter().map(|h| hex::encode(&h.0)).collect();
-            assert_eq!(hashes, expected, "{algo}");
         }
     }
 
@@ -856,278 +889,6 @@ mod tests {
     }
 
     #[test]
-    fn multimodal_prompt_block_hashes_match_python_engine() {
-        let tokens: Vec<u32> = (100..125).collect();
-
-        // Case 1: multi-block image span (positive, 0, negative relative
-        // offsets) combined with LoRA and cache_salt.
-        let req1 = EngineCoreRequest {
-            mm_features: Some(vec![
-                mm_feature("uuid:img-1", 2, 10),
-                mm_feature("content:img-2", 16, 4),
-            ]),
-            lora_request: Some(lora_request("adapter-1", "/models/a")),
-            cache_salt: Some("salt-1".to_string()),
-            ..request(tokens.clone())
-        };
-        for (algo, expected) in [
-            (
-                "sha256",
-                &[
-                    "6e3b9d4a7326fc1e45fffe43c39814b3999ec769e5864b9a433466055597fa3a",
-                    "4e7e7e511b9aedc4ed63cc12f095a97a5638d336e74601a0bf099ec0150273e2",
-                    "9e4fff64907344346ee0f0686b9bd6f6bc7b53d583eb535f43ea4b7c6ed45578",
-                    "8c0404b0f05e13f81e77a4b88ed24049a217eec10b962f3c420a7f42cf75c337",
-                    "a8450cf0cfd072ad3649d120eb6613bf26d0671096bc1cb22e21956d7a8643b2",
-                    "b6a47cecf4d1ccc8e1ed4f7d83a9e204528b470a0c2e98e03823c6bbed3a4d4e",
-                ][..],
-            ),
-            (
-                "sha256_cbor",
-                &[
-                    "22821d7c063847d66034192c4382df11161dd76bc5d63153097094964b34f077",
-                    "73dc826cd04c905735b0f3accbbb94ca5c7be7bf7d036419f5d458d829a54632",
-                    "72c9ca7b7357b06eb03186de954ae5ff845e813cbe0ad124386e2dd798b98893",
-                    "0cee978c370b916c4c5e41d4932708a420c7c36d8b1cfa50adbea75309f360e0",
-                    "6fb0f789bc0a3fd8368fc3df1d1c8490ced8f93be762de06132f694899d78a7e",
-                    "2e378cf79bddc5ab7ec09138daab5a3df998013ed8dd2eb9b2e7076f4366180d",
-                ][..],
-            ),
-            (
-                "xxhash",
-                &[
-                    "62ca660824624c3437497e946e8ea181",
-                    "081f7c2d3179c6646270b50583b27fc4",
-                    "24368a7501e5028282b272a84f9f008a",
-                    "ee0b6b22276502ee6a05b84306707cec",
-                    "a6d07f480cfe86cf3bdeb8027544441d",
-                    "6d10c668f98d0afbccf95f1a13b4df66",
-                ][..],
-            ),
-            (
-                "xxhash_cbor",
-                &[
-                    "19c6a659fb677d02389e8da894d2d4eb",
-                    "4b3b80fcc29bb967b57f69488228dbe1",
-                    "11988f5420f9c250ed086a9bd3c45e56",
-                    "3413500dd954178d096115d4134a90cf",
-                    "1e9942f3a0fdf085047929645eaa8a93",
-                    "8c712ea7865c86be67237a71f1ae9f4f",
-                ][..],
-            ),
-        ] {
-            let got: Vec<_> = hasher(algo, 4, 0)
-                .hash_request(&req1)
-                .unwrap_or_else(|| panic!("{algo} should hash req1"))
-                .into_iter()
-                .map(|h| hex::encode(h.0))
-                .collect();
-            assert_eq!(got, expected, "case1 {algo}");
-        }
-
-        // Case 2: lookahead=2 overlapping subsequent image and rewinding mm_idx.
-        let req2 = EngineCoreRequest {
-            mm_features: Some(vec![
-                mm_feature("uuid:img-a", 5, 6),
-                mm_feature("uuid:img-b", 15, 3),
-            ]),
-            ..request(tokens.clone())
-        };
-        for (algo, expected) in [
-            (
-                "sha256",
-                &[
-                    "d4faf711ebb4b7a2756048177e719ca27775611ab1d171ef46f173c64bc2c874",
-                    "e6d0f2a59f80519fdd7aaebf4202bf6cb9e06e1bda91eba788cbf050687e5f72",
-                    "6249f790f2dacd8ac7bbc5aa83f6b2cc4a7eddefda3f340082e0f24617c9f84d",
-                    "ded8263876ab2c6ef3245bb7c634ec78aae845e2c43fe38991589590468a8a3b",
-                    "20ee7d27a97abb87f31cd23b57e2a324a68d2215540082f6ae4b639103d1aed7",
-                ][..],
-            ),
-            (
-                "sha256_cbor",
-                &[
-                    "976110a9f2016a1bd4b7b5def6ae6b80ca9f90ad6159ca3a362b6962a468e056",
-                    "d3c75f22f9132076f4fd6e96eceb45106431d6b30498cb7e458fbb2906d60efd",
-                    "25c1a43a755a01b530ebcc59b8953141ecf90314604535318544d5f283d91e0c",
-                    "bd6be60a28d658e59fb62b96baf113f2e546694517dadbfedd7fda0c78da776d",
-                    "7bd88c1c5f24bfad9aecd32c9e1b1d5a02a8c0cda89e20200cc27754f24c7523",
-                ][..],
-            ),
-            (
-                "xxhash",
-                &[
-                    "78d40c6135223c2688f4930d1af3275f",
-                    "148ae1fc450680dd3baf72e915b28fcb",
-                    "fdc5a02a93da28e44a677ee7474b290c",
-                    "e1103a389e7d54d46a23a31dc997feb1",
-                    "b1741b77b421fa60762ce64e89e75375",
-                ][..],
-            ),
-            (
-                "xxhash_cbor",
-                &[
-                    "6f89c7a6943c2d5cdc5a86e408925066",
-                    "d94ad5e0d1420c9c4790db7e89c661c4",
-                    "ab8edeaf066e2ab20cca32de4e4e050e",
-                    "effdc5c2876cc90d19944f9b4a9bac1f",
-                    "645e709f2ba5371f14144d032df2fbd3",
-                ][..],
-            ),
-        ] {
-            let got: Vec<_> = hasher(algo, 4, 2)
-                .hash_request(&req2)
-                .unwrap_or_else(|| panic!("{algo} should hash req2"))
-                .into_iter()
-                .map(|h| hex::encode(h.0))
-                .collect();
-            assert_eq!(got, expected, "case2 {algo}");
-        }
-
-        // Case 2b: lookahead window spanning two MM items -> CBOR hashes
-        // identically while Pickle conservatively falls back to the engine.
-        let req2b = EngineCoreRequest {
-            mm_features: Some(vec![
-                mm_feature("uuid:img-a", 5, 6),
-                mm_feature("uuid:img-b", 13, 3),
-            ]),
-            ..request(tokens.clone())
-        };
-        for algo in ["sha256", "xxhash"] {
-            assert_eq!(
-                hasher(algo, 4, 2).hash_request(&req2b),
-                None,
-                "case2b {algo}"
-            );
-        }
-        for (algo, expected) in [
-            (
-                "sha256_cbor",
-                &[
-                    "976110a9f2016a1bd4b7b5def6ae6b80ca9f90ad6159ca3a362b6962a468e056",
-                    "d3c75f22f9132076f4fd6e96eceb45106431d6b30498cb7e458fbb2906d60efd",
-                    "f9ca6f3f664f3147a43460a38854722ccfc672c54baa75551ffe17e4d5e47510",
-                    "0dac7ebebf68b1c822502df379249d056a72e6cbce226ab8a1ded08ad10c68fe",
-                    "afc84045bdf3657bd02e43eb0234ea6c9a78f52b4f3fa984624d38dbdd3157ff",
-                ][..],
-            ),
-            (
-                "xxhash_cbor",
-                &[
-                    "6f89c7a6943c2d5cdc5a86e408925066",
-                    "d94ad5e0d1420c9c4790db7e89c661c4",
-                    "8b63ec21ee44a000d781ee6cca986cf1",
-                    "d5b9ad88672885d8862b521f69eba059",
-                    "d0accf9b6ce58f9c875eb7646ca01151",
-                ][..],
-            ),
-        ] {
-            let got: Vec<_> = hasher(algo, 4, 2)
-                .hash_request(&req2b)
-                .unwrap()
-                .into_iter()
-                .map(|h| hex::encode(h.0))
-                .collect();
-            assert_eq!(got, expected, "case2b {algo}");
-        }
-
-        // Case 3: two MM items in one block -> CBOR hashes identically, Pickle
-        // conservatively falls back to the engine because `"mm"` is memoized.
-        let req3 = EngineCoreRequest {
-            mm_features: Some(vec![
-                mm_feature("uuid:first", 1, 2),
-                mm_feature("uuid:second", 4, 3),
-            ]),
-            ..request(tokens[..16].to_vec())
-        };
-        for algo in ["sha256", "xxhash"] {
-            assert_eq!(hasher(algo, 8, 0).hash_request(&req3), None, "case3 {algo}");
-        }
-        for (algo, expected) in [
-            (
-                "sha256_cbor",
-                &[
-                    "f163364d3017e230ef0d4156b35305fc64d324fd4f2cd17968b21cab1598d181",
-                    "fd9958de401451d6e30373098688a769d2eaaaae400508d240efec6e1d9e021f",
-                ][..],
-            ),
-            (
-                "xxhash_cbor",
-                &[
-                    "943b6d99b601c7ed0e781154596e148d",
-                    "43c691a8c57faebf8f58e503a57048b0",
-                ][..],
-            ),
-        ] {
-            let got: Vec<_> = hasher(algo, 8, 0)
-                .hash_request(&req3)
-                .unwrap()
-                .into_iter()
-                .map(|h| hex::encode(h.0))
-                .collect();
-            assert_eq!(got, expected, "case3 {algo}");
-        }
-
-        // Case 4: deep negative relative offsets (-63, -127, -191, -255) across
-        // CBOR negative-integer encoding widths.
-        let tokens4: Vec<u32> = (0..320u32).map(|i| i % 1000).collect();
-        let req4 = EngineCoreRequest {
-            mm_features: Some(vec![mm_feature("uuid:long-img", 1, 300)]),
-            ..request(tokens4)
-        };
-        for (algo, expected) in [
-            (
-                "sha256",
-                &[
-                    "719291786d763dd9bcb8c3cdf42cb3f85a16517953cc944290641301bd35d49c",
-                    "76d9ae0ae609e22de84c9eeabbb401139582a9b683542d5934cf2acbbb1e8f0f",
-                    "a2783841a9a5dda03ae96b29f8baec7db1c5057a0448026126e59432564faa56",
-                    "c20f494307ba61a9ec3514093b55bb2a0769ea49caf4b60d088a87586ca1efb3",
-                    "0945a74f743879485a19e60c62d837968de9b0c54905240425df5692f6de1dd7",
-                ][..],
-            ),
-            (
-                "sha256_cbor",
-                &[
-                    "ccc44f2eee53aa60b2703989510d97c13a6f292bcf1483ea370167cef588c596",
-                    "c394df85a892d6c3c3521598450deb506b96eaf5bc6fa998ef370dcebe6ba27f",
-                    "143334324bc1333f94dbdba59989e6e72294b9fe54c83d6591bac980bd3e2498",
-                    "56e76dfebb34caaaacd152a0722b327831669c4888a4c23b4171f5b45cf633b1",
-                    "905976f643b4b59f0213a8f35c35a404073bf1fcbcf2090185537979a6fc50ef",
-                ][..],
-            ),
-            (
-                "xxhash",
-                &[
-                    "6fd25ab3d1afdeb1f4718e362ecba1b7",
-                    "76eea3eceaab59424306af970d0d49b6",
-                    "ef4d8cc44e3a0b83704513efd4853300",
-                    "0d389ee7cc9eef94c1b812dc31d47dfd",
-                    "299493cb43f507937e8c6e6c0ae09ff8",
-                ][..],
-            ),
-            (
-                "xxhash_cbor",
-                &[
-                    "6820e21539299f940dabe3e1d12b9c2e",
-                    "ae862eb0d6ef4a925df3650e47ee22df",
-                    "9d4bdc842685ebb151c21487a7fd5327",
-                    "25699fcc67b3638d124e3f3dcf9ca5f9",
-                    "088bef231d08320be27207c8a8b96cd8",
-                ][..],
-            ),
-        ] {
-            let got: Vec<_> = hasher(algo, 64, 0)
-                .hash_request(&req4)
-                .unwrap()
-                .into_iter()
-                .map(|h| hex::encode(h.0))
-                .collect();
-            assert_eq!(got, expected, "case4 {algo}");
-        }
-    }
-
-    #[test]
     fn unsupported_requests_are_left_to_the_engine() {
         let base = request(vec![1, 2, 3, 4]);
         let empty_mm_req = EngineCoreRequest {
@@ -1212,26 +973,13 @@ mod tests {
         );
 
         // Long prompt (> 8192 tokens) offloads to Tokio's blocking pool and
-        // matches Python golden first/last block hashes.
+        // matches synchronous hashing, which the Python vectors check.
         let long_tokens: Vec<u32> = (0..8208u32).map(|i| (i * 131 + 7) % 151_936).collect();
         let long_req = request(long_tokens);
-        for (algo, expected_first, expected_last) in [
-            (
-                "xxhash",
-                "02e154e63763784bcd796ca21aaa2628",
-                "af612fa74e72f8ab379538a915f3f94a",
-            ),
-            (
-                "xxhash_cbor",
-                "77976c97938ff95d7032d0f74707c396",
-                "823a5e59ff29e97e1e6e221a807af4f1",
-            ),
-        ] {
+        for algo in HASH_ALGOS {
             let h = Arc::new(hasher(algo, 16, 0));
             let async_hashes = h.hash_request_async(&long_req).await.expect("long prompt hashed");
-            assert_eq!(async_hashes.len(), 513);
-            assert_eq!(hex::encode(&async_hashes[0].0), expected_first, "{algo}");
-            assert_eq!(hex::encode(&async_hashes[512].0), expected_last, "{algo}");
+            assert_eq!(async_hashes.len(), 513, "{algo}");
             assert_eq!(Some(async_hashes), h.hash_request(&long_req), "{algo}");
         }
 

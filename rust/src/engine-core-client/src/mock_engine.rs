@@ -30,6 +30,8 @@ pub struct MockEngineConfig {
     pub headless: bool,
     /// `parallel_config_hash` reported in handshake READY.
     pub parallel_config_hash: Option<String>,
+    /// Optional coordination `TCPStore` port reported in handshake HELLO.
+    pub coord_store_port: Option<u16>,
     /// Engine-ready payload reported after INIT, including max model length,
     /// KV block count, and dtype.
     pub ready_response: EngineCoreReadyResponse,
@@ -43,6 +45,7 @@ impl Default for MockEngineConfig {
             local: false,
             headless: true,
             parallel_config_hash: None,
+            coord_store_port: None,
             ready_response: default_ready_response(),
             connect_timeout: Duration::from_secs(5),
         }
@@ -133,6 +136,11 @@ fn ready_message(status: &str, config: &MockEngineConfig) -> ReadyMessage {
         local: Some(config.local),
         headless: Some(config.headless),
         parallel_config_hash: config.parallel_config_hash.clone(),
+        coord_store_port: if status == "HELLO" {
+            config.coord_store_port
+        } else {
+            None
+        },
     }
 }
 

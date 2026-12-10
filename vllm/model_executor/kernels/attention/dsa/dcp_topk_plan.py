@@ -20,7 +20,13 @@ _SHARDED_DCP_TOPK_MIN_ROWS = 256
 _DCP_TOPK_U16_SENTINEL = DCP_TOPK_U16_SENTINEL
 
 
-DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS = 18
+# BF16 logits, upcast to FP32 for the top-k, have a zero low half: the high 16
+# bits of their order-preserving key rank them exactly.
+_BF16_SCORE_BITS = 16
+
+# Local id (plus recursive-halving rank) bits a compact word has room for next
+# to a whole BF16 score key.
+DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS = 32 - _BF16_SCORE_BITS
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +37,8 @@ class DCPTopkCompactWireSpec:
     (clamped to >=1 for valid candidates; 0 marks an invalid `-1` candidate).
     Low `local_id_bits` bits store the rank-local KV position `0..local_max-1`;
     the receiver reconstructs the exact global id from `(src_rank, local_id)`.
+    The plan only issues a split whose score field holds the whole key, so the
+    word ranks candidates exactly as the 8-byte wire does.
     """
 
     wire_score_bits: int
@@ -40,8 +48,8 @@ class DCPTopkCompactWireSpec:
 def dcp_topk_compact_wire_enabled() -> bool:
     """Whether the 4-byte compact DCP candidate wire is enabled.
 
-    Set `VLLM_DCP_TOPK_COMPACT_WIRE=0` to force the legacy 8-byte `(fp32 score,
-    fp32 global_id)` wire.
+    Set `VLLM_DCP_TOPK_COMPACT_WIRE=0` to force the 8-byte `(fp32 score, fp32
+    global_id)` wire.
     """
     val = os.environ.get("VLLM_DCP_TOPK_COMPACT_WIRE", "1").strip().lower()
     return val not in ("0", "false", "no", "off")
@@ -81,11 +89,17 @@ def dcp_topk_compact_wire_spec(
     """Return the 4-byte compact wire spec for static `num_positions`, or None
     to fall back to the 8-byte wire.
 
+    The compact word must carry the whole score key, so that both wires select
+    the same top-k: only BF16 logits (16 score bits) whose local ids, plus
+    `extra_rank_bits`, fit in the remaining 16 bits qualify. FP32 logits need
+    all 32 bits and always take the 8-byte wire.
+
     `extra_rank_bits` reserves intermediate rank bits in the 32-bit wire word
     for bit-reversed recursive-halving reduce-scatter (`log2(W) - 1`).
     """
     if (
         not dcp_topk_compact_wire_enabled()
+        or logits_dtype != torch.bfloat16
         or num_positions is None
         or num_positions <= 0
         or dcp_world_size <= 1
@@ -95,12 +109,9 @@ def dcp_topk_compact_wire_spec(
         return None
     local_max = dcp_decode_logits_width(num_positions, dcp_world_size, cp_interleave)
     local_id_bits = max(1, (local_max - 1).bit_length())
-    id_and_rank_bits = local_id_bits + extra_rank_bits
-    if id_and_rank_bits > DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS:
+    if local_id_bits + extra_rank_bits > DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS:
         return None
-    score_bits = 16 if logits_dtype == torch.bfloat16 else 32
-    wire_score_bits = min(score_bits, 32 - id_and_rank_bits)
     return DCPTopkCompactWireSpec(
-        wire_score_bits=wire_score_bits,
+        wire_score_bits=_BF16_SCORE_BITS,
         local_id_bits=local_id_bits,
     )

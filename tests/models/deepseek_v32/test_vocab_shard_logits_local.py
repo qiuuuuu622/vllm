@@ -26,18 +26,8 @@ from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.models.deepseek_v32.amd.model import (
     DeepseekV32ForCausalLM as AmdDeepseekV32ForCausalLM,
 )
-from vllm.models.deepseek_v32.amd.mtp import DeepseekV32MTP as AmdDeepseekV32MTP
-from vllm.models.deepseek_v32.amd.mtp import (
-    DeepseekV32MultiTokenPredictor as AmdDeepseekV32MultiTokenPredictor,
-)
 from vllm.models.deepseek_v32.nvidia.model import (
     DeepseekV32ForCausalLM as NvidiaDeepseekV32ForCausalLM,
-)
-from vllm.models.deepseek_v32.nvidia.mtp import (
-    DeepseekV32MTP as NvidiaDeepseekV32MTP,
-)
-from vllm.models.deepseek_v32.nvidia.mtp import (
-    DeepseekV32MultiTokenPredictor as NvidiaDeepseekV32MultiTokenPredictor,
 )
 from vllm.v1.worker.gpu.sample.vocab_shard import (
     VocabShardInfo,
@@ -210,11 +200,7 @@ def test_causal_lm_compute_logits_local_matches_shard(
 
 @pytest.mark.parametrize(
     "wrapper_cls,predictor_cls,applies_shared_head_norm",
-    [
-        (NvidiaDeepseekV32MTP, NvidiaDeepseekV32MultiTokenPredictor, False),
-        (AmdDeepseekV32MTP, AmdDeepseekV32MultiTokenPredictor, False),
-        (DeepSeekMTP, DeepSeekMultiTokenPredictor, True),
-    ],
+    [(DeepSeekMTP, DeepSeekMultiTokenPredictor, True)],
 )
 def test_mtp_compute_logits_local_matches_shard(
     monkeypatch: pytest.MonkeyPatch,
@@ -283,11 +269,7 @@ def test_mtp_compute_logits_local_matches_shard(
 
 @pytest.mark.parametrize(
     "wrapper_cls,predictor_cls",
-    [
-        (NvidiaDeepseekV32MTP, NvidiaDeepseekV32MultiTokenPredictor),
-        (AmdDeepseekV32MTP, AmdDeepseekV32MultiTokenPredictor),
-        (DeepSeekMTP, DeepSeekMultiTokenPredictor),
-    ],
+    [(DeepSeekMTP, DeepSeekMultiTokenPredictor)],
 )
 def test_vocab_shard_info_target_and_mtp(
     monkeypatch: pytest.MonkeyPatch,
