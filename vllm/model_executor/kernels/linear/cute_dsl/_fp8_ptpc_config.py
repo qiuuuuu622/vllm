@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Host-only occupancy policy for SM120 FP8 PTPC GEMM."""
+"""Host-only tactic choice for SM120 FP8 PTPC GEMM (`cost_model`)."""
 
 from functools import cache
 
-import torch
-
+from ..cost_model import Calibration, DeviceSpec, Launch, cheapest, device_spec
 from ._fp8_ptpc_layout import K_TILE, TILE_M, TILE_N, PtpcConfig, PtpcLayout
 
 MAX_ROWS_DEFAULT = 32
@@ -13,83 +12,81 @@ MAX_ROWS_NO_SPLIT = 48
 MAX_ROWS_WIDE = 64
 WIDE_DIM_THRESHOLD = 8192
 
+# Fitted to sweeps of the GLM-5.3 projections on RTX 6000D.
+PTPC = Calibration(
+    # A short last wave runs its CTAs at up to three times the bandwidth each.
+    tail=0.35,
+    # Two resident CTAs per SM (three stages each) keep DRAM busy.
+    saturating_depth=2.0,
+    slots_per_sm=3,
+    max_ctas_per_sm=4,
+    # Every N block reads the activation rows again, from L2.
+    reread_cost=0.25,
+    # One K_TILE step of a CTA: barrier, scale loads and the MMA chain.
+    step_bytes=4096,
+    # A split CTA writes its FP32 partial sums, takes a ticket, and the last
+    # one reads them back.
+    split_cta_bytes=24576,
+    split_elem_bytes=16,
+    # Dense FP8 mma.sync per SM and clock on SM120.
+    flops_per_clock=2048,
+    grid_min=1.0,
+    grid_max=4.0,
+)
 
-@cache
-def _device_limits(device_index: int) -> tuple[int, int]:
-    props = torch.cuda.get_device_properties(device_index)
-    smem = props.shared_memory_per_block_optin  # type: ignore[attr-defined]
-    return props.multi_processor_count, smem
+
+def _est_regs(config: PtpcConfig, x_tiles: int) -> int:
+    """Registers per thread: the accumulators grow with the tiles a warp owns."""
+    regs = 40 + 6 * config.b_tiles_n * x_tiles
+    return (regs + 7) // 8 * 8
 
 
-@cache
-def default_config(
-    n: int, k: int, x_tiles: int, device_index: int
-) -> PtpcConfig | None:
-    """Select an occupancy-balanced Split-K config for `(n, k, x_tiles)`."""
-    return select_config(n, k, x_tiles, *_device_limits(device_index))
-
-
-def select_config(
-    n: int, k: int, x_tiles: int, sms: int, smem_limit: int
-) -> PtpcConfig | None:
+def _candidates(n: int, k: int, x_tiles: int):
     rows = x_tiles * TILE_M
-    candidates: list[tuple[bool, float, PtpcConfig]] = []
     for warps_n in (1, 2, 4):
         for warps_k in (2, 4):
-            warps = warps_n * warps_k
-            if warps < 4 or warps > 8:
+            if not 4 <= warps_n * warps_k <= 8:
                 continue
             for b_tiles_n in (1, 2):
                 cta_n = warps_n * b_tiles_n * TILE_N
                 cta_k = warps_k * K_TILE
                 if n % cta_n != 0 or k % cta_k != 0:
                     continue
-                n_blocks = n // cta_n
                 for splits in (1, 2, 3, 4):
-                    if k % (splits * cta_k) != 0:
+                    if k % (splits * cta_k) != 0 or k // (splits * cta_k) < 2:
                         continue
-                    k_iters = k // (splits * cta_k)
-                    if k_iters < 2:
-                        continue
-                    cfg = PtpcConfig(
-                        warps_n, warps_k, splits, stages=3, b_tiles_n=b_tiles_n
+                    cfg = PtpcConfig(warps_n, warps_k, splits, 3, b_tiles_n)
+                    layout = PtpcLayout(n, k, x_tiles, cfg)
+                    yield (
+                        cfg,
+                        Launch(
+                            ctas=layout.n_blocks * splits,
+                            threads=layout.threads,
+                            smem=layout.smem_bytes(),
+                            regs=_est_regs(cfg, x_tiles),
+                            dram_bytes=n * k,
+                            reread_bytes=layout.n_blocks * rows * k,
+                            reread_working_set=rows * k,
+                            steps=layout.n_blocks * k // cta_k,
+                            flops=2 * rows * n * k,
+                            splits=splits,
+                            out_elems=rows * n,
+                        ),
                     )
-                    kernel = PtpcLayout(n, k, x_tiles, cfg)
-                    smem = kernel.smem_bytes()
-                    if smem > smem_limit:
-                        continue
-                    est_regs = 40 + 6 * b_tiles_n * x_tiles
-                    regs_per_cta = ((est_regs + 7) // 8 * 8) * kernel.threads
-                    ctas_per_sm = min(
-                        smem_limit // max(smem, 1),
-                        1536 // kernel.threads,
-                        65536 // max(regs_per_cta, 1),
-                        4,
-                    )
-                    if ctas_per_sm < 1:
-                        continue
-                    total_ctas = n_blocks * splits
-                    slots = sms * min(ctas_per_sm, 3)
-                    waves = -(-total_ctas // slots)
-                    active_ctas = min(total_ctas, slots)
-                    occ_factor = max(1.0, (2.0 * sms) / max(active_ctas, 1))
-                    wave_factor = 1.0 + 0.35 * (waves * active_ctas / total_ctas - 1.0)
-                    total_work = (
-                        n * k
-                        + 0.25 * n_blocks * rows * k
-                        + (n_blocks * k // cta_k) * 4096
-                    )
-                    split_cost = (
-                        (splits * rows * n * 16 + total_ctas * 24576)
-                        if splits > 1
-                        else 0
-                    )
-                    cost = occ_factor * wave_factor * total_work + split_cost
-                    good_grid = sms <= total_ctas <= 4 * sms
-                    candidates.append((not good_grid, cost, cfg))
-    if not candidates:
-        return None
-    return min(candidates, key=lambda item: (item[0], item[1]))[2]
+
+
+def select_config(
+    n: int, k: int, x_tiles: int, device: DeviceSpec
+) -> PtpcConfig | None:
+    """The cheapest config of `(n, k, x_tiles)`, None if none fits."""
+    return cheapest(_candidates(n, k, x_tiles), device, PTPC)
+
+
+@cache
+def default_config(
+    n: int, k: int, x_tiles: int, device_index: int
+) -> PtpcConfig | None:
+    return select_config(n, k, x_tiles, device_spec(device_index))
 
 
 def max_rows_for_shape(n: int, k: int) -> int:
