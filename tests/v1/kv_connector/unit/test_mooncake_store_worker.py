@@ -698,19 +698,33 @@ def _make_hybrid_gdn_kv_cache_config(
     store_tp_size: int = 4,
     num_heads: int = 2,
 ) -> KVCacheConfig:
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-
     full = AttentionSpec(
         block_size=400 * store_tp_size // tp_size,
         num_kv_heads=max(1, num_heads // tp_size),
         head_size=64,
         dtype=None,
     )
-    local_factor = store_tp_size // tp_size
+    return KVCacheConfig(
+        num_blocks=10,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], full),
+            make_kv_cache_group(
+                ["gdn"], _gdn_layer(conv_layout, store_tp_size // tp_size)
+            ),
+        ],
+    )
+
+
+def _gdn_layer(conv_layout: str, local_factor: int = 1):
+    """A 16-token GDN layer whose conv state follows VLLM_SSM_CONV_STATE_LAYOUT:
+    DS keeps the conv dim first, SD puts the state (kernel) dim first."""
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
     conv_shape = (6 * local_factor, 3)
     if conv_layout == "SD":
         conv_shape = conv_shape[::-1]
-    gdn = mamba_layer(
+    return mamba_layer(
         spec_cls=gdn_spec,
         block_size=16,
         shapes=(conv_shape, (local_factor, 2, 2)),
@@ -718,14 +732,6 @@ def _make_hybrid_gdn_kv_cache_config(
         dtypes=(torch.uint8, torch.uint8),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
         enable_prefix_caching=True,
-    )
-    return KVCacheConfig(
-        num_blocks=10,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(["full"], full),
-            make_kv_cache_group(["gdn"], gdn),
-        ],
     )
 
 
@@ -807,6 +813,36 @@ def _patch_worker_runtime(
     monkeypatch.setattr(worker, "get_dcp_group", lambda: dcp_group)
     monkeypatch.setattr(worker, "get_ip", lambda: local_ip)
     monkeypatch.setattr(worker, "LookupKeyServer", MagicMock())
+
+
+def _make_store_worker(
+    monkeypatch,
+    tmp_path,
+    kv_cache_config,
+    *,
+    store=None,
+    **vllm_config,
+) -> mooncake_store_worker.MooncakeStoreWorker:
+    """A MooncakeStoreWorker built by its constructor on one TP rank. `store`
+    stands in for MooncakeDistributedStore; the default accepts every call."""
+    if store is None:
+        store = MagicMock()
+        store.setup.return_value = 0
+        store.register_buffer.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+    return worker.MooncakeStoreWorker(_make_vllm_config(**vllm_config), kv_cache_config)
 
 
 def test_create_mem_pool_returns_none_when_unconfigured():
@@ -4306,17 +4342,17 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     assert w.token_dbs[0].chunk_size == 64
 
 
+@pytest.mark.parametrize("conv_layout", ["DS", "SD"])
 @pytest.mark.parametrize("dcp_size", [2, 4])
 def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
-    tmp_path, monkeypatch, dcp_size
+    tmp_path, monkeypatch, dcp_size, conv_layout
 ):
     """With one-block DCP interleave, every TP-replicated chunk is PUT once by
     the rank owning its block, under the keys and namespace of DCP=1, and each
     rank loads exactly the chunks it owns."""
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
-    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", conv_layout)
     tp_size, block = 4, 16
     store = MagicMock()
     store.setup.return_value = 0
@@ -4341,14 +4377,7 @@ def test_worker_dcp_block_owned_writes_the_entries_of_dcp1(
         mla = MLAAttentionSpec(
             block_size=block, num_kv_heads=1, head_size=64, dtype=None
         )
-        gdn = mamba_layer(
-            spec_cls=gdn_spec,
-            block_size=block,
-            shapes=((6, 3), (1, 2, 2)),
-            dtypes=(torch.uint8, torch.uint8),
-            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            enable_prefix_caching=True,
-        )
+        gdn = _gdn_layer(conv_layout)
         return worker.MooncakeStoreWorker(
             _make_vllm_config(
                 rank=tp_rank,
@@ -6404,7 +6433,9 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
         {"enable_store_tp_lcm": True, "prefill_tp_sizes": [1, 2]},
     ],
 )
-def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
+def test_register_kv_caches_uses_transfer_group_memory_domain(
+    tmp_path, monkeypatch, extra_config
+):
     """Derived GPU caches must not change host-source transfer addresses."""
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
@@ -6452,25 +6483,15 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         kv_cache_groups=[source_group, indexer_group],
         hisparse_host_num_blocks=host_num_blocks,
     )
-    worker = _make_bare_worker(num_gpu_blocks=gpu_num_blocks)
-    worker._kv_cache_config = config
-    worker._kv_cache_groups = list(config.transfer_groups)
-    worker.cache_config.prefix_match_unit = None
-    assert isinstance(worker.cache_config.get_resolved_kv_cache_layout, MagicMock)
-    worker.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.LBHNC
-    worker._group_tp_replication_factors = (
-        worker._compute_group_tp_replication_factors()
+    worker = _make_store_worker(
+        monkeypatch, tmp_path, config, extra_config=extra_config
     )
-    worker.store_tp_size, store_format, plans = worker._select_store_layout(
-        extra_config
-    )
-    worker.token_dbs = worker._build_token_databases(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)), plans
-    )
+    assert [g.layer_names for g in worker._kv_cache_groups] == [["source"]]
     assert worker.store_tp_size is None
     assert isinstance(worker.token_dbs[0].store_layout, RankLocalStoreLayout)
     if extra_config:
-        assert store_format.startswith("rank_local_tp1")
+        key = worker.token_dbs[0].store_layout.key_for(0, BlockHash(b"h"))
+        assert "@store_format:rank_local_tp1" in key
     source = torch.zeros(host_num_blocks, page_size, dtype=torch.uint8)
     indexer = torch.zeros(gpu_num_blocks, page_size, dtype=torch.uint8)
 
@@ -6584,6 +6605,9 @@ class _FakeRegistrationStore:
         self.registered: dict[int, int] = {}
         self.fail: tuple[str, int] | None = None
 
+    def setup(self, *args, **kwargs) -> int:
+        return 0
+
     def register_buffer(self, addr: int, length: int) -> int:
         if self.fail == ("register", addr) or addr in self.registered:
             return -1
@@ -6597,52 +6621,61 @@ class _FakeRegistrationStore:
         return 0
 
 
-def _registered_worker(kind: str = "dense"):
-    """A worker that registered its KV caches with a fake store, plus the device
-    and host regions it registered."""
-    worker = _make_bare_worker(num_gpu_blocks=2)
-    if kind == "dense":  # two device regions
-        worker.token_dbs[0].store_layout = MagicMock()
-        caches = {n: torch.zeros(2, 4) for n in ("layer0", "__cross_layer__")}
-    else:  # one host region and one device region
-        from vllm.v1.kv_cache_interface import KVCacheTensor
+def _host_source_kv_cache_config() -> KVCacheConfig:
+    """A host-resident source group (4 blocks) and a 2-block device group."""
+    from vllm.v1.kv_cache_interface import KVCacheTensor
 
-        spec = AttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
-        )
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
+    )
+    return KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4 * 32,
+                layers=["source"],
+                layer_stride=4 * 32,
+                block_stride=32,
+                host_resident=True,
+            ),
+            KVCacheTensor(
+                size=2 * 32, layers=["layer0"], layer_stride=2 * 32, block_stride=32
+            ),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["source"], spec, host_resident=True),
+            make_kv_cache_group(["layer0"], spec),
+        ],
+        hisparse_host_num_blocks=4,
+    )
+
+
+def _host_source_caches() -> dict[str, torch.Tensor]:
+    return {
+        "source": torch.zeros(4, 32, dtype=torch.uint8),
+        "layer0": torch.zeros(2, 32, dtype=torch.uint8),
+    }
+
+
+def _registered_worker(monkeypatch, tmp_path, kind: str = "dense"):
+    """A constructed worker that registered its KV caches with a fake store,
+    plus the device and host regions it registered."""
+    if kind == "dense":  # two device regions
+        spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
         config = KVCacheConfig(
             num_blocks=2,
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=4 * 32,
-                    layers=["source"],
-                    layer_stride=4 * 32,
-                    block_stride=32,
-                    host_resident=True,
-                ),
-                KVCacheTensor(
-                    size=2 * 32, layers=["layer0"], layer_stride=2 * 32, block_stride=32
-                ),
-            ],
-            kv_cache_groups=[
-                make_kv_cache_group(["source"], spec, host_resident=True),
-                make_kv_cache_group(["layer0"], spec),
-            ],
-            hisparse_host_num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer0", "__cross_layer__"], spec)],
         )
-        worker._kv_cache_config = config
-        worker._kv_cache_groups = list(config.transfer_groups)
-        worker.token_dbs = [
-            ChunkedTokenDatabase(
-                KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16
-            )
-            for _ in worker._kv_cache_groups
-        ]
-        caches = {
-            "source": torch.zeros(4, 32, dtype=torch.uint8),
-            "layer0": torch.zeros(2, 32, dtype=torch.uint8),
-        }
-    worker.store = _FakeRegistrationStore()
+        caches = {n: torch.zeros(2, 4) for n in ("layer0", "__cross_layer__")}
+    else:  # one host region and one device region
+        config = _host_source_kv_cache_config()
+        caches = _host_source_caches()
+    worker = _make_store_worker(
+        monkeypatch, tmp_path, config, store=_FakeRegistrationStore()
+    )
+    if kind == "dense":
+        worker.token_dbs[0].store_layout = MagicMock()
     _register_with_mocked_threads(worker, caches)
     worker.kv_send_thread = SimpleNamespace(request_queue=queue.Queue())
     host = {c.data_ptr(): c.nbytes for n, c in caches.items() if n == "source"}
@@ -6665,47 +6698,14 @@ def test_reused_engine_skips_device_kv_registration():
 
 
 @pytest.mark.cpu_test
-def test_reused_engine_registers_host_kv_only():
-    from vllm.v1.kv_cache_interface import KVCacheTensor
-
-    store_worker = _make_bare_worker(num_gpu_blocks=2)
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
+def test_reused_engine_registers_host_kv_only(tmp_path, monkeypatch):
+    store = _FakeRegistrationStore()
+    store_worker = _make_store_worker(
+        monkeypatch, tmp_path, _host_source_kv_cache_config(), store=store
     )
-    config = KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=4 * 32,
-                layers=["source"],
-                layer_stride=4 * 32,
-                block_stride=32,
-                host_resident=True,
-            ),
-            KVCacheTensor(
-                size=2 * 32, layers=["layer0"], layer_stride=2 * 32, block_stride=32
-            ),
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(["source"], spec, host_resident=True),
-            make_kv_cache_group(["layer0"], spec),
-        ],
-        hisparse_host_num_blocks=4,
-    )
-    store_worker._kv_cache_config = config
-    store_worker._kv_cache_groups = list(config.transfer_groups)
-    store_worker.token_dbs = [
-        ChunkedTokenDatabase(KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16)
-        for _ in store_worker._kv_cache_groups
-    ]
     _enable_reuse(store_worker)
-    caches = {
-        "source": torch.zeros(4, 32, dtype=torch.uint8),
-        "layer0": torch.zeros(2, 32, dtype=torch.uint8),
-    }
-    store_worker.store = _FakeRegistrationStore()
-    _register_with_mocked_threads(store_worker, caches)
-    assert store_worker.store.registered == {}
+    _register_with_mocked_threads(store_worker, _host_source_caches())
+    assert store.registered == {}
     assert store_worker._device_regions == {}
 
 
@@ -6724,10 +6724,12 @@ def test_reused_engine_sleep_cycle_is_noop():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("kind", ["dense", "hisparse"])
-def test_sleep_cycle_releases_and_restores_device_regions(kind: str):
+def test_sleep_cycle_releases_and_restores_device_regions(
+    tmp_path, monkeypatch, kind: str
+):
     """Asleep, only host regions stay registered; waking registers the same
     device addresses and lengths again. Both calls are idempotent."""
-    worker, device, host = _registered_worker(kind)
+    worker, device, host = _registered_worker(monkeypatch, tmp_path, kind)
     assert device and worker.store.registered == device | host
     worker.restore_kv_caches()  # a wake-up without a sleep
     for _ in range(2):
@@ -6741,9 +6743,9 @@ def test_sleep_cycle_releases_and_restores_device_regions(kind: str):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("op", ["unregister", "register"])
-def test_failed_store_call_raises_and_retry_converges(op: str):
+def test_failed_store_call_raises_and_retry_converges(tmp_path, monkeypatch, op: str):
     """A failed region keeps its state and is the only one a retry touches."""
-    worker, device, _ = _registered_worker()
+    worker, device, _ = _registered_worker(monkeypatch, tmp_path)
     if op == "register":
         worker.unregister_kv_caches()
     step = worker.restore_kv_caches if op == "register" else worker.unregister_kv_caches
