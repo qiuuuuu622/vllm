@@ -4,11 +4,15 @@
 
 import glob
 import tempfile
+from types import SimpleNamespace
+from unittest import mock
 
 import huggingface_hub.constants
 import pytest
 import torch
 
+from vllm.config.load import LoadConfig
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
@@ -18,6 +22,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 from vllm.model_executor.model_loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from vllm.model_executor.models.interfaces import MixtureOfExperts
 
 # ---------------------------------------------------------------------------
 # Unit tests for parse_expert_id
@@ -506,3 +511,237 @@ class TestEpFilterOnSyntheticMoeWeights:
         # Experts 2, 3, 4 are on rank 0's plain partition and stay filtered.
         expert_names = {n for n in loaded if parse_expert_id(n) is not None}
         assert len(expert_names) == 5 * 3
+
+
+# ---------------------------------------------------------------------------
+# DefaultModelLoader sizes the filter from the layers the model allocated
+# ---------------------------------------------------------------------------
+
+# A DeepSeek-V4.1 DSpark draft allocates `dspark_n_routed_experts` experts but
+# shares the target's HF config, whose `n_routed_experts` the filter used.
+DRAFT_EXPERTS = 128
+TARGET_EXPERTS = 384
+DRAFT_LAYERS = 3
+PROJS = ("w1", "w2", "w3")
+
+
+def _vllm_config(
+    *,
+    dp_size: int,
+    tp_size: int = 1,
+    num_redundant_experts: int | None = None,
+    enable_expert_parallel: bool = True,
+    enable_ep_weight_filter: bool = True,
+) -> SimpleNamespace:
+    """`num_redundant_experts` enables EPLB."""
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp_size,
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=1,
+            enable_expert_parallel=enable_expert_parallel,
+            enable_ep_weight_filter=enable_ep_weight_filter,
+            enable_elastic_ep=False,
+            enable_eplb=num_redundant_experts is not None,
+            expert_placement_strategy="linear",
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=num_redundant_experts or 0
+            ),
+        )
+    )
+
+
+class _MoEModel(torch.nn.Module, MixtureOfExperts):
+    def __init__(
+        self,
+        num_logical: int,
+        num_physical: int,
+        ep_size: int,
+        ep_rank: int,
+        routed_experts: bool = True,
+        use_ep: bool = True,
+    ):
+        from vllm.model_executor.layers.fused_moe.routed_experts import (
+            RoutedExperts,
+        )
+
+        super().__init__()
+        self.expert_weights = []
+        self.moe_layers = []
+        self.num_moe_layers = DRAFT_LAYERS
+        self.num_expert_groups = 1
+        self.num_logical_experts = self.num_routed_experts = num_logical
+        self.num_physical_experts = num_physical
+        self.num_local_physical_experts = num_physical // ep_size
+        self.num_shared_experts = 1
+        self.num_redundant_experts = num_physical - num_logical
+        self.layers = torch.nn.ModuleList()
+        for _ in range(DRAFT_LAYERS if routed_experts else 0):
+            layer = object.__new__(RoutedExperts)
+            torch.nn.Module.__init__(layer)
+            layer.moe_config = SimpleNamespace(
+                num_logical_experts=num_logical,
+                num_experts=num_physical,
+                use_ep=use_ep,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+            )
+            layer.expert_placement_strategy = "linear"
+            self.layers.append(layer)
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        raise NotImplementedError
+
+
+def _init_filter(
+    model: torch.nn.Module,
+    current_config: SimpleNamespace,
+    dp_rank: int = 0,
+    tp_rank: int = 0,
+    loading_config: SimpleNamespace | None = None,
+) -> DefaultModelLoader:
+    """Init the filter of a loader loading `model` for `loading_config` while
+    the current config is `current_config`."""
+    loader = DefaultModelLoader(LoadConfig())
+    loader._vllm_config = loading_config
+    model_config = SimpleNamespace(is_moe=True, get_num_experts=lambda: TARGET_EXPERTS)
+    with (
+        mock.patch("vllm.config.get_current_vllm_config", return_value=current_config),
+        mock.patch(
+            "vllm.distributed.get_dp_group",
+            return_value=SimpleNamespace(rank_in_group=dp_rank),
+        ),
+        mock.patch(
+            "vllm.distributed.get_tensor_model_parallel_rank", return_value=tp_rank
+        ),
+    ):
+        loader._init_ep_weight_filter(model, model_config)
+    return loader
+
+
+@pytest.fixture(scope="module")
+def draft_checkpoint(tmp_path_factory) -> list[str]:
+    from safetensors.torch import save_file
+
+    tensors = {"mtp.0.attn.wq_a.weight": torch.zeros(2, 2)}
+    for layer in range(DRAFT_LAYERS):
+        prefix = f"mtp.{layer}.ffn"
+        tensors[f"{prefix}.shared_experts.w1.weight"] = torch.zeros(2, 2)
+        for expert in range(DRAFT_EXPERTS):
+            for proj in PROJS:
+                name = f"{prefix}.experts.{expert}.{proj}"
+                tensors[f"{name}.weight"] = torch.zeros(2, 2)
+                tensors[f"{name}.scale"] = torch.zeros(2)
+    path = str(tmp_path_factory.mktemp("dspark") / "model.safetensors")
+    save_file(tensors, path)
+    return [path]
+
+
+class TestDefaultLoaderEpWeightFilter:
+    @pytest.mark.parametrize("routed_experts", [True, False])
+    @pytest.mark.parametrize("enable_eplb", [False, True])
+    @pytest.mark.parametrize("ep_size", [8, 16])
+    def test_dspark_draft_rank_loads_exactly_its_own_experts(
+        self, draft_checkpoint, ep_size, enable_eplb, routed_experts
+    ):
+        """Each EP rank loads exactly the draft experts its slots hold, not a
+        shard of the 384 experts the shared HF config reports."""
+        redundant = ep_size if enable_eplb else 0
+        slots = (DRAFT_EXPERTS + redundant) // ep_size
+        vllm_config = _vllm_config(
+            dp_size=ep_size, num_redundant_experts=redundant if enable_eplb else None
+        )
+        loaded, own = {}, {}
+        for rank in range(ep_size):
+            model = _MoEModel(
+                DRAFT_EXPERTS, DRAFT_EXPERTS + redundant, ep_size, rank, routed_experts
+            )
+            loader = _init_filter(model, vllm_config, dp_rank=rank)
+            names = [
+                name
+                for name, _ in safetensors_weights_iterator(
+                    draft_checkpoint, False, local_expert_ids=loader.local_expert_ids
+                )
+                if parse_expert_id(name) is not None and name.endswith(".weight")
+            ]
+            loaded[rank] = {parse_expert_id(name) for name in names}
+            assert len(names) == len(loaded[rank]) * DRAFT_LAYERS * len(PROJS)
+            # EPLB's initial placement fills slot p with logical expert p % E.
+            own[rank] = {
+                p % DRAFT_EXPERTS for p in range(rank * slots, (rank + 1) * slots)
+            }
+        assert loaded == own
+
+    @pytest.mark.parametrize("routed_experts", [True, False])
+    @pytest.mark.parametrize("enable_eplb", [False, True])
+    @pytest.mark.parametrize("ep_size", [8, 16])
+    def test_layout_matching_config_keeps_config_ids(
+        self, ep_size, enable_eplb, routed_experts
+    ):
+        """Models allocating the config's expert count filter as before."""
+        redundant = ep_size if enable_eplb else 0
+        vllm_config = _vllm_config(
+            dp_size=ep_size, num_redundant_experts=redundant if enable_eplb else None
+        )
+        for rank in range(ep_size):
+            model = _MoEModel(
+                TARGET_EXPERTS,
+                TARGET_EXPERTS + redundant,
+                ep_size,
+                rank,
+                routed_experts,
+            )
+            expected = (
+                compute_eplb_local_expert_ids(TARGET_EXPERTS, redundant, ep_size, rank)
+                if enable_eplb
+                else compute_local_expert_ids(TARGET_EXPERTS, ep_size, rank)
+            )
+            loader = _init_filter(model, vllm_config, dp_rank=rank)
+            assert loader.ep_filter_enabled
+            assert loader.local_expert_ids == expected
+
+    def test_draft_uses_its_own_vllm_config(self):
+        """The current config stays the target's (TP=8, EP) while a TP=1 draft
+        loads; the draft's own config disables the filter."""
+        model = _MoEModel(DRAFT_EXPERTS, DRAFT_EXPERTS, 1, 0, use_ep=False)
+        loader = _init_filter(
+            model,
+            _vllm_config(dp_size=1, tp_size=8),
+            tp_rank=3,
+            loading_config=_vllm_config(dp_size=1),
+        )
+        assert not loader.ep_filter_enabled
+        assert loader.local_expert_ids is None
+
+    @pytest.mark.parametrize(
+        "num_physical, routed_experts, use_ep",
+        [
+            # Physical slots that are not logical + redundant experts.
+            (120, True, True),
+            (120, False, True),
+            # A MoE layer without expert parallelism needs every expert.
+            (DRAFT_EXPERTS, True, False),
+        ],
+    )
+    def test_unfit_layout_loads_all_experts(self, num_physical, routed_experts, use_ep):
+        model = _MoEModel(DRAFT_EXPERTS, num_physical, 8, 1, routed_experts, use_ep)
+        loader = _init_filter(model, _vllm_config(dp_size=8), dp_rank=1)
+        assert loader.ep_filter_enabled
+        assert loader.local_expert_ids is None
+
+    @pytest.mark.parametrize(
+        "vllm_config",
+        [
+            # K3.1 on B300 and MI350X: TP8 without expert parallelism.
+            _vllm_config(dp_size=1, tp_size=8, enable_expert_parallel=False),
+            _vllm_config(dp_size=8, enable_ep_weight_filter=False),
+        ],
+    )
+    def test_unused_filter_does_not_inspect_model(self, vllm_config):
+        model = torch.nn.Module()
+        model.modules = mock.Mock(side_effect=AssertionError("model inspected"))
+        loader = _init_filter(model, vllm_config, tp_rank=3)
+        assert not loader.ep_filter_enabled
+        assert loader.local_expert_ids is None

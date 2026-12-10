@@ -37,6 +37,9 @@ class BaseModelLoader(ABC):
 
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
+        # The config `load_into` loads for; while a draft loads, the current
+        # config is still the target's.
+        self._vllm_config: VllmConfig | None = None
 
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         """Get weights memory from external process;
@@ -161,6 +164,7 @@ class BaseModelLoader(ABC):
         """Load this loader's weights into a model from `initialize` and
         process them into kernel format."""
         target_device = _load_device(vllm_config)
+        self._vllm_config = vllm_config
         with set_default_torch_dtype(model_config.dtype):
             try:
                 logger.debug("Loading weights on %s ...", target_device)
