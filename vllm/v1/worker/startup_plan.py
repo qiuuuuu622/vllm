@@ -98,6 +98,28 @@ def compute_plan_fingerprint(
     return digest[:16]
 
 
+def _boot_fingerprint(worker: "Worker") -> str:
+    """This boot's plan fingerprint, computed once at its first use.
+
+    The apply step runs before memory profiling and the save step after
+    warmup, and the config can change in between: B300 Kimi-K3.1 boots see
+    `hf_config.model_type` go from "kimi_k3" to "kimi_k31", because both model
+    types register the same config class and registration sets the class
+    attribute. A plan saved under the later key is never found by the next
+    boot's apply step, so both steps use the key the apply step computes.
+    """
+    fingerprint = getattr(worker, "_startup_plan_fingerprint", None)
+    if fingerprint is None:
+        fingerprint = compute_plan_fingerprint(
+            worker.vllm_config,
+            worker.rank,
+            worker.parallel_config.world_size,
+            _pp_transport_in_use(worker),
+        )
+        worker._startup_plan_fingerprint = fingerprint
+    return fingerprint
+
+
 def _plan_path(fingerprint: str) -> str:
     """Plans are regenerable derived state, so they live under the standard
     vLLM cache root (like the torch.compile cache) and relocate with
@@ -158,12 +180,7 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
         or worker.cache_config.kv_cache_memory_bytes is not None
     ):
         return
-    fingerprint = compute_plan_fingerprint(
-        worker.vllm_config,
-        worker.rank,
-        worker.parallel_config.world_size,
-        _pp_transport_in_use(worker),
-    )
+    fingerprint = _boot_fingerprint(worker)
     plan = _load_plan(fingerprint)
     if plan is None:
         # The other ranks wait for this rank's vote.
@@ -193,12 +210,7 @@ def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> Non
     Active when `VLLM_ENABLE_STARTUP_PLAN=1`; I/O failures log a warning."""
     if not envs.VLLM_ENABLE_STARTUP_PLAN:
         return
-    fingerprint = compute_plan_fingerprint(
-        worker.vllm_config,
-        worker.rank,
-        worker.parallel_config.world_size,
-        _pp_transport_in_use(worker),
-    )
+    fingerprint = _boot_fingerprint(worker)
     path = _plan_path(fingerprint)
     payload = {
         "schema": PLAN_SCHEMA_VERSION,
