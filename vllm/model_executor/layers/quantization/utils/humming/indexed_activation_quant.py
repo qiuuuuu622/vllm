@@ -18,7 +18,6 @@ from typing import Any
 
 import torch
 
-import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -185,8 +184,7 @@ def resolve_indexed_activation_quant(
 ) -> IndexedActivationQuantPlan | None:
     """Resolve whether indexed w2 input processing can run on the fused kernel."""
     if (
-        not envs.VLLM_HUMMING_FUSED_INDEXED_INPUT
-        or activation is None
+        activation is None
         or scatter_idx is not None
         or num_valid_tokens is not None
         or (hadamard_block_size is not None and hadamard_block_size > 1)

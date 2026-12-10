@@ -309,6 +309,10 @@ class MoERunner(MoERunnerInterface):
         # experts: `(runner, hidden_states, router_logits, input_ids)` ->
         # `(topk_weights, topk_ids)`, or None where it does not apply.
         self.routing_front: RoutingFront | None = None
+        # Opt-in flag set by models whose immediately following mHC boundary
+        # consumes chunked rows incrementally and waits on the deferred final
+        # RDMA chunk combine before touching trailing rows.
+        self._defer_last_combine_to_next_mhc: bool = False
 
         # When both gates are present and FSE is enabled, fuse their
         # weight matrices into [num_experts + num_shared, hidden] so one
@@ -321,11 +325,15 @@ class MoERunner(MoERunnerInterface):
         self._shared_experts: SharedExperts | None = None
         if shared_experts is not None:
             can_overlap = lambda: self._quant_method.mk_can_overlap_shared_experts
+            prefers_multi_stream = lambda: (
+                self._quant_method.mk_prefers_multi_stream_shared_experts
+            )
             self._shared_experts = SharedExperts(
                 shared_experts,
                 moe_config=moe_config,
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
+                mk_prefers_multi_stream_shared_experts=prefers_multi_stream,
             )
 
         # Needed for string -> MoERunner layer lookup in custom ops.
@@ -422,6 +430,12 @@ class MoERunner(MoERunnerInterface):
         ):
             return None
         return kernel.input_quant_key()
+
+    @property
+    def _expected_routed_input_quant_key(self) -> QuantKey | None:
+        """QuantKey accepted by `_forward_impl` for `hidden_states` after any
+        `routed_input_transform` has already run."""
+        return self.routed_input_quant_key
 
     def apply_routed_input_transform(
         self,
@@ -694,6 +708,31 @@ class MoERunner(MoERunnerInterface):
             and not self.moe_config.is_lora_enabled
         )
 
+    def _supports_chunk_pipeline_accumulate_shared_output(self) -> bool:
+        """Whether the cross-chunk RDMA pipeline can accumulate routed outputs
+        directly into `shared_output` inside `combine(..., accumulate=True)`."""
+        moe_kernel = self._quant_method.moe_kernel
+        if (
+            self._shared_experts is None
+            or self.routed_experts.quant_method.is_monolithic
+            or moe_kernel is None
+            or not isinstance(moe_kernel.impl, mk.FusedMoEKernelModularImpl)
+            or self.moe_config.tp_size != 1
+            or self.moe_config.is_sequence_parallel
+            or self.routed_scaling_factor != 1.0
+            or self.routed_output_transform is not None
+            or self.do_naive_dispatch_combine
+            or self.moe_config.pcp_size != 1
+            or self.moe_config.is_lora_enabled
+            or isinstance(self.router, ZeroExpertRouter)
+        ):
+            return False
+        pf = moe_kernel.impl.prepare_finalize
+        return (
+            pf.supports_chunk_pipeline()
+            and pf.supports_chunk_pipeline_combine_accumulate()
+        )
+
     def supports_padded_output_rows(self) -> bool:
         """Whether `forward(..., output_row_multiple=...)` can emit a
         zero-padded `[round_up(m, row_multiple), H]` buffer in place."""
@@ -907,18 +946,36 @@ class MoERunner(MoERunnerInterface):
                 output_container[m:].zero_()
                 routed_output_buf = output_container[:m]
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=None if accumulated_shared else self._shared_experts,
-                shared_experts_input=(
-                    None if accumulated_shared else shared_experts_input
-                ),
-                eplb_state=eplb_state if fuse_eplb else None,
-                output=routed_output_buf,
-                accumulate_output=accumulate_output,
+            chunk_pipe_pf = (
+                modular_impl.prepare_finalize
+                if modular_impl is not None
+                and combine_shared_output
+                and not accumulated_shared
+                and self._supports_chunk_pipeline_accumulate_shared_output()
+                else None
             )
+            if chunk_pipe_pf is not None:
+                chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = True
+                chunk_pipe_pf._chunk_pipeline_defer_last_combine = (
+                    self._defer_last_combine_to_next_mhc
+                )
+            try:
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=None if accumulated_shared else self._shared_experts,
+                    shared_experts_input=(
+                        None if accumulated_shared else shared_experts_input
+                    ),
+                    eplb_state=eplb_state if fuse_eplb else None,
+                    output=routed_output_buf,
+                    accumulate_output=accumulate_output,
+                )
+            finally:
+                if chunk_pipe_pf is not None:
+                    chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = False
+                    chunk_pipe_pf._chunk_pipeline_defer_last_combine = False
             if output_container is not None:
                 assert isinstance(fused_out, torch.Tensor)
                 assert routed_output_buf is not None
@@ -932,10 +989,12 @@ class MoERunner(MoERunnerInterface):
         if accumulated_shared:
             return None, fused_out
 
-        return (
-            self._shared_experts.output if self._shared_experts is not None else None,
-            fused_out,
-        )
+        if self._shared_experts is not None:
+            if combine_shared_output:
+                return self._shared_experts.pop_ready_output(), fused_out
+            return self._shared_experts.output, fused_out
+
+        return None, fused_out
 
     def _sequence_parallel_context(self):
         """Return a context manager for sequence-parallel token
@@ -1023,9 +1082,9 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        combine_shared_in_impl = (
-            og_hidden_dim_pre_xform is None
-            and self.supports_accumulate_into_shared_output()
+        combine_shared_in_impl = og_hidden_dim_pre_xform is None and (
+            self.supports_accumulate_into_shared_output()
+            or self._supports_chunk_pipeline_accumulate_shared_output()
         )
         effective_row_multiple = (
             output_row_multiple
@@ -1282,7 +1341,7 @@ class MoERunner(MoERunnerInterface):
         # TODO(bnell): this can be removed after MK migration is complete.
         self.routed_experts._ensure_moe_quant_config_init()
         if isinstance(hidden_states, QuantizedActivation):
-            assert hidden_states.quant_key == self.routed_input_quant_key, (
+            assert hidden_states.quant_key == self._expected_routed_input_quant_key, (
                 f"The routed experts take no {hidden_states.quant_key} input."
             )
 

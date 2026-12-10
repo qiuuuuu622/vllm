@@ -4977,6 +4977,32 @@ def test_dsv41_kv_record_changes_compatibility_hash(monkeypatch):
     assert len(hashes) == 3
 
 
+@pytest.mark.skip_global_cleanup
+def test_dsv41_cake_footer_changes_compatibility_hash(monkeypatch):
+    """SM12x Cake sparse-MLA uses page-footer KV scales instead of inline
+    per-token scales; NIXL peers must match on flashinfer_sparse_mla_kernel."""
+    monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    inline_cfg = create_vllm_config()
+    cake_cfg_p = create_vllm_config()
+    cake_cfg_d = create_vllm_config()
+    for cfg in (inline_cfg, cake_cfg_p, cake_cfg_d):
+        cfg.cache_config.cache_dtype = "nvfp4_ds_mla"
+    cake_cfg_p.kernel_config.flashinfer_sparse_mla_kernel = "cake"
+    cake_cfg_d.kernel_config.flashinfer_sparse_mla_kernel = "cake"
+
+    inline_hash = compute_nixl_compatibility_hash(
+        inline_cfg, "FLASHINFER_MLA_SPARSE_DSV41"
+    )
+    cake_hash_p = compute_nixl_compatibility_hash(
+        cake_cfg_p, "FLASHINFER_MLA_SPARSE_DSV41"
+    )
+    cake_hash_d = compute_nixl_compatibility_hash(
+        cake_cfg_d, "FLASHINFER_MLA_SPARSE_DSV41"
+    )
+    assert cake_hash_p == cake_hash_d
+    assert cake_hash_p != inline_hash
+
+
 def test_missing_speculative_config_changes_compatibility_hash():
     regular_config = create_vllm_config()
     speculative_config = create_vllm_config()

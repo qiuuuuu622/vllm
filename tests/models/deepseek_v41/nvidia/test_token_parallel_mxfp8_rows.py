@@ -119,6 +119,7 @@ def test_take_mxfp8_rows(key, b12x, takes):
     moe = SimpleNamespace(
         experts=SimpleNamespace(routed_input_quant_key=key),
         shared_experts=SimpleNamespace(gate_up_proj=gate_up),
+        token_parallel_row_codec="nvfp4",
     )
     model.DeepseekV4MoE.take_mxfp8_rows(moe)
     assert moe.takes_mxfp8_rows is takes

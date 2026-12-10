@@ -133,6 +133,7 @@ def test_init_fails_closed(monkeypatch):
     def all_reduce(tensor, op=None, group=None):
         # A peer without symmetric memory: the MIN is 0.
         assert op == torch.distributed.ReduceOp.MIN
+        assert tensor.device.type == "cpu"
         collectives.append(int(tensor[0]))
         tensor.fill_(0)
 
@@ -154,7 +155,9 @@ def test_init_fails_closed(monkeypatch):
     assert gate.init_dcp_topk_merge(config(dcp_size=32), TOPK) == 0
     assert collectives == []
     gate._MERGE_INIT.clear()
-    assert gate.init_dcp_topk_merge(config(), TOPK) == 0
+    # Warm-pool (tuning mode) builds the model under a meta default device.
+    with torch.device("meta"):
+        assert gate.init_dcp_topk_merge(config(), TOPK) == 0
     assert collectives == [1]
     assert gate.init_dcp_topk_merge(config(), TOPK) == 0  # cached
     assert collectives == [1]

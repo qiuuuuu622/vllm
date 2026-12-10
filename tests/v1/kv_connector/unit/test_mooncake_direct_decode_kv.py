@@ -308,6 +308,7 @@ def _fake_kv_cache_manager() -> SimpleNamespace:
         block_pool=BlockPool(
             num_gpu_blocks=64, enable_caching=True, hash_block_size=64
         ),
+        ssm_block_pool=None,
         get_num_cached_tokens=lambda request: 0,
         get_state_checkpoint_tokens=lambda num_tokens: 0,
     )
@@ -1430,11 +1431,12 @@ class TestAsyncWritebackQueueAndPinning:
         sched.enable_partial_hash_hits = False
         sched._store_group_ids = (0,)
         sched._store_group_id_by_kv_cache_group_id = {0: 0}
+        sched._store_group_pool_ids = (0,)
         sched._boundary_state_group_ids = frozenset()
         sched._store_coord = coord
-        sched._gpu_block_pool = BlockPool(
-            num_gpu_blocks=32, enable_caching=True, hash_block_size=16
-        )
+        sched._gpu_block_pools = {
+            0: BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=16)
+        }
         sched._num_workers = 1
         sched._next_store_job_id = 0
         sched._pinned_saves = {}
@@ -1459,7 +1461,7 @@ class TestAsyncWritebackQueueAndPinning:
             put_started_event=put_started,
         )
         sched = self._make_bare_store_scheduler(coord)
-        pool = sched._gpu_block_pool
+        pool = sched._gpu_block_pools[0]
 
         thread.start()
         assert ready.wait(timeout=5.0)
@@ -1545,7 +1547,7 @@ class TestAsyncWritebackQueueAndPinning:
             put_started_event=put_started,
         )
         sched = self._make_bare_store_scheduler(coord)
-        pool = sched._gpu_block_pool
+        pool = sched._gpu_block_pools[0]
 
         # Allocate block 5 to request (ref_cnt=1), then pin for async store (ref_cnt=2).
         blk = pool.blocks[5]

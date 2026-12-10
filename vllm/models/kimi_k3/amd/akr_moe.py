@@ -40,6 +40,9 @@ comm buffers (AttnRes mailboxes 14 MiB, latent tail 3.5 MiB).
 """
 
 import dataclasses
+import os
+import re
+import sys
 from typing import Any
 
 import torch
@@ -48,8 +51,24 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Dynamic,
 )
 from vllm.models.kimi_k3.amd import akr_config, akr_runtime, akr_switch
 from vllm.utils.torch_utils import aux_stream, current_stream
@@ -58,6 +77,14 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 logger = init_logger(__name__)
 
 MAX_M = 192
+ROUTER_MAX_M = 320  # widened router_sigmoid_bias_topk ceiling (aux=None)
+DOWN_QUANT_MAX_M = 320  # widened bf16_latent_down_mxfp4_quant ceiling
+_LEGACY_ROUTER_MAX_M = MAX_M  # fail-safe fallback on unpatched / unknown wrappers
+_LEGACY_DOWN_QUANT_MAX_M = MAX_M  # fail-safe fallback on unpatched / unknown wrappers
+STOCK_DOWN_QUANT_MIN_M = 129  # M<=128 uses AITER _f16in inline-quant kernels
+_ROUTER_DEFAULT_KEY = (896, 7168, 16)
+_DOWN_QUANT_DEFAULT_KEY = (3584, 7168)
+_RANGE_HI_RE = re.compile(r"\b1\.\.(\d+)\)")
 SLOT_FOLD_MAX_M = 64
 
 
@@ -97,6 +124,195 @@ def _topk(moe) -> int:
 _AUX: dict = {}
 # (device index, M) warmed for router_sigmoid_bias_topk on aux_stream()
 _WARMED_AUX_ROUTER: set[tuple[int, int]] = set()
+# (device index, stream handle, mt) warmed for router_sigmoid_bias_topk(..., aux=None)
+_WARMED_STOCK_ROUTER: set[tuple[int | None, int, int]] = set()
+# (device index, stream handle, mt) warmed for bf16_latent_down_mxfp4_quant (stock path)
+_WARMED_STOCK_DOWN_QUANT: set[tuple[int | None, int, int]] = set()
+# (padded_m, model_dim, inter_dim, num_experts, topk) -> whether AITER tuned BF16 FMoE
+# accepts prequantized fp4x2 input without discarding an inline-quant `_f16in` config.
+_STOCK_PREQUANT_ACCEPT: dict[tuple[int, int, int, int, int], bool] = {}
+
+
+def _router_key(moe: Any | None = None) -> tuple[int, int, int]:
+    if moe is not None:
+        gate = getattr(moe, "gate", None)
+        weight = getattr(gate, "weight", None)
+        experts = getattr(moe, "experts", None)
+        moe_cfg = getattr(experts, "moe_config", None)
+        topk = getattr(moe_cfg, "experts_per_token", None)
+        if (
+            weight is not None
+            and getattr(weight, "ndim", 0) == 2
+            and isinstance(topk, int)
+            and topk > 0
+        ):
+            return (int(weight.shape[0]), int(weight.shape[1]), topk)
+    return _ROUTER_DEFAULT_KEY
+
+
+def _host_max_m(host: Any) -> int | None:
+    if host is None:
+        return None
+    for candidate in (host, getattr(host, "host", None)):
+        if candidate is None:
+            continue
+        for attr in ("MAX_M", "MAX_ROWS"):
+            val = getattr(candidate, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        mt_max = getattr(candidate, "MT_MAX", None)
+        if isinstance(mt_max, int) and not isinstance(mt_max, bool) and mt_max > 0:
+            return 16 * mt_max
+    return None
+
+
+def _route_host(mod: Any, key: tuple[int, ...]) -> Any:
+    routes = getattr(mod, "_ROUTES", None)
+    host_fn = getattr(routes, "host", None)
+    if callable(host_fn):
+        try:
+            host = host_fn(key)
+            if host is not None:
+                return host
+        except KeyError:
+            pass
+    shape_host = getattr(mod, "_shape_host", None)
+    if callable(shape_host):
+        try:
+            host = shape_host(key)
+            if host is not None:
+                return host
+        except KeyError:
+            pass
+    return None
+
+
+def _down_quant_key(moe: Any | None = None) -> tuple[int, int]:
+    if moe is not None:
+        experts = getattr(moe, "experts", None)
+        down = getattr(experts, "routed_input_transform", None)
+        weight = getattr(down, "weight", None)
+        if weight is not None and getattr(weight, "ndim", 0) == 2:
+            return (int(weight.shape[0]), int(weight.shape[1]))
+    return _DOWN_QUANT_DEFAULT_KEY
+
+
+def _down_quant_max_rows(
+    moe: Any | None = None,
+    *,
+    key: tuple[int, int] | None = None,
+    reason: str | None = None,
+) -> int:
+    """Live row ceiling of the installed amd_kernels `bf16_latent_down_mxfp4_quant`
+    kernel, probed across `_ROUTES` / `_shape_host` / `MAX_M` / `MT_MAX`, capped
+    at `DOWN_QUANT_MAX_M` (320) with fail-safe fallback `192`."""
+    shape_key = _down_quant_key(moe) if key is None else key
+    try:
+        lib = _gemm()
+    except ImportError:
+        return min(DOWN_QUANT_MAX_M, _LEGACY_DOWN_QUANT_MAX_M)
+    fn = getattr(lib, "bf16_latent_down_mxfp4_quant", None)
+    fn_mod_name = getattr(fn, "__module__", "")
+    fn_mod = (
+        sys.modules.get(fn_mod_name)
+        if isinstance(fn_mod_name, str) and fn_mod_name.startswith("amd_kernels.")
+        else None
+    )
+    for mod in (
+        getattr(lib, "latent_down", None),
+        fn_mod,
+        getattr(lib, "host", None),
+        lib,
+    ):
+        if mod is None:
+            continue
+        cap = _host_max_m(_route_host(mod, shape_key))
+        if cap is not None:
+            return min(DOWN_QUANT_MAX_M, cap)
+        cap = _host_max_m(mod)
+        if cap is not None:
+            return min(DOWN_QUANT_MAX_M, cap)
+    if reason:
+        m = _RANGE_HI_RE.search(reason)
+        if m:
+            return min(DOWN_QUANT_MAX_M, int(m.group(1)))
+    return min(DOWN_QUANT_MAX_M, _LEGACY_DOWN_QUANT_MAX_M)
+
+
+def down_quant_max_rows(moe: Any | None = None) -> int:
+    """Effective row ceiling for the stock-experts prequantized down-proj path.
+
+    Honors `VLLM_KIMI_AKR_DOWN_QUANT_MAX_M` (0 disables; positive values clamp
+    to the live kernel cap from `_down_quant_max_rows(moe)`).
+    """
+    live = _down_quant_max_rows(moe)
+    raw = os.environ.get("VLLM_KIMI_AKR_DOWN_QUANT_MAX_M")
+    if raw is None or not raw.strip():
+        return live
+    try:
+        override = int(raw)
+    except ValueError:
+        return live
+    if override <= 0:
+        return 0
+    return min(live, override)
+
+
+def _router_max_rows(
+    moe: Any | None = None,
+    *,
+    key: tuple[int, int, int] | None = None,
+    reason: str | None = None,
+) -> int:
+    """Live row ceiling of the installed amd_kernels `router_sigmoid_bias_topk`
+    kernel, probed across both newer `_ROUTES` and legacy `_shape_host` / `MAX_M`
+    wrappers, capped at `ROUTER_MAX_M` (320) with fail-safe fallback `192`."""
+    shape_key = _router_key(moe) if key is None else key
+    try:
+        lib = _moe()
+    except ImportError:
+        return min(ROUTER_MAX_M, _LEGACY_ROUTER_MAX_M)
+    fn = getattr(lib, "router_sigmoid_bias_topk", None)
+    fn_mod_name = getattr(fn, "__module__", "")
+    fn_mod = (
+        sys.modules.get(fn_mod_name)
+        if isinstance(fn_mod_name, str) and fn_mod_name.startswith("amd_kernels.")
+        else None
+    )
+    for mod in (getattr(lib, "router", None), fn_mod, getattr(lib, "host", None), lib):
+        if mod is None:
+            continue
+        cap = _host_max_m(_route_host(mod, shape_key))
+        if cap is not None:
+            return min(ROUTER_MAX_M, cap)
+        cap = _host_max_m(mod)
+        if cap is not None:
+            return min(ROUTER_MAX_M, cap)
+    if reason:
+        m = _RANGE_HI_RE.search(reason)
+        if m:
+            return min(ROUTER_MAX_M, int(m.group(1)))
+    return min(ROUTER_MAX_M, _LEGACY_ROUTER_MAX_M)
+
+
+def router_max_rows(moe: Any | None = None) -> int:
+    """Effective row ceiling for the stock-experts fused router path.
+
+    Honors `VLLM_KIMI_AKR_ROUTER_MAX_M` (0 disables; positive values clamp to the
+    live kernel cap from `_router_max_rows(moe)` so an env override never exceeds
+    the installed amd_kernels ceiling).
+    """
+    live = _router_max_rows(moe)
+    raw = os.environ.get("VLLM_KIMI_AKR_ROUTER_MAX_M")
+    if raw is None or not raw.strip():
+        return live
+    try:
+        override = int(raw)
+    except ValueError:
+        return live
+    if override <= 0:
+        return 0
+    return min(live, override)
 
 
 def router_overlap_enabled() -> bool:
@@ -170,9 +386,14 @@ def static_unsupported_reason(moe, config) -> str | None:
 
 
 def setup(moe, config) -> bool:
-    """Whether `moe` (KimiMoE) may run the chain; call at the end of
-    KimiMoE.__init__."""
-    if not (akr_switch.on("EXPERTS") or akr_switch.on("LATENT_AR")):
+    """Whether `moe` (KimiMoE) may run the chain or stock-experts fused router /
+    prequantized down-proj; call at the end of KimiMoE.__init__."""
+    if not (
+        akr_switch.on("EXPERTS")
+        or akr_switch.on("LATENT_AR")
+        or akr_switch.on("ROUTER")
+        or akr_switch.on("DOWN_QUANT")
+    ):
         return False
     return not akr_config.unsupported_reason(
         "moe", static_unsupported_reason(moe, config)
@@ -258,12 +479,191 @@ def _tail_reason(moe, norm_w, up_w, eps) -> str | None:
     )
 
 
+def _stock_router_runner_ok(moe) -> bool:
+    """Whether `moe.experts` can consume precomputed `(topk_weights fp32,
+    topk_ids int32)` from `router_sigmoid_bias_topk(..., aux=None)`."""
+    runner = getattr(moe, "experts", None)
+    if runner is None or not hasattr(runner, "given_routing"):
+        return False
+    if getattr(runner, "gate", None) is not None:
+        return False
+    moe_cfg = getattr(runner, "moe_config", None)
+    if moe_cfg is None:
+        return False
+    if (
+        getattr(moe_cfg, "is_lora_enabled", False)
+        or getattr(moe_cfg, "is_sequence_parallel", False)
+        or getattr(moe_cfg, "ep_size", 1) > 1
+        or getattr(moe_cfg, "dp_size", 1) > 1
+        or getattr(moe_cfg, "pcp_size", 1) > 1
+    ):
+        return False
+    if getattr(runner, "do_naive_dispatch_combine", False):
+        return False
+    routed_experts = getattr(runner, "routed_experts", None)
+    quant_method = getattr(routed_experts, "quant_method", None)
+    if (
+        quant_method is None
+        or getattr(quant_method, "is_monolithic", True)
+        or getattr(quant_method, "topk_indices_dtype", None) not in (None, torch.int32)
+    ):
+        return False
+    scale_mode = getattr(runner, "routed_scale_mode", RoutedScaleMode.ROUTER)
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    if scale_mode != RoutedScaleMode.ROUTER and scale != 1.0:
+        return False
+    router = getattr(runner, "router", None)
+    if router is None:
+        return False
+    if (
+        getattr(router, "eplb_state", None) is not None
+        or getattr(router, "capture_fn", None) is not None
+        or getattr(router, "_routing_replay_out", None) is not None
+        or getattr(router, "num_fused_shared_experts", 0) != 0
+        or getattr(router, "scoring_func", None) != "sigmoid"
+        or not getattr(router, "renormalize", False)
+        or getattr(router, "num_expert_group", 1) != 1
+        or getattr(router, "topk_group", 1) != 1
+    ):
+        return False
+    if isinstance(router, (RoutingSimulatorRouter, ZeroExpertRouter)):
+        return False
+    routing_front = getattr(runner, "routing_front", None)
+    consume_fn = getattr(runner, "_consume_given_routing", None)
+    if routing_front is not None and routing_front != consume_fn:
+        return False
+    gate = getattr(moe, "gate", None)
+    return not (
+        gate is None
+        or getattr(gate, "bias", None) is not None
+        or getattr(gate, "e_score_correction_bias", None) is None
+    )
+
+
+def _prepare_stock_router(moe) -> bool:
+    """Validate `router_sigmoid_bias_topk(..., aux=None)` at load time for the
+    stock-experts path (M up to `router_max_rows(moe)`)."""
+    if not akr_switch.on("ROUTER") or not _stock_router_runner_ok(moe):
+        return False
+    cap = router_max_rows(moe)
+    if cap <= 0:
+        return False
+    lib = _moe()
+    gate_w = moe.gate.weight.data
+    bias = moe.gate.e_score_correction_bias.data
+    topk = _topk(moe)
+    if akr_config.unsupported_reason(
+        "moe",
+        lib.router_sigmoid_bias_topk_weight_reason(gate_w, bias, topk=topk),
+    ):
+        return False
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    dev = gate_w.device
+    hidden = gate_w.shape[1]
+    for m in sorted({1, cap}):
+        why = lib.router_sigmoid_bias_topk_unsupported_reason(
+            _zeros(m, hidden, dev),
+            gate_w,
+            bias,
+            scale,
+            topk=topk,
+            shuffled=False,
+            aux=None,
+        )
+        if akr_config.unsupported_reason("moe", why):
+            return False
+    runner = moe.experts
+    if getattr(runner, "routing_front", None) is None and hasattr(
+        runner, "_consume_given_routing"
+    ):
+        runner.routing_front = runner._consume_given_routing
+    return True
+
+
+def _stock_down_quant_runner_ok(moe) -> bool:
+    """Whether `moe.experts` can consume prequantized MXFP4 activations
+    `(codes fp4x2 [M, N//2], scales e8m0 [M, N//32])` from
+    `bf16_latent_down_mxfp4_quant`."""
+    runner = getattr(moe, "experts", None)
+    if runner is None:
+        return False
+    moe_cfg = getattr(runner, "moe_config", None)
+    if moe_cfg is None:
+        return False
+    if (
+        getattr(moe_cfg, "is_lora_enabled", False)
+        or getattr(moe_cfg, "is_sequence_parallel", False)
+        or getattr(moe_cfg, "ep_size", 1) > 1
+        or getattr(moe_cfg, "dp_size", 1) > 1
+        or getattr(moe_cfg, "pcp_size", 1) > 1
+    ):
+        return False
+    if getattr(runner, "do_naive_dispatch_combine", False):
+        return False
+    if getattr(runner, "apply_router_weight_on_input", False):
+        return False
+    routed_experts = getattr(runner, "routed_experts", None)
+    quant_method = getattr(routed_experts, "quant_method", None)
+    if quant_method is None or getattr(quant_method, "is_monolithic", True):
+        return False
+    down = getattr(runner, "routed_input_transform", None)
+    if down is None or getattr(down, "bias", None) is not None:
+        return False
+    down_w = getattr(down, "weight", None)
+    if down_w is None or getattr(down_w, "ndim", 0) != 2:
+        return False
+    if down_w.dtype != torch.bfloat16:
+        return False
+    hidden_dim = getattr(moe_cfg, "hidden_dim", None)
+    if isinstance(hidden_dim, int) and hidden_dim != int(down_w.shape[0]):
+        return False
+    hidden_dim_unpadded = getattr(moe_cfg, "hidden_dim_unpadded", None)
+    if isinstance(hidden_dim_unpadded, int) and hidden_dim_unpadded != int(
+        down_w.shape[0]
+    ):
+        return False
+    return getattr(runner, "_expected_routed_input_quant_key", None) == kMxfp4Dynamic
+
+
+def _prepare_stock_down_quant(moe) -> bool:
+    """Validate `bf16_latent_down_mxfp4_quant` at load time for the stock-experts
+    path (M in `[STOCK_DOWN_QUANT_MIN_M, down_quant_max_rows(moe)]`)."""
+    if not akr_switch.on("DOWN_QUANT") or not _stock_down_quant_runner_ok(moe):
+        return False
+    cap = down_quant_max_rows(moe)
+    if cap < STOCK_DOWN_QUANT_MIN_M:
+        return False
+    gl = _gemm()
+    down = moe.experts.routed_input_transform
+    down_w = down.weight.data
+    if akr_config.unsupported_reason(
+        "gemm",
+        gl.bf16_latent_down_mxfp4_quant_weight_reason(
+            down_w, getattr(down, "bias", None)
+        ),
+    ):
+        return False
+    dev = down_w.device
+    hidden = down_w.shape[1]
+    for m in sorted({1, cap}):
+        why = gl.bf16_latent_down_mxfp4_quant_unsupported_reason(
+            _zeros(m, hidden, dev),
+            down_w,
+            shuffled=False,
+        )
+        if akr_config.unsupported_reason("gemm", why):
+            return False
+    return True
+
+
 def prepare(moe) -> bool:
     """After the weights are loaded and processed: build the layer state (views only);
     returns whether the layer runs the chain (`moe._akr_state`) and/or the stock-experts
-    latent tail."""
+    latent tail / fused router / prequantized down-proj."""
     runner = moe.experts
     moe._akr_state = None
+    moe._akr_stock_router = False
+    moe._akr_stock_down_quant = False
     transform = runner.routed_output_transform
     up = getattr(transform, "up_proj", None)
     tail_ok = (
@@ -289,6 +689,8 @@ def prepare(moe) -> bool:
         norm_w = up_w = None
         eps = 0.0
     runner._akr_tail = (norm_w, up_w, eps) if tail_ok else None
+    moe._akr_stock_router = _prepare_stock_router(moe)
+    moe._akr_stock_down_quant = _prepare_stock_down_quant(moe)
     if not akr_switch.on("EXPERTS"):
         return False
     lib, gl = _moe(), _gemm()
@@ -360,8 +762,6 @@ def max_rows() -> int:
     1.0x uniform) and win up to 128 (1.1-1.4x), so `VLLM_KIMI_AKR_MOE_MAX_M=128` hands
     129..192 rows to the stock experts (their latent all-reduce tail still runs the akr
     kernel)."""
-    import os
-
     try:
         return max(1, min(MAX_M, int(os.environ.get("VLLM_KIMI_AKR_MOE_MAX_M", MAX_M))))
     except ValueError:
@@ -573,6 +973,174 @@ def forward(moe, x: torch.Tensor) -> torch.Tensor:
     return runner._shard_up_proj_tail(exp_out, shared, None)
 
 
+def route_stock_experts(
+    moe, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run widened `router_sigmoid_bias_topk(..., aux=None)` on the stock-experts
+    MoE path to directly produce `(topk_weights fp32 [M, topk], topk_ids int32
+    [M, topk])`, skipping unfused `gate(x)` + `select_experts`.
+
+    Returns None when ineligible or unsupported so the caller falls back cleanly
+    to stock `gate(x)` + `select_experts`.
+    """
+    if not getattr(moe, "_akr_stock_router", False) or not akr_switch.on("ROUTER"):
+        return None
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        return None
+    m = x.shape[0]
+    cap = router_max_rows(moe)
+    if not 1 <= m <= cap:
+        return None
+    router = moe.experts.router
+    if (
+        getattr(router, "eplb_state", None) is not None
+        or getattr(router, "capture_fn", None) is not None
+        or getattr(router, "_routing_replay_out", None) is not None
+    ):
+        return None
+    x_c = x if x.is_contiguous() else x.contiguous()
+    gate_w = moe.gate.weight.data
+    bias = moe.gate.e_score_correction_bias.data
+    topk = _topk(moe)
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    lib = _moe()
+    reason = lib.router_sigmoid_bias_topk_unsupported_reason(
+        x_c,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    if akr_config.call_unsupported("moe", reason):
+        return None
+    topk_weights, topk_ids = lib.router_sigmoid_bias_topk(
+        x_c,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    if getattr(router, "masks_padding", False):
+        is_padding = get_moe_padding_mask(m)
+        if is_padding is not None:
+            topk_weights = topk_weights.masked_fill(is_padding.unsqueeze(1), 0)
+            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+    return topk_weights, topk_ids
+
+
+def _stock_experts_accepts_prequant(moe: Any, m: int) -> bool:
+    """Return False when AITER's tuned BF16 FMoE stage-1 kernel for `m` uses
+    inline BF16 quantization (`_f16in`, e.g. `pad=256` `16x256x256_f16in`).
+
+    Passing prequantized `fp4x2` to an `_f16in` config forces AITER to discard
+    the tuned CSV entry and fall back to an untuned heuristic (`bm=64`).
+    """
+    model_dim = getattr(moe, "moe_hidden_size", None)
+    padded_inter = getattr(moe, "padded_moe_intermediate_size", None)
+    tp_size = getattr(moe, "tp_size", None)
+    gate = getattr(moe, "gate", None)
+    gate_w = getattr(gate, "weight", None)
+    if (
+        not isinstance(model_dim, int)
+        or not isinstance(padded_inter, int)
+        or not isinstance(tp_size, int)
+        or tp_size <= 0
+        or gate_w is None
+        or getattr(gate_w, "ndim", 0) != 2
+    ):
+        return True
+    inter_dim = padded_inter // tp_size
+    num_experts = int(gate_w.shape[0])
+    topk = _topk(moe)
+    try:
+        import aiter.fused_moe as fm
+        from aiter import ActivationType, QuantType, dtypes
+    except ImportError:
+        return True
+    padded_m = int(fm.get_padded_M(m))
+    cache_key = (padded_m, model_dim, inter_dim, num_experts, topk)
+    cached = _STOCK_PREQUANT_ACCEPT.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        cfg = fm.get_2stage_cfgs(
+            padded_m,
+            model_dim,
+            inter_dim,
+            num_experts,
+            topk,
+            dtypes.bf16,
+            dtypes.fp4x2,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Situv2,
+            False,
+            0,
+            0,
+            True,
+            input_dtype=dtypes.bf16,
+            _has_input_activation_scales=False,
+        )
+    except Exception:
+        return True
+    stage1_kw = getattr(cfg.stage1, "keywords", None) or {}
+    k1 = str(stage1_kw.get("kernelName1") or stage1_kw.get("kernelName") or "")
+    accept = "_f16in" not in k1
+    _STOCK_PREQUANT_ACCEPT[cache_key] = accept
+    return accept
+
+
+def down_quant_stock_experts(moe, x: torch.Tensor) -> QuantizedActivation | None:
+    """Run widened `bf16_latent_down_mxfp4_quant` on the stock-experts MoE path
+    for `M in [STOCK_DOWN_QUANT_MIN_M, down_quant_max_rows(moe)]` to directly
+    produce prequantized MXFP4 activations `(codes fp4x2, scales e8m0)`,
+    skipping the unfused BF16 down-projection write and `per_1x32_mx_quant_hip`.
+
+    Returns None when ineligible, unsupported, or when AITER's tuned FMoE stage-1
+    kernel for `M` is an inline-quant `_f16in` kernel so the caller falls back
+    cleanly to stock `routed_input_transform(x)` (BF16).
+    """
+    if not getattr(moe, "_akr_stock_down_quant", False) or not akr_switch.on(
+        "DOWN_QUANT"
+    ):
+        return None
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        return None
+    m = x.shape[0]
+    cap = down_quant_max_rows(moe)
+    if not STOCK_DOWN_QUANT_MIN_M <= m <= cap:
+        return None
+    if not _stock_experts_accepts_prequant(moe, m):
+        return None
+    runner = moe.experts
+    if getattr(runner, "_expected_routed_input_quant_key", None) != kMxfp4Dynamic:
+        return None
+    down = getattr(runner, "routed_input_transform", None)
+    if down is None or getattr(down, "bias", None) is not None:
+        return None
+    x_c = x if x.is_contiguous() else x.contiguous()
+    down_w = down.weight.data
+    gl = _gemm()
+    reason = gl.bf16_latent_down_mxfp4_quant_unsupported_reason(
+        x_c, down_w, shuffled=False
+    )
+    if akr_config.call_unsupported("gemm", reason):
+        return None
+    codes, scales = gl.bf16_latent_down_mxfp4_quant(x_c, down_w, shuffled=False)
+    return QuantizedActivation(
+        data=codes,
+        scale=scales,
+        orig_dtype=x_c.dtype,
+        orig_shape=torch.Size((m, down_w.shape[0])),
+        quant_key=kMxfp4Dynamic,
+    )
+
+
 def tail_stock_experts(
     runner, fused_output: torch.Tensor, shared_output: torch.Tensor
 ) -> bool:
@@ -675,41 +1243,133 @@ def _prewarm_one(moe, m: int, dev: torch.device) -> None:
     lib.mxfp4_moe_experts(codes, scales, st.weights, sort, reduce=not fold)
 
 
+def _stream_handle() -> int:
+    stream = current_stream()
+    return int(getattr(stream, "cuda_stream", 0)) if stream is not None else 0
+
+
+def _prewarm_stock_router_one(moe, m: int, dev: torch.device) -> None:
+    if not getattr(moe, "_akr_stock_router", False) or not akr_switch.on("ROUTER"):
+        return
+    mt = (m + 15) // 16
+    key = (dev.index, _stream_handle(), mt)
+    if key in _WARMED_STOCK_ROUTER:
+        return
+    gate_w = moe.gate.weight.data
+    bias = moe.gate.e_score_correction_bias.data
+    topk = _topk(moe)
+    scale = float(getattr(moe, "routed_scaling_factor", 1.0))
+    x = torch.zeros(m, gate_w.shape[1], dtype=torch.bfloat16, device=dev)
+    lib = _moe()
+    reason = lib.router_sigmoid_bias_topk_unsupported_reason(
+        x,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    if akr_config.call_unsupported("moe", reason):
+        return
+    lib.router_sigmoid_bias_topk(
+        x,
+        gate_w,
+        bias,
+        scale,
+        topk=topk,
+        shuffled=False,
+        aux=None,
+    )
+    _WARMED_STOCK_ROUTER.add(key)
+
+
+def _prewarm_stock_down_quant_one(moe, m: int, dev: torch.device) -> None:
+    if not getattr(moe, "_akr_stock_down_quant", False) or not akr_switch.on(
+        "DOWN_QUANT"
+    ):
+        return
+    mt = (m + 15) // 16
+    key = (dev.index, _stream_handle(), mt)
+    if key in _WARMED_STOCK_DOWN_QUANT:
+        return
+    down_w = moe.experts.routed_input_transform.weight.data
+    x = torch.zeros(m, down_w.shape[1], dtype=torch.bfloat16, device=dev)
+    gl = _gemm()
+    reason = gl.bf16_latent_down_mxfp4_quant_unsupported_reason(
+        x, down_w, shuffled=False
+    )
+    if akr_config.call_unsupported("gemm", reason):
+        return
+    gl.bf16_latent_down_mxfp4_quant(x, down_w, shuffled=False)
+    _WARMED_STOCK_DOWN_QUANT.add(key)
+
+
 def prewarm_for_tokens(moe, num_tokens: int) -> None:
-    """Ensure per-M router aux buffers exist eagerly before FULL capture."""
-    if getattr(moe, "_akr_state", None) is None or not (1 <= num_tokens <= max_rows()):
+    """Ensure per-M router aux buffers and stock-router / stock-down-quant
+    workspaces exist eagerly before FULL capture."""
+    st = getattr(moe, "_akr_state", None)
+    stock_router = getattr(moe, "_akr_stock_router", False)
+    stock_down_quant = getattr(moe, "_akr_stock_down_quant", False)
+    if st is None and not stock_router and not stock_down_quant:
         return
     dev = torch.device("cuda", torch.accelerator.current_device_index())
-    key = (dev.index, num_tokens)
-    if key in _AUX and (not router_overlap_enabled() or key in _WARMED_AUX_ROUTER):
+    if st is not None and 1 <= num_tokens <= max_rows():
+        key = (dev.index, num_tokens)
+        if key in _AUX and (not router_overlap_enabled() or key in _WARMED_AUX_ROUTER):
+            return
+        _prewarm_one(moe, num_tokens, dev)
         return
-    _prewarm_one(moe, num_tokens, dev)
+    if stock_router and 1 <= num_tokens <= router_max_rows(moe):
+        _prewarm_stock_router_one(moe, num_tokens, dev)
+    if stock_down_quant and STOCK_DOWN_QUANT_MIN_M <= num_tokens <= down_quant_max_rows(
+        moe
+    ):
+        _prewarm_stock_down_quant_one(moe, num_tokens, dev)
 
 
 def prewarm_capture_stream(moe) -> None:
     """One eager call of the stream-keyed kernels on the CURRENT stream.
 
     Covers router slabs / aux ids per row count, experts slots and down-projection
-    partials for every graph size <= max rows: it allocates their workspaces and
-    compiles every variant outside a capture. Run once on the main stream at load and
-    once on the graph-capture stream when `graph_capture` is entered
-    (akr_runtime.install_capture_hook); the weights are the layer's own, the inputs
-    zeros."""
-    if getattr(moe, "_akr_state", None) is None:
+    partials for every graph size <= max rows, plus `aux=None` router slabs up to
+    `router_max_rows(moe)` and `bf16_latent_down_mxfp4_quant` up to
+    `down_quant_max_rows(moe)` on the stock-experts path: it allocates their
+    workspaces and compiles every variant outside a capture. Run once on the main
+    stream at load and once on the graph-capture stream when `graph_capture` is
+    entered (akr_runtime.install_capture_hook); the weights are the layer's own,
+    the inputs zeros."""
+    st = getattr(moe, "_akr_state", None)
+    stock_router = getattr(moe, "_akr_stock_router", False)
+    stock_down_quant = getattr(moe, "_akr_stock_down_quant", False)
+    if st is None and not stock_router and not stock_down_quant:
         return
     dev = torch.device("cuda", torch.accelerator.current_device_index())
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
-    hi = max_rows()
-    sizes = [
-        m
-        for m in (cfg.compilation_config.cudagraph_capture_sizes if cfg else [])
-        if 1 <= m <= hi
-    ]
-    sizes = sorted(set(sizes) | {min(16, hi), hi})
-    for m in sizes:
-        _prewarm_one(moe, m, dev)
+    capture_sizes = cfg.compilation_config.cudagraph_capture_sizes if cfg else []
+    hi = max_rows() if st is not None else 0
+    if st is not None:
+        sizes = [m for m in capture_sizes if 1 <= m <= hi]
+        sizes = sorted(set(sizes) | {min(16, hi), hi})
+        for m in sizes:
+            _prewarm_one(moe, m, dev)
+    if stock_router:
+        router_hi = router_max_rows(moe)
+        if router_hi > hi:
+            router_sizes = [m for m in capture_sizes if hi < m <= router_hi]
+            router_sizes = sorted(set(router_sizes) | {router_hi})
+            for m in router_sizes:
+                _prewarm_stock_router_one(moe, m, dev)
+    if stock_down_quant:
+        dq_lo = max(hi + 1, STOCK_DOWN_QUANT_MIN_M)
+        dq_hi = down_quant_max_rows(moe)
+        if dq_hi >= dq_lo:
+            dq_sizes = [m for m in capture_sizes if dq_lo <= m <= dq_hi]
+            dq_sizes = sorted(set(dq_sizes) | {dq_hi})
+            for m in dq_sizes:
+                _prewarm_stock_down_quant_one(moe, m, dev)
 
 
 def warm_tail(moe) -> None:

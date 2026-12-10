@@ -53,6 +53,8 @@ def dcp_topk_id_bits(num_positions: int) -> int:
     return max(1, min(32, (num_positions - 1).bit_length()))
 
 
+# Compact word layouts the kernels decode; `dcp_topk_compact_wire_spec` only
+# issues the lossless ones (a whole 16-bit BF16 score key).
 _COMPACT_MAX_LOCAL_ID_BITS = 18
 _COMPACT_MIN_SCORE_BITS = 32 - _COMPACT_MAX_LOCAL_ID_BITS
 
@@ -1454,7 +1456,7 @@ class StableTopKFromGatheredCandidatesKernel(
         topk: int
         num_candidates: int
         # The key holds the top score_bits of the score (16 for upcast BF16
-        # logits, whose low half is zero; wire_score_bits for compact 4B wire)
+        # logits, whose low half is zero, on the 8B and the compact 4B wire)
         # and the id_bits that hold every token id, so the radix never spends a
         # pass on constant bits.
         score_bits: int = 32

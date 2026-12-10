@@ -209,6 +209,14 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    @property
+    def supports_hybrid_state_assembly(self) -> bool:
+        """Whether this connector can restore only lagging recurrent (Mamba/SSM)
+        state from an external tier to complete a longer local non-Mamba prefix
+        hit without reloading local primary blocks. Defaults to False.
+        """
+        return False
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
@@ -670,6 +678,32 @@ class KVConnectorBase_V1(ABC):
         pending state updates, or network/async I/O.
         """
         return 0
+
+    def match_divergent_hybrid_state(
+        self,
+        request: "Request",
+        max_local_tokens: int,
+        min_local_tokens: int = 0,
+    ) -> tuple[int, bool]:
+        """Probe external recurrent (Mamba/SSM) state at a boundary H in
+        `(min_local_tokens, max_local_tokens]` to complete a divergent local
+        non-Mamba prefix hit without reloading non-Mamba blocks.
+
+        Returns `(boundary_tokens, load_kv_async)`. `(0, False)` means no
+        usable external recurrent state exceeds `min_local_tokens`.
+        """
+        return 0, False
+
+    def update_hybrid_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        boundary_tokens: int,
+    ) -> None:
+        """Commit a hybrid state-only external load matched by
+        `match_divergent_hybrid_state` after GPU blocks are allocated.
+        """
+        return
 
     def get_external_cache_hit_sources(
         self,

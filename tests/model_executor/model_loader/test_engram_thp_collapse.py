@@ -355,3 +355,72 @@ def test_thp_collapse_timeout_env_is_orthogonal_to_caches() -> None:
     assert weight_snapshot_key._is_orthogonal_runtime_env(
         "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S"
     )
+
+
+@pytest.mark.parametrize(
+    ("use_thp", "fail_madvise"),
+    [
+        (False, False),
+        (True, False),
+        (True, True),
+    ],
+)
+def test_dp_shared_engram_shm_best_effort_madv_hugepage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog_vllm: pytest.LogCaptureFixture,
+    use_thp: bool,
+    fail_madvise: bool,
+) -> None:
+    """`DPSharedEngramStorage.share_shm_file` applies best-effort MADV_HUGEPAGE
+    on Linux when `use_thp=True` and falls back cleanly on OSError."""
+    import vllm.models.deepseek_v41.common.engram as engram_mod
+
+    madvise_calls: list[int] = []
+    madv_hugepage = getattr(mmap, "MADV_HUGEPAGE", 14)
+
+    class _TrackedMmap(mmap.mmap):
+        def madvise(self, option: int, *args, **kwargs):  # type: ignore[override]
+            madvise_calls.append(option)
+            if fail_madvise:
+                raise OSError(errno.EINVAL, "THP unsupported on tmpfs")
+            return None
+
+    class _FakeGroup:
+        rank_in_group = 0
+
+        def broadcast_object(self, obj):
+            return obj
+
+    fake_cudart = types.SimpleNamespace(
+        cudaHostRegister=lambda _ptr, _nbytes, _flags: types.SimpleNamespace(value=0),
+        cudaHostUnregister=lambda _ptr: types.SimpleNamespace(value=0),
+    )
+
+    monkeypatch.setattr(engram_mod, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(engram_mod, "_shm_shortfall", lambda _n: None)
+    monkeypatch.setattr(engram_mod, "gather_errors", lambda _g, err: err or "")
+    monkeypatch.setattr(engram_mod, "_allow_any_numa_node", lambda _p, _n: None)
+    monkeypatch.setattr(engram_mod.sys, "platform", "linux")
+    monkeypatch.setattr(engram_mod.mmap, "mmap", _TrackedMmap)
+    monkeypatch.setattr(engram_mod.mmap, "MADV_HUGEPAGE", madv_hugepage, raising=False)
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: fake_cudart)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(engram_mod, "get_accelerator_view_from_cpu_tensor", lambda t: t)
+
+    with caplog_vllm.at_level(logging.WARNING, logger=engram_mod.__name__):
+        host, gpu, backing = engram_mod.DPSharedEngramStorage.share_shm_file(
+            4096, _FakeGroup(), use_thp=use_thp
+        )
+    backing.close()
+    assert host.numel() == 4096
+    assert gpu.numel() == 4096
+
+    if use_thp:
+        assert madvise_calls == [madv_hugepage]
+    else:
+        assert madvise_calls == []
+    if fail_madvise:
+        assert any("MADV_HUGEPAGE failed" in r.message for r in caplog_vllm.records)
+    else:
+        assert not caplog_vllm.records

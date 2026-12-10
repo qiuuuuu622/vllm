@@ -1199,16 +1199,12 @@ def test_load_dflash_model_shares_quantized_head_and_target_dtype(monkeypatch):
 @pytest.mark.parametrize(
     "aux_layers", [(0, 2, 4), (0, 1, 2)], ids=["boundary-and-final", "all-upstream"]
 )
-def test_glm5next_dflash2_aux_isolation_and_pp_relay(monkeypatch, aux_layers):
-    """Glm5NextModel isolates non-mHC aux states from in-place residual updates
-    and matches PP=1 aux outputs across a 2-stage PP split."""
+def test_glm5next_dflash2_aux_isolation(monkeypatch, aux_layers):
+    """Glm5NextModel isolates non-mHC aux states from in-place residual updates."""
     import torch.nn as nn
 
     from vllm.models.glm5next.common import model as glm5_model
     from vllm.models.glm5next.common.model import Glm5NextModel
-    from vllm.sequence import IntermediateTensors
-
-    assert Glm5NextModel.supports_aux_hidden_states_over_pp
 
     torch.manual_seed(0)
     num_layers, num_tokens, hidden_size = 4, 3, 8
@@ -1257,9 +1253,9 @@ def test_glm5next_dflash2_aux_isolation_and_pp_relay(monkeypatch, aux_layers):
     positions = torch.arange(num_tokens)
     input_ids = torch.zeros(num_tokens, dtype=torch.long)
 
-    # Reference PP=1 run + check non-mHC in-place mutation did not corrupt captures.
+    # Check non-mHC in-place mutation did not corrupt captures.
     pp1_model, _ = _make_stage(0, num_layers, pp_world=1, pp_rank=0)
-    pp1_out, pp1_aux = pp1_model(input_ids, positions, None)
+    _, pp1_aux = pp1_model(input_ids, positions, None)
     expected_stream = [embeds.clone()]
     cur = embeds.clone()
     for i in range(num_layers):
@@ -1268,31 +1264,6 @@ def test_glm5next_dflash2_aux_isolation_and_pp_relay(monkeypatch, aux_layers):
     assert len(pp1_aux) == len(aux_layers)
     for got, layer_id in zip(pp1_aux, aux_layers):
         torch.testing.assert_close(got, expected_stream[layer_id])
-
-    # 2-stage PP split: [0, 2) on rank 0, [2, 4) on rank 1.
-    stage0, _ = _make_stage(0, 2, pp_world=2, pp_rank=0)
-    up0, loc0 = stage0.aux_hidden_state_slot_keys()
-    assert up0 == ()
-    inter = stage0(input_ids, positions, None)
-    assert isinstance(inter, IntermediateTensors)
-    for k in loc0:
-        assert k in inter.tensors
-
-    stage1, _ = _make_stage(2, 4, pp_world=2, pp_rank=1)
-    up1, loc1 = stage1.aux_hidden_state_slot_keys()
-    assert up1 == loc0
-    assert loc1 == ()
-    stage1_out = stage1(None, positions, inter)
-    if isinstance(stage1_out, tuple):
-        pp2_out, local_aux = stage1_out
-    else:
-        pp2_out, local_aux = stage1_out, []
-    pp2_aux = [inter[k] for k in up1] + local_aux
-
-    torch.testing.assert_close(pp2_out, pp1_out)
-    assert len(pp2_aux) == len(pp1_aux)
-    for got, ref in zip(pp2_aux, pp1_aux):
-        torch.testing.assert_close(got, ref)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")

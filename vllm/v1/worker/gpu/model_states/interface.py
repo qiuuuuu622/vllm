@@ -140,6 +140,17 @@ class ModelState(ABC):
         lengths and progress must run eager rather than replay a CUDA graph."""
         return False
 
+    def disables_ubatching(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_tokens: int,
+        idx_mapping: np.ndarray | None = None,
+    ) -> bool:
+        """Whether a step must run single-batch instead of DBO microbatching."""
+        return False
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 

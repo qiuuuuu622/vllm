@@ -4,6 +4,7 @@
 
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -16,9 +17,22 @@ from vllm.models.kimi_k3.amd import (
     akr_draft,
     akr_dsa,
     akr_lmhead,
+    akr_moe,
     akr_sampling,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+
+@pytest.fixture(autouse=True)
+def _cpu_only_rocm_import_compat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow importing `vllm.platforms.rocm` on CPU-only runners where
+    `torch.cuda.get_device_properties` fails without a GPU driver."""
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda *a, **kw: SimpleNamespace(gcnArchName=""),
+        )
 
 
 def test_amd_kernels_config_compile_factors_and_routes() -> None:
@@ -587,3 +601,505 @@ def test_akr_dsa_score_topk_preallocate_clamps_to_live_cap(
         torch.zeros(1, 2048, dtype=torch.int32),
     )
     assert seen_rows == [kernel_cap]
+
+
+@pytest.mark.parametrize("wrapper_api", ["routes", "routes_pkg", "legacy"])
+@pytest.mark.parametrize("kernel_cap", [192, 320])
+def test_akr_moe_router_live_cap_introspection(
+    monkeypatch: pytest.MonkeyPatch, wrapper_api: str, kernel_cap: int
+) -> None:
+    # Keep akr_moe full-chain cap fixed at 192 (BM=16 loses to AITER BM=32 above 192).
+    assert akr_moe.MAX_M == 192
+    assert akr_moe.ROUTER_MAX_M == 320
+
+    key = (896, 7168, 16)
+    host_mod = SimpleNamespace(MAX_M=kernel_cap)
+    if wrapper_api == "routes":
+        router_mod: object = SimpleNamespace(_ROUTES=_FakeRoutes({key: host_mod}))
+    elif wrapper_api == "routes_pkg":
+        router_mod = SimpleNamespace(
+            _ROUTES=_FakeRoutes({key: SimpleNamespace(host=host_mod)})
+        )
+    else:
+        router_mod = SimpleNamespace(
+            _shape_host=lambda k: host_mod if k == key else None
+        )
+
+    fake_lib = SimpleNamespace(router=router_mod)
+    monkeypatch.setattr(akr_moe, "_moe", lambda: fake_lib)
+    monkeypatch.delenv("VLLM_KIMI_AKR_ROUTER_MAX_M", raising=False)
+
+    assert akr_moe._router_max_rows() == kernel_cap
+    assert akr_moe.router_max_rows() == kernel_cap
+
+    # Env override: 0 disables, smaller value caps, larger value clamps to live cap.
+    monkeypatch.setenv("VLLM_KIMI_AKR_ROUTER_MAX_M", "0")
+    assert akr_moe.router_max_rows() == 0
+    monkeypatch.setenv("VLLM_KIMI_AKR_ROUTER_MAX_M", "192")
+    assert akr_moe.router_max_rows() == 192
+    monkeypatch.setenv("VLLM_KIMI_AKR_ROUTER_MAX_M", "512")
+    assert akr_moe.router_max_rows() == kernel_cap
+
+    # Unknown wrapper structure or ImportError must fail safe to 192 (never 320).
+    monkeypatch.delenv("VLLM_KIMI_AKR_ROUTER_MAX_M", raising=False)
+    monkeypatch.setattr(akr_moe, "_moe", lambda: SimpleNamespace())
+    assert akr_moe._router_max_rows() == 192
+    assert (
+        akr_moe._router_max_rows(
+            reason="router_sigmoid_bias_topk: 320 rows (the kernel takes 1..192)"
+        )
+        == 192
+    )
+    assert (
+        akr_moe._router_max_rows(
+            reason="router_sigmoid_bias_topk: 321 rows (the kernel takes 1..320)"
+        )
+        == 320
+    )
+
+    def _raise_import_error() -> object:
+        raise ImportError("no amd_kernels")
+
+    monkeypatch.setattr(akr_moe, "_moe", _raise_import_error)
+    assert akr_moe._router_max_rows() == 192
+
+
+def _make_fake_stock_router_moe(
+    *,
+    num_experts: int = 896,
+    hidden_size: int = 7168,
+    topk: int = 16,
+    routed_scaling_factor: float = 1.0,
+) -> tuple[SimpleNamespace, Any]:
+    from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
+
+    runner = object.__new__(ROCmLatentMoERunner)
+    runner.routed_output_transform = SimpleNamespace(up_proj=None, norm=None)  # type: ignore[assignment]
+    runner._tail_shardable = False
+    runner._up_proj_preshard = False
+    runner._akr_tail = None
+    runner.gate = None
+    runner.routing_front = None
+    runner.moe_config = SimpleNamespace(  # type: ignore[assignment]
+        is_lora_enabled=False,
+        is_sequence_parallel=False,
+        ep_size=1,
+        dp_size=1,
+        pcp_size=1,
+        experts_per_token=topk,
+    )
+    runner.routed_experts = SimpleNamespace(  # type: ignore[assignment]
+        quant_method=SimpleNamespace(is_monolithic=False, topk_indices_dtype=None),
+        w13_weight=torch.zeros(4, 4, dtype=torch.uint8),
+        w13_weight_scale=torch.zeros(4, 1, dtype=torch.uint8),
+        w2_weight=torch.zeros(4, 4, dtype=torch.uint8),
+        w2_weight_scale=torch.zeros(4, 1, dtype=torch.uint8),
+    )
+    runner.routed_input_transform = SimpleNamespace(  # type: ignore[assignment]
+        weight=torch.zeros(16, hidden_size, dtype=torch.bfloat16)
+    )
+    runner.router = SimpleNamespace(  # type: ignore[assignment]
+        eplb_state=None,
+        capture_fn=None,
+        _routing_replay_out=None,
+        num_fused_shared_experts=0,
+        scoring_func="sigmoid",
+        renormalize=True,
+        num_expert_group=1,
+        topk_group=1,
+        masks_padding=False,
+    )
+    moe = SimpleNamespace(
+        experts=runner,
+        gate=SimpleNamespace(
+            weight=torch.zeros(num_experts, hidden_size, dtype=torch.bfloat16),
+            bias=None,
+            e_score_correction_bias=torch.zeros(num_experts, dtype=torch.float32),
+        ),
+        routed_scaling_factor=routed_scaling_factor,
+        moe_hidden_size=16,
+        _akr_state=None,
+        _akr_stock_router=False,
+    )
+    return moe, runner
+
+
+def _make_fake_router_moe_lib(
+    kernel_cap: int,
+    calls: list[tuple[int, float, object]],
+    *,
+    key: tuple[int, int, int] = (896, 7168, 16),
+    wrapper_api: str = "routes",
+) -> SimpleNamespace:
+    host_mod = SimpleNamespace(MAX_M=kernel_cap)
+    router_mod: object = (
+        SimpleNamespace(_ROUTES=_FakeRoutes({key: host_mod}))
+        if wrapper_api == "routes"
+        else SimpleNamespace(_shape_host=lambda k: host_mod if k == key else None)
+    )
+
+    def _unsupported_reason(
+        x: torch.Tensor,
+        w: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float = 1.0,
+        out: object = None,
+        *,
+        topk: int = 16,
+        shuffled: bool = False,
+        aux: object = None,
+    ) -> str | None:
+        m = x.shape[0]
+        if not 1 <= m <= kernel_cap:
+            return (
+                f"router_sigmoid_bias_topk: {m} rows (the kernel takes 1..{kernel_cap})"
+            )
+        return None
+
+    def _router_call(
+        x: torch.Tensor,
+        w: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float = 1.0,
+        out: object = None,
+        *,
+        topk: int = 16,
+        shuffled: bool = False,
+        aux: object = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = x.shape[0]
+        assert 1 <= m <= kernel_cap
+        calls.append((m, scale, aux))
+        return (
+            torch.full((m, topk), scale / topk, dtype=torch.float32),
+            torch.arange(m * topk, dtype=torch.int32).view(m, topk) % w.shape[0],
+        )
+
+    return SimpleNamespace(
+        router=router_mod,
+        router_sigmoid_bias_topk_weight_reason=lambda w, bias=None, *, topk=16: None,
+        router_sigmoid_bias_topk_unsupported_reason=_unsupported_reason,
+        router_sigmoid_bias_topk=_router_call,
+        moe_weights_unsupported_reason=lambda *a: None,
+        moe_weights=lambda *a: SimpleNamespace(w13=torch.zeros(1, dtype=torch.uint8)),
+    )
+
+
+@pytest.mark.parametrize("kernel_cap", [192, 320])
+@pytest.mark.parametrize("experts_on", [True, False])
+def test_akr_moe_stock_router_prepare_and_route_dispatch(
+    monkeypatch: pytest.MonkeyPatch, kernel_cap: int, experts_on: bool
+) -> None:
+    calls: list[tuple[int, float, object]] = []
+    # Use small hidden dim to keep CPU test memory tiny.
+    key = (16, 32, 4)
+    fake_lib = _make_fake_router_moe_lib(kernel_cap, calls, key=key)
+    fake_gemm = SimpleNamespace(
+        bf16_latent_down_mxfp4_quant_weight_reason=lambda *a: None
+    )
+    moe, runner = _make_fake_stock_router_moe(
+        num_experts=16, hidden_size=32, topk=4, routed_scaling_factor=1.0
+    )
+
+    monkeypatch.delenv("VLLM_KIMI_AKR_ROUTER_MAX_M", raising=False)
+    monkeypatch.setattr(akr_moe, "_moe", lambda: fake_lib)
+    monkeypatch.setattr(akr_moe, "_gemm", lambda: fake_gemm)
+    monkeypatch.setattr(
+        akr_moe,
+        "_chain_reason",
+        lambda m, weights, r_ok, d_ok: (None, r_ok, d_ok),
+    )
+    monkeypatch.setattr(
+        akr_moe.akr_switch,
+        "on",
+        lambda name: experts_on if name == "EXPERTS" else name == "ROUTER",
+    )
+    monkeypatch.setattr(akr_moe.akr_switch, "shared_mode", lambda: "experts")
+    monkeypatch.setattr(akr_moe.envs, "VLLM_BATCH_INVARIANT", False)
+
+    prepared_chain = akr_moe.prepare(moe)
+    assert prepared_chain is experts_on
+    assert moe._akr_stock_router is True
+    assert runner.routing_front == runner._consume_given_routing  # type: ignore[attr-defined]
+
+    test_ms = (160, 192, 193, 240, 256, 320, 321)
+    for m in test_ms:
+        x = torch.zeros(m, 32, dtype=torch.bfloat16)
+        res = akr_moe.route_stock_experts(moe, x)
+        if m <= kernel_cap:
+            assert res is not None
+            w_out, ids_out = res
+            assert w_out.shape == (m, 4) and w_out.dtype == torch.float32
+            assert ids_out.shape == (m, 4) and ids_out.dtype == torch.int32
+        else:
+            assert res is None
+
+    assert calls == [(m, 1.0, None) for m in test_ms if m <= kernel_cap]
+
+    # Disabling ROUTER switch falls back cleanly without invoking fused router.
+    calls.clear()
+    monkeypatch.setattr(akr_moe.akr_switch, "on", lambda name: False)
+    assert (
+        akr_moe.route_stock_experts(moe, torch.zeros(240, 32, dtype=torch.bfloat16))
+        is None
+    )
+    assert calls == []
+
+    # Dynamic capture_fn / eplb_state hook forces fallback to stock select_experts.
+    monkeypatch.setattr(akr_moe.akr_switch, "on", lambda name: name == "ROUTER")
+    runner.router.capture_fn = lambda ids: None  # type: ignore[attr-defined]
+    assert (
+        akr_moe.route_stock_experts(moe, torch.zeros(128, 32, dtype=torch.bfloat16))
+        is None
+    )
+    assert calls == []
+
+
+@pytest.mark.parametrize("kernel_cap", [192, 320])
+def test_kimi_moe_merged_front_and_standalone_stock_router_dispatch(
+    monkeypatch: pytest.MonkeyPatch, kernel_cap: int
+) -> None:
+    from vllm.models.kimi_k3.amd.linear import KimiMoE
+
+    router_calls: list[tuple[int, float, object]] = []
+    gate_calls: list[int] = []
+    merged_calls: list[int] = []
+    received_routing: list[tuple[int, bool]] = []
+
+    key = (16, 32, 4)
+    fake_lib = _make_fake_router_moe_lib(kernel_cap, router_calls, key=key)
+    moe, runner = _make_fake_stock_router_moe(num_experts=16, hidden_size=32, topk=4)
+    moe._akr_stock_router = True
+    runner.routing_front = runner._consume_given_routing  # type: ignore[attr-defined]
+
+    def _fake_gate(x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        gate_calls.append(x.shape[0])
+        return torch.zeros(x.shape[0], 16, dtype=torch.float32), None
+
+    class _CallableGate:
+        def __init__(self, w: torch.Tensor, bias_vec: torch.Tensor) -> None:
+            self.weight = w
+            self.bias = None
+            self.e_score_correction_bias = bias_vec
+
+        def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return _fake_gate(x)
+
+    moe.gate = _CallableGate(moe.gate.weight, moe.gate.e_score_correction_bias)
+    moe.shared_experts = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=torch.zeros(16, 32, dtype=torch.bfloat16)),
+        act_fn=SimpleNamespace(beta=4.0, linear_beta=25.0),
+    )
+    moe.merged_front_weight = torch.zeros(48, 32, dtype=torch.bfloat16)
+
+    runner.should_defer_routed_input_projection = lambda x: False  # type: ignore[method-assign]
+    runner.apply_routed_input_transform = lambda x: (  # type: ignore[method-assign]
+        torch.zeros(x.shape[0], 16, dtype=torch.bfloat16),
+        x,
+    )
+
+    def _fake_forward_impl(
+        routed_input: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_input: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        routed = (
+            runner.routing_front(runner, routed_input, router_logits, None)  # type: ignore[misc]
+            if runner.routing_front is not None
+            else None
+        )
+        received_routing.append((routed_input.shape[0], routed is not None))
+        return (
+            torch.zeros(routed_input.shape[0], 32, dtype=torch.bfloat16),
+            torch.zeros(routed_input.shape[0], 16, dtype=torch.bfloat16),
+        )
+
+    runner._forward_impl = _fake_forward_impl  # type: ignore[method-assign]
+
+    fake_epilogue_mod = ModuleType("aiter.ops.triton.moe.moe_situ_epilogue")
+
+    def _fake_epilogue(
+        gemm_out: torch.Tensor, **kw: object
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m = gemm_out.shape[0]
+        return (
+            torch.zeros(m, 8, dtype=torch.bfloat16),
+            torch.zeros(m, 16, dtype=torch.float32),
+            torch.zeros(m, 16, dtype=torch.bfloat16),
+        )
+
+    fake_epilogue_mod.moe_situ_epilogue = _fake_epilogue  # type: ignore[attr-defined]
+    monkeypatch.setitem(
+        sys.modules, "aiter.ops.triton.moe.moe_situ_epilogue", fake_epilogue_mod
+    )
+
+    def _fake_merged_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        merged_calls.append(x.shape[0])
+        return torch.zeros(x.shape[0], 48, dtype=torch.float32)
+
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.linear.merged_front_fp32_gemm",
+        _fake_merged_gemm,
+    )
+    monkeypatch.delenv("VLLM_KIMI_AKR_ROUTER_MAX_M", raising=False)
+    monkeypatch.setattr(akr_moe, "_moe", lambda: fake_lib)
+    monkeypatch.setattr(akr_moe.akr_switch, "on", lambda name: name == "ROUTER")
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.linear.envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM", False
+    )
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.linear.envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD",
+        256,
+    )
+
+    # 1. M=240 (193..256): unfused branch -> fused router on 320, stock gate on 192.
+    KimiMoE._merged_front_core(moe, torch.zeros(240, 32, dtype=torch.bfloat16))  # type: ignore[arg-type]
+    if kernel_cap == 320:
+        assert router_calls == [(240, 1.0, None)]
+        assert gate_calls == []
+        assert merged_calls == []
+        assert received_routing == [(240, True)]
+    else:
+        assert router_calls == []
+        assert gate_calls == [240]
+        assert merged_calls == []
+        assert received_routing == [(240, False)]
+
+    # 2. M=320 with default threshold=256: preserves merged_front (no dup GEMM).
+    router_calls.clear()
+    gate_calls.clear()
+    merged_calls.clear()
+    received_routing.clear()
+    KimiMoE._merged_front_core(moe, torch.zeros(320, 32, dtype=torch.bfloat16))  # type: ignore[arg-type]
+    assert router_calls == []
+    assert gate_calls == []
+    assert merged_calls == [320]
+    assert received_routing == [(320, False)]
+
+    # 3. M=320 with threshold=320: unfused branch -> fused router on 320, gate on 192.
+    monkeypatch.setattr(
+        "vllm.models.kimi_k3.amd.linear.envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD",
+        320,
+    )
+    router_calls.clear()
+    gate_calls.clear()
+    merged_calls.clear()
+    received_routing.clear()
+    KimiMoE._merged_front_core(moe, torch.zeros(320, 32, dtype=torch.bfloat16))  # type: ignore[arg-type]
+    if kernel_cap == 320:
+        assert router_calls == [(320, 1.0, None)]
+        assert gate_calls == []
+        assert received_routing == [(320, True)]
+    else:
+        assert router_calls == []
+        assert gate_calls == [320]
+        assert received_routing == [(320, False)]
+
+    # 4. Standalone KimiMoE.forward (merged_front_weight=None): M=320 vs M=321.
+    moe.merged_front_weight = None
+    runner_calls: list[tuple[int, bool]] = []
+
+    def _fake_runner_call(
+        *, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
+        routed = runner.routing_front(runner, hidden_states, router_logits, None)  # type: ignore[misc]
+        runner_calls.append((hidden_states.shape[0], routed is not None))
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(
+        type(runner), "__call__", lambda self, **kw: _fake_runner_call(**kw)
+    )
+    router_calls.clear()
+    gate_calls.clear()
+    for m in (320, 321):
+        out = KimiMoE.forward(moe, torch.zeros(m, 32, dtype=torch.bfloat16))  # type: ignore[arg-type]
+        assert out.shape == (m, 32)
+    if kernel_cap == 320:
+        assert router_calls == [(320, 1.0, None)]
+        assert gate_calls == [321]
+        assert runner_calls == [(320, True), (321, False)]
+    else:
+        assert router_calls == []
+        assert gate_calls == [320, 321]
+        assert runner_calls == [(320, False), (321, False)]
+
+
+@pytest.mark.parametrize("kernel_cap", [192, 320])
+def test_akr_moe_stock_router_prewarm_and_cudagraph_breakpoints(
+    monkeypatch: pytest.MonkeyPatch, kernel_cap: int
+) -> None:
+    from vllm.models.kimi_k3.amd.linear import KimiMoE
+
+    router_calls: list[tuple[int, float, object]] = []
+    key = (16, 32, 4)
+    fake_lib = _make_fake_router_moe_lib(kernel_cap, router_calls, key=key)
+    moe, _ = _make_fake_stock_router_moe(num_experts=16, hidden_size=32, topk=4)
+    moe._akr_stock_router = True
+    # Simulate _akr_state active (M<=192 in akr_moe chain, M>192 in stock router).
+    moe._akr_state = SimpleNamespace(hidden=32, topk=4)
+
+    saved_warmed = set(akr_moe._WARMED_STOCK_ROUTER)
+    try:
+        akr_moe._WARMED_STOCK_ROUTER.clear()
+        monkeypatch.delenv("VLLM_KIMI_AKR_ROUTER_MAX_M", raising=False)
+        monkeypatch.delenv("VLLM_KIMI_AKR_MOE_MAX_M", raising=False)
+        monkeypatch.setattr(akr_moe, "_moe", lambda: fake_lib)
+        monkeypatch.setattr(akr_moe.akr_switch, "on", lambda name: name == "ROUTER")
+        monkeypatch.setattr(akr_moe, "_prewarm_one", lambda m, n, dev: None)
+        monkeypatch.setattr(
+            akr_moe, "current_stream", lambda: SimpleNamespace(cuda_stream=42)
+        )
+        cpu_dev = torch.device("cpu")
+        monkeypatch.setattr("torch.accelerator.current_device_index", lambda: 0)
+        monkeypatch.setattr("torch.device", lambda *a, **kw: cpu_dev)
+        fake_cfg = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=[64, 192, 200, 240, 256, 320]
+            )
+        )
+        monkeypatch.setattr(
+            "vllm.config.get_current_vllm_config_or_none", lambda: fake_cfg
+        )
+
+        # Breakpoints expose 320 on patched images and stay at 192/256 on unpatched.
+        bps = KimiMoE.cudagraph_warmup_breakpoints(moe)  # type: ignore[arg-type]
+        assert 192 in bps
+        assert (320 in bps) is (kernel_cap == 320)
+
+        # prewarm_capture_stream warms only (max_rows(), kernel_cap] with aux=None.
+        akr_moe.prewarm_capture_stream(moe)
+        if kernel_cap == 320:
+            assert [m for m, _, aux in router_calls if aux is None] == [
+                200,
+                240,
+                256,
+                320,
+            ]
+        else:
+            assert router_calls == []
+
+        # Second prewarm_for_tokens for same mt (232 -> mt=15, same as 240) is a no-op.
+        before = len(router_calls)
+        akr_moe.prewarm_for_tokens(moe, 232)
+        assert len(router_calls) == before
+
+        # New unseen mt (224 -> mt=14) warms eagerly before capture when patched.
+        akr_moe.prewarm_for_tokens(moe, 224)
+        if kernel_cap == 320:
+            assert len(router_calls) == before + 1
+            assert router_calls[-1] == (224, 1.0, None)
+        else:
+            assert len(router_calls) == before
+
+        # When _akr_state is None (e.g. EXPERTS=0), stock router warms (0, kernel_cap].
+        moe._akr_state = None
+        router_calls.clear()
+        akr_moe._WARMED_STOCK_ROUTER.clear()
+        akr_moe.prewarm_capture_stream(moe)
+        expected_no_chain = [
+            m for m in (64, 192, 200, 240, 256, 320) if m <= kernel_cap
+        ]
+        assert [m for m, _, aux in router_calls if aux is None] == expected_no_chain
+    finally:
+        akr_moe._WARMED_STOCK_ROUTER.clear()
+        akr_moe._WARMED_STOCK_ROUTER.update(saved_warmed)

@@ -418,91 +418,6 @@ def test_nvfp4_moe_method_upgrades_humming_to_deferring_on_sm120(
     assert method.experts_cls is expected_experts_cls
 
 
-@pytest.mark.parametrize(
-    (
-        "capability",
-        "use_a16",
-        "per_token",
-        "env_cfg",
-        "expect_token_schema",
-        "expect_fallback",
-    ),
-    [
-        (120, False, False, None, True, True),
-        (120, False, True, None, True, False),
-        (120, True, False, None, False, True),
-        (120, False, False, '{"ignore": ["experts"]}', False, True),
-        (100, False, False, None, False, True),
-    ],
-)
-def test_sm120_humming_nvfp4_defaults_to_per_token_w4a4(
-    monkeypatch,
-    capability,
-    use_a16,
-    per_token,
-    env_cfg,
-    expect_token_schema,
-    expect_fallback,
-):
-    from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
-    from vllm.model_executor.layers.quantization.utils import humming as humming_utils
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kNvfp4DynamicToken,
-    )
-
-    monkeypatch.setattr(nvfp4_oracle, "current_platform", _platform(capability))
-    if env_cfg is None:
-        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", env_cfg)
-
-    captured: dict[str, object] = {}
-
-    def fake_convert(
-        layer,
-        *,
-        quant_config,
-        input_schema=None,
-        allow_input_schema_fallback=True,
-    ):
-        del layer, quant_config
-        captured["input_schema"] = input_schema
-        captured["allow_fallback"] = allow_input_schema_fallback
-
-    monkeypatch.setattr(
-        humming_utils, "convert_to_humming_moe_kernel_format", fake_convert
-    )
-    layer = SimpleNamespace(
-        w13_weight=torch.empty(1),
-        w13_weight_scale=torch.empty(1),
-        w13_weight_scale_2=torch.empty(1),
-        w2_weight=torch.empty(1),
-        w2_weight_scale=torch.empty(1),
-        w2_weight_scale_2=torch.empty(1),
-    )
-    nvfp4_oracle.convert_to_nvfp4_moe_kernel_format(
-        nvfp4_backend=nvfp4_oracle.NvFp4MoeBackend.HUMMING,
-        layer=layer,
-        w13=layer.w13_weight,
-        w13_scale=layer.w13_weight_scale,
-        w13_scale_2=layer.w13_weight_scale_2,
-        a13_scale=None,
-        w2=layer.w2_weight,
-        w2_scale=layer.w2_weight_scale,
-        w2_scale_2=layer.w2_weight_scale_2,
-        a2_scale=None,
-        is_act_and_mul=True,
-        use_a16=use_a16,
-        per_token_activation=per_token,
-    )
-    assert captured["allow_fallback"] is expect_fallback
-    if expect_token_schema:
-        expected_schema = humming_utils.quant_key_to_input_schema(kNvfp4DynamicToken)
-        assert captured["input_schema"] == expected_schema
-    else:
-        assert captured["input_schema"] is None
-
-
 def test_modelopt_nvfp4_moe_allows_per_token_humming_on_sm120(monkeypatch):
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
@@ -625,10 +540,10 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
     from vllm.model_executor.layers.quantization import mxfp4 as mxfp4_mod
     from vllm.utils import import_utils
 
-    seen_backends: list[str] = []
+    seen_backends: list[tuple[str, object]] = []
 
-    def fake_select(moe):
-        seen_backends.append(moe.moe_backend)
+    def fake_select(moe, activation_key=None):
+        seen_backends.append((moe.moe_backend, activation_key))
         if moe.moe_backend == "humming":
             return Mxfp4MoeBackend.HUMMING, quantization.HummingIndexedExperts
         return Mxfp4MoeBackend.DEEPGEMM_MXFP4, object
@@ -641,11 +556,11 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
     monkeypatch.setattr(mxfp4_mod, "is_requantization_source", lambda: False)
     monkeypatch.setattr(import_utils, "has_humming", lambda: True)
 
-    # Under moe_backend="auto", Humming is probed first and upgraded to
-    # DeferringHummingExperts.
+    # Under moe_backend="auto", Humming is probed first with activation_key and
+    # upgraded to DeferringHummingExperts when HummingIndexedExperts is picked.
     auto_moe = SimpleNamespace(moe_backend="auto", max_capture_size=None)
     method = quantization.HummingMxfp4MoEMethod(auto_moe, activation_key=kMxfp8Dynamic)  # type: ignore[arg-type]
-    assert seen_backends == ["humming"]
+    assert seen_backends == [("humming", kMxfp8Dynamic)]
     assert auto_moe.moe_backend == "auto"
     assert method.moe is auto_moe
     assert method.mxfp4_backend == Mxfp4MoeBackend.HUMMING
@@ -658,14 +573,14 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
         explicit_moe,  # type: ignore[arg-type]
         activation_key=kMxfp8Dynamic,
     )
-    assert seen_backends == ["deep_gemm"]
+    assert seen_backends == [("deep_gemm", kMxfp8Dynamic)]
     assert method2.mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4
 
     # When Humming probe rejects the config, fall through cleanly to auto selection.
     seen_backends.clear()
 
-    def rejecting_select(moe):
-        seen_backends.append(moe.moe_backend)
+    def rejecting_select(moe, activation_key=None):
+        seen_backends.append((moe.moe_backend, activation_key))
         if moe.moe_backend == "humming":
             raise ValueError("humming unsupported")
         return Mxfp4MoeBackend.MARLIN, object
@@ -681,7 +596,7 @@ def test_humming_mxfp4_moe_method_prefers_humming_under_auto_on_sm120(monkeypatc
         fallback_moe,  # type: ignore[arg-type]
         activation_key=kMxfp8Dynamic,
     )
-    assert seen_backends == ["humming", "auto"]
+    assert seen_backends == [("humming", kMxfp8Dynamic), ("auto", kMxfp8Dynamic)]
     assert method3.mxfp4_backend == Mxfp4MoeBackend.MARLIN
 
 

@@ -146,23 +146,21 @@ def _ref_select_compact(
 @pytest.mark.parametrize(
     ("num_positions", "world_size", "cp_interleave", "logits_dtype", "expected"),
     [
-        # <= 64K @ DCP8: 8K local -> 13 id bits; BF16 caps score at 16, FP32 gets 19
+        # 64K @ DCP8: 8K local -> 13 id bits next to the whole 16-bit BF16 score
         (65536, 8, 64, torch.bfloat16, dcp_topk_plan.DCPTopkCompactWireSpec(16, 13)),
-        (65536, 8, 64, torch.float32, dcp_topk_plan.DCPTopkCompactWireSpec(19, 13)),
-        # 512K @ DCP8: 65536 local -> 16 id bits + full 16-bit BF16 score!
-        (524288, 8, 64, torch.float32, dcp_topk_plan.DCPTopkCompactWireSpec(16, 16)),
+        # 512K @ DCP8: 65536 local -> 16 id bits, the most a BF16 score leaves
         (524288, 8, 1, torch.bfloat16, dcp_topk_plan.DCPTopkCompactWireSpec(16, 16)),
-        # 1M @ DCP8 (6000D Full GLM-5.3): 131072 local -> 17 id bits + 15 score bits!
-        (1048576, 8, 64, torch.float32, dcp_topk_plan.DCPTopkCompactWireSpec(15, 17)),
-        (1048576, 8, 1, torch.bfloat16, dcp_topk_plan.DCPTopkCompactWireSpec(15, 17)),
-        # 1M @ DCP4 and 2M @ DCP8: 262144 local -> 18 id bits + 14 score bits
-        (1048576, 4, 64, torch.float32, dcp_topk_plan.DCPTopkCompactWireSpec(14, 18)),
-        (2097152, 8, 64, torch.float32, dcp_topk_plan.DCPTopkCompactWireSpec(14, 18)),
-        # 1M @ DCP2: 524288 local -> 19 id bits > 18 -> falls back to 8B wire
-        (1048576, 2, 64, torch.float32, None),
+        (524288, 8, 64, torch.bfloat16, dcp_topk_plan.DCPTopkCompactWireSpec(16, 16)),
+        # 1M @ DCP8: 131072 local -> 17 id bits would cut the BF16 score -> 8B
+        (1048576, 8, 1, torch.bfloat16, None),
+        # FP32 scores need all 32 bits -> always the 8B wire
+        (65536, 8, 64, torch.float32, None),
+        (524288, 8, 64, torch.float32, None),
+        (1048576, 8, 64, torch.float32, None),
+        (1048576, 4, 64, torch.float32, None),
         # Unbounded or non-DCP -> falls back to 8B wire
-        (None, 8, 64, torch.float32, None),
-        (524288, 1, 64, torch.float32, None),
+        (None, 8, 64, torch.bfloat16, None),
+        (524288, 1, 64, torch.bfloat16, None),
     ],
 )
 def test_compact_wire_spec_selection(
@@ -184,7 +182,7 @@ def test_compact_wire_spec_selection(
 def test_compact_wire_env_opt_out(monkeypatch, env_val: str):
     monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", env_val)
     assert (
-        dcp_topk_plan.dcp_topk_compact_wire_spec(524288, 8, 64, torch.float32) is None
+        dcp_topk_plan.dcp_topk_compact_wire_spec(524288, 8, 64, torch.bfloat16) is None
     )
 
 
@@ -201,11 +199,12 @@ def test_compact_wire_bit_roundtrip_and_global_id_reconstruction(
         max_model_len, world_size, cp_interleave
     )
     spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
-        max_model_len, world_size, cp_interleave, torch.float32
+        max_model_len, world_size, cp_interleave, torch.bfloat16
     )
     if local_max > (1 << dcp_topk_plan.DCP_TOPK_COMPACT_MAX_LOCAL_ID_BITS):
-        # Non-divisible interleave at 1M/DCP4 pushes rank 0 to 262,146 > 2^18:
-        # compact spec must safely decline and fall back to the 8B wire.
+        # Local ids wider than the bits a BF16 score leaves (e.g. a non-divisible
+        # interleave at 512K/DCP8 pushes rank 0 past 2^16): compact spec must
+        # safely decline and fall back to the 8B wire.
         assert spec is None
         return
     assert spec is not None
@@ -398,17 +397,17 @@ def test_merge_dcp_topk_global_prefill_wire_num_positions(
         logits,
         topk_indices,
         topk,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
+        logits_dtype=torch.bfloat16,
+        num_positions=524288,
         wire_num_positions=wire_num_positions,
     )
     assert seen_a2a == [((256, 1024), torch.bfloat16)]
-    # Selector id_bits stays static at 20 (1M) regardless of chunk context.
+    # Selector id_bits stays static at 19 (512K) regardless of chunk context.
     assert seen_select_kw == [
         {
-            "score_bits": 15,
-            "id_bits": 20,
-            "local_id_bits": 17,
+            "score_bits": 16,
+            "id_bits": 19,
+            "local_id_bits": 16,
             "cp_interleave": 64,
         }
     ]
@@ -611,9 +610,9 @@ def test_sharded_compact_4byte_wire_end_to_end(
 
 
 def test_merge_dcp_topk_global_decode_dispatches_4b_bf16_wire(monkeypatch):
-    """Decode (rows=40, topk=2048, DCP8, max_model_len=1M) uses 4B compact
-    candidates viewed as (40, 4096) bf16 (320 KiB/rank <= 512 KiB PCIe IPC cap)
-    and falls back to 8B fp32 when opted out or local_id_bits > 18."""
+    """Decode (rows=40, topk=2048, DCP8, max_model_len=512K) with BF16 logits
+    uses 4B compact candidates viewed as (40, 4096) bf16 (320 KiB/rank <= 512
+    KiB PCIe IPC cap); FP32 logits take the 8B fp32 wire."""
     import sys
 
     monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
@@ -679,15 +678,15 @@ def test_merge_dcp_topk_global_decode_dispatches_4b_bf16_wire(monkeypatch):
     logits = torch.zeros((rows, 16), dtype=torch.float32)
     topk_indices = torch.full((rows, topk), -1, dtype=torch.int32)
 
-    # 1) Full GLM-5.3 6000D Decode: DCP8, max_model_len=1M -> 4B wire (320 KiB/rank)
+    # 1) BF16 logits at 512K @ DCP8 -> 4B wire (320 KiB/rank)
     dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
-        logits, topk_indices, topk, logits_dtype=torch.float32, num_positions=1048576
+        logits, topk_indices, topk, logits_dtype=torch.bfloat16, num_positions=524288
     )
     assert calls["compact_pack"] == [
         (
             (40, 2048),
             torch.int32,
-            {"wire_score_bits": 15, "local_id_bits": 17, "row_starts": None},
+            {"wire_score_bits": 16, "local_id_bits": 16, "row_starts": None},
         )
     ]
     assert calls["legacy_pack"] == []
@@ -696,93 +695,156 @@ def test_merge_dcp_topk_global_decode_dispatches_4b_bf16_wire(monkeypatch):
     sel_shape, sel_dtype, sel_kw = calls["select"][0]
     assert sel_shape == (8, 40, 2048)
     assert sel_dtype == torch.int32
-    assert sel_kw["score_bits"] == 15
-    assert sel_kw["id_bits"] == 20
-    assert sel_kw["local_id_bits"] == 17
+    assert sel_kw["score_bits"] == 16
+    assert sel_kw["id_bits"] == 19
+    assert sel_kw["local_id_bits"] == 16
     assert sel_kw["cp_interleave"] == 64
 
-    # 2) Fallback on DCP2 @ 1M (local_id_bits=19 > 18) -> 8B fp32 wire
+    # 2) FP32 logits in the same geometry -> 8B fp32 wire
     for v in calls.values():
         v.clear()
-
-    def _fake_ag_dcp2(inp, dim=0):
-        calls["ag"].append((tuple(inp.shape), inp.dtype, inp.nbytes, dim))
-        return inp.repeat(2, *([1] * (inp.dim() - 1)))
-
-    for _indexer_module in (
-        sai,
-        dcp_aggregate,
-        dcp_exchange,
-        dcp_workspace,
-        prefill_gather,
-    ):
-        monkeypatch.setattr(
-            _indexer_module,
-            "get_dcp_group",
-            lambda: SimpleNamespace(all_gather=_fake_ag_dcp2),
-        )
-    dcp_aggregate.DcpTopkAggregator(0, 2, 64).merge(
-        logits, topk_indices, topk, logits_dtype=torch.float32, num_positions=1048576
+    dcp_aggregate.DcpTopkAggregator(0, 8, 64).merge(
+        logits, topk_indices, topk, logits_dtype=torch.float32, num_positions=524288
     )
     assert calls["compact_pack"] == []
     assert calls["legacy_pack"] == [((40, 2048, 2), torch.float32)]
     assert calls["ag"] == [((40, 2048, 2), torch.float32, 640 * 1024, 0)]
-    assert calls["select"][0][0] == (2, 40, 2048, 2)
-    assert "local_id_bits" not in calls["select"][0][2]
+    sel_shape, _, sel_kw = calls["select"][0]
+    assert sel_shape == (8, 40, 2048, 2)
+    assert sel_kw["score_bits"] == 32
+    assert "local_id_bits" not in sel_kw
 
 
-def test_top2048_recall_against_fp32_reference():
-    """Verify compact 4B wire top-2048 quality on synthetic 8-rank candidates:
-    - BF16 logits @ 512K (16-bit score): 100% exact match.
-    - FP32 logits @ 512K (16-bit) & 1M (15-bit): >98% Gaussian overlap, >99.9%
-      heavy-tailed (needle) overlap, <0.05% relative top-k score sum loss."""
-    torch.manual_seed(0)
-    rows, world_size, topk = 8, 8, 2048
-    num_cands = world_size * topk
+def _floats_from_bits(bits: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """FP32 values of the `dtype` encodings `bits` (unsigned, held in int64)."""
+    width = torch.finfo(dtype).bits
+    signed = bits - (bits >= 1 << (width - 1)).to(torch.int64) * (1 << width)
+    return signed.to(torch.int16 if width == 16 else torch.int32).view(dtype).float()
 
-    # 1) BF16 logits @ 512K (16 score bits) -> 100% exact
-    bf16_scores = torch.randn((rows, num_cands), dtype=torch.bfloat16).float()
-    ids = torch.stack([torch.randperm(524288)[:num_cands] for _ in range(rows)]).to(
-        torch.int64
+
+def _near_tie_logits(
+    dtype: torch.dtype, rank: int, world_size: int, cp_interleave: int, cols: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One rank's logits (row 0 near 1.0, row 1 near -1.0) and global ids. The
+    scores rise with the global id one unit in the last place of `dtype` at a
+    time, so candidates differ only in their lowest score bits."""
+    gids = _ref_reconstruct_global_id(
+        torch.arange(cols, dtype=torch.int64), rank, world_size, cp_interleave
     )
-    bits = bf16_scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    mask = torch.where(bf16_scores.view(torch.int32) < 0, 0xFFFFFFFF, 0x80000000)
-    ordered = bits ^ mask
-    key_exact = (ordered << 24) | ((~ids) & 0xFFFFFF)
-    ref = ids.gather(1, torch.topk(key_exact, topk, dim=-1).indices)
-    q16 = (ordered >> 16).clamp(min=1)
-    key_16 = (q16 << 24) | ((~ids) & 0xFFFFFF)
-    got16 = ids.gather(1, torch.topk(key_16, topk, dim=-1).indices)
-    for r in range(rows):
-        assert set(got16[r].tolist()) == set(ref[r].tolist())
+    one = 0x3F80 if dtype == torch.bfloat16 else 0x3F800000
+    minus_one = one | 1 << (torch.finfo(dtype).bits - 1)
+    span = world_size * cp_interleave
+    rows = [_floats_from_bits(one + gids, dtype)]
+    rows.append(_floats_from_bits(minus_one + (span - 1 - gids), dtype))
+    return torch.stack(rows), gids
 
-    # 2) FP32 logits (heavy-tailed sparse-attention needle distribution) @ 1M (15b)
-    # 2048 high-salience tokens + background Gaussian noise, matching real DSA.
-    fp32_scores = torch.randn((rows, num_cands), dtype=torch.float32)
-    fp32_scores[:, :topk] += torch.linspace(8.0, 2.0, topk).unsqueeze(0)
-    perm = torch.randperm(num_cands)
-    fp32_scores = fp32_scores[:, perm]
-    ref_idx = torch.topk(fp32_scores, topk, dim=-1).indices
-    ref_ids = ids.gather(1, ref_idx)
-    ref_sum = fp32_scores.gather(1, ref_idx).sum(dim=-1)
 
-    bits = fp32_scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    mask = torch.where(fp32_scores.view(torch.int32) < 0, 0xFFFFFFFF, 0x80000000)
-    ordered = bits ^ mask
-    for wire_score_bits in (16, 15, 14):
-        shift = 32 - wire_score_bits
-        q = (ordered >> shift).clamp(min=1)
-        key = (q << 24) | ((~ids) & 0xFFFFFF)
-        got_idx = torch.topk(key, topk, dim=-1).indices
-        got_ids = ids.gather(1, got_idx)
-        overlap = sum(
-            len(set(ref_ids[r].tolist()) & set(got_ids[r].tolist()))
-            for r in range(rows)
-        ) / (rows * topk)
-        got_sum = fp32_scores.gather(1, got_idx).sum(dim=-1)
-        rel_loss = ((ref_sum - got_sum) / ref_sum.abs()).max().item()
-        assert overlap > 0.99
-        assert rel_loss < 5e-4
+def _exact_pack_8b(logits, topk_indices, packed, rank, world_size, cp_interleave, _rs):
+    valid = topk_indices >= 0
+    local = topk_indices.clamp(min=0).to(torch.int64)
+    gids = _ref_reconstruct_global_id(local, rank, world_size, cp_interleave)
+    packed[..., 0] = torch.where(valid, logits.gather(1, local), -float("inf"))
+    packed[..., 1] = torch.where(valid, gids, -1).to(torch.float32)
+
+
+def _exact_select_8b(gathered, topk, out, score_bits, id_bits):
+    assert score_bits == 32
+    flat = gathered.permute(1, 0, 2, 3).reshape(gathered.shape[1], -1, 2)
+    out.fill_(-1)
+    for r in range(flat.shape[0]):
+        pairs = [(s, int(g)) for s, g in flat[r].tolist() if g >= 0]
+        chosen = [g for _, g in sorted(pairs, key=lambda p: (-p[0], p[1]))[:topk]]
+        out[r, : len(chosen)] = torch.tensor(chosen, dtype=torch.int32)
+    return out
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_merge_matches_exact_top_k_on_low_bit_ties(monkeypatch, logits_dtype):
+    """Candidates that differ only in their lowest score bits merge into the
+    exact global top-k: FP32 logits take the 8B wire, BF16 logits keep the 4B
+    compact wire, whose 16 score bits hold their whole key."""
+    import sys
+
+    world_size, cp_interleave, topk, cols = 8, 64, 8, 32
+    num_positions = 524288  # 16 local id bits at DCP8
+    monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
+    monkeypatch.setattr(
+        dcp_aggregate, "_assert_cutedsl_dcp_merge_supported", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        dcp_aggregate, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+    )
+    monkeypatch.setattr(
+        dcp_aggregate, "_lookup_pcie_sharded_dcp_topk_workspace", lambda *a, **kw: None
+    )
+    packs: list[str] = []
+
+    def _pack_4b(logits, topk_indices, packed, **kw):
+        packs.append("4B")
+        _ref_pack_compact(
+            logits, topk_indices, packed, kw["wire_score_bits"], kw["local_id_bits"]
+        )
+
+    def _pack_8b(*args):
+        packs.append("8B")
+        _exact_pack_8b(*args)
+
+    def _select(gathered, topk, out, local_id_bits=0, **kw):
+        if local_id_bits:
+            return _ref_select_compact(
+                gathered, topk, out, local_id_bits=local_id_bits, **kw
+            )
+        return _exact_select_8b(gathered, topk, out, **kw)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl",
+        SimpleNamespace(
+            pack_dcp_topk_candidates_compact_cutedsl=_pack_4b,
+            pack_dcp_topk_candidates_cutedsl=_pack_8b,
+            stable_topk_from_gathered_candidates_cutedsl=_select,
+        ),
+    )
+    ranks = [
+        _near_tie_logits(logits_dtype, r, world_size, cp_interleave, cols)
+        for r in range(world_size)
+    ]
+    local_topk = [x.topk(topk, dim=-1).indices.to(torch.int32) for x, _ in ranks]
+
+    def _merge(rank: int, all_gather) -> torch.Tensor:
+        monkeypatch.setattr(
+            dcp_aggregate,
+            "get_dcp_group",
+            lambda: SimpleNamespace(all_gather=all_gather),
+        )
+        out = local_topk[rank].clone()
+        dcp_aggregate.DcpTopkAggregator(rank, world_size, cp_interleave).merge(
+            ranks[rank][0],
+            out,
+            topk,
+            logits_dtype=logits_dtype,
+            num_positions=num_positions,
+        )
+        return out
+
+    # Collect every rank's wire, then merge each rank against all of them.
+    wire: list[torch.Tensor] = []
+
+    def _record(inp, dim=0):
+        wire.append(inp.clone())
+        return inp.repeat(world_size, *[1] * (inp.dim() - 1))
+
+    for r in range(world_size):
+        _merge(r, _record)
+    assert packs == ["8B" if logits_dtype == torch.float32 else "4B"] * world_size
+
+    scores = torch.cat([x for x, _ in ranks], dim=1)
+    gids = torch.cat([g for _, g in ranks])
+    expected = gids[scores.topk(topk, dim=-1).indices].sort(dim=-1).values
+    gathered = torch.cat(wire, dim=0)
+    for r in range(world_size):
+        out = _merge(r, lambda inp, dim=0: gathered)
+        assert torch.equal(out.sort(dim=-1).values.to(torch.int64), expected)
 
 
 def test_dcp_all_gather_widths_registration_for_pcie_ipc(monkeypatch):
@@ -794,18 +856,19 @@ def test_dcp_all_gather_widths_registration_for_pcie_ipc(monkeypatch):
     max_shard_bytes = pcie_ipc._WORKSPACE_MAX_SHARD_BYTES
     assert max_shard_bytes == 2 << 20
 
-    for max_model_len, world_size, opt_out, expected_spec, expected_bf16_w in [
-        (1048576, 8, False, (4096, torch.bfloat16), 4096),
-        (524288, 8, False, (4096, torch.bfloat16), 4096),
-        (1048576, 8, True, (4096, torch.float32), 8192),
-        (1048576, 2, False, (4096, torch.float32), 8192),
+    bf16, fp32 = torch.bfloat16, torch.float32
+    for max_model_len, world_size, dtype, opt_out, expected_spec, expected_bf16_w in [
+        (524288, 8, bf16, False, (4096, torch.bfloat16), 4096),
+        (524288, 8, bf16, True, (4096, torch.float32), 8192),
+        (1048576, 8, bf16, False, (4096, torch.float32), 8192),
+        (524288, 8, fp32, False, (4096, torch.float32), 8192),
     ]:
         if opt_out:
             monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", "0")
         else:
             monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
         spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
-            max_model_len, world_size, 64, torch.float32
+            max_model_len, world_size, 64, dtype
         )
         candidate_width = (
             (topk_tokens * 2, torch.bfloat16)
@@ -832,18 +895,19 @@ def test_dcp_all_gather_widths_registration_for_pcie_ipc(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("max_model_len", "dcp_size", "opt_out", "expected_widths"),
+    ("max_model_len", "dcp_size", "logits_dtype", "opt_out", "expected_widths"),
     [
-        (1048576, 8, False, ((4096, torch.bfloat16), (2048, torch.int32))),
-        (524288, 8, False, ((4096, torch.bfloat16), (2048, torch.int32))),
-        (1048576, 8, True, ((4096, torch.float32), (2048, torch.int32))),
-        (1048576, 2, False, ((4096, torch.float32), (2048, torch.int32))),
+        (524288, 8, "bfloat16", False, ((4096, torch.bfloat16), (2048, torch.int32))),
+        (524288, 8, "bfloat16", True, ((4096, torch.float32), (2048, torch.int32))),
+        (1048576, 8, "bfloat16", False, ((4096, torch.float32), (2048, torch.int32))),
+        (524288, 8, "float32", False, ((4096, torch.float32), (2048, torch.int32))),
     ],
 )
 def test_sparse_attn_indexer_init_sets_dcp_all_gather_widths(
     monkeypatch,
     max_model_len: int,
     dcp_size: int,
+    logits_dtype: str,
     opt_out: bool,
     expected_widths: tuple[tuple[int, torch.dtype], ...],
 ):
@@ -870,7 +934,7 @@ def test_sparse_attn_indexer_init_sets_dcp_all_gather_widths(
             enable_jit_warmup=False,
         ),
         attention_config=SimpleNamespace(
-            resolve_indexer_logits_dtype=lambda default: "float32",
+            resolve_indexer_logits_dtype=lambda default: logits_dtype,
         ),
         compilation_config=SimpleNamespace(custom_ops=[]),
     )
@@ -920,7 +984,7 @@ def test_sparse_attn_indexer_init_sets_dcp_all_gather_widths(
     reason="This test requires CUDA and CuteDSL",
 )
 @pytest.mark.parametrize("cp_interleave", [1, 64])
-@pytest.mark.parametrize("num_positions", [65536, 524288, 1048576])
+@pytest.mark.parametrize("num_positions", [65536, 524288])
 @pytest.mark.parametrize("use_row_starts", [False, True])
 def test_cutedsl_compact_pack_and_select_matches_reference(
     cp_interleave: int, num_positions: int, use_row_starts: bool

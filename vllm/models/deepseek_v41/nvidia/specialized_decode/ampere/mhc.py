@@ -2305,6 +2305,10 @@ def mhc_stats_finish(
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
     rms_numel: int,
+    *,
+    post: torch.Tensor | None = None,
+    comb: torch.Tensor | None = None,
+    pre: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reduce `[n_splits, rows, 24]` projection partials and `[n_splits, rows]`
     sums of squares into `(post, comb, pre)` mixes (`[rows, 4]`,
@@ -2315,9 +2319,33 @@ def mhc_stats_finish(
     assert sqrsum.is_contiguous()
     assert hc_scale.is_contiguous() and hc_base.is_contiguous()
     device = mixes.device
-    post = torch.empty((rows, HC), dtype=torch.float32, device=device)
-    comb = torch.empty((rows, HC, HC), dtype=torch.float32, device=device)
-    pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    if post is None:
+        post = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    else:
+        assert (
+            post.shape == (rows, HC)
+            and post.dtype == torch.float32
+            and post.device == device
+            and post.is_contiguous()
+        )
+    if comb is None:
+        comb = torch.empty((rows, HC, HC), dtype=torch.float32, device=device)
+    else:
+        assert (
+            comb.shape == (rows, HC, HC)
+            and comb.dtype == torch.float32
+            and comb.device == device
+            and comb.is_contiguous()
+        )
+    if pre is None:
+        pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    else:
+        assert (
+            pre.shape == (rows, HC)
+            and pre.dtype == torch.float32
+            and pre.device == device
+            and pre.is_contiguous()
+        )
     if rows == 0:
         return post, comb, pre
     _stats_finish_kernel(device.index)(
@@ -2352,6 +2380,9 @@ def mhc_post_collapse(
     write_aux: bool = False,
     *,
     vecs_per_thread: int = 1,
+    residual_out: torch.Tensor | None = None,
+    layer_input: torch.Tensor | None = None,
+    aux: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`reference.mhc_post_collapse` on the GPU.
 
@@ -2374,17 +2405,42 @@ def mhc_post_collapse(
             x.is_contiguous() and post_mix.is_contiguous() and comb_mix.is_contiguous()
         )
         assert post_mix.dtype == comb_mix.dtype == torch.float32
-        out = torch.empty_like(residual)
+        if residual_out is None:
+            out = torch.empty_like(residual)
+        else:
+            assert (
+                residual_out.shape == residual.shape
+                and residual_out.dtype == torch.bfloat16
+                and residual_out.device == device
+                and residual_out.is_contiguous()
+            )
+            out = residual_out
     if pre_mix is None:
         pre, pre_stride = _select_first_stream(device.index), 0
     else:
         assert pre_mix.shape == (rows, HC) and pre_mix.dtype == torch.float32
         assert pre_mix.is_contiguous()
         pre, pre_stride = pre_mix, HC
-    layer_input = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
-    aux = torch.empty(
-        (rows if write_aux else 0, hidden), dtype=torch.bfloat16, device=device
-    )
+    if layer_input is None:
+        layer_input = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    else:
+        assert (
+            layer_input.shape == (rows, hidden)
+            and layer_input.dtype == torch.bfloat16
+            and layer_input.device == device
+            and layer_input.is_contiguous()
+        )
+    if aux is None:
+        aux = torch.empty(
+            (rows if write_aux else 0, hidden), dtype=torch.bfloat16, device=device
+        )
+    else:
+        assert (
+            aux.shape == (rows if write_aux else 0, hidden)
+            and aux.dtype == torch.bfloat16
+            and aux.device == device
+            and aux.is_contiguous()
+        )
     if rows == 0:
         return out, layer_input, aux
     _post_collapse_kernel(device.index, hidden, has_post, write_aux, vecs_per_thread)(
