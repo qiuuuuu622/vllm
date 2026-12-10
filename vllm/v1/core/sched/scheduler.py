@@ -9,6 +9,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any, NamedTuple
 
+import vllm.envs as envs
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.config.kv_transfer import Dsv41ReplayBudget
 from vllm.distributed.aux_output_connector.connector import (
@@ -512,6 +513,20 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.prefill_target_tpot_ms is not None
             else None
         )
+        is_dsv41_boundary_decode = (
+            getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+            and not self.is_dsv41_encoder_only_prefill
+        )
+        self.boundary_replay_coalesce_steps = (
+            max(1, envs.VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS)
+            if is_dsv41_boundary_decode
+            else 1
+        )
+        self.boundary_replay_coalesce_max_queue = (
+            max(0, envs.VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE)
+            if self.boundary_replay_coalesce_steps > 1
+            else 0
+        )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -950,7 +965,21 @@ class Scheduler(SchedulerInterface):
 
         has_decoding_reqs = any(not r.is_prefill_chunk for r in self.running)
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
-        # all prefill compute unless saturated.
+        # all prefill compute unless saturated (unless DSv4.1 boundary-replay
+        # coalescing is active, where unilateral per-rank escape would break DP
+        # lockstep unless an explicit queue threshold is exceeded).
+        coalesce_boundary = self.boundary_replay_coalesce_steps > 1
+        capacity_escape = self.prefill_capacity_bound and not coalesce_boundary
+        if (
+            coalesce_boundary
+            and throttle_prefills
+            and self.boundary_replay_coalesce_max_queue > 0
+            and self._count_ready_boundary_replays(
+                self.boundary_replay_coalesce_max_queue
+            )
+            >= self.boundary_replay_coalesce_max_queue
+        ):
+            capacity_escape = True
         hold = self.prefill_hold
         itl_budget = self.itl_prefill_budget
         if hold is not None:
@@ -960,9 +989,7 @@ class Scheduler(SchedulerInterface):
                 scheduled_timestamp, has_decoding_reqs
             )
         else:
-            should_defer_prefills = (
-                throttle_prefills and not self.prefill_capacity_bound
-            )
+            should_defer_prefills = throttle_prefills and not capacity_escape
         defer_prefills = should_defer_prefills and has_decoding_reqs
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
@@ -1003,6 +1030,7 @@ class Scheduler(SchedulerInterface):
 
         prefill_limits: dict[str, int] = {}
         reserved_waiting = False
+        reserved_async_loads = False
         plan_prefills = (
             self.scheduler_config.residual_sjf_preempt_prefills
             and not defer_prefills
@@ -1037,15 +1065,17 @@ class Scheduler(SchedulerInterface):
                     if preempted_reqs or self._prefill_plan_retry_running
                     else self._waiting_prefill_candidates()
                 )
-                prefill_limits, reserved_waiting = self._plan_prefill_limits(
-                    candidates,
-                    token_budget,
-                    input_budget,
-                    long_prefill_token_threshold,
-                    self.max_num_active_reqs
-                    - len(self.running)
-                    - self.num_waiting_for_streaming_input,
-                    draft_slots,
+                prefill_limits, reserved_waiting, reserved_async_loads = (
+                    self._plan_prefill_limits(
+                        candidates,
+                        token_budget,
+                        input_budget,
+                        long_prefill_token_threshold,
+                        self.max_num_active_reqs
+                        - len(self.running)
+                        - self.num_waiting_for_streaming_input,
+                        draft_slots,
+                    )
                 )
 
             if self._needs_no_more_steps(request):
@@ -1399,15 +1429,17 @@ class Scheduler(SchedulerInterface):
                 plan_prefills = False
                 candidates = self._waiting_prefill_candidates()
                 if candidates:
-                    prefill_limits, reserved_waiting = self._plan_prefill_limits(
-                        candidates,
-                        token_budget,
-                        input_budget,
-                        long_prefill_token_threshold,
-                        self.max_num_active_reqs
-                        - len(self.running)
-                        - self.num_waiting_for_streaming_input,
-                        draft_slots,
+                    prefill_limits, reserved_waiting, reserved_async_loads = (
+                        self._plan_prefill_limits(
+                            candidates,
+                            token_budget,
+                            input_budget,
+                            long_prefill_token_threshold,
+                            self.max_num_active_reqs
+                            - len(self.running)
+                            - self.num_waiting_for_streaming_input,
+                            draft_slots,
+                        )
                     )
 
             if self.cache_aware_window and not defer_prefills:
@@ -1463,6 +1495,14 @@ class Scheduler(SchedulerInterface):
                     # No running slot or token budget left: start async KV loads
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
+                elif (
+                    reserved_async_loads
+                    and num_running < self.max_num_active_reqs
+                    and self._pause_state == PauseState.UNPAUSED
+                ):
+                    # Waiting requests with external CPU hits start async H2D
+                    # loads in parallel with full running prefills (0 compute).
+                    request_queue = self.waiting
                 else:
                     break
                 if not request_queue or (
@@ -1475,6 +1515,15 @@ class Scheduler(SchedulerInterface):
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    not loads_only
+                    and prefill_limits.get(request_id) == 0
+                ):
+                    # Deferred for this step by dual-lane residual_sjf so fresh
+                    # express turns behind an unserved aged request can admit.
                     skip_request(request_queue)
                     continue
 
@@ -1820,16 +1869,15 @@ class Scheduler(SchedulerInterface):
                     )
                     num_new_tokens = 0
                 elif (
-                    defer_prefills
-                    and effective_computed_tokens < request.num_tokens - 1
-                ):
-                    # DP prefill balancing: defer this step's local prefill
-                    # compute to a cadence-aligned step.
-                    break
-                elif (
-                    replay_token_budget is not None
-                    and is_waiting_replay
-                    and replay_token_budget <= 0
+                    (
+                        defer_prefills
+                        and effective_computed_tokens < request.num_tokens - 1
+                    )
+                    or (
+                        replay_token_budget is not None
+                        and is_waiting_replay
+                        and replay_token_budget <= 0
+                    )
                 ):
                     if request_queue is self.async_kv_waiting:
                         take_async_kv = False
@@ -3741,6 +3789,24 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.residual_sjf_max_wait_ms / 1000,
         )
 
+    def _will_start_async_kv_load(self, request: Request) -> bool:
+        """Read-only check whether admitting `request` starts an async KV load
+        (consuming 0 compute tokens on this step)."""
+        if (
+            self.connector is None
+            or request.status == RequestStatus.RUNNING
+            or request.num_computed_tokens > 0
+            or request.boundary_replay_end > 0
+            or request.skip_reading_external_kv
+            or self._holds_kv_blocks(request)
+        ):
+            return False
+        local_hit = self.kv_cache_manager.get_num_cached_tokens(request)
+        partial_tail = local_hit % self.block_size
+        block_aligned_local = local_hit - partial_tail
+        ext_hit = self.connector.peek_num_cached_tokens(request, block_aligned_local)
+        return ext_hit > partial_tail
+
     def _plan_prefill_limits(
         self,
         candidates: Iterable[Request],
@@ -3749,7 +3815,7 @@ class Scheduler(SchedulerInterface):
         chunk_limit: int,
         free_slots: int,
         draft_slots: int,
-    ) -> tuple[dict[str, int], bool]:
+    ) -> tuple[dict[str, int], bool, bool]:
         return get_prefill_token_limits(
             self.running,
             candidates,
@@ -3761,6 +3827,7 @@ class Scheduler(SchedulerInterface):
             free_slots,
             draft_slots,
             self.scheduler_config.residual_sjf_aged_budget_fraction,
+            is_async_load_fn=self._will_start_async_kv_load,
         )
 
     def _waiting_prefill_candidates(self) -> Iterable[Request]:
@@ -4768,6 +4835,27 @@ class Scheduler(SchedulerInterface):
         return bool(self.encoder_boundary_group_ids) and set(
             self.encoder_boundary_group_ids
         ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
+
+    def _count_ready_boundary_replays(self, limit: int) -> int:
+        """Count ready waiting requests that require boundary/prefill replay,
+        stopping once `limit` is reached."""
+        count = 0
+        for req in itertools.chain(self.kv_holding_waiting, self.waiting):
+            if not self._can_start_waiting(req):
+                continue
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                if self.connector is not None and self._load_restores_encoder_boundary(
+                    req
+                ):
+                    count += 1
+            elif (
+                req.boundary_replay_end > req.num_computed_tokens
+                or req.num_computed_tokens < req.num_tokens - 1
+            ):
+                count += 1
+            if count >= limit:
+                return count
+        return count
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool

@@ -20,6 +20,12 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     finalize_moe_output,
 )
+from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+    flush_pending_chunk_combine,
+    has_pending_chunk_combine,
+    pop_pending_chunk_combine,
+    wait_pending_chunk_combine,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
@@ -203,6 +209,15 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     norm_w: torch.Tensor,
     norm_eps: float,
     capture_aux: bool,
+    *,
+    residual_out: torch.Tensor | None = None,
+    post_out: torch.Tensor | None = None,
+    comb_out: torch.Tensor | None = None,
+    layer_out: torch.Tensor | None = None,
+    pre_out: torch.Tensor | None = None,
+    aux_out: torch.Tensor | None = None,
+    mixes_buf: torch.Tensor | None = None,
+    sqrsum_buf: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -224,13 +239,28 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         norm_eps,
         write_aux=capture_aux,
         vecs_per_thread=2,
+        residual_out=residual_out,
+        layer_input=layer_out,
+        aux=aux_out,
     )
     n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
-    mixes = torch.empty(
-        (n_splits, num_tokens, mix_size), dtype=torch.float32, device=residual_c.device
+    mixes = (
+        mixes_buf
+        if mixes_buf is not None and mixes_buf.shape == (n_splits, num_tokens, mix_size)
+        else torch.empty(
+            (n_splits, num_tokens, mix_size),
+            dtype=torch.float32,
+            device=residual_c.device,
+        )
     )
-    sqrsum = torch.empty(
-        (n_splits, num_tokens), dtype=torch.float32, device=residual_c.device
+    sqrsum = (
+        sqrsum_buf
+        if sqrsum_buf is not None and sqrsum_buf.shape == (n_splits, num_tokens)
+        else torch.empty(
+            (n_splits, num_tokens),
+            dtype=torch.float32,
+            device=residual_c.device,
+        )
     )
     tf32_hc_prenorm_gemm(
         residual_cur.view(num_tokens, input_size), fn, mixes, sqrsum, n_splits
@@ -246,6 +276,9 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         hc_post_mult_value,
         sinkhorn_repeat,
         rms_numel=input_size,
+        post=post_out,
+        comb=comb_out,
+        pre=pre_out,
     )
     return residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux
 
@@ -274,9 +307,19 @@ def _sm12x_prefill_shifted_post_pre(
     RMSNorm into CuTe DSL `PostCollapse` (`vecs_per_thread=2`), then run
     DeepGEMM's split-K projection and CuTe DSL `StatsFinish`. Above
     `SM12X_PREFILL_MHC_CHUNK_THRESHOLD`, processes `SM12X_PREFILL_MHC_CHUNK_ROWS`
-    slices so `residual_cur` stays L2-resident between `PostCollapse` and
-    DeepGEMM (-35% at M=4096)."""
+    slices directly into contiguous output slices (zero DtoD copies) so
+    `residual_cur` stays L2-resident between `PostCollapse` and DeepGEMM, and
+    overlaps leading chunks with any deferred final-chunk RDMA combine."""
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+
     num_tokens, hc_mult, hidden_size = residual.shape
+    pending = pop_pending_chunk_combine(x)
+    if pending is not None and (
+        not x.is_contiguous() or num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD
+    ):
+        wait_pending_chunk_combine(pending)
+        pending = None
+
     x_c = x.contiguous()
     residual_c = residual.contiguous()
     post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
@@ -325,33 +368,57 @@ def _sm12x_prefill_shifted_post_pre(
         else residual_c.new_empty(0, hidden_size)
     )
     chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
-    for start in range(0, num_tokens, chunk):
-        end = min(start + chunk, num_tokens)
-        rc, pc, cc, lc, prc, ac = _sm12x_prefill_shifted_post_pre_chunk(
-            x_c[start:end],
-            residual_c[start:end],
-            post_c[start:end],
-            comb_c[start:end],
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            pre_c[start:end] if pre_c is not None else None,
-            norm_w,
-            norm_eps,
-            capture_aux,
-        )
-        residual_out[start:end].copy_(rc)
-        post_out[start:end].copy_(pc)
-        comb_out[start:end].copy_(cc)
-        layer_out[start:end].copy_(lc)
-        pre_out[start:end].copy_(prc)
-        if capture_aux:
-            aux_out[start:end].copy_(ac)
+    input_size = hc_mult * hidden_size
+    mix_size = hc_mult * (hc_mult + 2)
+    full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
+    mixes_buf = torch.empty(
+        (full_chunk_splits, chunk, mix_size),
+        dtype=torch.float32,
+        device=residual.device,
+    )
+    sqrsum_buf = torch.empty(
+        (full_chunk_splits, chunk),
+        dtype=torch.float32,
+        device=residual.device,
+    )
+    pending_waited = pending is None
+    try:
+        for start in range(0, num_tokens, chunk):
+            end = min(start + chunk, num_tokens)
+            if not pending_waited and pending is not None and end > pending.ready_rows:
+                wait_pending_chunk_combine(pending)
+                pending_waited = True
+            chunk_rows = end - start
+            use_scratch = chunk_rows == chunk
+            _sm12x_prefill_shifted_post_pre_chunk(
+                x_c[start:end],
+                residual_c[start:end],
+                post_c[start:end],
+                comb_c[start:end],
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                pre_c[start:end] if pre_c is not None else None,
+                norm_w,
+                norm_eps,
+                capture_aux,
+                residual_out=residual_out[start:end],
+                post_out=post_out[start:end].squeeze(-1),
+                comb_out=comb_out[start:end],
+                layer_out=layer_out[start:end],
+                pre_out=pre_out[start:end],
+                aux_out=aux_out[start:end] if capture_aux else None,
+                mixes_buf=mixes_buf if use_scratch else None,
+                sqrsum_buf=sqrsum_buf if use_scratch else None,
+            )
+    finally:
+        if not pending_waited and pending is not None:
+            wait_pending_chunk_combine(pending)
     return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
 
@@ -844,6 +911,18 @@ def mhc_shifted_post_pre(
     A MoE output left unfinalized is finalized inside the fused all-reduce.
     When stream is supplied, join it before consuming the returned coefficients.
     """
+    if has_pending_chunk_combine() and not (
+        isinstance(x, torch.Tensor)
+        and stream is None
+        and not reduce_results
+        and not _ampere_mhc(residual, norm_weight)
+        and _sm12x_prefill_mhc(residual, norm_weight)
+        and not _split_projection(
+            residual, residual.shape[1] * residual.shape[2], norm_weight
+        )
+        and not can_use_mega_mhc(x, residual, pre_mix, norm_weight, capture_aux)
+    ):
+        flush_pending_chunk_combine()
     if (
         isinstance(x, MoEOutput)
         and _all_reduce_mhc is None

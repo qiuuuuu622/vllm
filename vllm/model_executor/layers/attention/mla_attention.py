@@ -810,7 +810,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             self.dcp_manager = MLADCPManager(
                 vllm_config=vllm_config,
-                device=next(kv_b_proj.parameters()).device,
+                device=get_dcp_group().device,
                 num_heads=self.num_heads,
                 query_head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
                 output_head_dim=self.kv_lora_rank,

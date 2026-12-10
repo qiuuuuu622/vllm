@@ -1580,8 +1580,8 @@ def test_calibration_ag_rs_v_uses_overlap_helper_and_cache_key(
 def test_mla_process_weights_preprocessed_restores_dcp_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """IPC-cached weights preloaded at DCP=1 must still materialize W_UV_dcp,
-    W_UK_T_dcp_qrep, and real dcp_manager.device on a DCP>1 worker."""
+    """IPC-cached weights preloaded at DCP=1 must still materialize W_UV_dcp
+    and W_UK_T_dcp_qrep on a DCP>1 worker."""
     from vllm.model_executor.layers.attention import mla_attention as mla_mod
     from vllm.model_executor.layers.attention.mla_projection import MLAProjection
     from vllm.model_executor.layers.attention.mla_projection import base as base_mod
@@ -1618,15 +1618,12 @@ def test_mla_process_weights_preprocessed_restores_dcp_weights(
         process_weights_after_loading=lambda _dt: None
     )
     attn.dcp_manager = SimpleNamespace(
-        device=torch.device("meta"),
         v_up_proj_combine=lambda *_a, **_k: None,
         ensure_rocm_mailbox_workspaces=lambda: None,
     )  # type: ignore[assignment]
 
     attn.process_weights_after_loading()
 
-    assert attn.dcp_manager is not None
-    assert attn.dcp_manager.device == w_uv.device
     assert attn.W_UK_T_dcp_qrep is not None
     assert attn.W_UK_T_dcp_qrep.shape == (2 * dcp_world, 3, 4)
     assert attn.W_UV_dcp is not None

@@ -36,7 +36,11 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    cudagraph_capture_warmup,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
@@ -520,9 +524,14 @@ class CudaGraphManager:
         if desc.cg_mode == CUDAGraphMode.FULL:
             self._warmed_full_regimes.add(self._warmup_regime_key(desc))
 
-    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+    def _warmup_for_capture(
+        self,
+        forward_fn: Callable[[CUDAGraphMode], None],
+        cg_mode: CUDAGraphMode = CUDAGraphMode.FULL,
+    ) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
-        forward_fn(CUDAGraphMode.NONE)
+        with cudagraph_capture_warmup(cg_mode):
+            forward_fn(CUDAGraphMode.NONE)
 
     def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
         """Capture on the stream used by the microbatch threads."""
@@ -591,7 +600,7 @@ class CudaGraphManager:
                         # Prepare inputs and get forward function
                         forward_fn = create_forward_fn(desc)
                         self._pending_pre_capture_metadatas = ()
-                        self._warmup_for_capture(forward_fn)
+                        self._warmup_for_capture(forward_fn, desc.cg_mode)
                         self._on_warmup_for_capture_complete(desc)
                         if (
                             desc.cg_mode != CUDAGraphMode.PIECEWISE

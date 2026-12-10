@@ -449,7 +449,7 @@ def test_weights_pre_processed_keep_the_bf16_weights(
     layer = _layer(
         dcp_q_replicate=True,
         dcp_manager=SimpleNamespace(
-            device=torch.device("meta"),
+            device=torch.device("cpu"),
             v_up_proj_combine=lambda *_a, **_k: None,
             ensure_rocm_mailbox_workspaces=lambda: ensured.append(True),
         ),
@@ -464,4 +464,6 @@ def test_weights_pre_processed_keep_the_bf16_weights(
     assert torch.equal(layer.W_UK_T, w_uk_t)  # not rebuilt from kv_b_proj
     assert torch.equal(layer.W_UK_T_dcp_qrep, _FakeDcpGroup().all_gather(w_uk_t))
     assert torch.equal(layer.W_UV_dcp, _FakeDcpGroup().all_gather(w_uv))
-    assert layer.dcp_manager.device == w_uv.device and ensured == [True]
+    # The DCP manager is built on its group's device (#413); adopting the
+    # pre-processed weights leaves it alone.
+    assert layer.dcp_manager.device == torch.device("cpu") and ensured == []

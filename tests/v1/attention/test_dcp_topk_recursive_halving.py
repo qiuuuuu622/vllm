@@ -375,25 +375,19 @@ def test_invert_global_id_is_exact_bijection(world_size: int, cp_interleave: int
 @pytest.mark.parametrize(
     ("num_positions", "world_size", "logits_dtype", "extra_rank_bits", "expected"),
     [
-        # W=8, extra_rank_bits=2:
-        # 64K -> local_id_bits=13, +2=15 -> 16b bf16 / 17b fp32
+        # W=8, extra_rank_bits=2: BF16 local ids up to 14 bits fit next to the
+        # whole 16-bit score
         (65536, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(16, 13)),
-        (65536, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(17, 13)),
-        # 128K -> local_id_bits=14, +2=16 -> full 16b bf16 & 16b fp32
         (131072, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(16, 14)),
-        (131072, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(16, 14)),
-        # 256K -> local_id_bits=15, +2=17 -> 15b score
-        (262144, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(15, 15)),
-        (262144, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(15, 15)),
-        # 512K -> local_id_bits=16, +2=18 -> 14b score (exact compact limit)
-        (524288, 8, torch.bfloat16, 2, dcp_topk_plan.DCPTopkCompactWireSpec(14, 16)),
-        (524288, 8, torch.float32, 2, dcp_topk_plan.DCPTopkCompactWireSpec(14, 16)),
-        # 1M -> local_id_bits=17, +2=19 > 18 -> clean 8B fallback
-        (1048576, 8, torch.bfloat16, 2, None),
-        (1048576, 8, torch.float32, 2, None),
-        # W=4, extra_rank_bits=1: 512K fits (17+1=18 -> 14b), 1M falls back
-        (524288, 4, torch.bfloat16, 1, dcp_topk_plan.DCPTopkCompactWireSpec(14, 17)),
-        (1048576, 4, torch.bfloat16, 1, None),
+        # 256K -> local_id_bits=15, +2=17 would cut the score -> 8B fallback
+        (262144, 8, torch.bfloat16, 2, None),
+        (524288, 8, torch.bfloat16, 2, None),
+        # FP32 scores need all 32 bits -> 8B fallback
+        (65536, 8, torch.float32, 2, None),
+        (131072, 8, torch.float32, 2, None),
+        # W=4, extra_rank_bits=1: 128K fits (15+1=16), 512K falls back
+        (131072, 4, torch.bfloat16, 1, dcp_topk_plan.DCPTopkCompactWireSpec(16, 15)),
+        (524288, 4, torch.bfloat16, 1, None),
         # Negative extra_rank_bits declines cleanly
         (65536, 8, torch.bfloat16, -1, None),
     ],
@@ -913,31 +907,31 @@ def test_merge_dcp_topk_global_falls_back_when_payload_exceeds_slot_bytes(
         logits,
         topk_indices,
         topk,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
-        wire_num_positions=160000,
+        logits_dtype=torch.bfloat16,
+        num_positions=524288,
+        wire_num_positions=100000,
     )
     assert len(seen["a2a"]) == 1
     assert seen["pair"] == []
     tiny_exchange.exchange.assert_not_called()
-    # Flat fallback keeps extra_rank_bits=0 compact spec (15b score + 17b local_id).
+    # Flat fallback keeps extra_rank_bits=0 compact spec (16b score + 16b local_id).
     assert seen["select"] == [
-        {"score_bits": 15, "id_bits": 20, "local_id_bits": 17, "cp_interleave": 64}
+        {"score_bits": 16, "id_bits": 19, "local_id_bits": 16, "cp_interleave": 64}
     ]
 
 
 @pytest.mark.parametrize(
     ("world_size", "cp_interleave", "extra_rank_bits", "expected"),
     [
-        (8, 64, 2, 524288),
-        (8, 1, 2, 524288),
-        (8, 3, 2, (65536 // 3) * 8 * 3),
-        (8, 64, 0, 2097152),
-        (4, 64, 1, 524288),
+        (8, 64, 2, 131072),
+        (8, 1, 2, 131072),
+        (8, 3, 2, (16384 // 3) * 8 * 3),
+        (8, 64, 0, 524288),
+        (4, 64, 1, 131072),
         (1, 64, 0, 0),
         (8, 0, 2, 0),
         (8, 64, -1, 0),
-        (8, 64, 18, 0),
+        (8, 64, 16, 0),
     ],
 )
 def test_dcp_topk_compact_max_positions(
@@ -957,7 +951,7 @@ def test_dcp_topk_compact_max_positions(
         width = indexer_layout.dcp_decode_logits_width(got, world_size, cp_interleave)
         assert width <= (1 << max_local_bits)
         spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
-            got, world_size, cp_interleave, torch.float32, extra_rank_bits
+            got, world_size, cp_interleave, torch.bfloat16, extra_rank_bits
         )
         assert spec is not None
         assert spec.local_id_bits <= max_local_bits
@@ -1009,33 +1003,37 @@ def _import_cutedsl_for_warmup_test(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize(
-    ("wire_num_positions", "compact_wire_env", "expect_mode"),
+    ("wire_num_positions", "logits_dtype", "compact_wire_env", "expect_mode"),
     [
-        # 1M model, chunk <= 512K -> 4B compact RH (local_id_bits=16, score_bits=14)
-        (160000, "1", "rh_4b"),
-        (524288, "1", "rh_4b"),
-        # 1M model, chunk > 512K or unbounded -> no downgrade, stay on 4B flat NCCL
-        (600000, "1", "flat_4b"),
-        (None, "1", "flat_4b"),
-        # 1M model, compact wire disabled (flat is also 8B) -> 8B RH when fits slot
-        (600000, "0", "rh_8b"),
-        (160000, "0", "rh_8b"),
+        # BF16, chunk <= 128K -> 4B compact RH (16b score, 14b local_id)
+        (100000, torch.bfloat16, "1", "rh_4b"),
+        (131072, torch.bfloat16, "1", "rh_4b"),
+        # BF16, chunk > 128K or unbounded -> no downgrade, stay on 4B flat NCCL
+        (160000, torch.bfloat16, "1", "flat_4b"),
+        (None, torch.bfloat16, "1", "flat_4b"),
+        # Compact wire disabled or FP32 logits (flat is also 8B) -> 8B RH when
+        # it fits the slot
+        (160000, torch.bfloat16, "0", "rh_8b"),
+        (100000, torch.float32, "1", "rh_8b"),
     ],
 )
-def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
+def test_merge_dcp_topk_global_routing_no_downgrade_and_warmup_match(
     monkeypatch: pytest.MonkeyPatch,
     wire_num_positions: int | None,
+    logits_dtype: torch.dtype,
     compact_wire_env: str,
     expect_mode: str,
 ):
-    """On 1M-context models (W=8, cp_interleave=64):
-    - Chunks <= 512K run 4B compact RH (`14b score, 16b local_id, 20b id`)
-      matching static startup warmup CompileKeys with zero JIT churn.
-    - Chunks > 512K (or unbounded) keep 4B flat all-to-all instead of
+    """On 512K-context models (W=8, cp_interleave=64):
+    - BF16 chunks <= 128K run 4B compact RH (`16b score, 14b local_id, 19b
+      id`) matching static startup warmup CompileKeys with zero JIT churn.
+    - BF16 chunks > 128K (or unbounded) keep 4B flat all-to-all instead of
       downgrading to 8B RH.
-    - When compact wire is disabled (`VLLM_DCP_TOPK_COMPACT_WIRE=0`), 8B RH
-      runs whenever Stage-0 fits in `slot_bytes`."""
+    - With the compact wire disabled (`VLLM_DCP_TOPK_COMPACT_WIRE=0`) or FP32
+      logits, 8B RH runs whenever Stage-0 fits in `slot_bytes`."""
     monkeypatch.setenv("VLLM_DCP_TOPK_COMPACT_WIRE", compact_wire_env)
+    bf16 = logits_dtype == torch.bfloat16
+    score_bits = 16 if bf16 else 32
     cutedsl_mod = _import_cutedsl_for_warmup_test(monkeypatch)
     fake_cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -1043,11 +1041,13 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
             cp_kv_cache_interleave_size=64,
         ),
         model_config=SimpleNamespace(
-            max_model_len=1048576,
+            max_model_len=524288,
             hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=1),
         ),
         attention_config=SimpleNamespace(
-            resolve_indexer_logits_dtype=lambda default: "float32",
+            resolve_indexer_logits_dtype=lambda default: (
+                "bfloat16" if bf16 else "float32"
+            ),
         ),
     )
     pack_warmup_keys = set(
@@ -1153,8 +1153,8 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         logits,
         topk_indices,
         topk,
-        logits_dtype=torch.float32,
-        num_positions=1048576,
+        logits_dtype=logits_dtype,
+        num_positions=524288,
         wire_num_positions=wire_num_positions,
     )
 
@@ -1167,8 +1167,8 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         assert exchange_calls == 3
         assert len(seen["pack_compact"]) == 1
         pk = seen["pack_compact"][0]
-        assert pk["wire_score_bits"] == 14
-        assert pk["local_id_bits"] == 16
+        assert pk["wire_score_bits"] == 16
+        assert pk["local_id_bits"] == 14
         assert pk["bit_rev_bits"] == 3
         assert (
             PackKey(
@@ -1184,9 +1184,9 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         assert len(seen["pair_select"]) == 3
         for s, sk in enumerate(seen["pair_select"]):
             assert sk == {
-                "score_bits": 14,
-                "id_bits": 20,
-                "local_id_bits": 16,
+                "score_bits": 16,
+                "id_bits": 19,
+                "local_id_bits": 14,
                 "cp_interleave": 64,
                 "prev_rank_bits": s,
                 "full_world_size": 8,
@@ -1201,7 +1201,7 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         assert seen["pack_8b"] == []
         assert len(seen["a2a"]) == 1
         assert seen["flat_select"] == [
-            {"score_bits": 15, "id_bits": 20, "local_id_bits": 17, "cp_interleave": 64}
+            {"score_bits": 16, "id_bits": 19, "local_id_bits": 16, "cp_interleave": 64}
         ]
     else:
         assert expect_mode == "rh_8b"
@@ -1213,8 +1213,8 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         assert len(seen["pair_select"]) == 3
         for s, sk in enumerate(seen["pair_select"]):
             assert sk == {
-                "score_bits": 32,
-                "id_bits": 20,
+                "score_bits": score_bits,
+                "id_bits": 19,
                 "return_packed": s < 2,
             }
             assert (
@@ -1233,8 +1233,8 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         assert pair_warmup_keys == {
             PairKey(
                 topk=topk,
-                score_bits=32,
-                id_bits=20,
+                score_bits=score_bits,
+                id_bits=19,
                 local_id_bits=0,
                 cp_interleave=1,
                 prev_rank_bits=0,
@@ -1243,8 +1243,8 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
             ),
             PairKey(
                 topk=topk,
-                score_bits=32,
-                id_bits=20,
+                score_bits=score_bits,
+                id_bits=19,
                 local_id_bits=0,
                 cp_interleave=1,
                 prev_rank_bits=0,
@@ -1254,42 +1254,42 @@ def test_merge_dcp_topk_global_1m_routing_no_downgrade_and_warmup_match(
         }
 
 
-def test_512k_w8_compact_32bit_ceiling_zero_overlap():
-    """At 512K @ W=8 (`14b score + 16b local_id + 2b rank = 32b`), max
-    `local_id=65535` and all ranks `0..7` survive all 3 stages bit-exact
-    against the flat 14-bit compact reference with zero bit collisions."""
+def test_128k_w8_compact_32bit_ceiling_zero_overlap():
+    """At 128K @ W=8 (`16b score + 14b local_id + 2b rank = 32b`), max
+    `local_id=16383` and all ranks `0..7` survive all 3 stages bit-exact
+    against the flat 16-bit compact reference with zero bit collisions."""
     world_size, topk, cp_interleave, bits = 8, 8, 64, 3
-    num_positions = 524288
+    num_positions = 131072
     spec = dcp_topk_plan.dcp_topk_compact_wire_spec(
-        num_positions, world_size, cp_interleave, torch.float32, extra_rank_bits=2
+        num_positions, world_size, cp_interleave, torch.bfloat16, extra_rank_bits=2
     )
     assert spec == dcp_topk_plan.DCPTopkCompactWireSpec(
-        wire_score_bits=14, local_id_bits=16
+        wire_score_bits=16, local_id_bits=14
     )
     id_bits = (num_positions - 1).bit_length()
     shift = 32 - spec.wire_score_bits
     rows = 16
     shard_rows = rows // world_size
 
-    # Synthesize packed compact words directly with boundary local_ids up to 65535.
+    # Synthesize packed compact words directly with boundary local_ids up to 16383.
     torch.manual_seed(512)
-    boundary_lids = [0, 1, 63, 64, 32767, 32768, 65534, 65535]
+    boundary_lids = [0, 1, 63, 64, 8191, 8192, 16382, 16383]
     raw_per_rank: list[torch.Tensor] = []
     for r in range(world_size):
         words = torch.zeros((rows, topk), dtype=torch.int32)
         for row in range(rows):
             for c, lid in enumerate(boundary_lids):
-                # Mix high/low 14-bit scores including ties (row 0) and odd/even bits.
+                # Mix high/low 16-bit scores including ties (row 0) and odd/even bits.
                 sf = (
-                    0x2AAA
+                    0xAAAA
                     if row == 0
-                    else ((0x1555 + r * 31 + row * 17 + c * 7) & 0x3FFF) or 1
+                    else ((0x5555 + r * 31 + row * 17 + c * 7) & 0xFFFF) or 1
                 )
                 u32 = (sf << shift) | lid
                 words[row, c] = u32 - 0x100000000 if u32 >= 0x80000000 else u32
         raw_per_rank.append(words)
 
-    # Flat reference using exact 14-bit score_field and global_id tie-break.
+    # Flat reference using exact 16-bit score_field and global_id tie-break.
     flat_expected = torch.full((rows, topk), -1, dtype=torch.int32)
     for row in range(rows):
         entries: list[tuple[int, int]] = []
@@ -1297,7 +1297,7 @@ def test_512k_w8_compact_32bit_ceiling_zero_overlap():
             for c in range(topk):
                 u32 = int(raw_per_rank[r][row, c].item()) & 0xFFFFFFFF
                 sf = u32 >> shift
-                lid = u32 & 0xFFFF
+                lid = u32 & 0x3FFF
                 gid = _reconstruct_global_id(lid, r, world_size, cp_interleave)
                 entries.append((sf, -gid))
         entries.sort(reverse=True)

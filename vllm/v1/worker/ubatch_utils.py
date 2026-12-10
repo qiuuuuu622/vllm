@@ -41,6 +41,8 @@ class SMControlContextManager:
         comm_sms: int,
         set_comm_sms: Callable[[int], None],
         set_compute_sms: Callable[[int], None],
+        *,
+        compute_sms_override: int | None = None,
     ):
         """Context manager for controlling SM (Streaming Multiprocessor)
         allocation. Upon entering the context, it sets the number of SMs
@@ -65,7 +67,11 @@ class SMControlContextManager:
 
         assert comm_sms < total_sms
         self.total_sms = total_sms
-        self.compute_sms = total_sms - comm_sms
+        if compute_sms_override is not None:
+            assert 0 < compute_sms_override <= total_sms
+            self.compute_sms = compute_sms_override
+        else:
+            self.compute_sms = total_sms - comm_sms
         self.comm_sms = comm_sms
         self.set_comm_sms = set_comm_sms
         self.set_compute_sms = set_compute_sms
@@ -81,9 +87,14 @@ class SMControlContextManager:
 
 def create_sm_control_context(
     parallel_config: ParallelConfig,
+    *,
+    comm_sms_override: int | None = None,
+    compute_sms_override: int | None = None,
 ) -> SMControlContextManager:
     """Reserve SMs for communication kernels while microbatches overlap."""
-    comm_sms: int = envs.VLLM_DBO_COMM_SMS
+    comm_sms: int = (
+        comm_sms_override if comm_sms_override is not None else envs.VLLM_DBO_COMM_SMS
+    )
     rocm_deepep_ht_dbo = (
         current_platform.is_rocm()
         and parallel_config.enable_dbo
@@ -94,6 +105,7 @@ def create_sm_control_context(
         # corrupts DP+EP generation accuracy. Keep the backend active, but
         # leave all CUs visible to the compute and communication kernels.
         comm_sms = 0
+        compute_sms_override = None
 
     set_comm_sms = lambda sms: None
     if parallel_config.enable_expert_parallel:
@@ -122,6 +134,7 @@ def create_sm_control_context(
         comm_sms=comm_sms,
         set_comm_sms=set_comm_sms,
         set_compute_sms=set_compute_sms,
+        compute_sms_override=compute_sms_override,
     )
 
 

@@ -105,11 +105,6 @@ class SpecializedK3DSparkForCausalLM(K3DSparkForCausalLM):
 
         return draft_logits(self, hidden_states)
 
-    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        from .linears import draft_logits_local
-
-        return draft_logits_local(self, hidden_states)
-
     def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
         """The speculator asks the model for its own Markov sampling first."""
         from .markov import sample_sequential as fused
@@ -117,7 +112,6 @@ class SpecializedK3DSparkForCausalLM(K3DSparkForCausalLM):
         return fused(speculator, self, num_reqs, head_hidden)
 
     sample_sequential.supports_narrow_draft_block = True  # type: ignore[attr-defined]
-    sample_sequential.supports_vocab_sharded = True  # type: ignore[attr-defined]
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

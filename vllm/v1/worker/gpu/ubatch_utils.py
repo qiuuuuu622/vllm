@@ -16,6 +16,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import get_dcp_group, get_tp_group, parallel_state
 from vllm.distributed.device_communicators.nvlink_fabric import has_cross_node_nvlink
@@ -29,6 +30,11 @@ from vllm.forward_context import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.cuda_green_ctx import (
+    CommComputeGreenCtx,
+    maybe_create_comm_compute_green_ctx,
+    should_enforce_rdma_legacy_floor,
+)
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -826,11 +832,53 @@ class UBatchRunner:
             else None
             for _ in range(self.num_ubatches)
         ]
-        self.comm_stream = torch.cuda.Stream(
-            device=device, priority=dbo_comm_stream_priority()
+        model_cfg = getattr(vllm_config, "model_config", None)
+        hf_text_cfg = getattr(model_cfg, "hf_text_config", None)
+        num_experts = (
+            getattr(hf_text_cfg, "num_experts", None)
+            or getattr(hf_text_cfg, "n_routed_experts", None)
+            if getattr(model_cfg, "is_moe", False) and hf_text_cfg is not None
+            else None
         )
-        # Threads and graph capture must use the same compute stream.
-        self.capture_stream = torch.cuda.Stream(device=device)
+        all2all_backend = getattr(self.parallel_config, "all2all_backend", None)
+        self.green_ctx: CommComputeGreenCtx | None = (
+            maybe_create_comm_compute_green_ctx(
+                device,
+                all2all_backend=all2all_backend,
+                num_experts=num_experts,
+                rdma_legacy_mode=(
+                    all2all_backend == "flashinfer_rdma"
+                    and should_enforce_rdma_legacy_floor()
+                ),
+                comm_priority=dbo_comm_stream_priority(),
+            )
+        )
+        # Only bind capture_stream to the partitioned compute Green Context
+        # when captured graphs actually overlap on comm_stream. FlashInfer RDMA
+        # runs non-overlapping recv_hook capture, so keeping capture_stream on
+        # a full-SM stream avoids any permanent SM tax on captured graphs and
+        # capture warmups.
+        self._use_green_ctx_for_capture = self.green_ctx is not None and not (
+            all2all_backend == "flashinfer_rdma"
+            and self.parallel_config.dbo_schedule != "all-reduce-overlap"
+        )
+        if self.green_ctx is not None:
+            self.comm_stream = self.green_ctx.comm_stream
+            self.compute_stream: torch.cuda.Stream | None = (
+                self.green_ctx.compute_stream
+            )
+            self.capture_stream = (
+                self.green_ctx.compute_stream
+                if self._use_green_ctx_for_capture
+                else torch.cuda.Stream(device=device)
+            )
+        else:
+            self.comm_stream = torch.cuda.Stream(
+                device=device, priority=dbo_comm_stream_priority()
+            )
+            # Threads and graph capture must use the same compute stream.
+            self.capture_stream = torch.cuda.Stream(device=device)
+            self.compute_stream = None
         # The microbatch threads plus the thread that starts them.
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1)
         self.serialize_dbo_comm = False
@@ -862,10 +910,28 @@ class UBatchRunner:
         self._pending_finish: Callable[[], Any] | None = None
         self._workers: list[_UBatchWorker | None] = []
         self._finalizer = weakref.finalize(self, _shutdown_workers, self._workers)
-        self.sm_control = create_sm_control_context(self.parallel_config)
+        self.sm_control = (
+            create_sm_control_context(
+                self.parallel_config,
+                comm_sms_override=self.green_ctx.comm_sms,
+                compute_sms_override=self.green_ctx.compute_sms,
+            )
+            if self.green_ctx is not None
+            else create_sm_control_context(self.parallel_config)
+        )
+        streams_to_prepare: list[torch.cuda.Stream] = [
+            current_stream(),
+            self.capture_stream,
+        ]
+        if (
+            self.compute_stream is not None
+            and self.compute_stream is not self.capture_stream
+        ):
+            streams_to_prepare.append(self.compute_stream)
+        streams_to_prepare.append(self.comm_stream)
         current_platform.prepare_ubatch_streams(
             self.device,
-            (current_stream(), self.capture_stream, self.comm_stream),
+            tuple(streams_to_prepare),
             self.num_ubatches,
         )
 
@@ -1050,7 +1116,18 @@ class UBatchRunner:
         self._reset_barrier_if_broken()
         workers = self._ensure_workers()
 
-        compute_stream = self.capture_stream if for_capture else current_stream()
+        caller_stream = current_stream()
+        use_green_ctx = self.green_ctx is not None and (
+            self._use_green_ctx_for_capture if for_capture else True
+        )
+        use_green_eager = not for_capture and use_green_ctx
+        if for_capture:
+            compute_stream = self.capture_stream
+        elif use_green_ctx and self.compute_stream is not None:
+            compute_stream = self.compute_stream
+            compute_stream.wait_stream(caller_stream)
+        else:
+            compute_stream = caller_stream
         ubatch_contexts = make_ubatch_contexts(
             num_micro_batches=self.num_ubatches,
             comm_stream=self.comm_stream,
@@ -1060,6 +1137,7 @@ class UBatchRunner:
             schedule=self.parallel_config.dbo_schedule,
             token_offsets=[s.token_slice.start for s in ubatch_slices],
             serialize_comm=self.serialize_dbo_comm,
+            green_ctx_active=use_green_ctx,
         )
 
         outputs: dict[int, Any] = {}
@@ -1078,11 +1156,12 @@ class UBatchRunner:
             )
         ]
 
-        # Workers own the forward context; keep it cleared and SMs reserved
-        # until finish waits for them.
+        # Workers own the forward context; keep it cleared and reserve SMs only
+        # while an overlapped DBO window is active.
         stack = ExitStack()
         stack.enter_context(override_forward_context(None))
-        stack.enter_context(self.sm_control)
+        if use_green_ctx or self.green_ctx is None:
+            stack.enter_context(self.sm_control)
 
         try:
             for worker, ubatch_context, inputs in zip(
@@ -1129,6 +1208,9 @@ class UBatchRunner:
                     if worker.failed:
                         worker.join()
             finally:
+                if use_green_eager:
+                    caller_stream.wait_stream(compute_stream)
+                    caller_stream.wait_stream(self.comm_stream)
                 self._pending_finish = None
                 self._reset_barrier_if_broken()
                 stack.close()

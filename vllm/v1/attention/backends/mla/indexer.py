@@ -126,15 +126,32 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         from vllm.utils.flashinfer import has_flashinfer_sm120_dsa_indexer
 
         model_config = vllm_config.model_config
-        model_type = (
+        text_model_type = (
             getattr(model_config.hf_text_config, "model_type", None)
             if model_config is not None
             else None
         )
-        if model_type not in ("glm5_next", "glm5_next_text"):
+        root_model_type = (
+            getattr(getattr(model_config, "hf_config", None), "model_type", None)
+            if model_config is not None
+            else None
+        )
+        supported_sm120_types = (
+            "glm5_next",
+            "glm5_next_text",
+            "deepseek_v4",
+            "deepseek_v4_text",
+            "deepseek_v41",
+            "deepseek_v41_text",
+        )
+        if (
+            text_model_type not in supported_sm120_types
+            and root_model_type not in supported_sm120_types
+        ):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on SM120 is only supported for "
-                "GLM-5.3 (glm5_next) via FlashInfer's sm120_dsa_indexer."
+                "GLM-5.3 (glm5_next) and DeepSeek-V4/V4.1 "
+                "(deepseek_v4/deepseek_v41) via FlashInfer's sm120_dsa_indexer."
             )
         if not has_flashinfer_sm120_dsa_indexer():
             raise ValueError(
@@ -162,8 +179,8 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     if use_fp4 and not current_platform.is_device_capability_family(100):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200), or sm_120 for GLM-5.3 with "
-            "FlashInfer sm120_dsa_indexer."
+            "(sm_10x, e.g. B200/GB200), or sm_120 for GLM-5.3 / DeepSeek-V4.1 "
+            "with FlashInfer sm120_dsa_indexer."
         )
     return use_fp4
 

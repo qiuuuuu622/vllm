@@ -24,7 +24,6 @@ import torch
 from .projection import PreparedProjection
 from .warp_splitk import (
     _CTA_RESERVED_SMEM,
-    _SM_SMEM_BYTES,
     PreparedWarpSplitK,
     WarpSplitKTactic,
     _smem_bytes,
@@ -39,19 +38,20 @@ SPLIT_K_ROWS = 64  # cluster split-K up to here; cuBLAS past it
 _PDL_PREDECESSOR_SMEM = 4096
 
 
-def warp_tactic(m, n, k, sms):
-    """Warp split-K tactic of `m` rows of an [n, k] weight: 16-row output tiles
-    when they fit in one wave (doubling active SMs vs 32-row tiles) or when
-    32-row tiles would exceed two waves, else 32-row output tiles; the smallest
-    token tile holding `m`, 256-wide K tiles and the deepest ring that keeps
-    every wave's CTAs resident on an SM (leaving headroom for PDL predecessor
-    co-residency on single-CTA-per-SM launches)."""
+def warp_tactic(m, n, k, sms, smem):
+    """Warp split-K tactic of `m` rows of an [n, k] weight on `sms` SMs of `smem`
+    bytes of shared memory each (`sm_resources`): 16-row output tiles when they
+    fit in one wave (doubling active SMs vs 32-row tiles) or when 32-row tiles
+    would exceed two waves, else 32-row output tiles; the smallest token tile
+    holding `m`, 256-wide K tiles and the deepest ring that keeps every wave's
+    CTAs resident on an SM (leaving headroom for PDL predecessor co-residency on
+    single-CTA-per-SM launches)."""
     output = 32 if n % 32 == 0 and sms < n // 16 and n // 32 <= 2 * sms else 16
     token = 8 if m <= 8 else 16 if m <= 16 else 32
     k_tile = 256 if k % 256 == 0 and k // 256 != 2 else 128
     ctas = (n // output) * -(-m // token)
     resident = -(-ctas // sms)
-    smem_budget = _SM_SMEM_BYTES - (_PDL_PREDECESSOR_SMEM if resident == 1 else 0)
+    smem_budget = smem - (_PDL_PREDECESSOR_SMEM if resident == 1 else 0)
     best = None
     for stages in range(2, min(16, k // k_tile) + 1):
         t = WarpSplitKTactic(output, token, k_tile, stages, 2)
@@ -61,6 +61,13 @@ def warp_tactic(m, n, k, sms):
         best = WarpSplitKTactic(output, token, k_tile, 2, 2)
     check_tactic(best, n, k)
     return best
+
+
+def sm_resources(device):
+    """(SMs, shared memory bytes per SM) of `device`: the per-CTA maximum plus
+    the 1 KB the driver reserves for each resident CTA."""
+    properties = torch.cuda.get_device_properties(device)
+    return properties.multi_processor_count, properties.shared_memory_per_multiprocessor
 
 
 def warp_eligible(n, k):
@@ -75,12 +82,14 @@ class DecodeProjection:
 
     def __init__(self, weight, batches, policies, skinny=None):
         n, k = weight.shape
-        sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+        sms, smem = sm_resources(weight.device)
         self.weight, self.engines = weight, {}
         warp = {}
         packed = weight.stride() == (k, 1) and weight.data_ptr() % 32 == 0
         if warp_eligible(n, k) and packed:
-            warp = {b: warp_tactic(b, n, k, sms) for b in batches if b <= WARP_ROWS}
+            warp = {
+                b: warp_tactic(b, n, k, sms, smem) for b in batches if b <= WARP_ROWS
+            }
         split = {
             b: policies[b]
             for b in batches

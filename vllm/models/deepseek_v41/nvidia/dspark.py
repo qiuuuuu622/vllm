@@ -61,6 +61,9 @@ from vllm.models.deepseek_v4.common.spec_decode import (
     duplicate_context_wkv_weights,
 )
 from vllm.models.deepseek_v4.nvidia.dspark import dspark_context_kv_modules
+from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+    rope_quant_insert,
+)
 from vllm.platforms import current_platform
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
@@ -421,7 +424,18 @@ def _insert_context_kv(
     # swa_bytes_per_token once the sliding-window and compressed records can
     # differ). block_size stays the layer's, so the op's size(1) check still
     # cross-checks the two rather than restating the tensor.
-    cache = attn.swa_cache_layer.kv_cache
+    cache = cast(torch.Tensor, attn.swa_cache_layer.kv_cache)
+    if getattr(attn, "kv_footer_scales", False) and cache.dtype == torch.uint8:
+        rope_quant_insert(
+            kv.contiguous(),
+            positions.contiguous(),
+            cast(torch.Tensor, attn.rotary_emb.cos_sin_cache),
+            cache,
+            slot_mapping.contiguous(),
+            1,
+            footer_scales=True,
+        )
+        return
     torch.ops._C.fused_deepseek_v4_kv_rope_insert(
         kv,
         cache,

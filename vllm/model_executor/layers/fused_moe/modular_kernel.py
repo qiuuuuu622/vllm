@@ -561,6 +561,42 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         fused_experts: "FusedMoEExpertsModular",
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    _chunk_pipeline_accumulate_shared_output: bool = False
+    _chunk_pipeline_defer_last_combine: bool = False
+
+    def supports_chunk_pipeline(self) -> bool:
+        """Whether `run_chunk_pipeline` can double-buffer multi-chunk batches."""
+        return False
+
+    def supports_chunk_pipeline_combine_accumulate(self) -> bool:
+        """Whether `run_chunk_pipeline` can accumulate routed outputs directly
+        into `shared_experts` output inside the combine kernel."""
+        return False
+
+    def run_chunk_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        chunk_cap: int,
+        num_chunks: int,
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        accumulate_shared_output: bool | None = None,
+        defer_last_combine: bool | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -1255,6 +1291,7 @@ class FusedMoEExpertsModular(FusedMoEExperts):
         *,
         expert_start: int,
         expert_end: int,
+        num_sms: int | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -2118,6 +2155,16 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
+        chunk_cap = (
+            self.prepare_finalize.max_num_tokens_per_rank()
+            if self.prepare_finalize.supports_token_chunking()
+            else None
+        )
+        num_chunks = (
+            self._num_token_chunks(a1.size(0), chunk_cap)
+            if chunk_cap is not None and chunk_cap > 0
+            else 1
+        )
         if self.prepare_finalize.supports_expert_pipeline():
             unsupported_reasons: list[str] = []
             if not self.fused_experts.supports_expert_slice():
@@ -2147,6 +2194,35 @@ class FusedMoEKernelModularImpl:
                     "to monolithic execution (buffers are sized for E/2 "
                     "experts): " + ", ".join(unsupported_reasons)
                 )
+            pipeline_l2_prefetcher = (
+                self.l2_prefetcher if self._l2_prefetch_enabled() else None
+            )
+            if num_chunks > 1:
+                assert chunk_cap is not None
+                num_local_tokens = a1.size(0)
+                for chunk_idx in range(num_chunks):
+                    start = min(chunk_idx * chunk_cap, num_local_tokens)
+                    end = min((chunk_idx + 1) * chunk_cap, num_local_tokens)
+                    is_last_chunk = chunk_idx == num_chunks - 1
+                    self.prepare_finalize.run_expert_pipeline(
+                        output=output[start:end],
+                        a1=a1[start:end],
+                        w1=w1,
+                        w2=w2,
+                        topk_weights=topk_weights[start:end],
+                        topk_ids=topk_ids[start:end],
+                        activation=activation,
+                        global_num_experts=global_num_experts,
+                        local_num_experts=local_num_experts,
+                        expert_map=expert_map,
+                        fused_experts=self.fused_experts,
+                        shared_experts=shared_experts if is_last_chunk else None,
+                        shared_experts_input=(
+                            shared_experts_input if is_last_chunk else None
+                        ),
+                        l2_prefetcher=pipeline_l2_prefetcher,
+                    )
+                return output
             return self.prepare_finalize.run_expert_pipeline(
                 output=output,
                 a1=a1,
@@ -2161,22 +2237,40 @@ class FusedMoEKernelModularImpl:
                 fused_experts=self.fused_experts,
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
+                l2_prefetcher=pipeline_l2_prefetcher,
             )
-        chunk_cap = (
-            self.prepare_finalize.max_num_tokens_per_rank()
-            if self.prepare_finalize.supports_token_chunking()
-            else None
-        )
-        num_chunks = (
-            self._num_token_chunks(a1.size(0), chunk_cap)
-            if chunk_cap is not None and chunk_cap > 0
-            else 1
-        )
         if num_chunks > 1:
             assert chunk_cap is not None
             assert not accumulate_output, (
                 "Token-chunked modular MoE does not support accumulate_output=True."
             )
+            if (
+                self.prepare_finalize.supports_chunk_pipeline()
+                and not dbo_enabled()
+                and not apply_router_weight_on_input
+                and a1_scale is None
+                and a1_scale2 is None
+                and eplb_state is None
+                and getattr(self.fused_experts, "_lora_context", None) is None
+                and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
+            ):
+                return self.prepare_finalize.run_chunk_pipeline(
+                    output=output,
+                    a1=a1,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=local_num_experts,
+                    expert_map=expert_map,
+                    fused_experts=self.fused_experts,
+                    chunk_cap=chunk_cap,
+                    num_chunks=num_chunks,
+                    shared_experts=shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
             num_local_tokens = a1.size(0)
             for chunk_idx in range(num_chunks):
                 start = min(chunk_idx * chunk_cap, num_local_tokens)

@@ -412,7 +412,7 @@ def build(model, tp_group) -> DrafterComm | None:
         pad_vocab_size,
     )
 
-    device = next(model.parameters()).device
+    device = tp_group.device
     # The lm_head (the target's, aliased after this load) is vocab-parallel over the
     # padded draft vocabulary; a different shard at run time takes NCCL's gather.
     config = model.config

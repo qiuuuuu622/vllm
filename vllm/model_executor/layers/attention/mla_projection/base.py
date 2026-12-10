@@ -55,9 +55,6 @@ class MLAProjection:
         w_uk_t = cast(torch.Tensor, layer.W_UK_T)
         w_uv = cast(torch.Tensor, layer.W_UV)
         dcp_manager = layer.dcp_manager
-        if dcp_manager is not None and dcp_manager.device.type == "meta":
-            dcp_manager.device = w_uv.device
-            dcp_manager.ensure_rocm_mailbox_workspaces()
         if layer.dcp_q_replicate and layer.W_UK_T_dcp_qrep is None:
             replace_parameter(
                 layer,
