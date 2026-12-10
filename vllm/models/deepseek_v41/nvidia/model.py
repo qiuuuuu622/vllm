@@ -2680,334 +2680,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ]
         return (hidden_states, pre_mix, *aux_outputs)
 
-    def _forward_with_boundary_skip(
-        self,
-        boundary_skip: BoundarySkipBatch,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        inputs_embeds: torch.Tensor | None,
-        lookback_token_ids: torch.Tensor | None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
-        assert self.boundary_cache is not None and self.boundary_layer_idx is not None
-        assert get_pp_group().is_first_rank
-
-        full_num_tokens = positions.shape[0]
-        boundary_layer = self.boundary_layer_idx
-
-        rep_res_20, rep_pm_19 = self.boundary_cache.load_full(
-            boundary_skip.boundary_slots
-        )
-        full_res_20 = torch.zeros(
-            (full_num_tokens, self.hc_mult, self.config.hidden_size),
-            dtype=rep_res_20.dtype,
-            device=rep_res_20.device,
-        )
-        full_pm_19 = torch.zeros(
-            (full_num_tokens, self.hc_mult),
-            dtype=rep_pm_19.dtype,
-            device=rep_pm_19.device,
-        )
-        if boundary_skip.boundary_rows.numel() > 0:
-            full_res_20.index_copy_(0, boundary_skip.boundary_rows, rep_res_20)
-            full_pm_19.index_copy_(0, boundary_skip.boundary_rows, rep_pm_19)
-
-        if boundary_skip.full_rows is not None or boundary_skip.full_is_dummy:
-            dec_input_ids: torch.Tensor | None
-            dec_inputs_embeds: torch.Tensor | None
-            if boundary_skip.full_is_dummy:
-                dec_positions = positions.new_zeros(1)
-                if (
-                    boundary_skip.encoder_run_graph is not None
-                    and not self.use_sequence_parallel
-                ):
-                    # `_dummy_run()` supplies `inputs_embeds` with `input_ids=None`;
-                    # synthesize a zero token id so idle DP ranks replay the
-                    # captured encoder CUDA graph in lockstep with active peers.
-                    dec_input_ids = positions.new_zeros(1, dtype=torch.int32)
-                    dec_inputs_embeds = None
-                else:
-                    dec_input_ids = (
-                        None if input_ids is None else input_ids.new_zeros(1)
-                    )
-                    dec_inputs_embeds = (
-                        None
-                        if inputs_embeds is None
-                        else inputs_embeds.new_zeros((1, inputs_embeds.shape[-1]))
-                    )
-                dec_lookback = (
-                    None
-                    if lookback_token_ids is None
-                    else lookback_token_ids.new_full(
-                        (1, lookback_token_ids.shape[1]), -1
-                    )
-                )
-            else:
-                full_rows = boundary_skip.full_rows
-                assert full_rows is not None
-                dec_positions = positions.index_select(0, full_rows)
-                dec_input_ids = (
-                    None if input_ids is None else input_ids.index_select(0, full_rows)
-                )
-                dec_inputs_embeds = (
-                    None
-                    if inputs_embeds is None
-                    else inputs_embeds.index_select(0, full_rows)
-                )
-                if lookback_token_ids is not None:
-                    assert boundary_skip.full_req_indices is not None
-                    dec_lookback = lookback_token_ids.index_select(
-                        0, boundary_skip.full_req_indices
-                    )
-                else:
-                    dec_lookback = None
-
-            assert boundary_skip.full_forward_context is not None
-            with override_forward_context(boundary_skip.full_forward_context):
-                dec_engram_hashes: torch.Tensor | None = None
-                dec_engram_mask: torch.Tensor | None = None
-                if self.engram_hash is not None and dec_input_ids is not None:
-                    if (
-                        not boundary_skip.full_is_dummy
-                        and boundary_skip.full_swa_query_start_loc is not None
-                        and self.engram_hash.ensure_cache()
-                    ):
-                        image_mask = image_sentinel_mask(dec_input_ids)
-                        dec_engram_mask = ~image_mask
-                        if dec_lookback is None:
-                            raise NotImplementedError(
-                                "engram needs `lookback_token_ids` "
-                                "from the model runner"
-                            )
-                        dec_engram_hashes = self.engram_hash(
-                            dec_input_ids,
-                            dec_positions,
-                            boundary_skip.full_swa_query_start_loc,
-                            image_mask,
-                            dec_lookback,
-                            image_sentinel_mask(dec_lookback),
-                        )
-                    else:
-                        dec_engram_hashes, dec_engram_mask = (
-                            self.engram_hash.dummy_hashes(dec_input_ids)
-                        )
-
-                if (
-                    boundary_skip.encoder_run_graph is not None
-                    and dec_inputs_embeds is None
-                    and dec_input_ids is not None
-                    and not self.use_sequence_parallel
-                ):
-                    enc_inputs: tuple[torch.Tensor, ...] = (
-                        (
-                            dec_input_ids,
-                            dec_positions,
-                            dec_engram_hashes,
-                            dec_engram_mask,
-                        )
-                        if dec_engram_hashes is not None and dec_engram_mask is not None
-                        else (dec_input_ids, dec_positions)
-                    )
-                    dec_res_20, dec_pm_19 = boundary_skip.encoder_run_graph(enc_inputs)
-                else:
-                    if dec_inputs_embeds is not None:
-                        dec_hidden = dec_inputs_embeds
-                    else:
-                        assert dec_input_ids is not None
-                        dec_hidden = self.embed_input_ids(dec_input_ids)
-                    dec_num_tokens = dec_positions.shape[0]
-                    fc = boundary_skip.full_forward_context
-                    pad_tokens = (
-                        fc.batch_descriptor.num_tokens
-                        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
-                        and fc.batch_descriptor is not None
-                        and fc.batch_descriptor.num_tokens > dec_num_tokens
-                        else dec_num_tokens
-                    )
-                    if pad_tokens > dec_num_tokens:
-                        dec_hidden = _pad_dim0(dec_hidden, pad_tokens)
-                        dec_positions = _pad_dim0(dec_positions, pad_tokens)
-                        if dec_input_ids is not None:
-                            dec_input_ids = _pad_dim0(dec_input_ids, pad_tokens)
-                        if dec_engram_hashes is not None:
-                            dec_engram_hashes = _pad_dim0(
-                                dec_engram_hashes, pad_tokens, DEAD_ID
-                            )
-                        if dec_engram_mask is not None:
-                            dec_engram_mask = _pad_dim0(
-                                dec_engram_mask, pad_tokens, False
-                            )
-                    if dec_engram_hashes is not None:
-                        self._prepare_engram_embeddings(
-                            dec_engram_hashes, boundary_layer
-                        )
-                    eager_ctx = (
-                        override_forward_context(
-                            replace(
-                                fc,
-                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                                is_padding=None
-                                if fc.is_padding is None
-                                else fc.is_padding[:pad_tokens],
-                            )
-                        )
-                        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
-                        else nullcontext()
-                    )
-                    with eager_ctx:
-                        if self.use_sequence_parallel:
-                            if (
-                                envs.VLLM_MOE_SKIP_PADDING
-                                and is_forward_context_available()
-                            ):
-                                active_fc = get_forward_context()
-                                active_fc.is_padding = sp_padding_mask(
-                                    active_fc.is_padding, dec_hidden
-                                )
-                            dec_hidden = sp_shard(dec_hidden)
-                            dec_input_ids_run = (
-                                None
-                                if dec_input_ids is None
-                                else sp_shard(dec_input_ids)
-                            )
-                        else:
-                            dec_input_ids_run = dec_input_ids
-
-                        dec_x, dec_res, dec_post_mix, dec_res_mix, dec_pre_mix = (
-                            self._run_layers(
-                                range(self.start_layer, boundary_layer),
-                                dec_hidden,
-                                dec_positions,
-                                dec_input_ids_run,
-                                None,
-                                None,
-                                None,
-                                None,
-                                {},
-                                dec_engram_hashes,
-                                dec_engram_mask,
-                            )
-                        )
-                        assert isinstance(dec_x, torch.Tensor)
-                        flush_pending_chunk_combine()
-                        if self.fuse_mhc_all_reduce:
-                            dec_x = boundary_all_reduce(dec_x)
-                        dec_res_20 = mhc_post_tilelang(
-                            dec_x, dec_res, dec_post_mix, dec_res_mix
-                        )
-                        dec_pm_19 = dec_pre_mix
-                        if self.use_sequence_parallel:
-                            dec_res_20 = sp_all_gather(dec_res_20)[:dec_num_tokens]
-                            dec_pm_19 = sp_all_gather(dec_pm_19)[:dec_num_tokens]
-                        elif pad_tokens > dec_num_tokens:
-                            dec_res_20 = dec_res_20[:dec_num_tokens]
-                            dec_pm_19 = dec_pm_19[:dec_num_tokens]
-
-            if not boundary_skip.full_is_dummy:
-                assert boundary_skip.full_rows is not None
-                full_res_20.index_copy_(
-                    0, boundary_skip.full_rows, dec_res_20.to(full_res_20.dtype)
-                )
-                full_pm_19.index_copy_(
-                    0, boundary_skip.full_rows, dec_pm_19.to(full_pm_19.dtype)
-                )
-
-        if self.use_sequence_parallel:
-            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-                fc = get_forward_context()
-                fc.is_padding = sp_padding_mask(fc.is_padding, full_res_20)
-            full_res_20 = sp_shard(full_res_20)
-            full_pm_19 = sp_shard(full_pm_19)
-            run_input_ids = None if input_ids is None else sp_shard(input_ids)
-        else:
-            run_input_ids = input_ids
-
-        if boundary_skip.decoder_forward_context is not None:
-            dec_fc = boundary_skip.decoder_forward_context
-            with override_forward_context(dec_fc):
-                if (
-                    boundary_skip.decoder_run_graph is not None
-                    and not self.use_sequence_parallel
-                ):
-                    dec_run_input_ids = (
-                        positions.new_zeros(full_num_tokens, dtype=torch.int32)
-                        if run_input_ids is None
-                        else run_input_ids
-                    )
-                    hidden_states, pre_mix, *aux_hidden_states = (
-                        boundary_skip.decoder_run_graph(
-                            (full_res_20, positions, dec_run_input_ids, full_pm_19)
-                        )
-                    )
-                else:
-                    dec_pad_tokens = (
-                        dec_fc.batch_descriptor.num_tokens
-                        if dec_fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
-                        and dec_fc.batch_descriptor is not None
-                        and dec_fc.batch_descriptor.num_tokens > full_num_tokens
-                        and not self.use_sequence_parallel
-                        else full_num_tokens
-                    )
-                    if dec_pad_tokens > full_num_tokens:
-                        dec_eager_ctx = override_forward_context(
-                            replace(
-                                dec_fc,
-                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                                is_padding=None
-                                if dec_fc.is_padding is None
-                                else dec_fc.is_padding[:dec_pad_tokens],
-                            )
-                        )
-                        with dec_eager_ctx:
-                            hidden_states, pre_mix, *aux_hidden_states = (
-                                self._run_boundary_decoder_subgraph(
-                                    _pad_dim0(full_res_20, dec_pad_tokens),
-                                    _pad_dim0(positions, dec_pad_tokens),
-                                    None
-                                    if run_input_ids is None
-                                    else _pad_dim0(run_input_ids, dec_pad_tokens),
-                                    _pad_dim0(full_pm_19, dec_pad_tokens),
-                                )
-                            )
-                        hidden_states = hidden_states[:full_num_tokens]
-                        pre_mix = pre_mix[:full_num_tokens]
-                        aux_hidden_states = [
-                            t[:full_num_tokens] for t in aux_hidden_states
-                        ]
-                    else:
-                        hidden_states, pre_mix, *aux_hidden_states = (
-                            self._run_boundary_decoder_subgraph(
-                                full_res_20, positions, run_input_ids, full_pm_19
-                            )
-                        )
-        else:
-            hidden_states, pre_mix, *aux_hidden_states = (
-                self._run_boundary_decoder_subgraph(
-                    full_res_20, positions, run_input_ids, full_pm_19
-                )
-            )
-        if not get_pp_group().is_last_rank:
-            if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "pre_mix": pre_mix}
-            )
-        if self._mtp_hidden_buffer is not None:
-            if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
-            start = dbo_current_ubatch_token_offset()
-            end = start + hidden_states.shape[0]
-            self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
-        assert pre_mix is not None
-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
-        hidden_states = self.norm(hidden_states)
-        if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-        if len(aux_hidden_states) > 0:
-            return hidden_states, aux_hidden_states
-        return hidden_states
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -3879,6 +3551,334 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 layer.hc_attn_fn_broadcast = broadcast
             else:
                 layer.hc_attn_fn_broadcast.copy_(broadcast)
+
+    def _forward_with_boundary_skip(
+        self,
+        boundary_skip: BoundarySkipBatch,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        lookback_token_ids: torch.Tensor | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        assert self.boundary_cache is not None and self.boundary_layer_idx is not None
+        assert get_pp_group().is_first_rank
+
+        full_num_tokens = positions.shape[0]
+        boundary_layer = self.boundary_layer_idx
+
+        rep_res_20, rep_pm_19 = self.boundary_cache.load_full(
+            boundary_skip.boundary_slots
+        )
+        full_res_20 = torch.zeros(
+            (full_num_tokens, self.hc_mult, self.config.hidden_size),
+            dtype=rep_res_20.dtype,
+            device=rep_res_20.device,
+        )
+        full_pm_19 = torch.zeros(
+            (full_num_tokens, self.hc_mult),
+            dtype=rep_pm_19.dtype,
+            device=rep_pm_19.device,
+        )
+        if boundary_skip.boundary_rows.numel() > 0:
+            full_res_20.index_copy_(0, boundary_skip.boundary_rows, rep_res_20)
+            full_pm_19.index_copy_(0, boundary_skip.boundary_rows, rep_pm_19)
+
+        if boundary_skip.full_rows is not None or boundary_skip.full_is_dummy:
+            dec_input_ids: torch.Tensor | None
+            dec_inputs_embeds: torch.Tensor | None
+            if boundary_skip.full_is_dummy:
+                dec_positions = positions.new_zeros(1)
+                if (
+                    boundary_skip.encoder_run_graph is not None
+                    and not self.use_sequence_parallel
+                ):
+                    # `_dummy_run()` supplies `inputs_embeds` with `input_ids=None`;
+                    # synthesize a zero token id so idle DP ranks replay the
+                    # captured encoder CUDA graph in lockstep with active peers.
+                    dec_input_ids = positions.new_zeros(1, dtype=torch.int32)
+                    dec_inputs_embeds = None
+                else:
+                    dec_input_ids = (
+                        None if input_ids is None else input_ids.new_zeros(1)
+                    )
+                    dec_inputs_embeds = (
+                        None
+                        if inputs_embeds is None
+                        else inputs_embeds.new_zeros((1, inputs_embeds.shape[-1]))
+                    )
+                dec_lookback = (
+                    None
+                    if lookback_token_ids is None
+                    else lookback_token_ids.new_full(
+                        (1, lookback_token_ids.shape[1]), -1
+                    )
+                )
+            else:
+                full_rows = boundary_skip.full_rows
+                assert full_rows is not None
+                dec_positions = positions.index_select(0, full_rows)
+                dec_input_ids = (
+                    None if input_ids is None else input_ids.index_select(0, full_rows)
+                )
+                dec_inputs_embeds = (
+                    None
+                    if inputs_embeds is None
+                    else inputs_embeds.index_select(0, full_rows)
+                )
+                if lookback_token_ids is not None:
+                    assert boundary_skip.full_req_indices is not None
+                    dec_lookback = lookback_token_ids.index_select(
+                        0, boundary_skip.full_req_indices
+                    )
+                else:
+                    dec_lookback = None
+
+            assert boundary_skip.full_forward_context is not None
+            with override_forward_context(boundary_skip.full_forward_context):
+                dec_engram_hashes: torch.Tensor | None = None
+                dec_engram_mask: torch.Tensor | None = None
+                if self.engram_hash is not None and dec_input_ids is not None:
+                    if (
+                        not boundary_skip.full_is_dummy
+                        and boundary_skip.full_swa_query_start_loc is not None
+                        and self.engram_hash.ensure_cache()
+                    ):
+                        image_mask = image_sentinel_mask(dec_input_ids)
+                        dec_engram_mask = ~image_mask
+                        if dec_lookback is None:
+                            raise NotImplementedError(
+                                "engram needs `lookback_token_ids` "
+                                "from the model runner"
+                            )
+                        dec_engram_hashes = self.engram_hash(
+                            dec_input_ids,
+                            dec_positions,
+                            boundary_skip.full_swa_query_start_loc,
+                            image_mask,
+                            dec_lookback,
+                            image_sentinel_mask(dec_lookback),
+                        )
+                    else:
+                        dec_engram_hashes, dec_engram_mask = (
+                            self.engram_hash.dummy_hashes(dec_input_ids)
+                        )
+
+                if (
+                    boundary_skip.encoder_run_graph is not None
+                    and dec_inputs_embeds is None
+                    and dec_input_ids is not None
+                    and not self.use_sequence_parallel
+                ):
+                    enc_inputs: tuple[torch.Tensor, ...] = (
+                        (
+                            dec_input_ids,
+                            dec_positions,
+                            dec_engram_hashes,
+                            dec_engram_mask,
+                        )
+                        if dec_engram_hashes is not None and dec_engram_mask is not None
+                        else (dec_input_ids, dec_positions)
+                    )
+                    dec_res_20, dec_pm_19 = boundary_skip.encoder_run_graph(enc_inputs)
+                else:
+                    if dec_inputs_embeds is not None:
+                        dec_hidden = dec_inputs_embeds
+                    else:
+                        assert dec_input_ids is not None
+                        dec_hidden = self.embed_input_ids(dec_input_ids)
+                    dec_num_tokens = dec_positions.shape[0]
+                    fc = boundary_skip.full_forward_context
+                    pad_tokens = (
+                        fc.batch_descriptor.num_tokens
+                        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+                        and fc.batch_descriptor is not None
+                        and fc.batch_descriptor.num_tokens > dec_num_tokens
+                        else dec_num_tokens
+                    )
+                    if pad_tokens > dec_num_tokens:
+                        dec_hidden = _pad_dim0(dec_hidden, pad_tokens)
+                        dec_positions = _pad_dim0(dec_positions, pad_tokens)
+                        if dec_input_ids is not None:
+                            dec_input_ids = _pad_dim0(dec_input_ids, pad_tokens)
+                        if dec_engram_hashes is not None:
+                            dec_engram_hashes = _pad_dim0(
+                                dec_engram_hashes, pad_tokens, DEAD_ID
+                            )
+                        if dec_engram_mask is not None:
+                            dec_engram_mask = _pad_dim0(
+                                dec_engram_mask, pad_tokens, False
+                            )
+                    if dec_engram_hashes is not None:
+                        self._prepare_engram_embeddings(
+                            dec_engram_hashes, boundary_layer
+                        )
+                    eager_ctx = (
+                        override_forward_context(
+                            replace(
+                                fc,
+                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                is_padding=None
+                                if fc.is_padding is None
+                                else fc.is_padding[:pad_tokens],
+                            )
+                        )
+                        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+                        else nullcontext()
+                    )
+                    with eager_ctx:
+                        if self.use_sequence_parallel:
+                            if (
+                                envs.VLLM_MOE_SKIP_PADDING
+                                and is_forward_context_available()
+                            ):
+                                active_fc = get_forward_context()
+                                active_fc.is_padding = sp_padding_mask(
+                                    active_fc.is_padding, dec_hidden
+                                )
+                            dec_hidden = sp_shard(dec_hidden)
+                            dec_input_ids_run = (
+                                None
+                                if dec_input_ids is None
+                                else sp_shard(dec_input_ids)
+                            )
+                        else:
+                            dec_input_ids_run = dec_input_ids
+
+                        dec_x, dec_res, dec_post_mix, dec_res_mix, dec_pre_mix = (
+                            self._run_layers(
+                                range(self.start_layer, boundary_layer),
+                                dec_hidden,
+                                dec_positions,
+                                dec_input_ids_run,
+                                None,
+                                None,
+                                None,
+                                None,
+                                {},
+                                dec_engram_hashes,
+                                dec_engram_mask,
+                            )
+                        )
+                        assert isinstance(dec_x, torch.Tensor)
+                        flush_pending_chunk_combine()
+                        if self.fuse_mhc_all_reduce:
+                            dec_x = boundary_all_reduce(dec_x)
+                        dec_res_20 = mhc_post_tilelang(
+                            dec_x, dec_res, dec_post_mix, dec_res_mix
+                        )
+                        dec_pm_19 = dec_pre_mix
+                        if self.use_sequence_parallel:
+                            dec_res_20 = sp_all_gather(dec_res_20)[:dec_num_tokens]
+                            dec_pm_19 = sp_all_gather(dec_pm_19)[:dec_num_tokens]
+                        elif pad_tokens > dec_num_tokens:
+                            dec_res_20 = dec_res_20[:dec_num_tokens]
+                            dec_pm_19 = dec_pm_19[:dec_num_tokens]
+
+            if not boundary_skip.full_is_dummy:
+                assert boundary_skip.full_rows is not None
+                full_res_20.index_copy_(
+                    0, boundary_skip.full_rows, dec_res_20.to(full_res_20.dtype)
+                )
+                full_pm_19.index_copy_(
+                    0, boundary_skip.full_rows, dec_pm_19.to(full_pm_19.dtype)
+                )
+
+        if self.use_sequence_parallel:
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                fc = get_forward_context()
+                fc.is_padding = sp_padding_mask(fc.is_padding, full_res_20)
+            full_res_20 = sp_shard(full_res_20)
+            full_pm_19 = sp_shard(full_pm_19)
+            run_input_ids = None if input_ids is None else sp_shard(input_ids)
+        else:
+            run_input_ids = input_ids
+
+        if boundary_skip.decoder_forward_context is not None:
+            dec_fc = boundary_skip.decoder_forward_context
+            with override_forward_context(dec_fc):
+                if (
+                    boundary_skip.decoder_run_graph is not None
+                    and not self.use_sequence_parallel
+                ):
+                    dec_run_input_ids = (
+                        positions.new_zeros(full_num_tokens, dtype=torch.int32)
+                        if run_input_ids is None
+                        else run_input_ids
+                    )
+                    hidden_states, pre_mix, *aux_hidden_states = (
+                        boundary_skip.decoder_run_graph(
+                            (full_res_20, positions, dec_run_input_ids, full_pm_19)
+                        )
+                    )
+                else:
+                    dec_pad_tokens = (
+                        dec_fc.batch_descriptor.num_tokens
+                        if dec_fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+                        and dec_fc.batch_descriptor is not None
+                        and dec_fc.batch_descriptor.num_tokens > full_num_tokens
+                        and not self.use_sequence_parallel
+                        else full_num_tokens
+                    )
+                    if dec_pad_tokens > full_num_tokens:
+                        dec_eager_ctx = override_forward_context(
+                            replace(
+                                dec_fc,
+                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                is_padding=None
+                                if dec_fc.is_padding is None
+                                else dec_fc.is_padding[:dec_pad_tokens],
+                            )
+                        )
+                        with dec_eager_ctx:
+                            hidden_states, pre_mix, *aux_hidden_states = (
+                                self._run_boundary_decoder_subgraph(
+                                    _pad_dim0(full_res_20, dec_pad_tokens),
+                                    _pad_dim0(positions, dec_pad_tokens),
+                                    None
+                                    if run_input_ids is None
+                                    else _pad_dim0(run_input_ids, dec_pad_tokens),
+                                    _pad_dim0(full_pm_19, dec_pad_tokens),
+                                )
+                            )
+                        hidden_states = hidden_states[:full_num_tokens]
+                        pre_mix = pre_mix[:full_num_tokens]
+                        aux_hidden_states = [
+                            t[:full_num_tokens] for t in aux_hidden_states
+                        ]
+                    else:
+                        hidden_states, pre_mix, *aux_hidden_states = (
+                            self._run_boundary_decoder_subgraph(
+                                full_res_20, positions, run_input_ids, full_pm_19
+                            )
+                        )
+        else:
+            hidden_states, pre_mix, *aux_hidden_states = (
+                self._run_boundary_decoder_subgraph(
+                    full_res_20, positions, run_input_ids, full_pm_19
+                )
+            )
+        if not get_pp_group().is_last_rank:
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, "pre_mix": pre_mix}
+            )
+        if self._mtp_hidden_buffer is not None:
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+            start = dbo_current_ubatch_token_offset()
+            end = start + hidden_states.shape[0]
+            self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
+        assert pre_mix is not None
+        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+        hidden_states = self.norm(hidden_states)
+        if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        if len(aux_hidden_states) > 0:
+            return hidden_states, aux_hidden_states
+        return hidden_states
 
 
 def _linear_scale_param_name(vllm_config: VllmConfig, expert_dtype: str) -> str:
