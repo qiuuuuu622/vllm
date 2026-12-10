@@ -169,6 +169,33 @@ Private pinned PLE (CUDA and ROCm) and DP-shared pinned PLE (CUDA) use
 (`peer_group_size > 0`), Qwen4Exp HiSparse, and peer seeding of CPU-offloaded
 PLE tables are outside the supported configurations.
 
+## DeepSeek V4.1 Engram offload
+
+DeepSeek V4.1 Engram tables in pinned host memory preload the same way, with
+the same Engram configuration for the daemon and engine:
+
+```bash
+vllm preload --model /path/to/DeepSeek-V4.1 --data-parallel-size 8 \
+    --enable-expert-parallel \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true,"use_thp":true}'
+
+vllm serve /path/to/DeepSeek-V4.1 --data-parallel-size 8 --enable-expert-parallel \
+    --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true,"use_thp":true}'
+```
+
+With `dp_shared_memory`, co-located daemon ranks build each table once per node
+in an unlinked `/dev/shm` file, exactly as engines do, and keep only its
+descriptor. Every engine rank maps that file read-only
+(`cudaHostRegisterReadOnly`; writable where the device cannot register
+read-only host memory), as it does any shared host table, Qwen4Exp PLE
+included. Daemons and engines together hold one copy of each table per node,
+an engine keeps its mapping after its daemon exits, and the kernel frees the
+table once the last daemon and engine release it. Without `dp_shared_memory`,
+co-located ranks split each table's heads, and each daemon rank copies its own
+shard into a memfd. Tables in host-NUMA cuMem (FABRIC handles) or HIP VMM host
+memory keep that per-rank memfd copy.
+
 ## Preloading the FlashInfer autotune cache
 
 FlashInfer has several implementations of each operation and chooses between

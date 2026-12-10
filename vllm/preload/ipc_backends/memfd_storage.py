@@ -10,13 +10,16 @@ import mmap
 import os
 import sys
 import time
+import warnings
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
 from vllm.preload.ipc_backends.base import StorageRecord, storage_bytes
 from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
@@ -105,6 +108,51 @@ class MemfdStorageEntry:
         return StorageRecord(owner=tensor, storage=tensor.untyped_storage())
 
 
+# cudaHostRegisterReadOnly, and hipHostRegisterReadOnly on ROCm.
+_HOST_REGISTER_READ_ONLY = 0x08
+
+
+def _unregister_read_only(
+    cudart: CudaRTLibrary, address: int, mapping: mmap.mmap
+) -> None:
+    # The finalizer holds the mmap until the registration is released.
+    cudart.cudaHostUnregister(address)
+
+
+@dataclass(slots=True)
+class SharedHostFileEntry(MemfdStorageEntry):
+    """A host table that co-located ranks map from one file (e.g. a DP-shared
+    Engram table). Consumers map it read-only, so no engine writes the pages
+    its siblings and later engines read; devices without read-only host
+    registration map it writable. The table's creator chose its pages, and
+    siblings pin them, so consumers do not collapse them."""
+
+    def rebuild(self, device_index: int, cache: dict | None = None) -> StorageRecord:
+        mapping = mmap.mmap(self.fd.fileno(), self.nbytes, prot=mmap.PROT_READ)
+        _advise_huge_pages(mapping, self.nbytes)
+        owner = np.frombuffer(mapping, dtype=np.uint8)
+        address = owner.ctypes.data
+        cudart = CudaRTLibrary()
+        if cudart.cudaHostRegister(address, self.nbytes, _HOST_REGISTER_READ_ONLY):
+            cudart.cudaGetLastError()
+            del owner
+            mapping.close()
+            logger.warning_once(
+                "Read-only host registration failed; mapping shared host "
+                "tables writable"
+            )
+            return MemfdStorageEntry.rebuild(self, device_index, cache)
+        finalizer = weakref.finalize(
+            owner, _unregister_read_only, cudart, address, mapping
+        )
+        finalizer.atexit = False  # type: ignore[misc]
+        with warnings.catch_warnings():
+            # Torch cannot mark tensors read-only; writes fault instead.
+            warnings.simplefilter("ignore", UserWarning)
+            tensor = torch.from_numpy(owner)
+        return StorageRecord(owner=tensor, storage=tensor.untyped_storage())
+
+
 def collect_shared_host_entries(
     tensors: Mapping[str, torch.Tensor],
     manifest: Mapping[str, Any],
@@ -122,7 +170,7 @@ def collect_shared_host_entries(
             shared_fd = SharedFileDescriptor(
                 fcntl.fcntl(backing.fileno(), fcntl.F_DUPFD_CLOEXEC, 0)
             )
-            entries[index] = MemfdStorageEntry(shared_fd, storages[index].nbytes())
+            entries[index] = SharedHostFileEntry(shared_fd, storages[index].nbytes())
     except BaseException:
         for entry in entries.values():
             entry.fd.close()

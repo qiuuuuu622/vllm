@@ -1097,7 +1097,14 @@ class DPSharedEngramStorage:
             views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
-        host, gpu = views or self.share_shm_table(num_bytes, group, use_thp=use_thp)
+        # Weight cache daemons serve a /dev/shm table to engines by this file.
+        self.backing_file: BinaryIO | None = None
+        if views is None:
+            host, gpu, self.backing_file = self.share_shm_file(
+                num_bytes, group, use_thp=use_thp
+            )
+        else:
+            host, gpu = views
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
 
@@ -1193,7 +1200,7 @@ class DPSharedEngramStorage:
             return tensor, gpu_view, file
 
     @staticmethod
-    def share_shm_table(
+    def share_shm_table(  # unref: ignore[unused-method]
         num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map and register one /dev/shm file across a node-local DP group.
@@ -1439,6 +1446,11 @@ class ParallelEngramEmbedding(nn.Module):
                     "engram_vocab_start": row_start,
                 },
             )
+        shared = self._shared_memory
+        if shared is not None and shared.backing_file is not None:
+            # The weight's storage is the whole table, which weight cache
+            # daemons then serve by file instead of copying it per rank.
+            set_weight_attrs(self.weight, {"shared_host_file": shared.backing_file})
         if cpu_offload and not self.weight.is_meta:
             # Constant dummy values avoid randomizing huge CPU lookup tables.
             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
