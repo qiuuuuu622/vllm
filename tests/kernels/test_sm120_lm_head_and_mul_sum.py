@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.kernels.linear.cost_model import DeviceSpec
+from vllm.model_executor.kernels.linear.cute_dsl import _ll_bf16_sm12x as sm12x
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.layers import utils as layer_utils
 from vllm.model_executor.layers.fused_moe import moe_fused_mul_sum as mfms
@@ -34,6 +36,10 @@ def _mock_sm120(monkeypatch: pytest.MonkeyPatch) -> None:
         "get_device_capability",
         lambda device_index=0: (12, 0),
     )
+    # RTX PRO 6000: the cost model's device limits.
+    device = DeviceSpec(188, 102400, 101376, 65536, 1536, 128 << 20, 1.792e12, 2.43e9)
+    monkeypatch.setattr(sm12x, "device_spec", lambda index: device)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
 
 
 def test_ll_bf16_dispatch_sm120_lm_head_uses_splitk1_stages2(
