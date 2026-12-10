@@ -667,6 +667,7 @@ def test_batched_humming_grouped_experts_slice_boundaries():
     @dataclass(frozen=True)
     class _FakeDtype:
         num_bits: int = 16
+        is_floating_point_type: bool = True
 
     @dataclass
     class _FakeLayerConfig:
@@ -676,12 +677,15 @@ def test_batched_humming_grouped_experts_slice_boundaries():
         pad_shape_n: int = 0
         pad_shape_k: int = 0
         a_dtype: Any = None
+        b_dtype: Any = None
         c_dtype: Any = None
         as_dtype: Any = None
         input_quant_mode: Any = None
         input_scale_group_size: int = 0
 
     bfloat16_dt = _FakeDtype(16)
+    # 4-bit weights packed into the uint8 weight tensors below.
+    uint4_dt = _FakeDtype(4, is_floating_point_type=False)
     mode = _FakeMode()
     local_e = 8
     half_e = 4
@@ -695,6 +699,7 @@ def test_batched_humming_grouped_experts_slice_boundaries():
         shape_n=2 * inter,
         shape_k=hidden,
         a_dtype=bfloat16_dt,
+        b_dtype=uint4_dt,
         c_dtype=bfloat16_dt,
         input_quant_mode=mode,
     )
@@ -703,6 +708,7 @@ def test_batched_humming_grouped_experts_slice_boundaries():
         shape_n=hidden,
         shape_k=inter,
         a_dtype=bfloat16_dt,
+        b_dtype=uint4_dt,
         c_dtype=bfloat16_dt,
         input_quant_mode=mode,
     )
