@@ -279,7 +279,6 @@ def sparse_attn_indexer(
             dcp_world_size=dcp_world_size,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             dcp_direct_topk_max_rows=dcp_direct_topk_max_rows,
-            use_pcp=use_pcp,
         )
 
     return topk_indices_buffer

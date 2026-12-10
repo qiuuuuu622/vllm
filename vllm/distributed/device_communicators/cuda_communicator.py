@@ -1389,22 +1389,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
     def destroy(self):
         unique_name = getattr(self, "unique_name", "")
         if unique_name:
-            from vllm.distributed.device_communicators.pcie_dma_pairwise import (
-                close_pcie_dma_pairwise_exchanges,
-            )
             from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (  # noqa: E501
                 close_indexer_dcp_gather_workspaces,
-            )
-            from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_sharded import (  # noqa: E501
-                close_pcie_sharded_dcp_topk_workspaces,
             )
             from vllm.v1.attention.ops.rocm_dcp_mailbox import (
                 close_rocm_dcp_mailbox_workspaces,
             )
 
-            close_pcie_dma_pairwise_exchanges(unique_name)
             close_indexer_dcp_gather_workspaces(unique_name)
-            close_pcie_sharded_dcp_topk_workspaces(unique_name)
             close_rocm_dcp_mailbox_workspaces(unique_name)
         self.pcie = PcieCollectiveRouter(self.world_size)
         self._uniform_all_gather = None
