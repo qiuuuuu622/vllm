@@ -4,9 +4,8 @@
 
 A token-parallel layer gathers every rank's rows of the MoE input before the
 TP-sharded experts. `pack_rows` turns a rank's rows into their MXFP8 codes and
-UE8M0 scales of 32 columns, by the Humming experts' activation rule (scale
-`2^ceil(log2(max(max|x| / 448, 1e-30)))`, codes rounded to nearest E4M3),
-followed by the rows' top-k routing (FP32 weights, int32 expert ids): `H +
+UE8M0 scales of 32 columns, by the Humming experts' activation rule
+(`mxfp8_activation`), followed by the rows' top-k routing (`token_rows`): `H +
 H / 32 + 8k` bytes per row, rounded up to 16, in place of `2H`. `unpack_rows`
 splits gathered rows into contiguous codes, scale bytes and routing, which the
 experts and the shared expert take as their input in place of quantizing it.
@@ -16,6 +15,10 @@ import torch
 
 from vllm.distributed import get_tp_group
 from vllm.distributed.device_communicators.pcie_transport import TransportContext
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    mxfp8_quantize,
+)
+from vllm.models.deepseek_v41.nvidia.ops import token_rows
 from vllm.triton_utils import tl, triton
 
 GROUP = 32
@@ -24,7 +27,7 @@ _GROUPS_PER_PROGRAM = 16
 
 def row_bytes(hidden: int, top_k: int) -> int:
     """Bytes of one packed row."""
-    return -(-(hidden + hidden // GROUP + 8 * top_k) // 16) * 16
+    return token_rows.row_bytes(hidden + hidden // GROUP, top_k)
 
 
 def gathers_on_ring(x: torch.Tensor, top_k: int) -> bool:
@@ -67,24 +70,14 @@ def _pack_rows_kernel(
     group = block * GROUPS + tl.arange(0, GROUPS)
     in_row = group < HIDDEN // 32
     cols = group[:, None] * 32 + tl.arange(0, 32)[None, :]
-    x = tl.load(x_ptr + row * x_stride + cols, mask=in_row[:, None], other=0.0).to(
-        tl.float32
-    )
-    amax = tl.max(tl.abs(x), axis=1)
-    raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-    bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-    multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-    codes = (x * multiplier[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    x = tl.load(x_ptr + row * x_stride + cols, mask=in_row[:, None], other=0.0)
+    codes, exponent = mxfp8_quantize(x.to(tl.float32))
     out_row = out_ptr + row * out_stride
     tl.store(out_row + cols, codes, mask=in_row[:, None])
-    tl.store(out_row + HIDDEN + group, (bits >> 23).to(tl.uint8), mask=in_row)
+    tl.store(out_row + HIDDEN + group, exponent, mask=in_row)
     if block == 0:
-        k = tl.arange(0, TOP_K_P2)
         routing = (out_row + HIDDEN + HIDDEN // 32).to(tl.pointer_type(tl.int32))
-        weights = tl.load(weights_ptr + row * TOP_K + k, mask=k < TOP_K)
-        ids = tl.load(ids_ptr + row * TOP_K + k, mask=k < TOP_K)
-        tl.store(routing + k, weights.to(tl.int32, bitcast=True), mask=k < TOP_K)
-        tl.store(routing + TOP_K + k, ids, mask=k < TOP_K)
+        token_rows.store_routing(routing, weights_ptr, ids_ptr, row, TOP_K, TOP_K_P2)
 
 
 @triton.jit
@@ -111,66 +104,8 @@ def _unpack_rows_kernel(
     exponents = tl.load(packed_row + HIDDEN + group, mask=in_row)
     tl.store(scales_ptr + row * (HIDDEN // 32) + group, exponents, mask=in_row)
     if block == 0:
-        k = tl.arange(0, TOP_K_P2)
         routing = (packed_row + HIDDEN + HIDDEN // 32).to(tl.pointer_type(tl.int32))
-        weights = tl.load(routing + k, mask=k < TOP_K)
-        ids = tl.load(routing + TOP_K + k, mask=k < TOP_K)
-        tl.store(
-            weights_ptr + row * TOP_K + k,
-            weights.to(tl.float32, bitcast=True),
-            mask=k < TOP_K,
-        )
-        tl.store(ids_ptr + row * TOP_K + k, ids, mask=k < TOP_K)
-
-
-@triton.jit
-def _quantize_mxfp8_rows_kernel(
-    x_ptr,
-    codes_ptr,
-    scales_ptr,
-    x_stride,
-    HIDDEN: tl.constexpr,
-    GROUPS: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    block = tl.program_id(1)
-    group = block * GROUPS + tl.arange(0, GROUPS)
-    in_row = group < HIDDEN // 32
-    cols = group[:, None] * 32 + tl.arange(0, 32)[None, :]
-    x = tl.load(x_ptr + row * x_stride + cols, mask=in_row[:, None], other=0.0).to(
-        tl.float32
-    )
-    amax = tl.max(tl.abs(x), axis=1)
-    raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-    bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-    multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-    codes = (x * multiplier[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    tl.store(codes_ptr + row * HIDDEN + cols, codes, mask=in_row[:, None])
-    tl.store(
-        scales_ptr + row * (HIDDEN // 32) + group,
-        (bits >> 23).to(tl.uint8),
-        mask=in_row,
-    )
-
-
-def quantize_mxfp8_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize `x [T, H]` (BF16) to contiguous E4M3 codes `[T, H]` and UE8M0
-    scale bytes `[T, H / 32]` matching Humming's MXFP8 activation rule."""
-    rows, hidden = x.shape
-    assert x.dtype == torch.bfloat16 and x.stride(1) == 1 and hidden % GROUP == 0
-    codes = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
-    scales = torch.empty((rows, hidden // GROUP), dtype=torch.uint8, device=x.device)
-    if rows:
-        grid = (rows, triton.cdiv(hidden // GROUP, _GROUPS_PER_PROGRAM))
-        _quantize_mxfp8_rows_kernel[grid](
-            x,
-            codes.view(torch.uint8),
-            scales,
-            x.stride(0),
-            HIDDEN=hidden,
-            GROUPS=_GROUPS_PER_PROGRAM,
-        )
-    return codes, scales
+        token_rows.load_routing(routing, weights_ptr, ids_ptr, row, TOP_K, TOP_K_P2)
 
 
 def pack_rows(

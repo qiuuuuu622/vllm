@@ -5,6 +5,9 @@
 import pytest
 import torch
 
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    mxfp8_quantize_reference,
+)
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -16,13 +19,9 @@ HIDDEN, EXPERTS = 5120, 384
 
 
 def _quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The Humming experts' MXFP8 activation rule: E4M3 codes and UE8M0 bytes
-    of `2^ceil(log2(max(max|x| / 448, 1e-30)))` per 32 columns."""
-    groups = x.float().view(x.shape[0], -1, 32)
-    raw = torch.clamp_min(groups.abs().amax(-1) / 448.0, 1e-30)
-    bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-    codes = (groups / bits.view(torch.float32)[..., None]).to(torch.float8_e4m3fn)
-    return codes.view(torch.uint8).view(x.shape[0], -1), (bits >> 23).to(torch.uint8)
+    """E4M3 code bytes `[T, H]` and UE8M0 bytes `[T, H / 32]` of `x`."""
+    codes, exponents = mxfp8_quantize_reference(x.float().view(x.shape[0], -1, 32))
+    return codes.view(torch.uint8).view(x.shape[0], -1), exponents
 
 
 def _rows(n: int) -> torch.Tensor:
