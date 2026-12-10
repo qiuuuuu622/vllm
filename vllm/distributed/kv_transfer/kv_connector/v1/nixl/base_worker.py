@@ -2501,9 +2501,6 @@ class NixlBaseConnectorWorker:
         failed_recv_reqs |= self._get_lease_lapsed_recvs(
             done_recving - failed_recv_reqs
         )
-        done_recving, failed_recv_reqs = self._coordinate_recved_results(
-            done_recving, failed_recv_reqs
-        )
 
         if len(done_sending) > 0 or len(done_recving) > 0:
             logger.debug(
@@ -2521,12 +2518,6 @@ class NixlBaseConnectorWorker:
             finished_recving=done_recving,
             failed_recving=failed_recv_reqs,
         )
-
-    def _coordinate_recved_results(
-        self, done_recving: set[ReqId], failed_recv_reqs: set[ReqId]
-    ) -> tuple[set[ReqId], set[ReqId]]:
-        """Optional cross-rank consensus / fanout hook before finishing recvs."""
-        return done_recving, failed_recv_reqs
 
     def _finish_recved(
         self, done_recving: set[str], failed_recv_reqs: set[str]
