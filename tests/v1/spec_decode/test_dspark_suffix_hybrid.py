@@ -133,7 +133,6 @@ def test_dspark_propose_suffix_skip_and_mixed_routing() -> None:
     spec.context_kv_only = False
     spec.dp_size = 1
     spec.draft_logits = None
-    spec.vocab_shard_info = None
     spec.use_confidence_head = False
     spec.draft_tokens = torch.full((8, 4), -1, dtype=torch.int64)
     spec.draft_token_confidence_probs = torch.zeros((8, 4), dtype=torch.float32)
@@ -456,7 +455,6 @@ def test_gpu_suffix_apply_batch_sharded_and_vocab_sharded_logits() -> None:
     batch_sharded.row_mapping = torch.tensor(
         [0, -1, -1, -1], dtype=torch.int32, device=device
     )
-    batch_sharded.vocab_sharded = False
     draft_tokens = torch.zeros((4, k), dtype=torch.int64, device=device)
     hybrid.apply(draft_tokens, batch_sharded, idx_mapping, num_reqs=2, num_steps=k)
     assert batch_sharded.values[0, 0, 141].item() == 0.0
@@ -464,13 +462,13 @@ def test_gpu_suffix_apply_batch_sharded_and_vocab_sharded_logits() -> None:
     # Row 1 in cache was unowned (-1) so it must stay untouched.
     assert (batch_sharded.values[1] == 2.0).all()
 
-    # Case B: vocab-sharded (this rank holds columns [128, 256)).
+    # Case B: a column window `vocab_start=128` (the cache holds columns
+    # [128, 256)).
     vocab_sharded = object.__new__(DraftLogitsCache)
     vocab_sharded.values = torch.full(
         (4, k, 128), 3.0, dtype=torch.bfloat16, device=device
     )
     vocab_sharded.row_mapping = None
-    vocab_sharded.vocab_sharded = True
     hybrid.apply(
         draft_tokens,
         vocab_sharded,

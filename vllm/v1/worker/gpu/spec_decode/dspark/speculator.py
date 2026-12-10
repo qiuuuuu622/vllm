@@ -25,17 +25,11 @@ backbone forward AND the sequential Markov sampling.
 Under batch-sharded sampling, draft steps also shard the sequential sampling
 across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
-
-Under vocab-sharded sampling, every rank runs the Markov loop on its
-vocabulary shard: shard base logits, the Markov bias of its rows of the
-replicated head, and `sharded_gumbel_sample`, which caches the shard's
-columns and agrees on each draft token with an O(batch) all-gather.
 """
 
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -53,14 +47,6 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
-from vllm.v1.worker.gpu.sample.vocab_shard import (
-    VocabShardInfo,
-    all_gather_rank_major,
-)
-from vllm.v1.worker.gpu.sample.vocab_shard_ops import (
-    sharded_greedy_argmax,
-    sharded_gumbel_sample,
-)
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.fused_markov import FusedMarkovChainSampler
 from vllm.v1.worker.gpu.spec_decode.dspark.suffix_hybrid import DSparkSuffixHybrid
@@ -291,62 +277,6 @@ class DSparkSpeculator(DFlashSpeculator):
         # A model's own sample_sequential kernels write the full-size cache.
         return not hasattr(self.model, "sample_sequential")
 
-    def _resolve_vocab_shard_info(
-        self, target_model: torch.nn.Module
-    ) -> VocabShardInfo | None:
-        info = super()._resolve_vocab_shard_info(target_model)
-        if info is None:
-            return None
-        reason = None
-        sample_sequential = getattr(self.model, "sample_sequential", None)
-        if self._draft_topk is not None:
-            reason = "top-k Markov sampling is not supported"
-        elif (
-            sample_sequential is not None
-            and not getattr(sample_sequential, "supports_vocab_sharded", False)
-        ) or hasattr(self.model, "sample_markov_chain"):
-            reason = "the draft model samples its own full-vocabulary Markov chain"
-        elif hasattr(self.model, "apply_output_logit_transform"):
-            reason = "the draft model transforms its full-vocabulary logits"
-        elif self._markov_head() is None:
-            reason = "the Markov bias is not a plain product with a replicated head"
-        if reason is not None:
-            logger.info("DSpark drafting gathers full-vocabulary logits: %s.", reason)
-            return None
-        logger.info(
-            "DSpark drafting is vocab-sharded across %d TP ranks.", info.tp_size
-        )
-        return info
-
-    def _markov_head(self) -> torch.Tensor | None:
-        """The replicated `[vocab, rank]` matrix of `markov_bias`, or None
-        when the bias is not a plain product with it."""
-        markov_bias_weight = getattr(self.model, "markov_bias_weight", None)
-        return None if markov_bias_weight is None else markov_bias_weight()
-
-    def _base_logits(self, sample_hidden: torch.Tensor) -> torch.Tensor:
-        """Draft logits before the Markov bias, on this rank's vocabulary
-        shard when drafting is vocab-sharded."""
-        info = self.vocab_shard_info
-        if info is None:
-            return self.model.compute_draft_logits(sample_hidden)
-        logits = self.compute_draft_logits_local(sample_hidden, 0)
-        info.mask_padding_(logits)
-        return logits
-
-    def _markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
-        """`markov_bias` over the columns of `_base_logits`."""
-        info = self.vocab_shard_info
-        if info is None:
-            return self.model.markov_bias(markov_embed)
-        head = self._markov_head()
-        assert head is not None
-        start = info.vocab_start
-        bias = F.linear(markov_embed, head[start : start + info.valid_width])
-        if info.valid_width < info.shard_width:
-            bias = F.pad(bias, (0, info.shard_width - info.valid_width))
-        return bias
-
     def _sample_logits(
         self,
         logits: torch.Tensor,
@@ -358,27 +288,9 @@ class DSparkSpeculator(DFlashSpeculator):
         """Sample draft ids from the logits. If `bias` is provided, the Gumbel
         kernel adds it."""
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
-        info = self.vocab_shard_info
         if self.draft_logits is None:
-            if info is not None:
-                return sharded_greedy_argmax(logits, info)
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)
-        if info is not None:
-            return sharded_gumbel_sample(
-                logits,
-                idx_map,
-                self.temperature,
-                self.seeds,
-                sample_pos - 1,
-                shard_info=info,
-                apply_temperature=True,
-                is_drafting=True,
-                logits_cache=self.draft_logits.values,
-                logits_cache_col=self._step_cols[step],
-                use_fp64=self.use_fp64_gumbel,
-                bias=bias,
-            )
 
         # Probabilistic sampling and rejection operate in target-vocabulary
         # space. A reduced draft vocabulary is scattered into its target rows.
@@ -464,7 +376,7 @@ class DSparkSpeculator(DFlashSpeculator):
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self._base_logits(sample_hidden)
+        base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
@@ -544,7 +456,7 @@ class DSparkSpeculator(DFlashSpeculator):
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
                 markov_embeds.append(markov_embed)
-            bias = self._markov_bias(markov_embed)
+            bias = self.model.markov_bias(markov_embed)
             logits_i = base_logits[:, i]
             # The kernel rounds the sum to the logits dtype, as `logits + bias`
             # does only when the dtypes match.
@@ -647,9 +559,7 @@ class DSparkSpeculator(DFlashSpeculator):
             packed = torch.cat(
                 [local_tokens, confidence.float().view(torch.int32).long()], dim=1
             )
-        gathered = all_gather_rank_major(
-            packed, dev_comm=self._sharded_sequential_comm
-        ).flatten(0, 1)
+        gathered = self._sharded_sequential_comm.all_gather(packed.contiguous(), dim=0)
 
         # Write the output draft tokens and confidences.
         packed = gathered[gathered_src_idxs]
@@ -816,13 +726,6 @@ class DSparkSpeculator(DFlashSpeculator):
             num_speculative_tokens=0 if skip_draft else num_speculative_tokens,
         )
 
-        vocab_start = 0
-        if (
-            self.draft_logits is not None
-            and self.draft_logits.vocab_sharded
-            and self.vocab_shard_info is not None
-        ):
-            vocab_start = self.vocab_shard_info.vocab_start
         suffix.apply(
             self.draft_tokens,
             self.draft_logits,
@@ -832,6 +735,5 @@ class DSparkSpeculator(DFlashSpeculator):
             confidence_probs=(
                 self.draft_token_confidence_probs if self.use_confidence_head else None
             ),
-            vocab_start=vocab_start,
         )
         return draft_tokens

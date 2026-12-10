@@ -28,7 +28,6 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-from vllm.v1.worker.gpu.sample.vocab_shard import VocabShardInfo
 from vllm.v1.worker.gpu.warmup import (
     _run_step,
     _warmup_block_counter,
@@ -163,26 +162,6 @@ def _token_parallel_min_tokens(model_runner: GPUModelRunner, prefill_only: bool)
     if prefill_only and envs.VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS is not None:
         return envs.VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS
     return 0
-
-
-def _needs_vocab_sharded_probabilistic_warmup(
-    model_runner: GPUModelRunner, prefill_only: bool
-) -> bool:
-    """Whether to warm probabilistic vocab-sharded sampling and rejection.
-
-    `_warmup_kernels` runs `SamplingParams.for_sampler_warmup()` (which falls
-    back to unsharded logits due to logprobs/penalties) and greedy
-    `temperature=0.0` (which keeps logits in model dtype), leaving FP32
-    vocab-sharded sampling/rejection kernels uncompiled.
-    """
-    if prefill_only:
-        return False
-    parallel_config = model_runner.vllm_config.parallel_config
-    if getattr(parallel_config, "enable_vocab_sharded_sampling", False) is not True:
-        return False
-    if hasattr(model_runner, "vocab_shard_info"):
-        return isinstance(model_runner.vocab_shard_info, VocabShardInfo)
-    return True
 
 
 def _warmup_mm_encoder(model_runner: GPUModelRunner) -> bool:
@@ -361,43 +340,6 @@ def run_serving_warmup(
             req.prompt_len + _DECODE_STEPS * n
             for req, n in zip(decodes, plan.decode_lens)
         ] + [req.prompt_len for req in (small, chunked, hit, cold)]
-        if _needs_vocab_sharded_probabilistic_warmup(model_runner, prefill_only):
-            # Cover FP32 vocab-sharded sampling/rejection both without logits
-            # masking (`SKIP_MASKED_BLOCKS=False`) and with top-p/min-p masking
-            # (`SKIP_MASKED_BLOCKS=True`).
-            decode_len = plan.decode_lens[0]
-            use_spec_decode = num_spec_tokens > 0 and decode_len > 1
-            prob_req = _Req(
-                "_serving_warmup_sharded_prob_",
-                prompt_len=2,
-                drafts=use_spec_decode,
-                sampling_params=SamplingParams(
-                    max_tokens=decode_len + 1,
-                    temperature=0.7,
-                ),
-            )
-            filtered_req = _Req(
-                "_serving_warmup_sharded_filtered_",
-                prompt_len=2,
-                drafts=use_spec_decode,
-                sampling_params=SamplingParams(
-                    max_tokens=decode_len + 1,
-                    temperature=0.7,
-                    top_p=0.9,
-                    min_p=0.05,
-                ),
-            )
-            step_sequence.append(([(prob_req, prob_req.prompt_len)], [], cleanup_reqs))
-            if use_spec_decode:
-                step_sequence.append(([], [(prob_req, decode_len)], ()))
-            step_sequence.append(
-                ([(filtered_req, filtered_req.prompt_len)], [], (prob_req,))
-            )
-            if use_spec_decode:
-                step_sequence.append(([], [(filtered_req, decode_len)], ()))
-            cleanup_reqs = (filtered_req,)
-            extra_tokens = prob_req.prompt_len + (decode_len if use_spec_decode else 0)
-            final_tokens.extend([extra_tokens, extra_tokens])
 
     block_count = _warmup_block_counter(model_runner)
     required = [

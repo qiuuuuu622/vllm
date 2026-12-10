@@ -80,8 +80,6 @@ def _make_spec_stub(
     use_confidence_head: bool = False,
     row_mapping: torch.Tensor | None = None,
     cache_rows: int | None = None,
-    vocab_shard_info: object | None = None,
-    vocab_sharded: bool = False,
 ):
     rows = max_num_reqs if cache_rows is None else cache_rows
     draft_logits = SimpleNamespace(
@@ -89,7 +87,6 @@ def _make_spec_stub(
             (rows, num_steps, vocab_size), -1e9, dtype=cache_dtype, device=device
         ),
         row_mapping=row_mapping,
-        vocab_sharded=vocab_sharded,
     )
 
     def _markov_step(prev, draft_hidden, state):
@@ -103,7 +100,6 @@ def _make_spec_stub(
         max_num_reqs=max_num_reqs,
         num_speculative_steps=num_steps,
         draft_logits=draft_logits,
-        vocab_shard_info=vocab_shard_info,
         _d2t_scatter_index=None,
         draft_watermarker=None,
         acceptance_estimator=None,
@@ -140,16 +136,6 @@ def test_maybe_create_returns_none_on_cpu_or_ineligible(
     )
     spec.device = SimpleNamespace(type="cuda")
 
-    # Vocab-sharded drafting must be excluded so full-vocab bias / local select
-    # never runs against a vocab shard.
-    spec.vocab_shard_info = SimpleNamespace(vocab_start=0, shard_width=64)
-    assert FusedMarkovChainSampler.maybe_create(spec) is None
-    spec.vocab_shard_info = None
-
-    spec.draft_logits.vocab_sharded = True
-    assert FusedMarkovChainSampler.maybe_create(spec) is None
-    spec.draft_logits.vocab_sharded = False
-
     for attr, val in (
         ("draft_logits", None),
         ("_d2t_scatter_index", torch.arange(64)),
@@ -164,7 +150,7 @@ def test_maybe_create_returns_none_on_cpu_or_ineligible(
         setattr(spec, attr, orig)
 
 
-def test_run_rejects_vocab_sharded_and_oversized_steps_cpu() -> None:
+def test_run_rejects_oversized_steps_cpu() -> None:
     device = torch.device("cpu")
     vocab_size, num_steps, max_reqs, rank, hidden_size = 64, 4, 4, 16, 32
     model = _TinyMarkovModel(
@@ -189,20 +175,8 @@ def test_run_rejects_vocab_sharded_and_oversized_steps_cpu() -> None:
         cache_dtype=torch.float32,
         device=device,
         use_confidence_head=True,
-        vocab_sharded=True,
     )
-    base_logits = torch.zeros(2, 2, vocab_size)
-    hidden = torch.zeros(4, hidden_size)
     prev = torch.zeros(2, dtype=torch.int64)
-    idx_map = torch.zeros(2, 2, dtype=torch.int32)
-    sample_pos = torch.ones(2, 2, dtype=torch.int64)
-    out_tokens = torch.zeros(2, 2, dtype=torch.int64)
-
-    assert sampler.run(
-        spec, base_logits, hidden, prev, idx_map, sample_pos, out_tokens
-    ) == (False, None)
-
-    spec.draft_logits.vocab_sharded = False
     oversized = torch.zeros(2, num_steps + 1, vocab_size)
     assert sampler.run(
         spec,
@@ -228,7 +202,6 @@ def test_sample_markov_chain_dispatches_and_falls_back_cpu() -> None:
     spec.num_speculative_steps = 4
     spec.use_confidence_head = True
     spec._fuse_markov_bias = False
-    spec.vocab_shard_info = None
     spec.draft_logits = None
 
     calls: list[int] = []

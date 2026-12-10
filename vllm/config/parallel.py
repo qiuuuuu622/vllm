@@ -373,11 +373,6 @@ class ParallelConfig:
     cannot support it (`tensor_parallel_size` must be > 1, `max_num_seqs` at
     least `tensor_parallel_size`, and `max_logprobs` non-negative). Models opt in
     by implementing `compute_logits_local`."""
-    enable_vocab_sharded_sampling: bool | None = None
-    """Keep target and speculative draft logits vocab-sharded across TP ranks
-    (`[M, V/TP]`) and run distributed greedy/Gumbel/top-k/top-p/rejection
-    sampling without all-gathering full logits. Models opt in by implementing
-    `compute_logits_local`. Defaults to False when unset."""
     enable_ep_weight_filter: bool = False
     """Skip non-local expert weights during model loading when expert
     parallelism is active.  Each rank only reads its own expert shard from
