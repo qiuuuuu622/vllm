@@ -130,11 +130,6 @@ class NixlBaseConnectorScheduler:
         self._reqs_need_recv: dict[
             ReqId, tuple[Request, BlockIds, tuple[int, ...], bool]
         ] = {}
-        # Whole-request pulls of Mooncake direct-decode split loads: the blocks
-        # and the per-group blocks before them.
-        self._recv_fallbacks: dict[ReqId, tuple[BlockIds, tuple[int, ...]]] = {}
-        # Per-group blocks a split load's Mooncake part covers, by request.
-        self._direct_load_prefix_blocks: dict[ReqId, dict[int, int]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -657,14 +652,12 @@ class NixlBaseConnectorScheduler:
             awaiting_kvs,
         ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
-            fallback = self._recv_fallbacks.pop(req_id, None)
             meta.add_new_req_to_recv(
                 request_id=req_id,
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
-                fallback=fallback,
             )
 
         if self.use_host_buffer:
@@ -699,8 +692,6 @@ class NixlBaseConnectorScheduler:
 
         # Clear the list once workers start the transfers
         self._reqs_need_recv.clear()
-        self._recv_fallbacks.clear()
-        self._direct_load_prefix_blocks.clear()
         self._reqs_in_batch = set()
         self._reqs_not_processed = set()
         self._reqs_need_send = {}

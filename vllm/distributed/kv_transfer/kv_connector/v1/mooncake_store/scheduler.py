@@ -6,13 +6,9 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Iterable, Sequence
-from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorHandshakeMetadata,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
@@ -24,16 +20,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (  # noqa: E501
-    DirectProbeGroup,
-    MooncakeStoreHandshakeMetadata,
-    RemoteDirectReadSpec,
-    ResolvedDirectReadPlan,
-    build_local_probe_groups,
-    compile_direct_read_descriptor,
-    descriptor_cache_key,
-    resolve_remote_direct_read,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
     PrefixStoreState,
@@ -255,20 +241,12 @@ class MooncakeStoreScheduler:
         self._pp_size = getattr(
             vllm_config.parallel_config, "pipeline_parallel_size", 1
         )
-        self._handshake_stages: dict[int, MooncakeStoreHandshakeMetadata] = {}
-        self._direct_read_descriptor: dict[str, Any] | None = None
-        self._resolved_direct_read_cache: dict[
-            tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None
-        ] = {}
         self._next_store_job_id = 0
         # store_job_id -> (referenced blocks, ranks yet to report completion)
         self._pinned_saves: dict[int, tuple[list[BlockRef], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
-        # P/D legs verify their Store prefix only for that bypass, which reads
-        # it on Decode; MultiConnector turns this on with the bypass.
-        self.verify_handoff_store_prefix = False
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -370,13 +348,8 @@ class MooncakeStoreScheduler:
         """Token the Store lookup starts at, or None when HBM's `local_hit`
         already covers the reusable prefix.
 
-        HBM holds the block-aligned `num_computed_tokens`. A P/D leg whose
-        Store prefix Decode reads directly verifies it from token 0.
+        HBM holds the block-aligned `num_computed_tokens`.
         """
-        params = getattr(request, "kv_transfer_params", None) or {}
-        handoff = params.get("do_remote_decode") or params.get("do_remote_prefill")
-        if handoff and self.verify_handoff_store_prefix:
-            return 0
         coord = self._store_coord
         if (
             self.kv_role == "kv_both"
@@ -477,157 +450,6 @@ class MooncakeStoreScheduler:
             tail_key_boundaries=lookup_result.tail_key_boundaries,
         )
 
-        return need_to_allocate, self.load_async
-
-    def set_xfer_handshake_metadata(
-        self, metadata: dict[int, KVConnectorHandshakeMetadata]
-    ) -> None:
-        self.set_xfer_handshake_metadata_pp_aware(
-            {(0, tp_rank): meta for tp_rank, meta in metadata.items()}
-        )
-
-    def set_xfer_handshake_metadata_pp_aware(
-        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
-    ) -> None:
-        stages = self._handshake_stages
-        stages.clear()
-        self._resolved_direct_read_cache.clear()
-        for (pp_rank, tp_rank), meta in metadata.items():
-            if not isinstance(meta, MooncakeStoreHandshakeMetadata):
-                continue
-            if tp_rank == 0 or pp_rank not in stages:
-                stages[pp_rank] = meta
-        expected_pp = getattr(self, "_pp_size", 1)
-        self._direct_read_descriptor = compile_direct_read_descriptor(
-            stages, expected_pp
-        )
-
-    def get_direct_read_descriptor(self) -> dict[str, Any] | None:
-        return getattr(self, "_direct_read_descriptor", None)
-
-    def cancel_direct_load(self, req_id: str) -> None:
-        self.load_specs.pop(req_id, None)
-
-    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
-        """Return the last Store hit verified from token 0 for `req_id`."""
-        coord = self._store_coord
-        return coord.lookup_hit_tokens(req_id) if coord is not None else 0
-
-    def prepare_direct_load(
-        self,
-        request: Request,
-        *,
-        vllm_cached_tokens: int,
-        target_tokens: int,
-        group_ids: tuple[int, ...] | None = None,
-        remote_descriptor: dict[str, Any] | None = None,
-        remote_tp_size: int | None = None,
-        remote_pp_size: int | None = None,
-        memory_only: bool = False,
-    ) -> tuple[int, bool]:
-        """Validate, verify, and stage a direct prefix load for
-        `[vllm_cached_tokens, aligned_target)`.
-
-        Supports both same-topology and validated cross-PP/cross-TP/cross-block-size
-        reads using Prefill's `remote_descriptor`, and verifies key presence on
-        rank 0 before scheduling any RDMA GET. `memory_only` stops the load at
-        the first key without a DRAM replica.
-        """
-        if (
-            self._capacity_only
-            or request.skip_reading_external_kv
-            or request.request_id in self._load_failed_req_ids
-            or not request.block_hashes
-        ):
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        max_hashed_tokens = len(request.block_hashes) * self._hash_block_size
-        capped_target = min(target_tokens, max_hashed_tokens)
-        if capped_target <= vllm_cached_tokens:
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        local_stages = self._handshake_stages
-        remote_spec: RemoteDirectReadSpec | None = None
-        probe_groups: tuple[DirectProbeGroup, ...] = ()
-        align_tokens = self._hash_block_size
-        start_align = self._hash_block_size
-
-        if remote_descriptor is not None:
-            if not local_stages:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            cache_key = (descriptor_cache_key(remote_descriptor), group_ids)
-            plan_cache = self._resolved_direct_read_cache
-            if cache_key not in plan_cache:
-                plan_cache[cache_key] = resolve_remote_direct_read(
-                    local_stages,
-                    self.kv_cache_config,
-                    remote_descriptor,
-                    group_ids,
-                )
-            resolved = plan_cache[cache_key]
-            if resolved is None:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            remote_spec = resolved.remote_spec
-            probe_groups = resolved.probe_groups
-            align_tokens = resolved.align_tokens
-            start_align = resolved.start_align_tokens
-        else:
-            local_pp = getattr(self, "_pp_size", 1)
-            local_tp = getattr(self, "_tp_size", 1)
-            if remote_pp_size is not None and remote_pp_size != local_pp:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            if remote_tp_size is not None and remote_tp_size != local_tp:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            if local_stages:
-                probe_groups, align_tokens, start_align = build_local_probe_groups(
-                    local_stages, group_ids
-                )
-                if not probe_groups:
-                    self.load_specs.pop(request.request_id, None)
-                    return 0, False
-
-        if vllm_cached_tokens % start_align != 0:
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        aligned_target = (capped_target // align_tokens) * align_tokens
-        if aligned_target <= vllm_cached_tokens:
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        if probe_groups:
-            verified_end = self.client.probe_direct_prefix(
-                request.request_id,
-                vllm_cached_tokens,
-                aligned_target,
-                self._hash_block_size,
-                align_tokens,
-                [(g.chunk_size, g.key_prefixes) for g in probe_groups],
-                request.block_hashes,
-                memory_only=memory_only,
-            )
-            aligned_target = (
-                min(verified_end, aligned_target) // align_tokens
-            ) * align_tokens
-            if aligned_target <= vllm_cached_tokens:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-
-        self.client.discard(request.request_id)
-        need_to_allocate = aligned_target - vllm_cached_tokens
-        self.load_specs[request.request_id] = LoadSpec(
-            vllm_cached_tokens=vllm_cached_tokens,
-            kvpool_cached_tokens=aligned_target,
-            can_load=False,
-            group_ids=group_ids,
-            remote_direct_read=remote_spec,
-        )
         return need_to_allocate, self.load_async
 
     def _pin_shared_prefix_junction(

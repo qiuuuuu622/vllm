@@ -5290,9 +5290,6 @@ def _make_bare_worker(
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
     worker._selective_lease = None
-    worker._local_layer_regions = {}
-    worker._local_attention_tensors = {}
-    worker._local_attention_specs = {}
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0

@@ -1000,11 +1000,6 @@ def test_backward_compat_base_and_multi_connector_delegation(tmp_path: Path) -> 
     multi._connectors = [sibling, simple_conn]
     multi._requests_to_connector = {}
     multi._requests_to_hybrid_connector = {}
-    multi._split_load_plans = {}
-    multi._mooncake_direct_decode_load = False
-    multi._nixl_connector_idx = None
-    multi._mooncake_connector_idx = None
-    multi._prefill_mooncake_hit_tokens = {}
     multi._kv_cache_config = engine.kv_cache_config
     multi._vllm_config = engine.vllm_config
     assert multi.supports_hybrid_state_assembly is True
