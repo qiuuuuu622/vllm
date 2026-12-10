@@ -805,7 +805,6 @@ class ModelCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
         capture_logits: bool = False,
-        capture_local_logits: bool = False,
     ) -> None:
         """Capture CUDA graphs for model forward pass.
 
@@ -902,11 +901,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             ):
                 return
             assert self.hidden_states is not None
-            compute_fn = (
-                model.compute_logits_local
-                if capture_local_logits
-                else model_state.compute_sample_logits
-            )
+            compute_fn = model_state.compute_sample_logits
             if self.logits is None:
                 if torch.cuda.is_current_stream_capturing():
                     return

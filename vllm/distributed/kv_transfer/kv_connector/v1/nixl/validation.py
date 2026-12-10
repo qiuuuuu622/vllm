@@ -154,28 +154,35 @@ def validate_remote_agent_handshake(
             f"transfer_mode={worker._TRANSFER_MODE}."
         )
 
-    if (
-        getattr(
-            getattr(worker, "vllm_config", None),
-            "uses_dsv41_encoder_only_handoff",
-            False,
+    vllm_config = getattr(worker, "vllm_config", None)
+    is_encoder_only_handoff = (
+        getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+    )
+    is_exact_yoco_handoff = (
+        getattr(vllm_config, "uses_dsv41_exact_yoco_handoff", False) is True
+    )
+    if is_encoder_only_handoff or is_exact_yoco_handoff:
+        mode_label = (
+            "DeepSeek-V4.1 exact YOCO handoff"
+            if is_exact_yoco_handoff
+            else "DeepSeek-V4.1 encoder-only boundary handoff"
         )
-        is True
-    ):
         local_tp_size = worker.transfer_topo.tp_size
         if (
             remote_tp_size <= 0
-            or local_tp_size < remote_tp_size
-            or local_tp_size % remote_tp_size != 0
+            or local_tp_size <= 0
+            or (
+                local_tp_size % remote_tp_size != 0
+                and remote_tp_size % local_tp_size != 0
+            )
         ):
             raise NotImplementedError(
-                "DeepSeek-V4.1 encoder-only boundary handoff requires "
-                "local TP >= remote TP and divisible "
+                f"{mode_label} requires divisible local and remote TP sizes "
                 f"(local TP={local_tp_size}, remote TP={remote_tp_size})."
             )
         if worker.dcp_size != 1 or remote_dcp_size != 1:
             raise NotImplementedError(
-                "DeepSeek-V4.1 encoder-only boundary handoff requires DCP=1 "
+                f"{mode_label} requires DCP=1 "
                 f"(local DCP={worker.dcp_size}, remote DCP={remote_dcp_size})."
             )
 

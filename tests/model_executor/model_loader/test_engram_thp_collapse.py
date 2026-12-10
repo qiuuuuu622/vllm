@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import gc
 import logging
 import mmap
+import os
 import types
 
 import pytest
@@ -16,7 +18,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.model_executor.model_loader import weight_snapshot, weight_snapshot_key
-from vllm.utils import host_memory
+from vllm.utils import host_memory, huge_page_mapping
 
 HUGE_PAGE = 2 << 20
 
@@ -357,70 +359,153 @@ def test_thp_collapse_timeout_env_is_orthogonal_to_caches() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("use_thp", "fail_madvise"),
-    [
-        (False, False),
-        (True, False),
-        (True, True),
-    ],
-)
-def test_dp_shared_engram_shm_best_effort_madv_hugepage(
+def _maps_entries(stat) -> list[list[str]]:
+    """This process's mappings of a file, split into fields."""
+    device = f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}"
+    with open("/proc/self/maps") as maps:
+        fields = [line.split() for line in maps]
+    return [entry for entry in fields if entry[3:5] == [device, str(stat.st_ino)]]
+
+
+def test_map_huge_page_aligned_maps_the_shared_file() -> None:
+    """Mappings start on a huge page, share the file's pages and go away with
+    their last view."""
+    num_bytes = 3 * HUGE_PAGE + 100
+    content = torch.randint(0, 256, (num_bytes,), dtype=torch.uint8).numpy()
+    fd = os.memfd_create("vllm_test_aligned", os.MFD_CLOEXEC)
+    try:
+        os.write(fd, content.tobytes())
+        stat = os.fstat(fd)
+        writable = huge_page_mapping.map_huge_page_aligned(fd, num_bytes)
+        read_only = huge_page_mapping.map_huge_page_aligned(
+            fd, num_bytes, writable=False
+        )
+        for view in (writable, read_only):
+            assert huge_page_mapping.buffer_address(view) % HUGE_PAGE == 0
+            assert bytes(view) == content.tobytes()
+        writable[7] = content[7] ^ 0xFF
+        assert os.pread(fd, 1, 7)[0] == read_only[7] == content[7] ^ 0xFF
+        assert sorted(entry[1] for entry in _maps_entries(stat)) == ["r--s", "rw-s"]
+        del writable, read_only, view
+        gc.collect()
+        assert not _maps_entries(stat)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("thp", [True, False])
+def test_collapse_slice_faults_and_collapses_each_rank_slice(
+    monkeypatch: pytest.MonkeyPatch, thp: bool
+) -> None:
+    """Each rank faults in one page per huge page of its slice, then collapses
+    exactly that slice; the slices tile the table."""
+    collapsed: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        huge_page_mapping,
+        "collapse_huge_pages",
+        lambda address, length: collapsed.append((address, length)),
+    )
+    page_size = HUGE_PAGE if thp else mmap.PAGESIZE
+    monkeypatch.setattr(huge_page_mapping, "huge_page_bytes", lambda: page_size)
+    num_bytes = 7 * HUGE_PAGE + 100
+    fd = os.memfd_create("vllm_test_slices", os.MFD_CLOEXEC)
+    try:
+        os.ftruncate(fd, num_bytes)
+        view = huge_page_mapping.map_huge_page_aligned(fd, num_bytes)
+        address = huge_page_mapping.buffer_address(view)
+        for rank in range(3):
+            huge_page_mapping.collapse_slice(view, rank, 3)
+        if not thp:
+            assert not collapsed
+            with pytest.raises(OSError):  # still all holes
+                os.lseek(fd, 0, os.SEEK_DATA)
+            return
+        # Slices of ceil(7 / 3) huge pages, the last one short.
+        assert collapsed == [
+            (address + first * HUGE_PAGE, pages * HUGE_PAGE)
+            for first, pages in ((0, 3), (3, 3), (6, 1))
+        ]
+        for page in range(7):
+            assert os.lseek(fd, page * HUGE_PAGE, os.SEEK_DATA) == page * HUGE_PAGE
+        assert not torch.frombuffer(view, dtype=torch.uint8).any()  # reads only
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("use_thp", [True, False])
+@pytest.mark.parametrize("coverage", [1.0, 0.25], ids=["collapsed", "fallback"])
+def test_dp_shared_engram_shm_collapses_aligned_table(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
     caplog_vllm: pytest.LogCaptureFixture,
     use_thp: bool,
-    fail_madvise: bool,
+    coverage: float,
 ) -> None:
-    """`DPSharedEngramStorage.share_shm_file` applies best-effort MADV_HUGEPAGE
-    on Linux when `use_thp=True` and falls back cleanly on OSError."""
+    """`DPSharedEngramStorage.share_shm_file` maps the table on a huge page
+    boundary on every rank and, with `use_thp`, collapses this rank's slice
+    before registration pins it. Pages that do not collapse stay small: the
+    table works and rank 0 reports the share huge pages back, once."""
     import vllm.models.deepseek_v41.common.engram as engram_mod
 
-    madvise_calls: list[int] = []
-    madv_hugepage = getattr(mmap, "MADV_HUGEPAGE", 14)
+    events: list[str] = []
+    collapsed: list[tuple[int, int]] = []
 
-    class _TrackedMmap(mmap.mmap):
-        def madvise(self, option: int, *args, **kwargs):  # type: ignore[override]
-            madvise_calls.append(option)
-            if fail_madvise:
-                raise OSError(errno.EINVAL, "THP unsupported on tmpfs")
-            return None
+    def collapse(address: int, length: int) -> tuple[int, int]:
+        events.append("collapse")
+        collapsed.append((address, length))
+        return int(length * coverage), length
 
     class _FakeGroup:
         rank_in_group = 0
+        world_size = 2
 
         def broadcast_object(self, obj):
             return obj
 
+    def register(pointer, num_bytes, flags):
+        events.append("register")
+        return types.SimpleNamespace(value=0)
+
     fake_cudart = types.SimpleNamespace(
-        cudaHostRegister=lambda _ptr, _nbytes, _flags: types.SimpleNamespace(value=0),
+        cudaHostRegister=register,
         cudaHostUnregister=lambda _ptr: types.SimpleNamespace(value=0),
     )
+    num_bytes = 3 * HUGE_PAGE + 100
 
     monkeypatch.setattr(engram_mod, "SHM_PATH", str(tmp_path))
     monkeypatch.setattr(engram_mod, "_shm_shortfall", lambda _n: None)
     monkeypatch.setattr(engram_mod, "gather_errors", lambda _g, err: err or "")
     monkeypatch.setattr(engram_mod, "_allow_any_numa_node", lambda _p, _n: None)
-    monkeypatch.setattr(engram_mod.sys, "platform", "linux")
-    monkeypatch.setattr(engram_mod.mmap, "mmap", _TrackedMmap)
-    monkeypatch.setattr(engram_mod.mmap, "MADV_HUGEPAGE", madv_hugepage, raising=False)
+    monkeypatch.setattr(
+        engram_mod,
+        "huge_page_mapped_bytes",
+        lambda _mapping: int(num_bytes * coverage),
+    )
+    monkeypatch.setattr(huge_page_mapping, "huge_page_bytes", lambda: HUGE_PAGE)
+    monkeypatch.setattr(huge_page_mapping, "collapse_huge_pages", collapse)
     monkeypatch.setattr(torch.cuda, "cudart", lambda: fake_cudart)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(engram_mod, "get_accelerator_view_from_cpu_tensor", lambda t: t)
 
-    with caplog_vllm.at_level(logging.WARNING, logger=engram_mod.__name__):
+    with caplog_vllm.at_level(logging.INFO, logger=engram_mod.__name__):
         host, gpu, backing = engram_mod.DPSharedEngramStorage.share_shm_file(
-            4096, _FakeGroup(), use_thp=use_thp
+            num_bytes, _FakeGroup(), use_thp=use_thp
         )
-    backing.close()
-    assert host.numel() == 4096
-    assert gpu.numel() == 4096
-
-    if use_thp:
-        assert madvise_calls == [madv_hugepage]
-    else:
-        assert madvise_calls == []
-    if fail_madvise:
-        assert any("MADV_HUGEPAGE failed" in r.message for r in caplog_vllm.records)
-    else:
-        assert not caplog_vllm.records
+    try:
+        assert host.numel() == gpu.numel() == num_bytes
+        assert host.data_ptr() % HUGE_PAGE == 0
+        # Rank 0 of 2 collapses the first two of the three huge pages.
+        assert collapsed == ([(host.data_ptr(), 2 * HUGE_PAGE)] if use_thp else [])
+        assert events == (["collapse", "register"] if use_thp else ["register"])
+        host[num_bytes - 1] = 42
+        assert os.pread(backing.fileno(), 1, num_bytes - 1)[0] == 42
+        reports = [r for r in caplog_vllm.records if "huge pages back" in r.message]
+        if not use_thp:
+            assert not reports
+        else:
+            (report,) = reports
+            assert f"huge pages back {coverage:.0%}" in report.getMessage()
+            expected = logging.INFO if coverage >= 0.9 else logging.WARNING
+            assert report.levelno == expected
+    finally:
+        backing.close()

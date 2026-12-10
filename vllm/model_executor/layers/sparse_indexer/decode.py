@@ -29,9 +29,6 @@ from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (
 from vllm.model_executor.layers.indexer_topk import (
     get_indexer_topk,
 )
-from vllm.model_executor.layers.sparse_indexer.batch import (
-    _is_hisparse_enabled,
-)
 from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import (
     DcpTopkAggregator,
 )
@@ -514,7 +511,6 @@ def finish_decode_indexer_local(
     dcp_world_size: int,
     cp_kv_cache_interleave_size: int,
     dcp_direct_topk_max_rows: int = 0,
-    use_pcp: bool = False,
 ) -> None:
     """Complete the deferred DCP top-k merge and padded-row unpack on main stream."""
     if state is None:
@@ -531,7 +527,6 @@ def finish_decode_indexer_local(
         logits_dtype=state.logits_dtype,
         num_positions=state.max_model_len,
         ordered=state.ordered_dcp,
-        owner_filtered=not use_pcp and not _is_hisparse_enabled(),
     )
     _unpack_decode_rows(
         state.topk_indices_buffer,

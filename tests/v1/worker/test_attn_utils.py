@@ -494,6 +494,7 @@ def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
     [
         "flashinfer_mla_sparse.FlashInferMLASparseTRTLLMBackend",
         "flashinfer_mla_sparse_sm90.FlashInferMLASparseSM90Backend",
+        "flashinfer_mla_sparse.FlashInferMLASparseSM120Backend",
     ],
 )
 @pytest.mark.parametrize("num_speculative_tokens", [0, 7])
@@ -591,6 +592,58 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
         backend_name,
         decode_width,
     )
+
+
+def test_flashinfer_mla_sparse_sm120_builder_and_av_opt_in():
+    """SM120 sparse MLA uses its dedicated varlen-decode builder, DSv4.1 SM120
+    Cake shares the same varlen-decode contract, and adaptive verification
+    remains strictly opt-in (default OFF)."""
+    from vllm.config.kernel import KernelConfig
+    from vllm.config.speculative import SpeculativeConfig
+    from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
+        DeepseekSparseSWAFlashInferBackend,
+        DeepseekV4FlashInferMLASparseBackend,
+        DeepseekV4FlashInferSM120Attention,
+    )
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        FlashInferMLASparseSM120Backend,
+        FlashInferMLASparseSM120MetadataBuilder,
+    )
+
+    assert (
+        FlashInferMLASparseSM120Backend.get_builder_cls()
+        is FlashInferMLASparseSM120MetadataBuilder
+    )
+    assert SpeculativeConfig.enable_adaptive_verification is False
+
+    # DSv4.1 SM120 (including flashinfer_sparse_mla_kernel="cake") routes
+    # through DeepseekV4FlashInferMLASparseBackend +
+    # DeepseekSparseSWAFlashInferBackend, which evaluate every token row
+    # independently from device query_start_loc.
+    assert (
+        DeepseekV4FlashInferSM120Attention.backend_cls
+        is DeepseekV4FlashInferMLASparseBackend
+    )
+    assert (
+        DeepseekV4FlashInferSM120Attention.swa_backend_cls
+        is DeepseekSparseSWAFlashInferBackend
+    )
+    cake_config: Any = SimpleNamespace(
+        kernel_config=KernelConfig(flashinfer_sparse_mla_kernel="cake"),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=7,
+            max_num_new_slots_for_drafting=0,
+        ),
+    )
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    for backend in (
+        DeepseekV4FlashInferMLASparseBackend,
+        DeepseekSparseSWAFlashInferBackend,
+    ):
+        builder_cls = backend.get_builder_cls()
+        assert builder_cls.get_varlen_cudagraph_max_query_len(cake_config, spec) == 8
 
 
 def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyPatch):

@@ -1128,20 +1128,15 @@ def test_admission_lookup_skips_ineligible_requests(option):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    ("gpu_tokens", "handoff", "start"),
-    [(0, None, 0), (20, None, 16), (20, "do_remote_decode", 0), (28, None, None)],
+    ("gpu_tokens", "start"),
+    [(0, 0), (20, 16), (28, None)],
 )
-def test_admission_lookup_starts_past_the_gpu_hit(gpu_tokens, handoff, start):
+def test_admission_lookup_starts_past_the_gpu_hit(gpu_tokens, start):
     """The admission lookup checks the Store past the block-aligned GPU hit,
-    as the scheduler's lookup will. A GPU-hot request sends none, and a
-    handoff whose Store prefix Decode reads is checked from token 0."""
+    as the scheduler's lookup will. A GPU-hot request sends none."""
     scheduler = _new_store_scheduler()
     scheduler.lookup_async = True
-    scheduler.verify_handoff_store_prefix = True
     request = _make_offload_policy_request(None, 30)
-    assert request.kv_transfer_params is not None
-    if handoff is not None:
-        request.kv_transfer_params[handoff] = True
     gpu = SimpleNamespace(get_num_cached_tokens=lambda _: gpu_tokens)
 
     scheduler.start_lookup_prefetch(request, cast(KVCacheManager, gpu))
@@ -2224,7 +2219,6 @@ def test_standalone_gpu_hit_bypasses_store_lookup(
 
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.get_num_new_matched_tokens(request, local_hit) == (0, False)
-    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
     assert request.request_id not in scheduler.load_specs
     assert scheduler.client.lookup_ranges == []
 
@@ -2239,7 +2233,6 @@ def test_standalone_gpu_hit_clears_superseded_store_load():
 
     assert scheduler.get_num_new_matched_tokens(request, 20) == (0, False)
     assert request.request_id not in scheduler.load_specs
-    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
     assert scheduler.client.lookup_ranges == [(16, 21)]
     assert scheduler.client.discarded == [request.request_id]
 
@@ -2252,24 +2245,19 @@ def test_standalone_gpu_tail_bypasses_store_lookup():
 
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == 0
     assert request.request_id not in scheduler.load_specs
     assert scheduler.client.lookup_ranges == []
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("verify_handoff", [False, True])
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
 @pytest.mark.parametrize("handoff", [None, "do_remote_decode", "do_remote_prefill"])
-def test_full_gpu_hit_looks_up_store_for_consumers_and_verified_handoffs(
-    kv_role, handoff, verify_handoff
-):
+def test_full_gpu_hit_looks_up_store_for_consumers(kv_role, handoff):
     scheduler = _new_store_scheduler(
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeStoreConnector", kv_role=kv_role
         )
     )
-    scheduler.verify_handoff_store_prefix = verify_handoff
     request = _make_offload_policy_request(None, 17)
     assert request.kv_transfer_params is not None
     if handoff is not None:
@@ -2277,15 +2265,9 @@ def test_full_gpu_hit_looks_up_store_for_consumers_and_verified_handoffs(
 
     assert isinstance(scheduler.client, _StubLookupClient)
     assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
-    # Decode reads a verified handoff prefix from the Store, so it is checked
-    # from token 0; other lookups start past the GPU hit.
-    verified = handoff is not None and verify_handoff
-    assert scheduler.get_last_lookup_hit_tokens(request.request_id) == (
-        16 if verified else 0
-    )
-    expected_ranges = [(0, 17)] if verified else [(16, 17)]
+    # Lookups start past the GPU hit.
     assert scheduler.client.lookup_ranges == (
-        expected_ranges if verified or kv_role == "kv_consumer" else []
+        [(16, 17)] if kv_role == "kv_consumer" else []
     )
 
 
@@ -2848,35 +2830,31 @@ def test_boundary_state_offload_stride_rejects_invalid_config(bad_value):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "stride, store_hit, full_lookup, num_tokens, computed, offloads, expected",
+    "stride, store_hit, num_tokens, computed, offloads, expected",
     [
         # Stride disabled (0): keeps existing checkpoint + partial-tail cadence.
-        (0, None, False, 101, 80, [(1, 50, 100)], [(0, 6, 100), (1, 50, 100)]),
+        (0, None, 101, 80, [(1, 50, 100)], [(0, 6, 100), (1, 50, 100)]),
         # Below first stride bucket: skipped.
-        (64, None, False, 48, 0, [(1, 50, 48)], []),
+        (64, None, 48, 0, [(1, 50, 48)], []),
         # Enters first stride bucket: accepted.
-        (64, None, False, 64, 0, [(1, 50, 64)], [(1, 50, 64)]),
+        (64, None, 64, 0, [(1, 50, 64)], [(1, 50, 64)]),
         # Same bucket as local GPU hit (no lookup): skipped.
-        (64, None, False, 96, 80, [(1, 50, 96)], []),
+        (64, None, 96, 80, [(1, 50, 96)], []),
         # Crosses into new stride bucket: accepted with matching partial tail.
-        (64, None, False, 141, 80, [(1, 50, 140)], [(0, 8, 140), (1, 50, 140)]),
+        (64, None, 141, 80, [(1, 50, 140)], [(0, 8, 140), (1, 50, 140)]),
         # Two offers in the new bucket: only the first (aligned) is kept.
-        (64, None, False, 141, 80, [(1, 49, 128), (1, 50, 140)], [(1, 49, 128)]),
+        (64, None, 141, 80, [(1, 49, 128), (1, 50, 140)], [(1, 49, 128)]),
         # Suffix lookup (start_tokens > 0) with Store miss past HBM: watermark stays at
         # local GPU hit (128), so same-bucket end (144) is still throttled.
-        (64, 0, False, 144, 128, [(1, 50, 144)], []),
+        (64, 0, 144, 128, [(1, 50, 144)], []),
         # Suffix lookup with Store hit past HBM (128 > 64): watermark advances to 128.
-        (64, 128, False, 144, 64, [(1, 50, 144)], []),
-        # Full lookup from token 0 observing Store eviction (64 < 128): recovers at 144.
-        (64, 64, True, 144, 128, [(1, 50, 144)], [(1, 50, 144)]),
-        # Full lookup from token 0 observing retained checkpoint (128): throttled.
-        (64, 128, True, 144, 128, [(1, 50, 144)], []),
+        (64, 128, 144, 64, [(1, 50, 144)], []),
     ],
 )
 def test_boundary_state_offload_stride(
-    stride, store_hit, full_lookup, num_tokens, computed, offloads, expected
+    stride, store_hit, num_tokens, computed, offloads, expected
 ):
-    """Verify stride throttling for no-lookup, suffix-lookup, and full-lookup paths."""
+    """Verify stride throttling for the no-lookup and suffix-lookup paths."""
     scheduler = _new_store_scheduler(
         hit_tokens=store_hit or 0,
         kv_transfer_config=KVTransferConfig(
@@ -2885,8 +2863,6 @@ def test_boundary_state_offload_stride(
             kv_connector_extra_config={"boundary_state_offload_stride": stride},
         ),
     )
-    if full_lookup:
-        scheduler.verify_handoff_store_prefix = True
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
     scheduler.bind_gpu_block_pool(pool)
     attention = pool.get_new_blocks((num_tokens + 15) // 16)
@@ -2900,8 +2876,6 @@ def test_boundary_state_offload_stride(
         pooling_params=None,
         block_hashes=[BlockHash(bytes([i])) for i in range(num_tokens // 4)],
     )
-    if full_lookup:
-        request.kv_transfer_params = {"do_remote_decode": True}
     request.num_computed_tokens = computed
     if store_hit is not None:
         expected_alloc = max(0, store_hit - computed)

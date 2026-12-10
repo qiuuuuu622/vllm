@@ -18,6 +18,16 @@ from typing import Literal
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    mxfp8_encode,
+    mxfp8_quantize_reference,
+    mxfp8_scale,
+)
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    _e2m1_inline,
+    break_fp4_bytes,
+)
+from vllm.models.deepseek_v41.nvidia.ops import token_rows
 from vllm.triton_utils import tl, triton
 from vllm.utils import humming as _hm
 from vllm.utils.math_utils import next_power_of_2
@@ -26,26 +36,13 @@ GROUP = 16
 MXFP8_GROUP = 32
 _GROUPS_PER_PROGRAM = 16
 _UNPACK_GROUPS_PER_PROGRAM = 32
-_E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def row_bytes(hidden: int, top_k: int, *, per_token_scale: bool = False) -> int:
     """Bytes of one packed NVFP4 + routing row (plus 4 B fp32 per-token scale
     when `per_token_scale` is set for Humming DynamicGroupToken)."""
     extra = 4 if per_token_scale else 0
-    return -(-(hidden // 2 + hidden // GROUP + extra + 8 * top_k) // 16) * 16
-
-
-@triton.jit
-def _decode_e2m1(nibble):
-    sign = (nibble & 0x08) != 0
-    mag = nibble & 0x07
-    abs_val = tl.where(
-        mag <= 4,
-        mag.to(tl.float32) * 0.5,
-        tl.where(mag == 5, 3.0, tl.where(mag == 6, 4.0, 6.0)),
-    )
-    return tl.where(sign, -abs_val, abs_val)
+    return token_rows.row_bytes(hidden // 2 + hidden // GROUP + extra, top_k)
 
 
 @triton.jit
@@ -77,7 +74,6 @@ def _pack_prequant_rows_kernel(
     )
     tl.store(out_row + HIDDEN // 2 + scale_cols, scales, mask=in_row[:, None])
     if block == 0:
-        k = tl.arange(0, TOP_K_P2)
         tail = (out_row + HIDDEN // 2 + HIDDEN // 16).to(tl.pointer_type(tl.int32))
         if HAS_TOKEN_SCALE:
             tok_scale = tl.load(token_scales_ptr + row).to(tl.int32, bitcast=True)
@@ -85,10 +81,7 @@ def _pack_prequant_rows_kernel(
             routing = tail + 1
         else:
             routing = tail
-        weights = tl.load(weights_ptr + row * TOP_K + k, mask=k < TOP_K)
-        ids = tl.load(ids_ptr + row * TOP_K + k, mask=k < TOP_K)
-        tl.store(routing + k, weights.to(tl.int32, bitcast=True), mask=k < TOP_K)
-        tl.store(routing + TOP_K + k, ids, mask=k < TOP_K)
+        token_rows.store_routing(routing, weights_ptr, ids_ptr, row, TOP_K, TOP_K_P2)
 
 
 @triton.jit
@@ -155,23 +148,13 @@ def _unpack_rows_kernel(
             sf0 = s0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
             sf1 = s1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * row_scale
             sf = tl.where(tl.arange(0, 16)[None, :] < 8, sf0[:, None], sf1[:, None])
-            val_lo = _decode_e2m1(raw_bytes & 0x0F) * sf
-            val_hi = _decode_e2m1((raw_bytes >> 4) & 0x0F) * sf
+            val_lo = _e2m1_inline(raw_bytes & 0x0F) * sf
+            val_hi = _e2m1_inline((raw_bytes >> 4) & 0x0F) * sf
             if SHARED_MODE == 1:
                 amax = tl.max(tl.maximum(tl.abs(val_lo), tl.abs(val_hi)), axis=1)
-                raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-                bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-                multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-                c_lo = (
-                    (val_lo * multiplier[:, None])
-                    .to(tl.float8e4nv)
-                    .to(tl.uint8, bitcast=True)
-                )
-                c_hi = (
-                    (val_hi * multiplier[:, None])
-                    .to(tl.float8e4nv)
-                    .to(tl.uint8, bitcast=True)
-                )
+                exponent, multiplier = mxfp8_scale(amax)
+                c_lo = mxfp8_encode(val_lo, multiplier[:, None])
+                c_hi = mxfp8_encode(val_hi, multiplier[:, None])
                 packed_i16 = (c_lo.to(tl.uint16) | (c_hi.to(tl.uint16) << 8)).to(
                     tl.int16, bitcast=True
                 )
@@ -182,7 +165,7 @@ def _unpack_rows_kernel(
                 )
                 tl.store(
                     shared_scales_ptr + row * (HIDDEN // 32) + group,
-                    (bits >> 23).to(tl.uint8),
+                    exponent,
                     mask=in_row,
                 )
             else:
@@ -196,21 +179,13 @@ def _unpack_rows_kernel(
                 )
 
     if block == 0:
-        k = tl.arange(0, TOP_K_P2)
         tail = (packed_row + HIDDEN // 2 + HIDDEN // 16).to(tl.pointer_type(tl.int32))
         if HAS_TOKEN_SCALE:
             tl.store(token_scales_ptr + row, tl.load(tail).to(tl.float32, bitcast=True))
             routing = tail + 1
         else:
             routing = tail
-        weights = tl.load(routing + k, mask=k < TOP_K)
-        ids = tl.load(routing + TOP_K + k, mask=k < TOP_K)
-        tl.store(
-            weights_ptr + row * TOP_K + k,
-            weights.to(tl.float32, bitcast=True),
-            mask=k < TOP_K,
-        )
-        tl.store(ids_ptr + row * TOP_K + k, ids, mask=k < TOP_K)
+        token_rows.load_routing(routing, weights_ptr, ids_ptr, row, TOP_K, TOP_K_P2)
 
 
 def _pack_e2m1_nibbles(norm: torch.Tensor, rows: int, hidden: int) -> torch.Tensor:
@@ -281,11 +256,7 @@ def _dequantize_nvfp4_cpu(
 ) -> torch.Tensor:
     rows, packed_k = codes.shape
     hidden = packed_k * 2
-    lut = torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=codes.device)
-    lo = codes & 0x0F
-    hi = (codes >> 4) & 0x0F
-    nibs = torch.stack((lo, hi), dim=-1).reshape(rows, hidden // GROUP, GROUP)
-    vals = lut[(nibs & 0x07).long()] * torch.where((nibs & 0x08) != 0, -1.0, 1.0)
+    vals = break_fp4_bytes(codes, torch.float32).view(rows, hidden // GROUP, GROUP)
     sf_e4m3 = scales.view(torch.float8_e4m3fn).float()
     if token_scales is not None:
         sf = sf_e4m3 * token_scales.reshape(rows, 1).float()
@@ -571,13 +542,9 @@ def _unpack_rows_impl(
         if shared_mode == 1:
             assert isinstance(shared_out, tuple)
             groups = deq.reshape(rows, hidden // MXFP8_GROUP, MXFP8_GROUP)
-            raw_scale = torch.clamp_min(groups.abs().amax(dim=-1) / 448.0, 1e-30)
-            bits = (raw_scale.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-            mxfp8_codes = (groups / bits.view(torch.float32)[..., None]).to(
-                torch.float8_e4m3fn
-            )
+            mxfp8_codes, exponent = mxfp8_quantize_reference(groups)
             shared_out[0].copy_(mxfp8_codes.reshape(rows, hidden))
-            shared_out[1].copy_((bits >> 23).to(torch.uint8))
+            shared_out[1].copy_(exponent)
         else:
             assert isinstance(shared_out, torch.Tensor)
             shared_out.copy_(deq.to(torch.bfloat16))

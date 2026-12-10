@@ -72,7 +72,6 @@ from vllm.models.deepseek_v4.amd.model import (
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v41.amd import akr_draft, akr_hooks, akr_mhc, akr_moe
-from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.models.deepseek_v41.amd.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     MHC_SEAM_MIN_TOKENS,
@@ -89,6 +88,7 @@ from vllm.models.deepseek_v41.amd.mono_decode import (
 )
 from vllm.models.deepseek_v41.amd.mono_decode import flush as mono_flush
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+from vllm.models.deepseek_v41.amd.sharded_engram import RocmEngram
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.platforms.rocm import on_gfx942
@@ -765,10 +765,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
-        if vllm_config.is_dsv41_encoder_only_prefill:
+        if vllm_config.is_dsv41_cache_only_prefill:
             raise NotImplementedError(
-                "dsv41_encoder_only_prefill is currently implemented for NVIDIA "
-                "GPUs only."
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "currently implemented for NVIDIA GPUs only."
             )
 
         config = vllm_config.model_config.hf_config
@@ -1694,10 +1694,10 @@ class DeepseekV41LLMForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
-        if vllm_config.is_dsv41_encoder_only_prefill:
+        if vllm_config.is_dsv41_cache_only_prefill:
             raise NotImplementedError(
-                "dsv41_encoder_only_prefill is currently implemented for NVIDIA "
-                "GPUs only."
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "currently implemented for NVIDIA GPUs only."
             )
 
         config = vllm_config.model_config.hf_config

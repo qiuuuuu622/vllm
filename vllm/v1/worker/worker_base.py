@@ -467,13 +467,14 @@ class WorkerWrapperBase:
             and not model_config.uses_mrope
             and not model_config.is_encoder_decoder
         )
-        is_encoder_only_prefill = bool(
-            getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False)
+        is_cache_only_prefill = bool(
+            getattr(self.vllm_config, "is_dsv41_cache_only_prefill", False)
+            or getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False)
         )
         for req_data in scheduler_output.scheduled_new_reqs:
             if can_skip_covered:
                 covered_tokens = req_data.num_computed_tokens
-                if not is_encoder_only_prefill:
+                if not is_cache_only_prefill:
                     covered_tokens = max(covered_tokens, req_data.boundary_replay_end)
                 assert isinstance(mm_cache, ShmObjectStoreReceiverCache)
                 req_data.mm_features = mm_cache.get_and_update_features(

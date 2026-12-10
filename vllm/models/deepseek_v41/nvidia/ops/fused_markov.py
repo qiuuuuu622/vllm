@@ -12,9 +12,6 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     murmur3_uniform32,
     spec_step_seed,
 )
-from vllm.v1.worker.gpu.spec_decode.dspark.vocab_sharded_markov import (
-    VocabShardedMarkovWorkspace,
-)
 
 _BLOCK_SIZE = 2048
 _LOG2E = tl.constexpr(LOG2E)
@@ -154,7 +151,6 @@ class FusedMarkovSampler:
     """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
     at model init, so CUDA graphs keep the addresses."""
 
-    supports_vocab_sharded = True
     supports_narrow_draft_block: bool = True
 
     def __init__(
@@ -164,8 +160,6 @@ class FusedMarkovSampler:
         rank: int,
         dtype: torch.dtype,
         num_steps: int,
-        *,
-        use_fp64: bool = False,
     ):
         assert rank & (rank - 1) == 0, rank
         self.vocab_size, self.rank = vocab_size, rank
@@ -176,7 +170,6 @@ class FusedMarkovSampler:
         self.partial_sum = torch.empty_like(self.partial_max)
         # Every step's Markov embedding, which a confidence head reads.
         self.step_embeds = torch.empty(max_num_reqs, num_steps, rank, dtype=dtype)
-        self._sharded = VocabShardedMarkovWorkspace(max_num_reqs, use_fp64=use_fp64)
 
     def materialize(self, device: torch.device) -> None:
         """Allocate scratch tensors on `device` when created under meta init."""
@@ -184,15 +177,10 @@ class FusedMarkovSampler:
             tensor = getattr(self, attr)
             if tensor.is_meta:
                 setattr(self, attr, torch.empty_like(tensor, device=device))
-        self._sharded.materialize(device)
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         if num_reqs == 0:
             return True
-        if getattr(spec, "vocab_shard_info", None) is not None:
-            return self._sharded.run(
-                spec, num_reqs, head_hidden, self.markov_embed, self.step_embeds
-            )
         if (
             spec.draft_logits is None
             or spec.draft_logits.row_mapping is not None

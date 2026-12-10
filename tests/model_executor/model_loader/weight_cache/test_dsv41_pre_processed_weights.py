@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import enum
 import sys
 import types
 from dataclasses import dataclass
@@ -46,7 +47,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.utils import _register_processed_tensors
 from vllm.model_executor.model_loader.weight_snapshot_state import collect_state
-from vllm.model_executor.utils import get_live_param, weights_already_processed
+from vllm.model_executor.utils import (
+    get_live_param,
+    kernel_parameters,
+    weights_already_processed,
+)
 from vllm.preload.utils import collect_tensors
 from vllm.preload.weight_seed.utils import build_manifest, rebuild_tensors
 
@@ -676,6 +681,441 @@ def test_humming_moe_and_humming_mxfp4_pre_processed(monkeypatch) -> None:
         cast(Any, hmoe_method.moe_kernel).qcfg.w1_humming_config
         is hmoe_method.humming_configs["w13"]
     )
+
+
+class _WeightScale2Type(enum.Enum):
+    NONE = "none"
+    TENSOR = "tensor"
+    CHANNEL = "channel"
+
+
+class _GemmType(enum.Enum):
+    INDEXED = "indexed"
+    GROUPED_MASKED = "grouped_masked"
+    GROUPED_CONTIGUOUS = "grouped_contiguous"
+
+
+@dataclass(frozen=True)
+class _FakeDType:
+    name: str
+    num_bits: int
+
+    def __str__(self) -> str:
+        return self.name
+
+
+_FAKE_DTYPES = types.SimpleNamespace(
+    **{
+        name: _FakeDType(name, bits)
+        for name, bits in (
+            ("float16", 16),
+            ("bfloat16", 16),
+            ("float32", 32),
+            ("float8e3m4", 8),
+            ("float8e4m3", 8),
+            ("float8e5m2", 8),
+            ("int8", 8),
+            ("int4", 4),
+            ("float4e0m3", 4),
+            ("float4e2m1", 4),
+        )
+    }
+)
+
+
+@dataclass(frozen=True)
+class _FakeHummingWeightSchema:
+    b_dtype: _FakeDType = _FAKE_DTYPES.float4e2m1
+    weight_scale_group_size: int = 16
+    weight_scale_group_size_n: int = 0
+    weight_scale_2_type: _WeightScale2Type = _WeightScale2Type.TENSOR
+    has_zero_point: bool = False
+    hadamard_block_size: int = 0
+
+
+class _FakeModeloptNvfp4WeightSchema:
+    """Converts like Humming's `ModeloptNvfp4WeightSchema`: one global scale
+    per expert, or one per output channel when stacked shards' scales differ."""
+
+    def to_humming_schema(self, param_dtype):
+        return _FakeHummingWeightSchema()
+
+    def convert_humming(
+        self, tensors, shape_n_stacks, shape_k_stacks, param_dtype, num_experts
+    ):
+        scale_2 = tensors["weight_scale_2"].view(num_experts, -1)
+        out = {
+            "weight": tensors["weight"].view(torch.int32),
+            "weight_scale": tensors["weight_scale"],
+        }
+        if bool((scale_2 == scale_2[:, :1]).all()):
+            out["weight_scale_2"] = scale_2[:, 0].float()
+            return _FakeHummingWeightSchema(), out
+        stacks = torch.tensor(shape_n_stacks)
+        out["weight_scale_2"] = scale_2.repeat_interleave(stacks, 1).to(param_dtype)
+        channel = _WeightScale2Type.CHANNEL
+        return _FakeHummingWeightSchema(weight_scale_2_type=channel), out
+
+
+class _FakeMxfp4WeightSchema:
+    """Converts like Humming's `Mxfp4WeightSchema`: group-32 E8M0 scales."""
+
+    def to_humming_schema(self, param_dtype):
+        none = _WeightScale2Type.NONE
+        return _FakeHummingWeightSchema(
+            weight_scale_group_size=32, weight_scale_2_type=none
+        )
+
+    def convert_humming(
+        self, tensors, shape_n_stacks, shape_k_stacks, param_dtype, num_experts
+    ):
+        out = {"weight": tensors["weight"].view(torch.int32)}
+        out["weight_scale"] = tensors["weight_scale"]
+        return self.to_humming_schema(param_dtype), out
+
+
+@dataclass(frozen=True)
+class _FakeHummingInputSchema:
+    """BF16 activations."""
+
+    a_dtype: _FakeDType | None = None
+    static_tensor_scale_name: str | None = None
+
+    def convert_humming(
+        self, tensors, shape_n_stacks, shape_k_stacks, param_dtype, num_experts
+    ):
+        return self, {}
+
+
+@dataclass(frozen=True)
+class _FakeInputQuantMode:
+    has_group_scale: bool = False
+
+
+@dataclass(frozen=True)
+class _FakeLayerConfig:
+    shape_n: int
+    shape_k: int
+    pad_shape_n: int
+    pad_shape_k: int
+    num_experts: int
+    has_bias: bool
+    a_dtype: _FakeDType
+    b_dtype: _FakeDType
+    c_dtype: _FakeDType
+    weight_scale_2_type: _WeightScale2Type
+    device_type: str
+    input_quant_mode: _FakeInputQuantMode = _FakeInputQuantMode()
+
+
+@pytest.fixture
+def fake_humming(monkeypatch) -> dict[str, int]:
+    """A CPU stand-in for the `humming` package that keeps what the weight
+    cache relies on: conversion picks the secondary-scale type from the data,
+    the transform repacks to other shapes, and the kernel plan depends on the
+    `LayerConfig` alone. Counts the transforms."""
+    import vllm.model_executor.layers.fused_moe.experts.fused_humming_moe as hexp
+    import vllm.model_executor.layers.quantization.utils.humming.moe as hmoe_mod
+    import vllm.utils.humming as hm
+
+    calls = {"transform": 0}
+
+    def prepare_layer_config(
+        *,
+        shape_n,
+        shape_k,
+        pad_n_to_multiple,
+        pad_k_to_multiple,
+        input_schema,
+        weight_schema,
+        has_bias,
+        num_experts,
+        device,
+        **_,
+    ):
+        padded_n = -(-shape_n // pad_n_to_multiple) * pad_n_to_multiple
+        padded_k = -(-shape_k // pad_k_to_multiple) * pad_k_to_multiple
+        return _FakeLayerConfig(
+            shape_n=padded_n,
+            shape_k=padded_k,
+            pad_shape_n=padded_n - shape_n,
+            pad_shape_k=padded_k - shape_k,
+            num_experts=num_experts,
+            has_bias=has_bias,
+            a_dtype=input_schema.a_dtype or _FAKE_DTYPES.bfloat16,
+            b_dtype=weight_schema.b_dtype,
+            c_dtype=_FAKE_DTYPES.bfloat16,
+            weight_scale_2_type=weight_schema.weight_scale_2_type,
+            device_type=torch.device(device).type,
+        )
+
+    def prepare_and_transform_humming_tensors(*, tensors, **kwargs):
+        calls["transform"] += 1
+        config = prepare_layer_config(**kwargs)
+        pad_n, pad_k = config.pad_shape_n, config.pad_shape_k
+
+        def repack(t: torch.Tensor, k_per_column: int) -> torch.Tensor:
+            raw = t.view(torch.uint8) if t.element_size() == 1 else t
+            padded = torch.nn.functional.pad(raw, (0, pad_k // k_per_column, 0, pad_n))
+            return padded.transpose(1, 2).contiguous().view(t.dtype)
+
+        group = kwargs["weight_schema"].weight_scale_group_size
+        out = {
+            "weight": repack(tensors["weight"], 8),
+            "weight_scale": repack(tensors["weight_scale"], group),
+        }
+        if (scale_2 := tensors.get("weight_scale_2")) is not None:
+            if scale_2.dim() > 1:
+                scale_2 = torch.nn.functional.pad(scale_2, (0, pad_n))
+            out["weight_scale_2"] = scale_2.clone()
+        return config, out
+
+    def get_heuristics_config(*, layer_config, **_):
+        block_m = 16 if layer_config.weight_scale_2_type.value == "channel" else 8
+        return [[0, 1 << 30, {"block_shape": [block_m, 128], "c": repr(layer_config)}]]
+
+    fakes = {
+        "dtypes": _FAKE_DTYPES,
+        "GemmType": _GemmType,
+        "WeightScale2Type": _WeightScale2Type,
+        "BaseWeightSchema": types.SimpleNamespace(
+            from_config=lambda cfg: (
+                _FakeMxfp4WeightSchema()
+                if cfg["quant_method"] == "mxfp4"
+                else _FakeModeloptNvfp4WeightSchema()
+            )
+        ),
+        "HummingInputSchema": _FakeHummingInputSchema,
+        "HummingWeightSchema": _FakeHummingWeightSchema,
+        "prepare_layer_config": prepare_layer_config,
+        "prepare_and_transform_humming_tensors": prepare_and_transform_humming_tensors,
+        "get_heuristics_config": get_heuristics_config,
+    }
+    for name, value in fakes.items():
+        monkeypatch.setitem(hm.__dict__, name, value)
+    monkeypatch.setattr(
+        hmoe_mod.humming_schema,
+        "check_and_fallback_input_schema",
+        lambda **kwargs: kwargs["input_schema"],
+    )
+    monkeypatch.setattr(
+        hexp, "create_humming_locks", lambda device: torch.zeros(8, dtype=torch.int32)
+    )
+    # MXFP4 checks the selected experts against the device; this one is CUDA.
+    monkeypatch.setattr(
+        hexp.HummingExpertsBase, "_supports_current_device", staticmethod(lambda: True)
+    )
+    return calls
+
+
+def _humming_routed_experts(method_cls: type, monkeypatch, backend: Any = None) -> Any:
+    """Routed experts of an NVFP4 (ModelOpt) or MXFP4 checkpoint whose
+    `method_cls` method runs Humming, or `backend` for NVFP4, as the
+    platform's backend selection would pick it."""
+    import vllm.model_executor.layers.quantization.modelopt as modelopt_mod
+    import vllm.model_executor.layers.quantization.mxfp4 as mxfp4_mod
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingIndexedExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+
+    quant_config: Any
+    if issubclass(method_cls, mxfp4_mod.Mxfp4MoEMethod):
+        monkeypatch.setattr(
+            mxfp4_mod,
+            "select_deepseek_v4_mxfp4_moe_backend",
+            lambda moe, activation_key=None: (
+                Mxfp4MoeBackend.HUMMING,
+                HummingIndexedExperts,
+            ),
+        )
+        config_cls = type(
+            "Mxfp4Config",
+            (mxfp4_mod.Mxfp4Config,),
+            {"_make_moe_method": lambda self, moe: method_cls(moe)},
+        )
+        quant_config = config_cls()
+    else:
+        selected = backend or NvFp4MoeBackend.HUMMING
+        monkeypatch.setattr(
+            modelopt_mod,
+            "select_nvfp4_moe_backend",
+            lambda **kwargs: (selected, HummingIndexedExperts),
+        )
+        config_cls = type(
+            "NvFp4Config",
+            (modelopt_mod.ModelOptNvFp4Config,),
+            {"FusedMoEMethodCls": method_cls},
+        )
+        quant_config = config_cls(is_checkpoint_nvfp4_serialized=True)
+    parallel = FusedMoEParallelConfig.make_no_parallel()
+    return RoutedExperts(
+        layer_name="model.layers.0.ffn.experts",
+        params_dtype=torch.bfloat16,
+        moe_config=FusedMoEConfig(
+            num_experts=4,
+            experts_per_token=2,
+            hidden_dim=256,
+            intermediate_size=96,
+            num_local_experts=4,
+            num_logical_experts=4,
+            activation=MoEActivation.SILU,
+            device="cpu",
+            routing_method=RoutingMethodType.TopK,
+            moe_parallel_config=parallel,
+            in_dtype=torch.bfloat16,
+            max_num_tokens=16,
+            moe_backend="humming",
+        ),
+        quant_config=quant_config,
+        expert_map_manager=ExpertMapManager(
+            max_num_batched_tokens=16,
+            top_k=2,
+            global_num_experts=4,
+            num_redundant_experts=0,
+            num_expert_group=None,
+            moe_parallel_config=parallel,
+            placement_strategy="linear",
+            enable_eplb=False,
+        ),
+    )
+
+
+def _as_bytes(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().contiguous().view(-1).view(torch.uint8)
+
+
+@pytest.mark.parametrize(
+    ("method", "gate_up_scales_differ"),
+    [
+        ("nvfp4", False),
+        ("nvfp4", True),
+        ("nvfp4_dsv41_sm12x", False),
+        ("nvfp4_dsv41_sm12x", True),
+        ("mxfp4", False),
+        ("mxfp4_dsv41_sm12x", False),
+    ],
+)
+def test_humming_moe_adopts_pre_processed_weights(
+    dist_init, fake_humming, monkeypatch, method: str, gate_up_scales_differ: bool
+) -> None:
+    """Humming experts processed once, exported through the weight cache and
+    mapped into a meta-built layer keep the exported tensors, convert nothing
+    again, and resolve the same layer configs and kernel plans, including the
+    per-channel global scale NVFP4 gate/up scales that differ convert to."""
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.models.deepseek_v41.nvidia.quantization import (
+        DeferringHummingExperts,
+        HummingModelOptNvFp4MoEMethod,
+        HummingMxfp4MoEMethod,
+    )
+
+    method_cls = {
+        "nvfp4": ModelOptNvFp4FusedMoE,
+        "nvfp4_dsv41_sm12x": HummingModelOptNvFp4MoEMethod,
+        "mxfp4": Mxfp4MoEMethod,
+        "mxfp4_dsv41_sm12x": HummingMxfp4MoEMethod,
+    }[method]
+    nvfp4 = method.startswith("nvfp4")
+    # The producer returns the repacked weights' old storage to the allocator.
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    producer = _humming_routed_experts(method_cls, monkeypatch)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            param = getattr(producer, name)
+            if param.dtype == torch.uint8:
+                param.copy_(torch.randint(0, 256, param.shape, dtype=torch.uint8))
+            else:
+                param.copy_(torch.rand(param.shape) + 0.5)
+        if nvfp4:
+            gate = torch.tensor([0.5, 0.25, 0.125, 0.0625])
+            producer.w13_weight_scale_2.copy_(torch.stack([gate, gate], dim=1))
+            if gate_up_scales_differ:
+                producer.w13_weight_scale_2[1, 1] = 0.375
+            producer.w2_weight_scale_2.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]))
+            producer.w13_input_scale.fill_(0.5)
+            producer.w2_input_scale.fill_(0.5)
+    producer.quant_method.process_weights_after_loading(producer)
+    assert fake_humming["transform"] == 2
+
+    with torch.device("meta"):
+        consumer = _humming_routed_experts(method_cls, monkeypatch)
+    rebuilt = _roundtrip_via_manifest(producer, consumer)
+    with weights_already_processed():
+        consumer.quant_method.process_weights_after_loading(consumer)
+
+    assert fake_humming["transform"] == 2
+    live = kernel_parameters(consumer)
+    assert live.keys() == kernel_parameters(producer).keys()
+    assert not live.keys() & {"w13_input_scale", "w2_input_scale"}
+    for name, tensor in live.items():
+        assert tensor.data_ptr() == rebuilt[name].data_ptr(), name
+        assert tensor.dtype == getattr(producer, name).dtype, name
+        assert torch.equal(_as_bytes(tensor), _as_bytes(getattr(producer, name)))
+
+    assert consumer.weight_schemas == producer.weight_schemas
+    assert consumer.input_schemas == producer.input_schemas
+    assert consumer.humming_configs == producer.humming_configs
+    if nvfp4:
+        w13_scale_2 = "channel" if gate_up_scales_differ else "tensor"
+        configs = consumer.humming_configs
+        assert configs["w13"].weight_scale_2_type.value == w13_scale_2
+        assert configs["w2"].weight_scale_2_type.value == "tensor"
+
+    experts = consumer.quant_method.moe_kernel.fused_experts
+    producer_experts = producer.quant_method.moe_kernel.fused_experts
+    assert type(experts) is type(producer_experts)
+    if method.endswith("dsv41_sm12x"):
+        assert type(experts) is DeferringHummingExperts
+    for plan in ("compute_config_str", "w13_tuning_config_str", "w2_tuning_config_str"):
+        assert getattr(experts, plan) == getattr(producer_experts, plan)
+    assert experts.quant_config.w1_humming_config is consumer.humming_configs["w13"]
+    assert experts.quant_config.w1_input_scale is None
+
+
+def test_nvfp4_moe_declares_pre_processed_support_per_backend(
+    dist_init, monkeypatch
+) -> None:
+    """The weight cache daemon checks the declaration before it loads any
+    weights, so it holds for exactly the backends that restore them."""
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.preload.protocol import (
+        UnsupportedQuantForIPCError,
+        check_ipc_quant_support,
+    )
+
+    restorable = {
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.VLLM_CUTLASS,
+        NvFp4MoeBackend.HUMMING,
+    }
+    for backend in NvFp4MoeBackend:
+        with torch.device("meta"):
+            layer = _humming_routed_experts(ModelOptNvFp4FusedMoE, monkeypatch, backend)
+        supported = backend in restorable
+        assert layer.quant_method.supports_pre_processed_weights is supported
+        if supported:
+            check_ipc_quant_support(layer)
+        else:
+            with pytest.raises(UnsupportedQuantForIPCError):
+                check_ipc_quant_support(layer)
 
 
 def test_deepseek_v41_runtime_state_materialization_and_hooks(monkeypatch) -> None:

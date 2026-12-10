@@ -80,20 +80,7 @@ def test_akr_lmhead_falls_back_above_max_rows() -> None:
         akr_lmhead._state.update(saved)
 
 
-def test_akr_sampling_guards_vocab_sharded_and_narrow_k_ladder() -> None:
-    sharded_spec = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(markov_head=object())),
-        _draft_topk=None,
-        use_confidence_head=False,
-        acceptance_estimator=None,
-        draft_watermarker=None,
-        use_fp64_gumbel=False,
-        _d2t_scatter_index=None,
-        draft_logits=SimpleNamespace(vocab_sharded=True),
-    )
-    reason = akr_sampling._markov_reason(sharded_spec)
-    assert reason is not None and "vocab-sharded" in reason
-
+def test_akr_sampling_guards_narrow_k_ladder() -> None:
     narrow_spec = SimpleNamespace(
         _akr_markov=(None, None, None, 16),
         num_speculative_steps=4,

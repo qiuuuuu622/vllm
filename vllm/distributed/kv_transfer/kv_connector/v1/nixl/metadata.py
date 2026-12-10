@@ -207,11 +207,15 @@ def _dsv41_boundary_cache_layout(vllm_config: VllmConfig) -> "BoundaryCacheLayou
         model_dtype = torch.bfloat16
     parallel_config = getattr(vllm_config, "parallel_config", None)
     tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    get_boundary_bs = getattr(kv_transfer_config, "get_dsv41_boundary_block_size", None)
+    max_block_size = get_boundary_bs() if callable(get_boundary_bs) else None
     return boundary_cache_layout(
         hidden_size=int(hidden_size),
         hc_mult=int(hc_mult),
         model_dtype=model_dtype,
         tp_size=tp_size,
+        max_block_size=32 if max_block_size is None else max_block_size,
     )
 
 
@@ -293,8 +297,8 @@ def compute_nixl_compatibility_hash(
         factors["dsv41_encoder_only_prefill"] = True
         factors["dsv41_encoder_only_handoff_version"] = 4
         # L20 boundary activations (`h_20`) use TP-canonical head sharding so
-        # heterogeneous P_TP <= D_TP peers with matching shard geometry pair
-        # cleanly, while incompatible TP/block-size pairs fail at handshake.
+        # heterogeneous divisible P_TP/D_TP peers with matching shard geometry
+        # pair cleanly, while incompatible TP/block-size pairs fail at handshake.
         factors["dsv41_encoder_only_boundary_canonical_shards"] = (
             boundary_layout.canonical_shards
         )
@@ -307,6 +311,17 @@ def compute_nixl_compatibility_hash(
         spec_tokens = int(getattr(vllm_config, "num_speculative_tokens", 0) or 0)
         rows_per_step = spec_tokens + 2
         factors["dsv41_encoder_only_compressor_ring_size"] = max(
+            8, 1 << (rows_per_step - 1).bit_length()
+        )
+    elif getattr(vllm_config, "uses_dsv41_exact_yoco_handoff", False) is True:
+        # Exact YOCO handoff transfers Global KV + complete L0..39 SWA KV +
+        # L2/L8/L14 compressor rings (+ optional DSpark SWA KV), all
+        # TP-replicated (`max_tp_shards=1`), with no `h_20` boundary cache.
+        factors["dsv41_exact_yoco_handoff"] = True
+        factors["dsv41_exact_yoco_handoff_version"] = 1
+        spec_tokens = int(getattr(vllm_config, "num_speculative_tokens", 0) or 0)
+        rows_per_step = spec_tokens + 2
+        factors["dsv41_exact_yoco_compressor_ring_size"] = max(
             8, 1 << (rows_per_step - 1).bit_length()
         )
     if (
@@ -384,31 +399,6 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
-    # Set for the NIXL part of a Mooncake direct-decode split load: the blocks
-    # a whole-request pull needs if the Mooncake part fails. P is notified only
-    # once the split load is resolved, so its blocks stay readable until then.
-    fallback_local_block_ids: BlockIds | None = None
-    # `local_num_computed_blocks` of that whole-request pull.
-    fallback_local_num_computed_blocks: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True)
-class NixlPushChunkJob:
-    """Prompt blocks of a running request computed in one step, per transfer
-    group. `block_ranges[i]` is `(start_block, total_blocks)` for a
-    full-attention group: its blocks from `start_block`, and the prompt's
-    block count in the group. It is `None` for the other groups, which hold
-    state that the last step completes, so their blocks ride on the `last`
-    job with the request's completion notification to D; in the other jobs
-    they are empty and no notification is sent.
-    """
-
-    request_id: ReqId
-    # The router's id pairing the request with D's registration.
-    transfer_id: TransferId
-    block_ids: BlockIds
-    block_ranges: tuple[tuple[int, int] | None, ...]
-    last: bool
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -433,11 +423,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # transfer_id) to be matched against pending D registrations on the
         # P worker.
         self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
-        # Push mode (P side): computed prompt blocks to send before the request
-        # finishes, and requests preempted in this step, whose chunk WRITEs are
-        # settled before their blocks are reused.
-        self.push_chunk_jobs: list[NixlPushChunkJob] = []
-        self.push_chunk_preemptions: set[ReqId] = set()
 
     def _add_new_req(
         self,
@@ -475,7 +460,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
-        fallback: tuple[BlockIds, tuple[int, ...]] | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -483,11 +467,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             local_num_computed_blocks,
             awaiting_kvs,
         )
-        if fallback is not None:
-            (
-                req.fallback_local_block_ids,
-                req.fallback_local_num_computed_blocks,
-            ) = fallback
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],

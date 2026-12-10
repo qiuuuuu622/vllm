@@ -49,9 +49,14 @@ import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+    ShmCpuAllReduce,
+    get_shm_cpu_all_reduce,
+    release_shm_cpu_all_reduce,
+)
 from vllm.distributed.utils import (
     StatelessProcessGroup,
-    cpu_all_reduce_,
+    _gloo_cpu_all_reduce_,
     create_tcp_store,
     get_cached_tcp_store_client,
 )
@@ -535,6 +540,8 @@ class GroupCoordinator:
 
         self.cpu_group = self_cpu_group
         self.device_group = self_device_group
+        self._shm_cpu_all_reduce: ShmCpuAllReduce | None = None
+        self._shm_cpu_all_reduce_group: ProcessGroup | None = None
 
         # Dead DP slots under fault-tolerance scale-down (empty when FT is
         # off); read by the DP allreduce to neutralize dead columns.
@@ -1484,7 +1491,27 @@ class GroupCoordinator:
 
     def cpu_all_reduce_(self, tensor: torch.Tensor) -> torch.Tensor:
         """In-place SUM all-reduce of a small CPU tensor over `cpu_group`."""
-        return cpu_all_reduce_(tensor, self.cpu_group, self.cpu_timeout)
+        cpu_group = self.cpu_group
+        if cpu_group.size() == 1:
+            return tensor
+        if ShmCpuAllReduce.supports(tensor):
+            prev_group = getattr(self, "_shm_cpu_all_reduce_group", None)
+            if prev_group is not cpu_group:
+                prev_shm = getattr(self, "_shm_cpu_all_reduce", None)
+                if prev_shm is not None:
+                    prev_shm.close()
+                release_shm_cpu_all_reduce(prev_group)
+                self._shm_cpu_all_reduce = get_shm_cpu_all_reduce(
+                    cpu_group,
+                    _gloo_cpu_all_reduce_,
+                    timeout=self.cpu_timeout,
+                    allow_uncached=True,
+                )
+                self._shm_cpu_all_reduce_group = cpu_group
+            shm = self._shm_cpu_all_reduce
+            if shm is not None:
+                return shm.all_reduce_(tensor, timeout=self.cpu_timeout)
+        return _gloo_cpu_all_reduce_(tensor, cpu_group, self.cpu_timeout)
 
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way."""
@@ -1512,6 +1539,12 @@ class GroupCoordinator:
             torch.distributed.destroy_process_group(self.device_group)
             del self.device_group
         if hasattr(self, "cpu_group"):
+            shm = getattr(self, "_shm_cpu_all_reduce", None)
+            if shm is not None:
+                shm.close()
+            self._shm_cpu_all_reduce = None
+            self._shm_cpu_all_reduce_group = None
+            release_shm_cpu_all_reduce(self.cpu_group)
             torch.distributed.destroy_process_group(self.cpu_group)
             del self.cpu_group
         if self.mq_broadcaster is not None:
@@ -1820,8 +1853,9 @@ _EPLB: GroupCoordinator | None = None
 def get_eplb_group() -> GroupCoordinator:
     assert _EPLB is not None, (
         "EPLB group is not initialized. "
-        "EPLB group is only created for MoE models when EPLB is enabled. "
-        "Ensure parallel_config.enable_eplb is True."
+        "EPLB group is only created for MoE models when EPLB is enabled and "
+        "rebalances. Ensure parallel_config.enable_eplb is True and "
+        "eplb_config.rebalance is not False."
     )
     return _EPLB
 
@@ -2588,7 +2622,11 @@ def initialize_model_parallel(
         # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        if config.parallel_config.enable_eplb:
+        # A static placement (rebalance=False) never moves expert weights.
+        if (
+            config.parallel_config.enable_eplb
+            and config.parallel_config.eplb_config.rebalance
+        ):
             if enable_elastic_ep:
                 with _elastic_join_warmup_ctx():
                     _EPLB = _init_stateless_group(

@@ -143,6 +143,10 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
             return align_blocks_to_rows(spec, rows)
         return super().customize_spec(spec)
 
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return current_platform.is_device_capability_family(120)
+
     @staticmethod
     def get_name() -> str:
         return "FLASHINFER_MLA_SPARSE_DSV41"
@@ -300,6 +304,10 @@ class DeepseekSparseSWAFlashInferMetadataBuilder(DeepseekV41SparseSWAMetadataBui
 
 
 class DeepseekSparseSWAFlashInferBackend(DeepseekSparseSWABackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return current_platform.is_device_capability_family(120)
+
     @staticmethod
     def get_builder_cls() -> type[DeepseekSparseSWAFlashInferMetadataBuilder]:
         return DeepseekSparseSWAFlashInferMetadataBuilder

@@ -17,51 +17,6 @@ Explicit `NixlPullConnector` and `NixlPushConnector` names ignore this option.
 Under `MultiConnector`, set `transfer_mode` in the NIXL child's
 `kv_connector_extra_config`.
 
-## Chunked prefill push
-
-`NixlPushConnector` can send completed prompt blocks after each prefill chunk
-instead of waiting for the request to finish. Enable it on the producer with:
-
-```json
-{
-  "kv_connector": "NixlPushConnector",
-  "kv_role": "kv_producer",
-  "kv_buffer_device": "cuda",
-  "kv_connector_extra_config": {
-    "enable_chunked_push": true
-  }
-}
-```
-
-The option is off by default. Chunked push applies to device KV buffers with
-PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups
-alongside Mamba, sliding-window, or circular-buffer state groups. Other
-configurations log a warning and push requests whole.
-
-Chunked push changes only when blocks are written. Block lifetimes match
-whole-request push: a running request owns its blocks, preemption and abort
-release them, and a finished request holds them under the KV lease
-(`kv_lease_duration`), which D's heartbeats extend.
-
-- While the request runs, each step's newly computed prompt blocks are written
-  to D once the step's event completes. The completion notification rides on
-  the WRITE of the last prompt block, submitted only after all earlier WRITEs
-  of the request succeed. Each full-attention group splits by its own block
-  size. State groups (Mamba/KDA, sliding window, and circular-buffer tail
-  caches) are complete only after the final prefill step, so their blocks ride
-  solely on the last WRITE, clipped and paired as in whole-request push.
-- When the request finishes, the existing whole-request path reports it once
-  its last chunk WRITE completes. If any chunk fails or the peer is
-  incompatible, the whole request is pushed on completion; if D has not
-  registered yet, the request waits as in whole-request push.
-- When the request is preempted or aborted, `handle_preemptions` drops its
-  queued chunk jobs and waits for in-flight WRITEs before blocks can be
-  reused. A preempted request pushes again from the first block once
-  recomputed unless its last chunk already handed off to D.
-
-D reads its blocks only after the completion notification, so the D-side
-scheduler and decode admission path remain unchanged.
-
 This document describes the threading, queues, and scheduling
 interactions specific to the push design. The pull-mode design is
 unchanged; the push connector reuses the same handshake, NIXL agent

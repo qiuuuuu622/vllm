@@ -273,6 +273,17 @@ def get_sm120_fp8_calibration_policy(
     return policy
 
 
+def _set_jit_cache_dir() -> None:
+    """Point DeepGEMM's JIT cache at the vLLM cache root unless the user set it.
+
+    DeepGEMM reads DG_JIT_CACHE_DIR when the module initializes, so this must
+    run before the first import, whichever caller triggers it; otherwise the
+    kernels are compiled into `$HOME/.dj` again on every start.
+    """
+    if not os.environ.get("DG_JIT_CACHE_DIR"):
+        os.environ["DG_JIT_CACHE_DIR"] = os.path.join(envs.VLLM_CACHE_ROOT, "deep_gemm")
+
+
 @functools.cache
 def _import_deep_gemm():
     """Import the deep_gemm module.
@@ -283,6 +294,7 @@ def _import_deep_gemm():
 
     Returns `None` when neither source is usable.
     """
+    _set_jit_cache_dir()
     # 1. Try the external (pip-installed) package first.
     try:
         module = importlib.import_module("deep_gemm")
@@ -380,13 +392,6 @@ def _lazy_init() -> None:
 
     if not has_deep_gemm():
         return
-
-    # Set up deep_gemm cache path
-    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
-    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
-        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
-            envs.VLLM_CACHE_ROOT, "deep_gemm"
-        )
 
     _dg = _import_deep_gemm()
     if _dg is None:

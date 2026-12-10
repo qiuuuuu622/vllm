@@ -92,9 +92,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 With GPU prefix caching, `kv_both` requests reuse local KV directly when it
 covers the reusable prompt prefix. A partial GPU hit queries the Store only for
-the suffix after it, including arrival-time prefetch. P/D legs whose Store
-prefix Decode reads directly (`mooncake_direct_decode_load`) verify the Store
-from token 0.
+the suffix after it, including arrival-time prefetch.
 
 ### Disaggregated Prefill-Decode (XpYd)
 

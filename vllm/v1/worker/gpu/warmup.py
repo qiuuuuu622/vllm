@@ -760,9 +760,13 @@ def _warmup_kernels(
     # a uniform decode batch.
     prompt_len = decode_query_len + 1
     prompt_token_ids = list(range(prompt_len))
+    is_cache_only_prefill = (
+        getattr(model_runner, "is_dsv41_cache_only_prefill", False) is True
+        or getattr(model_runner, "is_dsv41_encoder_only_prefill", False) is True
+    )
     # Upper bound on the decode steps built in `decode_steps` below.
     num_decode_steps = 1
-    if getattr(model_runner, "is_dsv41_encoder_only_prefill", False) is True:
+    if is_cache_only_prefill:
         num_decode_steps = 0
     elif not model_runner.is_pooling_model:
         num_decode_steps = 5 if num_spec_steps > 0 else 3
@@ -864,8 +868,8 @@ def _warmup_kernels(
     model_runner.kv_connector.set_disabled(True)
     worker_execute_model(prefill_output)
 
-    if getattr(model_runner, "is_dsv41_encoder_only_prefill", False) is True:
-        # Encoder-only prefill never runs sampling or decode steps; drain the
+    if is_cache_only_prefill:
+        # Cache-only prefill never runs sampling or decode steps; drain the
         # prefill step's execute_model_state without launching decode kernels.
         worker_sample_tokens(None)
     elif not model_runner.is_pooling_model:

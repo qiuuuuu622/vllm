@@ -1313,6 +1313,9 @@ def test_quantize_grouped_mxfp8_to_mma_bit_exact_f8_128x4_layout(tokens: int) ->
     from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
         quantize_grouped_mxfp8_to_mma,
     )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        mxfp8_quantize_reference,
+    )
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kMxfp8Dynamic,
     )
@@ -1347,16 +1350,10 @@ def test_quantize_grouped_mxfp8_to_mma_bit_exact_f8_128x4_layout(tokens: int) ->
     # Reference: transpose -> contiguous -> MXFP8 quant -> b12x F8_128x4 swizzle
     ref_flat = out_mng.transpose(1, 2).contiguous().view(tokens, total_k)
     sf_k = total_k // 32
-    val = ref_flat.float().view(tokens, sf_k, 32)
-    amax = val.abs().amax(dim=-1)
-    raw = torch.clamp(amax / 448.0, min=1e-30)
-    bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-    ref_codes = (
-        (val * (1.0 / bits.view(torch.float32))[:, :, None])
-        .view(tokens, total_k)
-        .to(torch.float8_e4m3fn)
+    ref_codes, ref_compact_u8 = mxfp8_quantize_reference(
+        ref_flat.float().view(tokens, sf_k, 32)
     )
-    ref_compact_u8 = (bits >> 23).to(torch.uint8)
+    ref_codes = ref_codes.view(tokens, total_k)
 
     padded_u8 = torch.full((1, m_tiles * 128, sf_k), 127, dtype=torch.uint8)
     padded_u8[0, :tokens, :] = ref_compact_u8

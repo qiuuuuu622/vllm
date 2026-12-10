@@ -15,7 +15,6 @@ from __future__ import annotations
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils.hadamard import normalized_fwht
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 
@@ -24,6 +23,41 @@ INDEX_HEAD_DIM = 128
 
 
 # Hadamard-128 rotation
+
+
+@triton.jit
+def _hadamard128_stage(x, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
+    x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
+    x3 = tl.trans(x3, 0, 2, 1)
+    a, b = tl.split(x3)
+    x3 = tl.join(a + b, a - b)
+    x3 = tl.trans(x3, 0, 2, 1)
+    return tl.reshape(x3, (128,))
+
+
+@triton.jit
+def _hadamard128(x):
+    x = _hadamard128_stage(x, 64, 1)
+    x = _hadamard128_stage(x, 32, 2)
+    x = _hadamard128_stage(x, 16, 4)
+    x = _hadamard128_stage(x, 8, 8)
+    x = _hadamard128_stage(x, 4, 16)
+    x = _hadamard128_stage(x, 2, 32)
+    x = _hadamard128_stage(x, 1, 64)
+    return x * 0.08838834764831845  # 1/sqrt(128)
+
+
+@triton.jit
+def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
+    # One FWHT butterfly stage on a flat tensor of N = GROUPS*2*STRIDE elems;
+    # same construction as _hadamard128_stage but with a parametric N so it can
+    # process BLOCK_R rows at once.
+    x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
+    x3 = tl.trans(x3, 0, 2, 1)
+    a, b = tl.split(x3)
+    x3 = tl.join(a + b, a - b)
+    x3 = tl.trans(x3, 0, 2, 1)
+    return tl.reshape(x3, (N,))
 
 
 @triton.jit
@@ -47,7 +81,19 @@ def _fwht_quant_kernel(
         q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0
     ).to(tl.float32)
 
-    x = normalized_fwht(x, BLOCK_R, 7)
+    # Flatten so each row's 128 lanes stay contiguous: every stage's
+    # (GROUPS, 2, STRIDE) tiling has 2*STRIDE dividing 128, so pairs never
+    # straddle a row boundary. GROUPS of each stage scales by BLOCK_R.
+    N: tl.constexpr = BLOCK_R * 128
+    x = tl.reshape(x, (N,))
+    x = _fwht_stage(x, N, BLOCK_R * 64, 1)
+    x = _fwht_stage(x, N, BLOCK_R * 32, 2)
+    x = _fwht_stage(x, N, BLOCK_R * 16, 4)
+    x = _fwht_stage(x, N, BLOCK_R * 8, 8)
+    x = _fwht_stage(x, N, BLOCK_R * 4, 16)
+    x = _fwht_stage(x, N, BLOCK_R * 2, 32)
+    x = _fwht_stage(x, N, BLOCK_R, 64)
+    x = x * 0.08838834764831845  # 1/sqrt(128), exact in fp32
 
     # Match the unfused path's bf16 materialization before quantizing.
     x = x.to(tl.bfloat16).to(tl.float32)
@@ -173,7 +219,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
     x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
 
     # Match the unfused pooled-K path's bf16 precision before quantization.
-    x = normalized_fwht(x, 1, 7).to(tl.bfloat16).to(tl.float32)
+    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
     # --- per-vector absmax fp8 quant ---
     fp8_max = 448.0
@@ -547,7 +593,7 @@ def _kpool_decode_update_batched_kernel(
                 acc += k * prob
 
             x = (acc / denom).to(tl.bfloat16).to(tl.float32)
-            x = normalized_fwht(x, 1, 7).to(tl.bfloat16).to(tl.float32)
+            x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
             fp8_max = 448.0
             fp8_max_inv = 1.0 / fp8_max

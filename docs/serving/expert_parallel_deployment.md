@@ -297,6 +297,8 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (DeepSeek-V4/V4.1 on CUDA, except with `moe_backend=deep_gemm_mega_moe`). See [Static expert placement](#static-expert-placement) | `null` |
+| `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
@@ -328,6 +330,35 @@ vllm serve <target-moe-model> \
   --eplb-config '{"num_redundant_experts":2,"draft_num_redundant_experts":2}' \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
 ```
+
+### Static expert placement
+
+Instead of rebalancing at runtime, experts can be placed once at startup from an
+offline placement plan: `initial_placement` names a `.npz` plan giving every EP
+rank `S` slots per MoE layer, replicating hot experts into extra slots (or
+permuting slots with `num_redundant_experts=0`) so each rank gets balanced load;
+`rebalance: false` keeps that placement for the whole run with zero runtime
+weight rearrangement, no EPLB transfer buffer, and no EPLB process group. The
+plan's extra slots, `EP size * S - number of experts`, set
+`num_redundant_experts` (an explicit value must match).
+
+DeepSeek-V4.1-Flash on 8 GPUs (EP8) ships `expert_plan_S49.npz` (`S = 49`,
+`8` redundant experts):
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 8 --enable-expert-parallel \
+    --enable-eplb \
+    --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
+```
+
+For other EP sizes (such as EP4, EP16, or EP24), pass an absolute path to a
+plan file (`"initial_placement": "/abs/path/my_plan.npz"`). A plan file is an
+`.npz` (no pickled objects) with `phys2log [L, EP size * S]`, the logical
+expert of every physical slot (slot `p` on EP rank `p // S`), `layer_ids [L]`,
+and `world_size`. Other arrays are ignored, and speculative draft models keep
+their default placement. With `rebalance: true`, the plan serves as the
+starting placement of dynamic EPLB.
 
 ### Expert Distribution Formula
 

@@ -29,7 +29,6 @@ from vllm.utils.deep_gemm import (
 from vllm.utils.torch_utils import (
     LayerNameType,
     _resolve_layer_name,
-    direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
@@ -279,7 +278,6 @@ def sparse_attn_indexer(
             dcp_world_size=dcp_world_size,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             dcp_direct_topk_max_rows=dcp_direct_topk_max_rows,
-            use_pcp=use_pcp,
         )
 
     return topk_indices_buffer
@@ -321,10 +319,6 @@ def sparse_attn_indexer_fake(
     return topk_indices_buffer
 
 
-direct_register_custom_op(
-    op_name="sparse_attn_indexer",
-    op_func=sparse_attn_indexer,
-    mutates_args=["topk_indices_buffer", "candidate_blocks"],
-    fake_impl=sparse_attn_indexer_fake,
-    dispatch_key=current_platform.dispatch_key,
-)
+# The upstream module registers `vllm::sparse_attn_indexer` with this
+# implementation; importing it last makes either module register the op.
+import vllm.model_executor.layers.sparse_attn_indexer  # noqa: E402, F401

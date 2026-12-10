@@ -8,18 +8,12 @@ import torch
 
 from vllm.config import (
     CUDAGraphMode,
-    get_current_vllm_config_or_none,
 )
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
 if TYPE_CHECKING:
     from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
-
-
-def _is_hisparse_enabled() -> bool:
-    cfg = get_current_vllm_config_or_none()
-    return cfg is not None and cfg.attention_config.hisparse_config is not None
 
 
 def dcp_shardq_context(

@@ -3,6 +3,7 @@
 import copy
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -37,9 +38,27 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
+from vllm.v1.worker.gpu.tail_window import tail_window_mask
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
+
+
+def _sliding_window_tail_rows(
+    query_start_loc_np: np.ndarray,
+    num_reqs: int,
+    window: int,
+) -> np.ndarray | None:
+    """Sorted token row indices belonging to each request's trailing `<= window`
+    rows, or `None` when every request already fits inside `window`."""
+    if num_reqs <= 0 or window <= 0:
+        return None
+    query_start_loc = query_start_loc_np[: num_reqs + 1]
+    if not (np.diff(query_start_loc) > window).any():
+        return None
+    return np.flatnonzero(
+        tail_window_mask(query_start_loc, int(query_start_loc[-1]), window)
+    )
 
 
 class DFlashSpeculator(DraftModelSpeculator):
@@ -182,6 +201,7 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
+        self._context_kv_sliding_window: int | None = None
 
     def _get_draft_block_steps(self, speculative_config) -> list[int]:
         """The mask-position counts the draft pass can run with."""
@@ -433,6 +453,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         ]
         assert self.draft_kv_cache_group_ids, "No draft attention groups found."
         self.draft_kv_cache_group_id = self.draft_kv_cache_group_ids[0]
+        draft_windows = [
+            params.sliding_window
+            for gid in self.draft_kv_cache_group_ids
+            if issubclass(
+                kv_cache_config.kv_cache_groups[gid].manager_cls, SlidingWindowManager
+            )
+            and isinstance(
+                params := kv_cache_config.kv_cache_groups[gid].manager_config.params,
+                SlidingWindowManager.Params,
+            )
+        ]
+        self._context_kv_sliding_window = (
+            max(draft_windows)
+            if len(draft_windows) == len(self.draft_kv_cache_group_ids)
+            and draft_windows
+            else None
+        )
 
         # Per-group context slot buffers for the precompute (one row per group).
         self._context_slot_mappings = make_slot_mappings(
@@ -579,6 +616,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
         dummy_run: bool,
+        input_batch: InputBatch | None = None,
     ) -> None:
         """Store the drafter's context K/V of the target's tokens. A drafter that
         only stores its context K/V and has `store_context_kv` projects it from
@@ -588,11 +626,39 @@ class DFlashSpeculator(DraftModelSpeculator):
             and aux_hidden_states
             and hasattr(self.model, "store_context_kv")
         ):
-            self.model.store_context_kv(
-                torch.cat([h[:num_tokens] for h in aux_hidden_states], dim=-1),
-                self.context_positions[:num_tokens],
-                self._context_slots(0, num_tokens, dummy_run),
+            positions = self.context_positions[:num_tokens]
+            slots = self._context_slots(0, num_tokens, dummy_run)
+            tail_rows_np = (
+                _sliding_window_tail_rows(
+                    input_batch.query_start_loc_np,
+                    input_batch.num_reqs,
+                    self._context_kv_sliding_window,
+                )
+                if not dummy_run
+                and input_batch is not None
+                and self._context_kv_sliding_window is not None
+                else None
             )
+            if tail_rows_np is not None:
+                row_idx = torch.from_numpy(tail_rows_np).to(
+                    device=aux_hidden_states[0].device, non_blocking=True
+                )
+                aux_cat = torch.cat(
+                    [h.index_select(0, row_idx) for h in aux_hidden_states], dim=-1
+                )
+                positions = positions.index_select(0, row_idx)
+                if isinstance(slots, list):
+                    slots = [
+                        None if s is None else s.index_select(0, row_idx)
+                        for s in slots
+                    ]
+                elif slots is not None:
+                    slots = slots.index_select(0, row_idx)
+            else:
+                aux_cat = torch.cat(
+                    [h[:num_tokens] for h in aux_hidden_states], dim=-1
+                )
+            self.model.store_context_kv(aux_cat, positions, slots)
             return
         self._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
         self._precompute_context_kv(0, num_tokens, dummy_run)
@@ -779,7 +845,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
             self._store_context_kv(
-                num_target_tokens, last_hidden_states, aux_hidden_states, dummy_run
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                dummy_run,
+                input_batch=input_batch,
             )
             return self.draft_tokens[:num_reqs]
 
