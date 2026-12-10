@@ -20,6 +20,9 @@ from vllm.models.common.ops.fp8_token_quant import (
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.mla_projection import (
+        MLAProjectionFactory,
+    )
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
@@ -86,6 +89,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         allow_short_prefill_indexer_scoring_skip: bool = False,
         fuse_qkv_rmsnorm: bool = False,
         shardq_eligible: bool = False,
+        *,
+        projection_factory: "MLAProjectionFactory | None" = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -146,6 +151,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             index_group_builder=mla_modules.index_group_builder,
             non_causal_multi_token_decode=non_causal_multi_token_decode,
             shardq_eligible=shardq_eligible,
+            projection_factory=projection_factory,
         )
         indexer_op = getattr(self.indexer, "indexer_op", None)
         if indexer_op is not None and hasattr(

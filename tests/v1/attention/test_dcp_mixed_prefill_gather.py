@@ -15,6 +15,8 @@ import torch
 import vllm.model_executor.layers.attention.mla_attention as mla_attn_mod
 import vllm.model_executor.layers.attention.sparse_mla_attention as sparse_mla
 import vllm.v1.attention.ops.dcp as dcp_ops
+from vllm.model_executor.layers.attention import mla_dcp
+from vllm.model_executor.layers.attention.mla_projection import MLAProjection
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     DCPGatherWorkspace,
     DCPPrefillGather,
@@ -310,7 +312,7 @@ def test_mla_attention_forward_dcp_mixed_prefill_gather_split(
     use_fused_v_up_proj: bool,
     with_gate: bool,
 ) -> None:
-    """Verify `_forward_dcp_mixed_prefill_gather` routes ONLY decode tokens
+    """Verify the mixed DCP prefill-gather route sends ONLY decode tokens
     through `query_gather` + `forward_mqa` + `combine`/`v_up_proj_combine` and
     routes prefill tokens through `forward_mqa_dcp_gathered` + `_v_up_proj`."""
     n_dec, n_prefill = 3, 5
@@ -376,6 +378,9 @@ def test_mla_attention_forward_dcp_mixed_prefill_gather_split(
         return False
 
     class _FakeImpl:
+        dcp_world_size = dcp_world
+        is_sparse = True
+
         def forward_mqa(self, dec_q, _kv, _meta, _layer):
             calls["forward_mqa_shape"] = tuple(dec_q.shape)
             out = torch.full((dec_q.shape[0], dec_q.shape[1], head_dim), 3.0)
@@ -388,6 +393,10 @@ def test_mla_attention_forward_dcp_mixed_prefill_gather_split(
 
     attn._prepare_mqa_query = _fake_prepare  # type: ignore[method-assign]
     attn._v_up_proj = _fake_v_up_proj  # type: ignore[method-assign]
+    attn.projection = MLAProjection()
+    attn.use_pcp = False
+    attn.kv_b_proj = SimpleNamespace()  # type: ignore[assignment]
+    attn.W_UV_dcp = torch.empty(0) if use_fused_v_up_proj else None
     attn.impl = _FakeImpl()  # type: ignore[assignment]
     attn.dcp_manager = SimpleNamespace(  # type: ignore[assignment]
         query_gather=_fake_query_gather,
@@ -412,19 +421,21 @@ def test_mla_attention_forward_dcp_mixed_prefill_gather_split(
         num_decodes=2,
         seq_lens=torch.tensor([100, 200, 500], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 1, 3, 8], dtype=torch.int32),
+        dcp_prefill_gather=dcp_gather,
     )
 
-    attn._forward_dcp_mixed_prefill_gather(
+    assert mla_dcp.forward_mqa_route(
+        attn,
         q,
         torch.empty(0),
         meta,  # type: ignore[arg-type]
-        dcp_gather,
         output,
         output_gate,
-        num_mqa_tokens=n_total,
-        has_mla_lora=False,
-        w_uv_dcp=object() if use_fused_v_up_proj else None,
-        use_fused_v_up_proj=use_fused_v_up_proj,
+        n_total,
+        use_mha=False,
+        shardq=None,
+        mqa_q_prepared=None,
+        q_dcp_replicated=None,
     )
 
     assert calls["prepare_shape"] == (n_total, local_heads, head_dim)

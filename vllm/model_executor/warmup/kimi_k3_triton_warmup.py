@@ -339,7 +339,6 @@ def _warm_rocm_sparse_mla_triton(worker: Worker) -> None:
             isinstance(w_uv, torch.Tensor)
             and w_uv.is_cuda
             and w_uv.dtype == torch.bfloat16
-            and getattr(layer, "W_UV_mxfp8", None) is None
         ):
             from vllm.v1.attention.ops.rocm_mla_bmm import warm_rocm_mla_wuv_bmm
 

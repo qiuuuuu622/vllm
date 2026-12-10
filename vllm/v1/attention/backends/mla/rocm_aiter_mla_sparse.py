@@ -3,7 +3,8 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import numpy as np
 import torch
@@ -1374,11 +1375,25 @@ def reference_mla_sparse_prefill(
     return (result, lse)
 
 
+class DsaMultiStreamState(Protocol):
+    """A DSA layer's aux-stream indexer state (Kimi-K3.1 multi-stream DSA)."""
+
+    @property
+    def pending(self) -> object:
+        """Merged DCP top-k slots the aux stream has not handed over yet."""
+
+    def take_pending(self, rows: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The merged CSR (slots, indptr) of `rows` decode rows."""
+
+
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
     use_hisparse = False
+    # Kimi-K3.1 DSA decode inputs, see `bind_dsa_decode`.
+    dsa_ms_state: DsaMultiStreamState | None = None
+    akr: ModuleType | None = None
 
     def __init__(
         self,
@@ -1904,12 +1919,21 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             dev = self.dcp_scores.device
             get_dcp_scores_overlap_state(dev, torch.cuda.current_stream(dev))
 
+    def bind_dsa_decode(
+        self, ms_state: DsaMultiStreamState | None, akr: ModuleType
+    ) -> None:
+        """Kimi-K3.1 DSA decode: `ms_state` hands over the DCP top-k slots its
+        aux stream already merged; `akr` (`kimi_k3.amd.akr_dsa`) supplies the
+        amd_kernels score gather-merge and sparse MLA decode."""
+        self.dsa_ms_state = ms_state
+        self.akr = akr
+
     def can_overlap_dcp_scores(
         self,
         attn_metadata: ROCMAiterMLASparseMetadata,
         num_actual_toks: int,
     ) -> bool:
-        ms_state = getattr(self, "_dsa_ms_state", None)
+        ms_state = self.dsa_ms_state
         if ms_state is not None and ms_state.pending is not None:
             return False
         if (
@@ -2206,7 +2230,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 )
                 # VLLM_ROCM_DSA_MULTISTREAM: the aux stream already gathered and
                 # merged the scores; wait for it and take its CSR slots.
-                ms_state = getattr(self, "_dsa_ms_state", None)
+                ms_state = self.dsa_ms_state
                 ms_merged = (
                     ms_state.take_pending(num_actual_toks)
                     if ms_state is not None
@@ -2218,11 +2242,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     packed, indptr = ms_merged
                     compact = True
                 elif score_only:
-                    akr_dsa = (
-                        getattr(self, "_akr_dsa", None)
-                        if not attn_metadata.num_prefills
-                        else None
-                    )
+                    akr_dsa = self.akr if not attn_metadata.num_prefills else None
                     akr_merged = None
                     if akr_dsa is not None and dcp_scores_buf is not None:
                         token_pages = getattr(attn_metadata, "_dcp_token_pages", None)
@@ -2282,7 +2302,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     )
                     compact = True
                     indptr, packed = _compact_dcp_indices(indices)
-            akr_dsa = getattr(self, "_akr_dsa", None)
+            akr_dsa = self.akr
             if akr_dsa is not None and not attn_metadata.num_prefills:
                 # Kimi-K3.1 amd_kernels: the DCP decode kernel (bf16 out, natural-log
                 # lse)

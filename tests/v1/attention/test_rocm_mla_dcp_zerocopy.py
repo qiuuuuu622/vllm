@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.attention import mla_attention as mla_mod
+from vllm.model_executor.layers.attention.mla_projection import rocm as rocm_mod
 from vllm.platforms import current_platform
 
 # ---------------------------------------------------------------------------
@@ -40,9 +41,8 @@ def _make_mla_for_prep(
     attn.is_amx_bmm_enabled = False
     attn.W_UK_T = torch.nn.Parameter(w_uk_t, requires_grad=False)
     attn.W_UK_T_dcp_qrep = None
-    attn.W_UK_T_mxfp8 = None
-    attn.W_UK_T_dcp_qrep_mxfp8 = None
     attn.W_UK_T_cat = None
+    attn.projection = rocm_mod.RocmBf16Projection()
     attn._apply_lora_projection = lambda *_a, **_k: None  # type: ignore[method-assign]
     attn.impl = SimpleNamespace(  # type: ignore[assignment]
         dcp_world_size=dcp_world_size,
@@ -53,7 +53,7 @@ def _make_mla_for_prep(
         query_gather=lambda q: q,
     )
     if build_cat:
-        attn._maybe_build_w_uk_t_cat(w_uk_t)
+        rocm_mod._refill_w_uk_t_cat(attn, w_uk_t)
     return attn
 
 
@@ -79,14 +79,14 @@ def test_2b_build_and_refill_w_uk_t_cat(monkeypatch: pytest.MonkeyPatch) -> None
     # Weight reload must preserve tensor data_ptr in place for CUDA graphs.
     orig_ptr = attn.W_UK_T_cat.data_ptr()
     w_uk_t2 = torch.randn(512, 12, 128, dtype=torch.bfloat16).permute(1, 2, 0)
-    attn._maybe_build_w_uk_t_cat(w_uk_t2)
+    rocm_mod._refill_w_uk_t_cat(attn, w_uk_t2)
     assert attn.W_UK_T_cat is not None
     assert attn.W_UK_T_cat.data_ptr() == orig_ptr
     assert torch.equal(attn.W_UK_T_cat[:, :128, :512], w_uk_t2)
 
     # Non-ROCm disables W_UK_T_cat.
     monkeypatch.setattr(mla_mod.current_platform, "is_rocm", lambda: False)
-    attn._maybe_build_w_uk_t_cat(w_uk_t2)
+    rocm_mod._refill_w_uk_t_cat(attn, w_uk_t2)
     assert attn.W_UK_T_cat is None
 
 
@@ -117,13 +117,13 @@ def test_2b_prepare_mqa_query_gpu_bit_exact_and_threshold(
 
     # Above B=2048, dispatch must fall back to W_UK_T (512-wide) + copy_.
     seen_weight_shapes: list[tuple[int, ...]] = []
-    real_bmm = mla_mod.mla_bmm
+    real_bmm = rocm_mod.mla_bmm
 
     def spy_bmm(a, w, out=None):
         seen_weight_shapes.append(tuple(w.shape))
         return real_bmm(a, w, out=out)
 
-    monkeypatch.setattr(mla_mod, "mla_bmm", spy_bmm)
+    monkeypatch.setattr(rocm_mod, "mla_bmm", spy_bmm)
     q_small = torch.randn(128, 12, 192, device=device, dtype=torch.bfloat16)
     attn_cat._prepare_mqa_query(q_small, qrep_decode=False, gather_dcp_query=False)
     assert seen_weight_shapes == [(12, 192, 576)]

@@ -27,11 +27,6 @@ from vllm.model_executor.kernels.linear.mxfp8.b12x import (
 from vllm.model_executor.kernels.linear.mxfp8.emulation import (
     EmulationMxfp8LinearKernel,
 )
-from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-    B12xMxfp8BmmWeight,
-    pack_and_store_mla_mxfp8_weight,
-    restore_mla_mxfp8_weight,
-)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.humming import (
@@ -1121,81 +1116,6 @@ def test_nvfp4_moe_declares_pre_processed_support_per_backend(
         else:
             with pytest.raises(UnsupportedQuantForIPCError):
                 check_ipc_quant_support(layer)
-
-
-def test_b12x_mla_bmm_weight_zero_copy_export_and_restore(monkeypatch) -> None:
-    import vllm.model_executor.layers.attention.b12x_mla_bmm as mla_bmm_mod
-
-    quant_calls = 0
-
-    def fake_quantize(weight_bf16: torch.Tensor, *, b_major: str):
-        nonlocal quant_calls
-        quant_calls += 1
-        h, k, n = weight_bf16.shape
-        return (
-            torch.ones((h, k, n), dtype=torch.float8_e4m3fn),
-            torch.full((h, k, n // 32), 127, dtype=torch.uint8),
-        )
-
-    def fake_prepare_bmm(*, batch, in_features, out_features, b_major, device):
-        return types.SimpleNamespace(
-            batch=batch,
-            in_features=in_features,
-            out_features=out_features,
-            b_major=b_major,
-        )
-
-    monkeypatch.setattr(
-        mla_bmm_mod,
-        "get_b12x_gemm",
-        lambda: types.SimpleNamespace(
-            quantize_bmm_mxfp8_weight=fake_quantize,
-            prepare_bmm=fake_prepare_bmm,
-        ),
-    )
-    monkeypatch.setattr(mla_bmm_mod, "_normalize_device", lambda d: (d, 0))
-    mla_bmm_mod._BMM_PREPARED_CACHE.clear()
-
-    producer = nn.Module()
-    pack_and_store_mla_mxfp8_weight(
-        producer,
-        local_attr="W_UK_T_mxfp8",
-        dcp_attr="W_UK_T_dcp_qrep_mxfp8",
-        weight_bf16=torch.randn((4, 64, 128), dtype=torch.bfloat16),
-        b_major="n",
-        dcp_group=None,
-    )
-    assert quant_calls == 1
-    assert "_W_UK_T_mxfp8_values" in producer._buffers
-    assert "_W_UK_T_mxfp8_scales" in producer._buffers
-
-    consumer = nn.Module()
-    rebuilt = _roundtrip_via_manifest(producer, consumer)
-    assert (
-        restore_mla_mxfp8_weight(
-            consumer,
-            local_attr="W_UK_T_mxfp8",
-            dcp_attr="W_UK_T_dcp_qrep_mxfp8",
-            batch=4,
-            in_features=64,
-            out_features=128,
-            b_major="n",
-            dcp_group=None,
-        )
-        is True
-    )
-    assert quant_calls == 1  # No re-quantization on consumer.
-    assert isinstance(consumer.W_UK_T_mxfp8, B12xMxfp8BmmWeight)
-    assert (
-        consumer.W_UK_T_mxfp8.values.data_ptr()
-        == rebuilt["_W_UK_T_mxfp8_values"].data_ptr()
-    )
-    assert (
-        consumer.W_UK_T_mxfp8.scales.data_ptr()
-        == rebuilt["_W_UK_T_mxfp8_scales"].data_ptr()
-    )
-    assert consumer.W_UK_T_mxfp8.shape == (4, 64, 128)
-    assert consumer.W_UK_T_dcp_qrep_mxfp8 is None
 
 
 def test_deepseek_v41_runtime_state_materialization_and_hooks(monkeypatch) -> None:

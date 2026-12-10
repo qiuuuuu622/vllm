@@ -44,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import DcpTopkAggregator
 from vllm.model_executor.utils import refill_derived
+from vllm.models.kimi_k3.amd.akr_projection import akr_projection_factory
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
@@ -1162,9 +1163,12 @@ class _KimiK3DSAMLAWrapper(MultiHeadLatentAttentionWrapper):
     _merged_input_weight: torch.Tensor | None = None
     _merged_input_splits: tuple[int, ...] = ()
     _merged_input_unpadded_rows: int = 0
+    akr_w: akr_dsa.LayerWeights | None = None
 
     def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            *args, projection_factory=akr_projection_factory(self, None), **kwargs
+        )
         self._merged_input_weight = None
         self._merged_input_splits = ()
         self._merged_input_unpadded_rows = 0
@@ -1408,7 +1412,7 @@ class _MSState:
         self.reset_akr()
 
     def reset_akr(self) -> None:
-        """amd_kernels hand-offs of one layer pass (see ``akr_dsa``)."""
+        """amd_kernels hand-offs of one layer pass (see `akr_dsa`)."""
         self.akr_pro = False
         self.akr_qg = False
         self.ev_q_done = False
@@ -1806,12 +1810,15 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
     g_proj: Any
 
     def __init__(self, *args, ms_comm=None, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        ms_state = _MSState()
+        super().__init__(
+            *args, projection_factory=akr_projection_factory(self, ms_state), **kwargs
+        )
         assert self.q_lora_rank is not None and self.g_proj is not None
         assert self.rotary_emb is None and not self.dcp_q_replicate
         assert not self.skip_topk
         self.ms_comm = ms_comm
-        self.ms_state = _MSState()
+        self.ms_state = ms_state
         self._aux_stream: torch.cuda.Stream | None = None
         name = self.mla_attn.layer_name
         _MS_LAYERS[name] = self
@@ -1819,8 +1826,6 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         self.akr_w: akr_dsa.LayerWeights | None = None
         self.akr_pro = akr_dsa.prologue_static_ok(self)
         self.akr_qg = akr_dsa.qgather_static_ok(self)
-        mla_any: Any = self.mla_attn
-        mla_any._akr_ms_state = self.ms_state
 
     @property
     def aux_stream(self) -> torch.cuda.Stream:
@@ -1879,18 +1884,6 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         if skip_o_proj:
             return attn_out
         return self.o_proj(attn_out)[0]
-
-
-def _akr_post_load(w: MultiHeadLatentAttentionWrapper) -> None:
-    """amd_kernels weights of one DSA layer and the compile-only warm-up."""
-    if not any(akr_dsa.on(name) for name in akr_dsa.SWITCHES):
-        return
-    w_any: Any = w
-    lw = akr_dsa.build_weights(w)
-    w_any.akr_w = lw
-    if lw.w_uv_t is not None:
-        w_any.mla_attn.akr_w_uv_t = lw.w_uv_t
-    akr_dsa.warm_up(w, lw)
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -2129,11 +2122,6 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             **wrapper_kwargs,
         )
-        mla_inner: Any = self.mla_attn.mla_attn
-        if isinstance(self.mla_attn, KimiK3DSAMultiStreamMLAWrapper):
-            mla_inner.impl._dsa_ms_state = self.mla_attn.ms_state
-        mla_inner.impl._akr_dsa = akr_dsa
-        mla_inner._akr_post_load = functools.partial(_akr_post_load, self.mla_attn)
         self.dsa_indexer._mla_layer_name = self.mla_attn.mla_attn.layer_name
 
     def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:

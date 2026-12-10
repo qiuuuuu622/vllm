@@ -365,7 +365,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         skip_topk=False,
         use_pcp=False,
         _dense_mha_metadata_layer_name="" if batch_kind == "disabled" else MLA_LAYER,
-        _use_sparse_mha=MLAAttention._use_sparse_mha,
+        _use_sparse_mha=MLAAttention.__new__(MLAAttention)._use_sparse_mha,
         indexer_rope_emb=SimpleNamespace(cos_sin_cache=None),
         rotary_emb=SimpleNamespace(cos_sin_cache=None),
         q_a_layernorm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
