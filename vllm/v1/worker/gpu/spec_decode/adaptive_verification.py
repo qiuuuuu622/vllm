@@ -11,7 +11,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -216,6 +216,40 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+CostCurve = list[tuple[int, float]]
+
+
+def merge_rank_cost_curves(curves: Iterable[CostCurve]) -> tuple[CostCurve, float]:
+    """Merge one cost curve measured on several DP ranks.
+
+    Under DP the ranks run every step together (EP all-to-all and DP padding),
+    so a step costs what it costs on its slowest rank: each point takes the
+    largest cost any rank measured. Returns the merged curve and the largest
+    relative spread between ranks at any point, for the startup log.
+    """
+    points: defaultdict[int, list[float]] = defaultdict(list)
+    for curve in curves:
+        for key, cost in curve:
+            points[key].append(cost)
+    merged = [(key, max(costs)) for key, costs in sorted(points.items())]
+    spread = max(
+        (
+            (max(costs) - min(costs)) / min(costs)
+            for costs in points.values()
+            if min(costs) > 0
+        ),
+        default=0.0,
+    )
+    return merged, spread
+
+
+def _initialized_dp_group() -> GroupCoordinator | None:
+    try:
+        return get_dp_group()
+    except AssertionError:
+        return None
+
+
 class AdmittedDraftCounts:
     """Per-request admitted draft counts, in flight to the host."""
 
@@ -379,7 +413,38 @@ class AdaptiveVerificationManager:
             for s in samples
             if s.uniform_token_count == query_len
         )
-        self.set_cost_curves(draft_curve, verify_curve, uniform_curve)
+        curves = (draft_curve, verify_curve, uniform_curve)
+        # Each DP rank profiles its own steps, but under DP the step cost is set
+        # by the synchronized global step, and ranks that price budgets with
+        # different tables trim differently from start to start. Every DP rank
+        # uses the same table: per point, the slowest rank's median.
+        dp_group = _initialized_dp_group()
+        num_ranks, spread = 1, 0.0
+        if dp_group is not None and dp_group.world_size > 1:
+            num_ranks = dp_group.world_size
+            per_rank: list = [None] * num_ranks
+            torch.distributed.all_gather_object(
+                per_rank, curves, group=dp_group.cpu_group
+            )
+            merged = [merge_rank_cost_curves(c) for c in zip(*per_rank)]
+            curves = tuple(curve for curve, _ in merged)
+            spread = max(s for _, s in merged)
+        if (dp_group is None or dp_group.rank_in_group == 0) and (
+            get_tp_group().rank_in_group == 0
+        ):
+            logger.info(
+                "DSpark adaptive verification cost curves (ms; per point the "
+                "largest of %d DP rank(s)' %d-replay medians, rank spread up to "
+                "%.1f%%): draft by requests %s, verify by tokens %s, uniform "
+                "decode by requests %s",
+                num_ranks,
+                _PROFILE_REPLAYS,
+                100 * spread,
+                [(k, round(v, 3)) for k, v in curves[0]],
+                [(k, round(v, 3)) for k, v in curves[1]],
+                [(k, round(v, 3)) for k, v in curves[2]],
+            )
+        self.set_cost_curves(*curves)
 
     def set_cost_curves(
         self,
