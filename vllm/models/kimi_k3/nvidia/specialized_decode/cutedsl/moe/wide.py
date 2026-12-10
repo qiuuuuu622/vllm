@@ -476,9 +476,9 @@ class WideMoE:
         """[b, 7168] BF16 MoE output of the hidden rows `x` (all-reduced)."""
         state, b, module = self.state, x.shape[0], self.module
         plan = self.plans[b]
-        padding = get_moe_padding_mask(b)
+        mask = get_moe_padding_mask(b)
         # Reinterpret the runner's persistent bool storage without a graph copy.
-        padding = to_cute(padding.view(torch.uint8)) if padding is not None else None
+        padding = to_cute(mask.view(torch.uint8)) if mask is not None else None
         padded = padding is not None
         main = torch.cuda.current_stream(state.device)
         fork, down_done, shared_done, late = state.events
