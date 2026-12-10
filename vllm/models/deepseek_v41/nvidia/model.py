@@ -108,6 +108,7 @@ from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4MixtureOfExperts,
     MegaGateRoutingMetadata,
     _use_mega_gate,
+    build_deepseek_v4_expert_mapping_lookup,
     make_deepseek_v4_expert_params_mapping,
     prepare_mega_gate_routing_metadata,
 )
@@ -1260,7 +1261,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 getattr(packed_b, "in_features", None) == total_k
                 and getattr(packed_b, "padded_in_features", None) == total_k
             ):
-                setattr(wo_b, "prequantized_input", True)
+                wo_b.prequantized_input = True
 
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
@@ -3631,8 +3632,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        # Pre-compute expert mapping ONCE.
-        expert_mapping = self.get_expert_mapping()
+        # Pre-compute expert mapping lookup ONCE (supports per-layer initial_placement).
+        expert_lookup = build_deepseek_v4_expert_mapping_lookup(
+            self,
+            self.layers,
+            self.start_layer,
+            self.end_layer,
+            self.config.n_routed_experts,
+        )
 
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
         # block count so the standard loaders below slice it evenly (trailing
@@ -3696,31 +3703,32 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
                     name_mapped = None
-                    for mapping in expert_mapping:
-                        param_name, weight_name, expert_id, expert_shard_id = mapping
+                    for (
+                        param_name,
+                        weight_name,
+                        expert_id,
+                        expert_shard_id,
+                    ) in expert_lookup(name):
                         if weight_name not in name:
                             continue
-                        name_mapped = name.replace(weight_name, param_name)
-                        if is_pp_missing_parameter(name_mapped, self):
+                        candidate_name = name.replace(weight_name, param_name)
+                        if is_pp_missing_parameter(candidate_name, self):
                             continue
-                        param = params_dict[name_mapped]
-                        # We should ask the weight loader to return success or not
-                        # here since otherwise we may skip experts with other
-                        # available replicas.
+                        name_mapped = candidate_name
+                        param = params_dict[candidate_name]
+                        # Load into every local replica slot assigned to this
+                        # logical expert (e.g. under a custom initial_placement).
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
-                        success = weight_loader(
+                        weight_loader(
                             param,
                             loaded_weight,
-                            name_mapped,
+                            candidate_name,
                             shard_id=expert_shard_id,
                             expert_id=expert_id,
                             return_success=True,
                         )
-                        if success:
-                            name = name_mapped
-                            break
                     if name_mapped is not None:
                         loaded_params.add(name_mapped)
                     continue

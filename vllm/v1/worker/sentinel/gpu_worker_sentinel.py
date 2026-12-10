@@ -121,7 +121,7 @@ class WorkerSentinel:
         groups = [get_dp_group(), get_tp_group(), get_pp_group()]
         if parallel_config.enable_expert_parallel:
             groups.append(get_ep_group())
-        if parallel_config.enable_eplb:
+        if parallel_config.enable_eplb and parallel_config.eplb_config.rebalance:
             groups.append(get_eplb_group())
         for group in groups:
             if group.world_size > 1:
@@ -167,6 +167,7 @@ class WorkerSentinel:
 
             if (
                 self.worker.parallel_config.enable_eplb
+                and self.worker.parallel_config.eplb_config.rebalance
                 and not self.worker.model_runner.eep_eplb_suppressed
             ):
                 self._reinit_eplb_groups(store, round_key)
@@ -242,7 +243,7 @@ class WorkerSentinel:
         assert eplb_state is not None
         eplb_group = get_eplb_group()
         for ms in eplb_state.model_states.values():
-            if hasattr(ms.communicator, "_cpu_group"):
+            if ms.communicator is not None and hasattr(ms.communicator, "_cpu_group"):
                 ms.communicator._cpu_group = eplb_group.cpu_group
 
     def _eplb_model_state(self):

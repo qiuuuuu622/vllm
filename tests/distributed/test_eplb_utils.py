@@ -18,6 +18,7 @@ from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
+    EplbLayerState,
     EplbModelState,
     EplbState,
 )
@@ -1111,3 +1112,352 @@ def _warmup_lockstep_worker(rank: int, world_size: int, port: int):
 def test_warmup_active_steps_synchronized_across_ranks():
     """Active-step warmup stays in lockstep when ranks see different dummy patterns."""
     mp.spawn(_warmup_lockstep_worker, args=(2, get_open_port()), nprocs=2, join=True)
+
+
+class _PlannedEplbTestModel(_EplbTestModel):
+    """Two MoE layers whose weights were loaded in a per-layer placement."""
+
+    def __init__(self, initial: torch.Tensor | None, *, num_redundant: int = 2):
+        super().__init__(num_experts=4, num_redundant=num_redundant)
+        self.num_moe_layers = 2
+        self.expert_weights = [
+            [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
+        ]
+        self.moe_layers = [
+            SimpleNamespace(eplb_state=EplbLayerState()) for _ in range(2)
+        ]
+        self._initial = initial
+
+    def initial_physical_to_logical_map(self) -> torch.Tensor | None:
+        return self._initial
+
+
+def _add_planned_model(
+    monkeypatch,
+    initial: torch.Tensor | None,
+    rebalance: bool = True,
+    initial_placement: str | None = None,
+    *,
+    num_redundant: int = 2,
+    require_initial_placement: bool = True,
+) -> tuple[EplbState, EplbModelState]:
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=4,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+            rebalance=rebalance,
+            initial_placement=initial_placement,
+        ),
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    created: list[int] = []
+
+    def create(*args, **kwargs):
+        created.append(1)
+        return SimpleNamespace(owned_expert_buffer=None)
+
+    monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    state = EplbState(parallel_config, torch.device("cpu"))
+    model_config = _EplbTestModelConfig("planned")
+    state.add_model(
+        _PlannedEplbTestModel(initial, num_redundant=num_redundant),
+        model_config,
+        require_initial_placement=require_initial_placement,
+    )
+    model_state = state.model_states[hash_config_cached(model_config)]
+    assert (model_state.communicator is not None) == rebalance == bool(created)
+    return state, model_state
+
+
+def test_add_model_uses_model_initial_placement(monkeypatch):
+    # 6 slots over 2 ranks; layer 0 replicates expert 3, layer 1 expert 0 twice.
+    initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
+    _, model_state = _add_planned_model(monkeypatch, initial)
+
+    assert torch.equal(model_state.physical_to_logical_map, initial)
+    assert torch.equal(
+        model_state.logical_replica_count, torch.tensor([[1, 2, 1, 2], [3, 1, 1, 1]])
+    )
+    # [layers, logical, num_redundant + 1] with -1 past each expert's replicas
+    assert model_state.logical_to_physical_map.shape == (2, 4, 3)
+    assert model_state.logical_to_physical_map[0, 3].tolist() == [0, 4, -1]
+    assert model_state.logical_to_physical_map[1, 0].tolist() == [0, 2, 5]
+
+
+def test_add_model_supports_zero_redundant_static_permutation(monkeypatch):
+    """Pure permutation (0 redundant experts) works in static mode."""
+    initial = torch.tensor([[3, 1, 2, 0], [2, 0, 3, 1]])
+    state, model_state = _add_planned_model(
+        monkeypatch, initial, rebalance=False, num_redundant=0
+    )
+
+    assert torch.equal(model_state.physical_to_logical_map, initial)
+    assert model_state.logical_to_physical_map.shape == (2, 4, 1)
+    assert model_state.logical_to_physical_map[:, :, 0].tolist() == [
+        [3, 1, 2, 0],
+        [1, 3, 0, 2],
+    ]
+    assert model_state.communicator is None
+    assert state._initial_rearrangement_step_interval is None
+
+
+def test_add_model_without_initial_placement_keeps_default(monkeypatch):
+    _, model_state = _add_planned_model(monkeypatch, None)
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3, 0, 1]] * 2
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        torch.tensor([[0, 1, 2, 3, 0, 1]]),  # one layer short
+        torch.tensor([[0, 1, 2, 2, 0, 1], [0, 1, 2, 3, 0, 1]]),  # expert 3 missing
+        torch.tensor([[0, 1, 2, 4, 0, 1], [0, 1, 2, 3, 0, 1]]),  # expert 4 unknown
+    ],
+)
+def test_add_model_rejects_a_bad_initial_placement(monkeypatch, initial):
+    with pytest.raises(ValueError, match="initial_physical_to_logical_map"):
+        _add_planned_model(monkeypatch, initial)
+
+
+def test_initial_placement_needs_a_model_that_loads_it(monkeypatch):
+    """A model that does not load its weights in the given placement would
+    compute with the wrong experts."""
+    with pytest.raises(ValueError, match="does not load its experts"):
+        _add_planned_model(monkeypatch, None, initial_placement="plan.npz")
+
+
+def test_draft_model_registers_without_target_initial_placement(monkeypatch):
+    """A draft model registered with require_initial_placement=False keeps
+    default placement even when the target config sets initial_placement."""
+    _, model_state = _add_planned_model(
+        monkeypatch,
+        None,
+        rebalance=False,
+        initial_placement="plan.npz",
+        require_initial_placement=False,
+    )
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3, 0, 1]] * 2
+
+
+def test_initial_placement_needs_eplb():
+    with pytest.raises(ValueError, match="EPLB is not enabled"):
+        ParallelConfig(eplb_config=EPLBConfig(initial_placement="plan.npz"))
+
+
+def test_static_placement_never_records_or_moves(monkeypatch):
+    """rebalance=False: no communicator or transfer buffer, no load recorded,
+    no rearrangement however many steps run."""
+    initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
+    state, model_state = _add_planned_model(monkeypatch, initial, rebalance=False)
+    assert model_state.expert_buffer == []
+    assert not state.is_async
+    assert state._initial_rearrangement_step_interval is None
+    # only rearrangement reads the load window: one step is kept
+    assert model_state.expert_load_window.shape[0] == 1
+    rearranged = []
+    monkeypatch.setattr(state, "rearrange", lambda **kw: rearranged.append(kw))
+    state.step(is_profile=True)
+    for _ in range(3 * state.expert_rearrangement_step_interval):
+        state.step()
+    assert rearranged == []
+    assert state.should_record_tensor is not None
+    assert not bool(state.should_record_tensor)
+    assert torch.equal(model_state.physical_to_logical_map, initial)
+
+
+def test_initial_placement_file_rows(tmp_path):
+    from vllm.distributed.eplb import initial_placement
+
+    path = str(tmp_path / "plan.npz")
+    p2l = np.array([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
+    np.savez(path, phys2log=p2l, layer_ids=np.array([5, 7]), world_size=2)
+    no_world = str(tmp_path / "no_world.npz")
+    np.savez(no_world, phys2log=p2l, layer_ids=np.array([5, 7]))
+    with pytest.raises(ValueError, match="no 'world_size'"):
+        initial_placement.load(no_world)
+    plan = initial_placement.load(path)
+    assert plan.row(7, 4, 6, 2).tolist() == [0, 2, 0, 1, 3, 0]
+    assert plan.num_redundant_experts(4, 2) == 2
+    with pytest.raises(ValueError, match="EP size 2"):
+        plan.row(5, 4, 6, 4)
+    with pytest.raises(ValueError, match="set num_redundant_experts to 2"):
+        plan.row(5, 4, 8, 2)
+    with pytest.raises(ValueError, match="missing"):
+        plan.row(6, 4, 6, 2)
+    with pytest.raises(ValueError, match="ids outside"):
+        plan.row(5, 3, 6, 2)
+    assert initial_placement.resolve("plan.npz", (str(tmp_path),)) == path
+    assert initial_placement.resolve("other.npz", (str(tmp_path),)) == "other.npz"
+
+
+def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
+    """A plan file the user points at wins over a shipped plan of that name."""
+    from vllm.distributed.eplb import initial_placement
+
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    np.savez(shipped / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
+    monkeypatch.chdir(tmp_path)
+    np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
+    assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+def test_shipped_dsv41_plan_resolves_and_validates():
+    """Shipped DSv4.1 EP8 plan resolves by bare name and validates all 40 layers."""
+    from vllm.distributed.eplb import initial_placement
+
+    resolved = initial_placement.resolve("expert_plan_S49.npz")
+    assert resolved.endswith("plans/expert_plan_S49.npz")
+    plan = initial_placement.load(resolved)
+    assert plan.num_redundant_experts(384, 8) == 8
+    assert len(plan.layers) == 40
+    row0 = plan.row(0, 384, 392, 8)
+    assert row0.shape == (392,)
+    assert row0.dtype == np.int64
+
+
+def test_dsv4_nvidia_per_layer_initial_placement_lookup():
+    """Per-layer initial placement maps each layer's checkpoint weights to its
+    own physical slots, including multiple replicas of one expert on one rank."""
+    import torch.nn as nn
+
+    from vllm.models.deepseek_v4.nvidia.model import (
+        DeepseekV4MixtureOfExperts,
+        build_deepseek_v4_expert_mapping_lookup,
+    )
+
+    p2l_layer0 = np.array([3, 0, 1, 2, 3, 1], dtype=np.int64)
+    p2l_layer1 = np.array([0, 2, 0, 1, 3, 0], dtype=np.int64)
+
+    class _FakeFFN(nn.Module):
+        def __init__(self, phys2log: np.ndarray):
+            super().__init__()
+            self.use_native_mega_moe = False
+            self.n_redundant_experts = 2
+            self.phys2log = phys2log
+
+    class _FakeLayer(nn.Module):
+        def __init__(self, phys2log: np.ndarray):
+            super().__init__()
+            self.ffn = _FakeFFN(phys2log)
+
+    class _FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList(
+                [_FakeLayer(p2l_layer0), _FakeLayer(p2l_layer1)]
+            )
+
+    model = _FakeModel()
+    lookup = build_deepseek_v4_expert_mapping_lookup(
+        model, model.layers, start_layer=0, end_layer=2, num_routed_experts=4
+    )
+
+    # Layer 0: logical expert 3 occupies physical slots 0 and 4.
+    l0_e3 = [
+        (expert_id, shard_id)
+        for _, _, expert_id, shard_id in lookup("layers.0.ffn.experts.3.w1.weight")
+    ]
+    assert l0_e3 == [(0, "w1"), (4, "w1")]
+
+    # Layer 1: logical expert 0 occupies physical slots 0, 2, and 5 (two on rank 0).
+    l1_e0 = [
+        (expert_id, shard_id)
+        for _, _, expert_id, shard_id in lookup("layers.1.ffn.experts.0.w2.weight")
+    ]
+    assert l1_e0 == [(0, "w2"), (2, "w2"), (5, "w2")]
+
+    # DeepseekV4MixtureOfExperts.initial_physical_to_logical_map stacks all layers.
+    holder = SimpleNamespace(moe_mlp_layers=[layer.ffn for layer in model.layers])
+    stacked = DeepseekV4MixtureOfExperts.initial_physical_to_logical_map(
+        holder  # type: ignore[arg-type]
+    )
+    assert stacked is not None
+    expected = torch.tensor([p2l_layer0.tolist(), p2l_layer1.tolist()])
+    assert torch.equal(stacked, expected)
+
+
+def test_weight_snapshot_key_tracks_initial_placement_sha(tmp_path):
+    """Snapshot identity stays unchanged without initial_placement and changes
+    when a different placement plan is configured."""
+    from vllm.model_executor.model_loader.weight_snapshot_key import config_identity
+
+    plan_a = str(tmp_path / "plan_a.npz")
+    plan_b = str(tmp_path / "plan_b.npz")
+    np.savez(
+        plan_a,
+        phys2log=np.array([[0, 1, 2, 3, 0, 1]]),
+        layer_ids=np.array([0]),
+        world_size=2,
+    )
+    np.savez(
+        plan_b,
+        phys2log=np.array([[3, 2, 1, 0, 3, 2]]),
+        layer_ids=np.array([0]),
+        world_size=2,
+    )
+
+    def make_cfg(plan_path: str | None) -> SimpleNamespace:
+        eplb_cfg = SimpleNamespace(
+            num_redundant_experts=2,
+            draft_num_redundant_experts=None,
+            initial_placement=plan_path,
+        )
+        parallel = SimpleNamespace(
+            enable_eplb=True,
+            eplb_config=eplb_cfg,
+            compile_factors=lambda: {"enable_eplb": True},
+        )
+        model_cfg = SimpleNamespace(compile_factors=lambda: {}, convert=None)
+        return SimpleNamespace(
+            speculative_config=None,
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=4),
+            parallel_config=parallel,
+            kernel_config=None,
+            attention_config=None,
+            engram_config=None,
+            offload_config=None,
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            model_config=model_cfg,
+        )
+
+    cfg_none = make_cfg(None)
+    cfg_a = make_cfg(plan_a)
+    cfg_b = make_cfg(plan_b)
+    id_none = config_identity(
+        cfg_none,
+        cfg_none.model_config,
+        role="target",
+        prefix="",  # type: ignore[arg-type]
+    )
+    id_a = config_identity(
+        cfg_a,
+        cfg_a.model_config,
+        role="target",
+        prefix="",  # type: ignore[arg-type]
+    )
+    id_b = config_identity(
+        cfg_b,
+        cfg_b.model_config,
+        role="target",
+        prefix="",  # type: ignore[arg-type]
+    )
+
+    assert "initial_placement_sha" not in id_none["eplb"]
+    assert "initial_placement_sha" in id_a["eplb"]
+    assert (
+        id_a["eplb"]["initial_placement_sha"] != id_b["eplb"]["initial_placement_sha"]
+    )

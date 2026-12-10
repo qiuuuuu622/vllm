@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -1195,6 +1195,7 @@ class RoutedExperts(PluggableLayer):
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
+        physical_to_logical_map: Sequence[int] | None = None,
     ) -> list[tuple[str, str, int, str]]:
         """Build the expert mapping, detecting the LoRA `base_layer.` prefix by
         scanning `model`'s parameters.
@@ -1216,6 +1217,7 @@ class RoutedExperts(PluggableLayer):
             routed_experts_prefix,
             lora_base_layer_prefix=prefix,
             lora_base_layer_prefix_on_param_name=prefix,
+            physical_to_logical_map=physical_to_logical_map,
         )
 
         # All MoE layers of a model share the same FSE and quantization setup.
@@ -1238,6 +1240,7 @@ class RoutedExperts(PluggableLayer):
         lora_base_layer_prefix_on_param_name: str = "",
         include_fused: bool = False,
         is_gated: bool = True,
+        physical_to_logical_map: Sequence[int] | None = None,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1258,6 +1261,8 @@ class RoutedExperts(PluggableLayer):
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
             routed_experts_prefix: Prefix of the routed experts submodule
+            physical_to_logical_map: Optional per-layer physical-to-logical
+                expert mapping; defaults to EPLB's standard initial placement.
 
         Returns:
             List of tuples (param_name, weight_name, expert_id, shard_id)
@@ -1274,11 +1279,17 @@ class RoutedExperts(PluggableLayer):
         # - `expert_id` is the physical expert id
         # - `weight_name` contains the weight name of the logical expert
         # So that we should map the expert id to logical in `weight_name`
-        physical_to_logical_map = (
-            EplbState.build_initial_global_physical_to_logical_map(
-                num_experts, num_redundant_experts
+        if physical_to_logical_map is None:
+            physical_to_logical_map = (
+                EplbState.build_initial_global_physical_to_logical_map(
+                    num_experts, num_redundant_experts
+                )
             )
-        )
+        elif len(physical_to_logical_map) != num_physical_experts:
+            raise ValueError(
+                f"physical_to_logical_map has {len(physical_to_logical_map)} slots, "
+                f"expected {num_physical_experts}"
+            )
 
         if routed_experts_prefix != "":
             routed_experts_prefix = f"{routed_experts_prefix}."

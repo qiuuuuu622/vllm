@@ -4,6 +4,7 @@ import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -17,6 +18,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.eplb import initial_placement
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.kernels.linear.decode_gemv import (
     apply_gated_silu,
@@ -45,6 +47,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.layer import expert_params_lookup
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
@@ -271,6 +274,77 @@ def make_deepseek_v4_expert_params_mapping(
     ]
 
 
+def build_deepseek_v4_expert_mapping_lookup(
+    model: nn.Module,
+    layers: nn.ModuleList,
+    start_layer: int,
+    end_layer: int,
+    num_routed_experts: int,
+) -> Callable[[str], list[tuple[str, str, int, str]]]:
+    """Build a checkpoint-name -> expert-mapping lookup for DeepSeek V4/V4.1.
+
+    Uses a single lookup when layers share the default placement, or per-layer
+    lookups when `EPLBConfig.initial_placement` assigns distinct `phys2log` rows.
+    """
+    first_moe = next(
+        (
+            layer.ffn
+            for layer in islice(layers, start_layer, end_layer)
+            if hasattr(layer, "ffn")
+        ),
+        None,
+    )
+    if first_moe is None:
+        return lambda _name: []
+    if first_moe.use_native_mega_moe:
+        return expert_params_lookup(
+            make_deepseek_v4_expert_params_mapping(num_routed_experts)
+        )
+
+    has_initial_placement = any(
+        getattr(getattr(layers[i], "ffn", None), "phys2log", None) is not None
+        for i in range(start_layer, end_layer)
+    )
+    if not has_initial_placement:
+        return expert_params_lookup(
+            fused_moe_make_expert_params_mapping(
+                model,
+                ckpt_gate_proj_name="w1",
+                ckpt_down_proj_name="w2",
+                ckpt_up_proj_name="w3",
+                num_experts=num_routed_experts,
+                num_redundant_experts=first_moe.n_redundant_experts,
+            )
+        )
+
+    layer_lookups: dict[int, Callable[[str], list[tuple[str, str, int, str]]]] = {}
+    for layer_idx in range(start_layer, end_layer):
+        ffn = getattr(layers[layer_idx], "ffn", None)
+        if ffn is None or not hasattr(ffn, "n_redundant_experts"):
+            continue
+        phys2log = getattr(ffn, "phys2log", None)
+        layer_lookups[layer_idx] = expert_params_lookup(
+            fused_moe_make_expert_params_mapping(
+                model,
+                ckpt_gate_proj_name="w1",
+                ckpt_down_proj_name="w2",
+                ckpt_up_proj_name="w3",
+                num_experts=num_routed_experts,
+                num_redundant_experts=ffn.n_redundant_experts,
+                physical_to_logical_map=(
+                    phys2log.tolist() if phys2log is not None else None
+                ),
+            )
+        )
+
+    def lookup(name: str) -> list[tuple[str, str, int, str]]:
+        layer_idx = extract_layer_index(name.partition(".experts.")[0])
+        layer_lookup = layer_lookups.get(layer_idx)
+        return layer_lookup(name) if layer_lookup is not None else []
+
+    return lookup
+
+
 class DeepseekV4MoE(nn.Module):
     def __init__(
         self,
@@ -440,6 +514,13 @@ class DeepseekV4MoE(nn.Module):
         self.n_local_experts = self.n_local_physical_experts
         self.experts_start_idx = self.physical_expert_start
         self.experts_end_idx = self.physical_expert_end
+        self.phys2log = initial_placement.layer_row(
+            vllm_config.parallel_config,
+            extract_layer_index(prefix),
+            self.n_logical_experts,
+            self.n_physical_experts,
+            self.ep_size,
+        )
 
         # Native DeepGEMM fusion requires each EP rank to own the complete
         # shared MLP. Sequence parallel replicates those weights while sharding
@@ -457,6 +538,7 @@ class DeepseekV4MoE(nn.Module):
             num_local_experts=self.n_local_physical_experts,
             experts_start_idx=self.physical_expert_start,
             num_logical_experts=self.n_logical_experts,
+            phys2log=self.phys2log,
             top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -509,6 +591,13 @@ class DeepseekV4MoE(nn.Module):
         self.experts_end_idx = self.experts_start_idx + self.n_local_experts
         self.physical_expert_start = self.experts_start_idx
         self.physical_expert_end = self.experts_end_idx
+        self.phys2log = initial_placement.layer_row(
+            parallel_config,
+            extract_layer_index(prefix),
+            self.n_logical_experts,
+            self.n_physical_experts,
+            ep_size,
+        )
 
         self.experts = FusedMoEFactory(
             reduce_results=self.reduce_results,
@@ -1190,8 +1279,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        # Pre-compute expert mapping ONCE.
-        expert_mapping = self.get_expert_mapping()
+        # Pre-compute expert mapping lookup ONCE (supports per-layer initial_placement).
+        expert_lookup = build_deepseek_v4_expert_mapping_lookup(
+            self,
+            self.layers,
+            self.start_layer,
+            self.end_layer,
+            self.config.n_routed_experts,
+        )
 
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
         # block count so the standard loaders below slice it evenly (trailing
@@ -1246,32 +1341,35 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         and loaded_weight.dtype == torch.float8_e8m0fnu
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
-                    for mapping in expert_mapping:
-                        param_name, weight_name, expert_id, expert_shard_id = mapping
+                    name_mapped = None
+                    for (
+                        param_name,
+                        weight_name,
+                        expert_id,
+                        expert_shard_id,
+                    ) in expert_lookup(name):
                         if weight_name not in name:
                             continue
-                        name_mapped = name.replace(weight_name, param_name)
-                        if is_pp_missing_parameter(name_mapped, self):
+                        candidate_name = name.replace(weight_name, param_name)
+                        if is_pp_missing_parameter(candidate_name, self):
                             continue
-                        param = params_dict[name_mapped]
-                        # We should ask the weight loader to return success or not
-                        # here since otherwise we may skip experts with other
-                        # available replicas.
+                        name_mapped = candidate_name
+                        param = params_dict[candidate_name]
+                        # Load into every local replica slot assigned to this
+                        # logical expert (e.g. under a custom initial_placement).
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
-                        success = weight_loader(
+                        weight_loader(
                             param,
                             loaded_weight,
-                            name_mapped,
+                            candidate_name,
                             shard_id=expert_shard_id,
                             expert_id=expert_id,
                             return_success=True,
                         )
-                        if success:
-                            name = name_mapped
-                            break
-                    loaded_params.add(name_mapped)
+                    if name_mapped is not None:
+                        loaded_params.add(name_mapped)
                     continue
                 else:
                     if is_pp_missing_parameter(name, self):
@@ -1415,6 +1513,18 @@ class DeepseekV4MixtureOfExperts(MixtureOfExperts):
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_shared_experts = example_moe.n_shared_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
+
+    def initial_physical_to_logical_map(self) -> torch.Tensor | None:
+        """The EPLB initial placement (`EPLBConfig.initial_placement`) the MoE
+        layers loaded their weights in, or None for the default placement."""
+        raw_rows: list[np.ndarray | None] = [
+            getattr(moe, "phys2log", None) for moe in self.moe_mlp_layers
+        ]
+        rows = [r for r in raw_rows if r is not None]
+        if not rows:
+            return None
+        assert len(rows) == len(raw_rows)
+        return torch.from_numpy(np.stack(rows))
 
     def update_physical_experts_metadata(
         self,
