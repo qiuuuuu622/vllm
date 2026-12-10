@@ -1722,6 +1722,9 @@ class KimiLinearForCausalLM(
                     module.pack_projections()
         if self.specialized_decode is not None:
             self.specialized_decode.process_weights_after_loading()
+        # Select again on the bound weights: under the weight-cache loader the
+        # constructor saw meta placeholders.
+        enable_kimi_k3_low_latency_gemm(self, self.model_config.dtype)
 
 
 def get_spec_layer_idx_from_weight_name(

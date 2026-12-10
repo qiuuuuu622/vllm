@@ -809,3 +809,236 @@ def test_residual_sjf_prefers_external_cpu_hit_over_cold_prompt():
     assert len(meta3.loads) == 1
     assert meta3.load_event_to_reqs[meta3.loads[0].load_event] == ["cpu-hit"]
     assert cpu_hit.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_residual_sjf_starvation_floor_guarantees_oldest_giant_progress(monkeypatch):
+    """Beyond 4 * max_wait_ms, the aged progress lane upgrades to oldest-first
+    FIFO so an old giant prefill cannot be starved indefinitely by newer aged
+    medium requests."""
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=10_000,
+        residual_sjf_aged_budget_fraction=0.5,
+        long_prefill_token_threshold=0,
+        max_num_batched_tokens=64,
+        max_num_seqs=8,
+        max_model_len=512,
+        num_blocks=256,
+        block_size=16,
+    )
+    giant = create_requests(1, num_tokens=200, max_tokens=1, req_ids=["giant"])[0]
+    scheduler.add_request(giant)
+    _finish_step(scheduler, scheduler.schedule())  # giant gets 64, 136 remaining
+
+    # Advance past 4 * max_wait_ms (40s) for giant while aged_med is only 15s old.
+    now += 45
+    aged_med = create_requests(1, num_tokens=80, max_tokens=1, req_ids=["aged_med"])[0]
+    aged_med.arrival_time = now - 15
+    scheduler.add_request(aged_med)
+    hots = create_requests(2, num_tokens=16, max_tokens=1, req_ids=["h0", "h1"])
+    for req in hots:
+        scheduler.add_request(req)
+
+    output = scheduler.schedule()
+    # Starvation floor: giant gets the full 50% aged lane (32 tokens) ahead of
+    # newer aged_med, while both 16-token hot requests still finish immediately.
+    assert output.num_scheduled_tokens["giant"] == 32
+    assert output.num_scheduled_tokens.get("aged_med", 0) == 0
+    assert output.num_scheduled_tokens["h0"] == 16
+    assert output.num_scheduled_tokens["h1"] == 16
+    assert output.total_num_scheduled_tokens == 64
+
+
+def test_residual_sjf_caps_concurrent_multi_chunk_prefills_keeping_express_open():
+    """When 2 multi-chunk prefills are already resident in running, Phase 2
+    refuses to stack a 3rd half-finished multi-chunk prefill while still letting
+    single-chunk short express turns cut ahead and finish in one step."""
+    scheduler = create_scheduler(
+        scheduling_policy="residual_sjf",
+        residual_sjf_preempt_prefills=True,
+        residual_sjf_max_wait_ms=60_000,
+        long_prefill_token_threshold=0,
+        max_num_batched_tokens=32,
+        max_num_seqs=8,
+        max_model_len=512,
+        num_blocks=256,
+        block_size=16,
+    )
+    # Admit 2 multi-chunk cold prefills into running (each > 32 tokens remaining).
+    cold1 = create_requests(1, num_tokens=200, max_tokens=1, req_ids=["cold1"])[0]
+    scheduler.add_request(cold1)
+    _finish_step(scheduler, scheduler.schedule())  # cold1: 32 computed, 168 left
+    cold2 = create_requests(1, num_tokens=120, max_tokens=1, req_ids=["cold2"])[0]
+    scheduler.add_request(cold2)
+    _finish_step(scheduler, scheduler.schedule())  # cold2: 32 computed, 88 left
+
+    # A 3rd shorter multi-chunk prefill (60 > 32) must not stack as a 3rd partial
+    # prefill in Phase 2: resident cold2 (88 left) keeps progressing instead.
+    cold3 = create_requests(1, num_tokens=60, max_tokens=1, req_ids=["cold3"])[0]
+    scheduler.add_request(cold3)
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens == {"cold2": 32}
+    _finish_step(scheduler, out1)  # cold2: 64 computed, 56 left
+
+    # A single-chunk short express turn (10 <= 32) STILL cuts ahead immediately!
+    express = create_requests(1, num_tokens=10, max_tokens=1, req_ids=["express"])[0]
+    scheduler.add_request(express)
+    out2 = scheduler.schedule()
+    assert out2.num_scheduled_tokens["express"] == 10
+    assert out2.num_scheduled_tokens["cold2"] == 22
+    assert out2.total_num_scheduled_tokens == 32
+
+
+def test_residual_sjf_async_cpu_load_does_not_waste_running_prefill_budget():
+    """With residual_sjf_preempt_prefills enabled, a waiting CPU-cached request
+    must not steal compute budget from a running cold prefill while starting its
+    async H2D load in parallel."""
+    import torch
+
+    from tests.v1.kv_connector.unit.offloading_connector.utils import (
+        make_kv_cache_group,
+    )
+    from vllm.config import (
+        CacheConfig,
+        KVTransferConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
+        SimpleCPUOffloadConnector,
+    )
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheConfig,
+        KVCacheTensor,
+    )
+    from vllm.v1.request import Request
+    from vllm.v1.simple_kv_offload.metadata import (
+        SimpleCPUOffloadMetadata,
+        SimpleCPUOffloadWorkerMetadata,
+    )
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    block_size = 16
+    num_blocks = 64
+    page_bytes = block_size * 2 * 16 * 2
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.float16,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=page_bytes * num_blocks,
+                layers=["layer0"],
+                layer_stride=page_bytes * num_blocks,
+                block_stride=page_bytes,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", max_model_len=512),
+        cache_config=CacheConfig(block_size=block_size, enable_prefix_caching=True),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=32,
+            max_num_seqs=4,
+            max_model_len=512,
+            is_encoder_decoder=False,
+            enable_chunked_prefill=True,
+            policy="residual_sjf",
+            residual_sjf_preempt_prefills=True,
+            watermark=0.0,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": page_bytes * num_blocks},
+        ),
+    )
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=block_size,
+    )
+    assert isinstance(scheduler.connector, SimpleCPUOffloadConnector)
+    mgr = scheduler.connector.scheduler_manager
+    assert mgr is not None
+
+    warm, cpu_hit = create_requests(
+        num_requests=2,
+        num_tokens=70,
+        same_prompt=True,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["warm", "cpu-hit"],
+    )
+    scheduler.add_request(warm)
+    while not warm.is_finished():
+        step = scheduler.schedule()
+        meta = step.kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        if meta.store_event >= 0:
+            mgr.update_connector_output(
+                KVConnectorOutput(
+                    kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                        completed_store_events={meta.store_event: 1}
+                    )
+                )
+            )
+        _finish_step(scheduler, step)
+    flush = scheduler.schedule()
+    flush_meta = flush.kv_connector_metadata
+    assert isinstance(flush_meta, SimpleCPUOffloadMetadata)
+    if flush_meta.store_event >= 0:
+        mgr.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                    completed_store_events={flush_meta.store_event: 1}
+                )
+            )
+        )
+    assert scheduler.kv_cache_manager.reset_prefix_cache()
+
+    cold = Request(
+        request_id="cold-giant",
+        prompt_token_ids=list(range(2000, 2160)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    scheduler.add_request(cold)
+    _finish_step(scheduler, scheduler.schedule())  # cold-giant running: 32/160
+
+    # cpu_hit (64 CPU-cached + 6 uncached tail) arrives while cold-giant is running.
+    # Step 1: cold-giant keeps ALL 32 compute tokens (0 wasted) while cpu_hit
+    # starts its async H2D load in parallel!
+    scheduler.add_request(cpu_hit)
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens == {"cold-giant": 32}
+    meta1 = out1.kv_connector_metadata
+    assert isinstance(meta1, SimpleCPUOffloadMetadata)
+    assert len(meta1.loads) == 1
+    assert meta1.load_event_to_reqs[meta1.loads[0].load_event] == ["cpu-hit"]
+    assert cpu_hit.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    # Step 2: once async load finishes, cpu_hit immediately runs its 6-token tail
+    # while cold-giant takes the remaining 26 tokens.
+    _finish_step(scheduler, out1, finished_recving={"cpu-hit"})
+    out2 = scheduler.schedule()
+    assert out2.num_scheduled_tokens == {"cpu-hit": 6, "cold-giant": 26}
+    assert out2.total_num_scheduled_tokens == 32

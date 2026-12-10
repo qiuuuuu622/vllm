@@ -11,6 +11,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
+from vllm.config.comm import CommConfig
 from vllm.distributed.device_communicators.all_reduce_utils import (
     NCCL_SYMM_MEM_ALL_REDUCE_CONFIG,
     should_nccl_symm_mem_ag_rs,
@@ -27,6 +28,10 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+from .collectives.all_reduce import build_all_reduce_selector
+from .collectives.backend import ALL_REDUCE
+from .collectives.pcie import PCIE_DMA_ALL_REDUCE_MIN_BYTES
+from .collectives.selector import CollectiveSelector
 from .pcie_all_gatherv import UniformAllGather
 from .pcie_transport import (
     PcieCollectiveRouter,
@@ -49,6 +54,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
     pcie: PcieCollectiveRouter = _NOOP_PCIE_ROUTER
     _is_dcp: bool | None = None
     _uniform_all_gather: UniformAllGather | None = None
+    _NOOP_COLLECTIVES: ClassVar[CollectiveSelector] = CollectiveSelector(
+        (), require_deterministic=False
+    )
+    collectives: CollectiveSelector = _NOOP_COLLECTIVES
 
     def __init__(
         self,
@@ -70,6 +79,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_world_size,
             use_all2all=use_all2all,
         )
+        vllm_config = get_current_vllm_config_or_none()
+        comm_config = CommConfig() if vllm_config is None else vllm_config.comm_config
         # Match the group name exactly so ETP does not enable TP-only backends.
         group_kind = unique_name.split(":")[0]
         self._is_dcp = group_kind == "dcp"
@@ -117,18 +128,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
-            if envs.VLLM_BATCH_INVARIANT:
-                dma_allreduce_min_bytes = 0
-            else:
-                from vllm.distributed.device_communicators.pcie_dma_ring import (
-                    resolve_pcie_dma_all_reduce_min_bytes,
-                )
-
-                dma_allreduce_min_bytes = resolve_pcie_dma_all_reduce_min_bytes(
-                    envs.VLLM_AR_PCIE_DMA_MIN_MB,
-                    envs.VLLM_ALLREDUCE_INT8_MIN_MB,
-                    ar_min_mb_is_set=envs.is_set("VLLM_AR_PCIE_DMA_MIN_MB"),
-                )
+            dma_allreduce_min_bytes = (
+                PCIE_DMA_ALL_REDUCE_MIN_BYTES
+                if comm_config.pcie_dma_all_reduce and not envs.VLLM_BATCH_INVARIANT
+                else 0
+            )
             dma_ag_rs_min_mb = (
                 0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
             )
@@ -206,21 +210,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size > 1
             and self.device_group is not None
         ):
-            ar_codec = (
-                envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC
-                if envs.is_set("VLLM_ALLREDUCE_PCIE_IPC_CODEC")
-                else (
-                    config.kernel_config.pcie_ipc_ar_codec
-                    if config is not None
-                    else "bf16"
-                )
-            )
+            # The INT8 codec is prepared only where lossy all-reduces may compete.
             self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
                 all_gather_reduce_scatter=envs.VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC,
-                ar_codec=ar_codec,
+                ar_codec="auto" if comm_config.lossy_all_reduce else "bf16",
                 rs_codec=(
                     config.kernel_config.pcie_ipc_rs_codec
                     if config is not None
@@ -293,9 +289,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         dma_max_bytes,
                     )
                 dma_ar_codec = (
-                    "bf16"
-                    if envs.VLLM_BATCH_INVARIANT or dma_allreduce_min_bytes <= 0
-                    else envs.VLLM_AR_PCIE_DMA_CODEC
+                    "i8"
+                    if comm_config.lossy_all_reduce and dma_allreduce_min_bytes > 0
+                    else "bf16"
                 )
                 dma_rs_codec = (
                     ""
@@ -392,6 +388,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
+        self.collectives = build_all_reduce_selector(self, comm_config)
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
 
@@ -718,6 +715,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
+        if (out := self.collectives.run_by_cost_model(ALL_REDUCE, input_)) is not None:
+            return out
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -744,12 +743,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
-        context: TransportContext | None = None
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
-        if fi_pcie_ipc_ar_comm is not None:
-            context = TransportContext.current()
-            if fi_pcie_ipc_ar_comm.should_use(input_, context=context):
-                return fi_pcie_ipc_ar_comm.all_reduce(input_)
+        if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+            return fi_pcie_ipc_ar_comm.all_reduce(input_)
         if use_fi_ar:
             assert fi_ar_comm is not None
             out = fi_ar_comm.all_reduce(input_)
@@ -790,18 +786,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
-        if (
-            self.pcie.dma_ring is not None
-            and (
-                reduced := self.pcie.all_reduce(
-                    input_,
-                    TransportContext.current() if context is None else context,
-                    allow_quantized=self._owns_pcie_dma_ring,
-                )
-            )
-            is not None
-        ):
-            return reduced
+        if (out := self.collectives.run_by_tables(ALL_REDUCE, input_)) is not None:
+            return out
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
