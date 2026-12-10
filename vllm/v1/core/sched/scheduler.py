@@ -11,7 +11,7 @@ from typing import Any, NamedTuple
 
 import vllm.envs as envs
 from vllm.config import KVEventsConfig, VllmConfig
-from vllm.config.kv_transfer import Dsv41ReplayBudget
+from vllm.config.kv_transfer import Dsv41ReplayBudget, resolve_dsv41_replay_budget
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -414,10 +414,8 @@ class Scheduler(SchedulerInterface):
             if has_encoder_boundary_transfer
             else ()
         )
-        self.replay_budget: Dsv41ReplayBudget | None = (
-            vllm_config.kv_transfer_config.get_dsv41_replay_budget()
-            if vllm_config.kv_transfer_config is not None
-            else None
+        self.replay_budget: Dsv41ReplayBudget | None = resolve_dsv41_replay_budget(
+            vllm_config
         )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
@@ -1042,14 +1040,11 @@ class Scheduler(SchedulerInterface):
             self.running.sort(key=lambda r: r.is_prefill_chunk)
 
         # First, schedule the RUNNING requests.
-        replay_token_budget: int | None = None
-        if self.replay_budget is not None:
-            if self.replay_budget.target_total_tokens is not None:
-                replay_token_budget = self.replay_budget.step_budget(
-                    self._planned_running_decode_tokens()
-                )
-            elif any(not req.is_prefill_chunk for req in self.running):
-                replay_token_budget = self.replay_budget.max_tokens_per_step
+        replay_token_budget: int | None = (
+            self._step_replay_token_budget(self._planned_running_decode_tokens())
+            if self.replay_budget is not None
+            else None
+        )
         scheduled_decode_tokens = 0
         scheduled_running_replay_tokens = 0
         req_index = 0
@@ -1406,11 +1401,8 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
-        if (
-            self.replay_budget is not None
-            and self.replay_budget.target_total_tokens is not None
-        ):
-            exact_budget = self.replay_budget.step_budget(scheduled_decode_tokens)
+        if self.replay_budget is not None:
+            exact_budget = self._step_replay_token_budget(scheduled_decode_tokens)
             replay_token_budget = (
                 max(0, exact_budget - scheduled_running_replay_tokens)
                 if exact_budget is not None
@@ -4462,6 +4454,18 @@ class Scheduler(SchedulerInterface):
             and not self._needs_no_more_steps(r)
             for r in self.running
         )
+
+    def _step_replay_token_budget(self, decode_tokens: int) -> int | None:
+        if self.replay_budget is None:
+            return None
+        if (
+            decode_tokens == 0
+            and self.replay_budget.target_total_tokens is None
+            and self.replay_budget.max_tokens_per_step is not None
+            and any(not req.is_prefill_chunk for req in self.running)
+        ):
+            decode_tokens = 1
+        return self.replay_budget.step_budget(decode_tokens)
 
     def _planned_running_decode_tokens(self) -> int:
         """Estimate decode tokens eligible to schedule from `self.running`."""

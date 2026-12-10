@@ -13,6 +13,7 @@ import torch.nn as nn
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kv_transfer import resolve_dsv41_boundary_subgraph_plan
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_pcp_group,
@@ -41,7 +42,6 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
     BoundarySubgraphCudaGraphManager,
     boundary_decode_request_sizes,
-    boundary_subgraph_capture_sizes,
 )
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
@@ -891,30 +891,11 @@ class DeepseekV41ModelState(DefaultModelState):
                 ((), ids_dtype, 0),
                 ((hc_mult,), torch.float32, 0),
             ]
-            boundary_window = self._boundary_cache.window_size
-            max_decode_tokens = min(
-                vllm_config.scheduler_config.max_num_seqs
-                * (1 + vllm_config.num_scheduled_spec_tokens),
-                self.max_num_tokens,
+            boundary_plan = resolve_dsv41_boundary_subgraph_plan(
+                vllm_config, window=self._boundary_cache.window_size
             )
-            max_decoder_tokens = min(
-                max_decode_tokens + 2 * boundary_window, self.max_num_tokens
-            )
-            encoder_sizes = boundary_subgraph_capture_sizes(
-                max_decode_tokens, window=boundary_window
-            )
-            custom_decoder_sizes = (
-                vllm_config.kv_transfer_config.get_dsv41_boundary_decoder_cudagraph_sizes()
-                if vllm_config.kv_transfer_config is not None
-                else None
-            )
-            decoder_sizes = (
-                list(custom_decoder_sizes)
-                if custom_decoder_sizes is not None
-                else boundary_subgraph_capture_sizes(
-                    max_decoder_tokens, window=boundary_window
-                )
-            )
+            encoder_sizes = list(boundary_plan.encoder_sizes)
+            decoder_sizes = list(boundary_plan.decoder_sizes)
             decode_query_len = (
                 vllm_config.num_scheduled_spec_tokens
                 + self.num_new_sampled_tokens_per_step
