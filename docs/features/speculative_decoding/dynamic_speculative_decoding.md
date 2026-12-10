@@ -58,6 +58,35 @@ DFlash, DFlash2, and DSpark draft every token in one forward pass over `1 + num_
 * The drafter captures FULL CUDA graphs for each K in the schedule, each up to the largest batch size that uses it.
 * The mask positions of a block attend to each other, so a shorter block can change the drafts. The target still verifies every draft token.
 
+### Deriving the schedule from a throughput model
+
+`num_speculative_tokens_model` replaces a written `num_speculative_tokens_per_batch_size`. At startup vLLM derives the schedule and logs it. The schedule gives each concurrency `B` the depth that maximizes the tokens a request emits per unit of step time:
+
+```text
+K*(B) = argmax_K tau(K) / T(B * (1 + K))
+tau(K) = 1 + a_1 + ... + a_K
+T(M) = base_ms + expert_ms * E_eff(M) + token_ms * M
+E_eff(M) = E * (1 - (1 - topk / E) ** M)
+```
+
+* `acceptance_rates` holds `a_j`, the probability that the first `j` drafts are accepted, with one entry per speculative token. On a running deployment it is `vllm:spec_decode_num_accepted_tokens_per_pos` divided by `vllm:spec_decode_num_verified_tokens_per_pos`, per position.
+* `base_ms`, `expert_ms` and `token_ms` give the time `T(M)` of a decode step that verifies `M` tokens. `E_eff(M)` is the expected number of distinct routed experts the step reads, using the target model's expert count `E` and its `topk`; it is 0 for dense models. knife4llm `cudagraph-buckets --fit-step-time` fits `T(M)` to production decode steps.
+* K stays within `[min_speculative_tokens, num_speculative_tokens]` and never grows with the concurrency.
+* It cannot be combined with `num_speculative_tokens_per_batch_size`, `dynamic_speculative_tokens` or `dynamic_spec_batch_thresholds`.
+
+```bash
+--speculative-config '{
+    "method": "dspark",
+    "model": "/draft",
+    "num_speculative_tokens": 4,
+    "num_speculative_tokens_model": {
+      "acceptance_rates": [0.654, 0.412, 0.261, 0.164],
+      "base_ms": 5.718,
+      "expert_ms": 0.03454
+    }
+  }'
+```
+
 ## Online Examples
 
 ### Dynamic SD Eagle Drafter

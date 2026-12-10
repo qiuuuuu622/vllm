@@ -440,6 +440,43 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 
 
 @config
+class SpeculativeDepthModelConfig:
+    """Throughput model the speculative depth of each batch size is derived
+    from: `K*(B) = argmax_K tau(K) / T(B * (1 + K))`, see
+    `vllm.v1.spec_decode.dynamic.depth_model`."""
+
+    acceptance_rates: list[float]
+    """Per draft position `j`, the probability that the first `j` drafts are
+    accepted, one entry per speculative token: the production rate of
+    `vllm:spec_decode_num_accepted_tokens_per_pos` over
+    `vllm:spec_decode_num_verified_tokens_per_pos`."""
+
+    base_ms: float = Field(ge=0)
+    """Fixed time of a decode step `T(M) = base + expert * E_eff(M) + token * M`
+    in milliseconds, as knife4llm `cudagraph-buckets --fit-step-time` fits
+    it."""
+
+    expert_ms: float = Field(default=0.0, ge=0)
+    """Step time per distinct routed expert the step reads, `E_eff(M)` taken
+    from the target model's expert count and top-k."""
+
+    token_ms: float = Field(default=0.0, ge=0)
+    """Step time per verified token."""
+
+    @field_validator("acceptance_rates")
+    @classmethod
+    def _validate_acceptance_rates(cls, value: list[float]) -> list[float]:
+        if not value or any(not 0.0 <= a <= 1.0 for a in value):
+            raise ValueError("acceptance_rates must be non-empty and in [0, 1].")
+        if any(b > a for a, b in zip(value, value[1:])):
+            raise ValueError(
+                "acceptance_rates must not increase: drafting a position "
+                "requires accepting every earlier one."
+            )
+        return value
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
@@ -578,6 +615,10 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive range of running-request counts.
     """
+
+    num_speculative_tokens_model: SpeculativeDepthModelConfig | None = None
+    """Derive `num_speculative_tokens_per_batch_size` from this throughput model
+    instead of setting it. The derived schedule is logged at startup."""
 
     dynamic_speculative_tokens: bool = False
     """Enable adaptive speculative decoding depth controlled by active batch
@@ -804,6 +845,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "num_speculative_tokens_model",
             "dynamic_speculative_tokens",
             "min_speculative_tokens",
             "dynamic_spec_batch_thresholds",
@@ -1630,6 +1672,9 @@ class SpeculativeConfig:
                 f"method {self.custom_method or self.method!r}."
             )
 
+        if self.num_speculative_tokens_model is not None:
+            self._derive_num_speculative_tokens_per_batch_size()
+
         if (self.prefill_context_kv_only or self.prefill_skip_draft_verification) and (
             self.enable_adaptive_verification
             or self.uses_dynamic_speculative_decoding()
@@ -2251,6 +2296,46 @@ class SpeculativeConfig:
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"
+
+    def _derive_num_speculative_tokens_per_batch_size(self) -> None:
+        """Set `num_speculative_tokens_per_batch_size` to the schedule
+        `num_speculative_tokens_model` derives."""
+        from vllm.v1.spec_decode.dynamic.depth_model import SpeculativeDepthModel
+
+        model = self.num_speculative_tokens_model
+        assert model is not None
+        max_k = self.num_speculative_tokens
+        if not max_k or len(model.acceptance_rates) != max_k:
+            raise ValueError(
+                "num_speculative_tokens_model needs one acceptance rate per "
+                f"speculative token ({max_k}), got {len(model.acceptance_rates)}."
+            )
+        if self.dynamic_speculative_tokens or self.dynamic_spec_batch_thresholds:
+            raise ValueError(
+                "num_speculative_tokens_model cannot be combined with "
+                "dynamic_speculative_tokens or dynamic_spec_batch_thresholds."
+            )
+        target = self.target_model_config
+        moe = target is not None and target.is_moe
+        schedule = SpeculativeDepthModel(
+            acceptance_rates=tuple(model.acceptance_rates),
+            base_ms=model.base_ms,
+            expert_ms=model.expert_ms,
+            token_ms=model.token_ms,
+            num_experts=target.get_num_experts() if moe else 0,
+            topk=target.get_num_experts_per_tok() if moe else 0,
+        ).schedule(min_k=self.min_speculative_tokens, max_k=max_k)
+        given = self.num_speculative_tokens_per_batch_size
+        if given is not None and [tuple(r) for r in given] != schedule:
+            raise ValueError(
+                "num_speculative_tokens_model derives "
+                "num_speculative_tokens_per_batch_size; do not set both."
+            )
+        logger.info_once(
+            "Speculative tokens per batch size from num_speculative_tokens_model: %s",
+            str(schedule),
+        )
+        self.num_speculative_tokens_per_batch_size = schedule
 
     def uses_dynamic_speculative_decoding(self) -> bool:
         return (
