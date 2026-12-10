@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -96,3 +97,27 @@ def test_sm120_calibration_checks_loaded_native_policy(
     else:
         with pytest.raises(RuntimeError, match="loaded DeepGEMM reports"):
             dg.get_sm120_fp8_calibration_policy(requested)
+
+
+def test_jit_cache_dir_set_before_first_import(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """DeepGEMM reads DG_JIT_CACHE_DIR at import, so whichever caller imports it
+    first must already see the persistent cache root rather than `~/.dj`."""
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("DG_JIT_CACHE_DIR", raising=False)
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    seen: list[str | None] = []
+
+    def import_module(name: str) -> SimpleNamespace:
+        seen.append(os.environ.get("DG_JIT_CACHE_DIR"))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(dg, "importlib", SimpleNamespace(import_module=import_module))
+    dg._import_deep_gemm.cache_clear()
+    try:
+        dg._import_deep_gemm()
+    finally:
+        dg._import_deep_gemm.cache_clear()
+    assert seen == [str(tmp_path / "deep_gemm")]
