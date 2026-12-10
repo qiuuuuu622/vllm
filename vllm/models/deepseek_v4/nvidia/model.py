@@ -514,13 +514,6 @@ class DeepseekV4MoE(nn.Module):
         self.n_local_experts = self.n_local_physical_experts
         self.experts_start_idx = self.physical_expert_start
         self.experts_end_idx = self.physical_expert_end
-        self.phys2log = initial_placement.layer_row(
-            vllm_config.parallel_config,
-            extract_layer_index(prefix),
-            self.n_logical_experts,
-            self.n_physical_experts,
-            self.ep_size,
-        )
 
         # Native DeepGEMM fusion requires each EP rank to own the complete
         # shared MLP. Sequence parallel replicates those weights while sharding
@@ -538,7 +531,6 @@ class DeepseekV4MoE(nn.Module):
             num_local_experts=self.n_local_physical_experts,
             experts_start_idx=self.physical_expert_start,
             num_logical_experts=self.n_logical_experts,
-            phys2log=self.phys2log,
             top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,

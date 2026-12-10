@@ -12,7 +12,6 @@ import torch.nn as nn
 
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.config.kv_transfer import resolve_dsv41_boundary_subgraph_plan
 from vllm.distributed.parallel_state import (
     get_dp_group,
@@ -859,13 +858,9 @@ class DeepseekV41ModelState(DefaultModelState):
             hf_config = vllm_config.model_config.hf_config
             act_dtype = vllm_config.model_config.dtype
             assert isinstance(act_dtype, torch.dtype)
-            native_moe = (
-                vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
-            )
-            ids_dtype = torch.int64 if native_moe else torch.int32
             hc_mult, hidden_size = hf_config.hc_mult, hf_config.hidden_size
             enc_specs: list[tuple[tuple[int, ...], torch.dtype, int | float | bool]] = [
-                ((), ids_dtype, 0),
+                ((), torch.int32, 0),
                 ((), torch.int64, 0),
             ]
             engram_hash = getattr(model, "engram_hash", None)
@@ -883,7 +878,7 @@ class DeepseekV41ModelState(DefaultModelState):
             dec_specs: list[tuple[tuple[int, ...], torch.dtype, int | float | bool]] = [
                 ((hc_mult, hidden_size), act_dtype, 0),
                 ((), torch.int64, 0),
-                ((), ids_dtype, 0),
+                ((), torch.int32, 0),
                 ((hc_mult,), torch.float32, 0),
             ]
             boundary_plan = resolve_dsv41_boundary_subgraph_plan(

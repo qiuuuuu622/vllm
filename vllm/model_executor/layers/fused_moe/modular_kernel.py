@@ -715,12 +715,6 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
-    @staticmethod
-    def uses_passthrough_all2all() -> bool:
-        """Whether these experts dispatch and combine internally under
-        `all2all_backend='passthrough'`."""
-        return False
-
     # Experts whose kernels need a load-time FP8 weight layout may define
     # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
     # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
@@ -1689,10 +1683,7 @@ class FusedMoEKernelModularImpl:
 
         # After dispatch, an EP rank may have no work. With passthrough,
         # dispatch happens inside the experts, so idle ranks must participate.
-        if M_full == 0 and not (
-            self.moe_parallel_config.use_passthrough_all2all
-            and self.fused_experts.uses_passthrough_all2all()
-        ):
+        if M_full == 0 and not self.moe_parallel_config.use_passthrough_all2all:
             out_dim = (
                 output_alias.size(-1)
                 if output_alias is not None
