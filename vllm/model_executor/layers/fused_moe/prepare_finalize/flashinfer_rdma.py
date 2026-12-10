@@ -923,6 +923,71 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def _buffer(self, a2a_idx: int) -> Any:
         return self.buffers[a2a_idx]
 
+    def _wire_modes(
+        self, buf: Any, quant_config: FusedMoEQuantConfig, defer_input_quant: bool
+    ) -> tuple[bool, bool]:
+        """Whether `buf` dispatches raw MXFP8 rows, else whether the experts
+        take its FP8 wire rows as they arrive."""
+        dispatch_dtype = getattr(buf, "dispatch_dtype", None)
+        mxfp8 = (
+            getattr(buf, "dispatch_layout", None) is not None
+            and dispatch_dtype == "raw"
+        )
+        return mxfp8, not mxfp8 and self._use_wire_fp8_output(
+            dispatch_dtype, quant_config, defer_input_quant
+        )
+
+    def _dispatch(
+        self,
+        buf: Any,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        out: Any,
+        scales: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        recv_hook: bool = False,
+    ) -> Any:
+        """Send the rows `x` to their experts' ranks: raw MXFP8 codes with
+        their `scales`, or BF16 rows FlashInfer packs into the buffer's wire
+        format (with the `weights` a planned combine applies)."""
+        kwargs: dict[str, Any] = (
+            dict(x_scales=scales, input_dtype="raw", output_dtype="wire")
+            if scales is not None
+            else dict(
+                input_dtype="bf16",
+                output_dtype="wire",
+                nvfp4_global_scale=self.nvfp4_global_scale,
+                topk_weights=weights,
+            )
+        )
+        kwargs["return_recv_hook"] = recv_hook
+        if out is not None:
+            kwargs["out"] = out
+        return buf.dispatch(x, topk_ids, **kwargs)
+
+    @staticmethod
+    def _combine(
+        buf: Any,
+        expert_out: torch.Tensor,
+        handle: Any,
+        out: torch.Tensor,
+        routing: tuple[torch.Tensor | None, ...],
+        recv_hook: bool = False,
+        accumulate: bool = False,
+    ) -> Any:
+        """Reduce the expert rows into token order in `out` (added to it when
+        `accumulate`). A planned combine reuses the weights it dispatched;
+        the others take the `routing` (ids, weights, global scale)."""
+        kwargs: dict[str, Any] = (
+            {}
+            if buf.combine_reduction == _PLANNED_REDUCTION
+            else dict(zip(("topk_idx", "topk_weights", "global_scale"), routing))
+        )
+        kwargs.update(out=out, return_recv_hook=recv_hook)
+        if accumulate:
+            kwargs["accumulate"] = True
+        return buf.combine(expert_out.contiguous(), handle, **kwargs)
+
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
 
@@ -968,22 +1033,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         if not isinstance(fused_experts, BatchedHummingGroupedExperts):
             return
-        buf = self._buffer(0)
-        dispatch_dtype = getattr(buf, "dispatch_dtype", None)
-        wire_mxfp8 = (
-            getattr(buf, "dispatch_layout", None) is not None
-            and dispatch_dtype == "raw"
-        )
-        wire_fp8 = (
-            not wire_mxfp8
-            and isinstance(dispatch_dtype, str)
-            and self._use_wire_fp8_output(
-                dispatch_dtype,
+        if any(
+            self._wire_modes(
+                self._buffer(0),
                 fused_experts.quant_config,
                 fused_experts.expects_unquantized_inputs,
             )
-        )
-        if wire_mxfp8 or wire_fp8:
+        ):
             fused_experts.skip_w13_input_quant_workspace = True
 
     def supports_expert_pipeline(self) -> bool:
@@ -1411,19 +1467,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         dispatch_dtype_0 = buf0.dispatch_dtype
         dispatch_dtype_1 = buf1.dispatch_dtype
-        wire_mxfp8_0 = (
-            getattr(buf0, "dispatch_layout", None) is not None
-            and dispatch_dtype_0 == "raw"
+        wire_mxfp8_0, wire_fp8_0 = self._wire_modes(
+            buf0, quant_config, defer_input_quant
         )
-        wire_mxfp8_1 = (
-            getattr(buf1, "dispatch_layout", None) is not None
-            and dispatch_dtype_1 == "raw"
-        )
-        wire_fp8_0 = not wire_mxfp8_0 and self._use_wire_fp8_output(
-            dispatch_dtype_0, quant_config, defer_input_quant
-        )
-        wire_fp8_1 = not wire_mxfp8_1 and self._use_wire_fp8_output(
-            dispatch_dtype_1, quant_config, defer_input_quant
+        wire_mxfp8_1, wire_fp8_1 = self._wire_modes(
+            buf1, quant_config, defer_input_quant
         )
         x_mxfp8: torch.Tensor | None = None
         x_mxfp8_scales: torch.Tensor | None = None
@@ -1511,55 +1559,23 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         ) -> Any:
             if wire_mxfp8:
                 assert x_mxfp8 is not None and x_mxfp8_scales is not None
-                raw_kwargs: dict[str, Any] = dict(
-                    x_scales=x_mxfp8_scales,
-                    input_dtype="raw",
-                    output_dtype="wire",
-                    return_recv_hook=False,
-                )
-                if wave_out is not None:
-                    raw_kwargs["out"] = wave_out
-                return buf.dispatch(x_mxfp8, wave_ids, **raw_kwargs)
-            dispatch_kwargs: dict[str, Any] = dict(
-                input_dtype="bf16",
-                output_dtype="wire",
-                nvfp4_global_scale=self.nvfp4_global_scale,
-                topk_weights=weights_f32 if planned else None,
-                return_recv_hook=False,
-            )
-            if wave_out is not None:
-                dispatch_kwargs["out"] = wave_out
-            return buf.dispatch(x_in, wave_ids, **dispatch_kwargs)
+                return self._dispatch(buf, x_mxfp8, wave_ids, wave_out, x_mxfp8_scales)
+            weights = weights_f32 if planned else None
+            return self._dispatch(buf, x_in, wave_ids, wave_out, None, weights)
 
         def _combine_wave(
             buf: Any,
             expert_out: torch.Tensor,
             handle: Any,
             wave_ids: torch.Tensor,
-            planned: bool,
             global_scale: torch.Tensor | None,
             *,
             accumulate: bool,
             return_recv_hook: bool,
         ) -> Any:
-            expert_out_c = expert_out.contiguous()
-            if planned:
-                return buf.combine(
-                    expert_out_c,
-                    handle,
-                    out=output,
-                    return_recv_hook=return_recv_hook,
-                    accumulate=accumulate,
-                )
-            return buf.combine(
-                expert_out_c,
-                handle,
-                topk_idx=wave_ids,
-                topk_weights=weights_f32,
-                global_scale=global_scale,
-                out=output,
-                return_recv_hook=return_recv_hook,
-                accumulate=accumulate,
+            routing = (wave_ids, weights_f32, global_scale)
+            return self._combine(
+                buf, expert_out, handle, output, routing, return_recv_hook, accumulate
             )
 
         # 1. Enqueue D0 (overlap SMs) on comm_stream_0 and D1 (overlap SMs) on
@@ -1693,7 +1709,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     expert_out_0,
                     d0.handle,
                     wave0_ids,
-                    planned_0,
                     global_scale_0,
                     accumulate=False,
                     return_recv_hook=True,
@@ -1709,7 +1724,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 expert_out_0,
                 d0.handle,
                 wave0_ids,
-                planned_0,
                 global_scale_0,
                 accumulate=False,
                 return_recv_hook=True,
@@ -1778,7 +1792,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         expert_out_1,
                         d1.handle,
                         wave1_ids,
-                        planned_1,
                         global_scale_1,
                         accumulate=True,
                         return_recv_hook=True,
@@ -1792,7 +1805,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         expert_out_1,
                         d1.handle,
                         wave1_ids,
-                        planned_1,
                         global_scale_1,
                         accumulate=True,
                         return_recv_hook=False,
@@ -1805,7 +1817,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 expert_out_1,
                 d1.handle,
                 wave1_ids,
-                planned_1,
                 global_scale_1,
                 accumulate=True,
                 return_recv_hook=False,
@@ -1974,13 +1985,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         num_buf_slots = len(self.buffers)
         dispatch_dtypes = tuple(b.dispatch_dtype for b in self.buffers)
-        wire_mxfp8 = tuple(
-            getattr(b, "dispatch_layout", None) is not None and dt == "raw"
-            for b, dt in zip(self.buffers, dispatch_dtypes, strict=True)
-        )
-        wire_fp8 = tuple(
-            not mxfp8 and self._use_wire_fp8_output(dt, quant_config, defer_input_quant)
-            for mxfp8, dt in zip(wire_mxfp8, dispatch_dtypes, strict=True)
+        wire_mxfp8, wire_fp8 = zip(
+            *(
+                self._wire_modes(b, quant_config, defer_input_quant)
+                for b in self.buffers
+            ),
+            strict=True,
         )
         planned = tuple(b.combine_reduction == _PLANNED_REDUCTION for b in self.buffers)
 
@@ -2072,25 +2082,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             disp_out = dispatch_outs[slot]
             if wire_mxfp8[slot]:
                 assert x_mxfp8 is not None and x_mxfp8_scales is not None
-                raw_kwargs: dict[str, Any] = dict(
-                    x_scales=x_mxfp8_scales[start:end],
-                    input_dtype="raw",
-                    output_dtype="wire",
-                    return_recv_hook=False,
-                )
-                if disp_out is not None:
-                    raw_kwargs["out"] = disp_out
-                return buf.dispatch(x_mxfp8[start:end], ids_c, **raw_kwargs)
-            dispatch_kwargs: dict[str, Any] = dict(
-                input_dtype="bf16",
-                output_dtype="wire",
-                nvfp4_global_scale=self.nvfp4_global_scale,
-                topk_weights=weights_f32[start:end] if planned[slot] else None,
-                return_recv_hook=False,
-            )
-            if disp_out is not None:
-                dispatch_kwargs["out"] = disp_out
-            return buf.dispatch(x_in[start:end], ids_c, **dispatch_kwargs)
+                scales = x_mxfp8_scales[start:end]
+                return self._dispatch(buf, x_mxfp8[start:end], ids_c, disp_out, scales)
+            weights = weights_f32[start:end] if planned[slot] else None
+            return self._dispatch(buf, x_in[start:end], ids_c, disp_out, None, weights)
 
         def _combine_chunk(
             chunk_idx: int,
@@ -2101,26 +2096,19 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             accumulate: bool,
         ) -> Any:
             start, end = chunk_ranges[chunk_idx]
-            buf = self.buffers[slot]
-            expert_out_c = expert_out.contiguous()
-            out_c = dest[start:end]
-            if planned[slot]:
-                return buf.combine(
-                    expert_out_c,
-                    handle,
-                    out=out_c,
-                    return_recv_hook=False,
-                )
-            combine_kwargs: dict[str, Any] = dict(
-                topk_idx=dispatch_topk_ids[start:end],
-                topk_weights=weights_f32[start:end],
-                global_scale=global_scales[slot],
-                out=out_c,
-                return_recv_hook=False,
+            routing = (
+                dispatch_topk_ids[start:end],
+                weights_f32[start:end],
+                global_scales[slot],
             )
-            if accumulate:
-                combine_kwargs["accumulate"] = True
-            return buf.combine(expert_out_c, handle, **combine_kwargs)
+            return self._combine(
+                self.buffers[slot],
+                expert_out,
+                handle,
+                dest[start:end],
+                routing,
+                accumulate=accumulate,
+            )
 
         # 1. Enqueue D(0) on disp_stream immediately after chunk-0 quantization.
         d_slots: list[Any | None] = [None] * num_buf_slots
@@ -2429,7 +2417,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     @staticmethod
     def _use_wire_fp8_output(
-        dispatch_dtype: str,
+        dispatch_dtype: str | None,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool,
     ) -> bool:
@@ -2587,17 +2575,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             self._map_global_to_physical_ids(topk_ids).to(torch.int32).contiguous()
         )
         dispatch_dtype = buf.dispatch_dtype
-        wire_mxfp8 = (
-            getattr(buf, "dispatch_layout", None) is not None
-            and dispatch_dtype == "raw"
-        )
-        wire_fp8 = not wire_mxfp8 and self._use_wire_fp8_output(
-            dispatch_dtype, quant_config, defer_input_quant
-        )
+        wire_mxfp8, wire_fp8 = self._wire_modes(buf, quant_config, defer_input_quant)
 
         x_q_ref: torch.Tensor | None = None
         x_scales_ref: torch.Tensor | None = None
         dispatch_weights_ref: torch.Tensor | None = None
+        wire: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
         if wire_mxfp8:
             x_q, x_scales = _quantize_mxfp8_packed(x_in)
             x_q_ref, x_scales_ref = x_q, x_scales
@@ -2621,15 +2604,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(x_q, comm_s)
                 self._record_stream(x_scales, comm_s)
                 self._record_stream(dispatch_topk_ids, comm_s)
-            raw_kwargs: dict[str, Any] = dict(
-                x_scales=x_scales,
-                input_dtype="raw",
-                output_dtype="wire",
-                return_recv_hook=do_recv_hook,
-            )
-            if dispatch_out is not None:
-                raw_kwargs["out"] = dispatch_out
-            result = buf.dispatch(x_q, dispatch_topk_ids, **raw_kwargs)
+            wire = (x_q, x_scales, None)
         else:
             planned = buf.combine_reduction == _PLANNED_REDUCTION
             dispatch_weights = None
@@ -2663,16 +2638,17 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             # Always keep output_dtype="wire": for bf16 this is already BF16,
             # and for fp8/nvfp4 we decode only valid rows in _postprocess_recv
             # instead of letting FlashInfer zero all capacity padding rows.
-            disp_kwargs: dict[str, Any] = dict(
-                input_dtype="bf16",
-                output_dtype="wire",
-                nvfp4_global_scale=self.nvfp4_global_scale,
-                topk_weights=dispatch_weights,
-                return_recv_hook=do_recv_hook,
-            )
-            if dispatch_out is not None:
-                disp_kwargs["out"] = dispatch_out
-            result = buf.dispatch(x_in, dispatch_topk_ids, **disp_kwargs)
+            wire = (x_in, None, dispatch_weights)
+        x_wire, wire_scales, wire_weights = wire
+        result = self._dispatch(
+            buf,
+            x_wire,
+            dispatch_topk_ids,
+            dispatch_out,
+            wire_scales,
+            wire_weights,
+            do_recv_hook,
+        )
         self.handles[a2a_idx] = result.handle
 
         def _receiver() -> mk.PrepareResultType:
@@ -2797,18 +2773,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         combine_topk_weights_ref: torch.Tensor | None = None
         global_scale_ref: torch.Tensor | None = None
 
+        routing: tuple[torch.Tensor | None, ...] = ()
         if buf.combine_reduction == _PLANNED_REDUCTION:
             if use_comm_stream:
                 dbo_switch_to_comm_sync()
                 comm_s = current_stream()
                 self._record_stream(expert_out, comm_s)
                 self._record_stream(output, comm_s)
-            result = buf.combine(
-                expert_out,
-                handle,
-                out=output,
-                return_recv_hook=do_recv_hook,
-            )
         else:
             combine_topk_ids = (
                 self._map_global_to_physical_ids(topk_ids).to(torch.int32).contiguous()
@@ -2835,15 +2806,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(combine_topk_weights, comm_s)
                 self._record_stream(global_scale, comm_s)
                 self._record_stream(output, comm_s)
-            result = buf.combine(
-                expert_out,
-                handle,
-                topk_idx=combine_topk_ids,
-                topk_weights=combine_topk_weights,
-                global_scale=global_scale,
-                out=output,
-                return_recv_hook=do_recv_hook,
-            )
+            routing = (combine_topk_ids, combine_topk_weights, global_scale)
+        result = self._combine(buf, expert_out, handle, output, routing, do_recv_hook)
 
         if use_comm_stream:
             # Return to compute_stream immediately so shared_experts runs in
