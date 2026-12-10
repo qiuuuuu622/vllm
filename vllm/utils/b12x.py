@@ -169,29 +169,10 @@ def _dsv41_boundary_subgraph_plan_sizes(vllm_config: "VllmConfig") -> tuple[int,
         or max_num_tokens <= 0
     ):
         return ()
-    from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
-        boundary_subgraph_capture_sizes,
-    )
+    from vllm.config.kv_transfer import resolve_dsv41_boundary_subgraph_plan
 
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    hf_config = getattr(model_config, "hf_config", None)
-    window = int(
-        getattr(hf_text_config, "sliding_window", None)
-        or getattr(hf_config, "sliding_window", None)
-        or 128
-    )
-    num_spec = int(getattr(vllm_config, "num_scheduled_spec_tokens", 0) or 0)
-    max_decode_tokens = min(max_num_seqs * (1 + num_spec), max_num_tokens)
-    max_decoder_tokens = min(max_decode_tokens + 2 * window, max_num_tokens)
-    sizes = set(boundary_subgraph_capture_sizes(max_decode_tokens, window=window))
-    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
-    get_custom = getattr(kv_cfg, "get_dsv41_boundary_decoder_cudagraph_sizes", None)
-    custom_decoder_sizes = get_custom() if callable(get_custom) else None
-    if custom_decoder_sizes is not None:
-        sizes.update(int(s) for s in custom_decoder_sizes if int(s) > 0)
-    else:
-        sizes.update(boundary_subgraph_capture_sizes(max_decoder_tokens, window=window))
-    return tuple(sorted(sizes))
+    plan = resolve_dsv41_boundary_subgraph_plan(vllm_config)
+    return tuple(sorted({*plan.encoder_sizes, *plan.decoder_sizes}))
 
 
 def b12x_plan_capacity(vllm_config: "VllmConfig") -> tuple[int, tuple[int, ...]]:

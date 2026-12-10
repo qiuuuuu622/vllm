@@ -3362,15 +3362,58 @@ def test_boundary_encoder_full_cudagraph_mode_buckets_replay_and_isolation(monke
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
 
-    # 1. `boundary_decode_request_sizes` honors cap and explicit empty list
-    cfg_cap = _make_full_boundary_cg_vllm_config(
-        max_num_seqs=128,
+    # 1. `boundary_decode_request_sizes` preserves configured D-side request
+    #    buckets (capped by max_num_seqs / max(capture_sizes)), honors explicit
+    #    empty list, and falls back to capture_sizes only when unset.
+    tuned_22 = [
+        1,
+        2,
+        4,
+        8,
+        12,
+        15,
+        19,
+        22,
+        25,
+        28,
+        31,
+        35,
+        39,
+        44,
+        49,
+        54,
+        59,
+        64,
+        70,
+        78,
+        86,
+        96,
+    ]
+    cfg_tuned = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=96,
         max_num_batched_tokens=768,
-        decode_req_sizes=list(range(1, 65)),
+        decode_req_sizes=[*tuned_22, 128],
     )
     enc_sizes = boundary_subgraph_capture_sizes(768, window=128)
-    req_sizes = boundary_decode_request_sizes(cfg_cap, enc_sizes)
-    assert req_sizes == [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+    assert boundary_decode_request_sizes(cfg_tuned, enc_sizes) == tuned_22
+
+    cfg_none = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=64,
+        max_num_batched_tokens=768,
+        decode_req_sizes=None,
+    )
+    assert boundary_decode_request_sizes(cfg_none, enc_sizes) == [
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        64,
+    ]
 
     cfg_empty = _make_full_boundary_cg_vllm_config(
         max_num_seqs=16, max_num_batched_tokens=64, decode_req_sizes=[]

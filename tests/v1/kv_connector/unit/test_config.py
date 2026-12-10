@@ -5,7 +5,7 @@
 
 import sys
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -388,6 +388,218 @@ def test_dsv41_adaptive_replay_budget_and_boundary_cg_sizes_parsing():
                     "dsv41_boundary_decoder_cudagraph_sizes": bad_sizes
                 },
             ).get_dsv41_boundary_decoder_cudagraph_sizes()
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_replay_budget_redundant_max_and_min_validation(caplog):
+    from vllm.config.kv_transfer import Dsv41ReplayBudget
+
+    # Redundant max >= target - 1 is a no-op for all co-running steps (D >= 1):
+    # warn and normalize max_tokens_per_step to None.
+    for max_tok, target_tok, min_tok in (
+        (512, 512, 128),
+        (1024, 768, 128),
+        (159, 160, 64),
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            budget = Dsv41ReplayBudget(
+                max_tokens_per_step=max_tok,
+                target_total_tokens=target_tok,
+                min_tokens_per_step=min_tok,
+            )
+        assert budget.max_tokens_per_step is None
+        assert budget == Dsv41ReplayBudget(
+            target_total_tokens=target_tok,
+            min_tokens_per_step=min_tok,
+        )
+        assert "has no effect" in caplog.text
+
+    # Active max <= target - 2 binds at D=1 and is preserved without warning.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        active = Dsv41ReplayBudget(
+            max_tokens_per_step=158,
+            target_total_tokens=160,
+            min_tokens_per_step=64,
+        )
+    assert active.max_tokens_per_step == 158
+    assert active.step_budget(1) == 158
+    assert active.step_budget(3) == 157
+    assert caplog.text == ""
+
+    # Production max=128, target=256, min=128 stays active without warning.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        prod = Dsv41ReplayBudget(
+            max_tokens_per_step=128,
+            target_total_tokens=256,
+            min_tokens_per_step=128,
+        )
+    assert prod.max_tokens_per_step == 128
+    assert prod.step_budget(16) == 128
+    assert caplog.text == ""
+
+    # min > target is rejected.
+    with pytest.raises(ValueError, match="must not exceed"):
+        Dsv41ReplayBudget(target_total_tokens=128, min_tokens_per_step=160)
+
+
+@pytest.mark.skip_global_cleanup
+def test_dsv41_boundary_subgraph_plan_aligns_768_budget_and_cg_sizes():
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.config.kv_transfer import (
+        resolve_dsv41_boundary_subgraph_plan,
+        resolve_dsv41_replay_budget,
+    )
+
+    def _make_decode_cfg(
+        extra_config: dict[str, Any],
+        *,
+        max_num_seqs: int = 96,
+        num_spec: int = 4,
+        max_num_batched_tokens: int = 1024,
+        enforce_eager: bool = False,
+        cudagraph_mode: CUDAGraphMode = CUDAGraphMode.FULL_DECODE_ONLY,
+        is_producer: bool = False,
+    ) -> VllmConfig:
+        return cast(
+            VllmConfig,
+            SimpleNamespace(
+                uses_dsv41_encoder_only_handoff=True,
+                is_dsv41_encoder_only_prefill=is_producer,
+                num_scheduled_spec_tokens=num_spec,
+                scheduler_config=SimpleNamespace(
+                    max_num_seqs=max_num_seqs,
+                    max_num_batched_tokens=max_num_batched_tokens,
+                ),
+                model_config=SimpleNamespace(
+                    enforce_eager=enforce_eager,
+                    hf_text_config=SimpleNamespace(sliding_window=128),
+                    hf_config=SimpleNamespace(sliding_window=128),
+                ),
+                compilation_config=SimpleNamespace(
+                    cudagraph_mode=cudagraph_mode,
+                    use_breakable_cudagraph=True,
+                ),
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="NixlConnector",
+                    kv_role="kv_producer" if is_producer else "kv_consumer",
+                    dsv41_encoder_only_prefill=True,
+                    kv_connector_extra_config=extra_config,
+                ),
+            ),
+        )
+
+    # Default PRO 6000 geometry (96 * 5 = 480 decode + 2 * 128 = 736):
+    # no explicit replay config still binds idle & mixed replay to <= 736.
+    plan_default = resolve_dsv41_boundary_subgraph_plan(_make_decode_cfg({}))
+    assert plan_default.max_decode_tokens == 480
+    assert plan_default.max_decoder_tokens == 736
+    assert plan_default.decoder_sizes[-1] == 736
+    assert plan_default.replay_budget is not None
+    assert plan_default.replay_budget.step_budget(0) == 736
+    for d in range(0, 481, 16):
+        b = plan_default.replay_budget.step_budget(d)
+        assert b is not None
+        assert d + b <= plan_default.max_decoder_tokens
+
+    # Target=768 (including KB adapt1024 with redundant max=1024):
+    # decoder CG cap expands from 736 -> 768 (NOT 1504!) so 768 never falls
+    # back to eager.
+    for extra in (
+        {
+            "dsv41_replay_target_total_tokens": 768,
+            "dsv41_min_replay_tokens_per_step": 128,
+        },
+        {
+            "dsv41_max_replay_tokens_per_step": 1024,
+            "dsv41_replay_target_total_tokens": 768,
+            "dsv41_min_replay_tokens_per_step": 128,
+        },
+    ):
+        plan_768 = resolve_dsv41_boundary_subgraph_plan(_make_decode_cfg(extra))
+        assert plan_768.max_decoder_tokens == 768
+        assert 768 in plan_768.decoder_sizes
+        assert plan_768.decoder_sizes[-1] == 768
+        assert plan_768.replay_budget is not None
+        assert plan_768.replay_budget.max_tokens_per_step is None
+        assert plan_768.replay_budget.step_budget(0) == 768
+        for d in (0, 1, 16, 128, 320, 480):
+            b = plan_768.replay_budget.step_budget(d)
+            assert b is not None
+            assert d + b <= plan_768.decoder_sizes[-1]
+
+    # Non-grid target (600) is included directly in decoder_sizes (zero pad).
+    plan_600 = resolve_dsv41_boundary_subgraph_plan(
+        _make_decode_cfg(
+            {
+                "dsv41_replay_target_total_tokens": 600,
+                "dsv41_min_replay_tokens_per_step": 128,
+            }
+        )
+    )
+    assert 600 in plan_600.decoder_sizes
+    assert plan_600.max_decoder_tokens == 736
+
+    # Static max=512 (no target): max_decode(480) + 512 = 992 is covered!
+    plan_static = resolve_dsv41_boundary_subgraph_plan(
+        _make_decode_cfg({"dsv41_max_replay_tokens_per_step": 512})
+    )
+    assert plan_static.max_decoder_tokens == 992
+    assert plan_static.decoder_sizes[-1] == 992
+
+    # Target > max_num_batched_tokens clamps cleanly to max_num_batched_tokens.
+    plan_clamped = resolve_dsv41_boundary_subgraph_plan(
+        _make_decode_cfg(
+            {
+                "dsv41_replay_target_total_tokens": 1536,
+                "dsv41_min_replay_tokens_per_step": 128,
+            },
+            max_num_batched_tokens=1024,
+        )
+    )
+    assert plan_clamped.max_decoder_tokens == 1024
+    assert plan_clamped.replay_budget is not None
+    assert plan_clamped.replay_budget.target_total_tokens == 1024
+
+    # Explicit custom decoder CG sizes: target <= max passes, target > max fails.
+    plan_custom_ok = resolve_dsv41_boundary_subgraph_plan(
+        _make_decode_cfg(
+            {
+                "dsv41_max_replay_tokens_per_step": 128,
+                "dsv41_replay_target_total_tokens": 256,
+                "dsv41_boundary_decoder_cudagraph_sizes": [160, 256, 384, 512],
+            }
+        )
+    )
+    assert plan_custom_ok.decoder_sizes == (160, 256, 384, 512)
+    assert plan_custom_ok.replay_budget is not None
+    assert plan_custom_ok.replay_budget.step_budget(0) == 512
+
+    with pytest.raises(ValueError, match="exceeds boundary decoder CUDA graph max"):
+        resolve_dsv41_boundary_subgraph_plan(
+            _make_decode_cfg(
+                {
+                    "dsv41_replay_target_total_tokens": 768,
+                    "dsv41_boundary_decoder_cudagraph_sizes": [160, 256, 512],
+                }
+            )
+        )
+
+    # Eager, CUDAGraphMode.NONE, and Producer do NOT impose a CG max_step_tokens.
+    for cfg in (
+        _make_decode_cfg({}, enforce_eager=True),
+        _make_decode_cfg({}, cudagraph_mode=CUDAGraphMode.NONE),
+        _make_decode_cfg({}, is_producer=True),
+    ):
+        assert resolve_dsv41_replay_budget(cfg) is None
+    eager_with_target = resolve_dsv41_replay_budget(
+        _make_decode_cfg({"dsv41_replay_target_total_tokens": 768}, enforce_eager=True)
+    )
+    assert eager_with_target is not None
+    assert eager_with_target.max_step_tokens is None
+    assert eager_with_target.step_budget(0) is None
 
 
 class _StubLMCacheMPConnector:
