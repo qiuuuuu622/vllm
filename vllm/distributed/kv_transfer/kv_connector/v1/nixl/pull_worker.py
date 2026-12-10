@@ -122,6 +122,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             return
         self._apply_direct_load_settle(req_id, *self._direct_loads.on_nixl_done(req_id))
 
+    @property
+    def _dsv41_handoff(self) -> bool:
+        """Whether a DeepSeek-V4.1 encoder-only or exact-YOCO producer's blocks
+        pair with ours by position (`_pair_blocks`): a sliding-window group's
+        from the last block, any other group's from our prefix hit, as P may
+        hold a partial final block that D dropped before bounded replay."""
+        config = getattr(self, "vllm_config", None)
+        return (
+            getattr(config, "uses_dsv41_encoder_only_handoff", False) is True
+            or getattr(config, "uses_dsv41_exact_yoco_handoff", False) is True
+        )
+
+    def _is_sliding_window(self, group: int) -> bool:
+        manager = self.kv_cache_config.transfer_groups[group].manager_cls
+        return issubclass(manager, SlidingWindowManager)
+
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
@@ -352,34 +368,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             return
 
-        # The remote cache group each of ours pairs with (`_pair_regions`).
-        remote_group_ids = self.remote_group_ids[engine_id]
-        remote_logical_block_ids = meta.remote.block_ids
-        worker_vllm_config = getattr(self, "vllm_config", None)
-        if (
-            (
-                getattr(worker_vllm_config, "uses_dsv41_encoder_only_handoff", False)
-                is True
-                or getattr(worker_vllm_config, "uses_dsv41_exact_yoco_handoff", False)
-                is True
-            )
-            and not dcp_active
-            and local_block_ids
-        ):
-            remote_logical_block_ids = self._align_encoder_only_remote_blocks(
-                meta, remote_group_ids, different_block_sizes
-            )
         remote_block_ids = self._logical_to_kernel_block_ids(
-            remote_logical_block_ids, self._remote_physical_blocks_per_group[engine_id]
+            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
         )
         meta.remote.block_ids = remote_block_ids
+        # The remote cache group each of ours pairs with (`_pair_regions`).
+        remote_group_ids = self.remote_group_ids[engine_id]
         # Our blocks of each cache group and the remote's they are read from,
         # per remote rank.
         reads: dict[int, tuple[BlockIds, BlockIds]] = {}
         if not local_block_ids:
             # A full prefix cache hit reads none: _read_blocks just notifies P.
             reads = {rank: ([], []) for rank in all_source_ranks}
-        elif not (dcp_active or different_block_sizes):
+        elif not (dcp_active or different_block_sizes or self._dsv41_handoff):
             # Both sides hold the same blocks: read the remote's past our
             # prefix cache hit.
             local_block_ids, remote_block_ids = self._apply_prefix_caching(
@@ -406,6 +407,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
             num_tokens = meta.remote.num_tokens if not dcp_active else None
+            if self._dsv41_handoff:
+                if different_block_sizes:
+                    raise NotImplementedError(
+                        "DeepSeek-V4.1 handoff pulls require matching producer "
+                        "and consumer KV block geometry."
+                    )
+                # Whole blocks are read, as P and D share their geometry.
+                num_tokens = None
 
             def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
                 """Our blocks of a cache group and the remote rank's blocks
@@ -434,6 +443,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # DCP shares out a request's blocks from its first, so the
                 # blocks in our prefix cache have to be counted.
                 counts_from_first_token = dcp_active and not replicated
+                if self._dsv41_handoff:
+                    counts_from_first_token = not self._is_sliding_window(group)
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
                     rank,
@@ -454,6 +465,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # receive post-process zeroes what no read covers.
                 if covered[group].start and replicated:
                     raise ValueError("Remote KV pages do not cover the requested range")
+                if covered[group].start and self._dsv41_handoff:
+                    raise ValueError(
+                        "DeepSeek-V4.1 handoff producer blocks do not cover the "
+                        "consumer's blocks."
+                    )
                 return local, remote
 
             for rank in all_source_ranks:
@@ -538,62 +554,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_agent_name=agent,
                 )
                 self.xfer_stats.record_failed_notification()
-
-    def _align_encoder_only_remote_blocks(
-        self,
-        meta: ReqMeta,
-        remote_group_ids: list[int],
-        different_block_sizes: bool,
-    ) -> BlockIds:
-        """The remote's logical blocks of each group that hold our uncached
-        range, for a DeepSeek-V4.1 encoder-only producer."""
-        assert meta.remote is not None
-        if different_block_sizes:
-            raise NotImplementedError(
-                "Encoder-only NIXL pulls require matching producer and "
-                "consumer KV block geometry."
-            )
-        transfer_groups = self.kv_cache_config.transfer_group_ids
-        remote_block_ids = meta.remote.block_ids
-        if (
-            len(remote_block_ids) != len(transfer_groups)
-            or len(meta.local_block_ids) != len(transfer_groups)
-            or len(meta.local_num_computed_blocks)
-            != len(self.kv_cache_config.kv_cache_groups)
-        ):
-            raise ValueError("Encoder-only NIXL transfer groups do not match.")
-        aligned_remote = [list(group) for group in remote_block_ids]
-        for group_index, local_group in enumerate(meta.local_block_ids):
-            remote_group_index = remote_group_ids[group_index]
-            remote_group = remote_block_ids[remote_group_index]
-            if not local_group:
-                aligned_remote[remote_group_index] = []
-                continue
-            group = self.kv_cache_config.transfer_groups[group_index]
-            if issubclass(group.manager_cls, SlidingWindowManager):
-                num_local = len(local_group)
-                if num_local > len(remote_group):
-                    raise ValueError(
-                        "Encoder-only NIXL producer sliding-window blocks "
-                        "do not cover the consumer's live tail."
-                    )
-                # Both P and D end at the same last prompt block; P's
-                # clipped tail may include a leading null block when
-                # `num_tokens % block_size == 0`, so align from the tail.
-                aligned_remote[remote_group_index] = list(remote_group[-num_local:])
-                continue
-            cached = meta.local_num_computed_blocks[transfer_groups[group_index]]
-            end = cached + len(local_group)
-            if end > len(remote_group):
-                raise ValueError(
-                    "Encoder-only NIXL producer blocks do not cover "
-                    "the consumer's uncached range."
-                )
-            # The producer may hold a partial final block that D
-            # discarded before bounded replay. Match positions using
-            # D's actual local hit, not the difference in list lengths.
-            aligned_remote[remote_group_index] = list(remote_group[cached:end])
-        return aligned_remote
 
     def _read_blocks(
         self,
