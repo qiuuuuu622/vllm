@@ -3129,7 +3129,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CONFIG_ROOT",
         "LD_LIBRARY_PATH",
         "VLLM_SERVER_DEV_MODE",
-        "VLLM_WEIGHT_SNAPSHOT_DIR",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
@@ -3139,9 +3138,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_NIXL_SIDE_CHANNEL_PORT",
         "VLLM_GPU_NIC_PCIE_MAPPING",
         "VLLM_NIC_SELECTION_VARS",
-        "VLLM_WEIGHT_CACHE_RDMA_HOST",
-        "VLLM_WEIGHT_CACHE_RDMA_DEVICE",
-        "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL",
         "VLLM_P2P_SIDE_CHANNEL_HOST",
         "VLLM_P2P_SIDE_CHANNEL_PORT",
         "VLLM_P2P_MAX_PEERS",
@@ -3155,17 +3151,10 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MOONCAKE_CONNECTOR_TIMEOUT",
         "VLLM_MOONCAKE_LOAD_RECV_THREADS",
         "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO",
-        "VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES",
-        "VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S",
         "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE",
         "VLLM_MOONCAKE_STORE_TIER_LOG",
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
         "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS",
-        "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS",
-        "VLLM_DP_SETTLE_KV_LOAD_STEPS",
-        "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS",
-        "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE",
-        "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM",
         "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",
@@ -3199,9 +3188,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_TUNED_CONFIG_FOLDER",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS",
-        # Whether to cache CuTe DSL results; not a kernel compile option.
-        "VLLM_CUTE_DSL_COMPILE_CACHE",
-        "VLLM_CUTE_DSL_AOT_CACHE",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_MAX_TOKENIZE_TOKENS",
@@ -3257,11 +3243,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
-        # Debugging flag for CUDA graph capture warmup; keeps compile caches shared.
-        "VLLM_CUDAGRAPH_WARMUP_ALL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
-        "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S",
         # Runtime-only host/platform probes, library locations, diagnostics, and
         # loader I/O knobs: change neither compiled graphs nor processed weights.
         "VLLM_CONFIDENTIAL_COMPUTE",
@@ -3275,11 +3258,12 @@ def compile_factors() -> dict[str, object]:
         "VLLM_ENABLE_CUDAGRAPH_GC",
         "VLLM_GPU_SYNC_CHECK",
         "VLLM_FASTSAFETENSORS_QUEUE_SIZE",
-        "VLLM_DSPARK_SUFFIX_MIN_N",
-        "VLLM_DSPARK_SUFFIX_MAX_N",
-        "VLLM_DSPARK_SUFFIX_MAX_WINDOW",
-        "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS",
     }
+
+    # The fork's env vars are declared one by one in `vllm.envs_compile_factors`.
+    from vllm.envs_compile_factors import COMPILE_FACTORS, NOT_COMPILE_FACTORS
+
+    ignored_factors |= NOT_COMPILE_FACTORS.keys()
 
     from vllm.config.utils import normalize_value
 
@@ -3299,6 +3283,11 @@ def compile_factors() -> dict[str, object]:
             continue
 
         factors[factor] = normalize_value(raw)
+
+    # Compile factors the fork reads without registering them above.
+    for factor in COMPILE_FACTORS:
+        if factor not in environment_variables:
+            factors[factor] = normalize_value(os.getenv(factor))
 
     ray_noset_env_vars = [
         # Refer to
