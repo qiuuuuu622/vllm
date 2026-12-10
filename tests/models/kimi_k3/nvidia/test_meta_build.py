@@ -189,7 +189,6 @@ def test_dcp_workspaces_live_on_the_group_device(monkeypatch, symm_mem):
             a2a.max_num_tokens,
             manager.direct_query_gather_max_tokens,
             manager.v_up_proj_combine,
-            manager.b12x_dcp_a2a,
         )
     assert paths["meta"] == paths["regular"]
 
@@ -203,7 +202,6 @@ def test_rocm_mailbox_gate_reads_the_group_device(monkeypatch):
     for name in (
         "get_direct_dcp_a2a_workspace",
         "get_direct_dcp_q_gather_workspace",
-        "get_b12x_pcie_dcp_a2a",
     ):
         monkeypatch.setattr(dcp, name, lambda *args, **kwargs: None)
     mailboxes: list[tuple[torch.device, int]] = []
