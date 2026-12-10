@@ -885,6 +885,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
             masked_activation_params,
             masked_gated_activation,
+            masked_gated_activation_mxfp8,
+            masked_mxfp8_supported,
         )
 
         if input_scale is not None:
@@ -930,34 +932,57 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             layout = "scatter"
 
         token_scales = scale2 if mode.has_secondary_scale else scale
+        workspace_group_scales = (
+            group_scales
+            if mode.has_group_scale
+            and group_scales is not None
+            and quanted_input is not None
+            and group_scales.size(0) == quanted_input.size(0)
+            else None
+        )
         masked_params = None
+        masked_mxfp8 = False
         if (
             layout == "grouped_mask"
             and activation is not None
             and quanted_input is not None
             and expert_tokens is not None
             and num_valid_tokens is None
-            and not mode.should_quantize
             and not has_transform
         ):
-            # Activation only: process each expert's valid rows, not the
-            # whole batched capacity Humming's kernel launches CTAs for.
-            masked_params = masked_activation_params(activation, self.activation_config)
+            # Process each expert's valid rows, not the whole batched capacity
+            # Humming's kernel launches CTAs for: activation only, or
+            # activation + dynamic MXFP8 into the workspace group scales.
+            if not mode.should_quantize:
+                masked_params = masked_activation_params(
+                    activation, self.activation_config
+                )
+            elif (
+                workspace_group_scales is not None
+                and token_scales is None
+                and masked_mxfp8_supported(config, quanted_input.size(1))
+            ):
+                masked_params = masked_activation_params(
+                    activation, self.activation_config
+                )
+                masked_mxfp8 = masked_params is not None
         if masked_params is not None:
             assert expert_tokens is not None and quanted_input is not None
-            inputs = masked_gated_activation(
-                inputs, quanted_input, expert_tokens, masked_params
-            )
-            group_scales_out = None
+            if masked_mxfp8:
+                assert workspace_group_scales is not None
+                inputs, group_scales_out = masked_gated_activation_mxfp8(
+                    inputs,
+                    quanted_input,
+                    workspace_group_scales,
+                    expert_tokens,
+                    masked_params,
+                )
+            else:
+                inputs = masked_gated_activation(
+                    inputs, quanted_input, expert_tokens, masked_params
+                )
+                group_scales_out = None
         else:
-            workspace_group_scales = (
-                group_scales
-                if mode.has_group_scale
-                and group_scales is not None
-                and quanted_input is not None
-                and group_scales.size(0) == quanted_input.size(0)
-                else None
-            )
             # Module attribute, not a function-level import: importing from the
             # lazy facade inside a hot function costs a failed `__path__` lookup
             # per call.
@@ -2269,6 +2294,27 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceDelegate()
 
+    def input_quant_key(self) -> QuantKey | None:
+        """The pre-quantized row format GEMM1 accepts directly (`kMxfp8Dynamic`:
+        E4M3 codes + UE8M0 group-32 scales, row-major, packed four groups per
+        int32 low byte first for Humming)."""
+        from vllm.utils.humming import InputQuantizationMode, dtypes
+
+        config = self.humming_configs["w13"]
+        hadamard = self.quant_config.w1_hadamard_block_size
+        if (hadamard is not None and hadamard > 1) or self.compute_config.get(
+            "use_m_major_input_scale", False
+        ):
+            return None
+        if (
+            config.input_quant_mode == InputQuantizationMode.DynamicGroup
+            and config.a_dtype == dtypes.float8e4m3
+            and config.as_dtype == dtypes.float8e8m0
+            and config.input_scale_group_size == 32
+        ):
+            return kMxfp8Dynamic
+        return None
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.BatchedExperts
@@ -2330,6 +2376,10 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         # [num_experts * max_tokens, K] hidden states above.
         if a1q_scale is not None and a1q_scale.dim() == 3:
             a1q_scale = a1q_scale.view(-1, a1q_scale.size(-1))
+        if a1q_scale is not None and a1q_scale.element_size() == 1:
+            # 1-byte group scales (MXFP8 uint8 UE8M0) pack four groups per
+            # int32 low byte first for Humming.
+            a1q_scale = a1q_scale.contiguous().view(torch.uint8).view(torch.int32)
         valid_shape_m = self.estimate_local_valid_shape_m(
             topk_ids, num_experts=slice_experts
         )
