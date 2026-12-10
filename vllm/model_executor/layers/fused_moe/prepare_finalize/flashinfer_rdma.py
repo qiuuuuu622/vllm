@@ -2517,7 +2517,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     @staticmethod
     def _use_wire_fp8_output(
-        dispatch_dtype: str,
+        dispatch_dtype: str | None,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool,
     ) -> bool:
