@@ -4,8 +4,7 @@
 
 import math
 import time
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -26,19 +25,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqId,
     ReqMeta,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.replicated_dedup import (
-    DEFAULT_FANOUT_CHUNK_MB,
-    FanoutEntry,
-    FanoutPlan,
-    ReplicatedKVDedupCoordinator,
-    TPGroupFanoutBackend,
-    build_region_views,
-    stripe_block_pair,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
 from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -47,30 +36,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _parse_bool_extra_config(val: Any, name: str) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        lower = val.strip().lower()
-        if lower in ("1", "true", "yes", "on"):
-            return True
-        if lower in ("0", "false", "no", "off", ""):
-            return False
-    raise ValueError(f"Invalid boolean value for {name}: {val!r}")
-
-
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
     _direct_loads_state: DirectLoadHolds | None = None
-    _dedup_replicated_kv_enabled: bool = False
-    _dedup_coordinator: ReplicatedKVDedupCoordinator | None = None
-    _replicated_transfer_groups: frozenset[int] = frozenset()
-    _replicated_dedup_regions: frozenset[int] = frozenset()
-
-    @property
-    def dedup_replicated_kv_enabled(self) -> bool:
-        return self._dedup_replicated_kv_enabled
 
     @property
     def _direct_loads(self) -> DirectLoadHolds:
@@ -87,221 +56,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
-        self._init_replicated_kv_dedup(vllm_config)
-
-    def _init_replicated_kv_dedup(self, vllm_config: "VllmConfig") -> None:
-        kv_transfer_config = vllm_config.kv_transfer_config
-        assert kv_transfer_config is not None
-        requested = _parse_bool_extra_config(
-            kv_transfer_config.get_from_extra_config("nixl_dedup_replicated_kv", False),
-            "nixl_dedup_replicated_kv",
-        )
-        if not requested:
-            return
-
-        raw_chunk_mb = kv_transfer_config.get_from_extra_config(
-            "nixl_dedup_fanout_chunk_mb", DEFAULT_FANOUT_CHUNK_MB
-        )
-        chunk_mb = int(raw_chunk_mb)
-        if chunk_mb <= 0:
-            raise ValueError(
-                "nixl_dedup_fanout_chunk_mb must be a positive integer, "
-                f"got {raw_chunk_mb!r}"
-            )
-
-        is_pull_reader = kv_transfer_config.kv_role != "kv_producer" or bool(
-            kv_transfer_config.get_from_extra_config("bidirectional_kv_xfer", False)
-        )
-        if not is_pull_reader:
-            return
-        if (
-            self.world_size <= 1
-            or self.dcp_size != 1
-            or self.pcp_size != 1
-            or self.pp_size != 1
-            or self.use_host_buffer
-        ):
-            logger.info_once(
-                "Disabling nixl_dedup_replicated_kv: requires TP>1, DCP=1, "
-                "PCP=1, PP=1, and direct device KV buffer "
-                "(got TP=%d, DCP=%d, PCP=%d, PP=%d, use_host_buffer=%s).",
-                self.world_size,
-                self.dcp_size,
-                self.pcp_size,
-                self.pp_size,
-                self.use_host_buffer,
-            )
-            return
-
-        self._dedup_replicated_kv_enabled = True
-        self._dedup_coordinator = ReplicatedKVDedupCoordinator(
-            TPGroupFanoutBackend(tp_rank=self.tp_rank, tp_size=self.world_size),
-            max_chunk_bytes=chunk_mb * 1024 * 1024,
-        )
-        logger.info_once(
-            "Enabled nixl_dedup_replicated_kv on TP=%d (fanout_chunk_mb=%d).",
-            self.world_size,
-            chunk_mb,
-        )
-
-    @staticmethod
-    def _is_tp_replicated(spec: KVCacheSpec | None) -> bool:
-        """Whether every TP rank holds the same pages of a layer of `spec`."""
-        if not isinstance(spec, AttentionSpec):
-            return False
-        if spec.max_tp_shards is not None:
-            return spec.max_tp_shards == 1
-        return isinstance(spec, MLAAttentionSpec)
-
-    def _classify_replicated_dedup_targets(
-        self,
-    ) -> tuple[frozenset[int], frozenset[int]]:
-        """Identify local KV regions and transfer groups replicated across TP."""
-        replicated_regions = frozenset(
-            region
-            for region, members in enumerate(self.region_members)
-            if members
-            and not (self._mixed_mem_types and self.region_mem_types[region] == "DRAM")
-            and all(self._is_tp_replicated(self._layer_specs.get(m)) for m in members)
-        )
-        replicated_groups: set[int] = set()
-        transfer_groups = self.kv_cache_config.transfer_groups
-        for group, spec_type in enumerate(self._group_spec_types):
-            if transfer_groups[group].host_resident or not _is_attention_spec(
-                spec_type
-            ):
-                continue
-            regions = [r for r, g in enumerate(self.region_group_ids) if g == group]
-            if regions and all(r in replicated_regions for r in regions):
-                replicated_groups.add(group)
-        return replicated_regions, frozenset(replicated_groups)
-
-    def _refresh_dedup_region_views(self) -> None:
-        if self._dedup_coordinator is None:
-            return
-        bases = self.kv_caches_base_addr.get(self.engine_id, {}).get(self.tp_rank, [])
-        if not bases:
-            self._dedup_coordinator.clear_region_views()
-            return
-        self._dedup_coordinator.set_region_views(
-            build_region_views(
-                device_kv_caches=self.device_kv_caches,
-                region_names=[members[0] for members in self.region_members],
-                base_addrs=bases,
-                region_num_blocks=self.region_num_blocks,
-                block_lens=self.block_len_per_layer,
-                block_strides=self.block_stride_per_layer,
-            )
-        )
-
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        super().register_kv_caches(kv_caches)
-        if not self._dedup_replicated_kv_enabled:
-            return
-        self._replicated_dedup_regions, self._replicated_transfer_groups = (
-            self._classify_replicated_dedup_targets()
-        )
-        if not self._replicated_dedup_regions:
-            logger.info_once(
-                "No TP-replicated KV regions found; disabling nixl_dedup_replicated_kv."
-            )
-            self._dedup_replicated_kv_enabled = False
-            self._dedup_coordinator = None
-            return
-        self._refresh_dedup_region_views()
-        logger.info_once(
-            "nixl_dedup_replicated_kv active: replicated_groups=%s, "
-            "replicated_regions=%d/%d.",
-            tuple(sorted(self._replicated_transfer_groups)),
-            len(self._replicated_dedup_regions),
-            self.num_regions,
-        )
-
-    def unregister_kv_caches(self) -> None:
-        if self._dedup_coordinator is not None:
-            self._dedup_coordinator.clear_region_views()
-        super().unregister_kv_caches()
-
-    def restore_kv_caches(self) -> None:
-        super().restore_kv_caches()
-        self._refresh_dedup_region_views()
-
-    def _finish_shutdown(self) -> None:
-        if self._dedup_coordinator is not None:
-            self._dedup_coordinator.reset()
-        super()._finish_shutdown()
-
-    def _coordinate_recved_results(
-        self, done_recving: set[ReqId], failed_recv_reqs: set[ReqId]
-    ) -> tuple[set[ReqId], set[ReqId]]:
-        if self._dedup_coordinator is None:
-            return done_recving, failed_recv_reqs
-        passthrough_done, passthrough_failed = (
-            self._dedup_coordinator.record_local_outcomes(
-                done_recving, failed_recv_reqs
-            )
-        )
-        consensus = self._dedup_coordinator.resolve_consensus_and_fanout(
-            self.block_len_per_layer
-        )
-        return (
-            passthrough_done | consensus.done_recving,
-            passthrough_failed | consensus.failed_recving,
-        )
-
-    def _stripe_replicated_reads(
-        self,
-        reads: dict[int, tuple[BlockIds, BlockIds]],
-        source_ranks: list[tuple[int, ...]],
-        stages: Mapping[int, _RemoteStage],
-    ) -> tuple[dict[int, tuple[BlockIds, BlockIds]], FanoutPlan | None]:
-        """Stripe TP-replicated groups across Decode TP ranks; leave sharded groups."""
-        entries: list[FanoutEntry] = []
-        striped: dict[int, tuple[BlockIds, BlockIds]] = {}
-        for rank, (local_ids, remote_ids) in reads.items():
-            new_local: list[list[int]] = []
-            new_remote: list[list[int]] = []
-            for group, (local, remote) in enumerate(
-                zip(local_ids, remote_ids, strict=True)
-            ):
-                if (
-                    group in self._replicated_transfer_groups
-                    and len(local) > 0
-                    and len(source_ranks[group]) == 1
-                ):
-                    group_regions = sorted(
-                        {
-                            local_region
-                            for stage in stages.values()
-                            for _, local_region, pair_group in stage.pairs
-                            if pair_group == group
-                            and local_region in self._replicated_dedup_regions
-                        }
-                    )
-                    if group_regions:
-                        full_local = tuple(local)
-                        for local_region in group_regions:
-                            entries.append(
-                                FanoutEntry(
-                                    region_idx=local_region,
-                                    block_ids=full_local,
-                                    rank_offset=group,
-                                )
-                            )
-                        s_local, s_remote = stripe_block_pair(
-                            local,
-                            remote,
-                            self.tp_rank,
-                            self.world_size,
-                            rank_offset=group,
-                        )
-                        new_local.append(s_local)
-                        new_remote.append(s_remote)
-                        continue
-                new_local.append(list(local))
-                new_remote.append(list(remote))
-            striped[rank] = (new_local, new_remote)
-        return striped, (FanoutPlan(tuple(entries)) if entries else None)
 
     def _finish_recved(
         self, done_recving: set[str], failed_recv_reqs: set[str]
@@ -407,8 +161,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Aborted cleanup requests have already been removed from the scheduler.
             if meta.awaiting_kvs or any(meta.local_block_ids):
                 self._recving_metadata[req_id] = meta
-                if self._dedup_coordinator is not None:
-                    self._dedup_coordinator.register_req(req_id)
             self._read_blocks_for_req(req_id, meta)
 
         # Start transfers for requests whose handshakes have now finished.
@@ -570,16 +322,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
         local_block_ids = meta.local_physical_block_ids
         num_groups = len(meta.local_block_ids)
-        can_dedup = (
-            self._dedup_coordinator is not None
-            and req_id not in self._direct_loads.fallback_pulls
-            and not dcp_active
-            and not different_block_sizes
-            and not self.enable_heterogeneous_attn_post_process
-            and bool(local_block_ids)
-        )
-        if self._dedup_coordinator is not None:
-            self._dedup_coordinator.wait_prior_fanout_before_rdma()
 
         def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:
             return [
@@ -656,12 +398,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 )
                 for rank in all_source_ranks
             }
-            if can_dedup:
-                assert self._dedup_coordinator is not None
-                reads, fanout_plan = self._stripe_replicated_reads(
-                    reads, source_ranks, stages
-                )
-                self._dedup_coordinator.set_fanout_plan(req_id, fanout_plan)
         else:
             # DCP and different block sizes pair blocks by their position in
             # the request (`_pair_blocks`).
@@ -740,8 +476,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 reads[rank] = (local_ids, remote_ids)
             if not dcp_active:
                 meta.covered_sub_blocks = covered
-        if self._dedup_coordinator is not None and not can_dedup:
-            self._dedup_coordinator.set_fanout_plan(req_id, None)
 
         # D may have to perform multiple reads from different remote ranks.
         for rank, (local_ids, remote_ids) in reads.items():
@@ -898,15 +632,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # remote stage holds layers of: just notify P that we have the blocks
         # we need.
         if not len(local_block_descs_ids):
-            has_dedup_fanout = (
-                self._dedup_coordinator is not None
-                and self._dedup_coordinator.has_fanout_plan(request_id)
-            )
-            if self._direct_loads.holds(request_id) or has_dedup_fanout:
+            if self._direct_loads.holds(request_id):
                 self._pending_recv_notifs.setdefault(request_id, []).append(
                     (agent_name, notif_id)
                 )
-                if awaiting_kvs or has_dedup_fanout:
+                if awaiting_kvs:
                     self._recving_transfers.setdefault(request_id, [])
                 return True
             # A full prefix cache hit is indicated with an empty list.
