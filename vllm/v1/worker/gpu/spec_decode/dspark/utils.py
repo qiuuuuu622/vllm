@@ -311,15 +311,22 @@ def load_dspark_model(
     if draft_model_config.get_vocab_size() <= target_vocab_size:
         maybe_share_target_embed(draft_model, draft_inner, target_inner)
 
+    from vllm.model_executor.models.utils import PPMissingLayer
+
     draft_output_vocab_size = (
         getattr(draft_model_config.hf_config, "draft_vocab_size", None)
         or draft_model_config.get_vocab_size()
     )
-    share_target_lm_head(
-        draft_model,
-        get_target_lm_head(target_model, target_language_model),
-        speculative_config.draft_lm_head_quantization,
-        can_share=draft_output_vocab_size == target_vocab_size,
-    )
+    target_lm_head = get_target_lm_head(target_model, target_language_model)
+    if not (
+        speculative_config.prefill_context_kv_only
+        and (target_lm_head is None or isinstance(target_lm_head, PPMissingLayer))
+    ):
+        share_target_lm_head(
+            draft_model,
+            target_lm_head,
+            speculative_config.draft_lm_head_quantization,
+            can_share=draft_output_vocab_size == target_vocab_size,
+        )
 
     return draft_model

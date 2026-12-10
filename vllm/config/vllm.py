@@ -659,8 +659,28 @@ class VllmConfig:
         return bool(
             kv_config
             and kv_config.dsv41_encoder_only_prefill
-            and kv_config.dsv41_encoder_only_nixl_role() == "kv_producer"
+            and kv_config.dsv41_handoff_nixl_role() == "kv_producer"
         )
+
+    @property
+    def uses_dsv41_exact_yoco_handoff(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(kv_config and kv_config.dsv41_exact_yoco_handoff)
+
+    @property
+    def is_dsv41_exact_yoco_prefill(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(
+            kv_config
+            and kv_config.dsv41_exact_yoco_handoff
+            and kv_config.dsv41_handoff_nixl_role() == "kv_producer"
+        )
+
+    @property
+    def is_dsv41_cache_only_prefill(self) -> bool:
+        """Whether this instance runs DeepSeek-V4.1 cache-only prefill
+        (no lm_head / sampling; finishes with FINISHED_LENGTH_CAPPED)."""
+        return self.is_dsv41_encoder_only_prefill or self.is_dsv41_exact_yoco_prefill
 
     @property
     def gpu_iteration_timing(self) -> bool:
@@ -2515,6 +2535,7 @@ class VllmConfig:
             )
         self._verify_aux_output_compatibility()
         self._verify_dsv41_encoder_only_handoff()
+        self._verify_dsv41_exact_yoco_handoff()
 
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--enable-hybrid-kv-cache-manager): error if runtime
@@ -3387,11 +3408,12 @@ class VllmConfig:
             )
             self.speculative_config = None
 
-    def _verify_dsv41_encoder_only_handoff(self) -> None:
-        """Fail closed outside the validated DeepSeek-V4.1 encoder-only boundary."""
-        if not self.uses_dsv41_encoder_only_handoff:
-            return
+    def _verify_dsv41_handoff_common(self, mode_name: str) -> tuple[str, int, int]:
+        """Validate connector, architecture, and base topology shared by
+        DeepSeek-V4.1 cache-only P/D handoff modes.
 
+        Returns `(nixl_role, target_window, boundary_layer)`.
+        """
         kv_config = self.kv_transfer_config
         model_config = self.model_config
         assert kv_config is not None
@@ -3419,7 +3441,7 @@ class VllmConfig:
                 name not in supported_aux_connectors for name in other_connectors
             ):
                 raise ValueError(
-                    "dsv41_encoder_only_prefill MultiConnector currently supports "
+                    f"{mode_name} MultiConnector currently supports "
                     "one NixlConnector paired with MooncakeStoreConnector or "
                     "SimpleCPUOffloadConnector only."
                 )
@@ -3429,20 +3451,20 @@ class VllmConfig:
                 for child in children
             ):
                 raise ValueError(
-                    "dsv41_encoder_only_prefill requires "
-                    "SimpleCPUOffloadConnector to use kv_role='kv_both'."
+                    f"{mode_name} requires SimpleCPUOffloadConnector "
+                    "to use kv_role='kv_both'."
                 )
             nixl_role = nixl_children[0].get("kv_role")
         else:
             raise ValueError(
-                "dsv41_encoder_only_prefill currently supports NixlConnector "
+                f"{mode_name} currently supports NixlConnector "
                 "or MultiConnector[NixlConnector + "
                 "MooncakeStoreConnector|SimpleCPUOffloadConnector] only."
             )
 
         if nixl_role not in ("kv_producer", "kv_consumer"):
             raise ValueError(
-                "dsv41_encoder_only_prefill requires a dedicated kv_producer or "
+                f"{mode_name} requires a dedicated kv_producer or "
                 "kv_consumer NixlConnector role."
             )
         if model_config is None or model_config.architecture not in (
@@ -3450,30 +3472,49 @@ class VllmConfig:
             "DeepseekV41LLMForCausalLM",
         ):
             raise ValueError(
-                "dsv41_encoder_only_prefill currently supports "
-                "DeepseekV41ForCausalLM only."
+                f"{mode_name} currently supports DeepseekV41ForCausalLM only."
             )
         if self.parallel_config.pipeline_parallel_size != 1:
-            raise ValueError("dsv41_encoder_only_prefill requires PP=1.")
-        if self.parallel_config.prefill_context_parallel_size != 1:
-            raise ValueError(
-                "dsv41_encoder_only_prefill does not support prefill context "
-                "parallelism."
-            )
+            raise ValueError(f"{mode_name} requires PP=1.")
         if getattr(self.parallel_config, "decode_context_parallel_size", 1) != 1:
             raise ValueError(
-                "dsv41_encoder_only_prefill does not support decode context "
-                "parallelism."
+                f"{mode_name} does not support decode context parallelism."
             )
+        pcp_size = self.parallel_config.prefill_context_parallel_size
+        if pcp_size != 1:
+            if nixl_role != "kv_producer":
+                raise ValueError(
+                    f"{mode_name} does not support prefill context parallelism "
+                    "on kv_consumer."
+                )
+            if self.parallel_config.use_ubatching:
+                raise ValueError(
+                    f"{mode_name} does not support prefill context parallelism "
+                    "with DBO or microbatching."
+                )
         if not self.cache_config.swa_bounded_replay:
-            raise ValueError("dsv41_encoder_only_prefill requires SWA bounded replay.")
+            raise ValueError(f"{mode_name} requires SWA bounded replay.")
         target_window = getattr(model_config.hf_text_config, "sliding_window", None)
         if target_window != 128:
             raise ValueError(
-                "dsv41_encoder_only_prefill currently requires the validated "
-                "128-token target window."
+                f"{mode_name} currently requires the validated 128-token target window."
             )
         boundary_layer = dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
+        return nixl_role, target_window, boundary_layer
+
+    def _verify_dsv41_encoder_only_handoff(self) -> None:
+        """Fail closed outside the validated DeepSeek-V4.1 encoder-only boundary."""
+        if not getattr(self, "uses_dsv41_encoder_only_handoff", False):
+            return
+        if getattr(self, "uses_dsv41_exact_yoco_handoff", False):
+            raise ValueError(
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "mutually exclusive; enable at most one."
+            )
+
+        nixl_role, target_window, boundary_layer = (
+            VllmConfig._verify_dsv41_handoff_common(self, "dsv41_encoder_only_prefill")
+        )
         spec_config = self.speculative_config
         if spec_config is not None:
             use_dspark = getattr(spec_config, "use_dspark", None)
@@ -3519,6 +3560,44 @@ class VllmConfig:
                     "dsv41_encoder_only_prefill consumer DSpark target layers "
                     f"must all be >= boundary layer {boundary_layer}; got "
                     f"{list(draft_target_layers)}."
+                )
+
+    def _verify_dsv41_exact_yoco_handoff(self) -> None:
+        """Fail closed outside the validated DeepSeek-V4.1 exact YOCO boundary."""
+        if not getattr(self, "uses_dsv41_exact_yoco_handoff", False):
+            return
+        if getattr(self, "uses_dsv41_encoder_only_handoff", False):
+            raise ValueError(
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "mutually exclusive; enable at most one."
+            )
+
+        nixl_role, target_window, _ = VllmConfig._verify_dsv41_handoff_common(
+            self, "dsv41_exact_yoco_handoff"
+        )
+        spec_config = self.speculative_config
+        if spec_config is not None:
+            draft_config = getattr(spec_config, "draft_model_config", None)
+            draft_hf_config = getattr(draft_config, "hf_config", None)
+            draft_window = getattr(draft_hf_config, "sliding_window", None)
+            draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
+            use_dspark = getattr(spec_config, "use_dspark", None)
+            if (
+                not (callable(use_dspark) and use_dspark())
+                or draft_window is None
+                or draft_window > target_window
+                or any(t != "sliding_attention" for t in draft_layer_types)
+            ):
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff speculative decoding supports "
+                    "DSpark with sliding_window <= 128 only."
+                )
+            if nixl_role == "kv_producer" and not getattr(
+                spec_config, "prefill_context_kv_only", False
+            ):
+                raise ValueError(
+                    "The dsv41_exact_yoco_handoff producer requires "
+                    "prefill_context_kv_only=True when speculative_config is set."
                 )
 
     def _resolve_mm_processor_device(self) -> None:

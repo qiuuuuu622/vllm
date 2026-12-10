@@ -283,7 +283,9 @@ def run_serving_warmup(
     ):
         return False
     prefill_only = (
-        getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        getattr(vllm_config, "is_dsv41_cache_only_prefill", False) is True
+        or getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        or getattr(model_runner, "is_dsv41_cache_only_prefill", False) is True
         or getattr(model_runner, "is_dsv41_encoder_only_prefill", False) is True
     )
     spec_config = model_runner.speculative_config

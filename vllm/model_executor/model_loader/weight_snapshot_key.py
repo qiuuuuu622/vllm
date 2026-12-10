@@ -270,6 +270,10 @@ def config_identity(
         # Encoder-only prefill omits decoder replay layers, norm, and lm_head,
         # so its snapshot tensor inventory differs from full-model snapshots.
         identity["dsv41_encoder_only_prefill"] = True
+    elif getattr(config, "is_dsv41_exact_yoco_prefill", False):
+        # Exact YOCO prefill omits lm_head, so its snapshot tensor inventory
+        # differs from full-model snapshots.
+        identity["dsv41_exact_yoco_prefill"] = True
     return identity
 
 

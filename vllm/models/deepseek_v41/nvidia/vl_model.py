@@ -399,6 +399,10 @@ class DeepseekV41ForCausalLM(
             and next(self.vision.parameters(), None) is None
         ):
             return True
+        if self.language_model.model.exact_yoco_prefill:
+            stripped = name.removeprefix("language_model.").removeprefix("model.")
+            if stripped.startswith(("lm_head.", "head.")):
+                return True
         return bool(
             self.language_model.model.encoder_only_prefill
             and is_dsv41_encoder_only_unused_weight(

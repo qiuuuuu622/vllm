@@ -275,6 +275,10 @@ class DeepseekV4BoundaryCacheMetadataBuilder(AttentionMetadataBuilder):
 class DeepseekV4BoundaryCacheBackend(AttentionBackend):
     """Attention backend facade for the L20 boundary activation cache."""
 
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V41_BOUNDARY_CACHE"
@@ -307,6 +311,7 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
         prefix: str,
         tp_size: int | None = None,
         tp_rank: int | None = None,
+        max_block_size: int | None = None,
         register_context: bool = True,
     ) -> None:
         super().__init__()
@@ -319,11 +324,21 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             get_tensor_model_parallel_world_size() if tp_size is None else tp_size
         )
         self.tp_rank = get_tensor_model_parallel_rank() if tp_rank is None else tp_rank
+        effective_max_block_size = max_block_size
+        if effective_max_block_size is None and register_context:
+            kv_transfer_config = get_current_vllm_config().kv_transfer_config
+            if kv_transfer_config is not None:
+                effective_max_block_size = (
+                    kv_transfer_config.get_dsv41_boundary_block_size()
+                )
         layout = boundary_cache_layout(
             hidden_size=self.hidden_size,
             hc_mult=self.hc_mult,
             model_dtype=self.model_dtype,
             tp_size=self.tp_size,
+            max_block_size=(
+                32 if effective_max_block_size is None else effective_max_block_size
+            ),
         )
         self.local_hidden_size = self.hidden_size // self.tp_size
         self.hidden_start = self.tp_rank * self.local_hidden_size

@@ -44,6 +44,19 @@ def test_b12x_plan_capacity_covers_scheduler_and_capture_sizes(
     assert b12x_plan_capacity(config) == expected
 
 
+def test_b12x_plan_capacity_includes_decoder_replay_capture_sizes() -> None:
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=2048, max_num_scheduled_tokens=None
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 8, 64],
+            decoder_replay_cudagraph_capture_sizes=[128, 384],
+        ),
+    )
+    assert b12x_plan_capacity(config) == (2048, (1, 8, 64, 128, 384))
+
+
 def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
     # Graph sizes exactly, eager rows by power-of-two plan capacity.
     assert b12x_warmup_token_counts(
@@ -338,6 +351,20 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
         ("draft", (1, 2, 4, 8, 16, 32), torch.bfloat16),
     ]
     assert synchronized == [True]
+
+    # Inner CUDA graph capture sizes (e.g. DecoderReplayCudaGraphManager) are
+    # merged into b12x warmup token counts when present on model_state.
+    calls.clear()
+    worker.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(inner_cudagraph_capture_sizes=lambda: (24, 384))
+    )
+    b12x_warmup(worker, [1, 2])
+    expected_counts = (1, 2, 4, 8, 16, 24, 32, 384)
+    assert calls == [
+        ("first", expected_counts, torch.bfloat16),
+        ("second", expected_counts, torch.bfloat16),
+        ("draft", expected_counts, torch.bfloat16),
+    ]
 
 
 def test_b12x_plan_capacity_includes_replay_and_boundary_subgraph_sizes() -> None:

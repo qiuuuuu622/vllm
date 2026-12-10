@@ -1837,6 +1837,235 @@ def _apply_dsv41_encoder_only_transfer_profile(
         )
 
 
+def _apply_dsv41_exact_yoco_transfer_profile(
+    kv_cache_groups: list[KVCacheGroup],
+    kv_source_layer_ids: Sequence[int],
+    index_source_layer_ids: Sequence[int],
+    num_hidden_layers: int,
+    compress_ratios: Sequence[int] | None = None,
+    *,
+    expect_draft_swa: bool = False,
+) -> None:
+    """Select the model's explicit P->D transfer groups for exact YOCO handoff.
+
+    Transfers (all TP-replicated, `max_tp_shards=1`):
+    1. Global Main-KV and Indexer-K (`kv_source_layer_ids`, `prefix_cacheable=True`),
+    2. Complete target `L0..{num_hidden_layers-1}` SWA (`prefix_cacheable=False`),
+    3. Encoder-side `L0..{boundary-1}` ratio>1 compressor continuation rings
+       (`CircularBufferManager`, `prefix_cacheable=False`) so Decode computing
+       token `N-1` on even-length prompts preserves open half-pairs, and
+    4. DSpark draft SWA (`prefix_cacheable=False`, when present).
+
+    No `h_20` boundary activation cache (`HiddenStateCacheSpec`) is used.
+    Mooncake L2 caches only `prefix_cacheable_group_ids` (Global Main-KV and
+    Indexer-K), so SWA KV, compressor rings, and DSpark SWA KV never pollute L2.
+    """
+    source_ids = set(kv_source_layer_ids)
+    if not source_ids or not source_ids <= set(index_source_layer_ids):
+        raise ValueError(
+            "dsv41_exact_yoco_handoff requires an Indexer-K producer for "
+            "every Main-KV source."
+        )
+    boundary = max(source_ids)
+    expected_global = {
+        suffix
+        for layer_id in source_ids
+        for suffix in (
+            f".layers.{layer_id}.attn",
+            f".layers.{layer_id}.attn.indexer.k_cache",
+        )
+    }
+    expected_target_swa = {
+        f".layers.{layer_id}.attn.swa_cache" for layer_id in range(num_hidden_layers)
+    }
+    candidate_compressor = {
+        f".layers.{layer_id}.attn.compressor.state_cache"
+        for layer_id in source_ids
+        if layer_id < boundary
+        and (
+            compress_ratios is None
+            or (layer_id < len(compress_ratios) and compress_ratios[layer_id] > 1)
+        )
+    }
+    require_compressor = compress_ratios is not None
+
+    seen_global: set[str] = set()
+    seen_target_swa: set[str] = set()
+    seen_compressor: set[str] = set()
+    seen_draft_swa: set[str] = set()
+
+    def _is_draft_layer_name(name: str) -> bool:
+        return name.startswith(("draft_model.", "draft.", "speculator.")) or (
+            ".draft_model." in name or ".speculator." in name
+        )
+
+    def _is_draft_swa_name(name: str) -> bool:
+        if not name.endswith(".attn.swa_cache"):
+            return False
+        if _is_draft_layer_name(name):
+            return True
+        # DSpark V4.1 draft SWA layers register as
+        # `model.layers.{40..42}.attn.swa_cache` (layer index >= target layers).
+        marker = ".layers."
+        idx = name.rfind(marker)
+        if idx >= 0:
+            rest = name[idx + len(marker) :]
+            lid_str, dot, _ = rest.partition(".")
+            if dot and lid_str.isdigit() and int(lid_str) >= num_hidden_layers:
+                return True
+        return False
+
+    for group in kv_cache_groups:
+        if any(
+            isinstance(spec, HiddenStateCacheSpec)
+            for spec in group.kv_cache_specs.values()
+        ):
+            raise ValueError(
+                "dsv41_exact_yoco_handoff does not use HiddenStateCacheSpec "
+                "boundary caches."
+            )
+        is_swa_group = issubclass(group.manager_cls, SlidingWindowManager)
+        is_dflash_group = issubclass(group.manager_cls, DFlashSlidingWindowManager)
+        is_ring_group = issubclass(group.manager_cls, CircularBufferManager)
+        matched_global = (
+            set()
+            if is_swa_group or is_ring_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_layer_name(name)
+                for suffix in expected_global
+                if name.endswith(suffix)
+            }
+        )
+        matched_target_swa = (
+            set()
+            if not is_swa_group or is_dflash_group or is_ring_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_swa_name(name)
+                for suffix in expected_target_swa
+                if name.endswith(suffix)
+            }
+        )
+        matched_draft_swa = (
+            set()
+            if not is_swa_group or is_dflash_group or is_ring_group
+            else {name for name in group.layer_names if _is_draft_swa_name(name)}
+        )
+        matched_compressor = (
+            set()
+            if is_dflash_group
+            else {
+                suffix
+                for name in group.layer_names
+                if not _is_draft_layer_name(name)
+                for suffix in candidate_compressor
+                if name.endswith(suffix)
+            }
+        )
+        kinds = (
+            int(bool(matched_global))
+            + int(bool(matched_target_swa))
+            + int(bool(matched_draft_swa))
+            + int(bool(matched_compressor))
+        )
+        if kinds > 1:
+            raise ValueError(
+                "dsv41_exact_yoco_handoff requires global KV, target SWA, "
+                "draft SWA, and encoder compressor rings to stay in separate "
+                "KV cache groups."
+            )
+        if matched_global:
+            if (
+                len(matched_global) != len(group.layer_names)
+                or not group.prefix_cacheable
+            ):
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff requires global Main-KV/Indexer-K "
+                    "groups that do not mix with local state."
+                )
+            if matched_global & seen_global:
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff found duplicate global cache groups."
+                )
+            group.enable_kv_transfer = True
+            seen_global.update(matched_global)
+        elif matched_target_swa:
+            if (
+                len(matched_target_swa) != len(group.layer_names)
+                or group.prefix_cacheable
+            ):
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff requires target L0..39 SWA groups "
+                    "to be non-prefix-cacheable and separate from draft SWA."
+                )
+            if matched_target_swa & seen_target_swa:
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff found duplicate target SWA groups."
+                )
+            group.enable_kv_transfer = True
+            seen_target_swa.update(matched_target_swa)
+        elif matched_draft_swa:
+            if (
+                len(matched_draft_swa) != len(group.layer_names)
+                or group.prefix_cacheable
+            ):
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff requires DSpark draft SWA groups "
+                    "to be non-prefix-cacheable and separate from target SWA."
+                )
+            if matched_draft_swa & seen_draft_swa:
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff found duplicate draft SWA groups."
+                )
+            group.enable_kv_transfer = True
+            seen_draft_swa.update(matched_draft_swa)
+        elif matched_compressor:
+            if (
+                len(matched_compressor) != len(group.layer_names)
+                or group.prefix_cacheable
+                or not is_ring_group
+            ):
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff requires encoder compressor "
+                    "continuation rings to be dedicated non-prefix-cacheable "
+                    "CircularBufferManager groups."
+                )
+            if matched_compressor & seen_compressor:
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff found duplicate encoder "
+                    "compressor ring groups."
+                )
+            group.enable_kv_transfer = True
+            seen_compressor.update(matched_compressor)
+        else:
+            group.enable_kv_transfer = False
+
+    if seen_global != expected_global:
+        raise ValueError(
+            "dsv41_exact_yoco_handoff is missing required global cache "
+            f"groups: {sorted(expected_global - seen_global)}."
+        )
+    if seen_target_swa != expected_target_swa:
+        raise ValueError(
+            "dsv41_exact_yoco_handoff is missing required target SWA "
+            f"layers: {sorted(expected_target_swa - seen_target_swa)}."
+        )
+    if require_compressor and seen_compressor != candidate_compressor:
+        raise ValueError(
+            "dsv41_exact_yoco_handoff is missing required encoder "
+            "compressor continuation rings: "
+            f"{sorted(candidate_compressor - seen_compressor)}."
+        )
+    if expect_draft_swa and not seen_draft_swa:
+        raise ValueError(
+            "dsv41_exact_yoco_handoff with DSpark speculative decoding is "
+            "missing required draft SWA KV cache groups."
+        )
+
+
 def get_pipeline_stages(
     vllm_config: VllmConfig,
     kv_cache_configs: list[KVCacheConfig],
@@ -1912,6 +2141,19 @@ def get_kv_cache_configs(
                 hf_config.kv_source_layer_ids,
                 hf_config.index_source_layer_ids,
                 compress_ratios,
+            )
+    elif getattr(vllm_config, "uses_dsv41_exact_yoco_handoff", False) is True:
+        hf_config = vllm_config.model_config.hf_text_config
+        compress_ratios = getattr(hf_config, "compress_ratios", None)
+        expect_draft_swa = getattr(vllm_config, "speculative_config", None) is not None
+        for groups in projected_groups_per_worker:
+            _apply_dsv41_exact_yoco_transfer_profile(
+                groups,
+                hf_config.kv_source_layer_ids,
+                hf_config.index_source_layer_ids,
+                hf_config.num_hidden_layers,
+                compress_ratios,
+                expect_draft_swa=expect_draft_swa,
             )
 
     is_decoupled = any(

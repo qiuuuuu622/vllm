@@ -613,13 +613,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # The remote cache group each of ours pairs with (`_pair_regions`).
         remote_group_ids = self.remote_group_ids[engine_id]
         remote_logical_block_ids = meta.remote.block_ids
+        worker_vllm_config = getattr(self, "vllm_config", None)
         if (
-            getattr(
-                getattr(self, "vllm_config", None),
-                "uses_dsv41_encoder_only_handoff",
-                False,
+            (
+                getattr(worker_vllm_config, "uses_dsv41_encoder_only_handoff", False)
+                is True
+                or getattr(worker_vllm_config, "uses_dsv41_exact_yoco_handoff", False)
+                is True
             )
-            is True
             and not dcp_active
             and local_block_ids
         ):
