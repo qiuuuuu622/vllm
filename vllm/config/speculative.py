@@ -442,7 +442,7 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 @config
 class SpeculativeDepthModelConfig:
     """Throughput model the speculative depth of each batch size is derived
-    from: `K*(B) = argmax_K tau(K) / T(B * (1 + K))`, see
+    from: `K*(B) = argmax_K tau(K) / T(B, K)`, see
     `vllm.v1.spec_decode.dynamic.depth_model`."""
 
     acceptance_rates: list[float]
@@ -452,9 +452,9 @@ class SpeculativeDepthModelConfig:
     `vllm:spec_decode_num_verified_tokens_per_pos`."""
 
     base_ms: float = Field(ge=0)
-    """Fixed time of a decode step `T(M) = base + expert * E_eff(M) + token * M`
-    in milliseconds, as knife4llm `cudagraph-buckets --fit-step-time` fits
-    it."""
+    """Fixed time in milliseconds of a decode step of `B` requests drafting
+    `K` tokens each, `T(B, K) = base + expert * E_eff(B * (1 + K))
+    + token * B * (1 + K) + request * B`."""
 
     expert_ms: float = Field(default=0.0, ge=0)
     """Step time per distinct routed expert the step reads, `E_eff(M)` taken
@@ -462,6 +462,10 @@ class SpeculativeDepthModelConfig:
 
     token_ms: float = Field(default=0.0, ge=0)
     """Step time per verified token."""
+
+    request_ms: float = Field(default=0.0, ge=0)
+    """Step time per running request that does not depend on K, such as the
+    DFlash or DSpark draft pass over the full block."""
 
     @field_validator("acceptance_rates")
     @classmethod
@@ -2322,6 +2326,7 @@ class SpeculativeConfig:
             base_ms=model.base_ms,
             expert_ms=model.expert_ms,
             token_ms=model.token_ms,
+            request_ms=model.request_ms,
             num_experts=target.get_num_experts() if moe else 0,
             topk=target.get_num_experts_per_tok() if moe else 0,
         ).schedule(min_k=self.min_speculative_tokens, max_k=max_k)
