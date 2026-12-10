@@ -90,7 +90,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from vllm.cute_utils.codecs import f32_from_bits, store_u32, ticket
+from vllm.cute_utils.codecs import f32_from_bits, store_u32
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 from vllm.platforms import current_platform
 
@@ -395,6 +395,25 @@ def store_f32(address: Int64, value: Float32, *, loc=None, ip=None) -> None:
 def fence_gpu(*, loc=None, ip=None) -> None:
     """Order this thread's memory accesses at GPU scope (acquire-release)."""
     _asm(None, [], "fence.acq_rel.gpu;", "", True, loc, ip)
+
+
+@dsl_user_op
+def ticket(address: Int64, *, loc=None, ip=None) -> Uint32:
+    """Atomically add one to the counter at `address`; the old value."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [
+                Int64(address).ir_value(loc=loc, ip=ip),
+                Uint32(1).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            True,
+            loc,
+            ip,
+        )
+    )
 
 
 @dsl_user_op
