@@ -42,6 +42,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_world_group,
     in_single_pp_stage,
+    model_parallel_is_initialized,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
@@ -51,7 +52,7 @@ from vllm.model_executor.layers.quantization import (
 from vllm.model_executor.model_loader.ep_weight_filter import (
     should_skip_weight,
 )
-from vllm.model_executor.utils import copy_weight_
+from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
@@ -74,6 +75,7 @@ except ImportError:
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.model_executor.models.utils import WeightsMapper
 
 logger = init_logger(__name__)
@@ -870,15 +872,159 @@ def _node_rank() -> tuple[int, int]:
     return world.local_rank % local_world_size, local_world_size
 
 
+_NO_DISK_LOAD_FORMATS = frozenset(
+    {"dummy", "none", "preload", "ipc_cache", "peer_cache"}
+)
+
+
+def _snapshot_root_prefix(prefix: str) -> str:
+    """Recover the top-level `get_model(..., prefix=...)` prefix from a
+    backbone submodule prefix (`model` or `language_model.model`)."""
+    for suffix in ("language_model.model", "model"):
+        if prefix == suffix:
+            return ""
+        dot_suffix = f".{suffix}"
+        if prefix.endswith(dot_suffix):
+            return prefix.removesuffix(dot_suffix)
+    return prefix
+
+
+def _has_matching_weight_snapshot(
+    vllm_config: "VllmConfig",
+    prefix: str = "",
+    *,
+    snapshot_subdir: str = "target",
+    model_config: ModelConfig | None = None,
+) -> bool:
+    """Check whether all ranks have a usable weight snapshot matching this build."""
+    snapshot_root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
+    if not snapshot_root:
+        return False
+
+    from vllm.distributed.parallel_state import get_tp_group, get_world_group
+    from vllm.distributed.utils import all_reduce_int
+    from vllm.model_executor.model_loader.weight_snapshot import (
+        _SNAPSHOT_LOAD_FORMATS,
+        _usable_manifest,
+    )
+    from vllm.model_executor.model_loader.weight_snapshot_key import (
+        identity_key,
+        snapshot_identity,
+    )
+
+    load_format = (vllm_config.load_config.load_format or "").lower()
+    if load_format not in _SNAPSHOT_LOAD_FORMATS:
+        return False
+    parallel = vllm_config.parallel_config
+    engram_config = getattr(vllm_config, "engram_config", None)
+    if (
+        not current_platform.is_cuda()
+        or parallel.pipeline_parallel_size != 1
+        or parallel.enable_elastic_ep
+        or vllm_config.lora_config is not None
+        or (engram_config and engram_config.dp_shared_memory)
+    ):
+        return False
+
+    distributed = torch.distributed.is_initialized()
+    world = get_world_group() if distributed else None
+    rank = world.rank if world is not None else 0
+    local_hit = False
+    try:
+        directory = Path(snapshot_root) / snapshot_subdir
+        if directory.is_dir():
+            target_cfg = model_config or vllm_config.model_config
+            source = target_cfg.model_weights or target_cfg.model
+            tp_world_size = get_tp_group().world_size if distributed else 1
+            identity = snapshot_identity(
+                vllm_config,
+                target_cfg,
+                source,
+                snapshot_subdir,
+                _snapshot_root_prefix(prefix),
+                tp_world_size,
+            )
+            key = identity_key(identity)
+            local_hit = any(
+                _usable_manifest(path) is not None
+                for path in directory.glob(f"{key}-*-rank{rank}.json")
+            )
+    except Exception:
+        local_hit = False
+
+    if world is not None:
+        return all_reduce_int(world.cpu_group, int(local_hit)) == 1
+    return local_hit
+
+
+def should_drop_checkpoint_cache_before_init(
+    vllm_config: "VllmConfig",
+    prefix: str = "",
+    *,
+    snapshot_subdir: str = "target",
+    model_config: ModelConfig | None = None,
+) -> bool:
+    """Return whether pre-load checkpoint eviction should run before model init."""
+    if is_weights_pre_processed():
+        return False
+    load_format = (vllm_config.load_config.load_format or "").lower()
+    if load_format in _NO_DISK_LOAD_FORMATS:
+        return False
+    return not _has_matching_weight_snapshot(
+        vllm_config,
+        prefix,
+        snapshot_subdir=snapshot_subdir,
+        model_config=model_config,
+    )
+
+
+def drop_checkpoint_cache_if_needed(
+    vllm_config: "VllmConfig",
+    prefix: str = "",
+    *,
+    snapshot_subdir: str = "target",
+    model_config: ModelConfig | None = None,
+    keep_weights: Callable[[str], bool] | None = None,
+    only_weights: Callable[[str], bool] | None = None,
+) -> bool:
+    """Evict checkpoint page cache before model init when shards will be read.
+
+    Returns `True` when eviction ran and `False` when skipped.
+    """
+    if torch.get_default_device().type == "meta":
+        return False
+    if not should_drop_checkpoint_cache_before_init(
+        vllm_config,
+        prefix,
+        snapshot_subdir=snapshot_subdir,
+        model_config=model_config,
+    ):
+        return False
+    target_cfg = model_config or vllm_config.model_config
+    drop_checkpoint_cache(
+        target_cfg.model_weights or target_cfg.model,
+        revision=target_cfg.revision,
+        cache_dir=vllm_config.load_config.download_dir,
+        keep_weights=keep_weights,
+        only_weights=only_weights,
+    )
+    return True
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
     cache_dir: str | None = None,
     keep_weights: Callable[[str], bool] | None = None,
+    only_weights: Callable[[str], bool] | None = None,
 ) -> None:
-    """Evict a local checkpoint's shards from the page cache. Shards holding a
-    weight that `keep_weights` accepts stay cached (e.g. for a drafter that
-    loads from the same checkpoint next).
+    """Evict a local checkpoint's shards from the page cache.
+
+    Shards holding a weight that `keep_weights` accepts stay cached (e.g. for
+    a drafter that loads from the same checkpoint next). When `only_weights` is
+    provided, only shards holding at least one weight that `only_weights`
+    accepts are evicted. If both predicates are provided, `keep_weights` takes
+    precedence and keeps matching shards cached.
 
     Under torch.distributed every rank of the world group calls it: one rank
     per node evicts once all ranks are done reading the checkpoint, and every
@@ -887,22 +1033,40 @@ def drop_checkpoint_cache(
     if sys.platform != "linux":
         return
     if not torch.distributed.is_initialized():
-        _evict_checkpoint(model_name_or_path, revision, cache_dir, keep_weights)
+        _evict_checkpoint(
+            model_name_or_path, revision, cache_dir, keep_weights, only_weights
+        )
         return
     world = get_world_group()
     world.barrier()
     try:
         if _node_rank()[0] == 0:
-            _evict_checkpoint(model_name_or_path, revision, cache_dir, keep_weights)
+            _evict_checkpoint(
+                model_name_or_path, revision, cache_dir, keep_weights, only_weights
+            )
     finally:
         world.barrier()
+
+
+_EVICT_MAX_WORKERS = 16
+
+
+def _evict_file(path: Path) -> int:
+    try:
+        with path.open("rb") as file:
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            return os.fstat(file.fileno()).st_size
+    except OSError as exc:
+        logger.warning("Could not release checkpoint page cache for %s: %s", path, exc)
+        return 0
 
 
 def _evict_checkpoint(
     model_name_or_path: str,
     revision: str | None,
     cache_dir: str | None,
-    keep_weights: Callable[[str], bool] | None,
+    keep_weights: Callable[[str], bool] | None = None,
+    only_weights: Callable[[str], bool] | None = None,
 ) -> None:
     """`drop_checkpoint_cache`'s eviction on this rank alone."""
     checkpoint_dirs: list[Path] = []
@@ -929,31 +1093,76 @@ def _evict_checkpoint(
         )
         return
     for checkpoint_dir in checkpoint_dirs:
-        dropped_bytes = 0
         paths = set(checkpoint_dir.glob("*.safetensors"))
         # The index may list shards in a subdirectory, like tensors/.
-        try:
-            index_files = get_safetensors_files_in_index(
-                str(checkpoint_dir), SAFE_WEIGHTS_INDEX_NAME
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not read the safetensors index in %s: %s", checkpoint_dir, exc
-            )
-            index_files = None
-        paths.update(Path(f) for f in index_files or () if os.path.isfile(f))
-        for path in paths:
-            if keep_weights is not None and _holds_weight(path, keep_weights):
-                continue
+        indexed_shards: set[Path] = set()
+        kept_indexed_shards: set[Path] = set()
+        only_indexed_shards: set[Path] = set()
+        index_path = checkpoint_dir / SAFE_WEIGHTS_INDEX_NAME
+        if index_path.is_file():
             try:
-                with path.open("rb") as file:
-                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError as exc:
+                with index_path.open("rb") as f:
+                    weight_map = json.load(f).get("weight_map")
+                if isinstance(weight_map, dict):
+                    resolved_cache: dict[str, Path | None] = {}
+                    parsed_indexed: set[Path] = set()
+                    parsed_kept: set[Path] = set()
+                    parsed_only: set[Path] = set()
+                    for weight_name, shard_rel in weight_map.items():
+                        if shard_rel not in resolved_cache:
+                            candidate = (checkpoint_dir / shard_rel).resolve()
+                            resolved_cache[shard_rel] = (
+                                candidate if candidate.is_file() else None
+                            )
+                        shard_path = resolved_cache[shard_rel]
+                        if shard_path is not None:
+                            parsed_indexed.add(shard_path)
+                            if (
+                                keep_weights is not None
+                                and shard_path not in parsed_kept
+                                and keep_weights(weight_name)
+                            ):
+                                parsed_kept.add(shard_path)
+                            if (
+                                only_weights is not None
+                                and shard_path not in parsed_only
+                                and only_weights(weight_name)
+                            ):
+                                parsed_only.add(shard_path)
+                    indexed_shards = parsed_indexed
+                    kept_indexed_shards = parsed_kept
+                    only_indexed_shards = parsed_only
+            except Exception as exc:
                 logger.warning(
-                    "Could not release checkpoint page cache for %s: %s", path, exc
+                    "Could not read the safetensors index in %s: %s",
+                    checkpoint_dir,
+                    exc,
                 )
-            else:
-                dropped_bytes += path.stat().st_size
+        paths = {p.resolve() for p in paths} | indexed_shards
+        evict_paths: list[Path] = []
+        for path in paths:
+            if only_weights is not None:
+                if path in indexed_shards:
+                    if path not in only_indexed_shards:
+                        continue
+                elif not _holds_weight(path, only_weights):
+                    continue
+            if keep_weights is not None:
+                if path in kept_indexed_shards:
+                    continue
+                if path not in indexed_shards and _holds_weight(path, keep_weights):
+                    continue
+            evict_paths.append(path)
+        if len(evict_paths) > 1:
+            max_workers = min(_EVICT_MAX_WORKERS, len(evict_paths))
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers
+            ) as executor:
+                dropped_bytes = sum(executor.map(_evict_file, evict_paths))
+        elif evict_paths:
+            dropped_bytes = _evict_file(evict_paths[0])
+        else:
+            dropped_bytes = 0
         logger.info(
             "Released %.2f GiB of checkpoint page cache in %s",
             dropped_bytes / 1024**3,
@@ -1154,6 +1363,7 @@ def safetensors_weights_iterator(
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     shuffle_safetensors_files: bool = False,
+    is_unused_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -1252,7 +1462,9 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 state_dict = load(f.read())
             for name, param in state_dict.items():
-                if not should_skip_weight(name, local_expert_ids):
+                if not should_skip_weight(name, local_expert_ids) and not (
+                    is_unused_weight is not None and is_unused_weight(name)
+                ):
                     yield name, param
         elif safetensors_load_strategy == "torchao":
             # we can't load flattened torchao tensor subclasses directly into the model
@@ -1269,7 +1481,9 @@ def safetensors_weights_iterator(
             with safe_open(st_file, framework="pt") as f:
                 state_dict = {}
                 for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
+                    if should_skip_weight(name, local_expert_ids) or (
+                        is_unused_weight is not None and is_unused_weight(name)
+                    ):
                         continue
                     state_dict[name] = f.get_tensor(name)
 
@@ -1287,7 +1501,9 @@ def safetensors_weights_iterator(
         else:
             with safe_open(st_file, framework="pt") as f:
                 for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
+                    if should_skip_weight(name, local_expert_ids) or (
+                        is_unused_weight is not None and is_unused_weight(name)
+                    ):
                         continue
                     param = f.get_tensor(name)
                     yield name, param
@@ -1334,10 +1550,16 @@ def runai_safetensors_weights_iterator(
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     with SafetensorsStreamer() as streamer:
-        is_cuda_alike = current_platform.is_cuda_alike()
+        # A tensor-parallel rank receives whole tensors and keeps one slice of
+        # each. Without distributed streaming it streams to host memory, so
+        # that only the slice is copied to the GPU, not the whole tensor.
+        one_rank = (
+            model_parallel_is_initialized()
+            and get_tensor_model_parallel_world_size() == 1
+        )
         device = (
             f"cuda:{current_platform.current_device()}"
-            if is_distributed and is_cuda_alike
+            if current_platform.is_cuda_alike() and (is_distributed or one_rank)
             else "cpu"
         )
 
@@ -1452,7 +1674,9 @@ def instanttensor_weights_iterator(
     use_tqdm_on_load: bool,
     local_expert_ids: set[int] | None = None,
     *,
+    ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
+    is_unused_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Load with InstantTensor, optionally mapping Engram tables on CPU."""
     try:
@@ -1477,35 +1701,51 @@ def instanttensor_weights_iterator(
         process_group = world_group.device_group if distributed else None
 
     gpu_weight_names: list[str] = []
+    gpu_weight_files: list[str] = []
     cpu_weights: dict[str, list[str]] = {}
+    has_unused_weights = False
     for path in hf_weights_files:
+        file_has_gpu = False
         with safe_open(path, framework="pt") as metadata:
             for name in metadata.keys():  # noqa: SIM118
+                if is_unused_weight is not None and is_unused_weight(name):
+                    has_unused_weights = True
+                    continue
                 # Engram tables can exceed device memory before TP sharding.
                 if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
                     cpu_weights.setdefault(path, []).append(name)
                 else:
                     gpu_weight_names.append(name)
+                    file_has_gpu = True
+        if file_has_gpu:
+            gpu_weight_files.append(path)
 
-    # Every rank must make the same decision about collective loading.
+    # Every rank must make the same decision about collective loading, so it
+    # follows the config: local_expert_ids can be None on only some ranks.
     empty_expert_ids: set[int] = set()
-    filter_experts = local_expert_ids is not None and any(
+    filter_experts = ep_filter_enabled and any(
         should_skip_weight(name, empty_expert_ids) for name in gpu_weight_names
     )
     tensor_filter: list[str] | None = None
-    if cpu_weights or filter_experts:
+    if filter_experts:
+        # Expert filtering selects rank-specific subsets, so ranks cannot share
+        # collective I/O.
         process_group = None
         tensor_filter = [
             name
             for name in gpu_weight_names
             if not should_skip_weight(name, local_expert_ids)
         ]
+    elif has_unused_weights or any(path in cpu_weights for path in gpu_weight_files):
+        # Every rank skips the exact same unused / CPU-offloaded tables, so keep
+        # collective loading enabled to avoid world_size-way redundant I/O.
+        tensor_filter = gpu_weight_names
 
     if gpu_weight_names:
         # copy=True keeps tensors valid after InstantTensor reuses its buffer.
         with (
             instanttensor.safe_open(
-                hf_weights_files,
+                gpu_weight_files,
                 framework="pt",
                 device=current_platform.current_device(),
                 process_group=process_group,

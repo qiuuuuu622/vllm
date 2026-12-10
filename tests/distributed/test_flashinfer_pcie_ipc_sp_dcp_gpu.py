@@ -13,6 +13,7 @@ import torch.multiprocessing as mp
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -48,9 +49,13 @@ def _run_tp_dcp_pcie_ipc_worker(
         dcp_group = get_dcp_group()
         tp_comm = tp_group.device_communicator
         dcp_comm = dcp_group.device_communicator
-        assert tp_comm is not None and dcp_comm is not None
-        assert dcp_comm.fi_pcie_ipc_ar_comm is tp_comm.fi_pcie_ipc_ar_comm
-        assert dcp_comm.fi_pcie_ipc_ag_comm is tp_comm.fi_pcie_ipc_ag_comm
+        assert isinstance(tp_comm, CudaCommunicator)
+        assert isinstance(dcp_comm, CudaCommunicator)
+        ar_comm = tp_comm.fi_pcie_ipc_ar_comm
+        ag_comm = tp_comm.fi_pcie_ipc_ag_comm
+        assert ar_comm is not None and ag_comm is not None
+        assert dcp_comm.fi_pcie_ipc_ar_comm is ar_comm
+        assert dcp_comm.fi_pcie_ipc_ag_comm is ag_comm
         assert not dcp_comm._owns_fi_pcie_ipc_comms
 
         batch = 16
@@ -58,14 +63,14 @@ def _run_tp_dcp_pcie_ipc_worker(
         q_dim, v_dim = 576, 512
         topk = 512
         cache_root = Path(cache_dir)
-        tp_comm.fi_pcie_ipc_ar_comm.setup(
+        ar_comm.setup(
             hidden_dim=6144,
             dtype=torch.bfloat16,
             capture_sizes=[batch],
             tune_cache=cache_root / "ar.json",
             rs_widths={local_heads * v_dim},
         )
-        tp_comm.fi_pcie_ipc_ag_comm.setup(
+        ag_comm.setup(
             widths={
                 2624,
                 2784,

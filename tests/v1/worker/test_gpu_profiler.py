@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gzip
 import json
 import os
+import subprocess
+import sys
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -20,6 +23,7 @@ from vllm.config import (
 )
 from vllm.config.profiler import _is_uri_path
 from vllm.platforms import current_platform
+from vllm.profiler import gzip_trace
 from vllm.profiler.wrapper import (
     ProtonProfilerWrapper,
     TorchProfilerWrapper,
@@ -138,6 +142,46 @@ def test_torch_profiler_records_each_profile_round(tmp_path):
             for event in events
             if event.get("name", "").startswith("run_")
         } == {f"run_{run}"}
+
+
+@pytest.mark.parametrize("use_gzip", [True, False])
+def test_torch_profiler_gzips_saved_trace_in_separate_process(tmp_path, use_gzip):
+    """stop() saves the trace and leaves gzip to a separate process."""
+    wrapper = TorchProfilerWrapper(
+        ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir=str(tmp_path),
+            torch_profiler_use_gzip=use_gzip,
+            torch_profiler_with_stack=False,
+        ),
+        worker_name="initial",
+        local_rank=0,
+        activities=["CPU"],
+    )
+    wrapper.set_output_name("run_rank0")
+    with patch("vllm.profiler.wrapper.subprocess.Popen") as popen:
+        wrapper.start()
+        with torch.profiler.record_function("traced_region"):
+            pass
+        wrapper.stop()
+
+    def traced(trace_file) -> bool:
+        events = json.load(trace_file)["traceEvents"]
+        return any(event.get("name") == "traced_region" for event in events)
+
+    (trace,) = tmp_path.glob("run_rank0.*.pt.trace.json")
+    with open(trace, encoding="utf-8", errors="replace") as f:
+        assert traced(f)
+    if not use_gzip:
+        popen.assert_not_called()
+        return
+
+    gzip_command = [sys.executable, "-I", gzip_trace.__file__, str(trace)]
+    popen.assert_called_once_with(gzip_command)
+    subprocess.run(gzip_command, check=True)
+    assert not trace.exists()
+    with gzip.open(f"{trace}.gz", "rt", encoding="utf-8", errors="replace") as f:
+        assert traced(f)
 
 
 @pytest.mark.parametrize(
@@ -654,6 +698,7 @@ class TestIsUriPath:
             ("s3://bucket/path", True),
             ("hdfs://cluster/path", True),
             ("abfs://container/path", True),
+            ("az://container/path", True),
             ("http://example.com/path", True),
             ("https://example.com/path", True),
             # Local paths - should return False

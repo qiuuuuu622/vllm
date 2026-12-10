@@ -213,10 +213,6 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         return "FLASHINFER_MLA_SPARSE_SM120"
 
     @classmethod
-    def uses_standard_mla_cache_layout(cls, kv_cache_dtype: str) -> bool:
-        return kv_cache_dtype not in SM120_PACKED_KV_FORMATS
-
-    @classmethod
     def supports_hisparse(cls) -> bool:
         return False
 
@@ -231,6 +227,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         )
 
         return FlashInferMLASparseSM120Impl
+
+    @staticmethod
+    def get_builder_cls() -> type["FlashInferMLASparseSM120MetadataBuilder"]:
+        return FlashInferMLASparseSM120MetadataBuilder
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
@@ -366,6 +366,37 @@ class FlashInferMLASparseMetadataBuilder(
             supports_spec_as_decode=True,
             supports_dcp_with_varlen=True,
         )
+        self.supports_draft_decode_metadata_update = (
+            self.pcp_world_size == 1
+            and vllm_config.attention_config.hisparse_config is None
+        )
+
+    def update_draft_decode_metadata(
+        self, metadata: FlashInferMLASparseMetadata
+    ) -> None:
+        num_tokens = metadata.num_decode_tokens
+        if num_tokens:
+            compute_token_to_req_indices(
+                metadata.query_start_loc,
+                metadata.req_id_per_token,
+                num_tokens,
+                num_tokens,
+            )
+
+
+class FlashInferMLASparseSM120MetadataBuilder(FlashInferMLASparseMetadataBuilder):
+    """Metadata builder for the SM120 sparse MLA kernel."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # The SM120 impl runs each query token as its own one-token request, and
+        # its per-token request ids come from the device query_start_loc, so
+        # variable query lengths per request are graph-safe.
+        return max_decode_query_len(vllm_config)
 
 
 class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
@@ -381,11 +412,6 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.supports_draft_decode_metadata_update = (
-            self.dcp_world_size == 1
-            and self.pcp_world_size == 1
-            and vllm_config.attention_config.hisparse_config is None
-        )
 
         # trtllm-gen's buffers are baked into CUDA graphs, so they reach their
         # final size here, before the first forward/capture (no lazy regrow):
@@ -412,18 +438,6 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
                 device,
                 max_tokens,
                 trtllm_gen_query_heads(num_q_heads * self.dcp_world_size),
-            )
-
-    def update_draft_decode_metadata(
-        self, metadata: FlashInferMLASparseMetadata
-    ) -> None:
-        num_tokens = metadata.num_decode_tokens
-        if num_tokens:
-            compute_token_to_req_indices(
-                metadata.query_start_loc,
-                metadata.req_id_per_token,
-                num_tokens,
-                num_tokens,
             )
 
 
@@ -605,8 +619,13 @@ def _prims_ts_unsupported_reason(
         return f"(kv_lora_rank, qk_rope_head_dim) {dims} (needs (512, 64))"
     if vllm_config.attention_config.hisparse_config is not None:
         return "HiSparse"
-    if vllm_config.parallel_config.use_ubatching:
-        # The shared plans and workspace serve one stream at a time.
+    if (
+        vllm_config.parallel_config.use_ubatching
+        and getattr(vllm_config.parallel_config, "dbo_schedule", None)
+        != "all-reduce-overlap"
+    ):
+        # The shared plans and workspace serve one stream at a time;
+        # all-reduce-overlap runs both microbatches on one compute stream.
         return "micro-batching (DBO / ubatching)"
     if not current_platform.is_device_capability_family(100):
         return "this GPU (needs SM100 / SM103)"

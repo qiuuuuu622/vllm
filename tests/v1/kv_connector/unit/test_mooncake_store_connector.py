@@ -411,6 +411,11 @@ def test_get_transfer_results_delegates_to_store_worker():
     worker.get_transfer_results.assert_called_once_with(finished_req_ids, metadata)
     assert result is transfer_results
 
+    # Polls between steps have no metadata.
+    connector.clear_connector_metadata()
+    assert connector.get_transfer_results(set()) is transfer_results
+    worker.get_transfer_results.assert_called_with(set(), None)
+
 
 def test_get_kv_connector_kv_cache_events_returns_none_when_disabled():
     vllm_config = _make_vllm_config()
@@ -746,7 +751,18 @@ def test_scheduler_reset_store_returns_client_reset_result():
         sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
 
     mock_client_cls.return_value.reset.return_value = True
+    assert sched._store_reset_epoch == 0
     assert sched.reset_store() is True
+    assert sched._store_reset_epoch == 1
+    meta = sched.build_connector_meta(
+        SimpleNamespace(
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        )
+    )
+    assert meta.store_reset_epoch == 1
     mock_client_cls.return_value.reset.assert_called_once_with()
 
 
@@ -766,6 +782,7 @@ def test_scheduler_reset_store_handles_rpc_exception():
 
     mock_client_cls.return_value.reset.side_effect = RuntimeError("rpc timed out")
     assert sched.reset_store() is False
+    assert sched._store_reset_epoch == 0
 
 
 @pytest.fixture
@@ -862,7 +879,9 @@ def test_admission_lookup_retains_completed_result_until_scheduled(
         )
     connector.bind_kv_cache_manager(
         SimpleNamespace(
-            block_pool=MagicMock(), get_num_cached_tokens=lambda _: gpu_tokens
+            block_pool=MagicMock(),
+            ssm_block_pool=None,
+            get_num_cached_tokens=lambda _: gpu_tokens,
         )
     )
     request = SimpleNamespace(
@@ -925,7 +944,8 @@ def test_finished_request_drops_in_flight_lookup(lookup_peer, all_groups):
         peer.reply_hit(dead, 32)
         peer.responder = lambda _: hit(16)
         # A later request is answered normally after the stale reply.
-        assert client.lookup("next", 48, []).hit_length == 16
+        result = client.lookup("next", 48, [])
+        assert result is not None and result.hit_length == 16
         assert request.request_id not in client._lookups
         assert client._pending == {}
     finally:

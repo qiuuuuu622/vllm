@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from copy import deepcopy
 from typing import cast
 
 import pytest
+from xgrammar import Grammar
+from xgrammar.testing import _is_grammar_accept_string
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -21,6 +24,7 @@ from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.tool_parsers.kimi_k3_tool_parser import KimiK3ToolParser
+from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
 OPEN = "<|open|>"
 CLOSE = "<|close|>"
@@ -575,6 +579,44 @@ def test_streaming_stops_at_tools_close(chunk_size):
     assert all(CLOSE not in call["arguments"] for call in streamed)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+def test_duplicate_argument_keys_keep_first_value(chunk_size):
+    output = _tools(
+        _call(
+            "calc",
+            1,
+            _arg("text", "string", "first"),
+            _arg("text", "object", '{"nested": true}'),
+            _arg("x", "number", "3"),
+            _arg("x", "number", "4"),
+        ),
+        _call("calc", 2, _arg("text", "string", "second call")),
+    )
+    expected = ['{"text": "first", "x": 3}', '{"text": "second call"}']
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert [call["arguments"] for call in streamed] == expected
+
+    parsed = parser.extract_tool_calls(output, _request())
+    assert [call.function.arguments for call in parsed.tool_calls] == expected
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize("close", ["call", "tools"])
+def test_unclosed_duplicate_argument_keeps_json_valid(chunk_size, close):
+    output = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        + _arg("text", "string", "first")
+        + f'{OPEN}argument key="text" type="string"{SEP}discarded'
+        + f"{CLOSE}{close}{SEP}"
+    )
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert streamed == [{"name": "calc", "arguments": '{"text": "first"}'}]
+
+
 def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
     request = _request().model_copy(
         update={"chat_template_kwargs": {"thinking": False}}
@@ -593,7 +635,9 @@ def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
         f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
         f'{OPEN}argument key="code" type="string"{SEP}print(',
         '"hi")',
-        f"{CLOSE}argument{SEP}{CLOSE}call{SEP}{CLOSE}tools{SEP}",
+        f"{CLOSE}argument{SEP}"
+        + _arg("code", "string", "discarded")
+        + f"{CLOSE}call{SEP}{CLOSE}tools{SEP}",
     ]
     messages = []
     finish_reason = None
@@ -712,6 +756,126 @@ def test_adjust_request_keeps_xtml_markers_contiguous(req):
     assert KimiK3ToolParser.supports_required_and_named is False
 
 
+@pytest.mark.parametrize("request_factory", [_request, _responses_request])
+@pytest.mark.parametrize("definitions", ["$defs", "definitions"])
+@pytest.mark.parametrize(
+    ("strict", "strict_level", "constrained"),
+    [
+        (True, ToolStrictLevel.AUTO, True),
+        (False, ToolStrictLevel.AUTO, False),
+        (False, ToolStrictLevel.PARAMETER, True),
+    ],
+)
+def test_ref_only_argument_uses_referenced_type(
+    request_factory, definitions, strict, strict_level, constrained
+):
+    """Strict XTML must reject arrays for a recursively defined object argument."""
+    parameters = {
+        "type": "object",
+        "properties": {
+            "root": {
+                "$ref": f"#/{definitions}/group/items",
+                "default": {"$ref": "literal data, not a schema reference"},
+            }
+        },
+        definitions: {
+            "group": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"data": {"type": "string"}},
+                    "additionalProperties": {"$ref": f"#/{definitions}/group/items"},
+                },
+            }
+        },
+    }
+    request = request_factory()
+    assert request.tools is not None
+    function = (
+        request.tools[0].function
+        if isinstance(request, ChatCompletionRequest)
+        else request.tools[0]
+    )
+    function.parameters = parameters
+    function.strict = strict
+    request.tool_choice = "required"
+    original_tools = deepcopy(request.tools)
+    parser = KimiK3DelegatingParser(
+        _dummy_tokenizer(), chat_template_kwargs={"thinking": False}
+    )
+    parser.tool_strict_level = strict_level
+    adjusted = parser.adjust_request(request)
+    structured_outputs = adjusted.extract_structured_outputs()
+    assert structured_outputs is not None
+    grammar = Grammar.from_structural_tag(structured_outputs.structural_tag)
+    for argument_type, value, valid in [
+        ("object", '{"data":"x","child":{"data":"y"}}', True),
+        ("object", "[]", False),
+        ("array", "[]", False),
+    ]:
+        body = _response("") + _tools(
+            _call("calc", 1, _arg("root", argument_type, value))
+        )
+        assert _is_grammar_accept_string(grammar, body) is (valid or not constrained)
+    assert request.tools == original_tools
+
+
+@pytest.mark.parametrize(
+    ("ref", "target"),
+    [
+        ("#/properties/other", {"type": "object"}),
+        ("#/$defs/missing", {"type": "object"}),
+        ("#/$defs/node", {"$ref": "#/$defs/node"}),
+        ("#/$defs/node", {"type": ["object", "null"]}),
+        (
+            "#/$defs/node",
+            {"type": "object", "properties": {"child": {"$ref": "#"}}},
+        ),
+        ("#/$defs/a~1b", {"type": "object"}),
+        ("#/$defs/a%20b", {"type": "object"}),
+    ],
+)
+def test_unresolved_argument_ref_keeps_permissive_grammar(ref, target):
+    request = _request()
+    assert request.tools is not None
+    request.tool_choice = "required"
+    request.tools[0].function.strict = True
+    request.tools[0].function.parameters = {
+        "type": "object",
+        "properties": {"root": {"$ref": ref}},
+        "$defs": {"node": target, "a/b": target, "a b": target},
+    }
+    tag = KimiK3ToolParser(_dummy_tokenizer()).get_structural_tag(request)
+    grammar = Grammar.from_structural_tag(tag)
+    body = _response("") + _tools(_call("calc", 1, _arg("root", "array", "[]")))
+    assert _is_grammar_accept_string(grammar, body)
+
+
+@pytest.mark.parametrize(
+    ("encoded", "decoded"), [("a~1b", "a/b"), ("a~0b", "a~b"), ("a%20b", "a b")]
+)
+@pytest.mark.parametrize(
+    ("target_type", "value", "literal_type"),
+    [("object", "{}", "array"), ("array", "[]", "object")],
+)
+def test_escaped_argument_ref_ignores_literal_name_collision(
+    encoded, decoded, target_type, value, literal_type
+):
+    request = _request()
+    assert request.tools is not None
+    request.tool_choice = "required"
+    request.tools[0].function.strict = True
+    request.tools[0].function.parameters = {
+        "type": "object",
+        "properties": {"root": {"$ref": f"#/$defs/{encoded}"}},
+        "$defs": {decoded: {"type": target_type}, encoded: {"type": literal_type}},
+    }
+    tag = KimiK3ToolParser(_dummy_tokenizer()).get_structural_tag(request)
+    grammar = Grammar.from_structural_tag(tag)
+    body = _response("") + _tools(_call("calc", 1, _arg("root", target_type, value)))
+    assert _is_grammar_accept_string(grammar, body)
+
+
 def test_adjust_request_required_uses_xtml_parser_not_json_guidance():
     parser = KimiK3ToolParser(_dummy_tokenizer())
     request = _request().model_copy(update={"tool_choice": "required"})
@@ -745,10 +909,7 @@ def test_adjust_request_rejects_named_tool_choice(tool_request):
 def test_responses_chat_params_carries_tool_choice_metadata():
     request = _responses_request(tool_choice="required")
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.tool_choice == "required"
 
@@ -758,10 +919,7 @@ def test_responses_chat_params_keeps_template_tool_choice_when_api_auto():
         update={"chat_template_kwargs": {"tool_choice": "required"}}
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.chat_template_kwargs["tool_choice"] == "required"
     assert chat_params.tool_choice == "auto"
@@ -822,10 +980,7 @@ def test_responses_named_tool_choice_uses_xtml_parser():
 def test_chat_params_carries_tool_choice_metadata():
     request = _request().model_copy(update={"tool_choice": "required"})
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.tool_choice == "required"
 
@@ -837,10 +992,7 @@ def test_chat_params_carries_response_format_metadata():
         response_format={"type": "json_object"},
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.response_format is request.response_format
     assert chat_params.tool_choice is None
@@ -854,10 +1006,7 @@ def test_chat_params_keeps_template_tool_choice_when_api_auto():
         }
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.chat_template_kwargs["tool_choice"] == "required"
     assert chat_params.tool_choice == "auto"

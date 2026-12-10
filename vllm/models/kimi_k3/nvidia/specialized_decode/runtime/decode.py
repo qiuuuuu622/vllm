@@ -35,6 +35,7 @@ from ..cutedsl.moe.wide import WideMoE, WideScratch, wide_batches
 from ..cutedsl.oproj.prepared import OprojMailbox
 from ..recoverssm.state import install_layers as install_recoverssm_layers
 from ..recoverssm.state import install_model_state as install_recoverssm_model_state
+from . import verify_keys as captured_verify_keys
 from .logits_gather import install_logits_gather
 from .prefetch import PrefetchController
 from .providers import (
@@ -177,6 +178,12 @@ class SpecializedDecode:
         wide = {m for m in wide_candidates if cap < m <= min(widest, ATTENTION_MAX)}
         self.wide = tuple(sorted(wide))
         self.attention_rows = max((*self.batches, *self.wide))
+        logger.info_once(
+            "Specialized decode steps: batches %s, wide %s (ATTENTION_MAX %d)",
+            self.batches,
+            self.wide,
+            ATTENTION_MAX,
+        )
         # The longest sequence the deployment serves bounds the MLA split count.
         self.max_context, self.fi_kernels = config.max_context, config.fi_kernels
         self.prims_ts_rows = config.prims_ts_rows
@@ -304,6 +311,11 @@ class SpecializedDecode:
                 side = side or torch.cuda.Stream()
                 moe = DepMoe(layer.mlp, self.wide, side)
                 self.wide_moe[layer.layer_idx] = moe
+
+    def verify_keys(self, rows):
+        """The (requests, q) keys of the captured uniform verify steps among the
+        `rows`-token batches (`runtime.verify_keys`)."""
+        return captured_verify_keys(rows, self.queries, self.verify_shapes)
 
     def wide_batches(self, kind):
         """The wide step rows whose `kind` attention layers run the specialized

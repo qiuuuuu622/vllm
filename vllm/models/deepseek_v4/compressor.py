@@ -10,6 +10,12 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.b12x_bf16 import (
+    B12xBf16PrefillWarmupProvider,
+    b12x_bf16_prefill_gemm,
+    is_b12x_bf16_prefill_supported,
+    supports_b12x_bf16_prefill_shape,
+)
 from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
     low_batch_bf16_gemm,
     register_low_batch_shape,
@@ -261,10 +267,18 @@ class DeepseekV4CompressorKVScoreLinear(MergedColumnParallelLinear):
 
     def __init__(self, input_size: int, output_sizes: list[int], **kwargs) -> None:
         super().__init__(input_size, output_sizes, **kwargs)
-        register_low_batch_shape(input_size, sum(output_sizes))
+        total_out = sum(output_sizes)
+        register_low_batch_shape(input_size, total_out, output_dtype=torch.float32)
+        if is_b12x_bf16_prefill_supported() and supports_b12x_bf16_prefill_shape(
+            input_size, total_out
+        ):
+            self.b12x_warmup_provider = B12xBf16PrefillWarmupProvider(torch.float32)
 
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         out = low_batch_bf16_gemm(input_, self.weight, torch.float32)
+        if out is not None:
+            return out
+        out = b12x_bf16_prefill_gemm(input_, self.weight, torch.float32)
         if out is not None:
             return out
         return torch.mm(input_, self.weight.T, out_dtype=torch.float32)
@@ -296,7 +310,6 @@ class DeepseekCompressor(nn.Module):
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
-        self.rotate = rotate
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
         self.use_fp4_cache = use_fp4_cache

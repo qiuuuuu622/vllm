@@ -25,11 +25,12 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import deque, namedtuple
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from math import gcd
@@ -48,9 +49,14 @@ import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+    ShmCpuAllReduce,
+    get_shm_cpu_all_reduce,
+    release_shm_cpu_all_reduce,
+)
 from vllm.distributed.utils import (
     StatelessProcessGroup,
-    cpu_all_reduce_,
+    _gloo_cpu_all_reduce_,
     create_tcp_store,
     get_cached_tcp_store_client,
 )
@@ -90,8 +96,8 @@ class _RetainedHandle:
 
     `wait` must be idempotent: gloo `Work.wait()` is single-shot for
     point-to-point operations — calling it a second time on an already
-    completed send blocks forever (verified empirically). Both the worker's
-    top-of-step drain of `_pp_send_work` and `_reap_completed_isends`
+    completed send blocks forever (verified empirically). Both the NCCL PP
+    transport's `wait_sends` and `_reap_completed_isends`
     may wait the same entry's metadata handle, so the second caller must
     not re-wait the underlying works.
     """
@@ -534,6 +540,8 @@ class GroupCoordinator:
 
         self.cpu_group = self_cpu_group
         self.device_group = self_device_group
+        self._shm_cpu_all_reduce: ShmCpuAllReduce | None = None
+        self._shm_cpu_all_reduce_group: ProcessGroup | None = None
 
         # Dead DP slots under fault-tolerance scale-down (empty when FT is
         # off); read by the DP allreduce to neutralize dead columns.
@@ -710,7 +718,7 @@ class GroupCoordinator:
             )
             ca_comm = self.device_communicator.ca_comm
             if ca_comm is not None:
-                maybe_ca_context = ca_comm.capture()  # type: ignore
+                maybe_ca_context = ca_comm.capture()
             if isinstance(self.device_communicator, CudaCommunicator):
                 maybe_fi_pcie_ipc_context = (
                     self.device_communicator.flashinfer_pcie_ipc_capture()
@@ -718,8 +726,10 @@ class GroupCoordinator:
 
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
-            if aiter_ar_comm is not None:
-                maybe_aiter_ar_context = aiter_ar_comm.capture()  # type: ignore
+            if aiter_ar_comm is not None and getattr(
+                self.device_communicator, "_owns_aiter_ar_comm", True
+            ):
+                maybe_aiter_ar_context = aiter_ar_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -767,16 +777,47 @@ class GroupCoordinator:
         self, collective: Callable[..., torch.Tensor], *args: Any
     ) -> torch.Tensor:
         """Hand off TP collectives between microbatches in issue order, one per
-        `dbo_handoff_slot`."""
+        `dbo_handoff_slot`.
+
+        On shared-bus topologies (e.g. PCIe without NVLink), non-TP collectives
+        also run on the shared DBO comm stream so peer microbatches never
+        contend for the interconnect: inside a `dbo_handoff_slot` they take the
+        slot's hand-off, and outside a slot they serialize without yielding."""
         from vllm.v1.worker import ubatching
 
-        if self is not _TP or not ubatching.dbo_enabled("all-reduce-overlap"):
+        if not ubatching.dbo_enabled("all-reduce-overlap"):
             return collective(*args)
-        # Record the compute dependency and launch before the other batch runs.
-        ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
-        output = collective(*args)
-        ubatching.dbo_resume_compute("all-reduce-overlap")
-        return output
+        if self is _TP:
+            # Record the compute dependency and launch before the other batch runs.
+            ubatching.dbo_switch_to_comm_sync("all-reduce-overlap")
+            output = collective(*args)
+            ubatching.dbo_resume_compute("all-reduce-overlap")
+            return output
+        if ubatching.dbo_should_serialize_comm("all-reduce-overlap"):
+            return ubatching.dbo_serialize_on_comm_stream(
+                collective,
+                *args,
+                schedule="all-reduce-overlap",
+                allow_slot_handoff=True,
+            )
+        return collective(*args)
+
+    def _serialize_on_dbo_comm_stream(
+        self, collective: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Serialize non-handoff collectives onto the shared DBO comm stream on
+        shared-bus topologies so peer microbatches never contend on the bus."""
+        from vllm.v1.worker import ubatching
+
+        if ubatching.dbo_should_serialize_comm("all-reduce-overlap"):
+            return ubatching.dbo_serialize_on_comm_stream(
+                collective,
+                *args,
+                schedule="all-reduce-overlap",
+                allow_slot_handoff=False,
+                **kwargs,
+            )
+        return collective(*args, **kwargs)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -802,7 +843,9 @@ class GroupCoordinator:
             return output.copy_(input_)
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gather_into(output, input_)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_gather_into, output, input_
+        )
 
     def all_to_all_single(
         self,
@@ -815,7 +858,8 @@ class GroupCoordinator:
             return input_
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_to_all_single(
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_to_all_single,
             input_,
             output_split_sizes=output_split_sizes,
             input_split_sizes=input_split_sizes,
@@ -836,7 +880,9 @@ class GroupCoordinator:
     ):
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_gatherv(input_, dim, sizes)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.all_gatherv, input_, dim, sizes
+        )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -859,7 +905,9 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatterv(input_, dim, sizes)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.reduce_scatterv, input_, dim, sizes
+        )
 
     def reduce_scatterv_into_output(
         self,
@@ -870,8 +918,12 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.reduce_scatterv_into_output(
-            input_, output, dim, sizes
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.reduce_scatterv_into_output,
+            input_,
+            output,
+            dim,
+            sizes,
         )
 
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
@@ -894,7 +946,9 @@ class GroupCoordinator:
             return input_
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.gather(input_, dst, dim)
+        return self._serialize_on_dbo_comm_stream(
+            self.device_communicator.gather, input_, dst, dim
+        )
 
     def broadcast(self, input_: torch.Tensor, src: int = 0):
         """Broadcast the input tensor.
@@ -906,8 +960,11 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
         # Broadcast.
-        torch.distributed.broadcast(
-            input_, src=self.ranks[src], group=self.device_group
+        self._serialize_on_dbo_comm_stream(
+            torch.distributed.broadcast,
+            input_,
+            src=self.ranks[src],
+            group=self.device_group,
         )
         return input_
 
@@ -1247,9 +1304,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            self.device_communicator.send_tensor_dict(  # type: ignore
-                tensor_dict, dst
-            )
+            self.device_communicator.send_tensor_dict(tensor_dict, dst)
             return []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1362,9 +1417,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            sync_tensor_dict = self.device_communicator.recv_tensor_dict(  # type: ignore
-                src
-            )
+            sync_tensor_dict = self.device_communicator.recv_tensor_dict(src)
             return sync_tensor_dict, [], []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1438,7 +1491,27 @@ class GroupCoordinator:
 
     def cpu_all_reduce_(self, tensor: torch.Tensor) -> torch.Tensor:
         """In-place SUM all-reduce of a small CPU tensor over `cpu_group`."""
-        return cpu_all_reduce_(tensor, self.cpu_group, self.cpu_timeout)
+        cpu_group = self.cpu_group
+        if cpu_group.size() == 1:
+            return tensor
+        if ShmCpuAllReduce.supports(tensor):
+            prev_group = getattr(self, "_shm_cpu_all_reduce_group", None)
+            if prev_group is not cpu_group:
+                prev_shm = getattr(self, "_shm_cpu_all_reduce", None)
+                if prev_shm is not None:
+                    prev_shm.close()
+                release_shm_cpu_all_reduce(prev_group)
+                self._shm_cpu_all_reduce = get_shm_cpu_all_reduce(
+                    cpu_group,
+                    _gloo_cpu_all_reduce_,
+                    timeout=self.cpu_timeout,
+                    allow_uncached=True,
+                )
+                self._shm_cpu_all_reduce_group = cpu_group
+            shm = self._shm_cpu_all_reduce
+            if shm is not None:
+                return shm.all_reduce_(tensor, timeout=self.cpu_timeout)
+        return _gloo_cpu_all_reduce_(tensor, cpu_group, self.cpu_timeout)
 
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way."""
@@ -1466,6 +1539,12 @@ class GroupCoordinator:
             torch.distributed.destroy_process_group(self.device_group)
             del self.device_group
         if hasattr(self, "cpu_group"):
+            shm = getattr(self, "_shm_cpu_all_reduce", None)
+            if shm is not None:
+                shm.close()
+            self._shm_cpu_all_reduce = None
+            self._shm_cpu_all_reduce_group = None
+            release_shm_cpu_all_reduce(self.cpu_group)
             torch.distributed.destroy_process_group(self.cpu_group)
             del self.cpu_group
         if self.mq_broadcaster is not None:
@@ -1658,9 +1737,11 @@ _TPC: GroupCoordinator | None = None
 
 
 def get_token_parallel_group() -> GroupCoordinator:
-    """The TP ranks on their own communicator, for the small gathers of
-    token-parallel layers: they run in place on the compute stream instead of
-    handing off between dual-batch-overlap microbatches like TP collectives."""
+    """The TP ranks on their own communicator for token-parallel layer gathers.
+
+    On fully-connected NVLink topologies these gathers stay outside TP's DBO
+    hand-offs; on shared-bus topologies (e.g. PCIe) they share TP's PCIe DMA
+    ring and serialize onto the shared DBO comm stream."""
     assert _TPC is not None, "token-parallel group is not initialized"
     return _TPC
 
@@ -1772,8 +1853,9 @@ _EPLB: GroupCoordinator | None = None
 def get_eplb_group() -> GroupCoordinator:
     assert _EPLB is not None, (
         "EPLB group is not initialized. "
-        "EPLB group is only created for MoE models when EPLB is enabled. "
-        "Ensure parallel_config.enable_eplb is True."
+        "EPLB group is only created for MoE models when EPLB is enabled and "
+        "rebalances. Ensure parallel_config.enable_eplb is True and "
+        "eplb_config.rebalance is not False."
     )
     return _EPLB
 
@@ -1789,6 +1871,18 @@ def get_pcp_group() -> GroupCoordinator:
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     comm = getattr(group.device_communicator, "aiter_ar_comm", None)
     return comm is not None and comm.registers_graph_buffers
+
+
+# Model-owned communicators (outside the standard TP/PP/DP/EP groups) that
+# must see every graph capture, e.g. the aux-stream DCP AITER comm of the
+# Kimi-K3.1 DSA multi-stream path. Empty unless a model registers one.
+_EXTRA_GRAPH_CAPTURE_COMMS: list[Any] = []
+
+
+def register_graph_capture_comm(comm: Any) -> None:
+    """Enter ``comm.capture()`` around every ``graph_capture()`` window."""
+    if all(c is not comm for c in _EXTRA_GRAPH_CAPTURE_COMMS):
+        _EXTRA_GRAPH_CAPTURE_COMMS.append(comm)
 
 
 @contextmanager
@@ -1825,7 +1919,13 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
         pp.graph_capture(context),
         dp.graph_capture(context),
     ):
-        yield context
+        if not _EXTRA_GRAPH_CAPTURE_COMMS:
+            yield context
+        else:
+            with ExitStack() as extra:
+                for comm in _EXTRA_GRAPH_CAPTURE_COMMS:
+                    extra.enter_context(comm.capture())
+                yield context
 
 
 logger = init_logger(__name__)
@@ -2049,6 +2149,15 @@ def init_distributed_environment(
                 "Fallback Gloo backend is not available."
             )
             backend = "gloo"
+        effective_world_size = (
+            int(os.environ.get("WORLD_SIZE", "1")) if world_size == -1 else world_size
+        )
+        if backend == "nccl" and effective_world_size > 1:
+            from vllm.distributed.device_communicators.pynccl import (
+                maybe_disable_nccl_graph_register_for_expandable_segments,
+            )
+
+            maybe_disable_nccl_graph_register_for_expandable_segments()
         store = world_pg_store
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(
@@ -2160,21 +2269,35 @@ def _engram_dp_shard_size(
     data_parallel_size: int,
     replica_size: int,
 ) -> int:
-    """Size of DP shards aligned with complete replicas and node boundaries."""
+    """Size of DP shards aligned with complete replicas and node boundaries.
+
+    Supports both uniform-node and asymmetric/split-node DP topologies
+    (e.g., 8+8+4 = EP20) by taking the GCD of contiguous per-node replica
+    counts rather than requiring ``world_size % node_count == 0``.
+    """
     node_count = get_node_count()
-    replicas_per_node, remainder = divmod(world_size, node_count * replica_size)
-    if remainder:
-        return 1
-    # Shards must divide both the DP group and each node's replica count.
-    shard_size = gcd(data_parallel_size, replicas_per_node)
-    if shard_size == 1 or node_count == 1:
-        return shard_size
-    ranks_per_node = replicas_per_node * replica_size
-    for start in range(0, world_size, ranks_per_node):
-        same_node = in_the_same_node_as(get_world_group().cpu_group, start)
+    if node_count == 1:
+        replicas_per_node, remainder = divmod(world_size, replica_size)
+        return 1 if remainder else gcd(data_parallel_size, replicas_per_node)
+
+    # Discover contiguous per-node rank runs (supports heterogeneous node counts).
+    cpu_group = get_world_group().cpu_group
+    shard_size = data_parallel_size
+    start = 0
+    while start < world_size:
+        same_node = in_the_same_node_as(cpu_group, start)
         node_ranks = [rank for rank, local in enumerate(same_node) if local]
-        if node_ranks != list(range(start, start + ranks_per_node)):
+        run_len = len(node_ranks)
+        if (
+            run_len == 0
+            or run_len % replica_size != 0
+            or node_ranks != list(range(start, start + run_len))
+        ):
             return 1
+        shard_size = gcd(shard_size, run_len // replica_size)
+        if shard_size == 1:
+            return 1
+        start += run_len
     return shard_size
 
 
@@ -2325,7 +2448,11 @@ def initialize_model_parallel(
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
                 config.model_config.architecture
-                in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+                in (
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                )
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )
@@ -2495,7 +2622,11 @@ def initialize_model_parallel(
         # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        if config.parallel_config.enable_eplb:
+        # A static placement (rebalance=False) never moves expert weights.
+        if (
+            config.parallel_config.enable_eplb
+            and config.parallel_config.eplb_config.rebalance
+        ):
             if enable_elastic_ep:
                 with _elastic_join_warmup_ctx():
                     _EPLB = _init_stateless_group(

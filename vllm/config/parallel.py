@@ -3,7 +3,7 @@
 
 import os
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
@@ -19,7 +19,7 @@ from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
-from vllm.utils.network_utils import get_open_ports_list
+from vllm.utils.network_utils import get_open_ports_list, is_valid_ipv6_address
 
 if TYPE_CHECKING:
     from ray.runtime_env import RuntimeEnv
@@ -279,6 +279,19 @@ class EPLBConfig:
     rearrangements that cannot reach the threshold. A window without load, as
     on an idle engine, always skips."""
 
+    initial_placement: str | None = None
+    """Expert placement the MoE layers start from: a `.npz` plan holding the
+    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
+    `world_size`). Its slot count sets `num_redundant_experts` (an explicit
+    value must match). A bare file name that is not an existing file finds the
+    plans vLLM ships. Only models that load their weights in a given placement
+    accept it. None: the default placement."""
+
+    rebalance: bool = True
+    """Rearrange experts from the recorded load every `step_interval` steps.
+    False keeps the initial placement for the whole run (a static placement):
+    no load is recorded and no expert moves."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
@@ -360,11 +373,6 @@ class ParallelConfig:
     cannot support it (`tensor_parallel_size` must be > 1, `max_num_seqs` at
     least `tensor_parallel_size`, and `max_logprobs` non-negative). Models opt in
     by implementing `compute_logits_local`."""
-    enable_vocab_sharded_sampling: bool | None = None
-    """Keep target and speculative draft logits vocab-sharded across TP ranks
-    (`[M, V/TP]`) and run distributed greedy/Gumbel/top-k/top-p/rejection
-    sampling without all-gathering full logits. Models opt in by implementing
-    `compute_logits_local`. Defaults to False when unset."""
     enable_ep_weight_filter: bool = False
     """Skip non-local expert weights during model loading when expert
     parallelism is active.  Each rank only reads its own expert shard from
@@ -609,10 +617,15 @@ class ParallelConfig:
     """Port of the coordination TCPStore. Can be set by the API server; workers
     connect as clients to exchange self-picked group ports at runtime."""
 
+    _stateless_dp_port_seq: int = 0
+    """Monotonic sequence counter for stateless DP port coordination keys."""
+
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block."""
+    either spans the PCP axis or the full TP x PCP block. GQA models whose
+    attention kernels and KV cache layout support groups spanning whole KV
+    heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -804,6 +817,15 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
+            if (
+                self.eplb_config.initial_placement is not None
+                and self.expert_placement_strategy != "linear"
+            ):
+                raise ValueError(
+                    "EPLB initial_placement sets the expert placement; it "
+                    "cannot be combined with expert_placement_strategy="
+                    f"{self.expert_placement_strategy!r}."
+                )
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
@@ -812,6 +834,11 @@ class ParallelConfig:
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
+                )
+            if self.eplb_config.initial_placement is not None:
+                raise ValueError(
+                    "EPLB initial_placement is set but EPLB is not enabled; "
+                    "enable EPLB (with rebalance=False for a static placement)."
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
@@ -837,23 +864,43 @@ class ParallelConfig:
         """Compute and set num_redundant_experts if not explicitly specified.
 
         This method should be called after ParallelConfig is initialized and
-        when the number of logical experts is known (from ModelConfig).
+        when the number of logical experts is known (from ModelConfig). With an
+        `initial_placement` plan, the plan is checked here and its slot count
+        sets (or must match) num_redundant_experts.
 
         Args:
             num_logical_experts: The number of logical experts from the model.
 
         """
+        # The EP group spans the TP x PCP x DP ranks.
+        ep_size = (
+            self.tensor_parallel_size
+            * self.prefill_context_parallel_size
+            * self.data_parallel_size
+        )
+        if self.enable_eplb and self.eplb_config.initial_placement is not None:
+            from vllm.distributed.eplb import initial_placement
+
+            plan = initial_placement.load(
+                initial_placement.resolve(self.eplb_config.initial_placement)
+            )
+            redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
+            if self.eplb_config.num_redundant_experts is None:
+                self.eplb_config.num_redundant_experts = redundant
+            elif self.eplb_config.num_redundant_experts != redundant:
+                raise ValueError(
+                    f"EPLB initial_placement {plan.path} needs "
+                    f"num_redundant_experts={redundant}, got "
+                    f"{self.eplb_config.num_redundant_experts}; leave it unset or "
+                    f"set it to {redundant}."
+                )
+            return
+
         if self.eplb_config.num_redundant_experts is not None:
             # Already explicitly set, don't override
             return
 
         if self.enable_eplb:
-            # The EP group spans the TP x PCP x DP ranks.
-            ep_size = (
-                self.tensor_parallel_size
-                * self.prefill_context_parallel_size
-                * self.data_parallel_size
-            )
             # Ensure (num_logical_experts + num_redundant_experts) is
             # divisible by ep_size, supporting non-standard ep_size values
             min_redundant = get_min_num_redundant_experts(num_logical_experts, ep_size)
@@ -948,7 +995,9 @@ class ParallelConfig:
 
         return answer
 
-    def _pick_stateless_dp_port(self) -> tuple[int, socket.socket | None]:
+    def _pick_stateless_dp_port(
+        self, *, seq: int = 0, attempt: int = 0
+    ) -> tuple[int, socket.socket | None]:
         """Return `(port, listen_socket)` for DP group init.
 
         With a coord store, rank 0 binds a socket and publishes the port;
@@ -964,14 +1013,27 @@ class ParallelConfig:
             self.data_parallel_master_ip, self._coord_store_port
         )
 
-        key = "dp_master_port"
+        key = (
+            "dp_master_port"
+            if seq == 0 and attempt == 0
+            else f"dp_master_port/{seq}/{attempt}"
+        )
         if self.data_parallel_rank == 0:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.bind((self.data_parallel_master_ip, 0))
-            s.listen()
-            port = s.getsockname()[1]
-            store.set(key, str(port).encode())
-            return port, s
+            af = (
+                socket.AF_INET6
+                if is_valid_ipv6_address(self.data_parallel_master_ip)
+                else socket.AF_INET
+            )
+            s = socket.socket(af, socket.SOCK_STREAM)
+            try:
+                s.bind((self.data_parallel_master_ip, 0))
+                s.listen()
+                port = s.getsockname()[1]
+                store.set(key, str(port).encode())
+                return port, s
+            except Exception:
+                s.close()
+                raise
         else:
             return int(store.get(key).decode()), None
 
@@ -1003,11 +1065,15 @@ class ParallelConfig:
         # rank startup would trip it. The sentinel applies it after startup.
         timeout = self.effective_cpu_distributed_timeout
 
+        seq = self._stateless_dp_port_seq
+        self._stateless_dp_port_seq += 1
         max_retries = 5
         last_exc: Exception | None = None
-        for _ in range(max_retries):
+        for attempt in range(max_retries):
             try:
-                port, listen_socket = self._pick_stateless_dp_port()
+                port, listen_socket = self._pick_stateless_dp_port(
+                    seq=seq, attempt=attempt
+                )
                 # use gloo since the engine process might not have cuda device
                 return stateless_init_torch_distributed_process_group(
                     self.data_parallel_master_ip,
@@ -1151,31 +1217,56 @@ class ParallelConfig:
         return aggregated_has_unfinished
 
     def sync_dp_state(
-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
-    ) -> tuple[bool, bool]:
+        self,
+        dp_group: ProcessGroup,
+        has_unfinished: bool,
+        pending_pause: bool,
+        scheduler_state: Sequence[float] | None = None,
+    ) -> tuple[bool, bool, list[list[float]] | None]:
         """Combined all-reduce for DP state synchronization.
 
         Uses a single SUM all-reduce on a 2-element tensor:
-          [0] = 1 if this rank has unfinished work, else 0.
-                SUM > 0 ≡ logical OR across ranks → any rank has work.
-          [1] = 1 if this rank has a pending pause request, else 0.
+          `[0]` = 1 if this rank has unfinished work, else 0.
+                SUM > 0 ≡ logical OR across ranks -> any rank has work.
+          `[1]` = 1 if this rank has a pending pause request, else 0.
                 SUM == dp_size ≡ all ranks reached pause consensus.
 
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
 
+        `scheduler_state`, if given, is all-gathered in the same all-reduce:
+        each rank writes it into its own slot of a zeroed
+        `[dp_size, len(scheduler_state)]` block appended to the tensor. Every
+        rank must pass a sequence of the same length.
+
         Returns:
-            (has_unfinished_global, pause_consensus)
+            (has_unfinished_global, pause_consensus, scheduler_states), where
+            scheduler_states holds every rank's `scheduler_state` in rank
+            order, or is None when not given.
 
         """
-        tensor = torch.tensor(
-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
-        )
-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         dp_size = dp_group.size()
-        pause_count = tensor[1].item()
+        if scheduler_state is None:
+            tensor = torch.tensor(
+                [int(has_unfinished), int(pending_pause)],
+                dtype=torch.int32,
+                device="cpu",
+            )
+        else:
+            n = len(scheduler_state)
+            buf = [0.0] * (2 + dp_size * n)
+            buf[0] = float(has_unfinished)
+            buf[1] = float(pending_pause)
+            start = 2 + dp_group.rank() * n
+            buf[start : start + n] = scheduler_state
+            tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
+        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+        scheduler_states = (
+            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
+        )
+        pause_count = int(tensor[1].item())
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
-        return has_unfinished_global, pause_count == dp_size
+        return has_unfinished_global, pause_count == dp_size, scheduler_states
 
     @staticmethod
     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:
@@ -1213,6 +1304,7 @@ class ParallelConfig:
             "data_parallel_master_port",
             "_data_parallel_master_port_list",
             "_coord_store_port",
+            "_stateless_dp_port_seq",
             "data_parallel_rpc_port",
             "data_parallel_coordinator_startup_timeout_seconds",
             "rank",
@@ -1299,10 +1391,20 @@ class ParallelConfig:
                 )
             if not self.enable_elastic_ep:
                 if not self._data_parallel_master_port_list:
-                    self._data_parallel_master_port_list = get_open_ports_list(5)
-                self.data_parallel_master_port = (
-                    self._data_parallel_master_port_list.pop()
-                )
+                    if (
+                        "VLLM_DP_MASTER_PORT" in os.environ
+                        and envs.VLLM_DP_MASTER_PORT > 0
+                    ):
+                        self.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
+                    else:
+                        self._data_parallel_master_port_list = get_open_ports_list(5)
+                        self.data_parallel_master_port = (
+                            self._data_parallel_master_port_list.pop()
+                        )
+                else:
+                    self.data_parallel_master_port = (
+                        self._data_parallel_master_port_list.pop()
+                    )
 
             if not (0 <= self.data_parallel_rank < self.data_parallel_size):
                 raise ValueError(

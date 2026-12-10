@@ -2,15 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+import vllm.model_executor.layers.sparse_indexer.decode as decode
+import vllm.model_executor.layers.sparse_indexer.prefill as prefill
+import vllm.model_executor.layers.sparse_indexer.runtime as runtime
 import vllm.models.deepseek_v32.attention as deepseek_attention
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    select_candidate_blocks,
+)
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
 )
@@ -71,6 +76,7 @@ def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
             torch.empty(1, 1, 1),
             torch.empty(1, 1, 1),
             torch.empty(1, 1),
+            MLA_LAYER,
         )
 
 
@@ -177,7 +183,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     observed: dict[str, object] = {}
 
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={
@@ -199,9 +205,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     def record_cache_update(k, kv_cache, slots, block_size, scale_fmt):
         observed.update(k=k.clone(), slots=slots)
 
-    monkeypatch.setattr(
-        sparse_indexer.ops, "indexer_k_quant_and_cache", record_cache_update
-    )
+    monkeypatch.setattr(runtime.ops, "indexer_k_quant_and_cache", record_cache_update)
 
     class ScoringReached(Exception):
         pass
@@ -214,9 +218,9 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     def scoring_decode(*args):
         raise ScoringReached
 
-    monkeypatch.setattr(sparse_indexer, "current_workspace_manager", scoring_trigger)
+    monkeypatch.setattr(prefill, "current_workspace_manager", scoring_trigger)
     monkeypatch.setattr(
-        sparse_indexer,
+        decode,
         "kv_cache_as_quant_view",
         scoring_decode,
     )
@@ -227,7 +231,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
 
     def run_indexer():
         assert DeepseekV32Attention.supports_dense_mha_prefill
-        return sparse_indexer.sparse_attn_indexer(
+        return runtime.sparse_attn_indexer(
             hidden_states,
             INDEXER_LAYER,
             torch.empty(1),
@@ -290,13 +294,17 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         num_decode_tokens=int(batch_kind == "mixed"),
     )
     mla_metadata.num_actual_tokens = num_tokens
+    indexer_slot = torch.ones(num_tokens, dtype=torch.long)
     runtime_mode = CUDAGraphMode.FULL if batch_kind == "full" else CUDAGraphMode.NONE
     monkeypatch.setattr(
         rocm,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={MLA_LAYER: None if batch_kind == "dummy" else mla_metadata},
-            slot_mapping={MLA_LAYER: torch.zeros(num_tokens, dtype=torch.long)},
+            slot_mapping={
+                MLA_LAYER: torch.zeros(num_tokens, dtype=torch.long),
+                INDEXER_LAYER: indexer_slot,
+            },
             cudagraph_runtime_mode=runtime_mode,
         ),
     )
@@ -346,7 +354,9 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         layer_name=MLA_LAYER,
         indexer=SimpleNamespace(
             k_norm=SimpleNamespace(weight=None, bias=None, eps=1e-6),
-            k_cache=SimpleNamespace(kv_cache=k_cache, uses_shuffled_layout=False),
+            k_cache=SimpleNamespace(
+                kv_cache=k_cache, uses_shuffled_layout=False, prefix=INDEXER_LAYER
+            ),
             softmax_scale=1.0,
             n_head=2,
             head_dim=4,
@@ -355,7 +365,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         skip_topk=False,
         use_pcp=False,
         _dense_mha_metadata_layer_name="" if batch_kind == "disabled" else MLA_LAYER,
-        _use_sparse_mha=partial(MLAAttention._use_sparse_mha, None),
+        _use_sparse_mha=MLAAttention._use_sparse_mha,
         indexer_rope_emb=SimpleNamespace(cos_sin_cache=None),
         rotary_emb=SimpleNamespace(cos_sin_cache=None),
         q_a_layernorm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
@@ -386,7 +396,12 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _run_indexer=call("run_indexer"),
         forward_impl=call("dense_mha"),
         _build_q_for_attn=call("build_q"),
-        impl=SimpleNamespace(forward_mqa=call("sparse_mqa", (None, None))),
+        hisparse_cache=None,
+        impl=SimpleNamespace(
+            forward_mqa=call("sparse_mqa", (None, None)),
+            prepare_for_batch=lambda attn_metadata: None,
+            record_logical_topk_ready=lambda: None,
+        ),
         _compute_uv_out=call("uv_out"),
     )
 
@@ -407,6 +422,9 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
     assert norm_rope["has_indexer"]
     assert norm_rope["index_k"] is index_k
     assert norm_rope["indexer_k_cache"] is (None if batch_kind == "dummy" else k_cache)
+    assert norm_rope["indexer_slot_mapping"] is (
+        None if batch_kind == "dummy" else indexer_slot
+    )
 
     assert observed["fused_q"]["has_indexer"] is not should_skip
     assert (observed["fused_q"]["index_q"] is None) is should_skip
@@ -422,7 +440,7 @@ def test_skipped_k_cache_insert_accepts_no_k(
         slot_mapping=torch.empty(0, dtype=torch.long),
     )
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={INDEXER_LAYER: indexer_metadata},
@@ -434,7 +452,7 @@ def test_skipped_k_cache_insert_accepts_no_k(
     )
 
     topk_indices = torch.full((1, 2048), 17, dtype=torch.int32)
-    result = sparse_indexer.sparse_attn_indexer(
+    result = runtime.sparse_attn_indexer(
         torch.empty(1, 1),
         INDEXER_LAYER,
         torch.empty(1),
@@ -497,7 +515,7 @@ def test_padded_decode_packs_weights_like_q(monkeypatch: pytest.MonkeyPatch) -> 
         schedule_metadata=torch.empty(0, dtype=torch.int32),
     )
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={INDEXER_LAYER: metadata},
@@ -513,15 +531,13 @@ def test_padded_decode_packs_weights_like_q(monkeypatch: pytest.MonkeyPatch) -> 
         lambda *_: False,
     )
     monkeypatch.setattr(sparse_indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(decode, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache)
     monkeypatch.setattr(
-        sparse_indexer, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache
-    )
-    monkeypatch.setattr(
-        sparse_indexer,
+        decode,
         "mqa_logits_mx_inputs",
         lambda q, q_scale, weights, logits_dtype: (q_scale, weights),
     )
-    monkeypatch.setattr(sparse_indexer, "pack_seq_triton", _pack_reference)
+    monkeypatch.setattr(decode, "pack_seq_triton", _pack_reference)
 
     class LogitsReached(Exception):
         pass
@@ -532,12 +548,10 @@ def test_padded_decode_packs_weights_like_q(monkeypatch: pytest.MonkeyPatch) -> 
         observed.update(q=q_and_scale[0], weights=weights)
         raise LogitsReached
 
-    monkeypatch.setattr(
-        sparse_indexer, "fp8_fp4_paged_mqa_logits", record_logits_inputs
-    )
+    monkeypatch.setattr(decode, "fp8_fp4_paged_mqa_logits", record_logits_inputs)
 
     with pytest.raises(LogitsReached):
-        sparse_indexer.sparse_attn_indexer(
+        runtime.sparse_attn_indexer(
             torch.empty(num_tokens, 1),
             INDEXER_LAYER,
             torch.empty(1),
@@ -617,7 +631,7 @@ def test_padded_decode_writes_only_its_tokens_rows(
         schedule_metadata=torch.empty(0, dtype=torch.int32),
     )
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={INDEXER_LAYER: metadata},
@@ -633,21 +647,19 @@ def test_padded_decode_writes_only_its_tokens_rows(
         lambda *_: False,
     )
     monkeypatch.setattr(sparse_indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(decode, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache)
     monkeypatch.setattr(
-        sparse_indexer, "kv_cache_as_quant_view", lambda kv_cache, *_: kv_cache
-    )
-    monkeypatch.setattr(
-        sparse_indexer,
+        decode,
         "mqa_logits_mx_inputs",
         lambda q, q_scale, weights, logits_dtype: (q_scale, weights),
     )
-    monkeypatch.setattr(sparse_indexer, "pack_seq_triton", _pack_reference)
+    monkeypatch.setattr(decode, "pack_seq_triton", _pack_reference)
     monkeypatch.setattr(
-        sparse_indexer,
+        decode,
         "fp8_fp4_paged_mqa_logits",
         lambda *args, **kwargs: torch.zeros(num_padded, 64),
     )
-    monkeypatch.setattr(sparse_indexer, "as_fp32_logits", lambda logits, _: logits)
+    monkeypatch.setattr(decode, "as_fp32_logits", lambda logits, _: logits)
 
     def mark_rows(rows: torch.Tensor) -> None:
         # Padded row r of the [B, next_n] layout gets r + 1000.
@@ -661,8 +673,8 @@ def test_padded_decode_writes_only_its_tokens_rows(
     def mask(logits, _, vis, candidates, *args, **kwargs):
         consumed["candidates"] = candidates.clone()
 
-    monkeypatch.setattr(sparse_indexer, "_select_candidate_blocks", select)
-    monkeypatch.setattr(sparse_indexer, "_apply_candidate_mask", mask)
+    monkeypatch.setattr(decode, "_select_candidate_blocks", select)
+    monkeypatch.setattr(decode, "_apply_candidate_mask", mask)
 
     class FakeTopk:
         def takes_bf16_logits(self, *args) -> bool:
@@ -671,14 +683,15 @@ def test_padded_decode_writes_only_its_tokens_rows(
         def __call__(self, logits, seq_lens, next_n, topk_indices, *args) -> None:
             mark_rows(topk_indices)
 
-    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda _: FakeTopk())
+    for _indexer_module in (prefill, decode):
+        monkeypatch.setattr(_indexer_module, "get_indexer_topk", lambda _: FakeTopk())
 
     # The step's rows (decode, then prefill), then the next microbatch's.
     topk_buffer = torch.full((num_tokens + 4, topk), -5, dtype=torch.int32)
     candidates = torch.full((num_tokens + 4, num_candidates), -9, dtype=torch.int32)
     # A consumer layer reads the candidates its source layer wrote per token.
     candidates[:num_decode_tokens] = torch.arange(num_decode_tokens).unsqueeze(1)
-    sparse_indexer.sparse_attn_indexer(
+    runtime.sparse_attn_indexer(
         torch.empty(num_tokens, 1),
         INDEXER_LAYER,
         torch.empty(1),
@@ -791,6 +804,7 @@ def test_deepseek_v32_dispatches_selected_mha(
         torch.empty(2, 1, 2),
         mqa_q,
         output,
+        MLA_LAYER,
     )
 
     expected_args = (
@@ -826,9 +840,7 @@ def test_select_candidate_blocks_tolerates_empty_rows():
     row_ke = torch.tensor([40, 0, 17], device="cuda")
     out = torch.empty(3, topk_blocks, dtype=torch.int32, device="cuda")
 
-    sparse_indexer._select_candidate_blocks(
-        logits, row_ks, row_ke, topk_blocks, block_size, out
-    )
+    select_candidate_blocks(logits, row_ks, row_ke, topk_blocks, block_size, out)
 
     assert out[1].tolist() == [-1, -1, -1]
     assert {4, 0} <= set(out[0].tolist())  # newest block pinned
@@ -846,7 +858,7 @@ def test_candidate_selection_keeps_valid_blocks_with_nan_scores(score, start):
     lengths = torch.tensor([0, 17, 35], device="cuda", dtype=torch.int32)
     out = torch.empty(3, 8, device="cuda", dtype=torch.int32)
 
-    sparse_indexer._select_candidate_blocks(logits, starts, starts + lengths, 8, 8, out)
+    select_candidate_blocks(logits, starts, starts + lengths, 8, 8, out)
 
     for row, count in enumerate([0, 3, 5]):
         valid = out[row][out[row] >= 0].sort().values
@@ -1794,14 +1806,14 @@ def test_candidate_indexer_matches_dense(
             with monkeypatch.context() as memory_check:
                 if batch_kind == "full_prefill":
                     memory_check.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
-                    dense_logits = sparse_indexer.fp8_fp4_mqa_logits
+                    dense_logits = prefill.fp8_fp4_mqa_logits
 
                     def record_live_memory(*args, **kwargs):
                         live_before_window.append(torch.accelerator.memory_allocated())
                         return dense_logits(*args, **kwargs)
 
                     memory_check.setattr(
-                        sparse_indexer, "fp8_fp4_mqa_logits", record_live_memory
+                        prefill, "fp8_fp4_mqa_logits", record_live_memory
                     )
                 expected = sparse_indexer.SparseAttnIndexer.forward_cuda(
                     indexer, hidden, q, None, weights

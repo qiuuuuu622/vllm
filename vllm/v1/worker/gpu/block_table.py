@@ -46,6 +46,7 @@ class BlockTables:
         cp_rank: int = 0,
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
+        input_block_table_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
     ):
@@ -64,6 +65,10 @@ class BlockTables:
             slot_mapping_enabled = [True] * self.num_kv_cache_groups
         assert len(slot_mapping_enabled) == self.num_kv_cache_groups
         self._slot_mapping_enabled = slot_mapping_enabled
+        if input_block_table_enabled is None:
+            input_block_table_enabled = [True] * self.num_kv_cache_groups
+        assert len(input_block_table_enabled) == self.num_kv_cache_groups
+        self._input_block_table_enabled = input_block_table_enabled
         if dcp_sharded is None:
             dcp_sharded = [True] * self.num_kv_cache_groups
         assert len(dcp_sharded) == self.num_kv_cache_groups
@@ -97,9 +102,13 @@ class BlockTables:
             )
 
         # Block tables used for model's forward pass.
-        # num_kv_cache_groups x [max_num_reqs, max_num_blocks]
+        # num_kv_cache_groups x [max_num_reqs, max_num_blocks] (1-column stub
+        # for slot-mapping-only groups that never read gathered block tables).
         self.input_block_tables: list[torch.Tensor] = [
-            torch.zeros_like(b.gpu) for b in self.block_tables
+            torch.zeros_like(b.gpu)
+            if enabled
+            else torch.zeros((self.max_num_reqs, 1), dtype=torch.int32, device=device)
+            for b, enabled in zip(self.block_tables, self._input_block_table_enabled)
         ]
         self._num_dirty_rows = 0
 
@@ -129,6 +138,9 @@ class BlockTables:
         )
         self.slot_mapping_enabled = torch.tensor(
             self._slot_mapping_enabled, dtype=torch.bool, device=self.device
+        )
+        self.input_block_table_enabled = torch.tensor(
+            self._input_block_table_enabled, dtype=torch.bool, device=self.device
         )
         self.sliding_window_reach = torch.tensor(
             self._sliding_window_reach, dtype=torch.int32, device=self.device
@@ -212,6 +224,7 @@ class BlockTables:
             self.block_table_ptrs,
             out_ptrs,
             self.block_table_strides,
+            self.input_block_table_enabled,
             self.num_blocks.gpu,
             self.num_blocks.gpu.stride(0),
             num_reqs,
@@ -219,7 +232,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
-            BLOCK_SIZE=1024,  # type: ignore
+            BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
@@ -273,7 +286,7 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
-            TRITON_BLOCK_SIZE=1024,  # type: ignore
+            TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
 
@@ -295,6 +308,7 @@ def _gather_block_tables_kernel(
     src_block_table_ptrs,  # [num_kv_cache_groups]
     dst_block_table_ptrs,  # [num_kv_cache_groups]
     block_table_strides,  # [num_kv_cache_groups]
+    input_block_table_enabled_ptr,  # [num_kv_cache_groups]
     num_blocks_ptr,  # [num_kv_cache_groups, max_num_reqs]
     num_blocks_stride,
     num_reqs,  # actual number of requests (for padding)
@@ -306,6 +320,8 @@ def _gather_block_tables_kernel(
 ):
     # kv cache group id
     group_id = tl.program_id(0)
+    if not tl.load(input_block_table_enabled_ptr + group_id):
+        return
     batch_idx = tl.program_id(1)
 
     stride = tl.load(block_table_strides + group_id)

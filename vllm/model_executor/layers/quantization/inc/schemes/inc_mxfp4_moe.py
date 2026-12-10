@@ -5,11 +5,13 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
     SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
@@ -166,6 +168,7 @@ class INCMxfp4MoEMethod(FusedMoEMethodBase):
             mxfp4_backend=self.mxfp4_backend,
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
+            moe_config=self.moe,
         )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
@@ -229,7 +232,8 @@ class INCMxfp4MoEMethod(FusedMoEMethodBase):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -244,4 +248,5 @@ class INCMxfp4MoEMethod(FusedMoEMethodBase):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
         )

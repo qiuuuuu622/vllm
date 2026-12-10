@@ -59,7 +59,6 @@ class NvFp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
-    FLASHINFER_MOE_EP_CAKE = "FLASHINFER_MOE_EP_CAKE"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -68,6 +67,7 @@ class NvFp4MoeBackend(Enum):
 # token. ``make_nvfp4_moe_kernel`` only hands ``per_token_activation`` to these.
 PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
     {
+        NvFp4MoeBackend.EMULATION,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
     }
@@ -82,10 +82,14 @@ FLASHINFER_NVFP4_MOE_BACKENDS = [
 ]
 
 
-FLASHINFER_MOE_EP_NVFP4_BACKENDS = frozenset(
+# Backends whose ModelOpt NVFP4 MoE layers load pre-processed weights (the
+# weight cache IPC loader); ``ModelOptNvFp4FusedMoE`` declares the others
+# unsupported, so the weight cache daemon rejects them before loading.
+PRE_PROCESSED_NVFP4_MOE_BACKENDS = frozenset(
     {
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.VLLM_CUTLASS,
+        NvFp4MoeBackend.HUMMING,
     }
 )
 
@@ -180,10 +184,7 @@ def backend_to_kernel_cls(
         )
 
         return [Nvfp4QuantizationEmulationTritonExperts]
-    elif backend in (
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
-    ):
+    elif backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (  # noqa: E501
             FlashInferMoeEpExperts,
         )
@@ -202,8 +203,6 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "flashinfer_cutlass": NvFp4MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_cutedsl": NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         "flashinfer_moe_ep_cutedsl": NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        "flashinfer_moe_ep_cake": NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
-        "flashinfer_moe_ep_cake_nvfp4": NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
         "flashinfer_b12x": NvFp4MoeBackend.FLASHINFER_B12X,
         "marlin": NvFp4MoeBackend.MARLIN,
         "humming": NvFp4MoeBackend.HUMMING,
@@ -221,6 +220,33 @@ def _use_a16(backend: NvFp4MoeBackend, checkpoint_uses_a16: bool) -> bool:
     return checkpoint_uses_a16 or (
         backend == NvFp4MoeBackend.B12X and envs.VLLM_B12X_MOE_FP4_FORCE_A16
     )
+
+
+def _humming_input_schema(use_a16: bool, per_token_activation: bool) -> Any:
+    """The input schema the layer's request fixes for Humming, or None to let
+    Humming resolve it: from VLLM_HUMMING_INPUT_QUANT_CONFIG when set, else
+    BF16 activations (W4A16).
+
+    SM120 runs W4A4 (per-token NVFP4) only on an explicit request:
+    `quantization_config.moe.activation="nvfp4_per_token"`, the
+    `nvfp4_per_token` online scheme, or a model's per-token QAT key. The
+    request takes precedence over the environment variable.
+    """
+    if not current_platform.is_device_capability_family(120):
+        return None
+    if per_token_activation:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            quant_key_to_input_schema,
+        )
+
+        return quant_key_to_input_schema(kNvfp4DynamicToken)
+    if not use_a16 and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
+        logger.warning_once(
+            "Humming runs this W4A4 NVFP4 MoE checkpoint as W4A16 (BF16 "
+            "activations) on SM120. Set quantization_config.moe.activation="
+            "'nvfp4_per_token' to run it as W4A4."
+        )
+    return None
 
 
 class NvFp4MoEKernelOracle(MoEKernelOracle[NvFp4MoeBackend]):
@@ -279,6 +305,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.HUMMING,
         NvFp4MoeBackend.EMULATION,
     ]
+    per_token_backends = PER_TOKEN_NVFP4_MOE_BACKENDS
     # On SM120, Humming's TMA + Stream-K NVFP4 W4A16 kernels beat Marlin across
     # all batch sizes while W4A4 backends stay ranked ahead of both.
     if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
@@ -286,8 +313,13 @@ def select_nvfp4_moe_backend(
         humming_idx = AVAILABLE_BACKENDS.index(NvFp4MoeBackend.HUMMING)
         if humming_idx > marlin_idx:
             AVAILABLE_BACKENDS.insert(marlin_idx, AVAILABLE_BACKENDS.pop(humming_idx))
+        # Humming quantizes per-token inputs itself (DynamicGroupToken W4A4).
+        per_token_backends = per_token_backends | {NvFp4MoeBackend.HUMMING}
     else:
         AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
+    per_token_activation = activation_key == kNvfp4DynamicToken
+    if per_token_activation:
+        AVAILABLE_BACKENDS = [b for b in AVAILABLE_BACKENDS if b in per_token_backends]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
@@ -295,7 +327,6 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
         NvFp4MoeBackend.VLLM_CUTLASS,
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.EMULATION,
@@ -316,23 +347,6 @@ def select_nvfp4_moe_backend(
     oracle = NvFp4MoEKernelOracle(config, weight_key, activation_key)
 
     # Handle explicit moe_backend from user.
-    # FlashInfer MoE-EP NVFP4 megakernels only handle W4A4 layers with
-    # checkpoint activation scales. Layers using W4A16 weight-only (e.g.
-    # GLM-5.3-Flash MTP layer 45 under nvfp4_weight_only) or per-token NVFP4
-    # activations fall through to auto-selection (Humming/Marlin W4A16 on
-    # SM120, TRTLLM/CuteDSL on SM100) and run with NaiveDPEP or NoDPEP
-    # prepare/finalize under all2all_backend='passthrough'.
-    if requested_backend in FLASHINFER_MOE_EP_NVFP4_BACKENDS and activation_key in (
-        None,
-        kNvfp4DynamicToken,
-    ):
-        logger.info_once(
-            "NVFP4 MoE layer uses %s activations, which %s does not "
-            "support; falling back to auto NVFP4 MoE backend selection.",
-            "A16 (weight-only)" if activation_key is None else activation_key,
-            runner_backend,
-        )
-        requested_backend = None
     if requested_backend is not None:
         # For batched activation format, use batched variant if available.
         if (
@@ -340,6 +354,11 @@ def select_nvfp4_moe_backend(
             and requested_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
         ):
             requested_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED
+        if per_token_activation and requested_backend not in per_token_backends:
+            raise ValueError(
+                f"moe_backend={runner_backend!r} does not support per-token "
+                "NVFP4 activation for this activation format."
+            )
         if (
             config.swiglu_limit is not None
             and requested_backend not in NVFP4_BACKENDS_WITH_CLAMP
@@ -438,6 +457,7 @@ def convert_to_nvfp4_moe_kernel_format(
             a2_scale=a2_scale,
             is_act_and_mul=is_act_and_mul,
             reorder_w13=use_a16 or csf_scales,
+            gated_half_alignment=64 if (use_a16 or csf_scales) else 32,
         )
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
         prepare_cutedsl = (
@@ -518,26 +538,13 @@ def convert_to_nvfp4_moe_kernel_format(
         else:
             quant_config = {"quant_method": "modelopt", "quant_algo": "nvfp4"}
 
-        input_schema = None
-        allow_input_schema_fallback = True
-        if (
-            per_token_activation
-            and not use_a16
-            and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
-            and current_platform.is_device_capability_family(120)
-        ):
-            from vllm.model_executor.layers.quantization.utils.humming import (
-                quant_key_to_input_schema,
-            )
-
-            input_schema = quant_key_to_input_schema(kNvfp4DynamicToken)
-            allow_input_schema_fallback = False
-
+        input_schema = _humming_input_schema(use_a16, per_token_activation)
         convert_to_humming_moe_kernel_format(
             layer,
             quant_config=quant_config,
             input_schema=input_schema,
-            allow_input_schema_fallback=allow_input_schema_fallback,
+            # A requested per-token W4A4 must not fall back to another schema.
+            allow_input_schema_fallback=input_schema is None,
         )
         a13_scale = None
         a2_scale = None
@@ -595,10 +602,7 @@ def convert_to_nvfp4_moe_kernel_format(
         # for other experts - other selection strategies may be used.
         a13_scale = 1.0 / a13_scale.max().to(torch.float32)
         a2_scale = 1.0 / a2_scale.max().to(torch.float32)
-    elif nvfp4_backend in (
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
-    ):
+    elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
         # The megakernel transforms the checkpoint tensors itself at init.
         pass
     else:
@@ -613,6 +617,25 @@ def convert_to_nvfp4_moe_kernel_format(
         w2_scale,
         w2_scale_2,
         a2_scale,
+    )
+
+
+def prepare_pre_processed_humming_nvfp4_moe_layer(
+    layer: RoutedExperts, use_a16: bool, per_token_activation: bool
+) -> None:
+    """Rebuild the Humming state that the HUMMING branch of
+    `convert_to_nvfp4_moe_kernel_format` leaves on a ModelOpt NVFP4 layer,
+    for weights loaded pre-processed, without converting them."""
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        prepare_humming_moe_configs_for_pre_processed,
+    )
+
+    input_schema = _humming_input_schema(use_a16, per_token_activation)
+    prepare_humming_moe_configs_for_pre_processed(
+        layer,
+        quant_config={"quant_method": "modelopt", "quant_algo": "nvfp4"},
+        input_schema=input_schema,
+        allow_input_schema_fallback=input_schema is None,
     )
 
 

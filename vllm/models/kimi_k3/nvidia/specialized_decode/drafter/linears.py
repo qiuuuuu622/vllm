@@ -45,7 +45,9 @@ class DraftGemm:
         self.weight = weight
         n, k = weight.shape
         self.n, self.k = n, k
-        self.sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+        properties = torch.cuda.get_device_properties(weight.device)
+        self.sms = properties.multi_processor_count
+        self.smem = properties.shared_memory_per_multiprocessor
         self.eligible = (
             weight.dtype == torch.bfloat16
             and weight.stride() == (k, 1)
@@ -65,7 +67,7 @@ class DraftGemm:
         from ..cutedsl.gemm.warp_splitk import PreparedWarpSplitK
 
         try:
-            tactic = warp_tactic(m, self.n, self.k, self.sms)
+            tactic = warp_tactic(m, self.n, self.k, self.sms, self.smem)
             self.engines[m] = PreparedWarpSplitK(self.weight, {m: tactic})
         except Exception as exc:  # capability fallback: cuBLAS
             logger.warning_once(
@@ -140,12 +142,8 @@ def install(module) -> int:
     return count
 
 
-def draft_logits(model, hidden_states):
-    """`model.compute_draft_logits`: the lm_head shard (the target's lm_head weight,
-    shared; on `DraftGemm` for a plain BF16 head, else its own method), then the
-    vocab gather on the drafter's mailbox (`comm.DrafterComm.gather_logits`; vLLM's
-    all-gather for a shape it does not serve). BF16 logits only (an FP32 head keeps
-    `compute_logits`)."""
+def _draft_lm_head_gemm(model):
+    """Cached DraftGemm for a plain BF16 lm_head, or None to use its own method."""
     lp, head = model.logits_processor, model.lm_head
     cached = getattr(model, "_draft_lm_head_gemm", None)
     if cached is None or cached[0] is not head.weight:
@@ -154,13 +152,24 @@ def draft_logits(model, hidden_states):
             type(head.quant_method).__name__ == "UnquantizedEmbeddingMethod"
             and head.weight.dtype == torch.bfloat16
             and head.weight.dim() == 2
+            and head.weight.is_cuda
             and lp.head_dtype in (None, torch.bfloat16)
             and not lp.logits_as_input
         ):
             gemm = DraftGemm(head.weight)
         cached = (head.weight, gemm)
         model._draft_lm_head_gemm = cached
-    gemm, comm = cached[1], getattr(model, "_drafter_comm", None)
+    return cached[1]
+
+
+def draft_logits(model, hidden_states):
+    """`model.compute_draft_logits`: the lm_head shard (the target's lm_head weight,
+    shared; on `DraftGemm` for a plain BF16 head, else its own method), then the
+    vocab gather on the drafter's mailbox (`comm.DrafterComm.gather_logits`; vLLM's
+    all-gather for a shape it does not serve). BF16 logits only (an FP32 head keeps
+    `compute_logits`)."""
+    lp, head = model.logits_processor, model.lm_head
+    gemm, comm = _draft_lm_head_gemm(model), getattr(model, "_drafter_comm", None)
     if hidden_states.dim() != 2 or lp.logits_as_input:
         return model.compute_logits(hidden_states)
     if gemm is None and (

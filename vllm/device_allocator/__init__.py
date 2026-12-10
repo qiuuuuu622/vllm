@@ -30,17 +30,21 @@ def discardable_allocations(
     allocator_and_pools: Mapping[str, Iterable[tuple[Any, Any]]],
     tensors: Collection[int],
 ) -> set[int]:
-    """Weights allocations whose live tensors all start at these addresses."""
-    if not tensors:
-        return set()
+    """Weights rewritten on wake, and graph pool allocations holding no live tensor."""
+
+    def discardable(tag: str, block: Mapping[str, Any]) -> bool:
+        if tag == "cudagraph":
+            return block["state"] == "inactive"
+        return bool(tensors) and (
+            block["state"] == "inactive" or block["address"] in tensors
+        )
+
     return {
         allocation["address"]
-        for pool, _ in allocator_and_pools.get("weights", ())
+        for tag in ("weights", "cudagraph")
+        for pool, _ in allocator_and_pools.get(tag, ())
         for allocation in pool.snapshot()
-        if all(
-            block["state"] == "inactive" or block["address"] in tensors
-            for block in allocation["blocks"]
-        )
+        if all(discardable(tag, block) for block in allocation["blocks"])
     }
 
 
@@ -76,3 +80,22 @@ def get_mem_allocator_instance() -> MemAllocator:
         f"{type(current_platform).__name__} "
         f"(device_type={current_platform.device_type})."
     )
+
+
+def release_mem_allocator_cached_memory(*, rotate_active: bool = False) -> int:
+    """Release freed segments held by the active sleep-mode allocator, if any.
+
+    PyTorch's `torch.accelerator.empty_cache()` cannot reclaim cached blocks
+    inside a `CUDAPluggableAllocator` `MemPool` (pytorch/pytorch#145168). Call
+    this alongside `empty_cache()` at weight-loading phase boundaries and after
+    freeing large repacked/padded weights so physical VRAM returns to the CUDA
+    driver immediately.
+    """
+    if not current_platform.is_cuda_alike():
+        return 0
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    allocator = CuMemAllocator.instance
+    if allocator is None:
+        return 0
+    return allocator.release_cached_memory(rotate_active=rotate_active)

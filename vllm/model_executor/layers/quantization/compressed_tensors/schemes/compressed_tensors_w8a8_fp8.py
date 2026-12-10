@@ -7,7 +7,6 @@ import torch
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
@@ -56,7 +55,6 @@ weight_quant_key_mapping = {
     QuantizationStrategy.CHANNEL: kFp8StaticChannelSym,
     QuantizationStrategy.TENSOR: kFp8StaticTensorSym,
 }
-logger = init_logger(__name__)
 
 
 class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
@@ -167,6 +165,8 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
                 layer.processed_weight_dims = (0, 1)
             if not self.is_static_input_scheme:
                 layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             return
 
         if self.strategy == QuantizationStrategy.TENSOR:

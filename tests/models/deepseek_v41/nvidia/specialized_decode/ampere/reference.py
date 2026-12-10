@@ -102,6 +102,25 @@ def mxfp4_dequantize(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     return (values * ue8m0_to_f32(scales).unsqueeze(-1)).flatten(-2)
 
 
+def mxfp8_weight_dequantize(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """An MXFP8 weight `[N, K]` (E4M3 bytes) with one UE8M0 scale per
+    32 x 32 block (`[N / 32, K / 32]`, `2^(s - 127)` for every byte
+    `s`) as BF16: the product in FP32, which is exact, rounded to BF16, as
+    the load-time dequantization computes it."""
+    factors = torch.exp2(scales.float() - 127.0)
+    factors = factors.repeat_interleave(32, 0).repeat_interleave(32, 1)
+    return (e4m3_to_f32(codes) * factors).to(torch.bfloat16)
+
+
+def mxfp8_linear(
+    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """`x [M, K] . dequant(W)^T` in FP64 (`mxfp8_weight_dequantize`); the
+    kernel's result is this sum in FP32, in its own order, rounded to BF16."""
+    weight = mxfp8_weight_dequantize(codes, scales)
+    return x.double() @ weight.double().t()
+
+
 def rope_pairs(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, inverse: bool = False
 ) -> torch.Tensor:

@@ -19,6 +19,10 @@ from vllm.distributed.device_communicators.nvlink_fabric import (
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner, _unpack
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsInput,
+)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
@@ -319,9 +323,11 @@ class LatentMoERunner(MoERunner):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
-        if self._use_fused_path():
+        if self._use_fused_path() and not isinstance(
+            shared_experts_input, QuantizedActivation
+        ):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input
             )

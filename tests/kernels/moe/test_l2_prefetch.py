@@ -3,17 +3,76 @@
 """The MoE L2 prefetcher only warms the cache: data and results are unchanged,
 and its side stream forks and joins inside CUDA graph capture."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.l2_prefetch import (
     L2Prefetcher,
     get_l2_prefetcher,
+    prefetch_next_attention,
 )
+from vllm.model_executor.layers.fused_moe.modular_kernel import (
+    FusedMoEKernelModularImpl,
+)
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 pytestmark = pytest.mark.skipif(
     not L2Prefetcher.supported(), reason="TMA bulk prefetch needs SM90+"
 )
+
+
+def _make_shared_experts(layer: torch.nn.Module | None = None) -> SharedExperts:
+    shared = SharedExperts.__new__(SharedExperts)
+    torch.nn.Module.__init__(shared)
+    shared._layer = (
+        layer if layer is not None else torch.nn.Linear(64, 64, device="cuda")
+    )
+    shared._lora_fully_sharded = True
+    shared.prefetch_after = ()
+    shared._prefetch_after_table = None
+    return shared
+
+
+def _make_mk_impl(
+    *,
+    supports_async: bool,
+    prefetcher,
+    events: list,
+) -> FusedMoEKernelModularImpl:
+    def _finalize_async(*args):
+        events.append("finalize_async")
+        return None, lambda: events.append("receiver")
+
+    mk_impl = object.__new__(FusedMoEKernelModularImpl)
+    mk_impl.prepare_finalize = SimpleNamespace(
+        supports_async=lambda: supports_async,
+        supports_dbo=lambda: False,
+        finalize=lambda *args: events.append("finalize"),
+        finalize_async=_finalize_async,
+    )
+    mk_impl.fused_experts = SimpleNamespace(
+        finalize_weight_and_reduce_impl=lambda: None,
+    )
+    mk_impl.l2_prefetcher = prefetcher
+    return mk_impl
+
+
+class _RecordingPrefetcher:
+    """Forwards to the real L2Prefetcher while recording fork/join events."""
+
+    def __init__(self, inner: L2Prefetcher, events: list):
+        self._inner = inner
+        self._events = events
+
+    def fork(self, tensors, table=None) -> bool:
+        self._events.append(("fork", tuple(tensors), table))
+        return self._inner.fork(tensors, table)
+
+    def join(self) -> None:
+        self._events.append("join")
+        self._inner.join()
 
 
 def test_prefetch_leaves_data_unchanged():
@@ -49,3 +108,177 @@ def test_prefetch_inside_cuda_graph():
     graph.replay()
     torch.accelerator.synchronize()
     assert torch.equal(out, expected)
+
+
+def test_combine_prefetch_covers_next_attention():
+    """Each MoE layer's combine stages the next layer's attention weights with
+    one prebuilt launch; the last layer and dense layers stay empty."""
+
+    def moe_layer(attn):
+        shared = _make_shared_experts()
+        experts = SimpleNamespace(shared_experts=shared)
+        return SimpleNamespace(self_attn=attn, mlp=SimpleNamespace(experts=experts))
+
+    attns = [torch.nn.Linear(1024, 1024, device="cuda") for _ in range(4)]
+    dense = SimpleNamespace(self_attn=attns[0], mlp=torch.nn.Identity())
+    layers = [dense, moe_layer(attns[1]), moe_layer(attns[2]), moe_layer(attns[3])]
+
+    prefetch_next_attention(layers)
+
+    first = layers[1].mlp.experts.shared_experts
+    last = layers[3].mlp.experts.shared_experts
+    assert first.prefetch_after == (attns[2],)
+    assert last.prefetch_after == () and last.prefetch_after_table() is None
+    table = first.prefetch_after_table()
+    assert table is first.prefetch_after_table()
+    expected = sum(
+        p.untyped_storage().nbytes() // 16 * 16 for p in attns[2].parameters()
+    )
+    assert table.nbytes == expected
+    prefetcher = get_l2_prefetcher()
+    assert prefetcher is not None and prefetcher.fork((), table)
+    prefetcher.join()
+
+
+@pytest.mark.parametrize("supports_async", [False, True])
+def test_finalize_prefetches_next_attention(supports_async: bool):
+    """Both sync and async combine paths fork/join prefetch_after_table."""
+    real_prefetcher = get_l2_prefetcher()
+    assert real_prefetcher is not None
+
+    events: list = []
+    mk_impl = _make_mk_impl(
+        supports_async=supports_async,
+        prefetcher=_RecordingPrefetcher(real_prefetcher, events),
+        events=events,
+    )
+    shared = _make_shared_experts()
+    next_attn = torch.nn.Linear(256, 256, device="cuda")
+    shared.prefetch_after = (next_attn,)
+
+    buf = torch.empty((4, 64), dtype=torch.bfloat16, device="cuda")
+    mk_impl._finalize(buf, buf, buf, buf, buf, False, shared, buf)
+
+    table = shared.prefetch_after_table()
+    assert table is not None and table.nbytes > 0
+    if supports_async:
+        assert events == [
+            ("fork", tuple(shared.weights()), table),
+            "finalize_async",
+            "receiver",
+            "join",
+        ]
+    else:
+        assert events == [("fork", (), table), "finalize", "join"]
+
+        # Verify CUDA graph capture and replay safety on the sync finalize path.
+        events.clear()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                mk_impl._finalize(buf, buf, buf, buf, buf, False, shared, None)
+        assert events == [("fork", (), table), "finalize", "join"]
+        graph.replay()
+        torch.accelerator.synchronize()
+
+
+@pytest.mark.parametrize("supports_async", [False, True])
+def test_finalize_prefetch_noop_when_disabled_or_empty(
+    monkeypatch, supports_async: bool
+):
+    """VLLM_MOE_L2_PREFETCH=0, None table, and None shared_experts skip sync."""
+    pf_stub = SimpleNamespace(num_dispatchers=lambda: 16)
+    fe_stub = SimpleNamespace(
+        router_weight_application=lambda: None,
+        moe_config=SimpleNamespace(moe_parallel_config=None),
+    )
+    monkeypatch.setenv("VLLM_MOE_L2_PREFETCH", "0")
+    assert FusedMoEKernelModularImpl(pf_stub, fe_stub).l2_prefetcher is None  # type: ignore[arg-type]
+    monkeypatch.setenv("VLLM_MOE_L2_PREFETCH", "1")
+    assert (
+        FusedMoEKernelModularImpl(pf_stub, fe_stub).l2_prefetcher is get_l2_prefetcher()  # type: ignore[arg-type]
+    )
+
+    events: list = []
+    disabled_mk = _make_mk_impl(
+        supports_async=supports_async, prefetcher=None, events=events
+    )
+    shared = _make_shared_experts()
+    shared.prefetch_after = (torch.nn.Linear(64, 64, device="cuda"),)
+    buf = torch.empty((4, 64), dtype=torch.bfloat16, device="cuda")
+    disabled_mk._finalize(buf, buf, buf, buf, buf, False, shared, buf)
+    assert shared._prefetch_after_table is None
+
+    real_prefetcher = get_l2_prefetcher()
+    assert real_prefetcher is not None
+
+    # shared_experts is None: zero fork/join calls.
+    events.clear()
+    enabled_mk = _make_mk_impl(
+        supports_async=supports_async,
+        prefetcher=_RecordingPrefetcher(real_prefetcher, events),
+        events=events,
+    )
+    enabled_mk._finalize(buf, buf, buf, buf, buf, False, None, None)
+    assert all(e != "join" and not isinstance(e, tuple) for e in events)
+
+    if not supports_async:
+        # Empty prefetch_after (last layer): None table skips fork/join.
+        events.clear()
+        last_shared = _make_shared_experts()
+        enabled_mk._finalize(buf, buf, buf, buf, buf, False, last_shared, None)
+        assert events == ["finalize"]
+
+        # Capture before first eager warmup: skips building table and skips fork/join.
+        events.clear()
+        unwarmed = _make_shared_experts()
+        unwarmed.prefetch_after = (torch.nn.Linear(64, 64, device="cuda"),)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                buf.zero_()
+                enabled_mk._finalize(buf, buf, buf, buf, buf, False, unwarmed, None)
+        assert unwarmed._prefetch_after_table is None
+        assert events == ["finalize"]
+
+
+def test_combine_prefetch_includes_next_eplb_slices():
+    """Prefetch table stages only the next layer's contiguous EPLB slices."""
+    eplb_map = torch.zeros((4, 256, 2), dtype=torch.int32, device="cuda")
+    eplb_rep = torch.ones((4, 256), dtype=torch.int32, device="cuda")
+    eplb_load = torch.zeros((4, 256), dtype=torch.int32, device="cuda")
+    eplb_state = SimpleNamespace(
+        logical_to_physical_map=eplb_map[2],
+        logical_replica_count=eplb_rep[2],
+        expert_load_view=eplb_load[2],
+        should_record_tensor=torch.tensor(True, device="cuda"),
+    )
+    shared = _make_shared_experts()
+    next_attn = torch.nn.Linear(64, 64, device="cuda")
+    layers = [
+        SimpleNamespace(
+            self_attn=torch.nn.Linear(64, 64, device="cuda"),
+            mlp=SimpleNamespace(experts=SimpleNamespace(shared_experts=shared)),
+        ),
+        SimpleNamespace(
+            self_attn=next_attn,
+            mlp=SimpleNamespace(
+                experts=SimpleNamespace(shared_experts=None, eplb_state=eplb_state)
+            ),
+        ),
+    ]
+    prefetch_next_attention(layers)
+    assert shared.prefetch_after_eplb is eplb_state
+    table = shared.prefetch_after_table()
+    assert table is not None
+    attn_bytes = sum(p.numel() * p.element_size() for p in next_attn.parameters())
+    eplb_bytes = (256 * 2 + 256 + 256) * 4
+    assert table.nbytes == attn_bytes + eplb_bytes
+    prefetcher = get_l2_prefetcher()
+    assert prefetcher is not None and prefetcher.fork((), table)
+    prefetcher.join()
+    torch.accelerator.synchronize()

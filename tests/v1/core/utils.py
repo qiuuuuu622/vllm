@@ -94,17 +94,21 @@ def create_scheduler(
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
     cache_aware_admission_threshold: float = 0.5,
+    enable_prefill_hold: bool = False,
+    prefill_hold_max_wait: float = 1.0,
+    prefill_schedule_interval: int = 1,
+    prefill_target_tpot_ms: float | None = None,
     scheduling_policy: SchedulerPolicy = "fcfs",
     residual_sjf_max_wait_ms: int = 10_000,
     residual_sjf_preempt_prefills: bool = False,
     residual_sjf_aged_budget_fraction: float = 0.25,
-    ttft_slo_s: float = 30.0,
     scheduler_reserve_full_isl: bool = True,
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
     lora_config: LoRAConfig | None = None,
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
+    prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
@@ -157,13 +161,16 @@ def create_scheduler(
         is_encoder_decoder=model_config.is_encoder_decoder,
         cache_aware_admission_window=cache_aware_admission_window,
         cache_aware_admission_threshold=cache_aware_admission_threshold,
+        enable_prefill_hold=enable_prefill_hold,
+        prefill_hold_max_wait=prefill_hold_max_wait,
+        prefill_schedule_interval=prefill_schedule_interval,
+        prefill_target_tpot_ms=prefill_target_tpot_ms,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
         residual_sjf_max_wait_ms=residual_sjf_max_wait_ms,
         residual_sjf_preempt_prefills=residual_sjf_preempt_prefills,
         residual_sjf_aged_budget_fraction=residual_sjf_aged_budget_fraction,
-        ttft_slo_s=ttft_slo_s,
         scheduler_reserve_full_isl=scheduler_reserve_full_isl,
     )
     # Cache config, optionally force APC
@@ -269,6 +276,7 @@ def create_scheduler(
             if mamba_layer_config
             else []
         ),
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
     )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:

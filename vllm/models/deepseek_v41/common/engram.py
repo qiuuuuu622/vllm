@@ -18,27 +18,43 @@ streams tokens chunk-by-chunk:
 """
 
 import ctypes
+import hashlib
+import json
 import mmap
 import os
 import platform
+import struct
 import sys
 import tempfile
+import time
 import weakref
+import zlib
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
     get_engram_dp_size,
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
+    get_world_group,
+    in_single_pp_stage,
     tensor_model_parallel_all_gather,
 )
 from vllm.distributed.device_communicators.shm_broadcast import (
@@ -49,10 +65,14 @@ from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_a
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -60,9 +80,22 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.artifact_cache import DistributedArtifactCache
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.host_memory import (
+    collapse_huge_pages,
+    huge_page_bytes,
+    pin_tensor,
+    unpin_tensor,
+)
+from vllm.utils.huge_page_mapping import (
+    collapse_slice,
+    huge_page_mapped_bytes,
+    map_huge_page_aligned,
+)
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_current_ubatch_token_offset,
@@ -99,6 +132,41 @@ def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | N
         return 32768, None
     # TODO: Add hand-tuned thresholds for other GPU families.
     return None, None
+
+
+def _engram_lookup_launch_config(
+    *,
+    rows: int,
+    num_sms: int,
+    cpu_offload: bool,
+    background: bool,
+    prefetch_max_ctas: int | None = None,
+) -> tuple[int, int, int]:
+    """Return `(grid, block_r, num_warps)` for `_engram_lookup_kernel`.
+
+    Background lookups from host-offloaded UVA tables saturate GPU L2 MSHRs
+    and stall concurrent main-stream kernels when launched across half the SMs
+    with 128-row tiles. Capping background host-table concurrency to
+    `block_r=16` and a small persistent grid keeps ~256 PCIe reads in flight
+    while leaving >90% of SMs and L2 MSHRs free for concurrent compute.
+    """
+    half_sms = max(1, num_sms // 2)
+    if background and cpu_offload:
+        cap = (
+            envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
+            if prefetch_max_ctas is None
+            else prefetch_max_ctas
+        )
+        if cap > 0:
+            max_grid = min(half_sms, cap)
+            block_r = 16
+            grid = min(triton.cdiv(rows, block_r), max_grid)
+            return grid, block_r, 4
+    max_grid = half_sms if background else max(1, num_sms)
+    block_r = 128 if rows >= 128 * max_grid else 16
+    grid = min(triton.cdiv(rows, block_r), max_grid)
+    num_warps = 8 if block_r == 128 else 4
+    return grid, block_r, num_warps
 
 
 def _is_prime(n: int) -> bool:
@@ -381,6 +449,177 @@ def _hash_ids_kernel(
             tl.store(output + out_offset, hashed, valid[:, None] & (head < num_heads))
 
 
+_ENGRAM_TOKEN_MAP_MAGIC = b"ENGRMAP1"
+_ENGRAM_TOKEN_MAP_CACHE_VERSION = 1
+_ENGRAM_TOKEN_MAP_HEADER_FMT = "<8sIIII"
+_ENGRAM_TOKEN_MAP_HEADER_SIZE = struct.calcsize(_ENGRAM_TOKEN_MAP_HEADER_FMT)
+_TOKENIZER_CACHE_FILENAMES = frozenset(
+    {
+        "added_tokens.json",
+        "chat_template.json",
+        "config.json",
+        "merges.txt",
+        "sentencepiece.bpe.model",
+        "special_tokens_map.json",
+        "spiece.model",
+        "tiktoken.model",
+        "tokenizer.json",
+        "tokenizer.model",
+        "tokenizer_config.json",
+        "vocab.json",
+        "vocab.txt",
+    }
+)
+_TOKENIZER_CACHE_IGNORE_SUFFIXES = (
+    ".safetensors",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".ckpt",
+)
+
+
+def _engram_token_map_cache_path(model_config) -> Path | None:
+    """Stat-validated cache path for a local tokenizer directory, or None."""
+    tokenizer_path = getattr(model_config, "tokenizer", None)
+    if not isinstance(tokenizer_path, (str, os.PathLike)):
+        return None
+    tokenizer_dir = os.fspath(tokenizer_path)
+    if not os.path.isdir(tokenizer_dir):
+        return None
+
+    trust_remote_code = bool(getattr(model_config, "trust_remote_code", False))
+    file_stats: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(tokenizer_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                lower = name.lower()
+                if lower.endswith(_TOKENIZER_CACHE_IGNORE_SUFFIXES):
+                    continue
+                is_tokenizer_file = (
+                    name in _TOKENIZER_CACHE_FILENAMES
+                    or any(k in lower for k in ("tokenizer", "vocab", "merges"))
+                    or (trust_remote_code and lower.endswith(".py"))
+                )
+                if not is_tokenizer_file:
+                    continue
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+                st = entry.stat(follow_symlinks=True)
+                file_stats.append((name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return None
+
+    if not file_stats:
+        return None
+    file_stats.sort()
+    payload = {
+        "schema_version": _ENGRAM_TOKEN_MAP_CACHE_VERSION,
+        "tokenizer_dir": os.path.realpath(tokenizer_dir),
+        "revision": getattr(model_config, "revision", None),
+        "trust_remote_code": trust_remote_code,
+        "files": file_stats,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()[:32]
+    return Path(envs.VLLM_CACHE_ROOT) / "engram_token_map" / f"{digest}.bin"
+
+
+def _encode_engram_token_map(
+    token_map: list[int] | np.ndarray, vocab_size: int
+) -> bytes:
+    arr = np.asarray(token_map, dtype="<i4")
+    if arr.ndim != 1:
+        raise ValueError(f"Expected 1-D engram token map, got shape {arr.shape}")
+    body = arr.tobytes()
+    header = struct.pack(
+        _ENGRAM_TOKEN_MAP_HEADER_FMT,
+        _ENGRAM_TOKEN_MAP_MAGIC,
+        _ENGRAM_TOKEN_MAP_CACHE_VERSION,
+        vocab_size,
+        arr.size,
+        zlib.crc32(body) & 0xFFFFFFFF,
+    )
+    return header + body
+
+
+def _decode_engram_token_map(raw: bytes) -> tuple[np.ndarray, int] | None:
+    if len(raw) < _ENGRAM_TOKEN_MAP_HEADER_SIZE:
+        return None
+    magic, version, vocab_size, num_tokens, expected_crc = struct.unpack(
+        _ENGRAM_TOKEN_MAP_HEADER_FMT, raw[:_ENGRAM_TOKEN_MAP_HEADER_SIZE]
+    )
+    if magic != _ENGRAM_TOKEN_MAP_MAGIC or version != _ENGRAM_TOKEN_MAP_CACHE_VERSION:
+        return None
+    body = raw[_ENGRAM_TOKEN_MAP_HEADER_SIZE:]
+    if len(body) != num_tokens * 4:
+        return None
+    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
+        return None
+    arr = np.frombuffer(body, dtype="<i4").astype(np.int32, copy=True)
+    return arr, int(vocab_size)
+
+
+def _build_engram_token_map(model_config) -> tuple[np.ndarray, int]:
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_config.tokenizer,
+        trust_remote_code=model_config.trust_remote_code,
+        revision=model_config.revision,
+    )
+    token_map, vocab_size = build_compressed_token_map(tokenizer)
+    return np.asarray(token_map, dtype=np.int32), vocab_size
+
+
+def _get_engram_token_map_broadcast_group() -> GroupCoordinator | None:
+    """Return a distributed group whose members all enter `NgramHashState.__init__`.
+
+    Under PP=1 every rank in the world group owns the engram layers; under PP>1
+    only stages owning an engram layer instantiate `NgramHashState`, so narrow
+    the collective to the TP group (confined to one pipeline stage).
+    """
+    if not torch.distributed.is_initialized():
+        return None
+    use_tp = False
+    with suppress(AssertionError):
+        pp = get_pp_group()
+        use_tp = pp.world_size > 1 or in_single_pp_stage()
+    group: GroupCoordinator | None = None
+    if use_tp:
+        with suppress(AssertionError):
+            group = get_tp_group()
+    else:
+        with suppress(AssertionError):
+            group = get_world_group()
+        if group is None:
+            with suppress(AssertionError):
+                group = get_tp_group()
+    if group is None or group.world_size <= 1:
+        return None
+    return group
+
+
+def _load_or_build_engram_token_map(
+    model_config,
+) -> tuple[np.ndarray, int, bool]:
+    cache_path = _engram_token_map_cache_path(model_config)
+    cache = DistributedArtifactCache(
+        cache_path.parent if cache_path is not None else None,
+        suffix=cache_path.suffix if cache_path is not None else ".bin",
+    )
+    (token_map, vocab_size), from_cache = cache.get_or_build(
+        cache_path.stem if cache_path is not None else None,
+        build_fn=lambda: _build_engram_token_map(model_config),
+        decode_fn=_decode_engram_token_map,
+        encode_fn=lambda item: _encode_engram_token_map(item[0], item[1]),
+        dist_group=_get_engram_token_map_broadcast_group(),
+    )
+    return token_map, vocab_size, from_cache
+
+
 class NgramHashState(nn.Module):
     """Maps each position to the hash ids of the n-grams ending there.
 
@@ -399,14 +638,9 @@ class NgramHashState(nn.Module):
         self.lookback_depth: int = layout.max_ngram_size - 1
 
         model_config = vllm_config.model_config
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_config.tokenizer,
-            trust_remote_code=model_config.trust_remote_code,
-            revision=model_config.revision,
+        token_map, vocab_size, from_cache = _load_or_build_engram_token_map(
+            model_config
         )
-        token_map, vocab_size = build_compressed_token_map(tokenizer)
         if vocab_size != layout.compressed_vocab_size:
             raise ValueError(
                 f"Compressed vocab size mismatch: built {vocab_size} from the "
@@ -414,7 +648,7 @@ class NgramHashState(nn.Module):
                 "every hash multiplier derives from it, so the engram tables "
                 "would be silently rehashed."
             )
-        self.pad_id = token_map[layout.pad_token_id]
+        self.pad_id = int(token_map[layout.pad_token_id])
         multipliers = compute_hash_multipliers(
             layout.layer_ids, layout.max_ngram_size, vocab_size
         )
@@ -425,7 +659,8 @@ class NgramHashState(nn.Module):
         self.register_buffer("offsets", layout.offsets, persistent=False)
         self.register_buffer("multipliers", multipliers, persistent=False)
         logger.info(
-            "Built engram token map (%d -> %d ids) for layers %s",
+            "%s engram token map (%d -> %d ids) for layers %s",
+            "Loaded cached" if from_cache else "Built",
             len(token_map),
             vocab_size,
             layout.layer_ids,
@@ -546,6 +781,13 @@ _SORTED_IS_CONSTEXPR = tl.constexpr(
 )
 
 
+@triton.jit
+def _triton_load_table_rows(ptr, mask, other, EVICT_FIRST: tl.constexpr):
+    if EVICT_FIRST:
+        return tl.load(ptr, mask=mask, other=other, eviction_policy="evict_first")
+    return tl.load(ptr, mask=mask, other=other)
+
+
 @triton.jit(
     do_not_specialize=[
         "vocab_start",
@@ -582,6 +824,7 @@ def _engram_lookup_kernel(
     WORD: tl.constexpr = tl.uint8,
     PACKED_FP4: tl.constexpr = False,
     SOFTWARE_FP8: tl.constexpr = False,
+    EVICT_FIRST: tl.constexpr = False,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -591,10 +834,12 @@ def _engram_lookup_kernel(
     `ids` holds rows relative to vocab_start in table order and `sorted_dst`
     their output rows. SOFTWARE_FP8 (GPUs below SM89, which Triton gives no
     FP8 type): `weight` holds the E4M3 bytes as uint8 and they are decoded
-    with integer operations, which is exact.
+    with integer operations, which is exact. EVICT_FIRST marks streaming table
+    reads from host memory so random lookup rows avoid thrashing GPU L2.
     """
     cols = tl.arange(0, DIM)
-    scale_cols = cols // QUANT_BLOCK
+    NUM_SCALES: tl.constexpr = DIM // QUANT_BLOCK
+    scale_idx = tl.arange(0, NUM_SCALES)
     for base in tl.range(tl.program_id(0) * BLOCK_R, num_rows, GRID * BLOCK_R):
         rows = base + tl.arange(0, BLOCK_R)
         valid = rows < num_rows
@@ -629,26 +874,28 @@ def _engram_lookup_kernel(
         else:
             row_weight, row_scales = weight, scales
         row_weight += local * ROW_BYTES
-        row_scales += local * (DIM // QUANT_BLOCK)
+        row_scales += local * NUM_SCALES
         if PACKED:
             # Copy values and scales WORD at a time: one memory request a word.
             word_bytes: tl.constexpr = WORD.primitive_bitwidth // 8
             value_words = tl.arange(0, DIM // word_bytes)
-            scale_words = tl.arange(0, DIM // QUANT_BLOCK // word_bytes)
-            width: tl.constexpr = DIM + DIM // QUANT_BLOCK
+            scale_words = tl.arange(0, NUM_SCALES // word_bytes)
+            width: tl.constexpr = DIM + NUM_SCALES
             dst = dst.to(tl.int64)
             dst = dst // LOCAL_HEADS * OUT_STRIDE + dst % LOCAL_HEADS * width
             out_row = (out + dst).to(tl.pointer_type(WORD))
             # Load both first: a load after a store waits out its round trip.
-            values = tl.load(
+            values = _triton_load_table_rows(
                 row_weight.to(tl.pointer_type(WORD))[:, None] + value_words[None, :],
-                mask=owned[:, None],
-                other=0,
+                owned[:, None],
+                0,
+                EVICT_FIRST,
             )
-            scale = tl.load(
+            scale = _triton_load_table_rows(
                 row_scales.to(tl.pointer_type(WORD))[:, None] + scale_words[None, :],
-                mask=owned[:, None],
-                other=0,
+                owned[:, None],
+                0,
+                EVICT_FIRST,
             )
             tl.store(
                 out_row[:, None] + value_words[None, :], values, mask=valid[:, None]
@@ -659,42 +906,59 @@ def _engram_lookup_kernel(
             )
         else:
             if PACKED_FP4:
-                # Even column in the low nibble. E2M1 magnitude with e = bits 2:1,
-                # m = bit 0: m * 0.5 if e == 0, else (2 + m) * 2**(e - 2).
-                byte = tl.load(
-                    row_weight[:, None] + (cols // 2)[None, :],
-                    mask=owned[:, None],
-                    other=0,
+                # Even column in the low nibble. Load each packed byte once
+                # with coalesced vector reads, then interleave nibbles.
+                packed_cols = tl.arange(0, DIM // 2)
+                packed_byte = _triton_load_table_rows(
+                    row_weight[:, None] + packed_cols[None, :],
+                    owned[:, None],
+                    0,
+                    EVICT_FIRST,
                 ).to(tl.int32)
-                nib = tl.where(cols[None, :] % 2 == 0, byte & 0xF, (byte >> 4) & 0xF)
+                nib = tl.interleave(packed_byte & 0xF, (packed_byte >> 4) & 0xF)
                 e = (nib & 0x7) >> 1
                 m = (nib & 0x1).to(tl.float32)
                 pow2 = ((e - 2 + 127) << 23).to(tl.float32, bitcast=True)
                 mag = tl.where(e == 0, m * 0.5, (2.0 + m) * pow2)
-                values = tl.where((nib & 0x8) != 0, -mag, mag)
+                decoded = tl.where((nib & 0x8) != 0, -mag, mag)
             else:
-                values = tl.load(
-                    row_weight[:, None] + cols[None, :], mask=owned[:, None], other=0.0
+                values = _triton_load_table_rows(
+                    row_weight[:, None] + cols[None, :],
+                    owned[:, None],
+                    0.0,
+                    EVICT_FIRST,
                 )
-            scale = tl.load(
-                row_scales[:, None] + scale_cols[None, :], mask=owned[:, None], other=0
+                if SOFTWARE_FP8:
+                    # E4M3: a normal code's exponent and mantissa shift into the
+                    # fp32 fields (bias 7 -> 127); a subnormal code is m * 2^-9.
+                    code = values.to(tl.int32)
+                    magnitude = code & 0x7F
+                    normal = ((magnitude << 20) + (120 << 23)).to(
+                        tl.float32, bitcast=True
+                    )
+                    subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
+                    decoded = tl.where(magnitude < 8, subnormal, normal)
+                    decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
+                else:
+                    decoded = values.to(tl.float32)
+            # Load each block scale once (contiguous vector load) and broadcast
+            # in registers instead of repeating scalar scale loads QUANT_BLOCKx.
+            scale = _triton_load_table_rows(
+                row_scales[:, None] + scale_idx[None, :],
+                owned[:, None],
+                0,
+                EVICT_FIRST,
             )
             # ue8m0 is a power of two, so its byte *is* the fp32 exponent field.
             scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            if SOFTWARE_FP8:
-                # E4M3: a normal code's exponent and mantissa shift into the
-                # fp32 fields (bias 7 -> 127); a subnormal code is m * 2^-9.
-                code = values.to(tl.int32)
-                magnitude = code & 0x7F
-                normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
-                subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
-                decoded = tl.where(magnitude < 8, subnormal, normal)
-                decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
-            else:
-                decoded = values.to(tl.float32)
+            scaled = tl.reshape(
+                tl.reshape(decoded, (BLOCK_R, NUM_SCALES, QUANT_BLOCK))
+                * scale[:, :, None],
+                (BLOCK_R, DIM),
+            )
             tl.store(
                 out + dst[:, None] * DIM + cols[None, :],
-                (decoded * scale).to(tl.bfloat16),
+                scaled.to(tl.bfloat16),
                 mask=valid[:, None],
             )
 
@@ -803,6 +1067,20 @@ def _allow_any_numa_node(address: int, num_bytes: int) -> None:
         )
 
 
+def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
+    """Report the share of a pinned /dev/shm table that huge pages back."""
+    coverage = huge_page_mapped_bytes(mapping) / num_bytes
+    args = (100 * coverage, num_bytes / 2**30)
+    if coverage >= 0.9:
+        logger.info("Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB", *args)
+    else:
+        logger.warning(
+            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB; the rest "
+            "uses base pages (MADV_COLLAPSE needs Linux 6.1+ and free huge pages)",
+            *args,
+        )
+
+
 class DPSharedEngramStorage:
     """Host weights shared by a node-local DP group with one writer: host-NUMA
     cuMem where FABRIC handles work, opt-in HIP VMM host memory on ROCm, else a
@@ -815,6 +1093,7 @@ class DPSharedEngramStorage:
         block_size: int,
         group: GroupCoordinator,
         packed_fp4: bool = False,
+        use_thp: bool = False,
     ) -> None:
         self.group = group
         row_bytes = dim // 2 if packed_fp4 else dim
@@ -837,21 +1116,30 @@ class DPSharedEngramStorage:
             views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
-        host, gpu = views or self.share_shm_table(num_bytes, group)
+        # Weight cache daemons serve a /dev/shm table to engines by this file.
+        self.backing_file: BinaryIO | None = None
+        if views is None:
+            host, gpu, self.backing_file = self.share_shm_file(
+                num_bytes, group, use_thp=use_thp
+            )
+        else:
+            host, gpu = views
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
 
     @staticmethod
-    def share_shm_table(
-        num_bytes: int, group: GroupCoordinator
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def share_shm_file(
+        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
         """Map and register one /dev/shm file across a node-local DP group.
 
-        Returns CPU and GPU views of the file. Raises on every rank, leaving
-        nothing mapped, if any rank fails.
+        Returns CPU and GPU views plus the open backing file handle (whose
+        inode survives unlink). Raises on every rank, leaving nothing mapped
+        or open, if any rank fails.
         """
         with ExitStack() as stack:
             path = error = None
+            backing_file = None
             if group.rank_in_group == 0 and not (error := _shm_shortfall(num_bytes)):
                 try:
                     backing_file = stack.enter_context(
@@ -868,9 +1156,14 @@ class DPSharedEngramStorage:
                 )
 
             mapping = None
+            file: BinaryIO | None = None
             try:
-                with open(path, "r+b") as file:
-                    mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+                file = stack.enter_context(open(path, "r+b"))
+                # Aligned, so huge pages back the table even with shmem THP off.
+                mapping = map_huge_page_aligned(file.fileno(), num_bytes)
+                if use_thp:
+                    # The collapse ends before any rank pins pages below.
+                    collapse_slice(mapping, group.rank_in_group, group.world_size)
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -880,8 +1173,9 @@ class DPSharedEngramStorage:
                 )
             # Unlink while the file is still sparse, so a crash during the slow
             # registration below cannot orphan the table.
-            stack.close()
-            assert mapping is not None
+            if backing_file is not None:
+                backing_file.close()
+            assert mapping is not None and file is not None
 
             owner = tensor = None
             try:
@@ -911,10 +1205,29 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            return tensor, get_accelerator_view_from_cpu_tensor(tensor)
+            if use_thp and group.rank_in_group == 0:
+                _log_shared_huge_pages(mapping, num_bytes)
+            gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
+            stack.pop_all()
+            return tensor, gpu_view, file
 
     @staticmethod
-    def _unregister(mapping: mmap.mmap, pointer: int) -> None:
+    def share_shm_table(  # unref: ignore[unused-method]
+        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map and register one /dev/shm file across a node-local DP group.
+
+        Returns CPU and GPU views of the file. Raises on every rank, leaving
+        nothing mapped, if any rank fails.
+        """
+        host, gpu, backing = DPSharedEngramStorage.share_shm_file(
+            num_bytes, group, use_thp=use_thp
+        )
+        backing.close()
+        return host, gpu
+
+    @staticmethod
+    def _unregister(mapping: object, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
         result = torch.cuda.cudart().cudaHostUnregister(pointer)
@@ -965,7 +1278,9 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
     return error is None
 
 
-def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+def _allocate_huge_page_storage(
+    num_bytes: int,
+) -> tuple[torch.Tensor, int, int] | None:
     """Register prefaulted huge pages, or return None for pinned-memory fallback."""
     if sys.platform != "linux":
         return None
@@ -979,11 +1294,18 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
         return None
 
     owner = np.frombuffer(mapping, dtype=np.uint8)
-    # Fault the pages in before CUDA pins them, so they can be huge.
+    # Fault the pages in before CUDA pins them, then collapse any small pages
+    # while they are still unpinned so process_weights_after_loading does not
+    # have to unregister and re-register the table.
+    t0 = time.perf_counter()
     owner[:: mmap.PAGESIZE] = 0
+    t_fault = time.perf_counter()
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
+    huge, span = collapse_huge_pages(pointer, num_bytes)
+    t_collapse = time.perf_counter()
     result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
+    t_pin = time.perf_counter()
     if result.value != 0:
         logger.warning(
             "Engram cudaHostRegister failed (%s); using pinned memory.", result
@@ -999,7 +1321,17 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
             "CUDA did not recognize Engram registration; using pinned memory."
         )
         return None
-    return tensor
+    if span > 0:
+        logger.info(
+            "Engram huge-page storage (%.2f GiB): prefault=%.2fs, "
+            "MADV_COLLAPSE=%.2fs (%.0f%% huge), pin=%.2fs",
+            num_bytes / (1 << 30),
+            t_fault - t0,
+            t_collapse - t_fault,
+            100 * huge / span,
+            t_pin - t_collapse,
+        )
+    return tensor, huge, span
 
 
 class ParallelEngramEmbedding(nn.Module):
@@ -1017,6 +1349,9 @@ class ParallelEngramEmbedding(nn.Module):
     )
     _shared_memory: DPSharedEngramStorage | None = None
     _packed: torch.Tensor | None = None
+    _huge_page_coverage: tuple[int, int] | None = None
+    # Whether huge pages back under 90% of `_packed` after collapse_huge_pages.
+    _small_host_pages: bool = False
     packed_fp4: bool = False
 
     def __init__(
@@ -1088,7 +1423,7 @@ class ParallelEngramEmbedding(nn.Module):
         self.part_n_hash_cols = triton.cdiv(self.n_hash_cols, num_shards)
         # The shard rows the forward all-gathers over TP (`all_gather_widths`).
         self.tp_all_gather_width = (
-            self.part_n_hash_cols * dim if self.tp_size > 1 else None
+            self.dp_size * self.part_n_hash_cols * dim if self.tp_size > 1 else None
         )
         # TODO: Support row-wise sharding when there are too few hash heads.
         assert (num_shards - 1) * self.part_n_hash_cols < self.n_hash_cols, (
@@ -1123,6 +1458,11 @@ class ParallelEngramEmbedding(nn.Module):
                     "engram_vocab_start": row_start,
                 },
             )
+        shared = self._shared_memory
+        if shared is not None and shared.backing_file is not None:
+            # The weight's storage is the whole table, which weight cache
+            # daemons then serve by file instead of copying it per rank.
+            set_weight_attrs(self.weight, {"shared_host_file": shared.backing_file})
         if cpu_offload and not self.weight.is_meta:
             # Constant dummy values avoid randomizing huge CPU lookup tables.
             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
@@ -1195,6 +1535,7 @@ class ParallelEngramEmbedding(nn.Module):
                 self.block_size,
                 group,
                 self.packed_fp4,
+                use_thp=self.use_thp,
             )
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
@@ -1203,9 +1544,12 @@ class ParallelEngramEmbedding(nn.Module):
         if self.use_thp or current_platform.is_rocm():
             weight_bytes = self.part_num_embeddings * self.row_bytes
             scale_bytes = self.part_num_embeddings * scale_dim
-            packed = _allocate_huge_page_storage(weight_bytes + scale_bytes)
-            if packed is not None:
+            allocated = _allocate_huge_page_storage(weight_bytes + scale_bytes)
+            if allocated is not None:
+                packed, huge, span = allocated
                 self._packed = packed
+                self._huge_page_coverage = (huge, span)
+                self._small_host_pages = huge < 0.9 * packed.nbytes
                 return (
                     packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
                     packed[weight_bytes:].view(-1, scale_dim),
@@ -1230,24 +1574,79 @@ class ParallelEngramEmbedding(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Peers read this table's rows directly, so serve only once every GPU
-        of the group has finished loading its own."""
+        of the group has finished loading its own. Under pre-processed loading,
+        validate pinned host storage and probe huge-page backing."""
+        if is_weights_pre_processed() and self.cpu_offload and not self.peer_rows:
+            if self.weight.numel() and not self.weight.is_pinned():
+                raise ValueError(
+                    "A cached CPU-offloaded Engram table must be pinned for UVA lookup."
+                )
+            if self.weight_scale_inv.numel() and not self.weight_scale_inv.is_pinned():
+                raise ValueError(
+                    "Cached CPU-offloaded Engram scales must be pinned for UVA lookup."
+                )
+            storage = self.weight.untyped_storage()
+            if self.use_thp and not self.dp_shared_memory and storage.nbytes() > 0:
+                packed = torch.empty(0, dtype=torch.uint8, device="cpu").set_(storage)
+                self._packed = packed
+                if sys.platform == "linux" and huge_page_bytes() > mmap.PAGESIZE:
+                    # The memfd mapping is already pinned by MemfdStorageEntry;
+                    # MADV_COLLAPSE only counts pages that are already huge.
+                    huge, _ = collapse_huge_pages(packed.data_ptr(), packed.nbytes)
+                    self._small_host_pages = huge < 0.9 * packed.nbytes
+                else:
+                    self._small_host_pages = True
+            return
         if not self.peer_rows:
             return
         assert self._peer_group is not None
         torch.accelerator.synchronize()
         self._peer_group.barrier()
 
-    def collapse_huge_pages(self) -> None:
-        """Best-effort MADV_COLLAPSE (Linux >= 6.1) of pages that faulted small."""
+    def collapse_huge_pages(self, *, retry: bool = True) -> None:
+        """Collapse table pages that faulted small into huge pages (Linux >= 6.1).
+
+        CUDA registration pins the pages and pinned pages do not collapse, so
+        the table is unregistered for the collapse and registered again when
+        `retry` is True and pre-pin coverage is below the huge-page threshold.
+        """
         if self._packed is None:
             return
-        addr, num_bytes = self._packed.data_ptr(), self._packed.nbytes
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
-        if libc.madvise(addr, num_bytes, 25) != 0:
+        address, num_bytes = self._packed.data_ptr(), self._packed.nbytes
+        start = time.perf_counter()
+        retried = False
+        if self._huge_page_coverage is not None:
+            huge, span = self._huge_page_coverage
+        else:
+            # Pinned, only pages that are already huge succeed: this counts them.
+            huge, span = collapse_huge_pages(address, num_bytes)
+        if retry and huge < 0.9 * num_bytes and huge < span:
+            retried = True
+            unpin_tensor(self._packed)
+            try:
+                huge, span = collapse_huge_pages(address, num_bytes)
+            finally:
+                pin_tensor(self._packed)
+        self._huge_page_coverage = (huge, span)
+        self._small_host_pages = huge < 0.9 * num_bytes
+        coverage_pct = 100 * huge / num_bytes if num_bytes else 0.0
+        elapsed_suffix = (
+            f" (retry took {time.perf_counter() - start:.2f}s)" if retried else ""
+        )
+        if self._small_host_pages:
             logger.warning(
-                "Engram MADV_COLLAPSE failed; keeping existing pages: %s",
-                os.strerror(ctypes.get_errno()),
+                "Engram table: huge pages back %.0f%% of %.1f GiB after "
+                "MADV_COLLAPSE%s; host memory is too fragmented",
+                coverage_pct,
+                num_bytes / (1 << 30),
+                elapsed_suffix,
+            )
+        elif span > 0:
+            logger.info(
+                "Engram table: huge pages back %.0f%% of %.1f GiB%s",
+                coverage_pct,
+                num_bytes / (1 << 30),
+                elapsed_suffix,
             )
 
     @property
@@ -1255,7 +1654,7 @@ class ParallelEngramEmbedding(nn.Module):
         """Whether the GPU maps this host table with pages too small for its TLB."""
         if self._shared_memory is not None:
             return not self._shared_memory.huge_pages
-        return self.cpu_offload and self._packed is None
+        return self.cpu_offload and (self._packed is None or self._small_host_pages)
 
     def _storage(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._shared_memory is not None:
@@ -1302,12 +1701,12 @@ class ParallelEngramEmbedding(nn.Module):
                 local = nn.functional.pad(local, (0, pad), value=-1)
             indices, dst = local.flatten().sort()
             dst = dst.int()
-        # The table dwarfs TLB reach, so a persistent grid near the SM count
-        # beats one program per row; halve it to leave SMs for the main stream.
-        max_grid = self._num_sms // 2 if background else self._num_sms
-        # Host reads are latency bound: once the rows fill the grid with
-        # 128-row tiles, each program keeps 8x the reads in flight.
-        block_r = 128 if rows >= 128 * max_grid else 16
+        grid, block_r, num_warps = _engram_lookup_launch_config(
+            rows=rows,
+            num_sms=self._num_sms,
+            cpu_offload=self.cpu_offload,
+            background=background,
+        )
         packed = out.dtype == torch.uint8
         # Copy packed rows 8 bytes per load where their values, scales and
         # output rows are 8-byte aligned.
@@ -1316,7 +1715,6 @@ class ParallelEngramEmbedding(nn.Module):
             and self.dim // self.block_size % 8 == 0
             and (out.stride(0) | out.data_ptr()) % 8 == 0
         )
-        grid = min(triton.cdiv(rows, block_r), max_grid)
         software_fp8 = (
             not self.packed_fp4 and not current_platform.has_device_capability(89)
         )
@@ -1347,7 +1745,8 @@ class ParallelEngramEmbedding(nn.Module):
             PACKED_FP4=self.packed_fp4,
             SOFTWARE_FP8=software_fp8,
             WORD=tl.uint64 if wide else tl.uint8,
-            num_warps=8 if block_r == 128 else 4,
+            EVICT_FIRST=self.cpu_offload,
+            num_warps=num_warps,
         )
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
@@ -1449,6 +1848,159 @@ def _fused_engram_post_wkv_kernel(
     value = tl.load(
         kv + source_idx * kv_stride_t + (HC_MULT * DIM + dim_offsets) * kv_stride_d,
         mask=source_valid & dim_valid,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        output
+        + token_idx * output_stride_t
+        + hc_idx * output_stride_h
+        + dim_offsets * output_stride_d,
+        hidden + gate * value,
+        mask=dim_valid,
+    )
+
+
+@triton.jit
+def _engram_gate_partials_kernel(
+    hidden_states,
+    kv,
+    q_weight,
+    k_weight,
+    send,
+    send_f32,
+    hidden_stride_t,
+    hidden_stride_h,
+    hidden_stride_d,
+    kv_stride_t,
+    kv_stride_d,
+    q_stride_h,
+    q_stride_d,
+    k_stride_h,
+    k_stride_d,
+    send_stride_t,
+    send_f32_stride_t,
+    dim_start,
+    WIDTH: tl.constexpr,
+    HC_MULT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Pack one token's value slice and per-hc gate partial sums into `send`.
+
+    `kv` holds this rank's `WIDTH` columns of every key and of the value. The
+    row of `send` is the value slice followed by (sum key^2, sum hidden*q*k*key)
+    as FP32 pairs, one per hc copy. Each program handles one hc copy, or the
+    value slice, of one token.
+    """
+    program_idx = tl.program_id(0)
+    token_idx = (program_idx // (HC_MULT + 1)).to(tl.int64)
+    hc_idx = program_idx % (HC_MULT + 1)
+    offsets = tl.arange(0, BLOCK_SIZE)
+    valid = offsets < WIDTH
+    if hc_idx == HC_MULT:
+        value = tl.load(
+            kv + token_idx * kv_stride_t + (HC_MULT * WIDTH + offsets) * kv_stride_d,
+            mask=valid,
+        )
+        tl.store(send + token_idx * send_stride_t + offsets, value, mask=valid)
+    else:
+        hidden = tl.load(
+            hidden_states
+            + token_idx * hidden_stride_t
+            + hc_idx * hidden_stride_h
+            + (dim_start + offsets) * hidden_stride_d,
+            mask=valid,
+            other=0.0,
+        ).to(tl.float32)
+        key = tl.load(
+            kv + token_idx * kv_stride_t + (hc_idx * WIDTH + offsets) * kv_stride_d,
+            mask=valid,
+            other=0.0,
+        ).to(tl.float32)
+        q = tl.load(
+            q_weight + hc_idx * q_stride_h + (dim_start + offsets) * q_stride_d,
+            mask=valid,
+            other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            k_weight + hc_idx * k_stride_h + (dim_start + offsets) * k_stride_d,
+            mask=valid,
+            other=0.0,
+        ).to(tl.float32)
+        partials = send_f32 + token_idx * send_f32_stride_t + WIDTH // 2 + 2 * hc_idx
+        tl.store(partials, tl.sum(key * key, axis=0))
+        tl.store(partials + 1, tl.sum(hidden * q * k * key, axis=0))
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _engram_gate_finish_kernel(
+    hidden_states,
+    gathered,
+    gathered_f32,
+    token_mask,
+    output,
+    num_tokens,
+    hidden_stride_t,
+    hidden_stride_h,
+    hidden_stride_d,
+    gathered_stride_t,
+    gathered_f32_stride_t,
+    mask_stride,
+    output_stride_t,
+    output_stride_h,
+    output_stride_d,
+    eps,
+    clamp_value,
+    DIM: tl.constexpr,
+    WIDTH: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+    HC_MULT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+):
+    """`_fused_engram_post_wkv_kernel` on the rank-major rows the partials
+    kernel packed, all-gathered along tokens."""
+    program_idx = tl.program_id(0)
+    token_idx = (program_idx // HC_MULT).to(tl.int64)
+    hc_idx = program_idx % HC_MULT
+    dim_offsets = tl.arange(0, BLOCK_SIZE)
+    dim_valid = dim_offsets < DIM
+    hidden = tl.load(
+        hidden_states
+        + token_idx * hidden_stride_t
+        + hc_idx * hidden_stride_h
+        + dim_offsets * hidden_stride_d,
+        mask=dim_valid,
+        other=0.0,
+    ).to(tl.float32)
+
+    key_sq = 0.0
+    dot = 0.0
+    for rank in tl.static_range(TP_SIZE):
+        partials = (
+            gathered_f32
+            + (rank * num_tokens + token_idx) * gathered_f32_stride_t
+            + WIDTH // 2
+            + 2 * hc_idx
+        )
+        key_sq += tl.load(partials)
+        dot += tl.load(partials + 1)
+
+    hidden_rms = tl.rsqrt(tl.sum(hidden * hidden, axis=0) / DIM + eps)
+    key_rms = tl.rsqrt(key_sq / DIM + eps)
+    dot *= hidden_rms * key_rms * tl.rsqrt(DIM * 1.0)
+    gate_input = tl.sqrt(tl.maximum(tl.abs(dot), clamp_value))
+    gate_input = tl.where(dot < 0.0, -gate_input, gate_input)
+    gate = tl.sigmoid(gate_input)
+    if HAS_MASK:
+        active = tl.load(token_mask + token_idx * mask_stride)
+        gate = tl.where(active, gate, 0.0)
+
+    value_rank = dim_offsets // WIDTH
+    value = tl.load(
+        gathered
+        + (value_rank * num_tokens + token_idx) * gathered_stride_t
+        + dim_offsets % WIDTH,
+        mask=dim_valid,
         other=0.0,
     ).to(tl.float32)
     tl.store(
@@ -1585,6 +2137,13 @@ class EngramBatch:
         self.layers = layers
         table = layers[0].embed_tokens
         device = layers[0].staged_rows.device
+        vllm_config = get_current_vllm_config_or_none()
+        num_ubatches = (
+            get_num_ubatches(vllm_config.parallel_config)
+            if vllm_config is not None
+            else 1
+        )
+        self.num_ubatches = max(1, int(num_ubatches))
         self.packed_rows = torch.empty(
             max_tokens * table.dp_size,
             len(layers),
@@ -1598,17 +2157,24 @@ class EngramBatch:
         self.exchanged_rows = torch.empty_like(self.packed_rows)
         width = table.n_hash_cols * table.dim
         self.fp8_values = torch.empty(
-            len(layers), max_tokens, width, dtype=torch.uint8, device=device
+            self.num_ubatches,
+            len(layers),
+            max_tokens,
+            width,
+            dtype=torch.uint8,
+            device=device,
         )
         self.fp8_scales = torch.empty(
+            self.num_ubatches,
             len(layers),
             mxfp8_scale_bytes(max_tokens, width),
             dtype=torch.uint8,
             device=device,
         )
         max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
+        self._max_peer_slot = max_peer_slot
         self.peer_exchange = None
-        if table.cpu_offload:
+        if table.cpu_offload and device.type != "meta":
             from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
                 EngramPeerExchange,
             )
@@ -1619,6 +2185,29 @@ class EngramBatch:
             # The layers read this batch's staging instead of their BF16 rows.
             layer.staged_rows = layer.staged_rows.new_empty(
                 (0, *layer.staged_rows.shape[1:])
+            )
+
+    def materialize(self, device: torch.device) -> None:
+        """Materialize staging buffers created under meta init onto `device`."""
+        if self.packed_rows.is_meta:
+            self.packed_rows = torch.empty_like(self.packed_rows, device=device)
+            self.exchanged_rows = torch.empty_like(self.exchanged_rows, device=device)
+            self.fp8_values = torch.empty_like(self.fp8_values, device=device)
+            self.fp8_scales = torch.empty_like(self.fp8_scales, device=device)
+        for layer in self.layers:
+            if layer.staged_rows.is_meta:
+                layer.staged_rows = torch.empty_like(layer.staged_rows, device=device)
+        if (
+            self.peer_exchange is None
+            and self.layers[0].embed_tokens.cpu_offload
+            and device.type == "cuda"
+        ):
+            from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
+                EngramPeerExchange,
+            )
+
+            self.peer_exchange = EngramPeerExchange.create(
+                self.layers, self._max_peer_slot
             )
 
     @classmethod
@@ -1667,14 +2256,17 @@ class EngramBatch:
             torch.distributed.all_to_all_single(rows, sent, group=group.device_group)
         table = self.layers[0].embed_tokens
         heads = table.n_hash_cols
+        ubatch_idx = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
+        fp8_values = self.fp8_values[ubatch_idx]
+        fp8_scales = self.fp8_scales[ubatch_idx]
         grid = (triton.cdiv(slot, 128) * 128 * heads // 16, len(self.layers))
         _engram_unpack_fp8_kernel[grid](
             rows,
-            self.fp8_values,
-            self.fp8_scales,
+            fp8_values,
+            fp8_scales,
             slot,
-            self.fp8_values.stride(0),
-            self.fp8_scales.stride(0),
+            fp8_values.stride(0),
+            fp8_scales.stride(0),
             HEADS=heads,
             LOCAL_HEADS=table.part_n_hash_cols,
             LAYERS=len(self.layers),
@@ -1685,11 +2277,16 @@ class EngramBatch:
         )
 
     def wkv_input(self, layer: "Engram", num_tokens: int) -> QuantizedActivation:
+        ubatch_idx = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
         index = layer.layer_hash_index - self.layers[0].layer_hash_index
-        values = self.fp8_values[index, :num_tokens].view(torch.float8_e4m3fn)
+        values = self.fp8_values[ubatch_idx, index, :num_tokens].view(
+            torch.float8_e4m3fn
+        )
         return QuantizedActivation(
             values,
-            self.fp8_scales[index, : mxfp8_scale_bytes(num_tokens, values.shape[1])],
+            self.fp8_scales[
+                ubatch_idx, index, : mxfp8_scale_bytes(num_tokens, values.shape[1])
+            ],
             torch.bfloat16,
             values.shape,
             kMxfp8Dynamic,
@@ -1714,6 +2311,10 @@ class Engram(nn.Module):
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
     # group's.
     _gather_columns: Callable[[torch.Tensor], torch.Tensor] | None = None
+    # Ranks whose dim slices make up one `wkv` output row (1 = replicated).
+    kv_shards: int = 1
+    # Packed value-slice + gate-partial shard width (`all_gather_widths`).
+    tp_all_gather_width: int | None = None
 
     def __init__(
         self,
@@ -1725,6 +2326,7 @@ class Engram(nn.Module):
         prefix: str,
         prefetch_stream: torch.cuda.Stream | None = None,
         row_parallel_wkv: bool = False,
+        shard_wkv_gate: bool = False,
     ) -> None:
         super().__init__()
         # Layers sharing one stream serialize their offloaded lookups, so they
@@ -1736,6 +2338,7 @@ class Engram(nn.Module):
         self.eps = config.rms_norm_eps
         self.clamp_value = 1e-6
         self.use_sequence_parallel = use_sequence_parallel
+        self._shard_wkv_gate = shard_wkv_gate
 
         # Named ``embed_tokens`` so the checkpoint's ``engram.embed.weight``
         # survives the mapper's ``embed.weight`` -> ``embed_tokens.weight``
@@ -1764,9 +2367,39 @@ class Engram(nn.Module):
         max_tokens = get_current_vllm_config().scheduler_config.max_num_batched_tokens
         self._init_staging(max_tokens, layout.head_dim)
 
+    def _can_shard_wkv_gate(
+        self, quant_config: QuantizationConfig | None, tp_size: int
+    ) -> bool:
+        if not self._shard_wkv_gate or tp_size <= 1 or self.use_sequence_parallel:
+            return False
+        if self.dim % tp_size != 0:
+            return False
+        width = self.dim // tp_size
+        if width % 2 != 0:
+            return False
+        weight_block_size = getattr(quant_config, "weight_block_size", None)
+        block_n = weight_block_size[0] if weight_block_size else 1
+        return width % block_n == 0
+
     def _create_wkv(
         self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
     ) -> ColumnParallelLinear:
+        tp_size = get_tensor_model_parallel_world_size()
+        if self._can_shard_wkv_gate(quant_config, tp_size):
+            # Each rank keeps one dim slice of every key and of the value; the
+            # gate only needs per-token sums over dim, so ranks exchange those
+            # and their value slices instead of replicating the full projection.
+            self.kv_shards = tp_size
+            self.tp_all_gather_width = self.dim // tp_size + 4 * self.hc_mult
+            return MergedColumnParallelLinear(
+                input_size,
+                [self.dim] * (self.hc_mult + 1),
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                return_bias=False,
+                prefix=prefix,
+            )
         # Each rank consumes the full key/value vector. Replicate this small
         # projection to avoid gathering its much larger token activations.
         return ColumnParallelLinear(
@@ -1835,14 +2468,25 @@ class Engram(nn.Module):
         if not self.embed_tokens.cpu_offload:
             self._prefetch_stream = None
             return
-        if self._prefetch_stream is None:
+        if self._prefetch_stream is None and not self.staged_rows.is_meta:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = {}
+
+    def process_weights_after_loading(self) -> None:
+        if self.staged_rows.is_meta and not self.q_weight.is_meta:
+            device = self.q_weight.device
+            self.staged_rows = torch.empty_like(self.staged_rows, device=device)
+        if (
+            self.embed_tokens.cpu_offload
+            and self._prefetch_stream is None
+            and self.staged_rows.is_cuda
+        ):
+            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        start = dbo_current_ubatch_token_offset()
+        start = dbo_current_ubatch_token_offset() * self.embed_tokens.dp_size
         rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
@@ -1890,7 +2534,7 @@ class Engram(nn.Module):
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
             self._finish_prefetch(self.prefetch_event())
-        start = dbo_current_ubatch_token_offset()
+        start = dbo_current_ubatch_token_offset() * self.embed_tokens.dp_size
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[start : start + slot * self.embed_tokens.dp_size]
@@ -1904,6 +2548,7 @@ class Engram(nn.Module):
         sequence parallelism or a DP-shared table."""
         assert self.embed_tokens.tp_size > 1 and self.embed_tokens.dp_size == 1
         assert not self.use_sequence_parallel and self._batch is None
+        assert self.kv_shards == 1
         self._gather_columns = gather
         self.wkv.gather_output = False
 
@@ -1943,10 +2588,12 @@ class Engram(nn.Module):
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
         num_kv_tokens = hash_ids.shape[0]
+        sharded_kv = self.kv_shards > 1
         if self._batch is not None:
             kv = self.wkv(self._batch.wkv_input(self, num_kv_tokens))
         elif self.wkv_row is not None and num_kv_tokens <= ROW_PARALLEL_WKV_MAX_ROWS:
             kv = self.wkv_row(self._ready_rows(num_kv_tokens).flatten(1))
+            sharded_kv = False
         else:
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
             if self._gather_columns is not None:
@@ -1965,7 +2612,9 @@ class Engram(nn.Module):
                 # A batched lookup (EngramBatch) yields every token's rows.
                 kv = kv[start : start + num_kv_tokens]
 
-        return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+        return self._post_wkv(
+            hidden_states, kv, token_mask, num_kv_tokens, sharded=sharded_kv
+        )
 
     def _post_wkv(
         self,
@@ -1973,8 +2622,14 @@ class Engram(nn.Module):
         kv: torch.Tensor,
         token_mask: torch.Tensor | None,
         num_kv_tokens: int,
+        *,
+        sharded: bool | None = None,
     ) -> torch.Tensor:
         """The gated update from the `wkv` output of `num_kv_tokens` tokens."""
+        if sharded is None:
+            sharded = self.kv_shards > 1
+        if sharded:
+            return self._post_wkv_sharded(hidden_states, kv, token_mask)
         num_tokens, hc_mult, dim = hidden_states.shape
         assert hc_mult == self.hc_mult and dim == self.dim
         assert kv.ndim == 2 and kv.shape[1] == (hc_mult + 1) * dim
@@ -2013,5 +2668,82 @@ class Engram(nn.Module):
             BLOCK_SIZE=block_size,
             HAS_MASK=token_mask is not None,
             num_warps=num_warps,
+        )
+        return output
+
+    def _post_wkv_sharded(
+        self,
+        hidden_states: torch.Tensor,
+        kv: torch.Tensor,
+        token_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Gated update from each TP rank's dim slice of keys and value: one
+        dim-0 all-gather exchanges value slices and FP32 gate partial sums."""
+        num_tokens, hc_mult, dim = hidden_states.shape
+        width = dim // self.kv_shards
+        assert hc_mult == self.hc_mult and dim == self.dim
+        assert kv.element_size() == 2
+        assert kv.shape == (num_tokens, (hc_mult + 1) * width)
+        assert token_mask is None or token_mask.shape == (num_tokens,)
+        output = torch.empty_like(hidden_states)
+        if num_tokens == 0:
+            return output
+
+        # [value slice | FP32 (sum key^2, sum hidden*q*k*key) per hc] per token.
+        send = kv.new_empty(num_tokens, width + 4 * hc_mult)
+        send_f32 = send.view(torch.float32)
+        _engram_gate_partials_kernel[(num_tokens * (hc_mult + 1),)](
+            hidden_states,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            send,
+            send_f32,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            hidden_states.stride(2),
+            kv.stride(0),
+            kv.stride(1),
+            self.q_weight.stride(0),
+            self.q_weight.stride(1),
+            self.k_weight.stride(0),
+            self.k_weight.stride(1),
+            send.stride(0),
+            send_f32.stride(0),
+            get_tensor_model_parallel_rank() * width,
+            WIDTH=width,
+            HC_MULT=hc_mult,
+            BLOCK_SIZE=triton.next_power_of_2(width),
+            num_warps=4,
+        )
+        gathered = tensor_model_parallel_all_gather(send, dim=0)
+        gathered_f32 = gathered.view(torch.float32)
+
+        block_size = triton.next_power_of_2(dim)
+        _engram_gate_finish_kernel[(num_tokens * hc_mult,)](
+            hidden_states,
+            gathered,
+            gathered_f32,
+            token_mask if token_mask is not None else hidden_states,
+            output,
+            num_tokens,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            hidden_states.stride(2),
+            gathered.stride(0),
+            gathered_f32.stride(0),
+            token_mask.stride(0) if token_mask is not None else 0,
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
+            self.eps,
+            self.clamp_value,
+            DIM=dim,
+            WIDTH=width,
+            TP_SIZE=self.kv_shards,
+            HC_MULT=hc_mult,
+            BLOCK_SIZE=block_size,
+            HAS_MASK=token_mask is not None,
+            num_warps=8 if block_size >= 2048 else 4,
         )
         return output

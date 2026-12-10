@@ -33,10 +33,12 @@ a value that literally contains `<|close|>argument<|sep|>` or
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import regex as re
-from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
+from openai.types.responses import FunctionTool, ToolChoiceCustom, ToolChoiceFunction
+from xgrammar import StructuralTag
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -49,6 +51,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
+    ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
@@ -56,6 +59,7 @@ from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
+from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
 logger = init_logger(__name__)
 
@@ -71,6 +75,62 @@ def _partial_tag_overlap(text: str, tag: str) -> int:
     return 0
 
 
+def _resolve_argument_ref_types(parameters: dict[str, Any]) -> dict[str, Any]:
+    """Expose referenced types to the XTML builder without expanding schemas."""
+    props = parameters.get("properties")
+    if not isinstance(props, dict):
+        return parameters
+
+    def refs(schema):
+        if isinstance(schema, list):
+            for item in schema:
+                yield from refs(item)
+        elif isinstance(schema, dict):
+            if "$ref" in schema:
+                yield schema["$ref"]
+            for key, value in schema.items():
+                if key in (
+                    "$defs",
+                    "definitions",
+                    "dependentSchemas",
+                    "patternProperties",
+                    "properties",
+                ) and isinstance(value, dict):
+                    for subschema in value.values():
+                        yield from refs(subschema)
+                elif key not in ("const", "default", "enum", "examples"):
+                    yield from refs(value)
+
+    # The builder only carries these root tables into each argument's schema.
+    if not all(
+        isinstance(ref, str)
+        and ref.startswith(("#/$defs/", "#/definitions/"))
+        and "~" not in ref
+        and "%" not in ref
+        for ref in refs(parameters)
+    ):
+        return parameters
+
+    typed = {}
+    for key, prop in props.items():
+        if not isinstance(prop, dict) or "type" in prop or "$ref" not in prop:
+            continue
+        node: Any = prop
+        seen = set()
+        while isinstance(node, dict) and "type" not in node and "$ref" in node:
+            ref = node["$ref"]
+            if ref in seen:
+                break
+            seen.add(ref)
+            node = parameters
+            # Match XGrammar's literal pointer tokens; escaped refs stay loose.
+            for token in ref[2:].split("/"):
+                node = node.get(token) if isinstance(node, dict) else None
+        if isinstance(node, dict) and isinstance(node.get("type"), str):
+            typed[key] = {**prop, "type": node["type"]}
+    return {**parameters, "properties": {**props, **typed}} if typed else parameters
+
+
 @dataclass
 class _StreamingCall:
     index: int | None
@@ -79,6 +139,8 @@ class _StreamingCall:
     arg_prefix: str = ""
     value_start: int = 0
     value_sent: int = 0
+    seen_keys: set[str] = field(default_factory=set)
+    skip_arg: bool = False
 
 
 class KimiK3ToolParser(ToolParser):
@@ -90,6 +152,40 @@ class KimiK3ToolParser(ToolParser):
     # ``required`` (and ``auto`` when a tool sets ``strict``) instead of the
     # generic JSON guided decoding, which conflicts with the XTML format.
     structural_tag_model = "kimi_k3"
+
+    def get_structural_tag(
+        self,
+        request: ChatCompletionRequest | ResponsesRequest,
+        *,
+        reasoning: bool = False,
+        strict_level: ToolStrictLevel = ToolStrictLevel.AUTO,
+    ) -> StructuralTag | None:
+        tools = []
+        for tool in request.tools or []:
+            function = (
+                tool.function if isinstance(tool, ChatCompletionToolsParam) else tool
+            )
+            if (
+                isinstance(tool, (ChatCompletionToolsParam, FunctionTool))
+                and isinstance(function.parameters, dict)
+                and (
+                    function.strict is True or strict_level >= ToolStrictLevel.PARAMETER
+                )
+            ):
+                parameters = _resolve_argument_ref_types(function.parameters)
+                if parameters is not function.parameters:
+                    function = function.model_copy(update={"parameters": parameters})
+                    tool = (
+                        tool.model_copy(update={"function": function})
+                        if isinstance(tool, ChatCompletionToolsParam)
+                        else function
+                    )
+            tools.append(tool)
+        return super().get_structural_tag(
+            request.model_copy(update={"tools": tools}),
+            reasoning=reasoning,
+            strict_level=strict_level,
+        )
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
@@ -251,6 +347,9 @@ class KimiK3ToolParser(ToolParser):
         for arg_match in self._arg_re.finditer(body):
             arg_attrs = self._attrs(arg_match["attrs"])
             key = arg_attrs.get("key", "")
+            if key in arguments:
+                # Streaming cannot retract the first value once emitted.
+                continue
             arg_type = arg_attrs.get("type", "string")
             raw_value = arg_match["val"]
             if arg_type == "string":
@@ -417,10 +516,15 @@ class KimiK3ToolParser(ToolParser):
                     self._stream_call = None
                     continue
                 attrs = self._attrs(match["attrs"])
+                key = attrs.get("key", "")
                 call.arg_type = attrs.get("type", "string")
                 call.value_start = call.value_sent = pos
+                call.skip_arg = key in call.seen_keys
+                if call.skip_arg:
+                    continue
+                call.seen_keys.add(key)
                 prefix = ", " if call.arg_count else ""
-                prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
+                prefix += json.dumps(key, ensure_ascii=False) + ": "
                 if call.arg_type == "string":
                     prefix += '"'
                     self._append_arguments(deltas, call.index, prefix)
@@ -439,7 +543,8 @@ class KimiK3ToolParser(ToolParser):
                 ),
                 default=len(text),
             )
-            if call.arg_type == "string":
+            string_open = call.arg_type == "string" and not call.skip_arg
+            if string_open:
                 value = text[call.value_sent : value_end]
                 self._append_arguments(
                     deltas, call.index, json.dumps(value, ensure_ascii=False)[1:-1]
@@ -458,7 +563,7 @@ class KimiK3ToolParser(ToolParser):
                 # The call closed before this argument closed. Typed values have
                 # not been emitted yet, so drop them like the non-streaming path.
                 # String text was already streamed, so close it as valid JSON.
-                suffix = '"}' if call.arg_type == "string" else "}"
+                suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
                 self._stream_call = None
                 pos = m_call_close.end()
@@ -466,9 +571,9 @@ class KimiK3ToolParser(ToolParser):
             if m_value_close is None or m_value_close.partial:
                 pos = value_end
                 break
-            if call.arg_type == "string":
+            if string_open:
                 self._append_arguments(deltas, call.index, '"')
-            else:
+            elif not call.skip_arg:
                 raw_value = text[call.value_start : value_end]
                 try:
                     value = json.loads(raw_value)
@@ -489,7 +594,8 @@ class KimiK3ToolParser(ToolParser):
             if call is not None:
                 # Tool calls cannot continue after the tools channel closes. Close
                 # an already announced call so its streamed arguments stay valid.
-                suffix = '"}' if call.arg_type == "string" else "}"
+                string_open = call.arg_type == "string" and not call.skip_arg
+                suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
                 self._stream_call = None
             self._stream_tools_closed = True

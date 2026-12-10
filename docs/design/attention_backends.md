@@ -205,6 +205,13 @@ blocks. Other layers and
 batches use the AITER kernels. Muse Spark (128 / 16 heads of 64) is one model with
 this shape. The entry point is `vllm/v1/attention/ops/rocm_gqa_verify.py`.
 
+### FlashInfer Cake
+
+`CAKE` is the `FLASHINFER` backend with its paged decode and prefill calls on
+FlashInfer's Cake FMHA kernels (`backend="cake"`) instead of trtllm-gen, on
+NVIDIA SM100 and SM103 GPUs. FlashInfer picks the Cake route for each call;
+shapes outside Cake's optimized routes run on its slow reference kernel.
+
 ## MiniMax M3 Sparse Attention Backends
 
 Block-sparse GQA backend used by MiniMax M3 sparse ("lightning indexer")
@@ -251,3 +258,19 @@ default on NVIDIA is `FLASHINFER_MLA_SPARSE_DSV4` on SM12x and
 `FLASHMLA_SPARSE_DSV4` on other supported CUDA architectures.
 
 --8<-- "gen:table-mla-v4-decode"
+
+## Sparse indexer execution
+
+`model_executor/layers/sparse_attn_indexer.py` owns the model-facing indexer
+layer and custom-op registration. Its `sparse_indexer/` package separates batch
+execution (`runtime.py`), prefill/decode scoring, workspace profiling, and DCP
+candidate aggregation.
+
+- `IndexerScorer` declares backend workload preferences and cooperative-launch
+  synchronization. Gathered DCP prefill selects one scorer for each chunk.
+- `DcpTopkAggregator` binds rank topology to exact candidate exchange. Metadata
+  selects gathered-KV prefill where eligible; local-KV chunks and decode use
+  candidate aggregation with the same wire-format bounds.
+
+Shared quantization, cache/logits layouts, and candidate wire specifications
+live in `model_executor/kernels/attention/dsa/` for reuse by model specializations.

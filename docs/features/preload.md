@@ -48,8 +48,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ```
 
 The daemon itself must load from disk (or seed from a peer replica, see
-below); passing `--load-format ipc_cache` or `peer_cache` to `vllm preload`
-is an error.
+below); passing `--load-format ipc_cache` to `vllm preload` is an error.
 
 ## Local sharing backends
 
@@ -132,28 +131,77 @@ processed-weight contract and daemon-to-daemon copy movers.
 
 ## Qwen4Exp PLE offload
 
-To preload a private pinned PLE table, use the same Engram configuration for
-the daemon and engine.
+To preload pinned PLE tables — either private per rank or shared across
+co-located DP replicas (`dp_shared_memory=true`, the default for `DP > 1`) —
+use the same Engram configuration for the daemon and engine:
 
 ```bash
+# Single DP replica (private pinned PLE table)
 vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
 
 vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 --load-format ipc_cache \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
+
+# Multiple co-located DP replicas (one shared pinned PLE table per TP shard per node)
+vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+
+vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
 ```
 
 The worker receives the GPU handles and pinned CPU storage descriptors in one
-`get_state` response. It maps and registers each memfd locally, then binds the
-PLE accelerator views to the imported tables. The mapping stays registered
-until the last tensor view releases its storage. The loader's existing
+`get_state` response. It maps and registers each descriptor locally, then binds
+the PLE accelerator views to the imported tables. When `dp_shared_memory=true`,
+co-located DP daemon ranks adopt the same shared backing file descriptor without
+copying, so all co-located DP daemons and serving DP workers map a single
+physical copy of each table per TP shard per node. Each worker's mapping stays
+registered until its last tensor view releases its storage, and restarting or
+stopping one DP worker does not affect sibling DP ranks. The loader's existing
 `fallback` setting applies to the whole model.
 
-Private pinned PLE uses `ipc_cache` with either local GPU sharing backend.
-Disk-backed tables need open checkpoint files, and DP-shared tables need their
-group mappings. Both require state outside the manifest. The memfd path
-guarantees pinned memory only. Qwen4Exp HiSparse and peer seeding of
-CPU-offloaded PLE tables are outside the supported configurations.
+Private pinned PLE (CUDA and ROCm) and DP-shared pinned PLE (CUDA) use
+`ipc_cache` with either local GPU sharing backend. Disk-backed tables
+(`disk_offload=true`), non-UVA host staging, Engram peer pools
+(`peer_group_size > 0`), Qwen4Exp HiSparse, and peer seeding of CPU-offloaded
+PLE tables are outside the supported configurations.
+
+## DeepSeek V4.1 Engram offload
+
+DeepSeek V4.1 Engram tables in pinned host memory preload the same way, with
+the same Engram configuration for the daemon and engine:
+
+```bash
+vllm preload --model /path/to/DeepSeek-V4.1 --data-parallel-size 8 \
+    --enable-expert-parallel \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true,"use_thp":true}'
+
+vllm serve /path/to/DeepSeek-V4.1 --data-parallel-size 8 --enable-expert-parallel \
+    --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true,"use_thp":true}'
+```
+
+With `dp_shared_memory`, co-located daemon ranks build each table once per node
+in an unlinked `/dev/shm` file, exactly as engines do, and keep only its
+descriptor. Every engine rank maps that file read-only
+(`cudaHostRegisterReadOnly`; writable where the device cannot register
+read-only host memory), as it does any shared host table, Qwen4Exp PLE
+included. Daemons and engines together hold one copy of each table per node,
+an engine keeps its mapping after its daemon exits, and the kernel frees the
+table once the last daemon and engine release it.
+
+Every rank maps a shared table at a huge-page-aligned address. With `use_thp`,
+each rank of the node-local group collapses its slice of the table into huge
+pages (`MADV_COLLAPSE`, Linux 6.1+) before any rank pins it, so the table gets
+2 MiB pages even where shmem THP is disabled; pages that do not collapse stay
+4 KiB. Rank 0 logs the share that huge pages back, and each engine rank logs
+the share of its mapping. Without `dp_shared_memory`,
+co-located ranks split each table's heads, and each daemon rank copies its own
+shard into a memfd. Tables in host-NUMA cuMem (FABRIC handles) or HIP VMM host
+memory keep that per-rank memfd copy.
 
 ## Preloading the FlashInfer autotune cache
 
@@ -257,10 +305,10 @@ an ordinary weight cache daemon: it forms its own world group and rendezvous
 like any preload (the multi-node `--weight-cache-master-port` requirements
 apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
-is where the weights come from: the daemon's loader pulls the
-post-processed, TP-sharded weights directly from its rank-matched source
-daemon. The FlashInfer autotune table does not travel with the weights;
-instead each mirror daemon adopts it from the same source through the
+is where the weights come from: the daemon pulls the post-processed,
+TP-sharded weights directly from its rank-matched source daemon via
+`load_peer_model`. Each mirror daemon fetches the FlashInfer autotune table
+separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
 each daemon automatically seeds its warmup caches from its weights source,
@@ -394,11 +442,11 @@ daemons at a trusted deployment.
    their storage records through the selected sharing backend (CUDA IPC by
    default). It drops the model and startup runtime resources before accepting
    engine connections.
-2. An engine started with `--load-format ipc_cache` builds its model on the
-   meta device (no storage) and requests the storage entries and state metadata
-   from the daemon on its GPU. It rebuilds each entry into a `StorageRecord`,
-   constructs `WeightCacheState`, then uses the manifest to recreate all tensor
-   views.
+2. With `--load-format ipc_cache`, the engine uses `IpcWeightCacheLoader` to
+   build its model on the meta device (no storage) and request the storage
+   entries and state metadata from the daemon on its GPU. It rebuilds each
+   entry into a `StorageRecord`, constructs `WeightCacheState`, then uses the
+   manifest to recreate all tensor views.
 3. Before serving anything, the engine and daemon compare a fingerprint of the
    cached weights: checkpoint content (hashed from safetensors metadata, so
    identical weights in different directories still match), model
@@ -553,6 +601,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
   with an MXFP8 kernel that supports pre-processed weights, including
   FlashInfer CUTLASS on Blackwell.
+  Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
+  an MXFP8 kernel that supports pre-processed weights. Select matching kernels
+  for the daemon and engine.
   The engine reuses the quantized weights and scales without running online
   quantization again. This does not enable online MoE quantization or
   conversion from an already quantized checkpoint.
@@ -586,6 +637,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   ModelOpt NVFP4 MoE supports the TRT-LLM and vLLM CUTLASS backends. With
   CUTLASS, the daemon fuses activation scales once; engines reuse the fused
   scales without modifying the daemon's shared tensors.
+  Humming serves ModelOpt NVFP4 and MXFP4 MoE layers as well: engines rebuild
+  its layer configs from the cached weights, including the per-channel global
+  scale of gate and up projections whose global scales differ.
 - **Consistency**: the daemon and engine must run the same vLLM version and
   agree on model, dtype, quantization, and TP/DP layout, otherwise the
   fingerprint mismatch triggers the disk fallback. For multimodal models, also
@@ -643,3 +697,91 @@ threat model.
   socket; the next daemon replaces it after acquiring the per-GPU lock.
 
 See [vllm preload](../cli/preload.md) for the full CLI reference.
+
+## Caching CuTe DSL kernels
+
+This cache is independent of `vllm preload` and does not need a daemon.
+
+Direct `cute.compile` calls bypass CuTe DSL's caches; libraries may already
+cache results above that path. Set `VLLM_CUTE_DSL_COMPILE_CACHE=1` to turn on
+CuTe DSL's own in-memory and file caches on each GPU worker before its first
+compile. The file cache uses `CUTE_DSL_CACHE_DIR`, defaulting to
+`<VLLM_CACHE_ROOT>/cute_dsl`. This feature is off by default.
+
+Kernels are still traced to compute the key; only compilation is skipped.
+For TVM-FFI compiles the key also covers the argument spec the wrapper is
+built from (dtypes, shapes and strides with their shared symbolic dimensions,
+alignment, devices, streams and keyword arguments), so calls whose specs
+differ do not share an entry. The key includes the paths of the CuTe DSL
+runtime libraries, so entries only hit for the same installation location.
+`CUTE_DSL_NO_CACHE`, `CUTE_DSL_KEEP*` and `CUTE_DSL_DISABLE_FILE_CACHING` keep
+their meaning.
+
+To see file-cache hits and misses, enable CuTe DSL's own logging with
+`CUTE_DSL_LOG_TO_CONSOLE=1` and `CUTE_DSL_LOG_LEVEL=20`. It logs
+`JIT cache hit IN-FILE` when loading a saved module and `JIT cache miss` when
+compilation is needed.
+
+!!! warning
+    Cache entries contain executable code. Only processes trusted to run code
+    in the deployment may write `CUTE_DSL_CACHE_DIR`.
+
+### AOT cache
+
+Set `VLLM_CUTE_DSL_AOT_CACHE=1` to also skip tracing. This opt-in cache is off
+by default and installed on each GPU worker before its first compile. A miss
+compiles and stores the kernel as an object file in
+`<VLLM_CACHE_ROOT>/cute_dsl_aot`; a hit loads it. With both cache flags set,
+AOT misses that will be exported bypass the compile cache so each saved object
+has its own TVM-FFI wrapper. Uncacheable calls and deferred compiles can still
+use the compile cache.
+
+The AOT key is computed before tracing from the content of the installed
+vLLM, FlashInfer, QuACK, CuTe DSL and TVM FFI code and binaries (and of the
+whole package for kernels defined elsewhere), the host, the GPU, the CUDA
+driver and runtime, the compile options, and the kernel and its arguments.
+It also includes every `CUTE_*`, `CUTLASS_*`, `FLASHINFER_*`, `MEGA_*`,
+`NVIDIA_TF32*`, `FA_*`, `FLASH_ATTENTION_*` and `QUACK_*` variable except
+these cache, dump and library locations: `CUTE_DSL_CACHE_DIR`,
+`CUTE_DSL_DUMP_DIR`, `CUTE_DSL_LIBS`, `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR`
+and `QUACK_CACHE_DIR`. Installation paths
+and file timestamps are not part of the key, so nodes with identical
+software, GPUs and settings can share the directory. FlashInfer's workspace
+and cubin directory variables are part of the key, so set them to the same
+values on every node. vLLM deployment settings are excluded; any setting that
+changes a kernel must reach it through the callable, kernel object or arguments.
+
+Anything the AOT cache cannot handle compiles as usual: compiles it cannot key
+exactly (for example a `torch.Tensor` argument or code it cannot fingerprint),
+compiles that ask for no caching, dumps, device functions or link libraries
+(`CUTE_DSL_NO_CACHE`, `CUTE_DSL_KEEP*` and the matching compile options),
+processes without a CUDA device and results that cannot be exported. FlashInfer's
+SM120 KDA prefill kernels use their own cache because their callers require
+the compiler's concrete TVM-FFI type. A
+missing, damaged, older-format or unloadable entry is a miss and is replaced
+by the recompiled kernel. A read-only cache directory still serves hits; one
+that cannot be created disables the cache. A kernel loaded from the cache is
+called like the compiled one, and its `to()` and `library` refer to the loaded
+kernel. Using another attribute of it (such as `export_to_c`) compiles the
+kernel first, and later calls run that compiled kernel.
+
+Nothing removes old entries, and any change to what the key covers writes a
+new set, so the directory grows with each upgrade. It can be deleted at any
+time: running workers keep the kernels they loaded, and the next start
+compiles and saves the missing ones.
+
+Each GPU worker logs the AOT hits, misses, fallbacks and timings after
+warmup (`CuTe DSL AOT cache: ...`). `--jit-monitor-mode=error` still rejects
+every `cute.compile` call after warmup, including ones the AOT cache would
+serve and the compile behind exporting a loaded kernel, so warmup must cover
+every kernel.
+
+!!! warning
+    Cache entries are executable code and pickled metadata. Only processes
+    trusted to run code in the deployment may write
+    `<VLLM_CACHE_ROOT>/cute_dsl_aot` or `CUTE_DSL_CACHE_DIR`. The AOT cache
+    trusts the directory owner. Protect the parent directory too, so only trusted
+    users can create or replace the cache directory. The loader
+    ignores entries that are world-writable or owned by a user other than the
+    current one, root or the directory's owner, so it is not meant to be shared
+    between users. Checksums detect damaged entries, not deliberate tampering.

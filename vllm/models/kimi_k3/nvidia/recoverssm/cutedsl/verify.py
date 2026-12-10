@@ -115,11 +115,6 @@ def reset_counter(counter):
 
 
 @asm()
-def cp_async_wait_all():
-    return "cp.async.wait_all;", "~{memory}", ()
-
-
-@asm()
 def umma(d_address, a_desc, b_desc, accumulate):
     code = "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
     code += f"tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, {IDESC}, p; }}"
@@ -239,7 +234,7 @@ class KdaTcVerify:
         warp, lane = tid // 32, tid % 32
         c = tid  # thread c owns channel c of q, k, v and g, and state row c
         items = slots.shape[0] * H
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         a_tile = alloc(smem, cutlass.BFloat16, (K * K,), align=1024)
         b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
         b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)

@@ -252,6 +252,13 @@ class Platform:
 
         return cumem_available
 
+    def defer_lora_linear_bias(self) -> bool:
+        """Whether row-parallel LoRA adds bias after the TP all-reduce.
+
+        Platforms that require matching GEMM graphs across TP ranks can opt in.
+        """
+        return False
+
     @classmethod
     def is_confidential_compute(cls) -> bool:
         """Whether the device runs in a confidential-computing mode that makes
@@ -1251,7 +1258,6 @@ class Platform:
         from vllm.model_executor.layers.mamba.abstract import (
             get_mamba_prefill_checkpoint_alignment,
         )
-        from vllm.model_executor.layers.mamba.mamba_utils import mamba_state_alignment
         from vllm.model_executor.models import ModelRegistry
         from vllm.utils.math_utils import cdiv
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -1297,18 +1303,22 @@ class Platform:
                     cache_config.cache_dtype
                 )
 
-            attn_page_size_1_token = MLAAttentionSpec(
+            mla_spec = MLAAttentionSpec(
                 block_size=1,
                 num_kv_heads=model_config.get_num_kv_heads(parallel_config),
                 head_size=head_size,
                 dtype=kv_cache_dtype,
                 cache_dtype_str=cache_config.cache_dtype,
                 kv_quant_mode=kv_quant_mode,
-                # Must match MLAAttention.get_kv_cache_spec, else the mamba
+                # Must match MLAAttention.get_kv_cache_config, else the mamba
                 # state no longer fits the real (smaller) MLA page.
                 # test_hybrid_block_size_matches_the_layer_page checks both.
                 state_content_bytes=mla_state_content_bytes,
-            ).page_size_bytes
+            )
+            with set_current_vllm_config(vllm_config):
+                attn_page_size_1_token = backend_cls.customize_spec(
+                    mla_spec
+                ).page_size_bytes
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"
@@ -1412,7 +1422,6 @@ class Platform:
             mamba_page_size = MambaSpec(
                 shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
                 dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
-                state_alignment=mamba_state_alignment(vllm_config),
                 block_size=-1,
             ).page_size_bytes
 
@@ -1684,6 +1693,16 @@ class Platform:
     ) -> None:
         """Set up per-stream library state before dual batch overlap runs its
         microbatches on `streams` from `num_threads` new threads."""
+        return
+
+    @classmethod
+    def prepare_cudagraph_streams(
+        cls,
+        device: torch.device,
+        streams: tuple[torch.cuda.Stream, ...],
+    ) -> None:
+        """Set up per-stream library state before CUDA graph capture forks
+        across `streams`."""
         return
 
     @classmethod

@@ -823,3 +823,84 @@ def test_wide_finalize_matches_reference(batch, mask_kind):
     assert torch.isfinite(out).all()
     assert torch.count_nonzero(out[padding]) == 0
     assert torch.equal(out[~padding], reference[~padding])
+
+
+@pytest.mark.parametrize("batch", [80, 128, 320])
+def test_wide_listed_experts_steal_matches_static_and_graph_replay(batch, monkeypatch):
+    """Wide listed experts with FC2(B) tail stealing match the static schedule bit
+    for bit across alternating routing-list / claim-counter parities and CUDA graph
+    replays."""
+    import cutlass
+
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
+        stream,
+        to_cute,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe import (
+        experts_runtime as er,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe.wide import (
+        compile_wide_route,
+    )
+
+    assert er.stealing(batch)
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    weights = selection_experts(384, 384)
+    w13, w2, s13, s2 = weights
+    raw_weights = (w13.view(torch.uint8), s13, w2.view(torch.uint8), s2)
+
+    def make_runner(steal_spec: str):
+        monkeypatch.setattr(er, "STEAL", steal_spec)
+        experts = er.PersistentExperts(*raw_weights)
+        buffers = er.scratch(8, dev, wide=True)
+        out = torch.empty(batch * TOPK, HIDDEN, dtype=torch.bfloat16, device=dev)
+        experts.prepare(batch, buffers, out, planned=True, listed=True)
+        return experts, buffers, out
+
+    steal_exp, steal_buf, steal_out = make_runner(er.STEAL)
+    static_exp, static_buf, static_out = make_runner("")
+    route = compile_wide_route(batch, True, 8, dev.index)
+    bias = torch.zeros(EXPERTS, dtype=torch.float32, device=dev)
+    ids = torch.empty(batch, TOPK, dtype=torch.int32, device=dev)
+    rweights = torch.empty(batch, TOPK, dtype=torch.bfloat16, device=dev)
+    logits = torch.empty(batch, EXPERTS, dtype=torch.float32, device=dev)
+    latent = torch.empty(batch, HIDDEN, dtype=torch.bfloat16, device=dev)
+    scale = cutlass.Float32(1.0)
+
+    def run_once(experts, buffers):
+        route(
+            to_cute(logits),
+            to_cute(bias),
+            to_cute(ids),
+            to_cute(rweights),
+            to_cute(latent),
+            to_cute(buffers["plan"]),
+            to_cute(buffers["lists"]),
+            to_cute(buffers["workspace"]),
+            scale,
+            None,
+            stream(dev),
+        )
+        experts.run(latent, buffers["lists"])
+
+    gen = torch.Generator(device=dev).manual_seed(3490 + batch)
+    for call in range(4):
+        logits.copy_(torch.randn(batch, EXPERTS, generator=gen, device=dev))
+        latent.copy_(exact_latent(batch, gen))
+        run_once(steal_exp, steal_buf)
+        run_once(static_exp, static_buf)
+        torch.accelerator.synchronize()
+        got, want = steal_out.view(torch.int16), static_out.view(torch.int16)
+        assert torch.equal(got, want), f"batch={batch} call={call} eager steal mismatch"
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_once(steal_exp, steal_buf)
+    for call in range(4):
+        logits.copy_(torch.randn(batch, EXPERTS, generator=gen, device=dev))
+        latent.copy_(exact_latent(batch, gen))
+        graph.replay()
+        run_once(static_exp, static_buf)
+        torch.accelerator.synchronize()
+        got, want = steal_out.view(torch.int16), static_out.view(torch.int16)
+        assert torch.equal(got, want), f"batch={batch} call={call} graph steal mismatch"

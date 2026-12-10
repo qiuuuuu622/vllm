@@ -127,7 +127,7 @@ class ArNorm:
         warp, lane = tid // 32, tid % 32
         active = tid < AR_FRAGS
         col = (cta * AR_FRAGS + tid) * 8
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sums = alloc(smem, Float32, 4)
         parts = alloc(smem, Float32, AR_CTAS)
         square = Float32(0)
@@ -412,7 +412,7 @@ def build(model, tp_group) -> DrafterComm | None:
         pad_vocab_size,
     )
 
-    device = next(model.parameters()).device
+    device = tp_group.device
     # The lm_head (the target's, aliased after this load) is vocab-parallel over the
     # padded draft vocabulary; a different shard at run time takes NCCL's gather.
     config = model.config

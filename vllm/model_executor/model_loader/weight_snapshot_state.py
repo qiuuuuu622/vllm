@@ -2,16 +2,55 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inventory loaded weights, including tensors held by the kernel implementations."""
 
+import types
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
 import torch
 from torch import nn
 
+_MISSING = object()
+
 
 class SnapshotState(NamedTuple):
     tensors: dict[str, torch.Tensor]
     scales: dict[str, dict[str, float]]
+
+
+def _iter_attrs(value: Any) -> Iterator[tuple[str, Any]]:
+    visited: set[str] = set()
+    try:
+        obj_dict = object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        obj_dict = None
+    if isinstance(obj_dict, dict):
+        for attr, item in obj_dict.items():
+            visited.add(attr)
+            yield attr, item
+    seen_slots: set[str] = set()
+    for base in type(value).__mro__:
+        slots = base.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            if slot.startswith("__") and not slot.endswith("__"):
+                slot = f"_{base.__name__.lstrip('_')}{slot}"
+            if slot in visited or slot in seen_slots:
+                continue
+            seen_slots.add(slot)
+            descriptor = base.__dict__.get(slot)
+            if isinstance(descriptor, types.MemberDescriptorType):
+                try:
+                    item = descriptor.__get__(value, type(value))
+                except AttributeError:
+                    continue
+            else:
+                item = getattr(value, slot, _MISSING)
+                if item is _MISSING:
+                    continue
+            yield slot, item
 
 
 def _walk(
@@ -32,8 +71,8 @@ def _walk(
         for index, item in value.items():
             if isinstance(index, (str, int)):
                 yield from _walk(item, f"{key}[{index!r}]", depth - 1, seen)
-    elif hasattr(value, "__dict__"):
-        for attr, item in vars(value).items():
+    else:
+        for attr, item in _iter_attrs(value):
             yield from _walk(item, f"{key}.{attr}", depth - 1, seen)
 
 
@@ -67,13 +106,15 @@ def collect_state(model: nn.Module) -> SnapshotState:
     scales: dict[str, dict[str, float]] = {}
     seen: set[int] = set()
     for name, module in model.named_modules():
-        for attr, value in vars(module).items():
+        for attr, value in _iter_attrs(module):
             if attr == "_modules" or attr.startswith("__"):
                 continue
             if attr.endswith("_scale_float") and isinstance(value, float):
                 scales.setdefault(name, {})[attr] = value
             for key, tensor in _walk(value, f"{name}/{attr}", 6, seen):
-                if tensor.numel() and (tensor.is_cuda or tensor.is_pinned()):
+                if tensor.numel() and (
+                    tensor.device.type != "cpu" or tensor.is_pinned()
+                ):
                     tensors[key] = tensor
 
     return SnapshotState(dict(sorted(_distinct_memory(tensors).items())), scales)

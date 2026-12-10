@@ -52,7 +52,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from .utils import create_vllm_config, expand_strided_descs
+from .utils import create_vllm_config, expand_strided_descs, gdn_spec
 
 
 @pytest.fixture(autouse=True)
@@ -174,17 +174,16 @@ def _kda_spec(
     conv_dtype: torch.dtype = torch.bfloat16,
     ssm_dtype: torch.dtype = torch.float32,
     page_size_padded: int | None = None,
-    state_alignment: int = 1,
 ) -> MambaSpec:
     local_heads = global_heads // tp_size
     local_proj = local_heads * head_dim
     conv_dim = 3 * local_proj  # [Q_local | K_local | V_local]
     conv_shape = (conv_dim, conv_rows) if conv_layout == "DS" else (conv_rows, conv_dim)
-    return MambaSpec(
+    return gdn_spec(
+        conv_dim=0 if conv_layout == "DS" else 1,
         block_size=block_size,
         shapes=(conv_shape, (local_heads, head_dim, head_dim)),
         dtypes=(conv_dtype, ssm_dtype),
-        state_alignment=state_alignment,
         page_size_padded=page_size_padded,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
@@ -206,14 +205,9 @@ def _unpack_kda_views(
     ssm_bytes = (
         int(np.prod(ssm_shape)) * torch.empty((), dtype=ssm_dtype).element_size()
     )
-    conv_end = (
-        (conv_bytes + spec.state_alignment - 1)
-        // spec.state_alignment
-        * spec.state_alignment
-    )
     conv = pages[:, :conv_bytes].contiguous().view(conv_dtype).view(-1, *conv_shape)
     ssm = (
-        pages[:, conv_end : conv_end + ssm_bytes]
+        pages[:, conv_bytes : conv_bytes + ssm_bytes]
         .contiguous()
         .view(ssm_dtype)
         .view(-1, *ssm_shape)
@@ -271,6 +265,9 @@ def _build_hybrid_mla_kda_worker(
     kv_tensors: list[KVCacheTensor] = []
     caches: dict[str, torch.Tensor] = {}
     layer_stride = num_logical_blocks * unified_page
+    # MLA caches are [B, 1, N, C] kernel blocks; KDA caches are [B, 1, 1, C]
+    # state blocks, one per logical block.
+    state_bytes = kda_spec.state_content_size_bytes
     for idx in range(num_tensors):
         members: list[str] = []
         if idx < len(mla_layers):
@@ -282,7 +279,14 @@ def _build_hybrid_mla_kda_worker(
         if idx < len(kda_layers):
             name = kda_layers[idx]
             members.append(name)
-            caches[name] = tensors_2d[idx]
+            caches[name] = (
+                tensors_2d[idx]
+                .view(-1)
+                .as_strided(
+                    (num_logical_blocks, 1, 1, state_bytes),
+                    (unified_page, state_bytes, state_bytes, 1),
+                )
+            )
         kv_tensors.append(
             KVCacheTensor(
                 size=layer_stride,
@@ -300,6 +304,7 @@ def _build_hybrid_mla_kda_worker(
     vllm_config = create_vllm_config(block_size=local_block_size, kv_role=kv_role)
     vllm_config.cache_config.enable_prefix_caching = False
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     vllm_config.parallel_config.tensor_parallel_size = tp_size
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
@@ -338,7 +343,7 @@ def _build_hybrid_mla_kda_worker(
         )
     }
     # Keep backing storages alive on the worker for the duration of the test.
-    worker._test_tensors = tensors_2d  # type: ignore[attr-defined]
+    worker._test_tensors = tensors_2d  # type: ignore
     return worker, raw_by_layer
 
 
@@ -394,9 +399,8 @@ def test_kda_conv_split_offsets_ds_and_sd(monkeypatch, conv_layout, decode_tp):
         conv_rows=conv_rows,
         conv_dtype=torch.bfloat16,
         ssm_dtype=torch.float32,
-        state_alignment=16,
     )
-    info = derive_mamba_conv_split(spec, decode_tp, require_dim_first=False)
+    info = derive_mamba_conv_split(spec, require_dim_first=False)
     assert info.dim_first is (conv_layout == "DS")
     assert info.local_proj_dims == (local_proj, local_proj, local_proj)
     assert info.ssm_sizes == (
@@ -675,8 +679,9 @@ def test_nixl_pull_pp4_tp1_to_tp4_and_tp2_hybrid_mla_kda(
             conv_layout=conv_layout,
             kv_role="kv_consumer",
         )
+        assert isinstance(decode, NixlPullConnectorWorker)
         # Stamp canary bytes in slot `canary_slot` across all D backing tensors.
-        for t in decode._test_tensors:  # type: ignore[attr-defined]
+        for t in decode._test_tensors:  # type: ignore
             t.view(d_num_logical, -1)[canary_slot].fill_(0xA5)
 
         _register_pp_prefill_stages(decode, stages, remote_tp_size=1)
@@ -761,15 +766,15 @@ def test_nixl_pull_pp4_tp1_to_tp4_and_tp2_hybrid_mla_kda(
             assert not torch.equal(actual_conv[d_kda_slot], naive_slice)
 
         # 3. Verify untouched canary slots remain intact across every D tensor.
-        for t in decode._test_tensors:  # type: ignore[attr-defined]
+        for t in decode._test_tensors:  # type: ignore
             assert torch.all(t.view(d_num_logical, -1)[canary_slot] == 0xA5)
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("conv_layout", ["DS", "SD"])
 def test_nixl_pull_pp_stage_with_zero_ssm_layers(monkeypatch, conv_layout: str):
-    """A PP stage holding only MLA layers (0 local KDA layers) must still
-    advertise matching `conv_rows` and emit zero SSM descriptors."""
+    """A PP stage holding only MLA layers (0 local KDA layers) registers and
+    advertises no SSM state, while the stage holding the KDA layer serves it."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", conv_layout)
     get_conv_state_layout.cache_clear()
 
@@ -820,10 +825,8 @@ def test_nixl_pull_pp_stage_with_zero_ssm_layers(monkeypatch, conv_layout: str):
         kv_role="kv_producer",
     )
     assert stage0._has_mamba is True
-    assert stage0._ssm_region_indices == []
-    assert _decode_agent_meta(stage0).conv_rows == 3
-    # Local descriptor list on MLA-only stage must contain ONLY FA descs.
-    assert stage0.src_blocks_data[:, 4].sum() == stage0.num_descs
+    assert stage0.region_group_ids == [0]
+    assert list(_decode_agent_meta(stage0).layer_meta_tensors) == ["model.layers.0.mla"]
 
     s0_raws["model.layers.0.mla"].fill_(0x33)
     s1_raws["model.layers.1.mla"].fill_(0x44)
@@ -848,6 +851,7 @@ def test_nixl_pull_pp_stage_with_zero_ssm_layers(monkeypatch, conv_layout: str):
         conv_layout=conv_layout,
         kv_role="kv_consumer",
     )
+    assert isinstance(decode, NixlPullConnectorWorker)
     _register_pp_prefill_stages(decode, [stage0, stage1], remote_tp_size=1)
     meta = NixlConnectorMetadata()
     meta.add_new_req_to_recv(
@@ -940,6 +944,7 @@ def test_nixl_homogeneous_tp_hybrid_kda_no_regression(
             conv_layout=conv_layout,
             kv_role="kv_consumer",
         )
+        assert isinstance(decode, NixlPullConnectorWorker)
         rng = torch.Generator().manual_seed(100 + rank)
         for name in (*mla_layers, *kda_layers):
             p_raws[name].copy_(

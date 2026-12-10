@@ -86,6 +86,8 @@ class SpecializedK3DSparkForCausalLM(K3DSparkForCausalLM):
     """The stock DSpark drafter with the changes listed above, built in place of
     `K3DSparkForCausalLM` (`register`). Same weights, same checkpoint names."""
 
+    supports_narrow_draft_block = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         backbone = self.model
@@ -108,6 +110,8 @@ class SpecializedK3DSparkForCausalLM(K3DSparkForCausalLM):
         from .markov import sample_sequential as fused
 
         return fused(speculator, self, num_reqs, head_hidden)
+
+    sample_sequential.supports_narrow_draft_block = True  # type: ignore[attr-defined]
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

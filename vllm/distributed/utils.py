@@ -31,7 +31,7 @@ from torch.distributed.rendezvous import rendezvous
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.utils.network_utils import get_tcp_uri
+from vllm.utils.network_utils import get_tcp_uri, is_valid_ipv6_address
 from vllm.utils.system_utils import suppress_stdout
 
 logger = init_logger(__name__)
@@ -56,7 +56,8 @@ def ensure_divisibility(numerator, denominator):
     )
 
 
-# P2P tags [base, base + log2(group size) + 1] are reserved for cpu_all_reduce_.
+# P2P tag 27099 is reserved for one-time SHM rendezvous; tags
+# [base, base + log2(group size) + 1] are reserved for _gloo_cpu_all_reduce_.
 _CPU_ALL_REDUCE_TAG_BASE = 27100
 
 
@@ -72,19 +73,12 @@ def all_reduce_int(
     return int(tensor.item())
 
 
-def cpu_all_reduce_(
+def _gloo_cpu_all_reduce_(
     tensor: torch.Tensor,
     group: ProcessGroup,
     timeout: timedelta | None = None,
 ) -> torch.Tensor:
-    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
-
-    Recursive doubling within power-of-two blocks, then one concurrent exchange
-    between blocks. Results are bitwise identical across ranks. Works with
-    stateless (unregistered) process groups.
-
-    `timeout` bounds each p2p wait; None means no timeout.
-    """
+    """In-place SUM all-reduce of a small CPU tensor via Gloo P2P exchanges."""
     world_size = group.size()
     if world_size == 1:
         return tensor
@@ -138,6 +132,41 @@ def cpu_all_reduce_(
             total.add_(buf)
         tensor.copy_(total)
     return tensor
+
+
+def cpu_all_reduce_(
+    tensor: torch.Tensor,
+    group: ProcessGroup,
+    timeout: timedelta | None = None,
+) -> torch.Tensor:
+    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+
+    Uses lock-free POSIX shared memory when all ranks share a node and the
+    tensor is small and contiguous, falling back transparently to Gloo P2P
+    recursive doubling across nodes or for unsupported tensors. Results are
+    bitwise identical across ranks. Works with stateless (unregistered)
+    process groups.
+
+    `timeout` bounds each wait; None means no timeout.
+    """
+    world_size = group.size()
+    if world_size == 1:
+        return tensor
+    if tensor.device.type != "cpu" or not tensor.is_contiguous():
+        torch.distributed.all_reduce(tensor, group=group)
+        return tensor
+
+    from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+        ShmCpuAllReduce,
+        get_shm_cpu_all_reduce,
+    )
+
+    if ShmCpuAllReduce.supports(tensor):
+        shm = get_shm_cpu_all_reduce(group, _gloo_cpu_all_reduce_, timeout=timeout)
+        if shm is not None:
+            return shm.all_reduce_(tensor, timeout=timeout)
+
+    return _gloo_cpu_all_reduce_(tensor, group, timeout=timeout)
 
 
 def divide(numerator, denominator):
@@ -208,6 +237,15 @@ def split_tensor_along_last_dim(
     return tensor_list
 
 
+def get_default_pp_partition(num_hidden_layers: int, pp_size: int) -> list[int]:
+    """Layers per PP stage when `VLLM_PP_LAYER_PARTITION` is unset, as
+    distributed by `get_pp_indices`."""
+    partitions = [num_hidden_layers // pp_size] * pp_size
+    for i in range(2, num_hidden_layers % pp_size + 2):
+        partitions[-i] += 1
+    return partitions
+
+
 def get_pp_indices(
     num_hidden_layers: int, pp_rank: int, pp_size: int
 ) -> tuple[int, int]:
@@ -241,12 +279,8 @@ def get_pp_indices(
         if any(p < 0 for p in partitions):
             raise ValueError(f"Negative layer count in {partition_list_str=}.")
     else:
-        layers_per_partition = num_hidden_layers // pp_size
-        partitions = [layers_per_partition for _ in range(pp_size)]
-
-        if remaining_layers := num_hidden_layers % pp_size:
-            for i in range(2, remaining_layers + 2):
-                partitions[-i] += 1
+        partitions = get_default_pp_partition(num_hidden_layers, pp_size)
+        if num_hidden_layers % pp_size:
             logger.info(
                 "Hidden layers were unevenly partitioned: [%s]. "
                 "This can be manually overridden using the "
@@ -579,10 +613,15 @@ class StatelessProcessGroup:
         """  # noqa
         launch_server = rank == 0
         if launch_server and listen_socket is None:
-            listen_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listen_socket.bind((host, port))
-            listen_socket.listen()
+            af = socket.AF_INET6 if is_valid_ipv6_address(host) else socket.AF_INET
+            listen_socket = socket.socket(af, socket.SOCK_STREAM)
+            try:
+                listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listen_socket.bind((host, port))
+                listen_socket.listen()
+            except Exception:
+                listen_socket.close()
+                raise
         store = create_tcp_store(
             host,
             port,
@@ -618,15 +657,25 @@ def allocate_group_ports(
 
     Returns `(ports, sockets)` with the sockets still open.
     """
+    af = socket.AF_INET6 if is_valid_ipv6_address(host) else socket.AF_INET
     socks: list[socket.socket] = []
     ports: list[int] = []
-    for _ in range(count):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind((host, 0))
-        s.listen()
-        socks.append(s)
-        ports.append(s.getsockname()[1])
-    store.set(key, struct.pack(f"!{count}I", *ports))
+    try:
+        for _ in range(count):
+            s = socket.socket(af, socket.SOCK_STREAM)
+            try:
+                s.bind((host, 0))
+                s.listen()
+            except Exception:
+                s.close()
+                raise
+            socks.append(s)
+            ports.append(s.getsockname()[1])
+        store.set(key, struct.pack(f"!{count}I", *ports))
+    except Exception:
+        for s in socks:
+            s.close()
+        raise
     return ports, socks
 
 
@@ -815,6 +864,11 @@ def stateless_destroy_torch_distributed_process_group(pg: ProcessGroup) -> None:
     """Destroy ProcessGroup returned by
     stateless_init_torch_distributed_process_group().
     """
+    from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+        release_shm_cpu_all_reduce,
+    )
+
+    release_shm_cpu_all_reduce(pg)
     pg.shutdown()
     _unregister_process_group(pg.group_name)
 
@@ -822,8 +876,8 @@ def stateless_destroy_torch_distributed_process_group(pg: ProcessGroup) -> None:
 def get_worker_rank_suffix(global_rank: int | None = None) -> str:
     """Generate a descriptive rank suffix for worker identification.
 
-    Returns a string like 'dp0_pp0_tp0_dcp0_ep0_rank0' including all
-    parallel dimensions: DP, PP, TP, DCP, EP.
+    Returns a string like 'dp0_pp0_tp0_pcp0_dcp0_ep0_rank0' including all
+    parallel dimensions: DP, PP, TP, PCP, DCP, EP.
 
     Args:
         global_rank: Optional global rank to append. If not provided,
@@ -838,6 +892,7 @@ def get_worker_rank_suffix(global_rank: int | None = None) -> str:
         get_dcp_group,
         get_dp_group,
         get_ep_group,
+        get_pcp_group,
         get_pp_group,
         get_tp_group,
     )
@@ -846,10 +901,14 @@ def get_worker_rank_suffix(global_rank: int | None = None) -> str:
         dp_rank = get_dp_group().rank_in_group
         pp_rank = get_pp_group().rank_in_group
         tp_rank = get_tp_group().rank_in_group
+        pcp_rank = get_pcp_group().rank_in_group
         dcp_rank = get_dcp_group().rank_in_group
         ep_rank = get_ep_group().rank_in_group
 
-        suffix = f"dp{dp_rank}_pp{pp_rank}_tp{tp_rank}_dcp{dcp_rank}_ep{ep_rank}"
+        suffix = (
+            f"dp{dp_rank}_pp{pp_rank}_tp{tp_rank}"
+            f"_pcp{pcp_rank}_dcp{dcp_rank}_ep{ep_rank}"
+        )
         if global_rank is not None:
             suffix = f"{suffix}_rank{global_rank}"
         return suffix

@@ -10,6 +10,7 @@ import pytest
 import torch
 from transformers import Gemma3Config
 
+import vllm.envs as envs
 from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
@@ -23,6 +24,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
+from vllm.v1.worker.gpu.cudagraph_regimes import interval_index
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBuffers
@@ -33,6 +35,7 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive import (
     cudagraph_utils as spec_cudagraph_utils,
 )
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+    SpeculatorBatchDescriptor,
     SpeculatorCudaGraphManager,
 )
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
@@ -292,6 +295,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
     manager.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
         num_speculative_tokens=3,
+        num_spec_tokens_for_verification=3,
     )
     buffers = InputBuffers(num_reqs, num_tokens, torch.device("cpu"))
     block_tables = MagicMock()
@@ -424,6 +428,7 @@ def test_capture_inputs_match_execute_model(
         MagicMock(),
         [],
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        pp_handler=SimpleNamespace(intermediate_tensor_inputs=lambda t, n: t[:n]),
     )
 
     assert len(calls) == 1
@@ -581,6 +586,7 @@ def _create_decode_vllm_config(
     vllm_config.parallel_config = ParallelConfig()
     vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=use_kda_recoverssm)
     vllm_config.num_speculative_tokens = num_speculative_tokens
+    vllm_config.num_spec_tokens_for_verification = num_speculative_tokens
     if dynamic_spec_schedule is None:
         vllm_config.speculative_config = None
     else:
@@ -623,6 +629,7 @@ def _make_spec_decode_manager(
     max_num_seqs: int = 8,
     use_kda_recoverssm: bool = False,
     varlen_decode: bool = False,
+    decode_sizes: list[int] | None = None,
 ) -> gpu_cudagraph_utils.CudaGraphManager:
     if num_speculative_tokens is None:
         num_speculative_tokens = decode_query_len - 1
@@ -642,6 +649,7 @@ def _make_spec_decode_manager(
         dynamic_spec_schedule=dynamic_spec_schedule,
         max_num_seqs=max_num_seqs,
         use_kda_recoverssm=use_kda_recoverssm,
+        decode_sizes=decode_sizes,
     )
     manager = gpu_cudagraph_utils.CudaGraphManager(
         vllm_config=vllm_config,
@@ -846,6 +854,119 @@ def test_decode_graph_must_hold_every_request(monkeypatch):
     )
     assert (rank_a.cg_mode, rank_a.num_tokens) == (CUDAGraphMode.PIECEWISE, 8)
     assert (rank_b.cg_mode, rank_b.num_tokens) == (CUDAGraphMode.FULL, 8)
+
+
+def _dispatch_dp_pair(manager, batches, parallel_config=None):
+    allow_ubatching = parallel_config is not None
+    votes = []
+    for num_reqs, num_tokens, query_len in batches:
+        desc = manager.dispatch(num_reqs, num_tokens, query_len, num_active_loras=0)
+        # Tokens, mode, uniform length, max query length, ubatching, requests, drafts.
+        votes.append(
+            torch.tensor(
+                [
+                    num_tokens,
+                    desc.cg_mode.value,
+                    query_len,
+                    -1,
+                    int(allow_ubatching),
+                    num_reqs,
+                    0,
+                ],
+                dtype=torch.int32,
+            )
+        )
+
+    results = []
+    with patch.object(dp_utils, "get_dp_group") as group:
+        for rank, (num_reqs, num_tokens, query_len) in enumerate(batches):
+            peer = 1 - rank
+
+            def all_reduce(tensor, peer=peer):
+                tensor[:, peer] += votes[peer]
+
+            group.return_value.cpu_all_reduce_ = all_reduce
+            results.append(
+                dispatch_cg_and_sync_dp(
+                    manager,
+                    num_reqs,
+                    num_tokens,
+                    query_len,
+                    dp_size=2,
+                    dp_rank=rank,
+                    parallel_config=parallel_config,
+                    allow_ubatching=allow_ubatching,
+                    uniform_decode=query_len == 1,
+                )
+            )
+    return results
+
+
+@pytest.mark.parametrize(
+    ("batches", "expected_mode", "expected_tokens"),
+    [
+        pytest.param(
+            [(2, 1, 1), (3, 2, 1)], CUDAGraphMode.FULL, 4, id="full-fits-after-padding"
+        ),
+        pytest.param(
+            [(10, 5, 1), (4, 2, 1)], CUDAGraphMode.PIECEWISE, 16, id="full-too-small"
+        ),
+    ],
+)
+def test_dp_redispatch_agrees_on_a_graph_that_fits(
+    monkeypatch, batches, expected_mode, expected_tokens
+):
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=1,
+        capture_sizes=[16],
+        decode_sizes=[1, 4, 8],
+        max_num_seqs=16,
+    )
+    results = _dispatch_dp_pair(manager, batches)
+    desc = results[0][0]
+    assert desc == results[1][0]
+    assert (desc.cg_mode, desc.num_tokens) == (expected_mode, expected_tokens)
+    max_num_reqs = max(num_reqs for num_reqs, _, _ in batches)
+    assert desc.num_reqs is None or desc.num_reqs >= max_num_reqs
+    for _, sync in results:
+        assert sync is not None and not sync.eager
+        assert sync.num_tokens_across_dp.tolist() == [expected_tokens, expected_tokens]
+
+
+def test_dp_redispatch_without_a_shared_graph_keeps_local_eager_sizes(monkeypatch):
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        capture_sizes=[1],
+        decode_sizes=[1, 2],
+        max_num_seqs=2,
+        dynamic_spec_schedule=[(1, 1, 2), (2, 2, 0)],
+    )
+    # Both ranks have FULL graphs for their own query length, but no shared graph.
+    batches = [(1, 3, 3), (2, 2, 1)]
+    for (desc, sync), (num_reqs, num_tokens, _) in zip(
+        _dispatch_dp_pair(manager, batches), batches, strict=True
+    ):
+        assert desc == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, num_tokens, num_reqs
+        )
+        assert sync is not None and sync.eager
+        assert sync.num_tokens_across_dp.tolist() == [3, 2]
+
+
+def test_dp_eager_microbatches_keep_local_request_counts(monkeypatch):
+    manager = _make_spec_decode_manager(monkeypatch, decode_query_len=1)
+    parallel_config = ParallelConfig(enable_dbo=True, dbo_decode_token_threshold=2)
+    batches = [(2, 2, 1), (3, 3, 1)]
+    # Only whole-batch graphs are available, so both ranks microbatch eagerly.
+    results = _dispatch_dp_pair(manager, batches, parallel_config=parallel_config)
+    for (desc, sync), (num_reqs, _, _) in zip(results, batches, strict=True):
+        assert desc == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, 3, num_reqs, num_ubatches=2
+        )
+        assert sync is not None and sync.eager
+        assert sync.num_reqs == 3
+        assert sync.num_tokens_across_dp.tolist() == [3, 3]
 
 
 def test_uniform_decode_pads_up_to_full_graph(monkeypatch):
@@ -1290,3 +1411,629 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def test_decoder_replay_skips_duplicate_warmup_across_ubatches(monkeypatch):
+    """Under DBO, ubatch 1 shares the same replay layers and sizes as ubatch 0
+    and skips repeating eager warmup before capturing."""
+    from vllm.models.deepseek_v41.decoder_replay_layers import (
+        DecoderReplayLayers,
+        ReplayBatch,
+    )
+    from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
+        DecoderReplayCudaGraphManager,
+    )
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    @contextmanager
+    def fake_graph_capture(*args, **kwargs):
+        yield SimpleNamespace(stream=MagicMock())
+
+    monkeypatch.setattr(gpu_cudagraph_utils, "graph_capture", fake_graph_capture)
+    monkeypatch.setattr(gpu_cudagraph_utils, "is_global_first_rank", lambda: False)
+
+    compilation = CompilationConfig(
+        decoder_replay_cudagraph_capture_sizes=[4, 8],
+        use_breakable_cudagraph=True,
+    )
+    cfg = MagicMock(spec=VllmConfig)
+    cfg.compilation_config = compilation
+    cfg.scheduler_config = MagicMock(max_num_seqs=2, max_num_batched_tokens=64)
+    cfg.model_config.hf_config = MagicMock(hc_mult=2, hidden_size=8)
+    cfg.model_config.dtype = torch.float32
+    cfg.model_config.max_model_len = 64
+    cfg.kernel_config.moe_backend = "humming"
+    cfg.parallel_config = ParallelConfig()
+    cfg.speculative_config = None
+    cfg.num_speculative_tokens = 0
+    cfg.use_cumem_cudagraph_pool = False
+
+    calls: list[tuple[int, CUDAGraphMode, int]] = []
+    layers = DecoderReplayLayers(4, lambda *a: a, MagicMock(), set(), "swa")
+    m0 = DecoderReplayCudaGraphManager(cfg, torch.device("cpu"), layers, ubatch_idx=0)
+    m1 = DecoderReplayCudaGraphManager(cfg, torch.device("cpu"), layers, ubatch_idx=1)
+
+    for idx, mgr in enumerate((m0, m1)):
+
+        def make_runner(ubatch_idx: int):
+            def runner(*inputs):
+                from vllm.forward_context import get_forward_context
+
+                mode = get_forward_context().cudagraph_runtime_mode
+                calls.append((ubatch_idx, mode, inputs[0].shape[0]))
+                return inputs
+
+            return runner
+
+        mgr.breakable_cg_runner = make_runner(idx)  # type: ignore[assignment]
+
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeForwardContext:
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
+
+    def prepare(desc, ubatch_idx: int):
+        fc = _FakeForwardContext(cudagraph_runtime_mode=CUDAGraphMode.NONE)
+        layers.set_replay_batch(
+            ReplayBatch(torch.arange(desc.num_tokens), fc), ubatch_idx
+        )
+
+    m0.capture_replay_graphs(lambda d: prepare(d, 0))
+    m1.capture_replay_graphs(lambda d: prepare(d, 1))
+
+    m0_warmups = [c for c in calls if c[0] == 0 and c[1] == CUDAGraphMode.NONE]
+    m0_captures = [c for c in calls if c[0] == 0 and c[1] == CUDAGraphMode.PIECEWISE]
+    m1_warmups = [c for c in calls if c[0] == 1 and c[1] == CUDAGraphMode.NONE]
+    m1_captures = [c for c in calls if c[0] == 1 and c[1] == CUDAGraphMode.PIECEWISE]
+
+    assert len(m0_warmups) == 2
+    assert len(m0_captures) == 2
+    assert m1_warmups == []
+    assert len(m1_captures) == 2
+
+    # release_graphs clears warmed sizes so a subsequent recapture re-warms.
+    m1.release_graphs()
+    calls.clear()
+    m1.capture_replay_graphs(lambda d: prepare(d, 1))
+    assert len([c for c in calls if c[1] == CUDAGraphMode.NONE]) == 2
+
+
+def _make_warmup_test_manager(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    full_descs: list[BatchExecutionDescriptor] | None = None,
+    piecewise_descs: list[BatchExecutionDescriptor] | None = None,
+    cudagraph_num_of_warmups: int = 1,
+    manager_cls: type[gpu_cudagraph_utils.CudaGraphManager] = (
+        gpu_cudagraph_utils.CudaGraphManager
+    ),
+) -> gpu_cudagraph_utils.CudaGraphManager:
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+    vllm_config = _create_vllm_config()
+    vllm_config.compilation_config.cudagraph_num_of_warmups = cudagraph_num_of_warmups
+    mode = (
+        CUDAGraphMode.FULL_AND_PIECEWISE
+        if full_descs and piecewise_descs
+        else CUDAGraphMode.PIECEWISE
+        if piecewise_descs
+        else CUDAGraphMode.FULL
+    )
+    manager = manager_cls(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=mode,
+        decode_query_lens={1: 4},
+    )
+    manager._capture_descs = {}
+    if piecewise_descs is not None:
+        manager._capture_descs[CUDAGraphMode.PIECEWISE] = sorted(
+            piecewise_descs, key=lambda d: d.num_tokens, reverse=True
+        )
+    if full_descs is not None:
+        manager._capture_descs[CUDAGraphMode.FULL] = sorted(
+            full_descs, key=lambda d: d.num_tokens, reverse=True
+        )
+    return manager
+
+
+def _capture_and_record(
+    manager: gpu_cudagraph_utils.CudaGraphManager,
+) -> tuple[
+    list[BatchExecutionDescriptor],
+    list[BatchExecutionDescriptor],
+    dict[BatchExecutionDescriptor, int],
+]:
+    warmed: list[BatchExecutionDescriptor] = []
+    captured: list[BatchExecutionDescriptor] = []
+    prepare_counts: dict[BatchExecutionDescriptor, int] = defaultdict(int)
+
+    def create_forward_fn(desc: BatchExecutionDescriptor):
+        prepare_counts[desc] += 1
+
+        def forward_fn(cg_mode: CUDAGraphMode) -> None:
+            if cg_mode == CUDAGraphMode.NONE:
+                warmed.append(desc)
+            else:
+                captured.append(desc)
+
+        return forward_fn
+
+    @contextmanager
+    def fake_graph_capture(*args, **kwargs):
+        yield SimpleNamespace(stream=MagicMock())
+
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(gpu_cudagraph_utils, "current_stream", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "is_global_first_rank", return_value=False),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
+        patch.object(
+            gpu_cudagraph_utils.torch.cuda, "graph", return_value=nullcontext()
+        ),
+    ):
+        gpu_cudagraph_utils.CudaGraphManager.capture(manager, create_forward_fn)
+
+    return warmed, captured, prepare_counts
+
+
+def test_full_warmup_deduplicates_regimes_and_warms_boundaries(monkeypatch):
+    """FULL capture warms largest num_tokens per group, all num_tokens <= 16,
+    and one representative per (align_class, breakpoint_interval) for
+    num_tokens > 16."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    req_sizes = [
+        1,
+        2,
+        3,
+        4,
+        6,
+        7,
+        8,
+        10,
+        11,
+        12,
+        14,
+        15,
+        16,
+        18,
+        19,
+        20,
+        22,
+        23,
+        24,
+        26,
+        27,
+        28,
+        30,
+        31,
+        32,
+        34,
+        35,
+        36,
+        38,
+        39,
+        40,
+        42,
+        43,
+        46,
+        48,
+        51,
+        54,
+        56,
+        59,
+        62,
+        64,
+    ]
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=n * q,
+            num_reqs=n,
+            uniform_token_count=q,
+        )
+        for q in (1, 2, 3, 4, 5, 6)
+        for n in req_sizes
+    ]
+    manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
+    warmed, captured, prepare_counts = _capture_and_record(manager)
+
+    assert len(captured) == len(descs) == 246
+    assert len(warmed) == 119
+    warmed_set = set(warmed)
+
+    # Largest num_tokens per uniform_token_count always warms.
+    for q in (1, 2, 3, 4, 5, 6):
+        largest = max(
+            (d for d in descs if d.uniform_token_count == q),
+            key=lambda d: d.num_tokens,
+        )
+        assert largest in warmed_set
+
+    # Every num_tokens <= 16 warms.
+    for desc in descs:
+        if desc.num_tokens <= 16:
+            assert desc in warmed_set
+
+    # For num_tokens > 16, each (uniform_token_count, align_class, interval_id)
+    # warms exactly once on its largest num_tokens descriptor.
+    by_regime: dict[tuple[int | None, int, int], list[BatchExecutionDescriptor]] = (
+        defaultdict(list)
+    )
+    breakpoints = manager._warmup_breakpoints
+    for desc in descs:
+        if desc.num_tokens > 16:
+            align_class = min(16, desc.num_tokens & -desc.num_tokens)
+            by_regime[
+                (
+                    desc.uniform_token_count,
+                    align_class,
+                    interval_index(desc.num_tokens, breakpoints),
+                )
+            ].append(desc)
+
+    for group in by_regime.values():
+        group_warmed = [d for d in group if d in warmed_set]
+        expected_largest = max(group, key=lambda d: d.num_tokens)
+        assert group_warmed == [expected_largest]
+
+    # Skipped descriptors prepare inputs only once (for capture).
+    for desc in descs:
+        assert prepare_counts[desc] == (2 if desc in warmed_set else 1)
+
+
+def test_full_warmup_separates_structural_dimensions(monkeypatch):
+    """Distinct (uniform_token_count, max_query_len, num_ubatches, num_active_loras)
+    groups each warm independently, while duplicates within a group skip warmup."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    # 64 and 48 share (align_class=16, interval=(32..64]); 64 warms, 48 skips per group.
+    groups = [
+        dict(
+            uniform_token_count=2,
+            max_query_len=None,
+            num_ubatches=1,
+            num_active_loras=0,
+        ),
+        dict(
+            uniform_token_count=None,
+            max_query_len=2,
+            num_ubatches=1,
+            num_active_loras=0,
+        ),
+        dict(
+            uniform_token_count=None,
+            max_query_len=None,
+            num_ubatches=1,
+            num_active_loras=0,
+        ),
+        dict(
+            uniform_token_count=2,
+            max_query_len=None,
+            num_ubatches=2,
+            num_active_loras=0,
+        ),
+        dict(
+            uniform_token_count=2,
+            max_query_len=None,
+            num_ubatches=1,
+            num_active_loras=1,
+        ),
+    ]
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=num_tokens,
+            num_reqs=num_tokens // 2,
+            **group,
+        )
+        for group in groups
+        for num_tokens in (64, 48)
+    ]
+    manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
+    manager.ubatch_runner = MagicMock(capture_stream=MagicMock())
+
+    warmed, captured, _ = _capture_and_record(manager)
+
+    assert len(captured) == len(descs) == 10
+    assert len(warmed) == len(groups) == 5
+    assert all(d.num_tokens == 64 for d in warmed)
+
+
+def test_full_warmup_release_graphs_resets_regimes(monkeypatch):
+    """release_graphs() clears warmed regimes so recapture re-warms each regime."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
+        )
+        for t in (64, 48)
+    ]
+    manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
+
+    warmed_first, _, _ = _capture_and_record(manager)
+    assert [d.num_tokens for d in warmed_first] == [64]
+
+    manager.release_graphs()
+    assert manager._warmed_full_regimes == set()
+
+    warmed_second, captured_second, _ = _capture_and_record(manager)
+    assert [d.num_tokens for d in warmed_second] == [64]
+    assert [d.num_tokens for d in captured_second] == [64, 48]
+
+
+def test_full_warmup_all_env_var_restores_warm_all(monkeypatch):
+    """VLLM_CUDAGRAPH_WARMUP_ALL=1 forces eager warmup on every FULL descriptor
+    and is excluded from compile_factors()."""
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ALL", "1")
+    assert "VLLM_CUDAGRAPH_WARMUP_ALL" not in envs.compile_factors()
+
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
+        )
+        for t in (64, 48)
+    ]
+    manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
+    warmed, captured, _ = _capture_and_record(manager)
+
+    assert [d.num_tokens for d in warmed] == [64, 48]
+    assert [d.num_tokens for d in captured] == [64, 48]
+
+
+def test_full_warmup_zero_warmups_and_piecewise_preserved(monkeypatch):
+    """cudagraph_num_of_warmups=0 skips FULL eager warmup while PIECEWISE always
+    warms every descriptor regardless of cudagraph_num_of_warmups or dedup."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    pw_descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=t, num_reqs=None
+        )
+        for t in (64, 48)
+    ]
+    full_descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
+        )
+        for t in (64, 48, 8)
+    ]
+
+    manager_zero = _make_warmup_test_manager(
+        monkeypatch,
+        full_descs=full_descs,
+        piecewise_descs=pw_descs,
+        cudagraph_num_of_warmups=0,
+    )
+    warmed_zero, captured_zero, _ = _capture_and_record(manager_zero)
+    assert [d for d in warmed_zero if d.cg_mode == CUDAGraphMode.FULL] == []
+    assert [
+        d.num_tokens for d in warmed_zero if d.cg_mode == CUDAGraphMode.PIECEWISE
+    ] == [64, 48]
+    assert len(captured_zero) == len(pw_descs) + len(full_descs)
+
+    manager_one = _make_warmup_test_manager(
+        monkeypatch,
+        piecewise_descs=pw_descs,
+        cudagraph_num_of_warmups=1,
+    )
+    warmed_pw, captured_pw, _ = _capture_and_record(manager_one)
+    assert [d.num_tokens for d in warmed_pw] == [64, 48]
+    assert [d.num_tokens for d in captured_pw] == [64, 48]
+
+
+def test_speculator_full_warmup_separates_speculative_depths(monkeypatch):
+    """SpeculatorCudaGraphManager warms each speculative depth independently."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    descs: list[BatchExecutionDescriptor] = [
+        SpeculatorBatchDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=t,
+            num_reqs=t,
+            uniform_token_count=1,
+            num_speculative_tokens=k,
+        )
+        for t in (64, 48)
+        for k in (4, 2)
+    ]
+    manager = _make_warmup_test_manager(
+        monkeypatch,
+        full_descs=descs,
+        manager_cls=SpeculatorCudaGraphManager,
+    )
+    warmed, captured, _ = _capture_and_record(manager)
+
+    assert len(captured) == 4
+    assert [
+        (d.num_tokens, d.num_speculative_tokens)
+        for d in warmed
+        if isinstance(d, SpeculatorBatchDescriptor)
+    ] == [(64, 4), (64, 2)]
+
+
+def test_full_warmup_runs_deduplicated_pre_capture_planners_on_skip(monkeypatch):
+    """Skipped FULL descriptors run deduplicated CudagraphPreCapturePlanners
+    outside CUDA graph capture, while warmed descriptors do not re-invoke them."""
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ALL", raising=False)
+    calls: list[tuple[str, int, str]] = []
+
+    class FakePlanner(torch.nn.Module):
+        def __init__(self, key: str, tag: str) -> None:
+            super().__init__()
+            self._key = key
+            self._tag = tag
+
+        def cudagraph_pre_capture_key(self) -> str:
+            return self._key
+
+        def prepare_for_cudagraph_capture(
+            self, num_tokens: int, attn_metadata: dict[str, object] | None
+        ) -> None:
+            marker = attn_metadata["marker"] if attn_metadata is not None else "missing"
+            calls.append((self._tag, num_tokens, marker))
+
+    model = torch.nn.Sequential(
+        FakePlanner("swa", "swa-0"),
+        FakePlanner("swa", "swa-1"),  # duplicate key: must be deduplicated
+        FakePlanner("compressed", "comp-0"),
+    )
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=t, num_reqs=t, uniform_token_count=1
+        )
+        for t in (64, 48, 32)
+    ]
+    manager = _make_warmup_test_manager(monkeypatch, full_descs=descs)
+    manager.configure_warmup_breakpoints(model=model)
+
+    events: list[tuple[str, int]] = []
+
+    def create_forward_fn(desc: BatchExecutionDescriptor):
+        manager._set_capture_attn_metadatas(
+            [(desc.num_tokens, {"marker": f"tok-{desc.num_tokens}"})]
+        )
+
+        def forward_fn(cg_mode: CUDAGraphMode) -> None:
+            events.append((cg_mode.name, desc.num_tokens))
+
+        return forward_fn
+
+    @contextmanager
+    def fake_graph_capture(*args, **kwargs):
+        yield SimpleNamespace(stream=MagicMock())
+
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(gpu_cudagraph_utils, "current_stream", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", return_value=MagicMock()),
+        patch.object(gpu_cudagraph_utils, "is_global_first_rank", return_value=False),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
+        patch.object(
+            gpu_cudagraph_utils.torch.cuda, "graph", return_value=nullcontext()
+        ),
+    ):
+        gpu_cudagraph_utils.CudaGraphManager.capture(manager, create_forward_fn)
+
+    # 64 and 32 are warmed (interval (32, 64] vs [1..32]); 48 skips warmup and
+    # triggers each unique planner once outside capture.
+    assert events == [
+        ("NONE", 64),
+        ("FULL", 64),
+        ("FULL", 48),
+        ("NONE", 32),
+        ("FULL", 32),
+    ]
+    assert calls == [
+        ("swa-0", 48, "tok-48"),
+        ("comp-0", 48, "tok-48"),
+    ]
+    assert manager._pending_pre_capture_metadatas == ()
+
+
+def test_collect_pre_capture_planners_includes_tp_communicator(monkeypatch):
+    """TP device_communicator sub-communicators implementing
+    CudagraphPreCapturePlanner are automatically collected."""
+    from vllm.v1.worker.gpu.cudagraph_regimes import collect_pre_capture_planners
+
+    prepared: list[int] = []
+
+    class FakePcieArComm:
+        def cudagraph_pre_capture_key(self):
+            return (type(self), id(self))
+
+        def prepare_for_cudagraph_capture(self, num_tokens: int, attn_metadata) -> None:
+            prepared.append(num_tokens)
+
+    ar_comm = FakePcieArComm()
+    fake_tp_group = SimpleNamespace(
+        device_communicator=SimpleNamespace(
+            fi_pcie_ipc_ar_comm=ar_comm,
+            fi_pcie_ipc_ag_comm=None,
+        )
+    )
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: fake_tp_group)
+
+    planners = collect_pre_capture_planners(None, None)
+    assert planners == (ar_comm,)
+    planners[0].prepare_for_cudagraph_capture(85, None)
+    assert prepared == [85]
+
+
+def test_collect_pre_capture_planners_scopes_to_model_modules(monkeypatch):
+    """When `model` is passed, unrelated layers in `static_forward_context`
+    (such as a `prefill_context_kv_only` draft model whose weights were freed)
+    must not be collected into target-model pre-capture planners."""
+    from vllm.v1.worker.gpu.cudagraph_regimes import collect_pre_capture_planners
+
+    class FakePlanner(torch.nn.Module):
+        def __init__(self, key: str) -> None:
+            super().__init__()
+            self._key = key
+
+        def cudagraph_pre_capture_key(self) -> str:
+            return self._key
+
+        def prepare_for_cudagraph_capture(self, num_tokens: int, attn_metadata) -> None:
+            pass
+
+    target_planner = FakePlanner("target")
+    draft_planner = FakePlanner("draft-freed")
+    target_model = torch.nn.Sequential(target_planner)
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "target.0": target_planner,
+                "draft.0": draft_planner,
+            }
+        )
+    )
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: False)
+
+    assert collect_pre_capture_planners(target_model, vllm_config) == (target_planner,)
+    assert collect_pre_capture_planners(None, vllm_config) == (
+        target_planner,
+        draft_planner,
+    )
+
+
+def test_dbo_helpers_ignore_other_threads_contexts(monkeypatch):
+    """DBO thread-context helpers return defaults on non-DBO threads even while
+    peer DBO worker threads have active contexts registered."""
+    from vllm.v1.worker import ubatching
+
+    fake_ctx = SimpleNamespace(id=0, token_offset=16, num_yields=3)
+    monkeypatch.setattr(ubatching, "_CURRENT_CONTEXTS", [fake_ctx])
+    monkeypatch.setattr(ubatching, "_THREAD_ID_TO_CONTEXT", {-999: 0})
+    monkeypatch.setattr(ubatching, "_SCHEDULE", "default")
+
+    assert not ubatching.dbo_enabled()
+    assert ubatching.dbo_current_ubatch_id() == 0
+    assert ubatching.dbo_current_ubatch_token_offset() == 0
+    assert ubatching.dbo_yield_count() == 0
+    buf = torch.arange(10)
+    assert torch.equal(ubatching.dbo_token_rows(buf), buf)

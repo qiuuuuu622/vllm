@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -35,14 +36,18 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    cudagraph_capture_warmup,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import current_stream
+from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -50,6 +55,13 @@ from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_regimes import (
+    CudagraphPreCapturePlanner,
+    collect_dispatch_breakpoints,
+    collect_pre_capture_planners,
+    full_warmup_regime_key,
+    normalize_breakpoints,
+)
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -62,6 +74,7 @@ from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
+    from vllm.v1.worker.gpu.pp_utils import PPHandler
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 logger = init_logger(__name__)
@@ -198,6 +211,16 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self._warmed_full_regimes: set[tuple[Any, ...]] = set()
+        self._warmup_breakpoints: tuple[int, ...] = collect_dispatch_breakpoints(
+            None, vllm_config
+        )
+        self._pre_capture_planners: tuple[CudagraphPreCapturePlanner, ...] = (
+            collect_pre_capture_planners(None, vllm_config)
+        )
+        self._pending_pre_capture_metadatas: Sequence[
+            tuple[int, Mapping[str, Any] | None]
+        ] = ()
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -438,6 +461,12 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        self._warmed_full_regimes.clear()
+        self._warmup_breakpoints = collect_dispatch_breakpoints(None, self.vllm_config)
+        self._pre_capture_planners = collect_pre_capture_planners(
+            None, self.vllm_config
+        )
+        self._pending_pre_capture_metadatas = ()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -445,9 +474,64 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
-    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+    def configure_warmup_breakpoints(
+        self,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
+    ) -> None:
+        """Resolve and store Common Refinement dispatch breakpoints and
+        deduplicated per-shape pre-capture planners."""
+        self._warmup_breakpoints = (
+            normalize_breakpoints(breakpoints)
+            if breakpoints is not None
+            else collect_dispatch_breakpoints(model, self.vllm_config)
+        )
+        self._pre_capture_planners = collect_pre_capture_planners(
+            model, self.vllm_config
+        )
+
+    def _set_capture_attn_metadatas(
+        self,
+        attn_metadatas: Sequence[tuple[int, Mapping[str, Any] | None]],
+    ) -> None:
+        self._pending_pre_capture_metadatas = attn_metadatas
+
+    def _prepare_for_skipped_warmup(self) -> None:
+        metadatas = self._pending_pre_capture_metadatas
+        self._pending_pre_capture_metadatas = ()
+        if not self._pre_capture_planners or not metadatas:
+            return
+        for num_tokens, attn_metadata in metadatas:
+            for planner in self._pre_capture_planners:
+                planner.prepare_for_cudagraph_capture(num_tokens, attn_metadata)
+
+    def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
+        """Equivalence-class key for FULL capture eager warmup deduplication."""
+        return full_warmup_regime_key(desc, self._warmup_breakpoints)
+
+    def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
+        """Whether to run an eager warmup pass before capturing `desc`."""
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return True
+        if envs.VLLM_CUDAGRAPH_WARMUP_ALL:
+            return True
+        if self.vllm_config.compilation_config.cudagraph_num_of_warmups <= 0:
+            return False
+        return self._warmup_regime_key(desc) not in self._warmed_full_regimes
+
+    def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
+        """Hook called after an eager warmup pass for `desc` succeeds."""
+        if desc.cg_mode == CUDAGraphMode.FULL:
+            self._warmed_full_regimes.add(self._warmup_regime_key(desc))
+
+    def _warmup_for_capture(
+        self,
+        forward_fn: Callable[[CUDAGraphMode], None],
+        cg_mode: CUDAGraphMode = CUDAGraphMode.FULL,
+    ) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
-        forward_fn(CUDAGraphMode.NONE)
+        with cudagraph_capture_warmup(cg_mode):
+            forward_fn(CUDAGraphMode.NONE)
 
     def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
         """Capture on the stream used by the microbatch threads."""
@@ -462,6 +546,8 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -472,10 +558,22 @@ class CudaGraphManager:
                 metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            model: Optional model whose modules/layers provide kernel dispatch
+                breakpoints for FULL warmup equivalence-class partitioning.
+            breakpoints: Optional explicit positive token-count breakpoints
+                overriding automatic breakpoint collection.
 
         """
+        if model is not None or breakpoints is not None:
+            self.configure_warmup_breakpoints(model=model, breakpoints=breakpoints)
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
+            streams_to_prepare: list[torch.cuda.Stream] = [context.stream]
+            if (aux := aux_stream()) is not None:
+                streams_to_prepare.append(aux)
+            current_platform.prepare_cudagraph_streams(
+                self.device, tuple(streams_to_prepare)
+            )
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
@@ -498,9 +596,22 @@ class CudaGraphManager:
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc)
-                    self._warmup_for_capture(forward_fn)
+                    if self._should_warmup_for_capture(desc):
+                        # Prepare inputs and get forward function
+                        forward_fn = create_forward_fn(desc)
+                        self._pending_pre_capture_metadatas = ()
+                        self._warmup_for_capture(forward_fn, desc.cg_mode)
+                        self._on_warmup_for_capture_complete(desc)
+                        if (
+                            desc.cg_mode != CUDAGraphMode.PIECEWISE
+                            or self.use_breakable_cg
+                        ):
+                            # Capture with fresh attention state.
+                            forward_fn = create_forward_fn(desc)
+                            self._pending_pre_capture_metadatas = ()
+                    else:
+                        forward_fn = create_forward_fn(desc)
+                        self._prepare_for_skipped_warmup()
 
                     # Capture
                     logger.debug(
@@ -508,45 +619,35 @@ class CudaGraphManager:
                         desc.cg_mode.name,
                         desc,
                     )
-                    if (
-                        desc.cg_mode == CUDAGraphMode.PIECEWISE
-                        and not self.use_breakable_cg
-                    ):
+                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                         forward_fn(CUDAGraphMode.PIECEWISE)
-                    else:
-                        # Capture with fresh attention state.
-                        forward_fn = create_forward_fn(desc)
-                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                            forward_fn(CUDAGraphMode.PIECEWISE)
-                            continue
-                        assert desc not in self.graphs, (
-                            f"Graph already captured for {desc}"
-                        )
-                        graph = torch.cuda.CUDAGraph()
-                        # Sync offloader's copy stream before capture.
-                        # Ensure any pre-capture prefetches from offloader are complete.
-                        get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.FULL)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
-                        self.graphs[desc] = graph
-                        compilation_counter.num_cudagraph_captured += 1
+                        continue
+                    assert desc not in self.graphs, f"Graph already captured for {desc}"
+                    graph = torch.cuda.CUDAGraph()
+                    # Sync offloader's copy stream before capture.
+                    # Ensure any pre-capture prefetches from offloader are complete.
+                    get_offloader().sync_prev_onload()
+                    if self._capture_mem_samples is not None:
+                        torch.accelerator.synchronize()
+                        free_before = torch.accelerator.get_memory_info()[0]
+                    with (
+                        capture_pool(self.pool, self.vllm_config) as pool,
+                        torch.cuda.graph(
+                            graph, pool, stream=self._capture_stream(desc)
+                        ),
+                    ):
+                        forward_fn(CUDAGraphMode.FULL)
+                        # Join offloader's copy stream after forward to avoid
+                        # unjoined stream error. The last layer's start_prefetch
+                        # forks copy_stream, but wait_prefetch only happens in
+                        # the next forward pass.
+                        get_offloader().join_after_forward()
+                    if self._capture_mem_samples is not None:
+                        torch.accelerator.synchronize()
+                        free_after = torch.accelerator.get_memory_info()[0]
+                        self._capture_mem_samples.append(free_before - free_after)
+                    self.graphs[desc] = graph
+                    compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
 
@@ -680,6 +781,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+        # Rows of each non-last-stage output per captured graph; a
+        # sequence-sharded tensor has fewer rows than tokens.
+        self.intermediate_tensor_rows: dict[
+            BatchExecutionDescriptor, dict[str, int]
+        ] = {}
         # Logits rows of the FULL uniform-decode graphs that compute them.
         self.logits: torch.Tensor | None = None
         self.logits_descs: set[BatchExecutionDescriptor] = set()
@@ -697,8 +803,8 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        pp_handler: "PPHandler | None" = None,
         capture_logits: bool = False,
-        capture_local_logits: bool = False,
     ) -> None:
         """Capture CUDA graphs for model forward pass.
 
@@ -735,8 +841,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
-        def store_capture_output(num_tokens: int, model_output: Any) -> None:
+        def store_capture_output(
+            desc: BatchExecutionDescriptor, model_output: Any
+        ) -> None:
             """Copy outputs to persistent buffers, allocating on first use."""
+            num_tokens = desc.num_tokens
             if self.is_last_pp_rank:
                 # Last PP rank (common case). Under PP it may take no aux
                 # hidden states itself and return a bare tensor.
@@ -761,6 +870,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)
                 intermediate_tensors = model_output
+                rows = {k: v.shape[0] for k, v in intermediate_tensors.tensors.items()}
+                self.intermediate_tensor_rows[desc] = rows
                 if self.intermediate_tensors is None:
                     self.intermediate_tensors = IntermediateTensors(
                         {
@@ -769,7 +880,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                         }
                     )
                 for k, v in intermediate_tensors.tensors.items():
-                    self.intermediate_tensors[k][:num_tokens] = v
+                    self.intermediate_tensors[k][: rows[k]] = v
 
         decode_tokens = [
             d.num_tokens
@@ -790,11 +901,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             ):
                 return
             assert self.hidden_states is not None
-            compute_fn = (
-                model.compute_logits_local
-                if capture_local_logits
-                else model_state.compute_sample_logits
-            )
+            compute_fn = model_state.compute_sample_logits
             if self.logits is None:
                 if torch.cuda.is_current_stream_capturing():
                     return
@@ -843,8 +950,12 @@ class ModelCudaGraphManager(CudaGraphManager):
                 if not requires_raw_input_tokens(model):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
-                assert intermediate_tensors is not None
-                model_inputs["intermediate_tensors"] = intermediate_tensors[:num_tokens]
+                assert intermediate_tensors is not None and pp_handler is not None
+                model_inputs["intermediate_tensors"] = (
+                    pp_handler.intermediate_tensor_inputs(
+                        intermediate_tensors, num_tokens
+                    )
+                )
 
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.
@@ -864,6 +975,19 @@ class ModelCudaGraphManager(CudaGraphManager):
                     desc,
                     for_capture=True,
                 )
+                self._set_capture_attn_metadatas(
+                    [
+                        (
+                            ctx.batch_descriptor.num_tokens
+                            if ctx.batch_descriptor is not None
+                            else num_tokens // desc.num_ubatches,
+                            ctx.attn_metadata
+                            if isinstance(ctx.attn_metadata, Mapping)
+                            else None,
+                        )
+                        for ctx in ubatch_state.forward_contexts
+                    ]
+                )
                 # Capture with dummy rows marked as padding.
                 input_buffers.is_padding.fill_(True)
                 finish = self.ubatch_runner.begin_capturable_run(
@@ -876,7 +1000,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     )
                     for context in ubatch_state.forward_contexts:
                         context.cudagraph_runtime_mode = cg_mode
-                    store_capture_output(num_tokens, finish())
+                    store_capture_output(desc, finish())
 
                 return ubatch_forward_fn
 
@@ -892,6 +1016,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
             )
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             # Capture with dummy rows marked as padding.
             input_buffers.is_padding.fill_(True)
@@ -928,11 +1053,12 @@ class ModelCudaGraphManager(CudaGraphManager):
                     # model outputs. No need to keep track of the hidden states.
                     return None
 
-                store_capture_output(num_tokens, model_output)
+                store_capture_output(desc, model_output)
                 store_capture_logits(desc)
 
             return forward_fn
 
+        self.configure_warmup_breakpoints(model=model)
         super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
@@ -942,7 +1068,10 @@ class ModelCudaGraphManager(CudaGraphManager):
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
-            return self.intermediate_tensors[: desc.num_tokens]
+            rows = self.intermediate_tensor_rows[desc]
+            return IntermediateTensors(
+                {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
+            )
 
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]
@@ -975,7 +1104,7 @@ def set_dcp_capture_context(
         block_tables.cp_size * block_tables.cp_interleave,
         # Replays read the real block tables, so the context can sit in the
         # null block: the one an extensible KV cache keeps mapped for capture.
-        1,
+        [1] * len(input_block_tables),
         model_state.max_model_len,
         input_block_tables=input_block_tables,
     )
@@ -1257,6 +1386,8 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         del runner.kv_cache_config
     # Dropping the manager releases the profiling graphs and throwaway pool.
     runner.cudagraph_manager = None
+    if hasattr(runner.model_state, "release_inner_cudagraphs"):
+        runner.model_state.release_inner_cudagraphs()
     # Release encoder graphs captured during profiling; the real
     # capture_model() re-captures them.
     if runner.model_state.supports_mm_inputs:

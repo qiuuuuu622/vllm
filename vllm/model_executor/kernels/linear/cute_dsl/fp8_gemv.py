@@ -64,8 +64,9 @@ device's launches share one set, so they must be ordered on one stream at a
 time; a caller whose launches can overlap on several streams gives each
 weight its own counters.
 
-`default_config` picks the split for a shape and device (its docstring
-gives the model); `fp8_gemv` takes an explicit one too.
+`default_config` (`_fp8_gemv_layout.py`) picks the split for a shape and
+device with the shared cost model (`cost_model.py`); `fp8_gemv` takes an
+explicit one too.
 
 Inverse RoPE. With `InverseRope`, `x` is heads of `head_dim` columns whose
 last `rope_dim` hold GPT-J pairs rotated by the row's position, as attention
@@ -106,14 +107,20 @@ from vllm.cute_utils.codecs import (
 from vllm.cute_utils.cvt import bf16x2_to_fp32x2, fp32x2_to_bf16x2
 from vllm.utils.torch_utils import current_stream
 
-TILE_ROWS = 16  # weight rows of one MMA tile (its M)
-GROUP = 32  # columns of a scale block and of a packed weight block
-SCALE_BLOCK = 128  # rows and columns of an FP32 scale block
-BLOCK_GROUPS = SCALE_BLOCK // GROUP
-BLOCK_BYTES = TILE_ROWS * GROUP
+from ._fp8_gemv_layout import (
+    BLOCK_BYTES,
+    BLOCK_GROUPS,
+    GROUP,
+    MAX_ROWS,
+    SCALE_BLOCK,
+    TILE_ROWS,
+    X_TILE,
+    GemvConfig,
+    GemvLayout,
+    default_config,
+)
+
 LANE_BYTES = BLOCK_BYTES // 32
-X_TILE = 8  # rows of x per MMA tile (its N)
-MAX_ROWS = 48
 # The largest UE8M0 byte whose combined factor 2^(s - 7) is a BF16.
 MAX_SCALE_CODE = 134
 # Ticket counters per device: one per row block of a launch.
@@ -430,20 +437,6 @@ def decode_pairs(word: Uint32, scale: Uint32) -> tuple:
 
 
 @dataclass(frozen=True)
-class GemvConfig:
-    """How a launch splits the work: `warps_n` x `warps_k` warps per CTA,
-    each with `groups` 32-column groups of one 16-row tile."""
-
-    warps_n: int
-    warps_k: int
-    groups: int
-
-    def splits(self, k: int) -> int:
-        """CTAs that share a row block's columns."""
-        return k // GROUP // (self.warps_k * self.groups)
-
-
-@dataclass(frozen=True)
 class InverseRope:
     """GPT-J inverse RoPE on `x`: the last `rope_dim` columns of every
     `head_dim` are pairs rotated back by the row's position, with
@@ -475,7 +468,7 @@ def gated_words(gate: list, up: list, act: tuple) -> tuple:
     return fp32x2_to_bf16x2(out[0], out[1]), fp32x2_to_bf16x2(out[2], out[3])
 
 
-class Fp8Gemv:
+class Fp8Gemv(GemvLayout):
     """`y = x . dequant(W)^T` for one weight shape and `x_tiles` x 8 rows
     of `x`; see the module docstring."""
 
@@ -490,51 +483,10 @@ class Fp8Gemv:
         rope: InverseRope | None = None,
         gated: bool = False,
     ):
-        assert n % TILE_ROWS == 0 and k % GROUP == 0
+        super().__init__(n, k, x_tiles, config, block_scales)
         # Programmatic dependent launch: let the next kernel launch at once and
         # load the weights and scales before waiting for the previous kernel.
         self.pdl = pdl
-        assert 1 <= x_tiles <= MAX_ROWS // X_TILE
-        # FP32 scales of 128 x 128 blocks instead of UE8M0 factors of 32 x 32.
-        self.block_scales = block_scales
-        assert not block_scales or (
-            n % SCALE_BLOCK == 0 and config.groups % BLOCK_GROUPS == 0
-        )
-        self.n = n
-        self.k = k
-        self.x_tiles = x_tiles
-        self.warps_n = config.warps_n
-        self.warps_k = config.warps_k
-        self.groups = config.groups
-        assert (n // TILE_ROWS) % self.warps_n == 0
-        self.cta_groups = self.warps_k * self.groups
-        assert (k // GROUP) % self.cta_groups == 0
-        self.splits = config.splits(k)
-        self.row_blocks = n // TILE_ROWS // self.warps_n
-        self.threads = 32 * self.warps_n * self.warps_k
-        self.cta_rows = TILE_ROWS * self.warps_n
-        self.cta_cols = GROUP * self.cta_groups
-        self.x_rows = X_TILE * x_tiles
-        # Shared x tile row stride in words: consecutive rows 64 bytes apart
-        # modulo 128, so a quarter warp's eight 16-byte reads (two rows) hit
-        # distinct banks.
-        words = self.cta_cols // 2
-        self.row_words = words if words % 32 == 16 else words + 16
-        self.x_words = self.x_rows * self.row_words
-        # Each warp's weight blocks follow the x tile.
-        self.w_words = self.threads // 32 * self.groups * (BLOCK_BYTES // 4)
-        # Scale rows the CTA's tiles touch (a first tile can start mid-row),
-        # and scale columns per CTA.
-        scale_rows = SCALE_BLOCK if block_scales else GROUP
-        self.scale_rows = self.cta_rows // scale_rows + 1
-        self.scale_cols = self.cta_groups // (BLOCK_GROUPS if block_scales else 1)
-        # Partial sums [warps_k][x row][weight row], padded against conflicts;
-        # they reuse the x tile and weight space after the products.
-        self.red_stride = self.cta_rows + 4
-        self.buf_words = max(
-            self.x_words + self.w_words,
-            self.warps_k * self.x_rows * self.red_stride,
-        )
         self.rope = rope
         if rope is not None:
             # A CTA's columns hold whole heads or lie inside one head.
@@ -549,10 +501,6 @@ class Fp8Gemv:
         # GatedSilu: a CTA owns whole gate/up pairs of 32-row blocks.
         self.gated = gated
         assert not gated or (not block_scales and self.cta_rows % (2 * GROUP) == 0)
-
-    def smem_bytes(self) -> int:
-        """Shared memory of one CTA (alignment padding included)."""
-        return (self.buf_words + self.scale_rows * self.scale_cols) * 4 + 64
 
     @cute.jit
     def __call__(
@@ -638,7 +586,7 @@ class Fp8Gemv:
         tile = block * self.warps_n + wn
         first = split * self.cta_groups + wk * groups
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         x_base = Int32(storage.buf.data_ptr().toint())
         scale_base = Int32(storage.scale.data_ptr().toint())
@@ -1019,82 +967,6 @@ def pair_rows(
 
 
 @cache
-def _device_limits(device_index: int) -> tuple[int, int]:
-    """(SM count, opt-in shared memory per CTA in bytes) of a device."""
-    props = torch.cuda.get_device_properties(device_index)
-    # The property exists at runtime; torch's type stub does not list it.
-    smem = props.shared_memory_per_block_optin  # type: ignore[attr-defined]
-    return props.multi_processor_count, smem
-
-
-# default_config's cost model, in bytes read by the busiest SM: an x byte
-# counts as X_COST weight bytes, a column split costs SPLIT_COST plus the
-# partial sums its last CTA reads back, and each block a warp handles in
-# sequence BLOCK_COST (its decode and MMAs do not overlap one another).
-X_COST = 1.0
-SPLIT_COST = 32 << 10
-BLOCK_COST = 2 << 10
-# Column splits whose last CTA reads more partial-sum bytes are not tried.
-MAX_SPLIT_READ = 96 << 10
-
-
-@cache
-def default_config(
-    n: int,
-    k: int,
-    rows: int,
-    device: torch.device,
-    block_scales: bool = False,
-    gated: bool = False,
-) -> GemvConfig:
-    """The work split of a shape (module docstring).
-
-    Candidates: CTAs of 1 to 16 warps (a power of two) that fit the
-    device's shared memory, at most 16 blocks per warp (whole 128-column
-    scale blocks with `block_scales`), between half and
-    four times as many CTAs as SMs (when any split allows it), and column
-    splits whose last CTA reads at most `MAX_SPLIT_READ`. It takes the
-    one whose busiest SM has the least modeled cost (the constants above,
-    fitted to sweeps of the DeepSeek-V4.1 shapes). `gated` CTAs own whole
-    64-row gate/up pairs.
-    """
-    sms, smem_limit = _device_limits(device.index)
-    x_tiles = (rows + X_TILE - 1) // X_TILE
-    tiles = n // TILE_ROWS
-    k_groups = k // GROUP
-    candidates: list[tuple[bool, float, GemvConfig]] = []
-    for warps_n in (1, 2, 4, 8, 16):
-        for warps_k in (1, 2, 4, 8, 16):
-            if tiles % warps_n or warps_n * warps_k > 16 or (gated and warps_n % 4):
-                continue
-            for groups in range(1, 17):
-                if k_groups % (warps_k * groups) or (
-                    block_scales and groups % BLOCK_GROUPS
-                ):
-                    continue
-                config = GemvConfig(warps_n, warps_k, groups)
-                kernel = Fp8Gemv(n, k, x_tiles, config, block_scales)
-                split_read = kernel.splits * kernel.cta_rows * kernel.x_rows * 4
-                if kernel.smem_bytes() > smem_limit or (
-                    kernel.splits > 1 and split_read > MAX_SPLIT_READ
-                ):
-                    continue
-                ctas = kernel.row_blocks * kernel.splits
-                busiest = -(-ctas // sms)
-                cost = busiest * (
-                    kernel.cta_rows * kernel.cta_cols
-                    + X_COST * 2 * rows * kernel.cta_cols
-                    + BLOCK_COST * groups
-                )
-                if kernel.splits > 1:
-                    cost += SPLIT_COST + kernel.splits * kernel.cta_rows * rows * 4
-                fills = sms // 2 <= ctas <= 4 * sms
-                candidates.append((not fills, cost, config))
-    assert candidates, f"no split fits a {n} x {k} weight"
-    return min(candidates, key=lambda c: (c[0], c[1]))[2]
-
-
-@cache
 def _kernel(
     device_index: int,
     n: int,
@@ -1115,6 +987,33 @@ def _kernel(
             *(Float32(0.0),) * 3,
             make_fake_stream(),
         )
+
+
+def prepare_fp8_gemv(
+    n: int,
+    k: int,
+    rows: int,
+    device: torch.device,
+    config: GemvConfig | None = None,
+    block_scales: bool = False,
+    pdl: bool = False,
+    rope: InverseRope | None = None,
+    gated: bool = False,
+):
+    """The config, x tiles and kernel `fp8_gemv` runs on `rows` rows of an
+    `N x K` weight, compiled on first use."""
+    if config is None:
+        config = default_config(n, k, rows, device, block_scales, gated)
+    x_tiles = (rows + X_TILE - 1) // X_TILE
+    kernel = _kernel(
+        device.index, n, k, x_tiles, config, block_scales, pdl, rope, gated
+    )
+    return config, x_tiles, kernel
+
+
+def compiled_kernels() -> int:
+    """The number of GEMV kernels compiled in this process."""
+    return _kernel.cache_info().currsize
 
 
 @cache
@@ -1163,9 +1062,9 @@ def fp8_gemv(
         out = torch.empty((rows, columns), dtype=torch.bfloat16, device=x.device)
     assert out.shape == (rows, columns) and out.stride(1) == 1
     assert out.stride(0) % 4 == 0 and out.data_ptr() % 8 == 0
-    if config is None:
-        config = default_config(n, k, rows, x.device, block_scales, gated is not None)
-    x_tiles = (rows + X_TILE - 1) // X_TILE
+    config, x_tiles, kernel = prepare_fp8_gemv(
+        n, k, rows, x.device, config, block_scales, pdl, rope, gated is not None
+    )
     splits = config.splits(k)
     device = x.device.index
     if counters is None:
@@ -1183,7 +1082,7 @@ def fp8_gemv(
         assert cos_sin_cache.shape[1] == rope.rope_dim
         rope_args = (positions.data_ptr(), cos_sin_cache.data_ptr())
     act = gated if gated is not None else GatedSilu(0.0)
-    _kernel(device, n, k, x_tiles, config, block_scales, pdl, rope, gated is not None)(
+    kernel(
         Int64(weight.data_ptr()),
         Int64(scales.data_ptr()),
         Int64(x.data_ptr()),

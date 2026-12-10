@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -12,10 +13,14 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 from vllm.model_executor.models.registry import ModelRegistry
-from vllm.models.deepseek_v4.nvidia import dspark as dsv4_dspark
-from vllm.models.deepseek_v41.nvidia import dspark as dsv41_dspark
+from vllm.models.deepseek_v4.common.spec_decode import duplicate_context_wkv_weights
 from vllm.models.kimi_k3.nvidia import dspark_mla
 from vllm.models.kimi_k3.nvidia.dspark_mla import K3DSparkForCausalLM, K3DSparkModel
+from vllm.platforms import current_platform
+
+_ROCM_ONLY = pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="ROCm DSpark model"
+)
 
 
 def test_dspark_mla_uses_compile_free_model_entrypoint():
@@ -61,6 +66,56 @@ def test_dspark_mla_shares_frozen_target_weights_and_skips_training_head():
     mapper = K3DSparkForCausalLM.hf_to_vllm_mapper
     for name in ("confidence_head.weight", "embed_tokens.weight", "lm_head.weight"):
         assert mapper._map_name(name) is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("rocm", [False, True])
+def test_k3_dspark_logits_strategy(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config, rocm: bool
+):
+    """compute_logits runs the strategy the constructor takes, the platform's
+    by default: the stock LogitsProcessor, or on ROCm the amd_kernels lm_head
+    exchange once its set-up flags the model (stock when it declines a call)."""
+    import vllm.models.kimi_k3.amd as amd
+    from vllm.models.kimi_k3.common.draft_logits import DraftLogits
+
+    class DummyModule(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    stock, exchanged = torch.ones(2, 4), torch.full((2, 4), 2.0)
+    exchange = SimpleNamespace(compute_logits=lambda model, hidden: exchanged)
+    monkeypatch.setattr(amd, "akr_draft", exchange, raising=False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
+    monkeypatch.setattr(dspark_mla, "K3DSparkModel", DummyModule)
+    monkeypatch.setattr(
+        dspark_mla.LogitsProcessor, "forward", lambda self, head, hidden: stock
+    )
+    config = SimpleNamespace(draft_vocab_size=128)
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=config)
+        ),
+        model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 2),
+    )
+    hidden = torch.zeros(2, 8)
+
+    model = K3DSparkForCausalLM(vllm_config=vllm_config)
+    model.lm_head = DummyModule()
+    assert model.compute_logits(hidden) is stock
+    if rocm:  # akr_draft.setup turns the exchange on through the model's flag
+        model._akr_lmhead = True
+        assert model.compute_logits(hidden) is exchanged
+        exchange.compute_logits = lambda model, hidden: None
+        assert model.compute_logits(hidden) is stock
+    else:
+        assert not hasattr(model, "_akr_lmhead")
+
+    given = DraftLogits()
+    model = K3DSparkForCausalLM(vllm_config=vllm_config, logits_strategy=given)
+    model.lm_head = DummyModule()
+    assert model.logits_strategy is given
+    assert model.compute_logits(hidden) is stock
 
 
 @pytest.mark.cpu_test
@@ -343,7 +398,7 @@ def test_dsv4_context_wkv_weights_are_duplicated_by_draft_layer():
         ("mtp.3.attn.wkv.weight", torch.arange(2)),
     ]
 
-    duplicated = list(dsv4_dspark._duplicate_context_wkv_weights(weights, 3))
+    duplicated = list(duplicate_context_wkv_weights(weights, 3))
 
     assert [name for name, _ in duplicated] == [
         "mtp.0.attn.wkv.weight",
@@ -360,10 +415,20 @@ def test_dsv4_context_wkv_weights_are_duplicated_by_draft_layer():
 
 
 @pytest.mark.cpu_test
-def test_v41_context_wkv_loads_each_layer_into_both_projections(monkeypatch):
+@pytest.mark.parametrize(
+    "dspark_module_name",
+    [
+        "vllm.models.deepseek_v41.nvidia.dspark",
+        pytest.param("vllm.models.deepseek_v41.amd.dspark", marks=_ROCM_ONLY),
+    ],
+)
+def test_context_wkv_loads_each_layer_into_both_projections(
+    monkeypatch, dspark_module_name
+):
     """Duplicating context weights must preserve query WKV and layer order."""
     from vllm.model_executor import parameter
 
+    dspark_module = importlib.import_module(dspark_module_name)
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 3)
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 4)
     projections = [
@@ -383,11 +448,13 @@ def test_v41_context_wkv_loads_each_layer_into_both_projections(monkeypatch):
         config=SimpleNamespace(n_routed_experts=1),
         linear_scale_name="weight_scale",
         pad_shared_expert=False,
+        use_mega_moe=False,
         model=SimpleNamespace(
             layers=[
                 SimpleNamespace(
                     ffn=SimpleNamespace(
                         use_native_mega_moe=False,
+                        use_mega_moe=False,
                         n_redundant_experts=0,
                     )
                 )
@@ -398,13 +465,13 @@ def test_v41_context_wkv_loads_each_layer_into_both_projections(monkeypatch):
         named_parameters=lambda: params.items(),
     )
     draft._remap_dspark_name = lambda name: (
-        dsv41_dspark.DSparkDeepseekV4ForCausalLM._remap_dspark_name(draft, name)
+        dspark_module.DSparkDeepseekV4ForCausalLM._remap_dspark_name(draft, name)
     )
     monkeypatch.setattr(
-        dsv41_dspark, "fused_moe_make_expert_params_mapping", lambda *a, **kw: []
+        dspark_module, "fused_moe_make_expert_params_mapping", lambda *a, **kw: []
     )
     weights = [torch.arange(20).view(4, 5).float() + i * 20 for i in range(3)]
-    loaded = dsv41_dspark.DSparkDeepseekV4ForCausalLM.load_weights(
+    loaded = dspark_module.DSparkDeepseekV4ForCausalLM.load_weights(
         draft, ((f"mtp.{i}.attn.wkv.weight", weights[i]) for i in (2, 0, 1))
     )
 
@@ -415,8 +482,18 @@ def test_v41_context_wkv_loads_each_layer_into_both_projections(monkeypatch):
         assert torch.all(projection.weight[:2] == -1)
 
 
-@pytest.mark.parametrize("dspark_module", [dsv4_dspark, dsv41_dspark])
-def test_dsv4_context_kv_uses_one_stacked_wkv_projection(monkeypatch, dspark_module):
+@pytest.mark.parametrize(
+    "dspark_module_name",
+    [
+        "vllm.models.deepseek_v4.nvidia.dspark",
+        "vllm.models.deepseek_v41.nvidia.dspark",
+        pytest.param("vllm.models.deepseek_v41.amd.dspark", marks=_ROCM_ONLY),
+    ],
+)
+def test_dsv4_context_kv_uses_one_stacked_wkv_projection(
+    monkeypatch, dspark_module_name
+):
+    dspark_module = importlib.import_module(dspark_module_name)
     calls = []
     stacked_output = torch.arange(24, dtype=torch.float32).view(2, 12)
 

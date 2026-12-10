@@ -11,7 +11,6 @@ from typing import Any, Final, cast
 
 from fastapi import Request
 
-import vllm.envs as envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
@@ -65,13 +64,9 @@ from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-    ConversationMessage,
-)
+from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
-from vllm.renderers.prompt_reuse import get_prompt_features, with_prompt_features
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
@@ -135,9 +130,6 @@ class OpenAIServingChat(GenerateBaseServing):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -148,7 +140,6 @@ class OpenAIServingChat(GenerateBaseServing):
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         enable_per_request_metrics: bool = False,
     ) -> None:
         super().__init__(
@@ -160,10 +151,6 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         self.response_role = response_role
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.trust_request_chat_template = trust_request_chat_template
-        self.default_chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
         self.enable_log_deltas = enable_log_deltas
 
@@ -203,15 +190,9 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
-        )
+        return self.renderer.resolve_chat_params(
+            request.build_chat_params()
+        ).chat_template_kwargs
 
     def _make_parser(
         self,
@@ -268,7 +249,11 @@ class OpenAIServingChat(GenerateBaseServing):
         }
 
     async def render_chat_request(
-        self, request: ChatCompletionRequest, tok_params: TokenizeParams | None = None
+        self,
+        request: ChatCompletionRequest,
+        tok_params: TokenizeParams | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a chat completion request.
 
@@ -287,7 +272,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
-        return await self.online_renderer.render_chat(request, tok_params=tok_params)
+        return await self.online_renderer.render_chat(
+            request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
 
     async def create_chat_completion(
         self,
@@ -352,12 +339,9 @@ class OpenAIServingChat(GenerateBaseServing):
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         mm_token_counts: dict[str, int] | None = None
-        prompt_features: dict[str, Any] | None = None
         for i, engine_input in enumerate(engine_inputs):
             prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
             mm_token_counts = _get_mm_token_counts(engine_input)
-            if request.return_token_ids:
-                prompt_features = get_prompt_features(engine_input)
 
             # If we are creating sub requests for multiple prompts, ensure that they
             # have unique request ids.
@@ -443,7 +427,6 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
-                prompt_features=prompt_features,
             )
 
         return await self.chat_completion_full_generator(
@@ -456,7 +439,6 @@ class OpenAIServingChat(GenerateBaseServing):
             request_metadata,
             parser=parser,
             mm_token_counts=mm_token_counts,
-            prompt_features=prompt_features,
         )
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
@@ -500,7 +482,6 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
-        prompt_features: dict[str, Any] | None = None,
     ) -> AsyncGenerator[str, None]:
         try:
             async for chunk in self.chat_completion_stream_generator_raw(
@@ -513,7 +494,6 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
-                prompt_features=prompt_features,
             ):
                 if isinstance(chunk, ErrorResponse):
                     data = chunk.model_dump_json()
@@ -539,7 +519,6 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
-        prompt_features: dict[str, Any] | None = None,
     ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
         """Yield chat chunks or errors without serializing them into SSE frames."""
         created_time = int(time.time())
@@ -776,15 +755,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     if delta_message is None:
                         # NOTE: If return_token_ids or logprobs are enabled, we
                         # still need to send a chunk even if delta_message is None
-                        # to ensure all tokens are included in the response.
-                        # VLLM_STREAM_EMPTY_DELTAS also sends one per step that
-                        # generated tokens, so a stream stays live while the
-                        # parser withholds text.
+                        # to ensure all tokens are included in the response
                         if (
                             output.finish_reason is None
                             and logprobs is None
                             and (not request.return_token_ids or hide_stream_metadata)
-                            and not (envs.VLLM_STREAM_EMPTY_DELTAS and output.token_ids)
                         ):
                             continue
                         delta_message = DeltaMessage()
@@ -861,11 +836,7 @@ class OpenAIServingChat(GenerateBaseServing):
                         choices=[choice_data],
                         model=model_name,
                         kv_transfer_params=(
-                            with_prompt_features(
-                                res.kv_transfer_params, prompt_features
-                            )
-                            if finish_reason_sent[i]
-                            else None
+                            res.kv_transfer_params if finish_reason_sent[i] else None
                         ),
                     )
                     # Stamp the fingerprint on terminal chunks only (those with
@@ -1011,7 +982,6 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         parser: Parser | None = None,
         mm_token_counts: dict[str, int] | None = None,
-        prompt_features: dict[str, Any] | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         created_time = int(time.time())
         final_res: RequestOutput | None = None
@@ -1188,9 +1158,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 final_res.prompt_token_ids if request.return_token_ids else None
             ),
             prompt_text=prompt_text,
-            kv_transfer_params=with_prompt_features(
-                final_res.kv_transfer_params, prompt_features
-            ),
+            kv_transfer_params=final_res.kv_transfer_params,
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
         )
@@ -1204,8 +1172,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 elif choice.message.tool_calls:
                     # For tool calls, log the function name and arguments
                     tool_call_descriptions = []
-                    for tc in choice.message.tool_calls:  # type: ignore
-                        function_call: FunctionCall = tc.function  # type: ignore
+                    for tc in choice.message.tool_calls:
+                        function_call: FunctionCall = tc.function
                         tool_call_descriptions.append(
                             f"{function_call.name}({function_call.arguments})"
                         )

@@ -107,3 +107,49 @@ def test_dp_world_group_survives_a_taken_preallocated_port(with_coord_store: boo
     finally:
         if squatter is not None:
             squatter.close()
+
+
+def test_startup_handshake_preserves_dp_master_port_without_coord_store(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest import mock
+
+    import msgspec
+
+    from vllm.config.parallel import ParallelConfig
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.engine.utils import EngineHandshakeMetadata, EngineZmqAddresses
+
+    def _run_handshake(coord_store_port: int) -> ParallelConfig:
+        pc = ParallelConfig(data_parallel_size=8)
+        metadata = EngineHandshakeMetadata(
+            addresses=EngineZmqAddresses(inputs=[], outputs=[]),
+            parallel_config={
+                "data_parallel_master_ip": "127.0.0.1",
+                "data_parallel_master_port": 40009,
+                "_data_parallel_master_port_list": [40005, 40007, 40011, 40013],
+                "_coord_store_port": coord_store_port,
+                "data_parallel_size": 8,
+            },
+        )
+        fake_sock = mock.MagicMock()
+        fake_sock.poll.return_value = 1
+        fake_sock.recv.return_value = msgspec.msgpack.encode(metadata)
+        EngineCoreProc.startup_handshake(
+            handshake_socket=fake_sock,
+            local_client=True,
+            headless=True,
+            parallel_config=pc,
+        )
+        return pc
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_DP_MASTER_PORT", "29500")
+        pc = _run_handshake(coord_store_port=0)
+        assert pc.data_parallel_master_port == 29500
+        assert pc._data_parallel_master_port_list == []
+
+        pc_coord = _run_handshake(coord_store_port=51234)
+        assert pc_coord._coord_store_port == 51234
+        assert pc_coord.data_parallel_master_port == 40009
+        assert pc_coord._data_parallel_master_port_list == [40005, 40007, 40011, 40013]

@@ -28,6 +28,10 @@ from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import DeepGemmE
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
 )
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.tracing import instrument
 from vllm.utils.deep_gemm import (
     _import_deep_gemm,
@@ -234,7 +238,10 @@ def _deepgemm_fp8_gemm_nt_warmup(
     )
     out = torch.empty((max_tokens, n), device=device, dtype=torch.bfloat16)
 
-    m_values = _get_fp8_gemm_nt_m_values(w, max_tokens)
+    m_values = schedule_warmup_items_for_rank(
+        _get_fp8_gemm_nt_m_values(w, max_tokens),
+        weight_fn=estimate_shape_compile_weight,
+    )
 
     for num_tokens in m_values:
         fp8_gemm_nt(
@@ -349,7 +356,10 @@ def _deepgemm_fp8_einsum_warmup(
     scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
     device = weight.device
 
-    for num_tokens in _get_fp8_einsum_m_values(weight, max_tokens):
+    for num_tokens in schedule_warmup_items_for_rank(
+        _get_fp8_einsum_m_values(weight, max_tokens),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         tma_aligned_t = get_tma_aligned_size(num_tokens, 4)
         a = torch.empty(
             (n_groups, num_tokens, d), device=device, dtype=torch.float8_e4m3fn
@@ -475,6 +485,11 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
     if not warmup_cases:
         return
 
+    ordered_cases = schedule_warmup_items_for_rank(
+        warmup_cases,
+        weight_fn=lambda case: estimate_shape_compile_weight(case[:2]),
+    )
+
     def _warmup(w: torch.Tensor, w_scale: torch.Tensor):
         _, n, k = w.size()
         a1q, a1q_scales, out = current_workspace_manager().get_simultaneous(
@@ -485,7 +500,7 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
         # Must be initialized (UE8M0 packing asserts zero sign/mantissa bits).
         a1q_scales.zero_()
 
-        for num_tokens, align_used, expert_ids in warmup_cases:
+        for num_tokens, align_used, expert_ids in ordered_cases:
             with mk_alignment_scope(align_used):
                 m_grouped_fp8_gemm_nt_contiguous(
                     (a1q[:num_tokens], a1q_scales[:num_tokens]),
@@ -496,7 +511,10 @@ def _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
             if pbar is not None:
                 pbar.update(1)
 
-    for w, ws in [(w1, w1_scale), (w2, w2_scale)]:
+    for w, ws in schedule_warmup_items_for_rank(
+        [(w1, w1_scale), (w2, w2_scale)],
+        weight_fn=lambda pair: estimate_shape_compile_weight(tuple(pair[0].size())),
+    ):
         if w.size() not in GROUPED_FP8_GEMM_NT_CONTIGUOUS_WARMUP_CACHE:
             _warmup(w, ws)
             GROUPED_FP8_GEMM_NT_CONTIGUOUS_WARMUP_CACHE.add(w.size())
@@ -573,7 +591,7 @@ def _deepgemm_fp8_fp4_mega_moe_warmup(
     sp_masked = module.use_sequence_parallel and envs.VLLM_MOE_SKIP_PADDING
     offsets = (0, 1) if sp_masked else (0,)
 
-    # Run the whole layer so the gate sees the same optional inputs as serving.
+    # Run the whole layer in lockstep across ranks (MegaMoE executes EP collectives).
     for num_tokens in m_values:
         inputs: tuple = (hidden_states[:num_tokens],)
         if _mega_moe_uses_mega_gate(module):
@@ -608,23 +626,37 @@ def _deepgemm_fp8_fp4_mega_moe_warmup(
 def deepgemm_fp8_gemm_nt_warmup(
     model: torch.nn.Module, max_tokens: int, pbar: tqdm | None = None
 ):
+    unique_layers: dict[torch.Size, tuple[torch.Tensor, torch.Tensor]] = {}
     for m in model.modules():
         if (data := _deep_gemm_linear_data(m)) is not None:
             w, ws = data
-            _deepgemm_fp8_gemm_nt_warmup(w=w, ws=ws, max_tokens=max_tokens, pbar=pbar)
+            unique_layers.setdefault(w.size(), (w, ws))
+    for w, ws in schedule_warmup_items_for_rank(
+        list(unique_layers.values()),
+        weight_fn=lambda pair: estimate_shape_compile_weight(tuple(pair[0].size())),
+    ):
+        _deepgemm_fp8_gemm_nt_warmup(w=w, ws=ws, max_tokens=max_tokens, pbar=pbar)
 
 
 def deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
     model: torch.nn.Module, max_tokens: int, pbar: tqdm | None = None
 ):
-    dg_modules = [
-        m for m in model.modules() if _fused_moe_grouped_gemm_may_use_deep_gemm(m)
-    ]
-
-    for dgm in dg_modules:
-        w13, w13_scale, w2, w2_scale, num_topk = _extract_data_from_fused_moe_module(
-            dgm
-        )
+    unique_groups: dict[
+        tuple[torch.Size, torch.Size],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int],
+    ] = {}
+    for m in model.modules():
+        if _fused_moe_grouped_gemm_may_use_deep_gemm(m):
+            extracted = _extract_data_from_fused_moe_module(m)
+            unique_groups.setdefault(
+                (extracted[0].size(), extracted[2].size()), extracted
+            )
+    for w13, w13_scale, w2, w2_scale, num_topk in schedule_warmup_items_for_rank(
+        list(unique_groups.values()),
+        weight_fn=lambda entry: estimate_shape_compile_weight(
+            (tuple(entry[0].size()), tuple(entry[2].size()))
+        ),
+    ):
         _deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
             w13, w2, w13_scale, w2_scale, num_topk, max_tokens, pbar=pbar
         )
@@ -633,9 +665,18 @@ def deepgemm_grouped_fp8_gemm_nt_contiguous_warmup(
 def deepgemm_fp8_einsum_warmup(
     model: torch.nn.Module, max_tokens: int, pbar: tqdm | None = None
 ):
+    unique_einsums: dict[
+        tuple,
+        tuple[torch.Tensor, torch.Tensor, tuple[int, int, int], bool, bool],
+    ] = {}
     for m in model.modules():
         if (data := _fp8_einsum_warmup_data(m)) is not None:
-            _deepgemm_fp8_einsum_warmup(*data, max_tokens=max_tokens, pbar=pbar)
+            unique_einsums.setdefault(_get_fp8_einsum_warmup_key(*data), data)
+    for data in schedule_warmup_items_for_rank(
+        list(unique_einsums.values()),
+        weight_fn=lambda entry: estimate_shape_compile_weight(tuple(entry[0].size())),
+    ):
+        _deepgemm_fp8_einsum_warmup(*data, max_tokens=max_tokens, pbar=pbar)
 
 
 @torch.inference_mode()

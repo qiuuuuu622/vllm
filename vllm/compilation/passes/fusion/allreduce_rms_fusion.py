@@ -34,6 +34,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
+from vllm.v1.worker.ubatching import dbo_comm_handoff
 
 from ..inductor_pass import enable_fake_mode
 from ..vllm_inductor_pass import (
@@ -48,6 +49,11 @@ FP8_DTYPE = current_platform.fp8_dtype()
 
 _IR_RMS_NORM_OP = torch.ops.vllm_ir.rms_norm.default
 _IR_FUSED_ADD_RMS_NORM_OP = torch.ops.vllm_ir.fused_add_rms_norm.default
+
+
+def _launch_flashinfer_allreduce_fusion(allreduce_fusion_fn: Any, **kwargs: Any) -> Any:
+    """Execute FlashInfer fused AR+norm on the DBO comm stream when active."""
+    return dbo_comm_handoff(allreduce_fusion_fn, **kwargs)
 
 
 def _view_nvfp4_scale_out_for_flashinfer(
@@ -235,7 +241,11 @@ if flashinfer_comm is not None:
         if workspace.backend in ("trtllm", "mnnvl"):
             layout_code = flashinfer_comm.QuantizationSFLayout.SWIZZLED_128x4
 
-        flashinfer_comm.allreduce_fusion(
+        # Hand off on the shared DBO comm stream under all-reduce-overlap so
+        # fused AR+norm overlaps with the peer microbatch's compute and stays
+        # in lockstep with fallback tensor_model_parallel_all_reduce calls.
+        _launch_flashinfer_allreduce_fusion(
+            flashinfer_comm.allreduce_fusion,
             input=allreduce_in,
             workspace=workspace,
             pattern=pattern_code,
@@ -1602,6 +1612,9 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
                 "aiter past PR #2823 to enable the trailing per-group "
                 "FP8 quant fusion."
             )
+        register_plain_ar_rms = not ca_comm.prefers_unfused_lamport_ar_rms
+        if not supports_per_group_quant and not register_plain_ar_rms:
+            return
 
         for epsilon in [1e-5, 1e-6]:
             # Quant-fused variants must register first so the pattern matcher
@@ -1633,51 +1646,52 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
                     )
                 )
 
-            # Must stay above the non-Gemma AR+RMS patterns below, which would
-            # otherwise match first.
-            self.register(
-                AiterAllreduceFusedGemmaRMSNormPattern(
-                    epsilon,
-                    self.model_dtype,
-                    self.device,
+            if register_plain_ar_rms:
+                # Must stay above the non-Gemma AR+RMS patterns below, which
+                # would otherwise match first.
+                self.register(
+                    AiterAllreduceFusedGemmaRMSNormPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
                 )
-            )
-            self.register(
-                AiterAllreduceFusedAddGemmaRMSNormPattern(
-                    epsilon,
-                    self.model_dtype,
-                    self.device,
+                self.register(
+                    AiterAllreduceFusedAddGemmaRMSNormPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
                 )
-            )
-            self.register(
-                AiterAllreduceFusedAddGemmaRMSNormOutputOnlyPattern(
-                    epsilon,
-                    self.model_dtype,
-                    self.device,
+                self.register(
+                    AiterAllreduceFusedAddGemmaRMSNormOutputOnlyPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
                 )
-            )
 
-            self.register(
-                AiterAllreduceFusedRMSNormPattern(
-                    epsilon,
-                    self.model_dtype,
-                    self.device,
+                self.register(
+                    AiterAllreduceFusedRMSNormPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
                 )
-            )
-            self.register(
-                AiterAllreduceFusedAddRMSNormPattern(
-                    epsilon,
-                    self.model_dtype,
-                    self.device,
+                self.register(
+                    AiterAllreduceFusedAddRMSNormPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
                 )
-            )
-            self.register(
-                AiterAllreduceFusedAddRMSNormOutputOnlyPattern(
-                    epsilon,
-                    self.model_dtype,
-                    self.device,
+                self.register(
+                    AiterAllreduceFusedAddRMSNormOutputOnlyPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                    )
                 )
-            )
 
             # WARNING: This is a hack to clear the pattern matcher cache
             # and allow multiple values of epsilon.

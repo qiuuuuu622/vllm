@@ -16,6 +16,10 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    is_mxfp4_backend_supported,
+    resolve_default_moe_activation_key,
+)
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
@@ -34,6 +38,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptLinearMethod,
         ModelOptNvFp4Config,
+        ModelOptNvFp4FusedMoE,
     )
 
 
@@ -56,7 +61,25 @@ def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
         from .nvidia.quantization import mxfp4_moe_method
 
         return mxfp4_moe_method(moe)
-    return Mxfp4MoEMethod(moe, activation_key=kMxfp8Dynamic)
+    # The checkpoint does not serialize an activation scheme for its experts;
+    # MXFP8 is only a default the user may override.
+    return Mxfp4MoEMethod(
+        moe, activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic)
+    )
+
+
+def _nvfp4_moe_method(
+    quant_config: ModelOptNvFp4Config, moe: FusedMoEConfig
+) -> ModelOptNvFp4FusedMoE:
+    """The method of the NVFP4 routed experts; NVIDIA GPUs choose it in
+    `nvidia/quantization.py`."""
+    if current_platform.is_cuda():
+        from .nvidia.quantization import nvfp4_moe_method
+
+        return nvfp4_moe_method(quant_config, moe)
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+
+    return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)
 
 
 class DeepseekV4FP8Config(Fp8Config):
@@ -272,14 +295,26 @@ class DeepseekV4FP8Config(Fp8Config):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if self.expert_dtype == "fp4":
                 if self._is_nvfp4_expert_layer(prefix):
-                    from vllm.model_executor.layers.quantization.modelopt import (
-                        ModelOptNvFp4FusedMoE,
-                    )
+                    return _nvfp4_moe_method(self._get_nvfp4_config(), layer.moe_config)
+                # Mixed NVFP4 backbone + MXFP4 MTP/DSpark draft checkpoints may
+                # pass an NVFP4-only `--moe-backend` (e.g. `flashinfer_cutedsl`).
+                # Fall back to auto selection on the MXFP4 draft layers while
+                # keeping strict backend validation on pure-MXFP4 checkpoints.
+                if (
+                    self.moe_quant_algo == "NVFP4"
+                    and layer.moe_config.moe_backend != "auto"
+                    and not is_mxfp4_backend_supported(layer.moe_config.moe_backend)
+                ):
+                    from vllm.logger import init_logger
 
-                    return ModelOptNvFp4FusedMoE(
-                        quant_config=self._get_nvfp4_config(),
-                        moe_config=layer.moe_config,
+                    init_logger(__name__).info_once(
+                        "DeepSeek V4 MXFP4 layer %s inside NVFP4 checkpoint does "
+                        "not support moe_backend=%r; falling back to auto MXFP4 "
+                        "backend selection.",
+                        prefix,
+                        layer.moe_config.moe_backend,
                     )
+                    layer.moe_config.moe_backend = "auto"
                 return _mxfp4_moe_method(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.

@@ -8,11 +8,14 @@ from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.platforms import current_platform
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 # Logical elements and encoded bytes per block.
 B12X_BLOCK_CODECS = {"iq2_xs": (256, 74), "iq2_xxs": (256, 66), "q8_0": (32, 34)}
@@ -41,7 +44,10 @@ _B12X_SUBMODULES = {
     module_name: _import_submodule(module_name)
     for module_name in (
         "b12x.attention.paged",
+        "b12x.gemm",
+        "b12x.gemm.bf16_gemv",
         "b12x.gemm.blockscaled",
+        "b12x.gemm._shared.wo_mxfp8",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
         "b12x._lib.intrinsics",
         # TODO: Remove once B12X exposes program retention publicly.
@@ -60,6 +66,18 @@ def has_b12x() -> bool:
 
 def _get_submodule(module_name: str) -> ModuleType | None:
     return _B12X_SUBMODULES.get(module_name)
+
+
+def get_b12x_gemm() -> ModuleType | None:
+    return _get_submodule("b12x.gemm")
+
+
+def get_b12x_bf16_gemv() -> ModuleType | None:
+    return _get_submodule("b12x.gemm.bf16_gemv")
+
+
+def get_b12x_wo_mxfp8() -> ModuleType | None:
+    return _get_submodule("b12x.gemm._shared.wo_mxfp8")
 
 
 def get_b12x_blockscaled() -> ModuleType | None:
@@ -118,14 +136,83 @@ def b12x_warmup_token_counts(
     max_tokens: int,
     cudagraph_capture_sizes: Iterable[int] = (),
 ) -> tuple[int, ...]:
-    # B12X deduplicates shapes that select the same internal kernel policy.
-    # Keep the complete serving shape set here rather than duplicating its
-    # policy-selection heuristics in vLLM.
-    counts = {1}
+    # Serving runs the CUDA graph sizes exactly and eager steps (chunks,
+    # microbatches, token shards) at any row count up to `max_tokens`. B12X
+    # keeps one default plan per power-of-two row capacity, so one count per
+    # capacity covers the eager rows; it deduplicates counts that share a plan.
+    max_tokens = int(max_tokens)
+    counts = {1 << bit for bit in range(max_tokens.bit_length())}
+    counts.add(1)
     counts.update(int(size) for size in cudagraph_capture_sizes if int(size) > 0)
-    if int(max_tokens) > 0:
-        counts.add(int(max_tokens))
+    if max_tokens > 0:
+        counts.add(max_tokens)
     return tuple(sorted(counts))
+
+
+def _dsv41_boundary_subgraph_plan_sizes(vllm_config: "VllmConfig") -> tuple[int, ...]:
+    """Return boundary-skip encoder/decoder CUDA graph sizes for Decode so
+    load-time `b12x` regime planning covers them even under FULL_DECODE_ONLY."""
+    if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is not True:
+        return ()
+    if getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
+        return ()
+    model_config = getattr(vllm_config, "model_config", None)
+    if getattr(model_config, "enforce_eager", False):
+        return ()
+    scheduler = vllm_config.scheduler_config
+    max_num_seqs = getattr(scheduler, "max_num_seqs", None)
+    max_num_tokens = getattr(scheduler, "max_num_batched_tokens", None)
+    if (
+        not isinstance(max_num_seqs, int)
+        or max_num_seqs <= 0
+        or not isinstance(max_num_tokens, int)
+        or max_num_tokens <= 0
+    ):
+        return ()
+    from vllm.config.kv_transfer import resolve_dsv41_boundary_subgraph_plan
+
+    plan = resolve_dsv41_boundary_subgraph_plan(vllm_config)
+    return tuple(sorted({*plan.encoder_sizes, *plan.decoder_sizes}))
+
+
+def b12x_plan_capacity(vllm_config: "VllmConfig") -> tuple[int, tuple[int, ...]]:
+    """Return the largest row count the scheduler can send to a linear and the
+    CUDA graph capture sizes below it. Planning these at load time keeps b12x
+    from preparing an undeclared row count on first use after CUDA graph
+    capture. On GB10 that crashed NVFP4 W4A16 Nemotron-3.5-Bolt; it does not
+    reproduce with b12x alone yet, so there is no upstream issue to link."""
+    scheduler = vllm_config.scheduler_config
+    capture_sizes = list(vllm_config.compilation_config.cudagraph_capture_sizes or ())
+    replay_sizes = getattr(
+        vllm_config.compilation_config,
+        "decoder_replay_cudagraph_capture_sizes",
+        None,
+    )
+    if replay_sizes:
+        capture_sizes.extend(replay_sizes)
+    capture_sizes.extend(_dsv41_boundary_subgraph_plan_sizes(vllm_config))
+    capacity = max(
+        scheduler.max_num_batched_tokens,
+        scheduler.max_num_scheduled_tokens or 0,
+        *capture_sizes,
+    )
+    return capacity, tuple(sorted({m for m in capture_sizes if 0 < m < capacity}))
+
+
+def plan_b12x_blockscaled(
+    api: ModuleType,
+    vllm_config: "VllmConfig",
+    query_fields: dict[str, Any],
+    **plan_kwargs: Any,
+) -> tuple[Any, Any]:
+    """Plan a b12x blockscaled linear for every row count it can be called with.
+
+    `query_fields` are the `BlockscaledQuery` fields other than `num_tokens`;
+    `plan_kwargs` are passed to `plan_regimes`. Returns the query and its plan.
+    """
+    capacity, exact_m = b12x_plan_capacity(vllm_config)
+    query = api.BlockscaledQuery(num_tokens=capacity, **query_fields)
+    return query, api.plan_regimes(query, exact_m=exact_m, **plan_kwargs)
 
 
 def _same_packed_layout(current: Any, replacement: Any) -> bool:

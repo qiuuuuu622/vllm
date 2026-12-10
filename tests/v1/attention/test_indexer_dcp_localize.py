@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 import torch
 
-import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+import vllm.model_executor.kernels.attention.dsa.indexer_layout as indexer_layout
+import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
@@ -243,28 +244,23 @@ def _merge_local_topks_global_with_fake_dcp(
         )
 
     fake_group = _FakeDCPGroup(torch.cat(packed_per_rank, dim=0).contiguous())
-    original_get_dcp_group = sparse_indexer.get_dcp_group
-    sparse_indexer.get_dcp_group = lambda: fake_group
+    original_get_dcp_group = dcp_aggregate.get_dcp_group
+    dcp_aggregate.get_dcp_group = lambda: fake_group
     try:
         merged = []
         for rank, (logits, indices) in enumerate(zip(local_logits, local_topks)):
             rank_indices = indices.clone()
-            # in-place merge; the None return is asserted below
-            result = sparse_indexer._merge_dcp_topk_global(  # type: ignore[func-returns-value]
+            dcp_aggregate.DcpTopkAggregator(rank, world, interleave).merge(
                 logits,
                 rank_indices,
                 topk,
-                rank,
-                world,
-                interleave,
                 row_starts=None if row_starts is None else row_starts[rank],
                 ordered=ordered,
             )
-            assert result is None
             merged.append(rank_indices)
         return merged
     finally:
-        sparse_indexer.get_dcp_group = original_get_dcp_group
+        dcp_aggregate.get_dcp_group = original_get_dcp_group
 
 
 @requires_accelerator
@@ -294,7 +290,7 @@ def test_decode_logits_width_covers_local_contexts(
     world: int, interleave: int, max_model_len: int
 ):
     """The allocation covers every KV shard, including partial interleaves."""
-    width = sparse_indexer.dcp_decode_logits_width(max_model_len, world, interleave)
+    width = indexer_layout.dcp_decode_logits_width(max_model_len, world, interleave)
     seq_lens = torch.arange(max_model_len + 1, dtype=torch.int32)
     local_max = max(
         int(get_dcp_local_seq_lens(seq_lens, world, rank, interleave).max())

@@ -714,7 +714,7 @@ class CompilationConfig:
     """For YOCO models (e.g. DeepSeek-V4.1), PIECEWISE graphs with at least this
     many padded tokens trim the decoder replay batch; must exceed the replay
     window (128), below which nothing trims. Independent of the replay graph
-    capture sizes; eager steps still trim."""
+    capture sizes; eager steps and token-parallel graphs still trim."""
 
     # Inductor capture
     compile_sizes: list[int | str] | None = None
@@ -920,7 +920,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -952,6 +952,8 @@ class CompilationConfig:
     """custom ops that are enabled"""
     disabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)
     """custom ops that are disabled"""
+    default_custom_ops: set[str] = field(default_factory=set, init=False)
+    """custom ops that `enable_custom_op_by_default` enabled"""
     traced_files: set[Path] = field(default_factory=set, init=False)
     """files that are traced for compilation"""
     compilation_time: float = field(default=0.0, init=False)
@@ -1016,10 +1018,22 @@ class CompilationConfig:
             "encoder_compilation_time",
             "enabled_custom_ops",
             "disabled_custom_ops",
+            "default_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
         }
 
+        if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
+            # Custom Inductor passes can read their source from disk in uuid().
+            ignored_factors.update(
+                {
+                    "compile_cache_save_format",
+                    "compile_ranges_endpoints",
+                    "dynamic_shapes_config",
+                    "inductor_passes",
+                    "inductor_compile_config",
+                }
+            )
         return get_compile_factors(self, ignored_factors)
 
     def __repr__(self) -> str:
@@ -1027,6 +1041,7 @@ class CompilationConfig:
             "static_forward_context": True,
             "enabled_custom_ops": True,
             "disabled_custom_ops": True,
+            "default_custom_ops": True,
             "compilation_time": True,
             "encoder_compilation_time": True,
             "traced_files": True,
@@ -1332,7 +1347,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()
@@ -1496,6 +1511,12 @@ class CompilationConfig:
         # Inductor partition case
         return self.backend == "inductor" and self.mode != CompilationMode.NONE
 
+    def log_enabled_passes(self) -> None:
+        """Log enabled custom fusion passes when VllmBackend compilation runs them."""
+        if self.mode != CompilationMode.VLLM_COMPILE or self.backend == "eager":
+            return
+        self.pass_config.log_enabled_passes()
+
     def custom_op_log_check(self):
         """This method logs the enabled/disabled custom ops and checks that the
         passed custom_ops field only contains relevant ops.
@@ -1520,7 +1541,10 @@ class CompilationConfig:
 
             # check if op name exists in model
             op_name = op[1:]
-            if op_name not in all_ops_in_model:
+            if (
+                op_name not in all_ops_in_model
+                and op_name not in self.default_custom_ops
+            ):
                 from vllm.model_executor.custom_op import op_registry
 
                 # Does op exist at all or is it just not present in this model?
@@ -1580,6 +1604,7 @@ class CompilationConfig:
         """
         if f"+{op}" not in self.custom_ops and f"-{op}" not in self.custom_ops:
             self.custom_ops.append(f"+{op}")
+            self.default_custom_ops.add(op)
 
     def resolve_cudagraph_mode_and_sizes(
         self,

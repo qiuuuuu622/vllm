@@ -35,7 +35,7 @@ Each worker writes its trace and summary table under `torch_profiler_dir`,
 named after its rank, for example `rank0.<id>.pt.trace.json.gz` and
 `rank0.profiler_out.txt`. Depending on the parallel configuration, the rank
 name can also include the parallel ranks, such as
-`dp0_pp0_tp0_dcp0_ep0_rank0`. The AsyncLLM CPU trace uses
+`dp0_pp0_tp0_pcp0_dcp0_ep0_rank0`. The AsyncLLM CPU trace uses
 `<hostname>_<pid>.async_llm` instead of the rank name. When a session sets
 `profile_prefix`, it is prepended as `<profile_prefix>_`, so summaries from
 different sessions do not overwrite each other.
@@ -50,8 +50,8 @@ different sessions do not overwrite each other.
     Only send a few requests through vLLM when profiling, as the traces can get quite large. Also, no need to untar the traces, they can be viewed directly.
 
 !!! tip
-    To stop the profiler - it flushes out all the profile trace files to the directory. This takes time, for example for about 100 requests worth of data for a llama 70b, it takes about 10 minutes to flush out on a H100.
-    The engine client waits for this flush to complete without timing out, so simply allow the stop call to run to completion.
+    Stopping the profiler pauses the engine while each worker collects its trace, saves it as `<name>.<id>.pt.trace.json` and builds the enabled summary tables; this grows with the trace size. The engine client waits for this without timing out, so simply allow the stop call to run to completion.
+    With `torch_profiler_use_gzip`, a background process then replaces each file with `<name>.<id>.pt.trace.json.gz`, so the `.gz` files appear some seconds after the stop call returns. If compression is interrupted, the complete `.json` file remains.
 
 ### Example commands and usage
 
@@ -153,7 +153,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 Then use `/start_profile` and `/stop_profile` as shown above, or pass
 `--profile` to a vLLM benchmark. Each worker uses a topology- and
 rank-qualified output name, such as
-`proton_dp0_pp0_tp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet`,
+`proton_dp0_pp0_tp0_pcp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet`,
 so distributed workers, restarted servers, and repeated profiling runs do not
 overwrite one another. A `profile_prefix` is included when supplied. Each
 profile is written by `/stop_profile` and is ready to inspect immediately.
@@ -204,7 +204,7 @@ Inspect tree profiles with:
 
 ```bash
 proton-viewer -m time/ns \
-    proton_profile/proton_dp0_pp0_tp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet
+    proton_profile/proton_dp0_pp0_tp0_pcp0_dcp0_ep0_rank0_pid1234_0123456789abcdef0123456789abcdef_run0.hatchet
 ```
 
 Chrome traces (`proton_data: "trace"`) can be opened in

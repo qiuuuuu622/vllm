@@ -194,7 +194,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             output = torch.empty(
                 output_shape, dtype=input_tensor.dtype, device=input_tensor.device
             )
-            dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
+            dist.reduce_scatter_single(output, input_tensor, group=self.device_group)
 
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
@@ -251,7 +251,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             output_shape, dtype=input_tensor.dtype, device=input_tensor.device
         )
         if sizes is None or sizes.count(sizes[0]) == len(sizes):
-            dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
+            dist.reduce_scatter_single(output, input_tensor, group=self.device_group)
         elif torch.xpu.device_count() < self.world_size:
             # uneven reduce_scatter is not supported when the
             # process cannot see every device in the group (
@@ -263,7 +263,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             for rank, split in enumerate(input_tensor.split(sizes, dim=0)):
                 padded[rank * max_size : rank * max_size + sizes[rank]] = split
             padded_output = input_tensor.new_empty((max_size,) + input_tensor.shape[1:])
-            dist.reduce_scatter_tensor(padded_output, padded, group=self.device_group)
+            dist.reduce_scatter_single(padded_output, padded, group=self.device_group)
             output = padded_output[:chunk_size]
         else:
             input_splits = list(input_tensor.split(sizes, dim=0))

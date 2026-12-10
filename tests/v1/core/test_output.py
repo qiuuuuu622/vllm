@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import array
 import copy
-import gc
 
 import torch
 
@@ -151,13 +151,16 @@ def test_strip_covered_mm_data_shm_address_item() -> None:
     assert stripped[0].data is address_item
 
 
-def test_unpickled_long_lists_are_untracked() -> None:
-    """Workers receive these by pickle (deepcopy takes the same __setstate__
-    path); long lists come back hidden from the cyclic GC, short ones (the
-    common per-step case) are left alone."""
+def test_unpickled_block_ids() -> None:
+    """Workers receive these by pickle (deepcopy takes the same path). A long
+    group arrives as an int32 array, which a worker stages by reference instead
+    of converting a Python int per block; a short one stays a list. The
+    scheduler's own lists are left as they are."""
     long, short = list(range(1000)), [1, 2]
     new = _create_new_requests_data(None)
     new.block_ids = (long, short)
-    new = copy.deepcopy(new)
-    assert not gc.is_tracked(new.block_ids[0]) and gc.is_tracked(new.block_ids[1])
-    assert new.block_ids[0] == long
+    sent = copy.deepcopy(new)
+    assert isinstance(sent.block_ids[0], array.array)
+    assert sent.block_ids[0].typecode == "i" and sent.block_ids[0].tolist() == long
+    assert type(sent.block_ids[1]) is list and sent.block_ids[1] == short
+    assert new.block_ids[0] is long

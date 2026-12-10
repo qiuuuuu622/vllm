@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
@@ -15,6 +16,21 @@ if TYPE_CHECKING:
     from vllm.config.parallel import ParallelConfig
 
 logger = init_logger(__name__)
+
+
+# Kimi-K3.1's `amd_kernels` routes; see `vllm.models.kimi_k3.amd.akr_config`.
+AmdKernelsRoute = Literal[
+    "gemm",
+    "moe",
+    "kda",
+    "attention",
+    "indexer",
+    "norm",
+    "collectives",
+    "draft",
+    "sampling",
+    "overlap",
+]
 
 
 @config
@@ -136,8 +152,6 @@ InTreeMoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_moe_ep_cutedsl",
-    "flashinfer_moe_ep_cake",
-    "flashinfer_moe_ep_cake_nvfp4",
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
@@ -148,6 +162,7 @@ InTreeMoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
     "hpc",
@@ -175,16 +190,12 @@ def validate_moe_backend(moe_backend: str) -> None:
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
-FLASHINFER_MOE_EP_CAKE = "flashinfer_moe_ep_cake"
-FLASHINFER_MOE_EP_CAKE_NVFP4 = "flashinfer_moe_ep_cake_nvfp4"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
     {
         FLASHINFER_MOE_EP_CUTEDSL,
         FLASHINFER_MOE_EP_DEEP_GEMM,
-        FLASHINFER_MOE_EP_CAKE,
-        FLASHINFER_MOE_EP_CAKE_NVFP4,
     }
 )
 # Those backends dispatch and combine themselves, so the framework must not
@@ -213,7 +224,7 @@ SparseIndexerTopkBackend = Literal[
     "aiter",
 ]
 
-FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts"]
+FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts", "cake"]
 
 # DeepGEMM consumes the DeepSeek-V4 MXFP4 checkpoint recipe. CuTeDSL is
 # selected by quantization methods and is not architecture-specific.
@@ -263,6 +274,26 @@ def bind_passthrough_all2all_backend(
         )
 
 
+def validate_deepep_v2_cpu_sync(
+    *,
+    do_cpu_sync: bool,
+    use_all2all: bool,
+    all2all_backend: str,
+    enforce_eager: bool,
+) -> None:
+    if (
+        do_cpu_sync
+        and use_all2all
+        and all2all_backend == "deepep_v2"
+        and not enforce_eager
+    ):
+        raise ValueError(
+            "KernelConfig.deepep_v2_do_cpu_sync requires eager execution because "
+            "DeepEP v2 CPU count synchronization cannot be CUDA graph captured. "
+            "Pass --enforce-eager."
+        )
+
+
 def validate_flashinfer_moe_ep_model(
     moe_backend: str, architectures: Iterable[str]
 ) -> None:
@@ -303,8 +334,71 @@ LinearBackend = Literal[
 
 
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
-FlashInferMoeEpCombineDtype = Literal["bf16", "int8"]
-FlashInferMoeEpRowSchedule = Literal["auto", "m64", "m128"]
+FlashInferMoeEpNosyncTransport = Literal["auto", "p2p", "nic"]
+FlashInferMoeEpNosyncActivation = Literal["mxfp8", "mxfp4"]
+# Rows per rank the SM120 nosync MegaMoE workspace holds at most.
+FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS = 224
+
+
+@config
+class AmdKernelsConfig:
+    """Routes that run `amd_kernels` (FlyDSL kernels for ROCm gfx950,
+    https://github.com/Inferact/amd-kernels) in place of the stock kernels.
+    Each model that uses the package declares its own routes; see
+    `vllm.model_executor.amd_kernels_routes`."""
+
+    enabled: bool = True
+    """Use `amd_kernels` where the package is installed, the platform is
+    gfx950 and the model has routes for the call's shapes."""
+
+    disabled_routes: list[str] = Field(default_factory=list)
+    """Routes that keep the stock kernels, by name. A route whose prerequisite
+    is disabled is off too. Names of routes no loaded model declares are
+    ignored with a warning."""
+
+    indexer_max_ctx: int = 0
+    """DeepSeek-V4.1 `indexer` route: the longest row (compressed entries) the
+    kernel is sized for. 0 derives it from `max_model_len` and each layer's
+    compress ratio; a layer whose bound exceeds the kernel's limit stays on the
+    stock indexer."""
+
+    prefill_warmup: bool = True
+    """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
+    AITER tuned-GEMM token bucket above the captured sizes plus a few
+    prefill-sized dummy steps, so that the kernel variants only prefill steps
+    select are built at startup instead of stalling every DP rank while
+    serving."""
+
+    @field_validator("disabled_routes", mode="before")
+    @classmethod
+    def _split_disabled_routes(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [r.strip() for r in value.split(",") if r.strip()]
+        return value
+
+    def compile_factors(self) -> CompileFactors:
+        """The routes decide which kernels the compiled graphs call, and so do
+        the installed `amd_kernels` revision and Kimi-K3.1's `VLLM_KIMI_AKR*`
+        overrides."""
+        factors = get_compile_factors(self, {"disabled_routes", "prefill_warmup"})
+        factors["disabled_routes"] = sorted(set(self.disabled_routes))
+        factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
+        factors["env"] = sorted(
+            (k, v) for k, v in os.environ.items() if k.startswith("VLLM_KIMI_AKR")
+        )
+        return factors
+
+
+def _amd_kernels_version() -> str | None:
+    import importlib.metadata
+    import importlib.util
+
+    if importlib.util.find_spec("amd_kernels") is None:
+        return None
+    try:
+        return importlib.metadata.version("amd-kernels")
+    except importlib.metadata.PackageNotFoundError:
+        return "unversioned"
 
 
 @config
@@ -348,12 +442,25 @@ class KernelConfig:
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
+    deepep_v2_do_expand: bool = False
+    """Expand DeepEP v2 dispatch into one row per token/expert pair."""
+
+    deepep_v2_do_cpu_sync: bool = False
+    """Wait for DeepEP v2 receive counts to reduce unused capacity.
+
+    Requires eager execution; CPU count polling cannot be CUDA graph captured.
+    """
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
+
+    amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
+    """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
+    `AmdKernelsConfig`."""
 
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
@@ -377,12 +484,6 @@ class KernelConfig:
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
       or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
-    - "flashinfer_moe_ep_cake": Use FlashInfer's SM120 Cake persistent
-      MoE-EP megakernel (selects W4A4 NVFP4 `sm120_nvfp4_nvfp4_bf16_cake`
-      on SM120 NVFP4 checkpoints); requires expert parallelism
-    - "flashinfer_moe_ep_cake_nvfp4": Explicitly select FlashInfer's SM120
-      W4A4 NVFP4 Cake MoE-EP megakernel (`sm120_nvfp4_nvfp4_bf16_cake`);
-      requires SM120 and expert parallelism
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
@@ -401,6 +502,8 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
+      (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
@@ -458,14 +561,21 @@ class KernelConfig:
     """
 
     flashinfer_sparse_mla_kernel: FlashInferSparseMLAKernel = "auto"
-    """Kernel of the SM100 FLASHINFER_MLA_SPARSE backend for D576 sparse MLA.
-    Available options:
+    """Kernel for FlashInfer sparse MLA backends. Available options:
 
-    - "auto": prims_ts for nvfp4_ds_mla, and for a per-tensor fp8 cache under
-      DCP (decode_context_parallel_size > 1) when it can run; else trtllm-gen
-    - "trtllm": trtllm-gen; nvfp4_ds_mla caches cannot use this backend
-    - "prims_ts": FlashInfer's task-scheduled sparse MLA decode, also for a
+    - "auto": On SM100 FLASHINFER_MLA_SPARSE (D576), prims_ts for nvfp4_ds_mla,
+      and for a per-tensor fp8 cache under DCP
+      (decode_context_parallel_size > 1) when it can run; else trtllm-gen.
+      On SM120 FLASHINFER_MLA_SPARSE_DSV41, uses FlashInfer's default `sparse`
+      route with inline V4.1 KV records.
+    - "trtllm": SM100 trtllm-gen; nvfp4_ds_mla caches cannot use this backend
+    - "prims_ts": SM100 FlashInfer task-scheduled sparse MLA decode, also for a
       per-tensor fp8 cache
+    - "cake": SM120 DeepSeek-V4.1 opt-in FlashInfer Cake mixed-cache decode
+      (`backend="cake"`, `fp8_dsv41_fp4_ca`, BF16 compute) with page-footer KV
+      scales across prefill, decode, and DSpark draft layers; prefill and
+      shapes outside Cake's envelope fall back to `backend="sparse"` over the
+      same footer cache layout
     """
 
     linear_backend: LinearBackend = "auto"
@@ -526,14 +636,57 @@ class KernelConfig:
     experts' scales on each call, which saves memory (2.57 GiB on
     Qwen3.8-Flash-Next-FP4-Local) at some latency at higher batch sizes."""
 
-    flashinfer_moe_ep_combine_dtype: FlashInferMoeEpCombineDtype = "bf16"
-    """Return wire codec for FlashInfer SM120 Cake MegaMoE (`"bf16"` lossless
-    default, or `"int8"` per-64-element block quantization for lower combine
-    bandwidth)."""
+    flashinfer_moe_ep_nosync: bool = False
+    """Run the DeepSeek-V4.1 MXFP4 routed experts of a P/D decode instance (KV
+    consumer) on FlashInfer's SM120 nosync MegaMoE
+    (`sm120_mxfp4_mxfp8_bf16_nosync`: route exchange, MXFP8 dispatch,
+    FC1/SwiGLU/FC2 and BF16 combine in one persistent kernel per layer) in place
+    of `moe_backend` and `--all2all-backend`. The experts are kept in the
+    kernel's layout only, and a call with more than
+    `flashinfer_moe_ep_nosync_max_tokens` tokens on some rank runs as chunks,
+    the same number on every rank. Applies on SM120 under DP+EP with at most 32
+    EP ranks and EPLB off; other instances and deployments, and the DSpark/MTP
+    draft layers, keep the configured path and log why."""
 
-    flashinfer_moe_ep_row_schedule: FlashInferMoeEpRowSchedule = "auto"
-    """Expert tile row schedule for FlashInfer SM120 Cake MegaMoE (`"auto"`
-    per-GPU tile-count model, `"m64"`, or `"m128"`)."""
+    flashinfer_moe_ep_nosync_transport: FlashInferMoeEpNosyncTransport = "auto"
+    """How the nosync MegaMoE ranks reach each other: `"auto"` (PCIe
+    peer-to-peer where NCCL maps a pair, NCCL GIN over the NIC elsewhere, e.g.
+    across sockets and hosts), `"p2p"` (peer-to-peer only, one host) or
+    `"nic"` (NCCL GIN for every pair). GIN needs NCCL >= 2.30.7 with the Device
+    API and takes its RoCE traffic class from `NCCL_GIN_IB_TC`, else
+    `NCCL_IB_TC`."""
+
+    flashinfer_moe_ep_nosync_max_tokens: int = Field(
+        default=FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS,
+        ge=1,
+        le=FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS,
+    )
+    """Tokens per rank of one nosync MegaMoE call, which sizes the kernel's
+    workspace; larger calls run as chunks of this size."""
+
+    flashinfer_moe_ep_nosync_activation: FlashInferMoeEpNosyncActivation = "mxfp8"
+    """Activation format of the SM120 nosync MegaMoE GEMMs over the same
+    MXFP4 weights: `"mxfp8"` (default, W4A8) or `"mxfp4"` (opt-in W4A4:
+    quantizes staged inputs and SwiGLU outputs to E2M1 with UE8M0 per-32
+    scales, halving dispatched rows and intermediate activations)."""
+
+    pcie_ipc_rs_codec: Literal["bf16", "int8"] = "bf16"
+    """Wire codec for FlashInfer PCIe IPC reduce-scatter (`"bf16"` native
+    precision default, or `"int8"` 4+4 hierarchical block-128 symmetric INT8
+    on TP8 BF16 shapes divisible by 128)."""
+
+    token_parallel_row_codec: Literal["nvfp4", "bf16"] = "nvfp4"
+    """Row codec of the DeepSeek-V4.1 token-parallel MoE all-gather
+    (`VLLM_DSV41_TOKEN_PARALLEL`) for routed experts taking NVFP4 input:
+    `"nvfp4"` gathers each row quantized to NVFP4 with its top-k (~3.5x fewer
+    bytes than BF16) and hands the shared expert the dequantized rows, while
+    `"bf16"` gathers BF16 rows. Every step uses the one codec, so a token's
+    expert inputs do not depend on the batch; only the transport carrying the
+    rows (PCIe DMA ring, IPC or NCCL) is chosen per gather."""
+
+    mla_kv_b_proj_mxfp8: bool = False
+    """Quantize absorbed MLA `kv_b_proj` (`W_UK` / `W_UV`) weights to
+    rowwise-MXFP8 for the SM120 `b12x.gemm` BMM kernel."""
 
     @field_validator("moe_backend", mode="before")
     @classmethod
@@ -570,17 +723,19 @@ class KernelConfig:
         return value
 
     @field_validator(
-        "flashinfer_moe_ep_combine_dtype",
-        "flashinfer_moe_ep_row_schedule",
+        "flashinfer_moe_ep_nosync_transport",
+        "flashinfer_moe_ep_nosync_activation",
+        "pcie_ipc_rs_codec",
+        "token_parallel_row_codec",
         mode="before",
     )
     @classmethod
     def _normalize_flashinfer_moe_ep_options(cls, value: Any) -> Any:
         if isinstance(value, str):
-            return value.lower().replace("-", "_")
+            return value.strip().lower().replace("-", "_")
         return value
 
-    def compile_factors(self) -> CompileFactors:
+    def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
         Any new fields that affect compilation should be added to the hash.
         Any future fields that don't affect compilation should be excluded.
@@ -595,7 +750,13 @@ class KernelConfig:
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
-        return get_compile_factors(self, ignored_factors)
+        if include_ir_impls:
+            return get_compile_factors(self, ignored_factors)
+        # Eager dispatch depends on provider priority, but has no compiled
+        # artifact to invalidate when the provider source changes.
+        factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
+        factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
+        return factors
 
     @field_validator(
         "enable_flashinfer_autotune",
@@ -619,6 +780,12 @@ class KernelConfig:
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures
+            )
+            validate_deepep_v2_cpu_sync(
+                do_cpu_sync=self.deepep_v2_do_cpu_sync,
+                use_all2all=vllm_config.parallel_config.use_all2all,
+                all2all_backend=vllm_config.parallel_config.all2all_backend,
+                enforce_eager=vllm_config.model_config.enforce_eager,
             )
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
@@ -803,12 +804,7 @@ class CudaPlatformBase(Platform):
     @classmethod
     @cache
     def is_arch_support_pdl(cls) -> bool:
-        try:
-            device = torch.cuda.current_device()
-            major, _ = torch.cuda.get_device_capability(device)
-        except Exception:
-            return False
-        return major >= 9
+        return cls.has_device_capability(90)
 
 
 # NVML utils
@@ -827,8 +823,20 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     @cache
-    @with_nvml_context
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+        wp_preload = sys.modules.get("vllm.entrypoints.warm_pool_preload")
+        prefork_cap = (
+            wp_preload.get_prefork_device_capability()
+            if wp_preload is not None
+            else None
+        )
+        if prefork_cap is not None:
+            return DeviceCapability(major=prefork_cap[0], minor=prefork_cap[1])
+        return cls._get_device_capability_nvml(device_id)
+
+    @classmethod
+    @with_nvml_context
+    def _get_device_capability_nvml(cls, device_id: int = 0) -> DeviceCapability | None:
         try:
             physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
@@ -1104,18 +1112,28 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
         return None
 
 
-# Autodetect either NVML-enabled or non-NVML platform
-# based on whether NVML is available.
-nvml_available = False
-try:
+def _detect_nvml_available() -> bool:
+    """Autodetect NVML availability, reusing the fork-isolated probe during
+    warm-pool preload so the zygote never initializes NVML before `os.fork()`."""
+    wp_preload = sys.modules.get("vllm.entrypoints.warm_pool_preload")
+    prefork_nvml = (
+        wp_preload.get_prefork_nvml_probe() if wp_preload is not None else None
+    )
+    if prefork_nvml is not None:
+        return prefork_nvml[0]
+    available = False
     try:
-        pynvml.nvmlInit()
-        nvml_available = True
-    except Exception:
-        # On Jetson, NVML is not supported.
-        nvml_available = False
-finally:
-    if nvml_available:
-        pynvml.nvmlShutdown()
+        try:
+            pynvml.nvmlInit()
+            available = True
+        except Exception:
+            # On Jetson, NVML is not supported.
+            available = False
+    finally:
+        if available:
+            pynvml.nvmlShutdown()
+    return available
 
+
+nvml_available = _detect_nvml_available()
 CudaPlatform = NvmlCudaPlatform if nvml_available else NonNvmlCudaPlatform

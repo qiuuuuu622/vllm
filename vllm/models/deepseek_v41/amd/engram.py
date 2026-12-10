@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: disable-error-code="override"
 """Engram with a TP-sharded gate on gfx942 and gfx950."""
 
 import torch

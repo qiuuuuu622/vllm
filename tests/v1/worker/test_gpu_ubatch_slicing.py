@@ -7,6 +7,7 @@ cover that slicing, the decision to microbatch and the threaded execution of
 the microbatches.
 """
 
+import contextlib
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
@@ -49,6 +51,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     continued_tokens,
     create_ubatch_slices,
     merge_ubatch_outputs,
+    prefill_split_alignment,
     recurrent_split_point,
     request_boundary_split,
     slice_model_inputs,
@@ -1127,6 +1130,49 @@ def test_recurrent_split_point_keeps_bidirectional_spans_whole():
     )
 
 
+def test_recurrent_split_never_lands_on_a_prefill_checkpoint():
+    """Kernels export a checkpoint only strictly inside a query, so the
+    earlier microbatch could not end on one."""
+    prefill = np.array([True])
+
+    def split(num_tokens: int, computed: int, offset: int) -> int | None:
+        return recurrent_split_point(
+            np.array([num_tokens]),
+            np.array([computed]),
+            prefill,
+            1792,
+            checkpoints={2: {0: (offset, 7)}},
+        )
+
+    assert split(16414, 0, 8960) == 7168
+    # Offsets count from the chunk start, here after 1000 computed tokens.
+    assert split(16000, 1000, 7960) == 9752
+    # A checkpoint away from the midpoint leaves the split alone.
+    assert split(16414, 0, 16128) == 8960
+
+
+def test_microbatches_carry_their_own_prefill_checkpoints():
+    """Each microbatch keys a checkpoint by its own row, at an offset into its
+    part of the query; a split request's goes to the part holding it."""
+    input_batch = replace(
+        _make_input_batch([4, 16, 8], [4, 16, 8], _make_buffers()),
+        mamba_prefill_checkpoints={
+            0: {0: (2, 10), 1: (4, 11), 2: (4, 12)},
+            3: {1: (12, 13)},
+        },
+    )
+    buffers = _make_ubatch_buffers()
+    # Request 1 holds tokens 4-19; the first microbatch runs its first 8.
+    first = _slice_input_batch(
+        input_batch, UBatchSlice(slice(0, 2), slice(0, 12)), *buffers[0]
+    )
+    second = _slice_input_batch(
+        input_batch, UBatchSlice(slice(1, 3), slice(12, 28)), *buffers[1]
+    )
+    assert first.mamba_prefill_checkpoints == {0: {0: (2, 10), 1: (4, 11)}}
+    assert second.mamba_prefill_checkpoints == {0: {1: (4, 12)}, 3: {0: (4, 13)}}
+
+
 def test_microbatch_continuing_a_request_counts_its_computed_tokens():
     input_batch = _make_input_batch([16], [16], _make_buffers())
     buffers = _make_ubatch_buffers()
@@ -1213,3 +1259,461 @@ def test_single_request_continuation_rebases_token_history(
             sliced["inputs_embeds"], inputs["inputs_embeds"][offset:]
         )
         torch.testing.assert_close(sliced["input_ids"], inputs["input_ids"][offset:])
+
+
+def _make_alignment_config(
+    *,
+    dcp_size: int = 1,
+    cp_interleave: int = 1,
+    pcp_size: int = 1,
+    pp_size: int = 1,
+    block_size: int = 64,
+    enable_prefix_caching: bool = True,
+    enable_prompt_embeds: bool = False,
+    is_encoder_decoder: bool = False,
+    is_diffusion: bool = False,
+    runner_type: str = "generate",
+    is_causal: bool = True,
+) -> VllmConfig:
+    return cast(
+        VllmConfig,
+        SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=dcp_size,
+                cp_kv_cache_interleave_size=cp_interleave,
+                prefill_context_parallel_size=pcp_size,
+                pipeline_parallel_size=pp_size,
+            ),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=enable_prefix_caching,
+                block_size=block_size,
+            ),
+            model_config=SimpleNamespace(
+                enable_prompt_embeds=enable_prompt_embeds,
+                is_encoder_decoder=is_encoder_decoder,
+                is_diffusion=is_diffusion,
+                runner_type=runner_type,
+                hf_text_config=SimpleNamespace(is_causal=is_causal),
+            ),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+        ),
+    )
+
+
+def test_prefill_split_alignment_dcp_and_recurrent_models(monkeypatch):
+    import vllm.v1.worker.gpu.ubatch_utils as gpu_ubatch_utils
+
+    mamba_layers: dict[str, Any] = {}
+    monkeypatch.setattr(
+        gpu_ubatch_utils,
+        "get_layers_from_vllm_config",
+        lambda _cfg, _cls: mamba_layers,
+    )
+
+    # Pure-attention causal models split at any position without DCP and at
+    # full interleave cycles (dcp_size * cp_interleave) under DCP.
+    assert prefill_split_alignment(_make_alignment_config()) == 1
+    assert (
+        prefill_split_alignment(_make_alignment_config(dcp_size=8, cp_interleave=64))
+        == 512
+    )
+    assert (
+        prefill_split_alignment(_make_alignment_config(dcp_size=4, cp_interleave=64))
+        == 256
+    )
+    assert (
+        prefill_split_alignment(_make_alignment_config(dcp_size=8, cp_interleave=1))
+        == 8
+    )
+
+    # Structural exclusions disable intra-request splitting.
+    for kwargs in (
+        dict(pp_size=2),
+        dict(pcp_size=2),
+        dict(enable_prompt_embeds=True),
+        dict(is_encoder_decoder=True),
+        dict(is_diffusion=True),
+        dict(runner_type="pooling"),
+        dict(is_causal=False),
+    ):
+        assert (
+            prefill_split_alignment(
+                _make_alignment_config(dcp_size=8, cp_interleave=64, **kwargs)
+            )
+            is None
+        )
+
+    # Mamba/hybrid models honor block alignment and combine with DCP via lcm.
+    mamba_layers["m0"] = SimpleNamespace(shares_split_prefill_slot=True)
+    assert prefill_split_alignment(_make_alignment_config(block_size=1792)) == 1792
+    assert (
+        prefill_split_alignment(
+            _make_alignment_config(block_size=1792, dcp_size=8, cp_interleave=64)
+        )
+        == 3584
+    )
+
+    mamba_layers["m0"] = SimpleNamespace(shares_split_prefill_slot=False)
+    assert (
+        prefill_split_alignment(
+            _make_alignment_config(
+                enable_prefix_caching=True, dcp_size=8, cp_interleave=64
+            )
+        )
+        is None
+    )
+    assert (
+        prefill_split_alignment(
+            _make_alignment_config(
+                enable_prefix_caching=False, dcp_size=8, cp_interleave=64
+            )
+        )
+        == 512
+    )
+
+
+def test_dcp8_intra_request_split_points_and_guards():
+    alignment = 8 * 64  # DCP8 x cp_interleave=64
+    prefill = np.array([True])
+
+    # Cold 16K and 32K split cleanly in half, 512-aligned.
+    assert (
+        recurrent_split_point(np.array([16384]), np.array([0]), prefill, alignment)
+        == 8192
+    )
+    assert (
+        recurrent_split_point(np.array([32768]), np.array([0]), prefill, alignment)
+        == 16384
+    )
+    # 64K cached + 16K new splits at 8192 -> u0 ends at 73728 (multiple of 512).
+    assert (
+        recurrent_split_point(np.array([16384]), np.array([65536]), prefill, alignment)
+        == 8192
+    )
+    # Unaligned computed prefix (1000 + 4096) still places u0 end on a 512 multiple.
+    split = recurrent_split_point(
+        np.array([4096]), np.array([1000]), prefill, alignment
+    )
+    assert split == 2072
+    assert (1000 + split) % alignment == 0
+
+    # A single 512-token super-block cannot be split further.
+    assert (
+        recurrent_split_point(np.array([512]), np.array([65536]), prefill, alignment)
+        is None
+    )
+
+    # Unbalanced mixed burst (4x 1K cached + 1x 32K cold): splits inside the 32K
+    # request at the midpoint so both microbatches run 18432 tokens and the
+    # straddling request's u0 length (14336) is 512-aligned.
+    mixed_sched = np.array([1024, 1024, 1024, 1024, 32768])
+    mixed_comp = np.array([65536, 65536, 65536, 65536, 0])
+    mixed_prefill = np.ones(5, dtype=np.bool_)
+    mixed_split = recurrent_split_point(
+        mixed_sched, mixed_comp, mixed_prefill, alignment
+    )
+    assert mixed_split == 18432
+    assert (mixed_split - 4096) % alignment == 0
+
+    # Balanced multi-request batch keeps the request boundary.
+    assert (
+        recurrent_split_point(
+            np.array([8192, 8192]),
+            np.array([65536, 65536]),
+            np.array([True, True]),
+            alignment,
+        )
+        == 8192
+    )
+
+    # Under DCP, min_intra_req_tokens=8192 avoids splitting a short cached
+    # continuation inside a single request (64K+4096 would double KV gather),
+    # while still allowing request-boundary splits at 4096 total tokens and
+    # intra-request splits for >=8192-token requests.
+    assert (
+        recurrent_split_point(
+            np.array([4096]),
+            np.array([65536]),
+            prefill,
+            alignment,
+            min_intra_req_tokens=8192,
+        )
+        is None
+    )
+    assert (
+        recurrent_split_point(
+            np.array([2048, 2048]),
+            np.array([65536, 65536]),
+            np.array([True, True]),
+            alignment,
+            min_intra_req_tokens=8192,
+        )
+        == 2048
+    )
+    assert (
+        recurrent_split_point(
+            np.array([8192]),
+            np.array([65536]),
+            prefill,
+            alignment,
+            min_intra_req_tokens=8192,
+        )
+        == 4096
+    )
+    assert (
+        recurrent_split_point(
+            mixed_sched,
+            mixed_comp,
+            mixed_prefill,
+            alignment,
+            min_intra_req_tokens=8192,
+        )
+        == 18432
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton kernel needs CUDA")
+def test_dcp8_single_request_split_balances_local_seq_lens_and_slots():
+    dcp_size, cp_interleave = 8, 64
+    alignment = dcp_size * cp_interleave
+    cached, scheduled = 2048, 2048
+    split = recurrent_split_point(
+        np.array([scheduled]),
+        np.array([cached]),
+        np.array([True]),
+        alignment,
+    )
+    assert split == 1024
+
+    buffers = InputBuffers(
+        max_num_reqs=MAX_NUM_REQS,
+        max_num_tokens=scheduled,
+        device=torch.device("cuda:0"),
+    )
+    input_batch = replace(
+        _make_input_batch([scheduled], [cached + scheduled], buffers),
+        prefill_len_np=np.array([cached + scheduled], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([cached], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        has_prefill=True,
+    )
+    slices = create_ubatch_slices(input_batch, 2, split_point=split)
+    assert slices == [
+        UBatchSlice(slice(0, 1), slice(0, 1024)),
+        UBatchSlice(slice(0, 1), slice(1024, 2048)),
+    ]
+
+    full_slots = torch.arange(scheduled, dtype=torch.int64, device="cuda:0")
+    assert torch.equal(
+        torch.cat([full_slots[s.token_slice] for s in slices]), full_slots
+    )
+
+    for rank in range(dcp_size):
+        qsl_bufs = [
+            torch.zeros(MAX_NUM_REQS + 1, dtype=torch.int32, device="cuda:0")
+            for _ in range(2)
+        ]
+        seq_bufs = [
+            torch.zeros(MAX_NUM_REQS, dtype=torch.int32, device="cuda:0")
+            for _ in range(2)
+        ]
+        dcp_bufs = [
+            torch.zeros(MAX_NUM_REQS, dtype=torch.int32, device="cuda:0")
+            for _ in range(2)
+        ]
+        u0 = _slice_input_batch(
+            input_batch,
+            slices[0],
+            qsl_bufs[0],
+            seq_bufs[0],
+            dcp_bufs[0],
+            dcp_size=dcp_size,
+            dcp_rank=rank,
+            cp_interleave=cp_interleave,
+        )
+        u1 = _slice_input_batch(
+            input_batch,
+            slices[1],
+            qsl_bufs[1],
+            seq_bufs[1],
+            dcp_bufs[1],
+            dcp_size=dcp_size,
+            dcp_rank=rank,
+            cp_interleave=cp_interleave,
+        )
+        assert u0.seq_lens.tolist() == [cached + split]
+        assert u1.seq_lens.tolist() == [cached + scheduled]
+        assert u0.num_computed_tokens_np.tolist() == [cached]
+        assert u1.num_computed_tokens_np.tolist() == [cached + split]
+        assert u0.dcp_local_seq_lens is not None and u1.dcp_local_seq_lens is not None
+        # Every rank holds the exact same local length in u0 and u1.
+        assert u0.dcp_local_seq_lens.tolist() == [(cached + split) // dcp_size]
+        assert u1.dcp_local_seq_lens.tolist() == [(cached + scheduled) // dcp_size]
+
+
+def _make_cpu_ubatch_runner(monkeypatch: pytest.MonkeyPatch) -> UBatchRunner:
+    """Build a real `UBatchRunner` on CPU with stubbed CUDA streams/events."""
+    import vllm.v1.worker.gpu.ubatch_utils as gpu_ubatch_utils
+    import vllm.v1.worker.ubatching as ubatching_mod
+    from vllm.platforms import current_platform
+
+    dummy_stream = SimpleNamespace(name="compute")
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(torch, "Event", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(gpu_ubatch_utils, "current_stream", lambda: dummy_stream)
+    monkeypatch.setattr(ubatching_mod, "current_stream", lambda: dummy_stream)
+    monkeypatch.setattr(
+        gpu_ubatch_utils,
+        "create_sm_control_context",
+        lambda pc: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        current_platform, "prepare_ubatch_streams", lambda *a, **kw: None
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        compilation_config=CompilationConfig(),
+        parallel_config=SimpleNamespace(
+            num_ubatches=2,
+            data_parallel_size=1,
+            decode_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
+            dbo_schedule="default",
+        ),
+    )
+    return UBatchRunner(
+        vllm_config=cast(VllmConfig, vllm_config),
+        device=torch.device("cpu"),
+        model_state=cast(
+            ModelState,
+            SimpleNamespace(request_inputs=(), request_history_inputs=()),
+        ),
+        attn_groups=[],
+        kv_cache_config=cast(KVCacheConfig, SimpleNamespace()),
+        max_num_reqs=8,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_ubatch_runner_reuses_persistent_worker_threads_and_shuts_down(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Persistent worker threads are created lazily on first run, reused across
+    steps, cleanly shut down on `close()`, and cleaned up on GC."""
+    import gc
+
+    runner = _make_cpu_ubatch_runner(monkeypatch)
+    # Workers are created lazily, never in __init__.
+    assert runner._workers == []
+
+    ubatch_state = _make_ubatch_state(
+        runner.vllm_config,
+        [
+            UBatchSlice(slice(0, 2), slice(0, 4)),
+            UBatchSlice(slice(2, 4), slice(4, 8)),
+        ],
+    )
+    model_inputs = _make_model_inputs(8, torch.device("cpu"))
+    step_tids: list[dict[int, int]] = []
+
+    class _RecordingModel(torch.nn.Module):
+        def forward(self, input_ids, positions, **kwargs):
+            uid = dbo_current_ubatch_id()
+            step_tids[-1][uid] = threading.get_ident()
+            dbo_yield()
+            return (input_ids * 3 + positions).float().unsqueeze(-1)
+
+    model = _RecordingModel()
+    expected = (
+        (model_inputs["input_ids"] * 3 + model_inputs["positions"])
+        .float()
+        .unsqueeze(-1)
+    )
+    for _ in range(3):
+        step_tids.append({})
+        out = runner.run(model, model_inputs, ubatch_state)
+        torch.testing.assert_close(out, expected)
+
+    # Exact same two OS worker threads reused across all 3 steps.
+    assert len(set(step_tids[0].values())) == 2
+    assert step_tids[0] == step_tids[1] == step_tids[2]
+    threads = [w.thread for w in runner._workers if w is not None]
+    assert len(threads) == 2
+    assert all(t.is_alive() for t in threads)
+
+    # Explicit close stops and joins all worker threads idempotently.
+    runner.close()
+    assert all(not t.is_alive() for t in threads)
+    assert runner._workers == []
+    runner.close()
+
+    # Subsequent run lazily spawns fresh workers; GC finalizer shuts them down.
+    step_tids.append({})
+    out = runner.run(model, model_inputs, ubatch_state)
+    torch.testing.assert_close(out, expected)
+    respawned_threads = [w.thread for w in runner._workers if w is not None]
+    assert len(respawned_threads) == 2
+    assert all(t.is_alive() for t in respawned_threads)
+    del runner
+    gc.collect()
+    assert all(not t.is_alive() for t in respawned_threads)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("failed_ubatch", [0, 1])
+def test_ubatch_runner_propagates_error_and_recovers_on_next_step(
+    monkeypatch: pytest.MonkeyPatch, failed_ubatch: int
+):
+    """A failing microbatch raises `RuntimeError` chained to the original error,
+    exits the failed worker thread, and lets subsequent steps recover cleanly."""
+    runner = _make_cpu_ubatch_runner(monkeypatch)
+    ubatch_state = _make_ubatch_state(
+        runner.vllm_config,
+        [
+            UBatchSlice(slice(0, 2), slice(0, 4)),
+            UBatchSlice(slice(2, 4), slice(4, 8)),
+        ],
+    )
+    model_inputs = _make_model_inputs(8, torch.device("cpu"))
+    failed_threads: list[threading.Thread] = []
+
+    class _FlakyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.should_fail = True
+
+        def forward(self, input_ids, positions, **kwargs):
+            uid = dbo_current_ubatch_id()
+            if self.should_fail and uid == failed_ubatch:
+                failed_threads.append(threading.current_thread())
+                raise ValueError("boom")
+            if self.should_fail and failed_ubatch == 0:
+                return input_ids.float().unsqueeze(-1)
+            dbo_yield()
+            if self.should_fail and failed_ubatch == 1:
+                failed_threads[0].join(timeout=5.0)
+                assert not failed_threads[0].is_alive()
+            return (input_ids + positions).float().unsqueeze(-1)
+
+    model = _FlakyModel()
+    try:
+        with pytest.raises(
+            RuntimeError, match=f"Microbatch {failed_ubatch} of 2 failed"
+        ) as exc_info:
+            runner.run(model, model_inputs, ubatch_state)
+        assert isinstance(exc_info.value.__cause__, ValueError)
+        assert not failed_threads[0].is_alive()
+
+        # Next healthy step replaces the exited worker and succeeds.
+        model.should_fail = False
+        out = runner.run(model, model_inputs, ubatch_state)
+        expected = (
+            (model_inputs["input_ids"] + model_inputs["positions"])
+            .float()
+            .unsqueeze(-1)
+        )
+        torch.testing.assert_close(out, expected)
+    finally:
+        runner.close()

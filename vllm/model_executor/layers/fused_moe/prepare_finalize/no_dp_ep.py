@@ -43,9 +43,15 @@ class MoEPrepareAndFinalizeNoDPEPModular(mk.FusedMoEPrepareAndFinalizeModular):
         # No collectives: microbatches hand off at the all-reduce instead.
         return True
 
+    def supports_prequantized_input(self) -> bool:
+        return True
+
     def supports_deferred_moe_finalize(self) -> bool:
         # finalize() here is the top-k weight-and-reduce and nothing else,
         # which is exactly the work a deferring consumer takes over.
+        return True
+
+    def supports_accumulate_into_output(self) -> bool:
         return True
 
     @property
@@ -74,7 +80,13 @@ class MoEPrepareAndFinalizeNoDPEPModular(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
     ) -> mk.PrepareResultType:
+        if a1_scale is not None:
+            # The caller quantized the input; the experts take it as it is.
+            assert not apply_router_weight_on_input
+            return a1, a1_scale, None, None, None
+
         if apply_router_weight_on_input:
             topk = topk_ids.size(1)
             # TODO: this only works for topK=1, will need to update for topK>1

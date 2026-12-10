@@ -60,7 +60,6 @@ def _get_pass_configs() -> dict[Any, Any]:
     _ensure_tilelang_imported()
     pass_configs: dict[Any, Any] = {
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
     }
     if current_platform.is_cuda():
         pass_configs[tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL] = 10

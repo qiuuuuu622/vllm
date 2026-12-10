@@ -19,6 +19,8 @@ class DeepseekV4GroupedWoA(ColumnParallelLinear):
     `g * o_lora_rank : (g + 1) * o_lora_rank`.
     """
 
+    wo_a_inv_rope_spec: tuple[int, int, int] | None = None
+
     def __init__(
         self, input_size: int, output_size: int, *, n_groups: int, **kwargs
     ) -> None:

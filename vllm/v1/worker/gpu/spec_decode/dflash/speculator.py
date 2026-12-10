@@ -3,6 +3,7 @@
 import copy
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -28,6 +29,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    build_dflash_draft_vllm_config,
     load_dflash_model,
     with_draft_dtype,
 )
@@ -36,12 +38,33 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
+from vllm.v1.worker.gpu.tail_window import tail_window_mask
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
 
 
+def _sliding_window_tail_rows(
+    query_start_loc_np: np.ndarray,
+    num_reqs: int,
+    window: int,
+) -> np.ndarray | None:
+    """Sorted token row indices belonging to each request's trailing `<= window`
+    rows, or `None` when every request already fits inside `window`."""
+    if num_reqs <= 0 or window <= 0:
+        return None
+    query_start_loc = query_start_loc_np[: num_reqs + 1]
+    if not (np.diff(query_start_loc) > window).any():
+        return None
+    return np.flatnonzero(
+        tail_window_mask(query_start_loc, int(query_start_loc[-1]), window)
+    )
+
+
 class DFlashSpeculator(DraftModelSpeculator):
+    # Queries are the anchor and mask tokens; the prompt reaches the draft as
+    # target hidden states, so no prompt position is embedded.
+    embeds_prompt_tokens = False
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
     # Whether the draft pass may run on fewer mask positions than
     # num_speculative_tokens (SpeculativeConfig.narrow_dflash_draft_block).
@@ -51,12 +74,44 @@ class DFlashSpeculator(DraftModelSpeculator):
         parallel_config = vllm_config.parallel_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
-        vllm_config = copy.copy(vllm_config)
-        vllm_config.parallel_config = replace(
-            parallel_config,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
+        speculator_config = speculative_config.speculator_config
+        assert isinstance(speculator_config, DFlashSpeculatorConfig)
+        self._replicated_pcp_draft = (
+            parallel_config.prefill_context_parallel_size > 1
+            and speculator_config.base_method == "dflash"
+            and speculator_config.pcp_unsupported_reason(parallel_config) is None
         )
+        if (
+            self._replicated_pcp_draft
+            and parallel_config.enable_eplb
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+        ):
+            draft_uses_eplb = (
+                speculative_config.draft_enable_eplb
+                and speculator_config.supports_draft_eplb(
+                    speculative_config.draft_model_config
+                )
+            )
+            if not draft_uses_eplb:
+                # Apply draft-only settings before validating PCP=1.
+                draft_speculative_config = copy.copy(speculative_config)
+                draft_speculative_config.draft_enable_eplb = False
+                vllm_config = draft_speculative_config.apply_draft_eplb_overrides(
+                    vllm_config
+                )
+        draft_dcp = speculative_config.draft_decode_context_parallel_size
+        if parallel_config.prefill_context_parallel_size != 1 or (
+            draft_dcp and draft_dcp != parallel_config.decode_context_parallel_size
+        ):
+            vllm_config = copy.copy(vllm_config)
+            vllm_config.parallel_config = replace(
+                vllm_config.parallel_config,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=(
+                    draft_dcp or parallel_config.decode_context_parallel_size
+                ),
+            )
         super().__init__(vllm_config, device)
 
         # See SpeculativeConfig.prefill_context_kv_only.
@@ -68,13 +123,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
 
-        # Multimodal inputs not currently supported.
-        self.supports_mm_inputs = False
-
         # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.
-        speculator_config = speculative_config.speculator_config
-        assert isinstance(speculator_config, DFlashSpeculatorConfig)
         self.sample_from_anchor = speculator_config.sample_from_anchor
         self.num_query_per_req = speculator_config.num_query_tokens
 
@@ -93,6 +143,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
 
+        # Mask positions per request in the current draft pass. It is below
+        # num_speculative_steps only with narrow_dflash_draft_block.
+        self.num_draft_steps = self.num_speculative_steps
+
         # Fixed-address inputs of the FULL graph's context step: the target's aux
         # hidden states and, for an anchor that reads them, the rejected counts.
         self._aux_staging: torch.Tensor | None = None
@@ -103,9 +157,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             aux_layers
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not self._replicated_pcp_draft
         ):
             self._aux_staging = torch.zeros(
-                self._num_graph_context_tokens(self.max_num_reqs),
+                self._num_graph_context_tokens(
+                    self.max_num_reqs, self.num_speculative_steps
+                ),
                 len(aux_layers) * vllm_config.model_config.get_hidden_size(),
                 # Holds the target's hidden states, so it takes the target's
                 # dtype; combine_hidden_states casts them to the draft's.
@@ -133,9 +190,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.num_speculative_steps, dtype=torch.int32, device=device
         ).repeat(self.max_num_reqs)
 
-        # Mask positions per request in the current draft pass. It is below
-        # num_speculative_steps only with narrow_dflash_draft_block.
-        self.num_draft_steps = self.num_speculative_steps
         self.draft_block_steps = self._get_draft_block_steps(speculative_config)
         self._sample_cols = {
             k: torch.arange(k, dtype=torch.int32, device=device).repeat(
@@ -147,6 +201,7 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
+        self._context_kv_sliding_window: int | None = None
 
     def _get_draft_block_steps(self, speculative_config) -> list[int]:
         """The mask-position counts the draft pass can run with."""
@@ -204,6 +259,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         wants_full = (
             cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not self._replicated_pcp_draft
         )
         supports_full = (
             self.attn_cg_support.min_cg_support.value
@@ -249,6 +305,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             prepare_forward=self._prepare_graph_forward,
             set_query_len=lambda q: self._set_num_draft_steps(
                 q - self.num_query_per_req + self.num_speculative_steps
+            ),
+            get_num_context_tokens=lambda num_reqs, q: self._num_graph_context_tokens(
+                num_reqs, q - self.num_query_per_req + self.num_speculative_steps
             ),
             progress_bar_desc=f"Capturing {self._speculator_name.lower()} CUDA graphs",
         )
@@ -307,7 +366,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        return load_dflash_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_dflash_draft_vllm_config(self.vllm_config)
+        return load_dflash_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
 
     def free_unused_weights(self, target_model: nn.Module) -> None:
         """With context_kv_only, keep only the weights of the modules that store
@@ -389,6 +453,23 @@ class DFlashSpeculator(DraftModelSpeculator):
         ]
         assert self.draft_kv_cache_group_ids, "No draft attention groups found."
         self.draft_kv_cache_group_id = self.draft_kv_cache_group_ids[0]
+        draft_windows = [
+            params.sliding_window
+            for gid in self.draft_kv_cache_group_ids
+            if issubclass(
+                kv_cache_config.kv_cache_groups[gid].manager_cls, SlidingWindowManager
+            )
+            and isinstance(
+                params := kv_cache_config.kv_cache_groups[gid].manager_config.params,
+                SlidingWindowManager.Params,
+            )
+        ]
+        self._context_kv_sliding_window = (
+            max(draft_windows)
+            if len(draft_windows) == len(self.draft_kv_cache_group_ids)
+            and draft_windows
+            else None
+        )
 
         # Per-group context slot buffers for the precompute (one row per group).
         self._context_slot_mappings = make_slot_mappings(
@@ -420,6 +501,19 @@ class DFlashSpeculator(DraftModelSpeculator):
                     )
                 }
 
+    def _is_draft_dp_local(self) -> bool:
+        """Whether the draft model replicates MoE weights locally per DP rank
+        (no DP/EP collectives in the draft forward pass)."""
+        draft_vllm_config = getattr(self, "_draft_vllm_config", None)
+        if draft_vllm_config is None:
+            return False
+        draft_parallel = draft_vllm_config.parallel_config
+        return (
+            self.dp_size > 1
+            and not draft_parallel.enable_expert_parallel
+            and draft_parallel.data_parallel_size == 1
+        )
+
     @torch.inference_mode()
     def _run_model(
         self,
@@ -430,12 +524,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> torch.Tensor:
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
+        if self._is_draft_dp_local():
+            forward_vllm_config = self._draft_vllm_config
+            forward_num_tokens_across_dp = None
+        else:
+            forward_vllm_config = self.vllm_config
+            forward_num_tokens_across_dp = num_tokens_across_dp
         with set_forward_context(
             attn_metadata,
-            self.vllm_config,
+            forward_vllm_config,
             num_tokens=num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
-            num_tokens_across_dp=num_tokens_across_dp,
+            num_tokens_across_dp=forward_num_tokens_across_dp,
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
             is_padding=self.input_buffers.is_padding[:num_tokens],
@@ -482,9 +582,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs, num_steps
         )
 
-    def _num_graph_context_tokens(self, num_reqs: int) -> int:
+    def _num_graph_context_tokens(
+        self, num_reqs: int, num_steps: int | None = None
+    ) -> int:
         # Context rows a captured draft step stores: one full verify per request.
-        return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
+        steps = self.num_draft_steps if num_steps is None else num_steps
+        return min(num_reqs * (steps + 1), self.max_num_tokens)
 
     def _context_slots(
         self, start: int, end: int, dummy_run: bool
@@ -513,6 +616,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
         dummy_run: bool,
+        input_batch: InputBatch | None = None,
     ) -> None:
         """Store the drafter's context K/V of the target's tokens. A drafter that
         only stores its context K/V and has `store_context_kv` projects it from
@@ -522,11 +626,39 @@ class DFlashSpeculator(DraftModelSpeculator):
             and aux_hidden_states
             and hasattr(self.model, "store_context_kv")
         ):
-            self.model.store_context_kv(
-                torch.cat([h[:num_tokens] for h in aux_hidden_states], dim=-1),
-                self.context_positions[:num_tokens],
-                self._context_slots(0, num_tokens, dummy_run),
+            positions = self.context_positions[:num_tokens]
+            slots = self._context_slots(0, num_tokens, dummy_run)
+            tail_rows_np = (
+                _sliding_window_tail_rows(
+                    input_batch.query_start_loc_np,
+                    input_batch.num_reqs,
+                    self._context_kv_sliding_window,
+                )
+                if not dummy_run
+                and input_batch is not None
+                and self._context_kv_sliding_window is not None
+                else None
             )
+            if tail_rows_np is not None:
+                row_idx = torch.from_numpy(tail_rows_np).to(
+                    device=aux_hidden_states[0].device, non_blocking=True
+                )
+                aux_cat = torch.cat(
+                    [h.index_select(0, row_idx) for h in aux_hidden_states], dim=-1
+                )
+                positions = positions.index_select(0, row_idx)
+                if isinstance(slots, list):
+                    slots = [
+                        None if s is None else s.index_select(0, row_idx)
+                        for s in slots
+                    ]
+                elif slots is not None:
+                    slots = slots.index_select(0, row_idx)
+            else:
+                aux_cat = torch.cat(
+                    [h[:num_tokens] for h in aux_hidden_states], dim=-1
+                )
+            self.model.store_context_kv(aux_cat, positions, slots)
             return
         self._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
         self._precompute_context_kv(0, num_tokens, dummy_run)
@@ -569,8 +701,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         inside the FULL graph, so it must not sync with the host."""
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # Every draft logits write goes through sample_draft.
-        return True
+        # PCP draft synchronization indexes logits by request slot.
+        return not self._replicated_pcp_draft
 
     @torch.inference_mode()
     def propose(
@@ -657,10 +789,14 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
-            self.block_tables.gather_block_tables(
-                input_batch.idx_mapping, num_reqs_padded=num_reqs
-            )
+        if self.pcp_manager is not None:
+            if not dummy_run:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=num_reqs
+                )
+            elif self._replicated_pcp_draft:
+                # The target's dummy run only initializes PCP-local tables.
+                self.block_tables.get_dummy_block_tables(num_reqs)
 
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
@@ -709,31 +845,52 @@ class DFlashSpeculator(DraftModelSpeculator):
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
             self._store_context_kv(
-                num_target_tokens, last_hidden_states, aux_hidden_states, dummy_run
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                dummy_run,
+                input_batch=input_batch,
             )
             return self.draft_tokens[:num_reqs]
 
-        batch_sync, num_batch_tokens = (
-            self._build_uniform_batch_dp_sync(
-                dp_sync_state,
+        if self._is_draft_dp_local():
+            # Draft MoE is replicated locally per DP rank (no DP/EP collectives),
+            # so dispatch CUDA graphs using this rank's own request count.
+            batch_sync = None
+            batch_desc, _ = dispatch_cg_and_sync_dp(
+                self.query_cudagraph_manager,
                 num_reqs,
-                num_query_per_req,
+                num_query_tokens,
+                uniform_token_count=num_query_per_req,
+                dp_size=1,
+                dp_rank=0,
+                need_eager=is_profile,
+                dp_sync_state=None,
+                parallel_config=self._draft_vllm_config.parallel_config,
             )
-            if dp_sync_state is not None
-            else (None, num_query_tokens)
-        )
-        # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
-        batch_desc, batch_sync = dispatch_cg_and_sync_dp(
-            self.query_cudagraph_manager,
-            num_reqs,
-            num_batch_tokens,
-            uniform_token_count=num_query_per_req,
-            dp_size=self.dp_size,
-            dp_rank=self.dp_rank,
-            need_eager=is_profile,
-            dp_sync_state=batch_sync,
-            parallel_config=self.vllm_config.parallel_config,
-        )
+        else:
+            batch_sync, num_batch_tokens = (
+                self._build_uniform_batch_dp_sync(
+                    dp_sync_state,
+                    num_reqs,
+                    num_query_per_req,
+                )
+                if dp_sync_state is not None
+                else (None, num_query_tokens)
+            )
+            # Every DFlash step has exactly num_query_per_req tokens, so we can
+            # use FULL CGs.
+            batch_desc, batch_sync = dispatch_cg_and_sync_dp(
+                self.query_cudagraph_manager,
+                num_reqs,
+                num_batch_tokens,
+                uniform_token_count=num_query_per_req,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+                need_eager=is_profile,
+                dp_sync_state=batch_sync,
+                parallel_config=self.vllm_config.parallel_config,
+            )
         num_tokens_padded = batch_desc.num_tokens
         num_tokens_across_dp = (
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
@@ -1008,9 +1165,10 @@ def _prepare_dflash_inputs_kernel(
         mask=is_query,
         other=0,
     ).to(tl.int64)
-    # A null block or a query position at/past max_model_len is never a
-    # writable cache slot. Clamping q_block_num above can otherwise alias an
-    # out-of-range query position onto the request's final context block.
+    # A null block is never a writable cache slot. This can occur when a
+    # sliding-window block table contains evicted/global padding entries.
+    # Neither is a position past the context limit: its clamped block lookup
+    # would land on the slot of an earlier position.
     q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
     local_q_slot = cp_local_slot(
         query_pos,
@@ -1057,9 +1215,10 @@ def _prepare_dflash_inputs_kernel(
             tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
         )
         # Copy sampling state.
+        draft_temp = tl.load(temperature_ptr + req_state_idx)
         tl.store(
             out_temperature_ptr + req_state_idx,
-            tl.load(temperature_ptr + req_state_idx),
+            draft_temp,
         )
         tl.store(out_seeds_ptr + req_state_idx, tl.load(seeds_ptr + req_state_idx))
 

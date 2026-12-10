@@ -12,18 +12,22 @@ the MXFP8 linear layers and of the MXFP4 routed experts:
   size to a multiple of 64 instead of 128, and leave their top-k reduction to
   the next mHC boundary. vLLM picks the experts' backend: Marlin on A100,
   Humming on H100 unless `--moe-backend marlin` is given.
+- On SM120 DP+EP decode instances with `flashinfer_moe_ep_nosync`, the target
+  model's MXFP4 experts run on FlashInfer's nosync MegaMoE alone.
 
 Every other GPU gets the stock methods.
 """
 
 from __future__ import annotations
 
+import copy
 import functools
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+import regex as re
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -33,26 +37,58 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
     fused_marlin_moe,
 )
+from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+    FlashInferNosyncMoE,
+    NosyncSettings,
+    bind_expert_weights,
+    capability_reason,
+    device_capability,
+    log_nosync_off,
+    nosync_expert_weights,
+    nosync_settings,
+    unsupported_reasons,
+    warn_if_gin_traffic_class_unset,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptNvFp4Config,
+    ModelOptNvFp4FusedMoE,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig, RoutedExperts
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        FusedMoEQuantConfig,
+    )
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         ExpertTokensMetadata,
+        FusedMoEExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
     )
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
 logger = init_logger(__name__)
+
+# The decoder layer index in a routed-experts layer's name.
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def mxfp8_linear_as_bf16() -> bool:
@@ -84,6 +120,27 @@ def mxfp8_linear_as_bf16() -> bool:
 GEMV_MAX_ROWS = 24
 
 
+def pack_for_gemv(
+    weight: torch.Tensor, scales: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The GEMV kernel's copy of an MXFP8 weight `[N, K]` with row-expanded
+    UE8M0 scales `[N, K / 32]`, or None for a weight it cannot take: a
+    shape that is not whole 32 x 32 blocks, scales that differ within a block's
+    rows, or a scale above `2^7`."""
+    from .specialized_decode.ampere.gemv import GROUP, MAX_SCALE_CODE, pack_weight
+
+    n, k = weight.shape
+    if weight.element_size() != 1 or n % GROUP or k % GROUP:
+        return None
+    codes = scales[:n, : k // GROUP].contiguous().view(torch.uint8)
+    blocks = codes.view(n // GROUP, GROUP, k // GROUP)
+    if not torch.equal(blocks, blocks[:, :1].expand_as(blocks)):
+        return None
+    if int(codes.max()) > MAX_SCALE_CODE:
+        return None
+    return pack_weight(weight, codes)
+
+
 @functools.cache
 def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
     """`ModelOptLinearMethod` with the MXFP8 weights dequantized to BF16 at
@@ -93,6 +150,7 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         DecodeGemvPolicy,
         apply_decode_gemv,
         attach_decode_gemv,
+        restore_decode_gemv,
     )
     from vllm.model_executor.kernels.linear.mxfp8.emulation import (
         EmulationMxfp8LinearKernel,
@@ -110,7 +168,14 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
         """BF16 cuBLAS on the weights dequantized at load, and the FP8 GEMV
         on a packed copy of the FP8 weights for small decode steps."""
 
+        def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+            if self.config.bmm_batch_size is None:
+                restore_decode_gemv(layer, policy, super().apply_weights)
+
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if is_weights_pre_processed():
+                self.restore_pre_processed_weights(layer)
+                return
             weight, scales = layer.weight, layer.weight_scale
             assert isinstance(weight, torch.Tensor)
             assert isinstance(scales, torch.Tensor)
@@ -328,6 +393,7 @@ class DeferringHummingExperts(HummingIndexedExperts):
         workspace2: torch.Tensor,
         expert_tokens_meta: ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
+        a1q_scale2: torch.Tensor | None = None,
     ) -> UnfinalizedMoEOutput | None:
         # The layer routes the output by the same answer, so a call it defers
         # must defer.
@@ -348,6 +414,7 @@ class DeferringHummingExperts(HummingIndexedExperts):
                 workspace2,
                 expert_tokens_meta,
                 apply_router_weight_on_input,
+                a1q_scale2=a1q_scale2,
             )
             return None
         if expert_map is not None or apply_router_weight_on_input:
@@ -368,6 +435,7 @@ class DeferringHummingExperts(HummingIndexedExperts):
             workspace2,
             expert_tokens_meta,
             apply_router_weight_on_input,
+            a1q_scale2=a1q_scale2,
         )
         num_routes = topk_ids.numel()
         return UnfinalizedMoEOutput(
@@ -382,11 +450,189 @@ class DeferringHummingExperts(HummingIndexedExperts):
 
 
 class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
-    """The MXFP4 routed experts on SM12x: Humming's indexed experts that can
-    defer their top-k reduction (`DeferringHummingExperts`)."""
+    """The MXFP4 routed experts on SM12x: prefer Humming under
+    `moe_backend="auto"` so SM12x MXFP4 layers (including MTP/DSpark draft
+    layers) run native MXFP8 W4A8 (`HummingGroupedExperts` for EP non-batched,
+    `BatchedHummingGroupedExperts` for batched EP, and `DeferringHummingExperts`
+    when indexed experts are selected) instead of falling through to
+    `DeepGemmFP4Experts`.
+
+    With `flashinfer_moe_ep_nosync` on a DP+EP decode instance, the target
+    model's layers run on FlashInfer's SM120 nosync MegaMoE instead
+    (`FlashInferNosyncMoE`): their experts take its layout, and they get no
+    Humming weights or modular kernel. A layer the kernel cannot serve keeps
+    Humming alone, and so do the DSpark/MTP draft layers, which hold their own
+    experts."""
+
+    _nosync_settings: NosyncSettings | None = None
+    _nosync: FlashInferNosyncMoE | None = None
+    # DSpark/MTP draft layers come after the target's (`DeepseekV4MoE`).
+    _num_target_layers: int | None = None
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
+        if self.experts_cls is HummingIndexedExperts:
+            self.experts_cls = DeferringHummingExperts
+        vllm_config = get_current_vllm_config_or_none()
+        self._nosync_settings = nosync_settings(vllm_config)
+        self._num_target_layers = getattr(
+            getattr(getattr(vllm_config, "model_config", None), "hf_config", None),
+            "num_hidden_layers",
+            None,
+        )
+
+    @property
+    def supports_internal_mk(self) -> bool:
+        # The nosync kernel exchanges the tokens itself: the runner must not
+        # gather the DP ranks' rows around it.
+        return self._nosync is not None or super().supports_internal_mk
+
+    def _is_draft_layer(self, layer_name: str) -> bool:
+        match = _LAYER_INDEX_RE.search(layer_name)
+        return (
+            match is not None
+            and self._num_target_layers is not None
+            and int(match.group(1)) >= self._num_target_layers
+        )
+
+    def _uses_nosync(self, layer: RoutedExperts) -> bool:
+        """Whether the layer's experts go to the nosync kernel: a target model
+        layer of a decode instance that opted in, with nothing in the
+        deployment, the process or the layer ruling it out."""
+        settings = self._nosync_settings
+        if settings is None:
+            return False
+        if self._is_draft_layer(layer.layer_name):
+            log_nosync_off(
+                "the DSpark/MTP draft layers",
+                ("their own experts; the nosync kernel serves the target model's",),
+                info=True,
+            )
+            return False
+        reasons = unsupported_reasons(layer, settings)
+        if reasons:
+            log_nosync_off("the routed experts", reasons)
+            return False
+        if is_weights_pre_processed():
+            raise ValueError(
+                "flashinfer_moe_ep_nosync rearranges the checkpoint's MXFP4 routed "
+                "experts at load and cannot take weights processed elsewhere (the "
+                "IPC weight cache, a kernel-format reload): load the checkpoint or "
+                "turn flashinfer_moe_ep_nosync off"
+            )
+        return True
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        experts = cast("RoutedExperts", layer)
+        if self._nosync is not None:
+            raise NotImplementedError(
+                "reloading weights is not supported with flashinfer_moe_ep_nosync"
+            )
+        if not self._uses_nosync(experts):
+            super().process_weights_after_loading(experts)
+            return
+        settings = self._nosync_settings
+        assert settings is not None
+        weights = nosync_expert_weights(experts)
+        try:
+            nosync = FlashInferNosyncMoE(self.moe, settings, weights)
+        except ValueError as error:  # FlashInfer's own geometry checks
+            log_nosync_off("the routed experts", (str(error),))
+            del weights
+            super().process_weights_after_loading(experts)
+            return
+        bind_expert_weights(experts, weights)
+        expert_bytes = sum(
+            t.nbytes
+            for t in (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale)
+        )
+        del weights
+        warn_if_gin_traffic_class_unset(settings)
+        nosync.warmup()
+        self._nosync = nosync
+        logger.info_once(
+            "flashinfer_moe_ep_nosync: the routed experts run on FlashInfer's SM120 "
+            "nosync MegaMoE over %d EP ranks (transport %r, activation %r) in calls "
+            "of up to %d tokens per rank, larger batches in chunks; each layer holds "
+            "its experts once, %.0f MiB in the kernel's layout.",
+            self.moe.ep_size,
+            settings.transport,
+            settings.activation,
+            nosync.capacity,
+            expert_bytes / 2**20,
+        )
+
+    def get_fused_moe_quant_config(
+        self, layer: RoutedExperts
+    ) -> FusedMoEQuantConfig | None:
+        # The nosync kernel quantizes its input itself: no modular kernel.
+        if self._nosync is not None:
+            return None
+        return super().get_fused_moe_quant_config(layer)
+
+    def apply(  # type: ignore[override]
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor | QuantizedActivation,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: EplbLayerState | None = None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        if self._nosync is not None:
+            # No modular kernel: the rows arrive unquantized (no
+            # `routed_input_quant_key`), and the runner runs the shared experts.
+            assert isinstance(x, torch.Tensor)
+            return self._nosync.apply(x, topk_weights, topk_ids)
+        return super().apply(
+            layer,
+            x,  # type: ignore[arg-type]  # its modular kernel takes both
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+            eplb_state,
+        )
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[FusedMoEExperts] | None]:
+        if self.moe.moe_backend == "auto":
+            from vllm.utils.import_utils import has_humming
+
+            if has_humming():
+                from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+                    select_deepseek_v4_mxfp4_moe_backend,
+                )
+
+                probe_moe = copy.copy(self.moe)
+                probe_moe.moe_backend = "humming"
+                try:
+                    return select_deepseek_v4_mxfp4_moe_backend(
+                        probe_moe, activation_key=self.activation_key
+                    )
+                except ValueError:
+                    pass
+        return super()._select_backend()
+
+
+class HummingModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
+    """The NVFP4 routed experts on SM12x: when Humming's indexed experts are
+    selected, upgrade to `DeferringHummingExperts` so top-k finalize and
+    shared-expert add fuse into the next mHC boundary's all-reduce.
+
+    The class name MUST contain ``"ModelOpt"`` because
+    ``RoutedExperts.weight_loader`` dispatches ModelOpt NVFP4 scale loading via
+    ``"ModelOpt" in base_quant_method.__class__.__name__``."""
+
+    def __init__(
+        self,
+        quant_config: ModelOptNvFp4Config,
+        moe_config: FusedMoEConfig,
+        scale_encoding: str | None = None,
+    ) -> None:
+        super().__init__(quant_config, moe_config, scale_encoding=scale_encoding)
         if self.experts_cls is HummingIndexedExperts:
             self.experts_cls = DeferringHummingExperts
 
@@ -445,4 +691,22 @@ def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
         method_cls = MarlinMxfp4MoEMethod
     elif current_platform.is_device_capability_family(120):
         method_cls = HummingMxfp4MoEMethod
+    if method_cls is not HummingMxfp4MoEMethod and nosync_settings() is not None:
+        log_nosync_off("the routed experts", (capability_reason(device_capability()),))
     return method_cls(moe, activation_key=kMxfp8Dynamic)
+
+
+def nvfp4_moe_method(
+    quant_config: ModelOptNvFp4Config,
+    moe: FusedMoEConfig,
+) -> ModelOptNvFp4FusedMoE:
+    """The method of the NVFP4 routed experts: `HummingModelOptNvFp4MoEMethod`
+    on SM12x (upgrading `HummingIndexedExperts` to `DeferringHummingExperts`),
+    the stock `ModelOptNvFp4FusedMoE` elsewhere."""
+    if nosync_settings() is not None:
+        log_nosync_off(
+            "the NVFP4 routed experts", ("the nosync kernel takes MXFP4 weights",)
+        )
+    if current_platform.is_device_capability_family(120):
+        return HummingModelOptNvFp4MoEMethod(quant_config=quant_config, moe_config=moe)
+    return ModelOptNvFp4FusedMoE(quant_config=quant_config, moe_config=moe)

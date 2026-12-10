@@ -4,6 +4,7 @@
 import functools
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -30,6 +31,11 @@ if TYPE_CHECKING:
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_ENDPOINT_URL: str | None = None
+    AZURE_STORAGE_CONNECTION_STRING: str | None = None
+    AZURE_STORAGE_ACCOUNT_NAME: str | None = None
+    AZURE_STORAGE_ENDPOINT_SUFFIX: str = "blob.core.windows.net"
+    AZURE_STORAGE_SAS_TOKEN: str | None = None
+    AZURE_STORAGE_ACCOUNT_KEY: str | None = None
     VLLM_MODEL_REDIRECT_PATH: str | None = None
     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
     VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
@@ -173,6 +179,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
+    VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
+    VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
@@ -206,13 +214,13 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_PAD_N: int = 256
-    VLLM_HUMMING_MOE_PAD_K: int = 0
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_SP_MOE_WITHOUT_DP: bool = False
     VLLM_DSV41_TOKEN_PARALLEL: bool = False
+    VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS: int | None = None
     VLLM_DSV41_MXFP8_KV: bool = False
-    VLLM_MHC_TILELANG_L2_CHUNK_TOKENS: int = 0
+    VLLM_DSV41_ENGRAM_SHARD_WKV: bool = True
     VLLM_STRICT_QUANT_SCHEME: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -222,12 +230,9 @@ if TYPE_CHECKING:
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DCP_Q_REPLICATE: bool = False
-    VLLM_DCP_OVERLAP_LSE_AG: bool = True
-    VLLM_DCP_V_FIRST_INT8_RS: bool = True
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
-    VLLM_USE_B12X_PCIE_DCP_A2A: bool = False
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -237,6 +242,8 @@ if TYPE_CHECKING:
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
+    VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -253,20 +260,37 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
-    VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE: Literal["bf16", "int8"] | None = None
-    VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE: str | None = None
-    VLLM_FLASHINFER_MOE_EP_CAKE_MAX_TOKENS: int | None = None
     VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["auto", "fp8", "nvfp4", "bf16"] = (
         "auto"
     )
     VLLM_DEEPEP_V2_DISPATCH_DTYPE: Literal["auto", "fp8"] = "auto"
     VLLM_FLASHINFER_RDMA_COMBINE_DTYPE: Literal["bf16", "fp8", "nvfp4"] = "bf16"
     VLLM_FLASHINFER_RDMA_COMM_MODE: Literal["auto", "legacy", "coalesced"] = "auto"
+    VLLM_FLASHINFER_RDMA_DISPATCH_MODE: Literal["legacy", "coalesced"] | None = None
+    VLLM_FLASHINFER_RDMA_COMBINE_MODE: Literal["legacy", "coalesced"] | None = None
+    VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS: int | None = None
+    VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS: int | None = None
     VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION: Literal[
-        "fp32", "bf16_local_partial", "bf16_local_partial_planned"
+        "fp32",
+        "bf16_local_partial",
+        "bf16_local_partial_planned",
+        "nvfp4_local_partial",
     ] = "fp32"
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
+    VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
+    VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
+    VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
+    VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM: bool = True
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX: bool = False
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -287,6 +311,8 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
+    VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES: int = 262144
+    VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S: float = 300.0
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
     MOONCAKE_REQUESTER_LOCAL_HOSTNAME: str | None = None
     VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE: int = 163840
@@ -312,9 +338,11 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM: int = 16
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
+    VLLM_CUDAGRAPH_WARMUP_ALL: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
@@ -326,10 +354,10 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
-    VLLM_STREAM_EMPTY_DELTAS: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
-    VLLM_ALLREDUCE_INT8_MIN_MB: int = 0
+    VLLM_PCIE_DMA_MAX_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
+    VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
     VLLM_RS_PCIE_DMA_CODEC: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -351,6 +379,8 @@ if TYPE_CHECKING:
     VLLM_DEEPEP_V2_PREFER_OVERLAP: bool = False
     VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION: bool = False
     VLLM_DBO_COMM_SMS: int = 20
+    VLLM_DBO_GREEN_CTX: bool = False
+    VLLM_COMM_GREEN_CTX_SMS: int | float | None = None
     VLLM_PATTERN_MATCH_DEBUG: str | None = None
     VLLM_DEBUG_DUMP_PATH: str | None = None
     VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: bool = True
@@ -393,6 +423,9 @@ if TYPE_CHECKING:
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
+    VLLM_WEIGHT_CACHE_RDMA_HOST: str | None = None
+    VLLM_WEIGHT_CACHE_RDMA_DEVICE: str | None = None
+    VLLM_WEIGHT_CACHE_RDMA_PROTOCOL: str | None = None
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
@@ -401,6 +434,24 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    VLLM_DSPARK_SUFFIX_MIN_N: int = 0
+    VLLM_DSPARK_SUFFIX_MAX_N: int = 16
+    VLLM_DSPARK_SUFFIX_MAX_WINDOW: int = 131072
+    VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS: int = 0
+    VLLM_K3_FUSED_INDEXER_PREP: bool = True
+    VLLM_K3_KDA_FB_STRIDED: bool = True
+    VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
+    VLLM_K3_SP_PREFILL: bool = False
+    VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_K3_SP_PREFILL_OPT_BARRIERS: bool = True
+    VLLM_ROCM_DSA_MULTISTREAM: bool = False
+    VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM: bool = False
+    VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
+    VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = False
+    VLLM_DP_SETTLE_KV_LOAD_STEPS: bool = False
+    VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS: int = 1
+    VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE: int = 0
+    VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
 
 def get_default_cache_root():
@@ -656,6 +707,35 @@ def _resolve_rust_cli_path() -> str | None:
     return raw
 
 
+def _parse_comm_green_ctx_sms() -> int | float | None:
+    """Parse VLLM_COMM_GREEN_CTX_SMS as an explicit SM count or GPU fraction.
+
+    Integer strings (e.g. "16", "24", "32", "48", "64", "80") specify an
+    explicit SM count ("0" disables). Floating-point strings in (0, 1)
+    (e.g. "0.15", "0.25") specify a fractional share of device SMs.
+    """
+    raw = os.getenv("VLLM_COMM_GREEN_CTX_SMS")
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip()
+    try:
+        return int(val)
+    except ValueError:
+        frac = float(val)
+        if not math.isfinite(frac):
+            raise ValueError(
+                f"VLLM_COMM_GREEN_CTX_SMS must be finite, got {raw!r}."
+            ) from None
+        if frac <= 0.0:
+            return 0
+        if frac >= 1.0:
+            raise ValueError(
+                "VLLM_COMM_GREEN_CTX_SMS fractional value must be in (0, 1); "
+                f"use an integer for an explicit SM count, got {raw!r}."
+            ) from None
+        return frac
+
+
 # Environment variables that were removed, mapped to a migration hint. Setting
 # one is an error rather than an "unknown variable" warning.
 removed_environment_variables: dict[str, str] = {
@@ -888,6 +968,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "S3_ACCESS_KEY_ID": lambda: os.environ.get("S3_ACCESS_KEY_ID", None),
     "S3_SECRET_ACCESS_KEY": lambda: os.environ.get("S3_SECRET_ACCESS_KEY", None),
     "S3_ENDPOINT_URL": lambda: os.environ.get("S3_ENDPOINT_URL", None),
+    # Azure Blob connection string. Takes precedence over account-based settings.
+    "AZURE_STORAGE_CONNECTION_STRING": lambda: os.getenv(
+        "AZURE_STORAGE_CONNECTION_STRING"
+    ),
+    # Azure Blob storage account name, used when there is no connection string.
+    "AZURE_STORAGE_ACCOUNT_NAME": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_NAME"),
+    # Azure Blob endpoint suffix for the storage account.
+    "AZURE_STORAGE_ENDPOINT_SUFFIX": lambda: os.getenv(
+        "AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net"
+    ),
+    # Azure Blob SAS token, preferred over the account key when set.
+    "AZURE_STORAGE_SAS_TOKEN": lambda: os.getenv("AZURE_STORAGE_SAS_TOKEN"),
+    # Azure Blob account key. Falls back to DefaultAzureCredential when unset
+    # and no SAS token is provided.
+    "AZURE_STORAGE_ACCOUNT_KEY": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_KEY"),
     # Usage stats collection
     "VLLM_USAGE_STATS_SERVER": lambda: os.environ.get(
         "VLLM_USAGE_STATS_SERVER", "https://stats.vllm.ai"
@@ -1031,7 +1126,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MEDIA_CACHE_TTL_HOURS", "24")
     ),
     # Maximum number of retries for fetching media (images, audio, video)
-    # from URLs. Each retry quadruples the timeout. Default is 3.
+    # from URLs. Each retry quadruples the timeout. Default is 3. If the
+    # last attempt still fails, the request fails with HTTP 422.
     "VLLM_MEDIA_FETCH_MAX_RETRIES": lambda: int(
         os.getenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "3")
     ),
@@ -1294,7 +1390,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so that vLLM can verify if p2p is actually working.
     # See https://github.com/vllm-project/vllm/blob/a9b15c606fea67a072416ea0ea115261a2756058/vllm/distributed/device_communicators/custom_all_reduce_utils.py#L101-L108 for details. # noqa
     "VLLM_SKIP_P2P_CHECK": lambda: os.getenv("VLLM_SKIP_P2P_CHECK", "1") == "1",
-    # How a PP stage sends its intermediate tensors to the next stage.
+    # How a PP stage sends its intermediate tensors to the next stage (with CUDA
+    # copy engines, also the last stage's sampled and draft tokens to the other
+    # stages).
     # "copy_engine" uses copy engines instead of NCCL kernels: CUDA copy engines
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
@@ -1541,6 +1639,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_ENGRAM_HIP_VMM": lambda: (
         os.getenv("VLLM_ROCM_ENGRAM_HIP_VMM", "False").lower() in ("true", "1")
     ),
+    # Maximum persistent CTAs for background host-offloaded Engram prefetch
+    # lookups. Capping background concurrency keeps PCIe UVA reads near the
+    # Little's Law knee while preventing L2 MSHR saturation on concurrent
+    # main-stream compute; 0 disables throttling.
+    "VLLM_ENGRAM_PREFETCH_MAX_CTAS": lambda: int(
+        os.getenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
+    ),
+    # Maximum wall-clock seconds spent per table in synchronous MADV_COLLAPSE
+    # during startup before falling back to MADV_HUGEPAGE (async khugepaged).
+    # 0 skips synchronous MADV_COLLAPSE; negative disables the time budget.
+    "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": lambda: float(
+        os.getenv("VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S", "5.0")
+    ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
     # Recommended for large models to get allreduce
@@ -1586,6 +1697,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # select the recipe's parallel_topk feature or set this variable explicitly.
     "VLLM_ROCM_PARALLEL_INDEX_TOPK": lambda: (
         os.getenv("VLLM_ROCM_PARALLEL_INDEX_TOPK", "0") == "1"
+    ),
+    # FP8 ViT attention on ROCm with the AITER backend
+    # (--mm-encoder-attn-dtype fp8). 128 zero-pads Q/K/V head_dims below 128
+    # to 128 and runs AITER's asm FP8 head_dim-128 kernel instead of its CK-tile
+    # kernel (validated on gfx950 with head_dim 80 only; gfx942 is unmeasured).
+    # 16 (default; empty or 0 also mean 16) pads only to a multiple of 16.
+    # Other values are rejected.
+    # Opt-in: it only pays off for large images (break-even about 5k patches
+    # per single-image pass; 768x1024 is 0.86x vs BF16 on MI350X, 2048x1600
+    # 1.72x). Remove it once AITER has a native head_dim-80 asm FP8 kernel.
+    "VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM": lambda: (
+        int(
+            env_with_choices(
+                "VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", "16", ["", "0", "16", "128"]
+            )()
+            or 16
+        )
+        or 16
     ),
     # If set, enable multiprocessing in LLM for the V1 code path.
     "VLLM_ENABLE_V1_MULTIPROCESSING": lambda: bool(
@@ -1725,11 +1854,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_PAD_N": lambda: int(
         os.environ.get("VLLM_HUMMING_MOE_PAD_N", "256")
     ),
-    # K multiple of that padding when N is padded below 256; 0 takes one warp K
-    # step (512 activation bits). The kernels' 128-deep K tiles need 128.
-    "VLLM_HUMMING_MOE_PAD_K": lambda: int(
-        os.environ.get("VLLM_HUMMING_MOE_PAD_K", "0")
-    ),
     # Whether to use indexed gemm for humming moe
     # if 1, force use indexed gemm
     # if 0, force use grouped gemm
@@ -1769,15 +1893,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt-in MLA DCP query replication: skip the decode query all-gather.
     "VLLM_DCP_Q_REPLICATE": lambda: bool(int(os.getenv("VLLM_DCP_Q_REPLICATE", "0"))),
-    # Overlap MLA DCP LSE all-gather with the W_UV_dcp BMM on ag_rs_v_first.
-    "VLLM_DCP_OVERLAP_LSE_AG": lambda: bool(
-        int(os.getenv("VLLM_DCP_OVERLAP_LSE_AG", "1"))
-    ),
-    # Use fused LSE-weighted per-row symmetric INT8 PCIe IPC ReduceScatter on
-    # the ag_rs_v_first decode path.
-    "VLLM_DCP_V_FIRST_INT8_RS": lambda: bool(
-        int(os.getenv("VLLM_DCP_V_FIRST_INT8_RS", "1"))
-    ),
     # DeepGemm JITs the kernels on-demand. The warmup attempts to make DeepGemm
     # JIT all the required kernels before model execution so there is no
     # JIT'ing in the hot-path. However, this warmup increases the engine
@@ -1826,6 +1941,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0"))
     ),
+    # Kimi K3 hybrid decode (TP attention + sequence-parallel MegaMoE layers with a
+    # replicated shared expert): run each MoE layer through the DEP MoE schedule
+    # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
+    "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
+    # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
+    # decode, the DCP8 value spread, top-k digits and local split, the scorer
+    # prefetch, 40-row query tiles, KdaSplitB and four-CTA KDA clusters, the o_proj
+    # options and the TP8 x DCP8 target-logits HeadGather. Some change the
+    # reduction order. Validated on GB300 only.
+    "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
     # hidden state handed to a DFlash drafter. This changes the numerics the
@@ -1864,17 +1994,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_TOKEN_PARALLEL": lambda: bool(
         int(os.getenv("VLLM_DSV41_TOKEN_PARALLEL", "0"))
     ),
+    # The fewest padded tokens of a step that shards those layers' rows,
+    # PIECEWISE CUDA graph steps included; smaller steps and FULL graphs run
+    # them on every row on every rank. Unset: one past the largest CUDA graph.
+    "VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS": lambda: maybe_convert_int(
+        os.getenv("VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS")
+    ),
     # SM120: store DeepSeek-V4.1 KV as the V4.1 MXFP8 records (528 B a token)
     # instead of the V4 ones (584 B); `--kv-cache-dtype nvfp4_ds_mla` always
     # does. Prefill and decode engines that share KV must agree.
     "VLLM_DSV41_MXFP8_KV": lambda: bool(int(os.getenv("VLLM_DSV41_MXFP8_KV", "0"))),
+    # SM120: shard DeepSeek-V4.1 `Engram.wkv` along the hidden dimension across TP
+    # ranks (`MergedColumnParallelLinear`) and all-gather only each rank's value
+    # slice plus FP32 gate partial sums instead of replicating the full projection.
+    "VLLM_DSV41_ENGRAM_SHARD_WKV": lambda: maybe_convert_bool(
+        os.getenv("VLLM_DSV41_ENGRAM_SHARD_WKV", "1")
+    ),
     # Opt-in token chunk size for L2-resident TileLang + DeepGEMM mHC prefill
     # passes (`mhc_pre_tilelang` and `_mhc_fused_post_pre_tilelang_impl`).
     # 0 keeps the default policy; a positive integer chunks batches larger than
     # the configured token count.
-    "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS": lambda: int(
-        os.getenv("VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", "0")
-    ),
     # Forbid kernels that run a different activation quantization than the
     # checkpoint or quantization config requests (e.g. Marlin running FP8 W8A8
     # layers as W8A16). Otherwise such fallbacks are allowed with a warning.
@@ -2015,6 +2154,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO": lambda: float(
         os.getenv("VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO", "0.9")
     ),
+    # Maximum entries in the per-rank Mooncake confirmed-saved key LRU cache.
+    # Set to <= 0 to disable local deduplication before save_exists RPCs.
+    "VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES": lambda: int(
+        os.getenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES", "262144")
+    ),
+    # TTL in seconds for entries in the per-rank Mooncake confirmed-saved key
+    # cache. Set to <= 0 to disable local deduplication before save_exists RPCs.
+    "VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S": lambda: float(
+        os.getenv("VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S", "300.0")
+    ),
     # Pin this rank to a specific owner segment ("host:port").
     "MOONCAKE_PREFERRED_SEGMENT": lambda: os.getenv("MOONCAKE_PREFERRED_SEGMENT"),
     # Override the hostname the rank registers as a Mooncake requester.
@@ -2065,24 +2214,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
     ),
-    # Override the combine wire codec for FlashInfer MoE-EP Cake MegaMoE
-    # ("bf16" or "int8"). Unset defers to kernel_config / additional_config.
-    "VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE": lambda: (
-        os.getenv("VLLM_FLASHINFER_MOE_EP_COMBINE_DTYPE", "").strip().lower() or None
-    ),
-    # Override the transport table for FlashInfer SM120 Cake MegaMoE
-    # (e.g. "auto", "tuned", "all_gin", "all_lsa", "lsa_intra_gin_inter").
-    "VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE": lambda: (
-        os.getenv("VLLM_FLASHINFER_MOE_EP_CAKE_TRANSPORT_TABLE", "").strip() or None
-    ),
-    # Override the per-rank token capacity sized into FlashInfer SM120 Cake
-    # MegaMoE's shared workspace. Batches exceeding this limit are chunked
-    # across EP ranks; unset derives a bounded default from EP world size.
-    "VLLM_FLASHINFER_MOE_EP_CAKE_MAX_TOKENS": lambda: (
-        int(v)
-        if (v := os.getenv("VLLM_FLASHINFER_MOE_EP_CAKE_MAX_TOKENS", "").strip())
-        else None
-    ),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll dispatch
     # ("auto", "fp8", "nvfp4", or "bf16"). "auto" keeps the experts' input
     # precision: FP8 for FP8 block-128 experts, BF16 otherwise. "fp8" and
@@ -2105,8 +2236,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_COMM_MODE": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_COMM_MODE", "auto"
     ).lower(),
+    # Optional per-phase launch mode / SM / GIN context overrides for FlashInfer
+    # SM120 pure-RDMA MoE AlltoAll (`RdmaMoeAlltoAllConfig`). Passed only when
+    # explicitly set. When unset under DBO (`use_ubatching=True`), vLLM
+    # automatically caps RDMA SMs to prevent cooperative RDMA grids from
+    # serializing paired microbatch compute.
+    "VLLM_FLASHINFER_RDMA_DISPATCH_MODE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_DISPATCH_MODE", "").strip().lower() or None
+    ),
+    "VLLM_FLASHINFER_RDMA_COMBINE_MODE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_COMBINE_MODE", "").strip().lower() or None
+    ),
+    "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS") not in (None, "")
+        else None
+    ),
+    "VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS") not in (None, "")
+        else None
+    ),
+    "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS")
+        not in (None, "")
+        else None
+    ),
+    "VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS") not in (None, "")
+        else None
+    ),
     # Reduction scheme for FlashInfer SM120 pure-RDMA MoE AlltoAll combine
-    # ("fp32", "bf16_local_partial", or "bf16_local_partial_planned").
+    # ("fp32", "bf16_local_partial", "bf16_local_partial_planned", or
+    # "nvfp4_local_partial"). "nvfp4_local_partial" requires
+    # VLLM_FLASHINFER_RDMA_COMBINE_DTYPE="nvfp4" and computes dynamic per-row
+    # scales in registers (skipping external global_scale allocation/kernel).
     "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION": lambda: os.getenv(
         "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "fp32"
     ).lower(),
@@ -2121,6 +2287,93 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # NVFP4 on dispatch or combine.
     "VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE": lambda: float(
         os.getenv("VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE", "256.0")
+    ),
+    # Optional per-rank token cap for FlashInfer RDMA MoE AlltoAll buffers and
+    # BatchedHumming workspaces (0 = unchunked). Batches exceeding this cap are
+    # split in DP/DBO lockstep inside the modular MoE kernel so large prefill
+    # batches (e.g. 3072-4096 tokens) fit within GPU memory without OOM.
+    "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS", "0")
+    ),
+    # Enable the single-batch 2-wave expert-partitioned RDMA decode pipeline
+    # (requires FlashInfer `RdmaMoeAlltoAll.combine(..., accumulate=True)`).
+    # Splits local experts into two waves [0, E_local/2) and [E_local/2, E_local)
+    # with strictly 1.0x weight reads and asymmetric SM budgets.
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0").lower()
+        in ("true", "1")
+    ),
+    # SM budget for unoverlapped RDMA phases (Wave 1 combine tail)
+    # in the 2-wave expert-partitioned RDMA decode pipeline.
+    "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS", "64")
+    ),
+    # SM budget for overlapped RDMA phases (Wave 0 dispatch with shared_experts,
+    # Wave 1 dispatch with Wave 0 MoE, Wave 0 combine with Wave 1 MoE)
+    # in the 2-wave expert-partitioned RDMA decode pipeline.
+    "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS", "24")
+    ),
+    # Optional runtime SM cap for BatchedHummingGroupedExperts in the 2-wave
+    # expert-partitioned RDMA decode pipeline. Unset (None) auto-budgets
+    # device_sms - active_comm_sms so overlapped D1/C0 CTAs are never starved;
+    # set <= 0 to disable SM capping.
+    "VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS") not in (None, "")
+        else None
+    ),
+    # Enable the cross-chunk double-buffer RDMA MoE pipeline for multi-chunk
+    # batches (num_chunks >= 2, e.g. prefill with
+    # VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS). Overlaps Dispatch(c+1) and
+    # Combine(c-1) on a high-priority comm_stream with MoE(c) on compute_stream
+    # without static GreenCtx SM partitioning or extra expert weight reads.
+    # Falls back with zero overhead when num_chunks == 1.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE", "0").lower()
+        in ("true", "1")
+    ),
+    # SM budget for Dispatch/Combine on comm_stream in the cross-chunk RDMA MoE
+    # pipeline (automatically clamped for expert-tiled legacy kernels to
+    # satisfy FlashInfer's ceil(num_experts / num_sms) < 15 constraint;
+    # non-expert-tiled rank-packet dispatch and nvfp4_local_partial combine
+    # honor smaller budgets directly).
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS", "32")
+    ),
+    # Route FlashInfer RDMA dispatch/combine onto the high-priority DBO
+    # comm_stream when VLLM_DBO_GREEN_CTX=0 (both eager and FULL CUDA Graph
+    # capture/replay), enabling true concurrent GPU comm/compute overlap
+    # without static GreenCtx SM caps on compute.
+    "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM", "1").lower()
+        in ("true", "1")
+    ),
+    # Enable true 3-slot dual-stream full-duplex cross-chunk RDMA MoE
+    # pipelining (D(c+1) on disp_stream || C(c-1) on comb_stream || MoE(c) on
+    # compute_stream), using 3 RDMA buffer + dispatch_out slots while keeping
+    # only 2 ws13/expert_out slots and 1 workspace2.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX", "0").lower()
+        in ("true", "1")
+    ),
+    # SM cap for overlapping MoE chunks in the cross-chunk RDMA MoE pipeline so
+    # full-GPU persistent MoE kernels (e.g. Humming) leave headroom for active
+    # comm_stream CTAs, avoiding comm starvation and 2-wave tail quantization.
+    # Unset/None = auto-reserve (device_sms - active_comm_sms); 0 = uncapped;
+    # > 0 = explicit SM count for overlapping chunks.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS": lambda: (
+        None
+        if os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "").strip() == ""
+        else int(os.environ["VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS"])
+    ),
+    # Defer waiting on the final chunk's RDMA combine C(last) across the MoE ->
+    # next-layer SM12x prefill mHC boundary when shared_output is fused in
+    # combine(accumulate=True), overlapping mHC rows [0:(N-1)*chunk_cap] with
+    # C(last). Set to 0 to disable.
+    "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE", "1").lower()
+        in ("true", "1")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for
@@ -2223,6 +2476,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_CUDAGRAPH_GC": lambda: bool(
         int(os.getenv("VLLM_ENABLE_CUDAGRAPH_GC", "0"))
     ),
+    # Force an eager warmup pass before every FULL CUDA graph capture instead
+    # of deduplicating equivalent warmup regimes. Useful for debugging.
+    "VLLM_CUDAGRAPH_WARMUP_ALL": lambda: bool(
+        int(os.getenv("VLLM_CUDAGRAPH_WARMUP_ALL", "0"))
+    ),
     # Used to force set up loopback IP
     "VLLM_LOOPBACK_IP": lambda: os.getenv("VLLM_LOOPBACK_IP", ""),
     # Used to set the process name prefix for vLLM processes.
@@ -2267,7 +2525,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce, and its
     # all-gather for the logits and gathering column-parallel linears.
-    # This backend has a strict single-stream contract and is opt-in while its
+    # This backend has a strict single-stream contract, so dual-batch-overlap
+    # steps leave their collectives to other backends; opt-in while its
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
@@ -2284,31 +2543,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_TP_SPLIT": lambda: bool(
         int(os.getenv("VLLM_SPARSE_INDEXER_TP_SPLIT", "0"))
     ),
-    # Streaming chat completions send an empty delta for every step that
-    # generated tokens, even when the parser emits no text (e.g. while it
-    # withholds tool-call markup), so the stream never goes silent.
-    "VLLM_STREAM_EMPTY_DELTAS": lambda: bool(
-        int(os.getenv("VLLM_STREAM_EMPTY_DELTAS", "0"))
-    ),
-    # Rows per FlashInfer SM120 sparse-MLA call: larger batches (e.g. MTP verify
-    # rows) go in chunks of this size so they stay on the split-K decode
-    # kernels, which FlashInfer offers to calls of at most 64 rows; 0 keeps one
-    # call.
+    # Rows per FlashInfer SM120 sparse-MLA split-K decode call: larger batches
+    # (e.g. MTP verify rows) go in chunks of this size to stay on the split-K
+    # decode kernels (capped at 64 rows); 0 keeps one call. Applies to calls
+    # routed to the split-K decode path (packed-KV sharded DCP calls routed to
+    # the single-launch `sg` kernel run as one call).
     "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK": lambda: int(
         os.getenv("VLLM_SPARSE_MLA_SM120_DECODE_CHUNK", "0")
     ),
-    # Tensor-parallel all-reduces of at least this many MiB (bf16) go through
-    # the INT8 CUDA-IPC ring all-reduce, which moves half the bytes over PCIe
-    # at the cost of INT8 rounding at every hop; 0 disables it.
-    "VLLM_ALLREDUCE_INT8_MIN_MB": lambda: int(
-        os.getenv("VLLM_ALLREDUCE_INT8_MIN_MB", "0")
-    ),
+    # Optional explicit cap in MiB for the FlashInfer B12X PCIe DMA ring slab.
+    # 0 auto-sizes from max_num_batched_tokens * hidden_size * 2 rounded up to
+    # the next power of two within [16, 256] MiB (256 MiB if config is absent).
+    "VLLM_PCIE_DMA_MAX_MB": lambda: int(os.getenv("VLLM_PCIE_DMA_MAX_MB", "0")),
     # Dim-0 BF16 reduce-scatters and all-gathers of the tensor-parallel group
     # (sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE)
     # whose gathered size is at least this many MiB run on the FlashInfer B12X
-    # PCIe DMA ring, which moves them with copy engines; 0 disables it.
+    # PCIe DMA ring, which moves them with copy engines, at the sizes where
+    # startup calibration measured it faster than NCCL; 0 disables it.
     "VLLM_AG_RS_PCIE_DMA_MIN_MB": lambda: int(
         os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
+    ),
+    # Subfloor in KiB for dim-0 all-gathers under dual-batch overlap (DBO)
+    # compute contention on the FlashInfer B12X PCIe DMA ring. When unset and
+    # VLLM_AG_RS_PCIE_DMA_MIN_MB > 0, defaults to 256 KiB; setting 0 explicitly
+    # disables the DBO subfloor and keeps VLLM_AG_RS_PCIE_DMA_MIN_MB.
+    "VLLM_AG_PCIE_DMA_DBO_MIN_KB": lambda: int(
+        os.getenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", "0")
     ),
     # Wire codec for dim-0 BF16 reduce-scatter on the FlashInfer B12X PCIe DMA
     # ring. Empty or "bf16" keeps uncompressed BF16; "i8_ring" and "i8_a2a"
@@ -2434,6 +2694,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
             else "20",
         )
     ),
+    # Enable hardware SM partitioning via CUDA Green Contexts for DBO and
+    # RDMA comm/compute overlap (opt-in; fails open to standard streams).
+    "VLLM_DBO_GREEN_CTX": lambda: bool(int(os.getenv("VLLM_DBO_GREEN_CTX", "0"))),
+    # Optional explicit SM count (e.g. 16, 24, 32, 48, 64, 80) or fractional
+    # share in (0, 1) (e.g. 0.15, 0.25) reserved for the communication Green
+    # Context when VLLM_DBO_GREEN_CTX=1 (hardware-aligned via
+    # cuDevSmResourceSplitByCount). Set to 0 to disable.
+    "VLLM_COMM_GREEN_CTX_SMS": _parse_comm_green_ctx_sms,
     # Enable max_autotune & coordinate_descent_tuning in inductor_config
     # to compile static shapes passed from compile_sizes in compilation_config
     # If set to 1, enable max_autotune; By default, this is enabled (1)
@@ -2645,11 +2913,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
     ),
-    # Opt-in b12x native PCIe IPC DCP All-to-All (fused LSE reduce-scatter and
-    # zero-transpose head all-gather) for intra-node SM12x DCP groups.
-    "VLLM_USE_B12X_PCIE_DCP_A2A": lambda: bool(
-        int(os.getenv("VLLM_USE_B12X_PCIE_DCP_A2A", "0"))
-    ),
     # Whether to enable dual cuda streams for LoRA computation
     # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
     # overlap the base layer compute with the LoRA fast path).
@@ -2667,6 +2930,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Each entry is VAR_NAME or VAR_NAME:<suffix> (suffix appended to
     # RDMA device name). Must be set together with VLLM_GPU_NIC_PCIE_MAPPING.
     "VLLM_NIC_SELECTION_VARS": lambda: os.getenv("VLLM_NIC_SELECTION_VARS", ""),
+    # Optional RDMA endpoint overrides for weight-cache cross-node Mooncake
+    # seeding. HOST accepts a single IP/hostname, a comma/semicolon-separated
+    # per-GPU list, or gpu_id=host pairs; DEVICE accepts a single/comma-joined
+    # RDMA device list, semicolon-separated per-GPU entries, or gpu_id=dev pairs.
+    "VLLM_WEIGHT_CACHE_RDMA_HOST": lambda: os.getenv(
+        "VLLM_WEIGHT_CACHE_RDMA_HOST", None
+    ),
+    "VLLM_WEIGHT_CACHE_RDMA_DEVICE": lambda: os.getenv(
+        "VLLM_WEIGHT_CACHE_RDMA_DEVICE", None
+    ),
+    "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL": lambda: os.getenv(
+        "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL", None
+    ),
     # If set to 1, enable the HPC fused kernels (requires the hpc package
     # (.so) and an sm100/sm103 device). Covers:
     #   * the HY V4 iHC ops -- each of the eager HYV4HCPreLayer /
@@ -2684,6 +2960,83 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Opt-in GPU suffix-copy hybrid overlay for DSpark speculative decoding.
+    # Set VLLM_DSPARK_SUFFIX_MIN_N >= 2 (e.g. 8) to enable. 0 disables it.
+    "VLLM_DSPARK_SUFFIX_MIN_N": lambda: int(os.getenv("VLLM_DSPARK_SUFFIX_MIN_N", "0")),
+    "VLLM_DSPARK_SUFFIX_MAX_N": lambda: int(
+        os.getenv("VLLM_DSPARK_SUFFIX_MAX_N", "16")
+    ),
+    "VLLM_DSPARK_SUFFIX_MAX_WINDOW": lambda: int(
+        os.getenv("VLLM_DSPARK_SUFFIX_MAX_WINDOW", "131072")
+    ),
+    # Max active requests eligible for the all-matched DSpark query-skip fast path.
+    # Default 0 keeps the proposal path 100% free of CPU-GPU synchronization
+    # (on fast CUDA-graphed DSpark drafters, a D2H .item() sync stalls async MRV2
+    # pipelining by ~1 ms/step, outweighing the skipped query forward).
+    "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": lambda: int(
+        os.getenv("VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS", "0")
+    ),
+    # Kimi-K3.1 ROCm unified stack switches (amd_kernels, SP prefill, DSA multistream).
+    "VLLM_K3_FUSED_INDEXER_PREP": lambda: bool(
+        int(os.getenv("VLLM_K3_FUSED_INDEXER_PREP", "1"))
+    ),
+    "VLLM_K3_KDA_FB_STRIDED": lambda: bool(
+        int(os.getenv("VLLM_K3_KDA_FB_STRIDED", "1"))
+    ),
+    "VLLM_K3_LATENT_NORM_UP_PROJ": lambda: bool(
+        int(os.getenv("VLLM_K3_LATENT_NORM_UP_PROJ", "1"))
+    ),
+    "VLLM_K3_SP_PREFILL": lambda: bool(int(os.getenv("VLLM_K3_SP_PREFILL", "0"))),
+    "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
+    ),
+    "VLLM_K3_SP_PREFILL_OPT_BARRIERS": lambda: bool(
+        int(os.getenv("VLLM_K3_SP_PREFILL_OPT_BARRIERS", "1"))
+    ),
+    "VLLM_ROCM_DSA_MULTISTREAM": lambda: (
+        os.getenv("VLLM_ROCM_DSA_MULTISTREAM", "0").lower() in ("true", "1")
+    ),
+    # Overlap Kimi-K3.1 amd_kernels router_fused_e896 on aux_stream with
+    # bf16_latent_down_mxfp4_quant on the main stream (chaining shared_experts
+    # right after the router on aux_stream with a single fork).
+    "VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM": lambda: (
+        os.getenv("VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM", "0").lower() in ("true", "1")
+    ),
+    "VLLM_DCP_MIXED_PREFILL_GATHER": lambda: bool(
+        int(os.getenv("VLLM_DCP_MIXED_PREFILL_GATHER", "1"))
+    ),
+    # Settle async scheduling steps that launch SimpleCPUOffloadConnector H2D
+    # KV loads before scheduling the next step (opt-in; default off because
+    # high CPU-hit C=64 AgentX regresses TPOT +1.0ms under async bubbles).
+    "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS": lambda: (
+        os.getenv("VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS", "0").lower()
+        in ("true", "1")
+    ),
+    # Under DP > 1 lockstep execution, settling a step early whenever any rank
+    # launches async KV loads drains the cluster's async pipeline and stalls
+    # all DP peers on every arrival. Default off for DP > 1; set 1 to re-enable.
+    "VLLM_DP_SETTLE_KV_LOAD_STEPS": lambda: (
+        os.getenv("VLLM_DP_SETTLE_KV_LOAD_STEPS", "0").lower() in ("true", "1")
+    ),
+    # DeepSeek-V4.1 encoder-only Decode boundary-replay coalescing cadence K
+    # (>= 1; 1 disables). Under DP > 1, all ranks align boundary-replay steps
+    # to lockstep `step_counter % K == 0` (immediate when no decode is running),
+    # keeping intermediate steps on pure-decode FULL CUDA graphs while allowing
+    # background NIXL KV loads to continue on every step.
+    "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS": lambda: max(
+        1, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS", "1"))
+    ),
+    # Optional ready-queue high-watermark bypass for boundary-replay coalescing
+    # (0 disables unilateral per-rank escape so DP ranks stay strictly aligned).
+    "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE": lambda: max(
+        0, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE", "0"))
+    ),
+    # Deprioritize superseded ancestor SSM states along single-session chains
+    # in SimpleCPUOffloadScheduler to avoid evicting active session tails.
+    "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM": lambda: (
+        os.getenv("VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM", "1").lower()
+        in ("true", "1")
+    ),
 }
 
 
@@ -2786,6 +3139,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_NIXL_SIDE_CHANNEL_PORT",
         "VLLM_GPU_NIC_PCIE_MAPPING",
         "VLLM_NIC_SELECTION_VARS",
+        "VLLM_WEIGHT_CACHE_RDMA_HOST",
+        "VLLM_WEIGHT_CACHE_RDMA_DEVICE",
+        "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL",
         "VLLM_P2P_SIDE_CHANNEL_HOST",
         "VLLM_P2P_SIDE_CHANNEL_PORT",
         "VLLM_P2P_MAX_PEERS",
@@ -2799,10 +3155,17 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MOONCAKE_CONNECTOR_TIMEOUT",
         "VLLM_MOONCAKE_LOAD_RECV_THREADS",
         "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO",
+        "VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES",
+        "VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S",
         "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE",
         "VLLM_MOONCAKE_STORE_TIER_LOG",
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES",
         "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS",
+        "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS",
+        "VLLM_DP_SETTLE_KV_LOAD_STEPS",
+        "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS",
+        "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE",
+        "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM",
         "VLLM_ENGINE_READY_TIMEOUT_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",
@@ -2814,6 +3177,12 @@ def compile_factors() -> dict[str, object]:
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
         "S3_ENDPOINT_URL",
+        # Azure Blob connection settings and credentials are frontend-only.
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_ENDPOINT_SUFFIX",
+        "AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
         # Credential; never affects compiled artifacts and must not be
         # persisted in cache_key_factors.json.
         "VLLM_API_KEY",
@@ -2830,7 +3199,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_TUNED_CONFIG_FOLDER",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS",
-        # Whether CuTe DSL results are cached; a hit is the same binary.
+        # Whether to cache CuTe DSL results; not a kernel compile option.
         "VLLM_CUTE_DSL_COMPILE_CACHE",
         "VLLM_CUTE_DSL_AOT_CACHE",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
@@ -2888,8 +3257,28 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
+        # Debugging flag for CUDA graph capture warmup; keeps compile caches shared.
+        "VLLM_CUDAGRAPH_WARMUP_ALL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S",
+        # Runtime-only host/platform probes, library locations, diagnostics, and
+        # loader I/O knobs: change neither compiled graphs nor processed weights.
+        "VLLM_CONFIDENTIAL_COMPUTE",
+        "VLLM_WSL2_ENABLE_PIN_MEMORY",
+        "VLLM_LOOPBACK_IP",
+        "VLLM_NCCL_SO_PATH",
+        "VLLM_NCCL_INCLUDE_PATH",
+        "VLLM_PROCESS_NAME_PREFIX",
+        "VLLM_LOG_MODEL_INSPECTION",
+        "VLLM_GC_DEBUG",
+        "VLLM_ENABLE_CUDAGRAPH_GC",
+        "VLLM_GPU_SYNC_CHECK",
+        "VLLM_FASTSAFETENSORS_QUEUE_SIZE",
+        "VLLM_DSPARK_SUFFIX_MIN_N",
+        "VLLM_DSPARK_SUFFIX_MAX_N",
+        "VLLM_DSPARK_SUFFIX_MAX_WINDOW",
+        "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS",
     }
 
     from vllm.config.utils import normalize_value

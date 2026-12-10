@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -34,7 +34,14 @@ from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 
 logger = init_logger(__name__)
@@ -243,7 +250,6 @@ class RoutedExperts(PluggableLayer):
         if loader is not None and loader.stages_shared_experts:
             loader.create_staging(self, params_dtype, weight_loader=self.weight_loader)
 
-        self.lora_base_layer_prefix = ""
         self._flag_padding_for_reload()
 
     def _flag_padding_for_reload(self) -> None:
@@ -1041,7 +1047,8 @@ class RoutedExperts(PluggableLayer):
         source_method = getattr(quant_method, "requantization_source", None)
 
         for expert_name, loaded_weight in weights:
-            qual_name = f"{self.layer_name}.{expert_name}"
+            # checkpoint names do not depend on LoRA wrapping; accept PEFT's too
+            qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
             expert_key = qual_name.partition("experts.")[2].partition(".")[0]
             named_expert = (
                 mapping_by_expert.get(expert_key)
@@ -1129,6 +1136,16 @@ class RoutedExperts(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
+                if is_fused:
+                    # Redundant physical experts replicate their logical one.
+                    physical_to_logical = (
+                        EplbState.build_initial_global_physical_to_logical_map(
+                            len(loaded_experts),
+                            self.moe_config.num_experts
+                            - self.moe_config.num_logical_experts,
+                        )
+                    )
+                    loaded_experts = [loaded_experts[i] for i in physical_to_logical]
                 for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
                     success = param.weight_loader(
                         param=param,
@@ -1165,7 +1182,6 @@ class RoutedExperts(PluggableLayer):
             num_experts=moe_config.num_logical_experts + num_fused_shared_experts,
             num_redundant_experts=num_redundant_experts,
             routed_experts_prefix="",
-            lora_base_layer_prefix=self.lora_base_layer_prefix,
             include_fused=include_fused,
             is_gated=moe_config.is_act_and_mul,
         )
@@ -1179,13 +1195,14 @@ class RoutedExperts(PluggableLayer):
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
+        physical_to_logical_map: Sequence[int] | None = None,
     ) -> list[tuple[str, str, int, str]]:
         """Build the expert mapping, detecting the LoRA `base_layer.` prefix by
         scanning `model`'s parameters.
 
         Legacy entry point for models that still hand-roll `load_weights`; the
-        `RoutedExperts` weight loader uses `get_expert_mapping` /
-        `build_expert_params_mapping` instead (which take the prefix directly).
+        `RoutedExperts` weight loader uses `get_expert_mapping` instead, which
+        matches plain checkpoint names whatever the LoRA wrapping.
         See `build_expert_params_mapping` for the returned tuple format.
         """
         has_base_layer = any(".base_layer." in n for n, _ in model.named_parameters())
@@ -1200,6 +1217,7 @@ class RoutedExperts(PluggableLayer):
             routed_experts_prefix,
             lora_base_layer_prefix=prefix,
             lora_base_layer_prefix_on_param_name=prefix,
+            physical_to_logical_map=physical_to_logical_map,
         )
 
         # All MoE layers of a model share the same FSE and quantization setup.
@@ -1222,6 +1240,7 @@ class RoutedExperts(PluggableLayer):
         lora_base_layer_prefix_on_param_name: str = "",
         include_fused: bool = False,
         is_gated: bool = True,
+        physical_to_logical_map: Sequence[int] | None = None,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1237,15 +1256,13 @@ class RoutedExperts(PluggableLayer):
             lora_base_layer_prefix: LoRA `base_layer.` prefix for the
                 `weight_name` (checkpoint) side
             lora_base_layer_prefix_on_param_name: same, for the `param_name`
-                side. Independent because `get_expert_mapping` resolves
-                `param_name` via `getattr` against this layer's bare
-                `w13_weight`/`w2_weight` (no prefix), while
-                `make_expert_params_mapping` indexes the model-wide
-                `params_dict` (prefix included).
+                side (`make_expert_params_mapping` indexes live names)
             include_fused: Prepend the fused pre-fused-checkpoint entries
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
             routed_experts_prefix: Prefix of the routed experts submodule
+            physical_to_logical_map: Optional per-layer physical-to-logical
+                expert mapping; defaults to EPLB's standard initial placement.
 
         Returns:
             List of tuples (param_name, weight_name, expert_id, shard_id)
@@ -1262,11 +1279,17 @@ class RoutedExperts(PluggableLayer):
         # - `expert_id` is the physical expert id
         # - `weight_name` contains the weight name of the logical expert
         # So that we should map the expert id to logical in `weight_name`
-        physical_to_logical_map = (
-            EplbState.build_initial_global_physical_to_logical_map(
-                num_experts, num_redundant_experts
+        if physical_to_logical_map is None:
+            physical_to_logical_map = (
+                EplbState.build_initial_global_physical_to_logical_map(
+                    num_experts, num_redundant_experts
+                )
             )
-        )
+        elif len(physical_to_logical_map) != num_physical_experts:
+            raise ValueError(
+                f"physical_to_logical_map has {len(physical_to_logical_map)} slots, "
+                f"expected {num_physical_experts}"
+            )
 
         if routed_experts_prefix != "":
             routed_experts_prefix = f"{routed_experts_prefix}."
@@ -1434,11 +1457,14 @@ class RoutedExperts(PluggableLayer):
 
     def forward_modular(
         self,
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None" = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: "SharedExpertsInput | None" = None,
+        eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Execute routed experts using the quantization method's apply function.
 
@@ -1447,17 +1473,31 @@ class RoutedExperts(PluggableLayer):
         instance.
 
         Args:
-            x: Input tensor after any transforms
+            x: Input tensor after any transforms, or that input quantized by
+                the caller (the key of `moe_kernel.input_quant_key()`)
             topk_weights: Routing weights from router (for modular kernels)
             topk_ids: Selected expert IDs from router (for modular kernels)
             shared_experts: The shared experts (if any)
             shared_experts_input: Input for shared experts (if any)
+            eplb_state: Layer EPLB state when prepare fuses EPLB mapping
+            output: Optional pre-allocated destination tensor written in place
+            accumulate_output: When True, add routed outputs directly into
+                `output` without zeroing it first
 
         Returns:
             Finalized routed states or a deferred-finalize output.
 
         """
         assert not self.quant_method.is_monolithic
+
+        extra: dict[str, Any] = {}
+        if output is not None or accumulate_output:
+            assert self.quant_method.supports_accumulate_into_output(), (
+                f"{type(self.quant_method).__name__} does not support "
+                "caller-provided output buffers."
+            )
+            extra["output"] = output
+            extra["accumulate_output"] = accumulate_output
 
         # Modular kernels use pre-computed routing
         return self.quant_method.apply(
@@ -1467,6 +1507,8 @@ class RoutedExperts(PluggableLayer):
             topk_ids=topk_ids,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
+            **extra,
         )
 
     def forward_monolithic(

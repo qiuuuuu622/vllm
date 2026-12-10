@@ -49,6 +49,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     EngineCoreRequestType,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
@@ -87,7 +88,7 @@ def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
     """Copy of request with its prompt token ids as an int32 ndarray, which is
     sent out of band when long and decoded by the engine without a Python int
     per token. The frontend keeps the original."""
-    if not isinstance(request.prompt_token_ids, list):
+    if not isinstance(request.prompt_token_ids, (list, array)):
         return request
     packed = np.frombuffer(array("i", request.prompt_token_ids), dtype=np.int32)
     return msgspec.structs.replace(request, prompt_token_ids=packed)
@@ -184,6 +185,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        raise NotImplementedError
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
@@ -646,6 +650,7 @@ class MPClient(EngineCoreClient):
         self.vllm_config = vllm_config
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
+        self._kv_cache_groups: list[KVCacheGroupMetadata] = []
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -862,6 +867,9 @@ class MPClient(EngineCoreClient):
             target=monitor_engine_cores, daemon=True, name="MPClientEngineMonitor"
         ).start()
 
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self._kv_cache_groups
+
     def _apply_ready_response(self, payload: bytes) -> None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
         config changes (e.g. auto-fitted max_model_len) back to the frontend."""
@@ -880,6 +888,13 @@ class MPClient(EngineCoreClient):
         )
         if response is None:
             return
+        if groups := response.kv_cache_groups:
+            if not self._kv_cache_groups:
+                self._kv_cache_groups = groups
+            else:
+                assert groups == self._kv_cache_groups, (
+                    "DP engines reported different KV cache groups"
+                )
         vllm_config.model_config.max_model_len = min(
             vllm_config.model_config.max_model_len, response.max_model_len
         )

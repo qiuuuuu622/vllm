@@ -92,6 +92,7 @@ class Mxfp8OnlineLinearMethod(OnlineLinearBase):
                     "Online MXFP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            self.kernel.restore_pre_processed_weights(layer)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -222,7 +223,7 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
 
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,

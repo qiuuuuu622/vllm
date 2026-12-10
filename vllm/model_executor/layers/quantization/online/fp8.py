@@ -262,6 +262,8 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -520,6 +522,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            if isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+                self.fp8_linear.process_weights_after_loading(layer)
             expose_input_quant_key(layer, self.fp8_linear)
             layer._already_called_process_weights_after_loading = True
             return
@@ -633,7 +637,7 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
 
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,
@@ -641,7 +645,6 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
             w2_scale=w2_scale,
             w13_input_scale=w13_input_scale,
             w2_input_scale=w2_input_scale,
-            experts_cls=self.experts_cls,
         )
 
         # Replace parameters with updated versions. Note that this helper

@@ -20,6 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
@@ -31,23 +32,64 @@ def _validate_prefix_cache_retention_interval(
     scheduler_block_size: int,
     kv_cache_config: KVCacheConfig,
 ) -> None:
-    if retention_interval is None:
+    if retention_interval is None or retention_interval == 0:
         return
 
-    # Retention sparsifies sliding-window and Mamba (linear-attention)
+    # Mamba models only support dense (None) or semantic-boundary (0)
+    # retention; positive periodic intervals apply only to sliding-window
+    # attention.
+    if any(
+        issubclass(g.manager_cls, MambaManager) for g in kv_cache_config.kv_cache_groups
+    ):
+        raise ValueError(
+            f"prefix_cache_retention_interval ({retention_interval}) "
+            "must be 0 or None for models with Mamba KV cache groups."
+        )
+
+    # Positive retention intervals sparsify sliding-window checkpoints;
+    # full-attention and chunked-local groups cache densely and ignore it
+    # (their hit granularity must stay fine).
+    if not any(
+        issubclass(g.manager_cls, SlidingWindowManager)
+        for g in kv_cache_config.kv_cache_groups
+    ):
+        raise ValueError(
+            "prefix_cache_retention_interval is set but this model has "
+            "no sliding-window KV cache group, so retention has no "
+            "effect. Set it to 0 or None (positive values only apply to "
+            "sliding-window attention)."
+        )
+
+    if retention_interval < 0 or retention_interval % scheduler_block_size != 0:
+        raise ValueError(
+            f"prefix_cache_retention_interval ({retention_interval}) "
+            "must be non-negative and a multiple of scheduler_block_size "
+            f"({scheduler_block_size})."
+        )
+
+
+def _validate_retention_interval_with_mamba(
+    retention_interval: int | None,
+    scheduler_block_size: int,
+    kv_cache_config: KVCacheConfig,
+) -> None:
+    """`_validate_prefix_cache_retention_interval`, but positive intervals also
+    apply to Mamba groups."""
+    if retention_interval is None or retention_interval == 0:
+        return
+
+    # Positive retention intervals sparsify sliding-window and Mamba
     # checkpoints; full-attention and chunked-local groups cache densely and
     # ignore it (their hit granularity must stay fine).
     if not any(
         issubclass(g.manager_cls, (SlidingWindowManager, MambaManager))
         for g in kv_cache_config.kv_cache_groups
     ):
-        if retention_interval == 0:
-            return
         raise ValueError(
             "prefix_cache_retention_interval is set but this model has "
             "no sliding-window or Mamba KV cache group, so retention has no "
-            "effect. Set it to 0 (it only applies to sliding-window and Mamba "
-            "attention)."
+            "effect. Set it to 0 or None (positive values only apply to "
+            "sliding-window and Mamba attention)."
         )
 
     if retention_interval < 0 or retention_interval % scheduler_block_size != 0:
@@ -131,6 +173,13 @@ class KVCacheCoordinator(ABC):
         )
         self.scheduler_block_size = scheduler_block_size
 
+        # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
+        # Positive intervals must be a multiple of `scheduler_block_size`.
+        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
+        _validate_retention_interval_with_mamba(
+            self.retention_interval, self.scheduler_block_size, kv_cache_config
+        )
+
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -168,20 +217,12 @@ class KVCacheCoordinator(ABC):
                 dcp_world_size=dcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
-                retention_interval=kv_cache_config.prefix_cache_retention_interval,
+                retention_interval=self.retention_interval,
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
-        )
-
-        # A positive retention interval must be a multiple of the base hit granularity
-        # (``scheduler_block_size``) to land on real cache-hit boundaries.
-        # 0 = keep only the latest replay boundary; None = dense;
-        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
-        _validate_prefix_cache_retention_interval(
-            self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
     def get_num_blocks_to_allocate_by_pool(
@@ -195,15 +236,22 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+        allocate_external_mamba_state: bool = False,
     ) -> dict[BlockPool, int]:
-        """Get the number of blocks to allocate grouped by owning BlockPool."""
+        """Get the number of blocks to allocate from the device pool and, when
+        decoupled, the SSM pool.
+
+        Managers with a private pool (HiSparse host groups) count in device-pool
+        units: they report the admission sentinel there when their pool is short.
+        """
         blocks_by_pool: dict[BlockPool, int] = {self.block_pool: 0}
         if self.ssm_block_pool is not None:
             blocks_by_pool[self.ssm_block_pool] = 0
-        if self.retention_interval != 0:
-            prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             pool = manager.block_pool
+            if pool is not self.ssm_block_pool:
+                pool = self.block_pool
             if isinstance(manager, CrossAttentionManager):
                 needed = manager.get_num_blocks_to_allocate(
                     request_id,
@@ -213,6 +261,20 @@ class KVCacheCoordinator(ABC):
                     0,
                     num_encoder_tokens,
                     apply_admission_cap=apply_admission_cap,
+                )
+            elif isinstance(manager, MambaManager):
+                needed = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    retention_interval=self.retention_interval,
+                    allocate_external_mamba_state=allocate_external_mamba_state,
                 )
             else:
                 reservation = (
@@ -247,6 +309,8 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+        allocate_external_mamba_state: bool = False,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -269,26 +333,77 @@ class KVCacheCoordinator(ABC):
                 the full-sequence admission gate; per-step allocation must
                 leave it False so the predictor matches `allocate_new_blocks`.
             prefill_end: The token index the request's prefill ends at, the
-                same value the scheduler splits chunks against. Under sparse
-                retention Mamba reserves a prefill checkpoint only on the chunk
-                reaching it; under dense retention every chunk publishes a
-                state, so it is ignored (0).
+                same value the scheduler splits chunks against.
+            num_prompt_tokens: Prompt token count of the request, used by Mamba
+                to select reusable prefill checkpoints.
+            allocate_external_mamba_state: If True, reserve the missing Mamba
+                state block for hybrid cross-tier assembly when
+                `num_external_computed_tokens == 0`.
 
         Returns:
             The number of blocks to allocate.
 
         """
-        return self.get_num_blocks_to_allocate_by_pool(
-            request_id=request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=new_computed_blocks,
-            num_encoder_tokens=num_encoder_tokens,
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            apply_admission_cap=apply_admission_cap,
-            prefill_end=prefill_end,
-        )[self.block_pool]
+        if self.ssm_block_pool is not None or allocate_external_mamba_state:
+            return self.get_num_blocks_to_allocate_by_pool(
+                request_id=request_id,
+                num_tokens=num_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+                num_prompt_tokens=num_prompt_tokens,
+                allocate_external_mamba_state=allocate_external_mamba_state,
+            )[self.block_pool]
+        num_blocks_to_allocate = 0
+        for i, manager in enumerate(self.single_type_managers):
+            if isinstance(manager, CrossAttentionManager):
+                # For cross-attention, we issue a single static allocation
+                # of blocks based on the number of encoder input tokens.
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            elif isinstance(manager, MambaManager):
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                    num_prompt_tokens=num_prompt_tokens,
+                    retention_interval=self.retention_interval,
+                )
+            else:
+                if apply_admission_cap:
+                    reservation = manager.get_num_blocks_to_reserve(
+                        request_id, num_tokens
+                    )
+                    if reservation is not None:
+                        num_blocks_to_allocate += reservation
+                        continue
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                )
+        return num_blocks_to_allocate
 
     def allocate_new_computed_blocks(
         self,
@@ -298,6 +413,7 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        allocate_external_mamba_state: bool = False,
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
@@ -311,6 +427,9 @@ class KVCacheCoordinator(ABC):
             num_tokens_main_model: The target-token end of this step.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
+            allocate_external_mamba_state: If True and
+                `num_external_computed_tokens == 0`, allocate the missing
+                Mamba state block for hybrid cross-tier assembly.
 
         """
         # A running request is already tracked in num_cached_block and won't
@@ -342,6 +461,17 @@ class KVCacheCoordinator(ABC):
                     record_for_zeroing=i not in skip_zeroing_group_ids,
                     num_tokens_main_model=num_tokens_main_model,
                 )
+        elif allocate_external_mamba_state:
+            for i, manager in enumerate(self.single_type_managers):
+                if isinstance(manager, MambaManager):
+                    manager.allocate_external_computed_blocks(
+                        request_id,
+                        num_local_computed_tokens,
+                        0,
+                        record_for_zeroing=i not in skip_zeroing_group_ids,
+                        num_tokens_main_model=num_tokens_main_model,
+                        allocate_external_mamba_state=True,
+                    )
 
     def allocate_new_blocks(
         self,
@@ -547,6 +677,38 @@ class KVCacheCoordinator(ABC):
         """
         pass
 
+    def find_longest_cache_hit_split_mamba(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[
+        tuple[list[KVCacheBlock], ...],
+        int,
+        tuple[list[KVCacheBlock], ...],
+        int,
+    ]:
+        """Single-pass split lookup returning
+        `(non_mamba_blocks, non_mamba_hit_len, full_blocks, full_hit_len)`.
+        """
+        full_blocks, full_hit_len, _ = self.find_longest_cache_hit(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+        return full_blocks, full_hit_len, full_blocks, full_hit_len
+
+    def find_longest_non_mamba_cache_hit_length(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> int:
+        """Read-only probe of the longest prefix reconciled across all
+        non-Mamba cacheable groups."""
+        _, non_mamba_hit_len, _, _ = self.find_longest_cache_hit_split_mamba(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+        return non_mamba_hit_len
+
     def new_step_starts(self) -> None:
         """Notify each manager that a new step is starting."""
         for manager in self.single_type_managers:
@@ -732,6 +894,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # block instead.
         self.enable_partial_hash_hits = (
             allow_partial_hash_hits
+            # Follow the alignment the engine resolved, when it did.
+            and kv_cache_config.cache_hit_alignment_tokens in (None, hash_block_size)
             and partial_hash_hits_enabled(
                 kv_cache_config.kv_cache_groups,
                 hash_block_size,
@@ -773,6 +937,20 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self.attention_groups.sort(
             key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
         )
+        # Then non-Mamba groups before Mamba ones (stable, so full attention
+        # stays first): reconciling every non-Mamba group before Mamba enables
+        # single-pass split-Mamba prefix hits with zero extra probes.
+        self.attention_groups.sort(
+            key=lambda g: issubclass(g.manager_cls, MambaManager)
+        )
+        self._non_mamba_attention_groups = [
+            g
+            for g in self.attention_groups
+            if not issubclass(g.manager_cls, MambaManager)
+        ]
+        self._mamba_attention_groups = [
+            g for g in self.attention_groups if issubclass(g.manager_cls, MambaManager)
+        ]
 
         # Dense reference group for per-group lookups (None when the model
         # has no full-attention layers): full attention is downward-closed,
@@ -819,6 +997,14 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                   sparse-retention group has not cached yet (0 unless hybrid).
 
         """
+        if self._non_mamba_attention_groups and self._mamba_attention_groups:
+            # Split-Mamba lookup: reconcile the non-Mamba groups first.
+            _, _, split_blocks, split_hit, split_uncached = (
+                self._find_longest_cache_hit_impl(
+                    block_hashes, max_cache_hit_length, num_request_tokens
+                )
+            )
+            return split_blocks, split_hit, split_uncached
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
@@ -873,6 +1059,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             if is_simple_hybrid:
                 break
 
+        if hit_length == 0:
+            self._clear_unretained_hits(hit_blocks_by_group)
+
         # Truncate every full-attention group (target and draft) blocks
         # to final hit_length.
         for group in self.attention_groups:
@@ -895,6 +1084,246 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
         )
         return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
+
+    def _clear_unretained_hits(
+        self, hit_blocks_by_group: list[list[KVCacheBlock] | None]
+    ) -> None:
+        """On a zero-length hit, drop every group's hit blocks except those of
+        full-attention groups that retain a longer hit."""
+        for group in self.attention_groups:
+            manager = self.single_type_managers[group.group_ids[0]]
+            if (
+                issubclass(group.manager_cls, FullAttentionManager)
+                and manager.retains_longer_hit
+            ):
+                continue
+            for group_id in group.group_ids:
+                hit_blocks_by_group[group_id] = []
+
+    def _snapshot_full_attention_trimmed(
+        self,
+        hit_blocks_by_group: list[list[KVCacheBlock] | None],
+        target_length: int,
+        groups: Sequence[PrefixLookupGroup],
+    ) -> tuple[list[KVCacheBlock], ...]:
+        num_groups = len(self.kv_cache_config.kv_cache_groups)
+        snapshot: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
+        for group in groups:
+            manager = self.single_type_managers[group.group_ids[0]]
+            if issubclass(group.manager_cls, FullAttentionManager):
+                num_blocks = (
+                    None
+                    if manager.retains_longer_hit
+                    else cdiv(target_length, manager.block_size)
+                )
+                for group_id in group.group_ids:
+                    if (blks := hit_blocks_by_group[group_id]) is not None:
+                        snapshot[group_id] = (
+                            list(blks) if num_blocks is None else blks[:num_blocks]
+                        )
+            elif target_length > 0:
+                for group_id in group.group_ids:
+                    if (blks := hit_blocks_by_group[group_id]) is not None:
+                        snapshot[group_id] = list(blks)
+        return tuple(snapshot)
+
+    def _find_longest_cache_hit_impl(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+        *,
+        capture_non_mamba: bool = False,
+        non_mamba_only: bool = False,
+    ) -> tuple[
+        tuple[list[KVCacheBlock], ...],
+        int,
+        tuple[list[KVCacheBlock], ...],
+        int,
+        int,
+    ]:
+        num_groups = len(self.kv_cache_config.kv_cache_groups)
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
+        hit_length = max_cache_hit_length
+        longest_hit_length = 0
+        hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
+        empty_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [] for _ in range(num_groups)
+        )
+
+        # Simple hybrid (1 full attn + 1 other): one iteration suffices.
+        # Full attn is always first if it exists.
+        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
+            self.attention_groups[0].manager_cls, FullAttentionManager
+        )
+
+        def _probe_groups(
+            groups: Sequence[PrefixLookupGroup], curr_len: int
+        ) -> tuple[int, int]:
+            best = longest_hit_length
+            for manager_config, block_size, group_ids in groups:
+                manager_cls = manager_config.manager_cls
+                first_group_id = group_ids[0]
+                if (
+                    issubclass(manager_cls, FullAttentionManager)
+                    and hit_blocks_by_group[first_group_id] is not None
+                ):
+                    # Full attention is downward-closed: we only need to look
+                    # up cached blocks once; on subsequent iterations just trim
+                    # to the (reduced) current hit length.
+                    continue
+
+                hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                    block_hashes=block_hashes,
+                    max_length=curr_len,
+                    kv_cache_group_ids=group_ids,
+                    block_pool=self.single_type_managers[first_group_id].block_pool,
+                    block_size=block_size,
+                    manager_config=manager_config,
+                    alignment_tokens=self._cache_hit_alignment_tokens,
+                    dcp_world_size=self.single_type_managers[
+                        first_group_id
+                    ].dcp_world_size,
+                    num_request_tokens=num_request_tokens,
+                )
+                curr_len = _new_hit_length
+                for group_id, blocks in zip(group_ids, hit_blocks):
+                    hit_blocks_by_group[group_id] = blocks
+                best = max(best, curr_len)
+            return curr_len, best
+
+        has_split = bool(
+            self._non_mamba_attention_groups and self._mamba_attention_groups
+        )
+        non_mamba_blocks = empty_blocks
+        non_mamba_hit_len = 0
+
+        if has_split:
+            # Phase 1: reconcile all non-Mamba groups (e.g. MLA + DFlash SWA).
+            is_simple_non_mamba = len(self._non_mamba_attention_groups) == 1 or (
+                len(self._non_mamba_attention_groups) == 2
+                and issubclass(
+                    self._non_mamba_attention_groups[0].manager_cls,
+                    FullAttentionManager,
+                )
+            )
+            while True:
+                curr_hit_length, longest_hit_length = _probe_groups(
+                    self._non_mamba_attention_groups, hit_length
+                )
+                if curr_hit_length >= hit_length or curr_hit_length == 0:
+                    hit_length = curr_hit_length
+                    break
+                hit_length = curr_hit_length
+                if is_simple_non_mamba:
+                    break
+
+            non_mamba_hit_len = hit_length
+            if non_mamba_only:
+                return empty_blocks, non_mamba_hit_len, empty_blocks, 0, 0
+            if capture_non_mamba:
+                non_mamba_blocks = self._snapshot_full_attention_trimmed(
+                    hit_blocks_by_group,
+                    non_mamba_hit_len,
+                    self._non_mamba_attention_groups,
+                )
+
+            # Phase 2: reconcile Mamba groups bounded by `non_mamba_hit_len`.
+            if hit_length > 0:
+                curr_hit_length, longest_hit_length = _probe_groups(
+                    self._mamba_attention_groups, hit_length
+                )
+                if curr_hit_length < hit_length:
+                    hit_length = curr_hit_length
+                    if hit_length > 0 and not is_simple_hybrid:
+                        while True:
+                            curr_hit_length, longest_hit_length = _probe_groups(
+                                self.attention_groups, hit_length
+                            )
+                            if curr_hit_length >= hit_length or curr_hit_length == 0:
+                                hit_length = curr_hit_length
+                                break
+                            hit_length = curr_hit_length
+        else:
+            while True:
+                curr_hit_length, longest_hit_length = _probe_groups(
+                    self.attention_groups, hit_length
+                )
+                if curr_hit_length >= hit_length or curr_hit_length == 0:
+                    hit_length = curr_hit_length
+                    break
+                hit_length = curr_hit_length
+                if is_simple_hybrid:
+                    break
+            non_mamba_hit_len = hit_length
+            if non_mamba_only:
+                return empty_blocks, non_mamba_hit_len, empty_blocks, 0, 0
+
+        # Finalize full hit blocks: clear non-retained groups on 0 hit and
+        # truncate every full-attention group (target and draft) to hit_length.
+        if hit_length == 0:
+            self._clear_unretained_hits(hit_blocks_by_group)
+        else:
+            for group in self.attention_groups:
+                if not issubclass(group.manager_cls, FullAttentionManager):
+                    continue
+                manager = self.single_type_managers[group.group_ids[0]]
+                if manager.retains_longer_hit:
+                    continue
+                num_blocks = cdiv(hit_length, manager.block_size)
+                for group_id in group.group_ids:
+                    if (blks := hit_blocks_by_group[group_id]) is not None:
+                        del blks[num_blocks:]
+
+        num_uncached_common_prefix_tokens = longest_hit_length - hit_length
+        full_blocks = tuple(
+            blocks if blocks is not None else [] for blocks in hit_blocks_by_group
+        )
+        if not has_split and capture_non_mamba:
+            non_mamba_blocks = full_blocks
+        return (
+            non_mamba_blocks,
+            non_mamba_hit_len,
+            full_blocks,
+            hit_length,
+            num_uncached_common_prefix_tokens,
+        )
+
+    def find_longest_cache_hit_split_mamba(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[
+        tuple[list[KVCacheBlock], ...],
+        int,
+        tuple[list[KVCacheBlock], ...],
+        int,
+    ]:
+        non_mamba_blocks, non_mamba_hit_len, full_blocks, full_hit_len, _ = (
+            self._find_longest_cache_hit_impl(
+                block_hashes,
+                max_cache_hit_length,
+                num_request_tokens,
+                capture_non_mamba=True,
+            )
+        )
+        return non_mamba_blocks, non_mamba_hit_len, full_blocks, full_hit_len
+
+    def find_longest_non_mamba_cache_hit_length(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> int:
+        _, non_mamba_hit_len, _, _, _ = self._find_longest_cache_hit_impl(
+            block_hashes,
+            max_cache_hit_length,
+            num_request_tokens,
+            non_mamba_only=True,
+        )
+        return non_mamba_hit_len
 
     def find_longest_cache_hit_per_group(
         self,

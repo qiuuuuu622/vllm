@@ -65,17 +65,11 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.device,
             cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
-                self.num_speculative_steps + 2
+                self.vllm_config.uniform_decode_query_len + 1
             ),
             varlen_decode=self.varlen_decode,
         )
         super().init_cudagraph_manager(cudagraph_mode)
-
-    @property
-    def attn_vllm_config(self) -> VllmConfig:
-        if self.speculative_config.kv_cache_dtype is not None:
-            return self._draft_vllm_config
-        return self.vllm_config
 
     def set_attn(
         self,

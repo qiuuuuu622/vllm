@@ -18,8 +18,6 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
     start_reload,
 )
-from vllm.models.deepseek_v41.amd import engram as rocm_engram_ops
-from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.models.deepseek_v41.common import engram as engram_ops
 from vllm.models.deepseek_v41.common.engram import (
     Engram,
@@ -195,7 +193,7 @@ def test_sharded_engram_post_wkv_matches_reference(
         hidden_states, kv, q_weight, k_weight, token_mask, eps, clamp_value, 0
     )
 
-    module = RocmEngram.__new__(RocmEngram)
+    module = Engram.__new__(Engram)
     torch.nn.Module.__init__(module)
     module.dim = dim
     module.hc_mult = hc_mult
@@ -226,10 +224,10 @@ def test_sharded_engram_post_wkv_matches_reference(
         return torch.cat(sent)
 
     for gather in (record, exchange):
-        monkeypatch.setattr(rocm_engram_ops, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr(engram_ops, "tensor_model_parallel_all_gather", gather)
         for rank in range(tp_size):
             monkeypatch.setattr(
-                rocm_engram_ops,
+                engram_ops,
                 "get_tensor_model_parallel_rank",
                 lambda rank=rank: rank,
             )
@@ -249,10 +247,7 @@ def _checkpoint_tensor(param: torch.Tensor) -> torch.Tensor:
     return (torch.randn(param.shape) * 0.05).to(param.dtype)
 
 
-@pytest.mark.skipif(
-    not rocm_engram_ops._shards_engram_gate(),
-    reason="sharded Engram gate platforms only",
-)
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="GPU required")
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
@@ -285,9 +280,9 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
     hash_ids = torch.zeros(num_tokens, n_hash_cols, dtype=torch.int32, device="cuda")
     token_mask = torch.arange(num_tokens, device="cuda") % 3 != 1
 
-    monkeypatch.setattr(RocmEngram, "_create_embedding", lambda *args: None)
-    monkeypatch.setattr(RocmEngram, "_init_staging", lambda *args: None)
-    monkeypatch.setattr(RocmEngram, "embed", lambda self, hash_ids: rows)
+    monkeypatch.setattr(Engram, "_create_embedding", lambda *args: None)
+    monkeypatch.setattr(Engram, "_init_staging", lambda *args: None)
+    monkeypatch.setattr(Engram, "embed", lambda self, hash_ids: rows)
 
     def set_rank(size, rank):
         tp = SimpleNamespace(world_size=size, rank_in_group=rank)
@@ -300,7 +295,15 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
             set_default_torch_dtype(torch.bfloat16),
             torch.device("cuda"),
         ):
-            engram = RocmEngram(config, quant_config, layout, 0, False, "engram")
+            engram = Engram(
+                config,
+                quant_config,
+                layout,
+                0,
+                False,
+                "engram",
+                shard_wkv_gate=True,
+            )
         params = dict(engram.wkv.named_parameters())
         if checkpoint is None:
             checkpoint = {name: _checkpoint_tensor(p) for name, p in params.items()}
@@ -313,6 +316,7 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
 
     reference, checkpoint = build(1, 0)
     assert reference.kv_shards == 1
+    assert reference.tp_all_gather_width is None
     expected_kv = reference.wkv(rows.flatten(-2))
     expected = reference(hidden_states, hash_ids, token_mask)
 
@@ -321,6 +325,7 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
     ranks = [build(tp_size, rank, checkpoint)[0] for rank in range(tp_size)]
     for rank, engram in enumerate(ranks):
         assert engram.kv_shards == tp_size
+        assert engram.tp_all_gather_width == width + 4 * hc_mult
         set_rank(tp_size, rank)
         torch.testing.assert_close(
             engram.wkv(rows.flatten(-2)),
@@ -339,7 +344,7 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
         return torch.cat(sent)
 
     for gather in (record, exchange):
-        monkeypatch.setattr(rocm_engram_ops, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr(engram_ops, "tensor_model_parallel_all_gather", gather)
         for rank, engram in enumerate(ranks):
             set_rank(tp_size, rank)
             actual = engram(hidden_states, hash_ids, token_mask)

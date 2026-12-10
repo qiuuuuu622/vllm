@@ -43,6 +43,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
 
@@ -253,7 +254,7 @@ class SpecializedDecode:
         fewer requests than its graph pads whole requests (NULL_BLOCK_ID state,
         one accepted token), which the kernels serve like real ones.
         """
-        if intermediate_tensors is not None or self._kv is None:
+        if intermediate_tensors is not None or self._kv is None or dbo_enabled():
             return None
         if not is_forward_context_available():
             return None

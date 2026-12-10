@@ -16,20 +16,25 @@ binary depend on:
 - the host (CPU architecture, OS, libc, Python), the GPU (name, compute
   capability, SM count), the CUDA runtime and driver versions and the torch,
   CuTe DSL, FlashInfer, QuACK and TVM FFI distribution versions;
-- vLLM's compile factors and every `CUTE_*`, `CUTLASS_*`, `FLASHINFER_*`
-  and `NVIDIA_TF32*` variable except the cache and dump locations in
-  `_LOCATION_ENVS`;
+- every `CUTE_*`, `CUTLASS_*`, `FLASHINFER_*`, `MEGA_*`, `NVIDIA_TF32*`,
+  `FA_*`, `FLASH_ATTENTION_*` and `QUACK_*` variable except the cache and
+  dump locations in `_LOCATION_ENVS`;
 - the compile options, the callable (function, closure, defaults and, for
   methods and kernel objects, the instance state; every function, class and
   enum by its full module name, and for code outside the hashed packages, the
   content of its whole top-level package) and a structural description of
   every argument.
 
-A miss compiles as usual and exports the result as an object file; a hit loads
-it with `cute.runtime.load_module`. A hit behaves like the compiled function
-when called; using any other attribute (`export_to_c`, ...) compiles the
-kernel for real first, reported to the JIT monitor like a `cute.compile`
-call, so callers that export or inspect the result keep working. An entry that
+A miss compiles and exports the result as an object file, bypassing the compile
+cache so the saved object has this call's TVM-FFI wrapper. Uncacheable calls
+and deferred compiles can still use the compile cache when both flags are set.
+A hit loads the object with `cute.runtime.load_module` and behaves like the
+compiled function when called, and `to()` and `library` come from the loaded
+function, so settings made through them apply to the kernel that runs. Using
+any other attribute (`export_to_c`, ...) compiles the kernel for real first,
+reported to the JIT monitor like a `cute.compile` call, so callers that export
+or inspect the result keep working; from then on calls, `to()` and `library`
+use the compiled kernel too. An entry that
 passes its checksum but fails to load is replaced by the recompiled result,
 unless another process has already replaced it.
 
@@ -37,9 +42,15 @@ A compile runs uncached when its key cannot be computed exactly (torch tensors
 or opaque objects among the arguments, unreadable code, no CUDA device), when
 it asks for dumps, device functions, extra link libraries or no caching, or
 when its compiled function cannot be exported. Tracing must not read other
-mutable state (module globals, files). Attributes that tracing sets on the
-kernel object are restored on a hit when they pickle; the others are replaced
-by placeholders that raise on use.
+mutable state (module globals, files, vLLM's own variables). Attributes that
+tracing sets on the kernel object are restored on a hit when they pickle; the
+others are replaced by placeholders that raise on use.
+
+vLLM's compile factors are not in the key. They hold deployment settings
+(metric paths, the backend of unrelated layers), so with them an entry would
+only hit in the deployment that wrote it. A vLLM setting that changes a kernel
+reaches it through what the key describes: the callable, the kernel object or
+an argument.
 
 Cold misses for the same key share one build when the result can be exported.
 Warm hits and compiles for other keys can proceed independently.
@@ -72,12 +83,18 @@ import time
 import types
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.artifact_cache import (
+    DEFAULT_RACY_WINDOW_NS,
+    file_sha256,
+    scan_package_files,
+    stat_merkle_digest,
+)
 from vllm.utils.compilation_cache import load_or_compile
+from vllm.utils.cute_dsl_compile_cache import _bypass_compile_cache
 
 logger = init_logger(__name__)
 
@@ -90,6 +107,11 @@ _MAGIC = b"vLLM-CuTe-AOT\x00"
 # magic, format version, key, metadata length, object length, SHA-256 of both.
 _HEADER = struct.Struct("<14sI32sQQ32s")
 _SUFFIX = ".cuteaot"
+_CODE_IDENTITY_MANIFEST = "_code_identity_v1.json"
+# Files modified within this window of stat time are re-hashed rather than
+# trusted from the manifest, preventing stale hits when consecutive same-size
+# writes share a coarse filesystem timestamp tick.
+_MANIFEST_RACY_WINDOW_NS = DEFAULT_RACY_WINDOW_NS
 
 _PLAIN = (bool, int, float, str, bytes, type(None))
 # Runtime pointers without ``__cache_key__``: codegen sees their dtype, address
@@ -109,10 +131,30 @@ _KEY_DISTRIBUTIONS = (
     "quack-kernels",
     "apache-tvm-ffi",
 )
-_KEY_ENV_PREFIXES = ("CUTE_", "CUTLASS_", "FLASHINFER_", "NVIDIA_TF32")
-# Where CuTe DSL keeps its file cache and dumps (both declared not to affect
-# compilation) and where it finds its runtime libraries (hashed by content).
-_LOCATION_ENVS = frozenset({"CUTE_DSL_CACHE_DIR", "CUTE_DSL_DUMP_DIR", "CUTE_DSL_LIBS"})
+# What the DSL, FlashInfer, FA4 and QuACK read while tracing. FlashInfer's
+# MegaMoE kernels read `MEGA_*` (e.g. MEGA_USE_NCU) in traced code.
+_KEY_ENV_PREFIXES = (
+    "CUTE_",
+    "CUTLASS_",
+    "FLASHINFER_",
+    "MEGA_",
+    "NVIDIA_TF32",
+    "FA_",
+    "FLASH_ATTENTION_",
+    "QUACK_",
+)
+# Where CuTe DSL, FA4 and QuACK keep their file caches and dumps (declared not
+# to affect compilation) and where CuTe DSL finds its runtime libraries (hashed
+# by content).
+_LOCATION_ENVS = frozenset(
+    {
+        "CUTE_DSL_CACHE_DIR",
+        "CUTE_DSL_DUMP_DIR",
+        "CUTE_DSL_LIBS",
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR",
+        "QUACK_CACHE_DIR",
+    }
+)
 _NO_CACHE_ENVS = (
     "CUTE_DSL_NO_CACHE",
     "CUTE_DSL_KEEP",
@@ -178,18 +220,15 @@ def get_aot_cache_stats() -> dict[str, float]:
 
 
 def log_cute_dsl_cache_stats() -> None:
-    """Log this process's CuTe DSL cache counters, if either cache is on."""
-    from vllm.utils import cute_dsl_compile_cache
-
-    if not (_installed or cute_dsl_compile_cache._installed):
+    """Log this process's CuTe DSL AOT cache counters, if the AOT cache is on."""
+    if not _installed:
         return
     with _stats_lock:
         reasons = _uncacheable_reasons.most_common(5)
     logger.info(
-        "CuTe DSL caches: AOT %s (top uncacheable: %s), compile %s",
+        "CuTe DSL AOT cache: %s (top uncacheable: %s)",
         _format(get_aot_cache_stats()),
         reasons,
-        _format(cute_dsl_compile_cache.get_compile_cache_stats()),
     )
 
 
@@ -205,8 +244,7 @@ def _format(stats: Mapping[str, float]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _is_binary(filename: str) -> bool:
-    return filename.endswith(".so") or ".so." in filename
+_file_digest = file_sha256
 
 
 def _package_files(
@@ -214,36 +252,19 @@ def _package_files(
 ) -> list[tuple[str, str]]:
     """`(label, path)` of the package's sources (and binaries), labelled by
     their path relative to the package root."""
-    files = []
-    for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-            rel_dir = os.path.relpath(dirpath, root)
-            for filename in filenames:
-                if filename.endswith(".py") or (binaries and _is_binary(filename)):
-                    rel = os.path.normpath(os.path.join(rel_dir, filename))
-                    label = f"{package}/{rel.replace(os.sep, '/')}"
-                    files.append((label, os.path.join(dirpath, filename)))
-    return files
-
-
-def _file_digest(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
+    return [
+        (label, path)
+        for label, path, _, _ in scan_package_files(package, roots, binaries=binaries)
+    ]
 
 
 def _files_digest(files: Iterable[tuple[str, str]]) -> str:
     """Digest of the files' labels and contents, independent of their paths."""
-    files = sorted(files)
-    with ThreadPoolExecutor(max_workers=min(32, os.cpu_count() or 1)) as pool:
-        digests = list(pool.map(lambda item: _file_digest(item[1]), files))
-    h = hashlib.sha256()
-    for (label, _), digest in zip(files, digests):
-        h.update(f"{label}\0{digest}\n".encode())
-    return h.hexdigest()
+    return stat_merkle_digest(
+        ((label, path, 0, 0) for label, path in files),
+        manifest_path=None,
+        file_digest_fn=_file_digest,
+    )
 
 
 def _runtime_libraries() -> list[tuple[str, str]]:
@@ -263,19 +284,39 @@ def _hashed_roots(package: str) -> list[str]:
     return sorted(spec.submodule_search_locations or ()) if spec else []
 
 
+def _code_identity_manifest_path() -> str:
+    cache_dir = _cache_dir or os.path.join(envs.VLLM_CACHE_ROOT, "cute_dsl_aot")
+    return os.path.join(cache_dir, _CODE_IDENTITY_MANIFEST)
+
+
 def _code_identity() -> str:
-    files = []
+    stat_start_ns = time.time_ns()
+    file_entries: list[tuple[str, str, int, int]] = []
     for package in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         roots = _hashed_roots(package)
-        files += _package_files(package, roots, package in _BINARY_PACKAGES)
-    files += _runtime_libraries()
+        file_entries += scan_package_files(
+            package, roots, binaries=package in _BINARY_PACKAGES
+        )
+    for label, path in _runtime_libraries():
+        st = os.stat(path)
+        file_entries.append((label, path, st.st_mtime_ns, st.st_size))
+
     versions = []
     for dist in _KEY_DISTRIBUTIONS:
         try:
             versions.append(f"{dist}=={importlib.metadata.version(dist)}")
         except importlib.metadata.PackageNotFoundError:
             versions.append(f"{dist} absent")
-    return f"{_files_digest(files)}|{','.join(versions)}"
+    versions_str = ",".join(versions)
+
+    files_digest = stat_merkle_digest(
+        file_entries,
+        manifest_path=_code_identity_manifest_path(),
+        racy_window_ns=_MANIFEST_RACY_WINDOW_NS,
+        stat_time_ns=stat_start_ns,
+        file_digest_fn=_file_digest,
+    )
+    return f"{files_digest}|{versions_str}"
 
 
 def _host_identity() -> str:
@@ -309,16 +350,22 @@ def _gpu_identity(device: int) -> str:
     )
 
 
-def _env_identity(environ: Mapping[str, str], factors: Mapping[str, Any]) -> str:
-    """The compile factors plus the CuTe DSL / CUTLASS / FlashInfer
-    variables, without the ones that only say where files live."""
-    env = sorted((k, repr(v)) for k, v in factors.items())
-    env += sorted(
-        (k, v)
-        for k, v in environ.items()
-        if k.startswith(_KEY_ENV_PREFIXES) and k not in _LOCATION_ENVS
+@functools.lru_cache(maxsize=64)
+def _env_items_digest(items: tuple[tuple[str, str], ...]) -> str:
+    return hashlib.sha256(repr(list(items)).encode()).hexdigest()
+
+
+def _env_identity(environ: Mapping[str, str]) -> str:
+    """The variables tracing reads, without the ones that only say where files
+    live."""
+    items = tuple(
+        sorted(
+            (k, v)
+            for k, v in environ.items()
+            if k.startswith(_KEY_ENV_PREFIXES) and k not in _LOCATION_ENVS
+        )
     )
-    return hashlib.sha256(repr(env).encode()).hexdigest()
+    return _env_items_digest(items)
 
 
 _identity_lock = threading.Lock()
@@ -343,22 +390,46 @@ def _memoized(name: str, compute: Callable[[], str]) -> str:
     return value
 
 
+def prewarm_code_identity() -> bool:
+    """Populate process-local code and host identities on CPU before fork.
+
+    Does not import or initialize CUDA. Returns True when both identities are
+    cached, or False if either is unavailable (for example when CuTe DSL or
+    TVM FFI is not installed).
+    """
+    ok = True
+    for name, compute in (("code", _code_identity), ("host", _host_identity)):
+        with _identity_lock:
+            had_entry = name in _identity
+        try:
+            _memoized(name, compute)
+        except _Uncacheable:
+            ok = False
+            if not had_entry:
+                with _identity_lock:
+                    if isinstance(_identity.get(name), _Uncacheable):
+                        _identity.pop(name, None)
+    return ok
+
+
+@functools.lru_cache(maxsize=32)
+def _combine_process_identity(code: str, host: str, gpu: str) -> str:
+    return hashlib.sha256(
+        "\n".join((f"format {_FORMAT_VERSION}", code, host, gpu)).encode()
+    ).hexdigest()
+
+
 def _process_identity() -> str:
     import torch
 
     if not torch.cuda.is_available():
         raise _Uncacheable("no CUDA device")
     device = torch.accelerator.current_device_index()
-    return hashlib.sha256(
-        "\n".join(
-            (
-                f"format {_FORMAT_VERSION}",
-                _memoized("code", _code_identity),
-                _memoized("host", _host_identity),
-                _memoized(f"gpu{device}", lambda: _gpu_identity(device)),
-            )
-        ).encode()
-    ).hexdigest()
+    return _combine_process_identity(
+        _memoized("code", _code_identity),
+        _memoized("host", _host_identity),
+        _memoized(f"gpu{device}", lambda: _gpu_identity(device)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -472,10 +543,10 @@ class _Describer:
     def __call__(self, v: Any, depth: int = 0) -> str:
         if depth > 32:
             raise _Uncacheable("argument nesting is too deep")
-        if isinstance(v, _PLAIN):
-            return f"{type(v).__name__}:{v!r}"
         if isinstance(v, enum.Enum):
             return f"enum:{_code(type(v))}.{v.name}"
+        if isinstance(v, _PLAIN):
+            return f"{type(v).__name__}:{v!r}"
         if isinstance(v, type):
             return f"type:{_code(v)}"
         if isinstance(v, (tuple, list)):
@@ -502,7 +573,10 @@ class _Describer:
             )
         if isinstance(v, types.FunctionType):
             v = inspect.unwrap(v)
-            parts = [f"function:{_module_identity(v.__module__)}:{v.__qualname__}"]
+            parts = [
+                f"function:{_module_identity(v.__module__)}:{v.__qualname__}",
+                _function_code_digest(v.__code__),
+            ]
             if v.__closure__:
                 try:
                     cells = [c.cell_contents for c in v.__closure__]
@@ -531,10 +605,13 @@ class _Describer:
         if hasattr(cls, "__cache_key__") and not any(
             k.__name__.startswith("_Fake") for k in cls.__mro__
         ):
-            # from_dlpack tensors and cute pointers: CuTe DSL's own
-            # specialization key. Fake tensors key SymInts by id(), so they are
-            # described by their state instead.
-            return f"cache_key:{_code(cls)}[{self(v.__cache_key__, depth + 1)}]"
+            # from_dlpack tensors, cute pointers and FlashInfer kernel objects
+            # use __cache_key__ as their compile key. Tensor stride width is
+            # separate. Fake tensors key SymInts by id(), so use their state.
+            key = f"cache_key:{_code(cls)}[{self(v.__cache_key__, depth + 1)}]"
+            if hasattr(v, "_use_32bit_stride"):
+                key += f"|stride32:{self(v._use_32bit_stride, depth + 1)}"
+            return key
         if id(v) in self._visited:
             return f"ref:{self._visited[id(v)]}"
         self._visited[id(v)] = len(self._visited)
@@ -550,6 +627,36 @@ class _Describer:
         if not state and not hasattr(v, "__dict__"):
             raise _Uncacheable(f"an opaque {_qualname(type(v))} argument")
         return ",".join(f"{k}={self(x, depth + 1)}" for k, x in sorted(state.items()))
+
+
+@functools.cache
+def _function_code_digest(code: types.CodeType) -> str:
+    def describe(value: Any) -> str:
+        if isinstance(value, types.CodeType):
+            return repr(
+                (
+                    value.co_code,
+                    tuple(describe(c) for c in value.co_consts),
+                    value.co_names,
+                    value.co_varnames,
+                    value.co_freevars,
+                    value.co_cellvars,
+                    value.co_argcount,
+                    value.co_posonlyargcount,
+                    value.co_kwonlyargcount,
+                    value.co_flags,
+                    value.co_exceptiontable,
+                )
+            )
+        if isinstance(value, tuple):
+            return f"tuple:{tuple(describe(c) for c in value)!r}"
+        if isinstance(value, frozenset):
+            return f"frozenset:{sorted(describe(c) for c in value)!r}"
+        if value is Ellipsis or isinstance(value, _PLAIN + (complex,)):
+            return f"{type(value).__name__}:{value!r}"
+        raise _Uncacheable("an unsupported function constant")
+
+    return hashlib.sha256(describe(code).encode()).hexdigest()
 
 
 def _qualname(cls: type) -> str:
@@ -569,6 +676,44 @@ def _owner(func: Any) -> Any:
     return func
 
 
+def _compute_dynamic_numeric_params(
+    target: Any,
+    numeric_type: type,
+    is_constexpr: Callable[..., bool],
+) -> tuple[dict[int, type], dict[str, type]]:
+    unwrapped = inspect.unwrap(target)
+    try:
+        params = list(inspect.signature(unwrapped).parameters.values())
+    except (TypeError, ValueError):
+        return {}, {}
+    positional_kinds = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+    pos_dynamic: dict[int, type] = {}
+    kw_dynamic: dict[str, type] = {}
+    for i, param in enumerate(params):
+        ann = param.annotation
+        if (
+            isinstance(ann, type)
+            and issubclass(ann, numeric_type)
+            and not is_constexpr(ann, param.name, i, unwrapped)
+        ):
+            if param.kind in positional_kinds:
+                pos_dynamic[i] = ann
+            kw_dynamic[param.name] = ann
+    return pos_dynamic, kw_dynamic
+
+
+@functools.lru_cache(maxsize=4096)
+def _dynamic_numeric_params(
+    target: Any,
+    numeric_type: type,
+    is_constexpr: Callable[..., bool],
+) -> tuple[dict[int, type], dict[str, type]]:
+    return _compute_dynamic_numeric_params(target, numeric_type, is_constexpr)
+
+
 def _normalize_args(
     func: Any, args: tuple, kwargs: dict
 ) -> tuple[list[Any], dict[str, Any]]:
@@ -582,45 +727,62 @@ def _normalize_args(
         target, offset = func, 0
     else:
         target, offset = type(func).__call__, 1
-    target = inspect.unwrap(target)
-    try:
-        params = list(inspect.signature(target).parameters.values())
-    except (TypeError, ValueError):
-        return list(args), dict(kwargs)
 
-    def normalize(index: int, param: inspect.Parameter, value: Any) -> Any:
-        ann = param.annotation
-        if (
-            type(value) in (bool, int, float)
-            and isinstance(ann, type)
-            and issubclass(ann, Numeric)
-            and not is_arg_annotation_constexpr(ann, param.name, index, target)
-        ):
-            return _DynamicScalar(ann, value)
-        return value
+    if (
+        getattr(target, "__hash__", None) is not None
+        and getattr(is_arg_annotation_constexpr, "__hash__", None) is not None
+    ):
+        pos_dynamic, kw_dynamic = _dynamic_numeric_params(
+            target, Numeric, is_arg_annotation_constexpr
+        )
+    else:
+        pos_dynamic, kw_dynamic = _compute_dynamic_numeric_params(
+            target, Numeric, is_arg_annotation_constexpr
+        )
 
-    positional = (
-        inspect.Parameter.POSITIONAL_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    )
-    out_args = []
-    for i, value in enumerate(args, start=offset):
-        if i < len(params) and params[i].kind in positional:
-            value = normalize(i, params[i], value)
-        out_args.append(value)
-    by_name = {p.name: (i, p) for i, p in enumerate(params)}
-    out_kwargs = {
-        k: normalize(*by_name[k], v) if k in by_name else v for k, v in kwargs.items()
-    }
+    if pos_dynamic:
+        out_args = [
+            _DynamicScalar(pos_dynamic[i], value)
+            if i in pos_dynamic and type(value) in (bool, int, float)
+            else value
+            for i, value in enumerate(args, start=offset)
+        ]
+    else:
+        out_args = list(args)
+
+    if kw_dynamic:
+        out_kwargs = {
+            k: (
+                _DynamicScalar(kw_dynamic[k], v)
+                if k in kw_dynamic and type(v) in (bool, int, float)
+                else v
+            )
+            for k, v in kwargs.items()
+        }
+    else:
+        out_kwargs = dict(kwargs)
     return out_args, out_kwargs
+
+
+@functools.lru_cache(maxsize=256)
+def _parse_options_cached(parser: Callable[[str], Any], options: str) -> Any:
+    return parser(options)
 
 
 def _check_options(compile_options: Any, options: Any) -> None:
     from cutlass.base_dsl.compiler import _parse_compile_options_from_str
 
+    if isinstance(options, str) and len(options) == 0:
+        options = None
+
     parsed = [compile_options]
     if isinstance(options, str) and options:
-        parsed.append(_parse_compile_options_from_str(options))
+        if getattr(_parse_compile_options_from_str, "__hash__", None) is not None:
+            parsed.append(
+                _parse_options_cached(_parse_compile_options_from_str, options)
+            )
+        else:
+            parsed.append(_parse_compile_options_from_str(options))
     elif options is not None:
         raise _Uncacheable(f"options of type {type(options).__name__}")
     for opts in parsed:
@@ -637,7 +799,7 @@ def _cache_key(compile_callable: Any, func: Any, args: tuple, kwargs: dict) -> s
     compile_options = getattr(compile_callable, "_compile_options", None)
     _check_options(compile_options, kwargs.get("options"))
     process = _process_identity()
-    environment = _env_identity(os.environ, envs.compile_factors())
+    environment = _env_identity(os.environ)
     key_args, key_kwargs = _normalize_args(func, args, kwargs)
     describe = _Describer()
     parts = [
@@ -668,16 +830,21 @@ def _pack_entry(key: str, metadata: bytes, obj: bytes) -> bytes:
     return header + metadata + obj
 
 
-def _unpack_entry(key: str, data: bytes) -> tuple[bytes, bytes]:
-    if len(data) < _HEADER.size:
+def _unpack_header(key: str, header: bytes, size: int) -> tuple[int, int, bytes]:
+    if len(header) < _HEADER.size:
         raise _InvalidEntry("truncated header")
-    magic, version, entry_key, meta_len, obj_len, digest = _HEADER.unpack_from(data)
+    magic, version, entry_key, meta_len, obj_len, digest = _HEADER.unpack_from(header)
     if magic != _MAGIC or version != _FORMAT_VERSION:
         raise _InvalidEntry("unknown format")
     if entry_key != bytes.fromhex(key):
         raise _InvalidEntry("entry for another key")
-    if len(data) != _HEADER.size + meta_len + obj_len:
+    if size != _HEADER.size + meta_len + obj_len:
         raise _InvalidEntry("truncated or oversized entry")
+    return meta_len, obj_len, digest
+
+
+def _unpack_entry(key: str, data: bytes) -> tuple[bytes, bytes]:
+    meta_len, _, digest = _unpack_header(key, data[: _HEADER.size], len(data))
     body = memoryview(data)[_HEADER.size :]
     if hashlib.sha256(body).digest() != digest:
         raise _InvalidEntry("checksum mismatch")
@@ -704,13 +871,15 @@ def _read_entry(directory: str, key: str) -> tuple[bytes, bytes] | None:
     """
     try:
         with open(_entry_path(directory, key), "rb") as f:
-            _check_trusted(directory, os.fstat(f.fileno()))
-            data = f.read()
+            st = os.fstat(f.fileno())
+            _check_trusted(directory, st)
+            header = f.read(_HEADER.size)
+            meta_len, obj_len, _ = _unpack_header(key, header, st.st_size)
+            return _unpack_entry(key, header + f.read(meta_len + obj_len))
     except (FileNotFoundError, NotADirectoryError):
         return None
-    except OSError as e:
+    except (OSError, MemoryError) as e:
         raise _InvalidEntry(f"unreadable entry: {e}") from e
-    return _unpack_entry(key, data)
 
 
 def _write_entry(
@@ -785,6 +954,17 @@ def _prepare_cache_dir(directory: str) -> bool | None:
 # ---------------------------------------------------------------------------
 
 
+def _snapshot_owner(owner: Any) -> dict[str, tuple[Any, bytes | None]]:
+    before = {}
+    for name, value in (getattr(owner, "__dict__", None) or {}).items():
+        try:
+            data = pickle.dumps(value)
+        except Exception:
+            data = None
+        before[name] = (value, data)
+    return before
+
+
 def _export(
     compiled: Any,
     key: str,
@@ -801,12 +981,19 @@ def _export(
     )
 
     restore, trace_only = {}, []
-    for name, value in (getattr(owner, "__dict__", None) or {}).items():
-        if name in before and before[name] is value:
-            continue
+    state = getattr(owner, "__dict__", None) or {}
+    for name, value in state.items():
         try:
-            pickle.dumps(value)
+            data = pickle.dumps(value)
         except Exception:
+            data = None
+        if (
+            name in before
+            and before[name][0] is value
+            and (data is None or before[name][1] == data)
+        ):
+            continue
+        if data is None:
             if hasattr(type(owner), name):
                 # A hit would expose the class attribute instead.
                 return False
@@ -840,6 +1027,7 @@ def _export(
             "kwargs_spec": kwargs_spec,
             "restore": restore,
             "trace_only": trace_only,
+            "deleted": sorted(before.keys() - state.keys()),
         }
     )
     if tvm_ffi:
@@ -858,14 +1046,23 @@ def _export(
     return True
 
 
+# What a loaded function provides itself, on the same CUDA library its calls
+# use: callers set driver attributes (such as the shared-memory carveout) on the
+# kernel they get from `library`.
+_LOADED_ATTRIBUTES = frozenset({"to", "library"})
+
+
 class _LoadedKernel:
     """A kernel loaded from the cache.
 
-    Calls go straight to the loaded function. Any other attribute (for
-    example `export_to_c`) comes from the kernel compiled as usual, on first
-    use, so code written against a compiled function keeps working on a hit.
-    That compile does not pass through `cute.compile`, so it is reported to
-    the JIT monitor itself.
+    Calls go straight to the loaded function, and so do `_LOADED_ATTRIBUTES`
+    when it has them. Any other attribute (for example `export_to_c`) comes
+    from the kernel compiled as usual, on first use, so code written against a
+    compiled function keeps working on a hit. Once compiled, that kernel also
+    serves calls and `_LOADED_ATTRIBUTES`, so whatever a caller configures
+    through an attribute applies to the kernel that runs; settings made on the
+    loaded function before that do not carry over. That compile does not pass
+    through `cute.compile`, so it is reported to the JIT monitor itself.
     """
 
     __slots__ = ("_name", "_fn", "_module", "_compile_fn", "_compiled", "_lock")
@@ -875,13 +1072,15 @@ class _LoadedKernel:
     ) -> None:
         self._name = name
         self._fn = fn
-        self._module = module
+        # Keeps the loaded object alive while `_fn` points into it.
+        self._module = module  # unref: ignore[unused-attribute]
         self._compile_fn = compile_fn
         self._compiled: Any = None
         self._lock = threading.Lock()
 
     def __call__(self, *args, **kwargs):
-        return self._fn(*args, **kwargs)
+        compiled = self._compiled
+        return (self._fn if compiled is None else compiled)(*args, **kwargs)
 
     def _compile(self) -> Any:
         from vllm.utils import jit_monitor
@@ -899,6 +1098,12 @@ class _LoadedKernel:
             name.startswith("__") and name.endswith("__")
         ):
             raise AttributeError(name)
+        if (
+            self._compiled is None
+            and name in _LOADED_ATTRIBUTES
+            and hasattr(type(self._fn), name)
+        ):
+            return getattr(self._fn, name)
         return getattr(self._compile(), name)
 
 
@@ -918,10 +1123,13 @@ def _load(
         from tvm_ffi.utils import kwargs_wrapper
 
         fn = kwargs_wrapper.make_kwargs_wrapper(fn, **meta["kwargs_spec"])
-    for name, value in meta["restore"].items():
-        setattr(owner, name, value)
-    for name in meta["trace_only"]:
-        setattr(owner, name, _TraceOnly(name))
+    for attr, value in meta["restore"].items():
+        setattr(owner, attr, value)
+    for attr in meta["trace_only"]:
+        setattr(owner, attr, _TraceOnly(attr))
+    for attr in meta.get("deleted", ()):
+        with contextlib.suppress(AttributeError):
+            delattr(owner, attr)
     return _LoadedKernel(name, fn, module, compile_fn)
 
 
@@ -992,6 +1200,12 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
 
         start = time.perf_counter()
         try:
+            # Both KDA compilers check the concrete TVM-FFI type on return.
+            if getattr(func, "__module__", None) in (
+                "flashinfer.kda_kernels.sm120_prefill.decomp",
+                "flashinfer.kda_kernels.sm120_prefill.fused",
+            ):
+                raise _Uncacheable("SM120 KDA requires the concrete TVM-FFI callable")
             key = _cache_key(self, func, args, kwargs)
         except Exception as e:
             reason = str(e) if isinstance(e, _Uncacheable) else repr(e)
@@ -1040,8 +1254,9 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
 
         def compile_and_publish():
             _record("misses")
-            before = dict(getattr(owner, "__dict__", None) or {})
-            compiled = _timed("compile_s", compile_now)
+            before = _snapshot_owner(owner)
+            with _bypass_compile_cache() if _writable else contextlib.nullcontext():
+                compiled = _timed("compile_s", compile_now)
             if _writable:
                 try:
                     if not _timed(

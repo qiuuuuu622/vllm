@@ -414,7 +414,7 @@ class _LamportGemmaRMSNormMxfp8Kernel:
                     reduction_profile=0,
                 )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_sums = smem.allocate_array(Float32, self.warps)
         cluster_sums = smem.allocate_array(Float32, self.cluster_size)
         cta_sum = group_leader_block_sum(thread_sum, warp_sums, self.warps, 1)
@@ -736,6 +736,7 @@ def supports_fused_moe_finalize(vllm_config: VllmConfig) -> bool:
     if (
         get_tensor_model_parallel_world_size() <= 1
         or vllm_config.parallel_config.enable_expert_parallel
+        or vllm_config.parallel_config.disable_custom_all_reduce
         or not current_platform.is_cuda()
         or not current_platform.is_device_capability_family(100)
         or vllm_config.model_config.dtype != torch.bfloat16

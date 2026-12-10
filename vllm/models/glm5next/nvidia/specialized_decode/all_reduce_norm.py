@@ -233,7 +233,7 @@ class _EmbedNormDeviceKernel:
                 squares[i] = squares[i] + cute.arch.shuffle_sync_bfly(
                     squares[i], offset=1 << offset, mask=-1, mask_and_clamp=31
                 )
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_sums = smem.allocate_array(Float32, 2 * self.warps)
         if lane == 0:
             cute.arch.store((warp_sums + 2 * warp).llvm_ptr, squares[0])
@@ -371,7 +371,7 @@ class _NormDeviceKernel:
             square = square + cute.arch.shuffle_sync_bfly(
                 square, offset=1 << offset, mask=-1, mask_and_clamp=31
             )
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         warp_sums = smem.allocate_array(Float32, self.warps)
         if lane == 0:
             cute.arch.store((warp_sums + warp).llvm_ptr, square)

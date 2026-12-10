@@ -377,6 +377,47 @@ def test_b12x_mxfp8_can_implement_supported_config() -> None:
     assert reason is None
 
 
+def test_b12x_mxfp8_takes_prequantized_rows(monkeypatch) -> None:
+    """MXFP8 rows a producer quantized go to the GEMM with their scales, in
+    the dtype they came from, past the decode GEMV."""
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    calls = []
+
+    def mm(*args, **kwargs):
+        calls.append((args, kwargs))
+        return torch.zeros(3, 256)
+
+    monkeypatch.setattr(
+        b12x_mod, "_import_b12x_mxfp8", lambda: types.SimpleNamespace(mm=mm)
+    )
+    monkeypatch.setattr(
+        b12x_mod,
+        "apply_decode_gemv",
+        lambda layer, x: pytest.fail("MXFP8 rows reached the decode GEMV"),
+    )
+    layer = types.SimpleNamespace(b12x_mxfp8_packed_weight=object())
+    codes = torch.zeros(3, 128, dtype=torch.float8_e4m3fn)
+    scales = torch.zeros(3, 4, dtype=torch.uint8)
+    rows = QuantizedActivation(
+        codes, scales, torch.bfloat16, codes.shape, kMxfp8Dynamic
+    )
+
+    out = object.__new__(B12xMxfp8LinearKernel).apply_weights(layer, rows)
+
+    ((args, kwargs),) = calls
+    assert args[0][0] is codes and args[0][1] is scales
+    assert args[1] is layer.b12x_mxfp8_packed_weight
+    assert kwargs["out_dtype"] == torch.bfloat16 and kwargs["expected_m"] == 3
+    assert out.shape == (3, 256)
+
+
 def test_b12x_mxfp8_support_check_reports_missing_import(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
 
@@ -924,11 +965,20 @@ def test_b12x_nvfp4_apply_calls_native_blockscaled_gemm(monkeypatch) -> None:
     assert kwargs == {"out_dtype": torch.bfloat16}
 
 
-def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
+def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(
+    monkeypatch, default_vllm_config
+):
     import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
 
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = []
     calls = []
-    packed_weight = object()
+    plans: list[types.SimpleNamespace] = []
+    packed_weight = types.SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=48,
+        global_scale_kind="multiplier",
+    )
 
     def pack_weight(weight, scale, *, recipe, global_scale):
         assert weight is layer.weight
@@ -937,8 +987,13 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
         assert global_scale is layer.weight_global_scale
         return packed_weight
 
-    def mm(source, weight, *, required_mode):
+    def plan_regimes(query, *, exact_m):
+        plans.append(types.SimpleNamespace(handle=len(plans), token_counts=exact_m))
+        return plans[-1]
+
+    def mm(source, weight, *, plan, required_mode):
         assert weight is packed_weight
+        assert plan is plans[-1]
         assert required_mode == "a16"
         assert source.dtype == torch.bfloat16
         assert source.is_contiguous()
@@ -952,7 +1007,12 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
     monkeypatch.setattr(
         b12x_mod,
         "_import_b12x_blockscaled",
-        lambda: types.SimpleNamespace(pack_weight=pack_weight, mm=mm),
+        lambda: types.SimpleNamespace(
+            pack_weight=pack_weight,
+            mm=mm,
+            plan_regimes=plan_regimes,
+            BlockscaledQuery=types.SimpleNamespace,
+        ),
     )
     monkeypatch.setattr(
         b12x_mod,
@@ -970,6 +1030,9 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
     kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
     kernel.process_weights_after_loading(layer)
     assert layer.b12x_warmup_provider is kernel
+    # A reload with unchanged shapes keeps the prepared plan.
+    kernel.process_weights_after_loading(layer)
+    assert len(plans) == 1
     kernel.get_b12x_warmup_unit(layer, (1, 8), torch.bfloat16).compile()
     assert [source.shape[0] for source in calls] == [1, 8]
 
@@ -981,21 +1044,45 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(monkeypatch):
         kernel.apply_weights(layer, x.float())
 
 
-@pytest.mark.parametrize("m,n,k", [(2, 136, 96), (17, 256, 256)])
-@torch.inference_mode()
-def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
-    monkeypatch, default_vllm_config, m, n, k
-) -> None:
+@pytest.mark.parametrize("unbacked", [False, True])
+def test_b12x_nvfp4_w4a16_compiles_with_dynamic_token_count(monkeypatch, unbacked):
+    """The capacity check must not branch on the token count in traced code."""
     import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
 
-    supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
-    if not supported:
-        pytest.skip(reason)
+    weight = torch.randn(48, 128, dtype=torch.bfloat16)
+    api = types.SimpleNamespace(
+        mm=lambda source, packed, *, plan, required_mode: source @ packed.T
+    )
+    monkeypatch.setattr(b12x_mod, "_import_b12x_blockscaled", lambda: api)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.empty((48, 64), dtype=torch.uint8), requires_grad=False
+    )
+    layer.b12x_nvfp4_packed_weight = weight
+    layer.b12x_nvfp4_plan = object()
+    layer.b12x_nvfp4_plan_query = types.SimpleNamespace(num_tokens=64)
+    kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
 
-    def reject_activation_quantization(*args, **kwargs):
-        pytest.fail("W4A16 must not quantize activations")
+    # Same torch.compile call and dynamic-dim marking as vLLM's compiled models.
+    compiled = torch.compile(
+        lambda x: kernel.apply_weights(layer, x),
+        fullgraph=True,
+        dynamic=False,
+        backend="eager",
+        options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+    )
+    x = torch.randn(64, 128, dtype=torch.bfloat16)
+    if unbacked:
+        torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=x.size(0))
+    else:
+        torch._dynamo.mark_dynamic(x, 0)
+    torch.testing.assert_close(compiled(x), x @ weight.T)
+    with pytest.raises(ValueError, match="capacity"):
+        kernel.apply_weights(layer, torch.zeros(65, 128, dtype=torch.bfloat16))
 
-    monkeypatch.setattr(b12x_mod, "scaled_fp4_quant", reject_activation_quantization)
+
+def _nvfp4_w4a16_layer(n, k):
+    """A random NVFP4 W4A16 layer and its decoded fp32 weight."""
     torch.manual_seed(17)
     codes = torch.randint(0, 16, (n, k), device="cuda")
     scales = (2.0 ** torch.randint(-2, 2, (n, k // 16), device="cuda")).to(
@@ -1014,6 +1101,73 @@ def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
         device="cuda",
     )
     decoded = lut[codes] * scales.float().repeat_interleave(16, dim=1) * 0.125
+    return layer, decoded
+
+
+@torch.inference_mode()
+def test_b12x_nvfp4_w4a16_does_not_prepare_after_first_call(
+    monkeypatch, default_vllm_config
+) -> None:
+    """Every serving token count is planned at load time.
+
+    Only the first (profile run) call may prepare. On GB10, NVFP4 W4A16
+    Nemotron-3.5-Bolt crashed after CUDA graph capture when a call prepared
+    a new row count.
+    """
+    supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+    import b12x.preparation.session as session
+
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8]
+    k = 256
+    layer, decoded = _nvfp4_w4a16_layer(256, k)
+    kernel = B12xNvFp4W4A16LinearKernel(None)
+    kernel.process_weights_after_loading(layer)
+    scheduler = default_vllm_config.scheduler_config
+    capacity = max(
+        scheduler.max_num_batched_tokens, scheduler.max_num_scheduled_tokens or 0, 8
+    )
+    source = torch.zeros(capacity, k, device="cuda", dtype=torch.bfloat16)
+    kernel.apply_weights(layer, source)
+
+    prepared = []
+    prepare_default = session.prepare_default
+
+    def record_prepare(request):
+        prepared.append(request)
+        return prepare_default(request)
+
+    monkeypatch.setattr(session, "prepare_default", record_prepare)
+    for m in (8, 4, 2, 1, 3, 40, capacity):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        expected = (x.double() @ decoded.double().T).bfloat16()
+        actual = kernel.apply_weights(layer, x)
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.01)
+    # A call above the planned capacity fails instead of preparing a new plan.
+    with pytest.raises(ValueError, match="capacity"):
+        kernel.apply_weights(
+            layer, torch.zeros(capacity + 1, k, device="cuda", dtype=torch.bfloat16)
+        )
+    assert not prepared
+
+
+@pytest.mark.parametrize("m,n,k", [(2, 136, 96), (17, 256, 256)])
+@torch.inference_mode()
+def test_b12x_nvfp4_w4a16_preserves_bf16_activations_under_graph_replay(
+    monkeypatch, default_vllm_config, m, n, k
+) -> None:
+    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
+
+    supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+
+    def reject_activation_quantization(*args, **kwargs):
+        pytest.fail("W4A16 must not quantize activations")
+
+    monkeypatch.setattr(b12x_mod, "scaled_fp4_quant", reject_activation_quantization)
+    layer, decoded = _nvfp4_w4a16_layer(n, k)
     x_storage = torch.randn(1, m, k * 2, device="cuda", dtype=torch.bfloat16)
     x = x_storage[..., ::2]
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
@@ -1146,3 +1300,160 @@ def test_b12x_q8_embedding_graph(default_vllm_config, id_dtype, profile_first):
     assert torch.accelerator.memory_allocated() == allocated
     torch.testing.assert_close(output, decoded[ids.long()], rtol=0, atol=0)
     graph.reset()
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 17, 32, 33, 127, 128, 129, 257])
+def test_quantize_grouped_mxfp8_to_mma_bit_exact_f8_128x4_layout(tokens: int) -> None:
+    """Verify `quantize_grouped_mxfp8_to_mma` transposes `[T, N_group, G]`
+    (group-major strides) into `[T, G * N_group]` E4M3 codes and F8_128x4
+    swizzled UE8M0 scales matching b12x's `pack_mxfp8_scales_for_dense_gemm`
+    bit-for-bit across aligned and unaligned token counts."""
+    import math
+
+    from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+        quantize_grouped_mxfp8_to_mma,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        mxfp8_quantize_reference,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    torch.manual_seed(42 + tokens)
+    num_groups = 4
+    n_group = 128
+    total_k = num_groups * n_group
+    # Mimic b12x.gemm.mm physical layout: [G, T, N_group] viewed as [T, N_group, G]
+    # with stride (N_group, 1, T * N_group).
+    backing = torch.randn((num_groups, tokens, n_group), dtype=torch.bfloat16) * 2.5
+    out_mng = backing.permute(1, 2, 0)
+    assert out_mng.shape == (tokens, n_group, num_groups)
+    assert out_mng.stride(1) == 1
+
+    qa = quantize_grouped_mxfp8_to_mma(out_mng)
+    assert qa.quant_key == kMxfp8Dynamic
+    assert qa.orig_dtype == torch.bfloat16
+    assert qa.orig_shape == torch.Size((tokens, total_k))
+    assert qa.data.shape == (tokens, total_k)
+    assert qa.data.dtype == torch.float8_e4m3fn
+    assert qa.data.is_contiguous()
+
+    m_tiles = math.ceil(tokens / 128) if tokens > 0 else 0
+    k_tiles = total_k // 128
+    assert qa.scale.shape == (m_tiles, k_tiles, 32, 4, 4)
+    assert qa.scale.dtype == torch.float8_e8m0fnu
+    assert qa.scale.is_contiguous()
+    if tokens == 0:
+        return
+
+    # Reference: transpose -> contiguous -> MXFP8 quant -> b12x F8_128x4 swizzle
+    ref_flat = out_mng.transpose(1, 2).contiguous().view(tokens, total_k)
+    sf_k = total_k // 32
+    ref_codes, ref_compact_u8 = mxfp8_quantize_reference(
+        ref_flat.float().view(tokens, sf_k, 32)
+    )
+    ref_codes = ref_codes.view(tokens, total_k)
+
+    padded_u8 = torch.full((1, m_tiles * 128, sf_k), 127, dtype=torch.uint8)
+    padded_u8[0, :tokens, :] = ref_compact_u8
+    ref_physical = (
+        padded_u8.view(1, m_tiles, 4, 32, k_tiles, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+    )
+    ref_mma_view = ref_physical.permute(3, 4, 1, 5, 2, 0)
+    # Match b12x `_mxfp8_scale_mma_from_input` line 169-170
+    actual_mma_view = qa.scale.view(torch.uint8).permute(2, 3, 0, 4, 1).unsqueeze(-1)
+
+    assert torch.equal(qa.data.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(actual_mma_view, ref_mma_view)
+
+
+def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
+    """Verify `dsv41_o_proj` passes pre-swizzled `QuantizedActivation` from
+    multi-group b12x `wo_a` directly into `wo_b` above the GEMV threshold."""
+    import vllm.models.deepseek_v41.nvidia.ops.o_proj as o_proj_mod
+    from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+        PackedGroupedMxfp8Weight,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    num_tokens = 64
+    num_groups = 4
+    heads_per_group = 2
+    nope_dim = 64
+    rope_dim = 64
+    o_lora_rank = 128
+    total_k = num_groups * o_lora_rank
+
+    packed_a = PackedGroupedMxfp8Weight(
+        values=torch.empty((o_lora_rank, 256, num_groups), dtype=torch.float8_e4m3fn),
+        scale_mma=torch.empty((1,), dtype=torch.uint8),
+        num_groups=num_groups,
+        out_features=o_lora_rank,
+        in_features=256,
+    )
+    packed_b = types.SimpleNamespace(
+        in_features=total_k, padded_in_features=total_k, out_features=512
+    )
+    received: list[object] = []
+
+    def _fake_wo_b_proj(z: object) -> torch.Tensor:
+        received.append(z)
+        return torch.zeros((num_tokens, 512), dtype=torch.bfloat16)
+
+    layer = types.SimpleNamespace(
+        n_local_heads=num_groups * heads_per_group,
+        n_local_groups=num_groups,
+        nope_head_dim=nope_dim,
+        rope_head_dim=rope_dim,
+        o_lora_rank=o_lora_rank,
+        gemm_rs=None,
+        rotary_emb=types.SimpleNamespace(
+            cos_sin_cache=torch.zeros((1, rope_dim), dtype=torch.float32)
+        ),
+        wo_a=types.SimpleNamespace(
+            b12x_mxfp8_packed_weight=packed_a,
+            bias=None,
+            grouped_forward=lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("unfused grouped_forward must not be called")
+            ),
+        ),
+        wo_b=types.SimpleNamespace(
+            b12x_mxfp8_packed_weight=packed_b,
+            prequantized_input=True,
+            requires_unquantized_input=False,
+        ),
+        _wo_b_proj=_fake_wo_b_proj,
+    )
+    fake_qa = QuantizedActivation(
+        data=torch.zeros((num_tokens, total_k), dtype=torch.float8_e4m3fn),
+        scale=torch.zeros((1, total_k // 128, 32, 4, 4), dtype=torch.float8_e8m0fnu),
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((num_tokens, total_k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+    monkeypatch.setattr(o_proj_mod, "_can_fuse_wo_a", lambda _layer: False)
+    inv_rope_calls: list[dict[str, object]] = []
+
+    def _fake_inv_rope(packed, o, positions, cos_sin_cache, **kw):
+        inv_rope_calls.append(kw)
+        return fake_qa
+
+    monkeypatch.setattr(o_proj_mod, "apply_b12x_mxfp8_inv_rope", _fake_inv_rope)
+
+    attn_out = torch.zeros(
+        (num_tokens, num_groups * heads_per_group, nope_dim + rope_dim),
+        dtype=torch.bfloat16,
+    )
+    positions = torch.arange(num_tokens, dtype=torch.int64)
+    out = o_proj_mod.dsv41_o_proj(layer, attn_out, positions)
+    assert out.shape == (num_tokens, 512)
+    assert len(inv_rope_calls) == 1
+    assert inv_rope_calls[0]["return_mxfp8_mma"] is True
+    assert len(received) == 1 and received[0] is fake_qa

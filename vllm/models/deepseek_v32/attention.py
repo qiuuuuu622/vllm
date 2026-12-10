@@ -6,7 +6,6 @@ import torch
 import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
-import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -14,10 +13,12 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    DCPGroupColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
@@ -27,8 +28,8 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     fuse_indexer_wk_weights_proj,
     init_indexer_wk_weights_proj,
-    sparse_attn_indexer,
 )
+from vllm.model_executor.layers.sparse_indexer.runtime import sparse_attn_indexer
 from vllm.model_executor.models.deepseek_v2 import (
     DeepSeekV2FusedQkvAProjLinear,
     DeepseekV32IndexerCache,
@@ -38,7 +39,8 @@ from vllm.model_executor.models.utils import (
     compute_skip_topk_layers,
     extract_layer_index,
 )
-from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.model_executor.utils import replace_parameter
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.pcp import (
@@ -47,7 +49,6 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-from vllm.v1.worker.ubatching import dbo_handoff_slot, dbo_token_rows
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -128,7 +129,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
-    supports_dcp_q_replicate: ClassVar[bool] = True
+    supports_sparse_pcp_cudagraph: bool = True
 
     def __init__(
         self,
@@ -196,19 +197,6 @@ class DeepseekV32Attention(MLAAttention):
                 prefix=f"{prefix}.indexer",
             )
 
-        # The env var predates the config field and still wins if set explicitly.
-        qrep_requested = (
-            envs.VLLM_DCP_Q_REPLICATE
-            if envs.is_set("VLLM_DCP_Q_REPLICATE")
-            else bool(vllm_config.parallel_config.dcp_q_replicate)
-        )
-        qrep_enabled = (
-            self.supports_dcp_q_replicate
-            and qrep_requested
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
-        )
-
         super().__init__(
             num_heads=num_local_heads,
             scale=scaling,
@@ -218,7 +206,6 @@ class DeepseekV32Attention(MLAAttention):
             q_lora_rank=q_lora_rank,
             kv_lora_rank=kv_lora_rank,
             kv_b_proj=kv_b_proj,
-            dcp_q_replicate=qrep_enabled,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
@@ -232,28 +219,26 @@ class DeepseekV32Attention(MLAAttention):
             shardq_eligible=not is_mtp_layer,
         )
 
-        self.num_local_heads = num_local_heads
-        self.qk_head_dim = qk_head_dim
-        self.indexer = indexer
-        self.topk_indices_buffer = topk_indices_buffer
-
         parallel_config = vllm_config.parallel_config
         self.sequence_parallel_moe = (
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
-        if tp_size > 1 and (
-            self.sequence_parallel_moe or envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
-        ):
-            qkv_lora_width = q_lora_rank + kv_lora_rank + qk_rope_head_dim
-            if self.indexer is None:
-                self.tp_all_gather_widths: tuple[int, ...] = (qkv_lora_width,)
-            else:
-                kw_width = self.indexer.head_dim + self.indexer.n_head
-                self.tp_all_gather_widths = (
-                    (qkv_lora_width, qkv_lora_width + kw_width)
-                    if is_mtp_layer
-                    else (qkv_lora_width + kw_width,)
-                )
+        self.num_local_heads = num_local_heads
+        self.use_sp_shardq = (
+            self.use_shardq
+            and vllm_config.attention_config.sparse_mla_shard_q_mode == "fuse_sp"
+            and self.sequence_parallel_moe
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and vllm_config.attention_config.hisparse_config is None
+        )
+        self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
+        if indexer is not None:
+            k_cache = cast(Any, indexer.k_cache)
+            k_cache.use_sp_shardq = self.use_sp_shardq
+        self.qk_head_dim = qk_head_dim
+        self.indexer = indexer
+        self.topk_indices_buffer = topk_indices_buffer
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (
@@ -272,10 +257,6 @@ class DeepseekV32Attention(MLAAttention):
         self._fp8_kv_needs_view = fp8_attention and not self.kv_cache_dtype.endswith(
             "_ds_mla"
         )
-        self._fuse_mla_cache_write = (
-            self.hisparse_cache is None
-            and self.attn_backend.uses_standard_mla_cache_layout(self.kv_cache_dtype)
-        )
 
         self._index_rope_interleave = getattr(config, "indexer_rope_interleave", False)
 
@@ -287,18 +268,14 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
-        )
-        self.q_b_proj = q_proj_cls(
+        self.q_b_proj = ColumnParallelLinear(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
+            disable_tp=self.use_sp_shardq,
         )
-        self.dcp_q_replicate = getattr(self.q_b_proj, "qrep_active", False)
-        assert self.dcp_q_replicate == qrep_enabled
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
         self.o_proj = RowParallelLinear(
@@ -324,6 +301,13 @@ class DeepseekV32Attention(MLAAttention):
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
 
+    def uses_fused_sp_shardq(self) -> bool:
+        if not self.use_sp_shardq:
+            return False
+        metadata, _, _, _ = get_attention_context(self.layer_name)
+        shardq = getattr(metadata, "shardq", None)
+        return shardq is not None and shardq.sequence_parallel
+
     def _should_prepare_mqa_query(
         self,
         attn_metadata: "MLACommonMetadata | None",
@@ -338,6 +322,12 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
+        if self.use_sp_shardq:
+            replace_parameter(
+                self,
+                "W_UK_T_sp",
+                get_tp_group().all_gather(self.W_UK_T.contiguous(), dim=0),
+            )
         # `finalize_model_weights` skips the children of a layer with a quant
         # method (here a KV-cache one, e.g. ModelOpt), so fuse the indexer here
         if self.indexer is not None:
@@ -348,6 +338,11 @@ class DeepseekV32Attention(MLAAttention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        sequence_parallel = self.uses_fused_sp_shardq()
+        full_num_tokens = positions.shape[0]
+        cache_positions = positions
+        if sequence_parallel:
+            positions = sp_shard(positions)
         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
         qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
         if self.indexer is not None and not self.skip_topk:
@@ -356,10 +351,12 @@ class DeepseekV32Attention(MLAAttention):
             kw = None
 
         # SP-MoE also shards one-token batches, whose row counts are equal.
-        if self.sequence_parallel_moe or hidden_states.shape[0] < positions.shape[0]:
+        if not sequence_parallel and (
+            self.sequence_parallel_moe or hidden_states.shape[0] < full_num_tokens
+        ):
             # Gather the smaller replicated projections, keeping TP weights intact.
             projected = qkv_lora if kw is None else torch.cat((qkv_lora, kw), dim=-1)
-            projected = sp_all_gather(projected.contiguous())[: positions.shape[0]]
+            projected = sp_all_gather(projected.contiguous())[:full_num_tokens]
             if kw is None:
                 qkv_lora = projected
             else:
@@ -378,7 +375,20 @@ class DeepseekV32Attention(MLAAttention):
             index_k = None
             index_weights = None
 
-        num_tokens = qkv_lora.shape[0]
+        if sequence_parallel:
+            # Gather compact projection outputs, then use the original fused
+            # normalization/RoPE/cache writer on every rank. Keeping its FP32
+            # intermediates in registers avoids an extra rounding before FP8.
+            cache_parts = [kv_c, k_pe]
+            if index_k is not None:
+                cache_parts.append(index_k)
+            widths = [part.shape[-1] for part in cache_parts]
+            gathered = sp_all_gather(torch.cat(cache_parts, dim=-1))[:full_num_tokens]
+            cache_parts = list(gathered.split(widths, dim=-1))
+            kv_c, k_pe = cache_parts[:2]
+            index_k = cache_parts[2] if index_k is not None else None
+
+        num_tokens = full_num_tokens if sequence_parallel else qkv_lora.shape[0]
         output = torch.empty(
             (num_tokens, self.num_local_heads * self.v_head_dim),
             dtype=hidden_states.dtype,
@@ -393,10 +403,11 @@ class DeepseekV32Attention(MLAAttention):
             if self.indexer is not None
             else None
         )
+        hisparse_cache = self.hisparse_cache
         layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
         self.impl.prepare_for_batch(layer_attn_metadata)
 
-        prepare_mqa_query = self._should_prepare_mqa_query(
+        prepare_mqa_query = sequence_parallel or self._should_prepare_mqa_query(
             layer_attn_metadata, forward_context.cudagraph_runtime_mode
         )
         if self.indexer is not None and not self.skip_topk:
@@ -429,14 +440,13 @@ class DeepseekV32Attention(MLAAttention):
             mla_slot = None
             indexer_slot = None
         else:
-            mla_kv_cache = self.kv_cache if self._fuse_mla_cache_write else None
+            mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
             mla_k_scale = self._k_scale
 
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
-        assert self.topk_indices_buffer is not None
         q_c = fused_norm_rope(
-            positions,
+            cache_positions,
             q_c,
             self.q_a_layernorm.weight,
             self.q_a_layernorm.variance_epsilon,
@@ -450,7 +460,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_norm_bias,
             indexer_k_norm_eps,
             indexer_k_rope_cos_sin_cache,
-            dbo_token_rows(self.topk_indices_buffer),
+            cast(torch.Tensor, self.topk_indices_buffer),
             slot_mapping=mla_slot,
             indexer_slot_mapping=indexer_slot,
             indexer_k_cache=indexer_k_cache,
@@ -466,7 +476,7 @@ class DeepseekV32Attention(MLAAttention):
             index_k_out=index_k_out,
         )
 
-        if not self._fuse_mla_cache_write and mla_slot is not None:
+        if hisparse_cache is not None and mla_slot is not None:
             self.update_kv_cache(
                 kv_c_out,
                 k_pe_out,
@@ -477,37 +487,16 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
 
-        q_heads = (
-            self.num_local_heads
-            * cast(DCPGroupColumnParallelLinear, self.q_b_proj).group_size
-            if self.dcp_q_replicate
-            else self.num_local_heads
-        )
-        q = self.q_b_proj(q_c)[0].view(-1, q_heads, self.qk_head_dim)
+        q = self.q_b_proj(q_c)[0].view(-1, self.num_query_heads, self.qk_head_dim)
+        if self.use_sp_shardq and not sequence_parallel:
+            start = get_tp_group().rank_in_group * self.num_local_heads
+            q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        mqa_q_buf: torch.Tensor | None = None
-        q_pe_out: torch.Tensor | None = None
         if prepare_mqa_query:
-            w_uk_t = self.W_UK_T_dcp_qrep if self.dcp_q_replicate else self.W_UK_T
-            assert w_uk_t is not None
-            if not self._fp8_query:
-                # Pre-allocate the contiguous [T, H, L + R] MQA query so the
-                # W_UK_T BMM writes ql_nope in place and fused_q writes RoPE'd
-                # q_pe into the tail, avoiding a downstream torch.cat copy.
-                mqa_q_buf = torch.empty(
-                    (
-                        q_nope.shape[0],
-                        q_heads,
-                        self.kv_lora_rank + self.qk_rope_head_dim,
-                    ),
-                    dtype=q_nope.dtype,
-                    device=q_nope.device,
-                )
-                ql_nope = mqa_q_buf[..., : self.kv_lora_rank]
-                torch.bmm(q_nope.transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
-                q_pe_out = mqa_q_buf[..., self.kv_lora_rank :]
-            else:
-                ql_nope = torch.bmm(q_nope.transpose(0, 1), w_uk_t).transpose(0, 1)
+            weight = cast(
+                torch.Tensor, self.W_UK_T_sp if sequence_parallel else self.W_UK_T
+            )
+            ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
         else:
             ql_nope = q_nope
 
@@ -531,10 +520,7 @@ class DeepseekV32Attention(MLAAttention):
             has_indexer=has_indexer,
             index_rope_interleave=self._index_rope_interleave,
             quantize_mqa=self._fp8_query and prepare_mqa_query,
-            q_pe_out=q_pe_out,
         )
-        if mqa_q_buf is not None:
-            mqa_q = mqa_q_buf
 
         self._sparse_indexer_and_attn(
             positions,
@@ -549,10 +535,12 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope,
             mqa_q,
             output,
+            self.layer_name,
         )
         return self.o_proj(output)[0]
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _sparse_indexer_and_attn(
         self,
         positions: torch.Tensor,
@@ -567,52 +555,56 @@ class DeepseekV32Attention(MLAAttention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor,
         output: torch.Tensor,
+        layer_name: str,
     ) -> None:
+        attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
+            self.layer_name
+        )
+        shardq = getattr(attn_metadata, "shardq", None)
+        sequence_parallel = shardq is not None and shardq.sequence_parallel
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
             assert index_weights_out is not None
-            assert self.topk_indices_buffer is not None
             if self.use_pcp:
                 assert index_k is not None
-            with dbo_handoff_slot(self.impl.dcp_world_size > 1):
-                sparse_attn_indexer(
-                    q_c,
-                    self.indexer.k_cache.prefix,
-                    self.indexer.k_cache.kv_cache,
-                    index_q_fp8,
-                    None,
-                    index_k,
-                    index_weights_out,
-                    self.indexer.quant_block_size,
-                    self.indexer.scale_fmt,
-                    self.indexer.topk_tokens,
-                    self.indexer.head_dim,
-                    self.indexer.max_model_len,
-                    self.indexer.max_total_seq_len,
-                    dbo_token_rows(self.topk_indices_buffer),
-                    skip_k_cache_insert=not self.use_pcp,
-                    use_pcp=self.use_pcp,
-                    pcp_shard_decode_requests=self.pcp_shard_decode_requests,
-                    dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
-                    dcp_rank=(
-                        self.dcp_manager.group.rank_in_group
-                        if self.dcp_manager is not None
-                        else 0
-                    ),
-                    dcp_world_size=(
-                        self._vllm_config.parallel_config.decode_context_parallel_size
-                    ),
-                    cp_kv_cache_interleave_size=(
-                        self._vllm_config.parallel_config.cp_kv_cache_interleave_size
-                    ),
-                    skip_topk_buffer_clear=True,
-                    topk_backend=self.indexer.indexer_op.topk_backend,
-                    logits_dtype=self.indexer.indexer_op.logits_dtype,
-                )
+            sparse_attn_indexer(
+                q_c,
+                self.indexer.k_cache.prefix,
+                self.indexer.k_cache.kv_cache,
+                index_q_fp8,
+                None,
+                index_k,
+                index_weights_out,
+                self.indexer.quant_block_size,
+                self.indexer.scale_fmt,
+                self.indexer.topk_tokens,
+                self.indexer.head_dim,
+                self.indexer.max_model_len,
+                self.indexer.max_total_seq_len,
+                cast(torch.Tensor, self.topk_indices_buffer),
+                skip_k_cache_insert=not self.use_pcp,
+                use_pcp=self.use_pcp,
+                pcp_shard_decode_requests=self.pcp_shard_decode_requests,
+                dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
+                dcp_rank=(
+                    self.dcp_manager.group.rank_in_group
+                    if self.dcp_manager is not None
+                    else 0
+                ),
+                dcp_world_size=(
+                    self._vllm_config.parallel_config.decode_context_parallel_size
+                ),
+                cp_kv_cache_interleave_size=(
+                    self._vllm_config.parallel_config.cp_kv_cache_interleave_size
+                ),
+                skip_topk_buffer_clear=True,
+                topk_backend=self.indexer.indexer_op.topk_backend,
+                logits_dtype=self.indexer.indexer_op.logits_dtype,
+            )
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
-            self.layer_name
+            layer_name
         )
         if attn_metadata is None:
             output.zero_()
@@ -644,31 +636,18 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
-        dcp_q_replicate = getattr(self, "dcp_q_replicate", False)
-        if num_actual > 0 and self._use_sparse_mha(attn_metadata):
+        if num_actual == 0:
+            output.zero_()
+            return
+
+        if not sequence_parallel and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
-            rope_dim = q_pe.shape[-1]
-            mqa_q_pe = (
-                mqa_q[..., mqa_q.shape[-1] - rope_dim :]
-                if mqa_q.shape[-1] > rope_dim
+            mha_q_pe = (
+                self.rotary_emb(positions, q_pe)[0]
+                if mqa_q.dtype != q_pe.dtype
                 else mqa_q
             )
-            mha_q_nope = q_nope
-            if dcp_q_replicate:
-                q_b_proj = cast(DCPGroupColumnParallelLinear, self.q_b_proj)
-                mha_q_nope = q_b_proj._local_view(mha_q_nope)
-                mha_q_pe = (
-                    self.rotary_emb(positions, q_b_proj._local_view(q_pe))[0]
-                    if mqa_q.dtype != q_pe.dtype
-                    else q_b_proj._local_view(mqa_q_pe)
-                )
-            else:
-                mha_q_pe = (
-                    self.rotary_emb(positions, q_pe)[0]
-                    if mqa_q.dtype != q_pe.dtype
-                    else mqa_q_pe
-                )
-            mha_q = torch.cat((mha_q_nope, mha_q_pe), dim=-1)
+            mha_q = torch.cat((q_nope, mha_q_pe), dim=-1)
             self.forward_impl(
                 mha_q,
                 kv_c,
@@ -679,151 +658,105 @@ class DeepseekV32Attention(MLAAttention):
             )
             return
 
-        with dbo_handoff_slot(
-            self.impl.dcp_world_size > 1
-            and not self.use_pcp
-            and hasattr(self.impl, "forward_mqa_dcp_gathered")
-        ):
-            if num_actual == 0:
-                output.zero_()
-                return
+        if self._fp8_kv_needs_view:
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
+        num_query_tokens = (
+            shardq.num_tokens_per_rank[get_tp_group().rank_in_group]
+            if sequence_parallel and shardq is not None
+            else num_actual
+        )
+        if self._fp8_query:
+            # FlashInfer sparse: single packed fp8 query.
+            mqa_q_arg: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = mqa_q[
+                :num_query_tokens
+            ]
+        else:
+            mqa_q_arg = (ql_nope[:num_query_tokens], mqa_q[:num_query_tokens])
 
-            if self._fp8_kv_needs_view:
-                kv_cache = kv_cache.view(current_platform.fp8_dtype())
-            if self._fp8_query or mqa_q.shape[-1] == ql_nope.shape[-1] + q_pe.shape[-1]:
-                # Packed [ql_nope; q_pe] (fp8 or pre-allocated zero-copy bf16).
-                mqa_q_arg: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = mqa_q[
-                    :num_actual
-                ]
+        shardq = attn_metadata.shardq
+        mqa_metadata = attn_metadata
+        if self.use_pcp and self.impl.dcp_world_size > self.impl.pcp_world_size:
+            if isinstance(mqa_q_arg, tuple):
+                mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
+            mqa_q_arg = get_tp_group().all_gather(mqa_q_arg, dim=1)
+        elif not self.use_pcp and self.impl.dcp_world_size > 1:
+            assert self.dcp_manager is not None
+            if isinstance(mqa_q_arg, tuple):
+                mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
+            assert self.dcp_manager.query_gather is not None
+            mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
+        if shardq is not None:
+            decode_out = None
+            if sequence_parallel:
+                if isinstance(mqa_q_arg, tuple):
+                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
             else:
-                mqa_q_arg = (ql_nope[:num_actual], mqa_q[:num_actual])
-
-            shardq = attn_metadata.shardq
-            mqa_metadata = attn_metadata
-            # Pure-prefill DCP steps attend the all-gathered KV context with
-            # this rank's local heads, bypassing query gather and LSE combine.
-            dcp_gather = (
-                getattr(attn_metadata, "dcp_prefill_gather", None)
-                if self.impl.dcp_world_size > 1
-                and not self.use_pcp
-                and not dcp_q_replicate
-                and shardq is None
-                and hasattr(self.impl, "forward_mqa_dcp_gathered")
-                else None
-            )
-            if self.use_pcp and self.impl.dcp_world_size > self.impl.pcp_world_size:
-                if isinstance(mqa_q_arg, tuple):
-                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-                mqa_q_arg = get_tp_group().all_gather(mqa_q_arg, dim=1)
-            elif (
-                not self.use_pcp and self.impl.dcp_world_size > 1 and dcp_gather is None
-            ):
-                assert self.dcp_manager is not None
-                if isinstance(mqa_q_arg, tuple):
-                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-                if not dcp_q_replicate:
-                    assert self.dcp_manager.query_gather is not None
-                    mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
-            if shardq is not None:
                 decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
-                decode_out = None
                 if decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
                     decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
                         decode_q, kv_cache, attn_metadata, self
                     )
-                mqa_metadata = shardq.attn_metadata
-            impl = cast(Any, self.impl)
-            if dcp_gather is not None:
-                attn_out = impl.forward_mqa_dcp_gathered(
-                    mqa_q_arg, kv_cache, mqa_metadata, dcp_gather, self
-                )
-                lse = None
-            else:
-                attn_out, lse = impl.forward_mqa(
-                    mqa_q_arg, kv_cache, mqa_metadata, self
-                )
-            if shardq is not None:
-                attn_out = unshard_out(attn_out, shardq, decode_out)
+            mqa_metadata = shardq.attn_metadata
+        attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+            mqa_q_arg, kv_cache, mqa_metadata, self
+        )
+        if shardq is not None:
+            attn_out = unshard_out(attn_out, shardq, decode_out)
 
-            used_fused_v_up_proj = False
-            if self.impl.dcp_world_size > 1 and dcp_gather is None:
-                assert lse is not None and self.dcp_manager is not None
-                seq_lens: torch.Tensor | None
-                query_start_loc: torch.Tensor | None
-                if self.use_pcp:
-                    decode_metadata = getattr(attn_metadata, "decode", None)
-                    if decode_metadata is not None:
-                        seq_lens = decode_metadata.seq_lens
-                    else:
-                        all_seq_lens = cast(
-                            torch.Tensor,
-                            attn_metadata.seq_lens,  # type: ignore[attr-defined]
-                        )
-                        seq_lens = all_seq_lens[: attn_metadata.num_decodes]
-                    query_start_loc = attn_metadata.query_start_loc[
-                        : attn_metadata.num_decodes + 1
-                    ]
+        if self.impl.dcp_world_size > 1:
+            assert lse is not None and self.dcp_manager is not None
+            seq_lens: torch.Tensor | None
+            query_start_loc: torch.Tensor | None
+            if self.use_pcp:
+                decode_metadata = getattr(attn_metadata, "decode", None)
+                if decode_metadata is not None:
+                    seq_lens = decode_metadata.seq_lens
                 else:
-                    # The backend emits (0, -inf) for empty local shards, so
-                    # PCP-only empty-shard metadata is omitted here.
-                    seq_lens = None
-                    query_start_loc = None
-                # Under PCP+DCP the prefill rows attended over the gathered KV,
-                # so only the decode rows carry an LSE and take part in the
-                # merge.
-                num_merge_rows = lse.shape[0]
-                w_uv_dcp = getattr(self, "W_UV_dcp", None)
-                v_up_proj_combine = getattr(self.dcp_manager, "v_up_proj_combine", None)
-                if (
-                    not self.use_pcp
-                    and w_uv_dcp is not None
-                    and v_up_proj_combine is not None
-                    and num_merge_rows == attn_out.shape[0]
-                    and not hasattr(
-                        getattr(self, "kv_b_proj", None),
-                        "apply_mla_absorbed_kv_b_lora",
+                    all_seq_lens = cast(
+                        torch.Tensor,
+                        attn_metadata.seq_lens,  # type: ignore[attr-defined]
                     )
-                ):
-                    v_up_proj_combine(
-                        attn_out,
-                        lse,
-                        w_uv_dcp,
-                        output[:num_actual],
-                        seq_lens=seq_lens,
-                        query_start_loc=query_start_loc,
-                    )
-                    used_fused_v_up_proj = True
-                elif num_merge_rows == attn_out.shape[0]:
-                    attn_out = self.dcp_manager.combine(
-                        attn_out,
-                        lse,
-                        seq_lens=seq_lens,  # type: ignore[arg-type]
-                        query_start_loc=query_start_loc,  # type: ignore[arg-type]
-                    )
-                elif num_merge_rows > 0:
-                    attn_out[:num_merge_rows] = self.dcp_manager.combine(
-                        attn_out[:num_merge_rows],
-                        lse,
-                        seq_lens=seq_lens,  # type: ignore[arg-type]
-                        query_start_loc=query_start_loc,  # type: ignore[arg-type]
-                    )
-                if self.use_pcp:
-                    attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
-
-            if not used_fused_v_up_proj:
-                # NOTE(woosuk): While the below does not need to be in the eager
-                # region, we put it here to avoid copying the attention output.
-                # Move this back to the captured region once forward_mqa
-                # supports `out` argument.
-                x = attn_out.view(
-                    num_actual, self.num_local_heads, self.kv_lora_rank
-                ).transpose(0, 1)
-                out = (
-                    output[:num_actual]
-                    .view(num_actual, self.num_local_heads, self.v_head_dim)
-                    .transpose(0, 1)
+                    seq_lens = all_seq_lens[: attn_metadata.num_decodes]
+                query_start_loc = attn_metadata.query_start_loc[
+                    : attn_metadata.num_decodes + 1
+                ]
+            else:
+                # The backend emits (0, -inf) for empty local shards, so no
+                # PCP-only empty-shard metadata is needed.
+                seq_lens = None
+                query_start_loc = None
+            # Under PCP+DCP the prefill rows attended over the gathered KV, so
+            # only the decode rows carry an LSE and take part in the merge.
+            num_merge_rows = lse.shape[0]
+            if num_merge_rows == attn_out.shape[0]:
+                attn_out = self.dcp_manager.combine(
+                    attn_out,
+                    lse,
+                    seq_lens=seq_lens,  # type: ignore[arg-type]
+                    query_start_loc=query_start_loc,  # type: ignore[arg-type]
                 )
-                torch.bmm(x, self.W_UV, out=out)
-            if self.use_pcp and num_actual < output.shape[0]:
-                output[num_actual:].zero_()
+            elif num_merge_rows > 0:
+                attn_out[:num_merge_rows] = self.dcp_manager.combine(
+                    attn_out[:num_merge_rows],
+                    lse,
+                    seq_lens=seq_lens,  # type: ignore[arg-type]
+                    query_start_loc=query_start_loc,  # type: ignore[arg-type]
+                )
+            if self.use_pcp:
+                attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
+
+        # NOTE(woosuk): While the below does not need to be in the eager region,
+        # we put it here to avoid copying the attention output. Move this back to the
+        # captured region once forward_mqa supports `out` argument.
+        x = attn_out.view(
+            num_actual, self.num_local_heads, self.kv_lora_rank
+        ).transpose(0, 1)
+        out = (
+            output[:num_actual]
+            .view(num_actual, self.num_local_heads, self.v_head_dim)
+            .transpose(0, 1)
+        )
+        torch.bmm(x, cast(torch.Tensor, self.W_UV), out=out)
+        if self.use_pcp and num_actual < output.shape[0]:
+            output[num_actual:].zero_()

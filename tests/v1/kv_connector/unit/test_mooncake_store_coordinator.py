@@ -21,10 +21,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
     MambaSpec,
 )
+
+pytestmark = pytest.mark.cpu_test
 
 
 def _group(layer_names, layer: KVCacheLayerConfig, **kwargs) -> KVCacheGroup:
@@ -596,6 +599,28 @@ def test_junction_marks_full_attention_hit_cut_by_mamba():
     assert (hit, junction) == (64, 0)
 
 
+def test_junction_intersects_all_full_attention_groups():
+    """With multiple full-attention groups, the junction must not exceed the
+    shortest full-attention hit."""
+    groups = [
+        _group(["fa0"], _full(16)),
+        _group(["fa1"], _full(32)),
+        _group(["ssm"], _mamba_align(16)),
+    ]
+    coord = _make_coord(groups, hash_block_size=16)
+    hs = _hashes(8)
+    cmap = ExternalCachedBlockPool(
+        16,
+        {
+            *((0, bytes(h)) for h in hs),
+            (1, bytes(hs[1])),
+            (1, bytes(hs[3])),
+        },
+    )
+    _masks, hit, junction = coord.find_cache_hit_and_junction(hs, 128, cmap)
+    assert (hit, junction) == (0, 64)
+
+
 @pytest.mark.cpu_test
 def test_lookup_and_store_masks_match():
     groups = [
@@ -648,3 +673,156 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+@pytest.mark.parametrize("skip_save", [False, True])
+@pytest.mark.parametrize("reuse_verified_prefix", [False, True])
+@pytest.mark.parametrize("start_tokens", [0, 16])
+@pytest.mark.parametrize("full_attention", [False, True])
+def test_prefix_save_reuses_only_a_verified_full_attention_prefix(
+    skip_save, reuse_verified_prefix, start_tokens, full_attention
+):
+    group = _group(["L0"], _full(16) if full_attention else _swa(16, 32))
+    coord = MooncakeStoreCoordinator(
+        [group], 16, 4, reuse_verified_prefix=reuse_verified_prefix
+    )
+    coord.record_prefix_lookup("request", 36, start_tokens)
+    assert coord.lookup_hit_tokens("request") == (36 if start_tokens == 0 else 0)
+    state = coord.begin_prefix_save("request", skip_save=skip_save)
+    expected = (
+        32
+        if full_attention
+        and reuse_verified_prefix
+        and not skip_save
+        and not start_tokens
+        else 0
+    )
+    assert state.verified_store_tokens == state.num_saved_tokens == expected
+
+
+def test_prefix_failure_invalidates_the_active_trackers_watermarks():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    coord.record_prefix_lookup("request", 32, 0)
+    state = coord.begin_prefix_save("request", skip_save=False)
+    state.advance_save(64, 16)
+    coord.invalidate_prefix("request")
+    assert coord.lookup_hit_tokens("request") == 0
+    assert (
+        state.lookup_hit_tokens
+        == state.verified_store_tokens
+        == state.num_saved_tokens
+        == 0
+    )
+    next_state = coord.begin_prefix_save("request", skip_save=False)
+    assert next_state is not state
+    assert next_state.verified_store_tokens == next_state.num_saved_tokens == 0
+
+
+def test_begin_prefix_save_detaches_previous_attempt_without_inheriting_stale_lookup():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    coord.record_prefix_lookup("request", 32, 0)
+    attempt1 = coord.begin_prefix_save("request", skip_save=False)
+    attempt1.advance_save(64, 16)
+    # Once consumed by Attempt 1, no stale lookup remains pending.
+    assert coord.lookup_hit_tokens("request") == 0
+
+    # Re-admission without a fresh lookup gets a fresh state with 0 verified tokens
+    # and detaches Attempt 1's state.
+    attempt2 = coord.begin_prefix_save("request", skip_save=False)
+    assert attempt2 is not attempt1
+    assert attempt2.lookup_hit_tokens == 0
+    assert attempt2.verified_store_tokens == 0
+    assert attempt2.num_saved_tokens == 0
+    assert attempt1.verified_store_tokens == 32
+    assert attempt1.num_saved_tokens == 64
+
+    # Invalidating the request only touches the active Attempt 2 state.
+    attempt2.advance_save(16, 16)
+    coord.invalidate_prefix("request")
+    assert attempt2.num_saved_tokens == 0
+    assert attempt1.num_saved_tokens == 64
+
+
+@pytest.mark.parametrize(
+    ("selective_lease", "expected_verified"),
+    [("0", 32), ("1", 0)],
+)
+def test_from_kv_cache_config_selective_lease_controls_prefix_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    selective_lease: str,
+    expected_verified: int,
+):
+    from vllm.config import ParallelConfig, VllmConfig
+
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", selective_lease)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[_group(["L0"], _full(16))],
+    )
+    vllm_config = VllmConfig(parallel_config=ParallelConfig())
+    coord = MooncakeStoreCoordinator.from_kv_cache_config(
+        kv_cache_config, vllm_config, scheduler_block_size=16, hash_block_size=16
+    )
+    coord.record_prefix_lookup("request", 32, 0)
+    state = coord.begin_prefix_save("request", skip_save=False)
+    assert state.verified_store_tokens == state.num_saved_tokens == expected_verified
+
+
+def test_prefix_cleanup_separates_preemption_and_store_reset():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    for request in ("preempted", "running"):
+        coord.record_prefix_lookup(request, 32, 0)
+    preempted = coord.begin_prefix_save("preempted", skip_save=False)
+    running = coord.begin_prefix_save("running", skip_save=False)
+    coord.discard_prefix("preempted")
+    assert coord.lookup_hit_tokens("preempted") == 0
+    assert coord.begin_prefix_save("preempted", skip_save=False) is not preempted
+    assert running.verified_store_tokens == 32
+    coord.reset_prefixes()
+    assert running.verified_store_tokens == running.num_saved_tokens == 0
+    assert coord.lookup_hit_tokens("running") == 0
+
+
+def test_prefix_save_progress_is_aligned_and_monotonic():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    coord.record_prefix_lookup("request", 32, 0)
+    state = coord.begin_prefix_save("request", skip_save=False)
+    state.advance_save(64, 16)
+    state.advance_save(48, 16)
+    assert state.num_saved_tokens == 64
+    assert state.verified_store_tokens == 32
+    with pytest.raises(AssertionError):
+        state.advance_save(65, 16)
+
+
+def test_prefix_state_initial_boundary_watermark():
+    coord = _make_coord([_group(["L0"], _full(16))], hash_block_size=16)
+    # No lookup -> falls back to local computed tokens.
+    no_lookup = coord.begin_prefix_save("no-lookup", skip_save=False)
+    assert no_lookup.initial_boundary_state_tokens(128) == 128
+
+    # Full lookup from token 0 -> trusts Store hit even when < local computed.
+    coord.record_prefix_lookup("full-evicted", 64, 0)
+    full_evicted = coord.begin_prefix_save("full-evicted", skip_save=False)
+    assert full_evicted.initial_boundary_state_tokens(128) == 64
+
+    coord.record_prefix_lookup("full-miss", 0, 0)
+    full_miss = coord.begin_prefix_save("full-miss", skip_save=False)
+    assert full_miss.initial_boundary_state_tokens(128) == 0
+
+    # Suffix lookup (start > 0) with Store miss past HBM -> keeps local hit.
+    coord.record_prefix_lookup("suffix-miss", 0, 128)
+    suffix_miss = coord.begin_prefix_save("suffix-miss", skip_save=False)
+    assert suffix_miss.lookup_hit_tokens == 0
+    assert suffix_miss.initial_boundary_state_tokens(128) == 128
+
+    # Suffix lookup with Store hit past HBM -> advances to Store suffix hit.
+    coord.record_prefix_lookup("suffix-hit", 192, 128)
+    suffix_hit = coord.begin_prefix_save("suffix-hit", skip_save=False)
+    assert suffix_hit.lookup_hit_tokens == 0
+    assert suffix_hit.initial_boundary_state_tokens(128) == 192
+
+    # Invalidation resets lookup provenance back to local fallback.
+    full_evicted.invalidate()
+    assert full_evicted.initial_boundary_state_tokens(128) == 128

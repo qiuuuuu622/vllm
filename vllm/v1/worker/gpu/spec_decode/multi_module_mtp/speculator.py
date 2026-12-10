@@ -19,7 +19,10 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    build_eagle_draft_vllm_config,
+    load_eagle_model,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -83,7 +86,12 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        return load_eagle_model(target_model, self.vllm_config)
+        self._draft_vllm_config = build_eagle_draft_vllm_config(self.vllm_config)
+        return load_eagle_model(
+            target_model,
+            self.vllm_config,
+            draft_vllm_config=self._draft_vllm_config,
+        )
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
@@ -120,7 +128,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             self.device,
             cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
-                self.num_speculative_steps + 1
+                self.vllm_config.uniform_decode_query_len
             ),
         )
 

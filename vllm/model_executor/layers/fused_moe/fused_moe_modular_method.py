@@ -18,11 +18,16 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.layers.fused_moe.routed_experts import (
         RoutedExperts,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
     )
 
 logger = init_logger(__name__)
@@ -103,14 +108,23 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
         self.old_quant_method.moe_kernel = self.moe_kernel
         self.moe_quant_config = self.old_quant_method.moe_quant_config
 
+    def supports_accumulate_into_output(self) -> bool:
+        return (
+            self.moe_kernel is not None
+            and self.moe_kernel.supports_accumulate_into_output()
+        )
+
     def apply(
         self,
         layer: "RoutedExperts",
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor:
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
@@ -125,4 +139,7 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
             expert_map=layer.expert_map,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )

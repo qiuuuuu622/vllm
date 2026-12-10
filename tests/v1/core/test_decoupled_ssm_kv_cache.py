@@ -25,7 +25,11 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, mamba_layer
-from tests.v1.kv_connector.unit.utils import create_vllm_config, expand_strided_descs
+from tests.v1.kv_connector.unit.utils import (
+    create_vllm_config,
+    expand_strided_descs,
+    gdn_spec,
+)
 from vllm.config import CacheConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import clip_ssm_state_blocks
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
@@ -51,7 +55,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
     get_kv_cache_configs,
     get_kv_cache_groups,
-    shrink_kv_cache_configs,
+    shrink_kv_cache_configs_with_ssm_pool,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -346,14 +350,9 @@ def _unpack_kda_views(
     ssm_bytes = (
         int(np.prod(ssm_shape)) * torch.empty((), dtype=ssm_dtype).element_size()
     )
-    conv_end = (
-        (conv_bytes + spec.state_alignment - 1)
-        // spec.state_alignment
-        * spec.state_alignment
-    )
     conv = pages[:, :conv_bytes].contiguous().view(conv_dtype).view(-1, *conv_shape)
     ssm = (
-        pages[:, conv_end : conv_end + ssm_bytes]
+        pages[:, conv_bytes : conv_bytes + ssm_bytes]
         .contiguous()
         .view(ssm_dtype)
         .view(-1, *ssm_shape)
@@ -380,8 +379,13 @@ def _build_decoupled_nixl_worker(
     enable_prefix_caching: bool = True,
     worker_cls: type[bw.NixlBaseConnectorWorker] = NixlPullConnectorWorker,
     kv_role: str = "kv_consumer",
+    kernel_block_size: int | None = None,
 ) -> tuple[bw.NixlBaseConnectorWorker, dict[str, torch.Tensor], MambaSpec]:
-    """Build a NIXL worker backed by decoupled MLA KV pages and KDA state slots."""
+    """Build a NIXL worker backed by decoupled MLA KV pages and KDA state slots.
+
+    MLA layers run kernel blocks of `kernel_block_size` tokens (default: the
+    whole block)."""
+    kernel_block_size = kernel_block_size or mla_block_size
     mla_spec = MLAAttentionSpec(
         block_size=mla_block_size,
         num_kv_heads=1,
@@ -391,7 +395,8 @@ def _build_decoupled_nixl_worker(
     local_heads = global_heads // tp_size
     conv_dim = 3 * local_heads * head_dim
     conv_shape = (conv_dim, conv_rows) if conv_layout == "DS" else (conv_rows, conv_dim)
-    kda_spec = MambaSpec(
+    kda_spec = gdn_spec(
+        conv_dim=0 if conv_layout == "DS" else 1,
         block_size=mla_block_size,
         shapes=(conv_shape, (local_heads, head_dim, head_dim)),
         dtypes=(torch.bfloat16, torch.float32),
@@ -454,6 +459,7 @@ def _build_decoupled_nixl_worker(
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
+        kernel_block_sizes=[kernel_block_size, mla_block_size],
     )
 
     vllm_config = create_vllm_config(block_size=mla_block_size, kv_role=kv_role)
@@ -466,7 +472,7 @@ def _build_decoupled_nixl_worker(
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
 
     fake_backend = MagicMock()
-    fake_backend.get_supported_kernel_block_sizes.return_value = [mla_block_size]
+    fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
     fake_backend.get_kv_transfer_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
@@ -495,7 +501,7 @@ def _build_decoupled_nixl_worker(
         else tensor.view(torch.uint8).view(-1)
         for name, tensor in caches.items()
     }
-    worker._test_caches = caches  # type: ignore[attr-defined]
+    worker._test_caches = caches  # type: ignore
     return worker, raw_by_layer, kda_spec
 
 
@@ -696,6 +702,7 @@ def test_ssm_state_pool_memory_fraction_sets_the_split(fraction: float):
 
     ssm_bytes = sum(t.size for t in cfg.kv_cache_tensors if t.ssm_state_pool)
     attn_bytes = sum(t.size for t in cfg.kv_cache_tensors if not t.ssm_state_pool)
+    assert cfg.ssm_num_blocks is not None
     ssm_block_bytes = ssm_bytes // cfg.ssm_num_blocks
     assert abs(ssm_bytes - fraction * avail_bytes) < ssm_block_bytes
     assert ssm_bytes + attn_bytes <= avail_bytes
@@ -1037,6 +1044,7 @@ def test_single_token_request_holds_no_scratch_ssm_slots():
     )
     assert mgr.ssm_block_pool is not None
     ssm = mgr.coordinator.single_type_managers[1]
+    assert isinstance(ssm, MambaManager)
 
     decoding = _make_req("decoding", 0, 5 * block_size, block_size)
     single = _make_req(
@@ -1222,7 +1230,7 @@ def test_nixl_decoupled_hetero_tp_geometry_and_bit_exact_transfer(
     p_meta = _decode_agent_meta(p_worker)
     assert p_meta.ssm_num_blocks == 6
     assert p_meta.block_size == mla_block_size
-    assert p_meta.physical_blocks_per_logical_kv_block == 1
+    assert p_meta.physical_blocks_per_group == [1, 1]
 
     # Seed distinct deterministic byte patterns into P's MLA blocks and KDA slots.
     rng = np.random.default_rng(42)
@@ -1476,7 +1484,8 @@ def test_nixl_decoupled_hetero_mla_block_size_64_to_128_pull(monkeypatch):
 
 
 def test_nixl_decoupled_handshake_rejects_mismatched_geometry(monkeypatch):
-    """Handshake rejects decoupled/coupled mismatch and MLA/SSM mismatches."""
+    """Handshake rejects a decoupled/coupled mismatch and peers whose MLA page
+    or KDA state views differ."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
     get_conv_state_layout.cache_clear()
 
@@ -1516,17 +1525,117 @@ def test_nixl_decoupled_handshake_rejects_mismatched_geometry(monkeypatch):
     with pytest.raises(RuntimeError, match="decoupled SSM KV pages"):
         d_worker.add_remote_agent(bad_mode_meta, remote_tp_rank=0, remote_tp_size=1)
 
-    # 2. Mismatched MLA page length -> AssertionError on decoupled MLA check.
+    def widen(meta: NixlAgentMetadata, layer: str, component: str) -> None:
+        offset, shape, strides = meta.layer_meta_tensors[layer][component]
+        meta.layer_meta_tensors[layer][component] = (
+            offset,
+            (*shape[:-1], 2 * shape[-1]),
+            strides,
+        )
+
+    # 2. Mismatched MLA page -> the MLA views do not pair.
     bad_mla_meta = _decode_agent_meta(p_worker)
-    bad_mla_meta.block_lens[0] += 64
-    with pytest.raises(AssertionError, match="Decoupled hybrid MLA block lengths"):
+    widen(bad_mla_meta, mla_layers[0], "")
+    with pytest.raises(NotImplementedError, match="do not shard this layer"):
         d_worker.add_remote_agent(bad_mla_meta, remote_tp_rank=0, remote_tp_size=1)
 
-    # 3. Mismatched SSM state payload for hetero-TP -> AssertionError on SSM check.
+    # 3. Mismatched SSM state for hetero-TP -> the recurrent state views do not pair.
     bad_ssm_meta = _decode_agent_meta(p_worker)
-    bad_ssm_meta.ssm_sizes = (bad_ssm_meta.ssm_sizes[0], bad_ssm_meta.ssm_sizes[1] // 2)
-    with pytest.raises(AssertionError, match="Decoupled SSM state size mismatch"):
+    widen(bad_ssm_meta, kda_layers[0], "temporal")
+    with pytest.raises(NotImplementedError, match="do not shard this layer"):
         d_worker.add_remote_agent(bad_ssm_meta, remote_tp_rank=0, remote_tp_size=1)
+
+
+def test_nixl_decoupled_pools_pair_different_kernel_blocks_with_prefix_caching(
+    monkeypatch,
+):
+    """With decoupled SSM pools on both sides, prefix caching accepts P and D
+    splitting their 128-token blocks into different kernel blocks: the MLA
+    pages pair by token and the KDA state slot moves whole."""
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
+    get_conv_state_layout.cache_clear()
+
+    mla_layers = ["model.layers.0.self_attn"]
+    kda_layers = ["model.layers.1.linear_attn"]
+    p_worker, p_raw, p_kda_spec = _build_decoupled_nixl_worker(
+        engine_id="prefill-kernel64",
+        tp_rank=0,
+        tp_size=1,
+        pp_size=1,
+        mla_layers=mla_layers,
+        kda_layers=kda_layers,
+        mla_block_size=128,
+        kernel_block_size=64,
+        num_mla_blocks=8,
+        ssm_num_blocks=6,
+        conv_layout="SD",
+        kv_role="kv_producer",
+    )
+    d_worker, d_raw, _ = _build_decoupled_nixl_worker(
+        engine_id="decode-kernel128",
+        tp_rank=0,
+        tp_size=1,
+        pp_size=1,
+        mla_layers=mla_layers,
+        kda_layers=kda_layers,
+        mla_block_size=128,
+        num_mla_blocks=10,
+        ssm_num_blocks=8,
+        conv_layout="SD",
+        kv_role="kv_consumer",
+    )
+    assert p_worker._physical_blocks_per_logical_kv_block == 2
+    assert d_worker._physical_blocks_per_logical_kv_block == 1
+    assert d_worker.vllm_config.cache_config.enable_prefix_caching
+    rng = np.random.default_rng(11)
+    for layer in (*mla_layers, *kda_layers):
+        p_raw[layer].copy_(
+            torch.from_numpy(
+                rng.integers(0, 256, size=p_raw[layer].numel(), dtype=np.uint8)
+            )
+        )
+
+    p_meta = _decode_agent_meta(p_worker)
+    assert p_meta.physical_blocks_per_group == [2, 1]
+    agent = d_worker.add_remote_agent(p_meta, remote_tp_rank=0, remote_tp_size=1)
+    d_worker._remote_agents[p_meta.engine_id][(0, 0)] = agent
+
+    conn_meta = NixlConnectorMetadata()
+    conn_meta.add_new_req_to_recv(
+        request_id="req-kernel-blocks",
+        local_block_ids=([3, 5], [4]),
+        kv_transfer_params={
+            "remote_block_ids": ([1, 6], [2]),
+            "remote_engine_id": p_meta.engine_id,
+            "remote_request_id": "req-kernel-blocks",
+            "remote_host": "127.0.0.1",
+            "remote_port": 5558,
+            "remote_num_tokens": 256,
+            "tp_size": 1,
+            "pp_size": 1,
+        },
+        awaiting_kvs=True,
+    )
+    assert isinstance(d_worker, NixlPullConnectorWorker)
+    d_worker.start_load_kv(conn_meta)
+    assert _execute_recorded_xfers(d_worker.nixl_wrapper) > 0
+
+    mla_page = 128 * 16 * 2
+    p_pages = p_raw[mla_layers[0]].view(8, mla_page)
+    d_pages = d_raw[mla_layers[0]].view(10, mla_page)
+    assert torch.equal(d_pages[3], p_pages[1])
+    assert torch.equal(d_pages[5], p_pages[6])
+    state_bytes = p_kda_spec.state_content_size_bytes
+    p_states = p_raw[kda_layers[0]].view(6, -1)[:, :state_bytes]
+    d_states = d_raw[kda_layers[0]].view(8, -1)[:, :state_bytes]
+    assert torch.equal(d_states[4], p_states[2])
+
+    # Without a decoupled pool on one side, the two must agree first.
+    coupled_meta = _decode_agent_meta(p_worker)
+    coupled_meta.engine_id = "prefill-coupled"
+    coupled_meta.ssm_num_blocks = None
+    with pytest.raises(RuntimeError, match="decoupled SSM KV pages"):
+        d_worker.add_remote_agent(coupled_meta, remote_tp_rank=0, remote_tp_size=1)
 
 
 @pytest.mark.parametrize(
@@ -1853,7 +1962,9 @@ def test_dummy_context_and_state_slots_respect_ssm_pool_bounds():
     )
     input_batch = SimpleNamespace(
         num_reqs=num_reqs,
+        num_reqs_after_padding=num_reqs,
         num_tokens=num_reqs,
+        num_tokens_after_padding=num_reqs,
         max_query_len=1,
         num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
         seq_lens=torch.ones(num_reqs, dtype=torch.int32),
@@ -1871,7 +1982,7 @@ def test_dummy_context_and_state_slots_respect_ssm_pool_bounds():
         input_batch,  # type: ignore[arg-type]
         bt_stub,  # type: ignore[arg-type]
         context_len=512,
-        num_kv_blocks=[4096, 4096, 16],
+        num_kv_blocks_per_group=[4096, 4096, 16],
         max_model_len=2048,
         input_block_tables=block_tables_tensors,
     )
@@ -2243,10 +2354,12 @@ def test_extensible_kv_cache_full_lifecycle_with_decoupled_ssm(
     assert sched_cfg.num_blocks == final_num_blocks
     assert sched_cfg.ssm_num_blocks == final_ssm_blocks
 
-    # Too-small SSM pool is rejected by shrink_kv_cache_configs.
+    # Too-small SSM pool is rejected by shrink_kv_cache_configs_with_ssm_pool.
     bad_cfg = generate_scheduler_kv_cache_config(worker_cfgs)
     with pytest.raises(ValueError, match="Decoupled SSM state pool"):
-        shrink_kv_cache_configs(vllm_cfg, [bad_cfg], final_num_blocks, ssm_num_blocks=1)
+        shrink_kv_cache_configs_with_ssm_pool(
+            vllm_cfg, [bad_cfg], final_num_blocks, ssm_num_blocks=1
+        )
 
     # 5. Run extend_kv_cache end-to-end and verify BOTH primary and SSM pools
     # commit to their measured sizes, rebind tight views, and register cleanly.

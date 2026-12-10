@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
+import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import get_dynamic_sd_candidate_depths
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cudagraph_regimes import resolve_model_from_capture_args
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -34,6 +37,12 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     earlier capture would execute kernels with stale buffer contents.
     """
 
+    def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
+        base_key = super()._warmup_regime_key(desc)
+        if isinstance(desc, SpeculatorBatchDescriptor):
+            return (*base_key, desc.num_speculative_tokens)
+        return base_key
+
     def specialize_spec_tokens(
         self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
     ) -> BatchExecutionDescriptor:
@@ -57,6 +66,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
+        model: nn.Module | None = None,
+        breakpoints: Iterable[int] | None = None,
     ) -> None:
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
@@ -100,9 +111,15 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 slot_mappings_buffer=slot_mappings_buffer,
             )
+            self._set_capture_attn_metadatas([(num_tokens, attn_metadata)])
 
             forward_kwargs = {}
-            if self.decode_query_len == 1:
+            # Only draft decode takes num_speculative_steps. Draft prefill can also
+            # have query length 1 when verification is disabled.
+            if (
+                self.decode_query_len == 1
+                and self.vllm_config.num_spec_tokens_for_verification > 0
+            ):
                 forward_kwargs["num_speculative_steps"] = (
                     desc.num_speculative_tokens
                     if isinstance(desc, SpeculatorBatchDescriptor)
@@ -118,4 +135,10 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
+        resolved_model = (
+            model
+            if model is not None
+            else resolve_model_from_capture_args(model_state, forward_fn)
+        )
+        self.configure_warmup_breakpoints(model=resolved_model, breakpoints=breakpoints)
         super().capture(create_forward_fn, progress_bar_desc)

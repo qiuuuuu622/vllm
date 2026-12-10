@@ -6,7 +6,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -17,6 +17,7 @@ import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
+    AuxOutputConfig,
     CacheConfig,
     KernelConfig,
     LoadConfig,
@@ -27,7 +28,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -40,7 +41,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.outputs import AsyncModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncCacheOnlyOutput, async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
@@ -186,6 +188,146 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     restore_for_sampling.assert_not_called()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_runner_waits_for_kv_writes_before_output(monkeypatch):
+    events = []
+    main_stream = object()
+    taken_outputs = []
+
+    class FakeEvent:
+        def __init__(self, blocking=False):
+            assert blocking
+
+        def record(self, stream):
+            events.append(("record", stream))
+
+        def synchronize(self):
+            events.append(("synchronize", None))
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    input_batch = SimpleNamespace(
+        req_ids=["req"], idx_mapping=torch.tensor([0], dtype=torch.int32)
+    )
+    runner.execute_model_state = ExecuteModelState(
+        input_batch=input_batch,
+        attn_metadata=None,
+        slot_mappings_by_layer=None,
+        hidden_states=torch.ones(1, 1),
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        cudagraph_stats=None,
+        num_spec_tokens_to_schedule=0,
+    )
+    runner.is_last_pp_rank = True
+    runner.is_dsv41_encoder_only_prefill = True
+    monkeypatch.setattr(runner, "postprocess_num_computed_tokens", MagicMock())
+    runner.model_state = SimpleNamespace(postprocess_state=MagicMock())
+
+    def _make_taker():
+        events.append(("taker", None))
+        return lambda out: taken_outputs.append(out)
+
+    runner.kv_connector = SimpleNamespace(
+        post_forward=MagicMock(
+            side_effect=lambda *a, **k: events.append(("post_forward", None))
+        ),
+        transfer_results_taker=MagicMock(side_effect=_make_taker),
+    )
+    runner.main_stream = main_stream
+    runner.eplb = SimpleNamespace(step=MagicMock())
+
+    output = runner.sample_tokens(None)
+
+    assert isinstance(output, AsyncModelRunnerOutput)
+    assert isinstance(output, AsyncCacheOnlyOutput)
+    assert events == [
+        ("taker", None),
+        ("post_forward", None),
+        ("record", main_stream),
+    ]
+    result = output.get_output()
+    assert result.sampled_token_ids == [[]]
+    assert events == [
+        ("taker", None),
+        ("post_forward", None),
+        ("record", main_stream),
+        ("synchronize", None),
+    ]
+    assert taken_outputs == [result]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_cache_only_runner_skips_sampler_in_profile_run(monkeypatch):
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(cache_config=None)
+    runner.max_num_tokens = 8
+    runner.is_last_pp_rank = True
+    runner.is_dsv41_encoder_only_prefill = True
+    runner.pooling_runner = None
+    monkeypatch.setattr(runner, "_maybe_init_aux_output_connector", MagicMock())
+    monkeypatch.setattr(runner, "_maybe_profile_mm_encoder", MagicMock())
+    runner._dummy_run = MagicMock(return_value=(torch.ones(2, 4), torch.ones(2, 4)))
+    runner._dummy_sampler_run = MagicMock()
+    monkeypatch.setattr(runner, "reset_encoder_cache", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    runner.profile_run()
+
+    runner._dummy_run.assert_called_once()
+    runner._dummy_sampler_run.assert_not_called()
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("encoder_only", [True, False])
+def test_cache_only_dummy_sampler_run_skips_logits(monkeypatch, encoder_only):
+    """Encoder-only prefill omits lm_head as PPMissingLayer, so warmup's direct
+    `_dummy_sampler_run()` call must return early without invoking
+    `compute_logits()`."""
+    sampler = MagicMock()
+    dummy_sampler_run = MagicMock(return_value=False)
+    logits = torch.zeros(2, 8)
+    compute_logits = MagicMock(return_value=logits)
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.is_dsv41_encoder_only_prefill = encoder_only
+    runner.vllm_config = SimpleNamespace()  # type: ignore[assignment]
+    runner.sampler = sampler
+    runner.model_state = SimpleNamespace(dummy_sampler_run=dummy_sampler_run)  # type: ignore[assignment]
+    runner.model = SimpleNamespace(compute_logits=compute_logits)  # type: ignore[assignment]
+    runner.input_buffers = SimpleNamespace()  # type: ignore[assignment]
+
+    dummy_batch = object()
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.maybe_reserve_topk_topp_workspace",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.InputBatch.make_dummy",
+        lambda *args, **kwargs: dummy_batch,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.current_platform.is_cpu",
+        lambda: True,
+    )
+
+    hidden_states = torch.ones(2, 4)
+    runner._dummy_sampler_run(hidden_states)
+
+    if encoder_only:
+        dummy_sampler_run.assert_not_called()
+        compute_logits.assert_not_called()
+        sampler.assert_not_called()
+    else:
+        dummy_sampler_run.assert_called_once_with(sampler, hidden_states)
+        compute_logits.assert_called_once_with(hidden_states)
+        sampler.assert_called_once_with(logits, dummy_batch)
+
+
 @pytest.mark.parametrize("every_token", [True, False])
 def test_sample_reads_graph_logits_when_every_token_is_sampled(every_token):
     """A step that samples every token, in order, takes the logits its FULL
@@ -239,7 +381,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     capturer = object()
     model = torch.nn.Module()
     vllm_config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enabled=enabled),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=enabled),
         max_concurrent_batches=1,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
@@ -310,6 +452,7 @@ def test_dummy_run_requests_fit_in_budget(
     runner.max_num_tokens = max_num_tokens
     runner.max_num_reqs = max_num_reqs
     runner.max_model_len = max_model_len
+    runner.num_speculative_steps = 0
     runner.speculator = None
     if spec is not None:
         num_query_per_req, draft_slots = spec
@@ -555,6 +698,7 @@ def _make_capture_runner(
     runner.input_buffers = object()
     runner.pcp_manager = None
     runner.intermediate_tensors = None
+    runner.pp_handler = None
     runner.block_tables = object()
     runner.attn_groups = object()
     runner.kv_cache_config = object()
@@ -753,10 +897,14 @@ def test_standalone_draft_kv_dtype_override(
     monkeypatch.setattr(ar_module, "get_draft_load_config", lambda _: LoadConfig())
 
     speculator.load_draft_model(object(), set())
+    # Post-load layout resolution on the target config reaches attn_vllm_config
+    # even when kv_cache_dtype overrides the draft's CacheConfig.
+    target.cache_config.kv_cache_layout = "BLHNC"
 
     draft_config = get_model.call_args.kwargs["vllm_config"]
     assert draft_config.cache_config.cache_dtype == expected_dtype
     assert speculator.attn_vllm_config.cache_config.cache_dtype == expected_dtype
+    assert speculator.attn_vllm_config.cache_config.kv_cache_layout == "BLHNC"
     assert target.cache_config.cache_dtype == "fp8_e4m3"
     assert draft_config.parallel_config.data_parallel_index == data_parallel_index
     assert target.parallel_config.data_parallel_index == data_parallel_index
@@ -832,3 +980,180 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+@pytest.mark.parametrize(
+    (
+        "kv_cache_memory_bytes",
+        "comp_mode",
+        "compile_mm_encoder",
+        "expect_mm_profile",
+    ),
+    [
+        (1024, CompilationMode.NONE, False, False),
+        (1024, CompilationMode.NONE, True, True),
+        (1024, CompilationMode.VLLM_COMPILE, False, False),
+        (None, CompilationMode.NONE, False, True),
+    ],
+)
+def test_profile_run_skips_mm_profiling_when_kv_memory_pinned(
+    monkeypatch,
+    kv_cache_memory_bytes,
+    comp_mode,
+    compile_mm_encoder,
+    expect_mm_profile,
+):
+    dummy_tokens: list[int] = []
+    mm_profiled: list[bool] = []
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.MultiModalBudget",
+        lambda *a, **kw: SimpleNamespace(
+            get_dummy_encoder_profile_inputs=lambda: ["img"]
+        ),
+    )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=False),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
+        compilation_config=SimpleNamespace(
+            mode=comp_mode, compile_mm_encoder=compile_mm_encoder
+        ),
+    )
+    runner.model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(skip_mm_profiling=False)
+    )
+    runner.lora_config = None
+    runner.supports_mm_inputs = True
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    runner.max_num_tokens = 16384
+    runner.mm_registry = None
+    runner.encoder_cache = None
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.model_state = SimpleNamespace(
+        encoder_runner=SimpleNamespace(
+            profile_encoder_cache=lambda inputs, budget: mm_profiled.append(True)
+        )
+    )
+
+    def _fake_dummy_run(num_tokens: int, **kw):
+        dummy_tokens.append(num_tokens)
+        return None, None
+
+    monkeypatch.setattr(runner, "_dummy_run", _fake_dummy_run)
+
+    runner.profile_run()
+
+    # Keep max_num_tokens so WorkspaceManager reaches its high-water mark
+    # before CUDA graph capture locks workspace addresses.
+    assert dummy_tokens == [16384]
+    assert bool(mm_profiled) is expect_mm_profile
+
+
+@pytest.mark.parametrize(
+    (
+        "aux_enabled",
+        "compile_mm_encoder",
+        "skip_mm_profiling",
+        "is_first_pp_rank",
+        "expect_mm_profile",
+    ),
+    [
+        (False, False, False, True, False),
+        (True, False, False, True, False),
+        (False, True, False, True, True),
+        (True, True, False, True, True),
+        (False, True, True, True, False),
+        (False, True, False, False, False),
+    ],
+)
+def test_prepare_for_pinned_kv_cache_skips_dummy_runs(
+    monkeypatch,
+    aux_enabled,
+    compile_mm_encoder,
+    skip_mm_profiling,
+    is_first_pp_rank,
+    expect_mm_profile,
+):
+    """Pinned KV cache setup initializes aux output and optionally compiles
+    the MM encoder without invoking `_dummy_run` or `_dummy_sampler_run`."""
+    events: list[str] = []
+    capturer = object()
+    model = torch.nn.Module()
+    vllm_config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=aux_enabled),
+        max_concurrent_batches=1,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=1024),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.NONE, compile_mm_encoder=compile_mm_encoder
+        ),
+    )
+
+    def allocate(**kwargs):
+        events.append("aux_allocate")
+        return capturer
+
+    def bind(bind_model, bind_capturer):
+        assert bind_model is model and bind_capturer is capturer
+        events.append("aux_bind")
+
+    monkeypatch.setattr(aux_output_worker, "RoutedExpertsCapturer", allocate)
+    monkeypatch.setattr(aux_output_worker, "bind_routed_experts_capturer", bind)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.MultiModalBudget",
+        lambda *a, **kw: SimpleNamespace(
+            get_dummy_encoder_profile_inputs=lambda: ["img"]
+        ),
+    )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.model = model
+    runner.aux_output_connector = None
+    runner.model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(skip_mm_profiling=skip_mm_profiling)
+    )
+    runner.supports_mm_inputs = True
+    runner.is_first_pp_rank = is_first_pp_rank
+    runner.is_last_pp_rank = True
+    runner.max_num_tokens = 16384
+    runner.mm_registry = None
+    runner.encoder_cache = SimpleNamespace(
+        reset_encoder_cache=lambda: events.append("reset_encoder_cache")
+    )
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.model_state = SimpleNamespace(
+        encoder_runner=SimpleNamespace(
+            profile_encoder_cache=lambda inputs, budget: events.append("mm_profile")
+        )
+    )
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("dummy forward/sampler/pooler must not run")
+
+    monkeypatch.setattr(runner, "_dummy_run", _fail)
+    monkeypatch.setattr(runner, "_dummy_sampler_run", _fail)
+    monkeypatch.setattr(runner, "_dummy_pooler_run", _fail)
+
+    runner.prepare_for_pinned_kv_cache()
+
+    expected_events: list[str] = []
+    if aux_enabled:
+        expected_events.extend(["aux_allocate", "aux_bind"])
+    if expect_mm_profile:
+        expected_events.extend(["mm_profile", "sync", "reset_encoder_cache"])
+    assert events == expected_events
+    if aux_enabled:
+        assert (
+            runner.aux_output_connector is not None
+            and runner.aux_output_connector._capturer is capturer
+        )
+    else:
+        assert runner.aux_output_connector is None

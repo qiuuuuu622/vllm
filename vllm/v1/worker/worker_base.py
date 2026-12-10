@@ -16,7 +16,10 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.multimodal.cache import worker_receiver_cache_from_config
+from vllm.multimodal.cache import (
+    ShmObjectStoreReceiverCache,
+    worker_receiver_cache_from_config,
+)
 from vllm.tracing import instrument
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.system_utils import update_environment_variables
@@ -27,9 +30,13 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 if TYPE_CHECKING:
+    from vllm.distributed.aux_output_connector.connector import (
+        AuxOutputConnectorMetadata,
+    )
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 else:
+    AuxOutputConnectorMetadata = object
     SchedulerOutput = object
     GrammarOutput = object
     AsyncModelRunnerOutput = object
@@ -132,6 +139,11 @@ class WorkerBase:
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
             cp_kv_cache_interleave_size
         )
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is not None and hasattr(
+            model_runner, "set_cp_kv_cache_interleave_size"
+        ):
+            model_runner.set_cp_kv_cache_interleave_size(cp_kv_cache_interleave_size)
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.
@@ -160,6 +172,15 @@ class WorkerBase:
 
     def check_health(self) -> None:
         """Basic health check (override for device-specific checks)."""
+        return
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        """When `poll_kv_transfers()` is next due between RPCs
+        (`time.monotonic()`), or None if it isn't needed."""
+        return None
+
+    def poll_kv_transfers(self) -> None:
+        """Collect finished KV transfers for the next model output."""
         return
 
     def probe_forward(self) -> str | None:
@@ -196,6 +217,11 @@ class WorkerBase:
         reset_fn = getattr(self.model_runner, "reset_mm_cache", None)
         if callable(reset_fn):
             reset_fn()
+
+    def flush_aux_output(self, metadata: AuxOutputConnectorMetadata) -> None:
+        connector = getattr(self.model_runner, "aux_output_connector", None)
+        if connector is not None:
+            connector.begin_step(metadata)
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(
@@ -404,7 +430,7 @@ class WorkerWrapperBase:
         kv_cache_config = kv_cache_configs[self.global_rank]
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+            self.worker.initialize_from_config(kv_cache_config)
 
     def extend_kv_cache(
         self, num_blocks: int, ssm_num_blocks: int | None = None
@@ -413,15 +439,15 @@ class WorkerWrapperBase:
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             if ssm_num_blocks is None:
-                self.worker.extend_kv_cache(num_blocks)  # type: ignore
+                self.worker.extend_kv_cache(num_blocks)
             else:
-                self.worker.extend_kv_cache(num_blocks, ssm_num_blocks)  # type: ignore
+                self.worker.extend_kv_cache(num_blocks, ssm_num_blocks)
 
     def init_device(self):
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during device initialization
-            self.worker.init_device()  # type: ignore
+            self.worker.init_device()
             hook = getattr(self._worker_extension_cls, "init_worker_extension", None)
             if callable(hook):
                 hook(self.worker)
@@ -434,10 +460,31 @@ class WorkerWrapperBase:
         if mm_cache is None:
             return
 
+        model_config = self.vllm_config.model_config if self.vllm_config else None
+        can_skip_covered = (
+            isinstance(mm_cache, ShmObjectStoreReceiverCache)
+            and model_config is not None
+            and not model_config.uses_mrope
+            and not model_config.is_encoder_decoder
+        )
+        is_cache_only_prefill = bool(
+            getattr(self.vllm_config, "is_dsv41_cache_only_prefill", False)
+            or getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False)
+        )
         for req_data in scheduler_output.scheduled_new_reqs:
-            req_data.mm_features = mm_cache.get_and_update_features(
-                req_data.mm_features
-            )
+            if can_skip_covered:
+                covered_tokens = req_data.num_computed_tokens
+                if not is_cache_only_prefill:
+                    covered_tokens = max(covered_tokens, req_data.boundary_replay_end)
+                assert isinstance(mm_cache, ShmObjectStoreReceiverCache)
+                req_data.mm_features = mm_cache.get_and_update_features(
+                    req_data.mm_features,
+                    num_covered_tokens=covered_tokens,
+                )
+            else:
+                req_data.mm_features = mm_cache.get_and_update_features(
+                    req_data.mm_features
+                )
 
     def execute_model(
         self, scheduler_output: SchedulerOutput

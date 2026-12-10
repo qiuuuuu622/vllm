@@ -194,19 +194,7 @@ class DepKda:
         # Gate mode 0 (the F_B GEMM inside the core) at TP1; verify keys are
         # (requests, q), decode keys the batch.
         policies = {b: (pitch, 0) for b in batches}
-        for q in runtime.queries:
-            if q > 1:
-                policies.update(
-                    {
-                        (b // q, q): (pitch, 0)
-                        for b in batches
-                        if b % q == 0
-                        and (
-                            runtime.verify_shapes is None
-                            or (b, q) in runtime.verify_shapes
-                        )
-                    }
-                )
+        policies.update({key: (pitch, 0) for key in runtime.verify_keys(batches)})
         self.core = PreparedKda(
             attention, policies, is_conv_state_dim_first(), state_slots=runtime.q
         )
@@ -249,7 +237,7 @@ class DepMoe:
     """One MegaMoE layer of a DEP step: the EpMoeLayer schedule over the stock
     module's weights (its batches up to FRONT_MAX; wider: the stock module)."""
 
-    def __init__(self, module, batches, side_stream):
+    def __init__(self, module, batches, side_stream, *, front_gemm=False):
         from ..cutedsl.moe.ep.layer import EpMoeLayer, pack_front
 
         norm = module.routed_expert_norm
@@ -270,7 +258,14 @@ class DepMoe:
             return experts(latent, topk_weights, topk_ids)
 
         act = module.shared_experts.act_fn
-        self.layer = EpMoeLayer(weights, act, routed, batches, side_stream=side_stream)
+        self.layer = EpMoeLayer(
+            weights,
+            act,
+            routed,
+            batches,
+            side_stream=side_stream,
+            front_gemm=front_gemm,
+        )
 
     def serves(self, batch):
         return batch in self.layer.batches

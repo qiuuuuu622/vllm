@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -15,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -25,13 +27,69 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENVELOPE_CACHE_SCHEMA_VERSION = 1
+ENVELOPE_CACHE_SCHEMA_VERSION = 4
 _DEFAULT_WARMUP_ITERS = 5
 _DEFAULT_TIMED_ITERS = 15
+_DEFAULT_CUDAGRAPH_BURST_OPS = 8
 _MAX_COARSE_PROBES = 12
-_MAX_REFINE_STEPS = 3
+_MAX_REFINE_STEPS = 4
+_OUTLIER_CONFIRM_ROUNDS = 2
 
 TimerFn = Callable[[Callable[[], Any], torch.device], float]
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyCurve(Generic[_T]):
+    """The choice measured at the probe point nearest a size (zero runtime
+    overhead): a piecewise-constant curve over token counts or bytes."""
+
+    points: tuple[int, ...]
+    choices: tuple[_T, ...]
+
+    @classmethod
+    def from_items(cls, items: Iterable[tuple[int, _T]]) -> StrategyCurve[_T]:
+        ordered = sorted({int(k): v for k, v in items if int(k) > 0}.items())
+        return cls(tuple(k for k, _ in ordered), tuple(v for _, v in ordered))
+
+    @classmethod
+    def from_list(
+        cls, raw: Any, validator: Callable[[Any], bool]
+    ) -> StrategyCurve[Any] | None:
+        """Parse `to_list` output, or None when malformed or empty."""
+        if not isinstance(raw, list) or not raw:
+            return None
+        items: list[tuple[int, Any]] = []
+        for entry in raw:
+            if (
+                not isinstance(entry, (list, tuple))
+                or len(entry) != 2
+                or not isinstance(entry[0], int)
+                or isinstance(entry[0], bool)
+                or not validator(entry[1])
+            ):
+                return None
+            items.append((entry[0], entry[1]))
+        return cls.from_items(items)
+
+    def lookup(self, size: int) -> _T:
+        idx = bisect_left(self.points, size)
+        if idx == 0:
+            return self.choices[0]
+        if idx >= len(self.points):
+            return self.choices[-1]
+        return (
+            self.choices[idx - 1]
+            if (size - self.points[idx - 1]) <= (self.points[idx] - size)
+            else self.choices[idx]
+        )
+
+    def to_list(self) -> list[list[Any]]:
+        return [[p, c] for p, c in zip(self.points, self.choices)]
+
+
+_VALID_ENVELOPE_CODECS = frozenset({"bf16", "int8", "fallback"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +98,7 @@ class EnvelopeDecision:
 
     points: tuple[tuple[int, bool], ...]
     max_winning_rows: int
+    codecs: tuple[tuple[int, str], ...] = ()
 
     @classmethod
     def from_points(cls, points: Iterable[tuple[int, bool]]) -> EnvelopeDecision:
@@ -47,6 +106,26 @@ class EnvelopeDecision:
         ordered = tuple(sorted(deduped.items()))
         max_win = max((rows for rows, win in ordered if win), default=0)
         return cls(points=ordered, max_winning_rows=max_win)
+
+    @classmethod
+    def from_codec_points(
+        cls, points: Iterable[tuple[int, str | None]]
+    ) -> EnvelopeDecision:
+        deduped: dict[int, str | None] = {}
+        for rows, choice in points:
+            r = int(rows)
+            if r <= 0:
+                continue
+            if choice is not None and choice not in ("bf16", "int8"):
+                raise ValueError(f"Unsupported envelope codec choice {choice!r}")
+            deduped[r] = choice
+        ordered = tuple(sorted(deduped.items()))
+        bool_points = tuple((r, c is not None) for r, c in ordered)
+        codec_points = tuple(
+            (r, c if c is not None else "fallback") for r, c in ordered
+        )
+        max_win = max((r for r, c in ordered if c is not None), default=0)
+        return cls(points=bool_points, max_winning_rows=max_win, codecs=codec_points)
 
     def allows(self, rows: int) -> bool:
         """Whether `rows` should dispatch to FlashInfer PCIe IPC."""
@@ -63,11 +142,33 @@ class EnvelopeDecision:
         hi_rows, hi_win = self.points[idx]
         return lo_win if (rows - lo_rows) <= (hi_rows - rows) else hi_win
 
+    def codec_for(self, rows: int, default_codec: str = "bf16") -> str | None:
+        """Return winning wire codec (`"bf16"` / `"int8"`) for `rows`, or None."""
+        if rows <= 0 or not self.points or rows > self.max_winning_rows:
+            return None
+        if not self.codecs:
+            return default_codec if self.allows(rows) else None
+        idx = bisect_left(self.codecs, (rows, ""))
+        if idx < len(self.codecs) and self.codecs[idx][0] == rows:
+            choice = self.codecs[idx][1]
+        elif idx == 0:
+            choice = self.codecs[0][1]
+        elif idx >= len(self.codecs):
+            choice = self.codecs[-1][1]
+        else:
+            lo_rows, lo_codec = self.codecs[idx - 1]
+            hi_rows, hi_codec = self.codecs[idx]
+            choice = lo_codec if (rows - lo_rows) <= (hi_rows - rows) else hi_codec
+        return None if choice == "fallback" else choice
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "points": [[rows, win] for rows, win in self.points],
             "max_winning_rows": self.max_winning_rows,
         }
+        if self.codecs:
+            payload["codecs"] = [[rows, choice] for rows, choice in self.codecs]
+        return payload
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> EnvelopeDecision | None:
@@ -85,6 +186,25 @@ class EnvelopeDecision:
             ):
                 return None
             parsed.append((item[0], item[1]))
+        if "codecs" in raw:
+            codecs_raw = raw["codecs"]
+            if not isinstance(codecs_raw, list) or not codecs_raw:
+                return None
+            parsed_codecs: list[tuple[int, str | None]] = []
+            for item in codecs_raw:
+                if (
+                    not isinstance(item, (list, tuple))
+                    or len(item) != 2
+                    or not isinstance(item[0], int)
+                    or isinstance(item[0], bool)
+                    or not isinstance(item[1], str)
+                    or item[1] not in _VALID_ENVELOPE_CODECS
+                ):
+                    return None
+                parsed_codecs.append(
+                    (item[0], None if item[1] == "fallback" else item[1])
+                )
+            return cls.from_codec_points(parsed_codecs)
         return cls.from_points(parsed)
 
 
@@ -121,6 +241,34 @@ def select_probe_buckets(
     return tuple(selected)
 
 
+def make_calibration_input(
+    numel: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    rank: int = 0,
+) -> torch.Tensor:
+    """Allocate a deterministic non-zero calibration input buffer.
+
+    Dense pseudo-random activations prevent GPU L2/DRAM zero-compression from
+    artificially accelerating NCCL over copy-engine collectives and avoid
+    degenerate zero block scales when calibrating INT8 collectives.
+    """
+    buf = torch.empty(numel, dtype=dtype, device=device)
+    if not dtype.is_floating_point:
+        return buf.fill_(1)
+    gen = torch.Generator(device=buf.device)
+    gen.manual_seed(0x5A17 + int(rank))
+    if buf.device.type != "cuda" and numel > 4096:
+        tile = torch.randn(4096, dtype=dtype, device=buf.device, generator=gen).mul_(
+            0.25
+        )
+        reps = (numel + 4095) // 4096
+        buf.copy_(tile.repeat(reps)[:numel])
+        return buf
+    return buf.normal_(0.0, 0.25, generator=gen)
+
+
 def time_cuda_op(
     fn: Callable[[], Any],
     device: torch.device,
@@ -128,7 +276,11 @@ def time_cuda_op(
     warmup: int = _DEFAULT_WARMUP_ITERS,
     iters: int = _DEFAULT_TIMED_ITERS,
 ) -> float:
-    """Measure median eager GPU execution latency of `fn` in microseconds."""
+    """Measure mean eager GPU execution latency of `fn` in microseconds.
+
+    Uses `statistics.fmean` rather than median so bimodal PCIe fabric collapses
+    are reflected in expected latency.
+    """
     for _ in range(warmup):
         fn()
     torch.accelerator.synchronize(device)
@@ -142,7 +294,7 @@ def time_cuda_op(
         end.record()
     torch.accelerator.synchronize(device)
     samples_us = [start.elapsed_time(end) * 1000.0 for start, end in events]
-    return float(statistics.median(samples_us))
+    return float(statistics.fmean(samples_us))
 
 
 def time_cuda_op_cudagraph(
@@ -152,14 +304,20 @@ def time_cuda_op_cudagraph(
     warmup: int = 3,
     replay_warmup: int = 2,
     iters: int = _DEFAULT_TIMED_ITERS,
+    burst_ops: int = _DEFAULT_CUDAGRAPH_BURST_OPS,
     capture_stream: torch.cuda.Stream | None = None,
     graph_pool: tuple[int, int] | None = None,
 ) -> float:
-    """Measure median CUDA Graph replay latency of `fn` in microseconds.
+    """Measure mean per-op CUDA Graph replay latency of `fn` in microseconds.
 
-    Eliminates eager Python/CUDA launch overhead so multi-op pipelines are
-    compared on the same footing as decode CUDA Graph replay.
+    Captures `burst_ops` consecutive `fn()` invocations inside one CUDA Graph
+    and amortizes each replay sample by `/ burst_ops` so multi-layer PCIe
+    posted-write saturation and copy-engine/graph-node queuing overhead match
+    sustained decode CUDA Graph replay. Uses `statistics.fmean` rather than
+    median so bimodal PCIe fabric collapses are reflected in expected latency.
     """
+    if isinstance(burst_ops, bool) or burst_ops < 1:
+        raise ValueError(f"burst_ops must be >= 1, got {burst_ops!r}")
     if capture_stream is None:
         curr = torch.cuda.current_stream(device)
         if curr == torch.cuda.default_stream(device):
@@ -177,7 +335,8 @@ def time_cuda_op_cudagraph(
         graph = torch.cuda.CUDAGraph()
         try:
             with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
-                fn()
+                for _ in range(burst_ops):
+                    fn()
             for _ in range(replay_warmup):
                 graph.replay()
             torch.accelerator.synchronize(device)
@@ -193,14 +352,81 @@ def time_cuda_op_cudagraph(
                 graph.replay()
                 end.record(stream)
             torch.accelerator.synchronize(device)
-            samples_us = [start.elapsed_time(end) * 1000.0 for start, end in events]
-            return float(statistics.median(samples_us))
+            samples_us = [
+                (start.elapsed_time(end) * 1000.0) / burst_ops for start, end in events
+            ]
+            return float(statistics.fmean(samples_us))
         finally:
             with suppress(Exception):
                 torch.accelerator.synchronize(device)
             with suppress(Exception):
                 graph.reset()
             del graph
+
+
+def _format_tune_version(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    if (
+        isinstance(raw, (tuple, list))
+        and raw
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in raw)
+    ):
+        return ".".join(str(v) for v in raw)
+    return ""
+
+
+def _resolve_fi_tune_version(workspace: Any | None) -> str:
+    if workspace is not None:
+        version = _format_tune_version(getattr(workspace, "tune_version", None))
+        if version:
+            return version
+    with suppress(Exception):
+        pcie_ipc_tuning = importlib.import_module("flashinfer.comm.pcie_ipc_tuning")
+        base_ver = getattr(pcie_ipc_tuning, "PCIE_IPC_TUNE_VERSION", None)
+        memop_ver = getattr(pcie_ipc_tuning, "_PCIE_IPC_MEMOP_TUNE_VERSION", None)
+        version = _format_tune_version((base_ver, memop_ver))
+        if version:
+            return version
+        return _format_tune_version(base_ver)
+    return ""
+
+
+def _resolve_fi_int8_tune_version(workspace: Any | None) -> str:
+    if workspace is not None:
+        version = _format_tune_version(getattr(workspace, "int8_tune_version", None))
+        if version:
+            return version
+    with suppress(Exception):
+        pcie_ipc_tuning = importlib.import_module("flashinfer.comm.pcie_ipc_tuning")
+        return _format_tune_version(
+            getattr(pcie_ipc_tuning, "PCIE_IPC_INT8_TUNE_VERSION", None)
+        )
+    return ""
+
+
+@functools.cache
+def _nccl_version() -> str:
+    """Version of the NCCL library pynccl loads; empty without one."""
+    from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
+
+    try:
+        return NCCLLibrary().ncclGetVersion()
+    except Exception:  # CPU builds and hosts without NCCL
+        return ""
+
+
+def _nccl_settings() -> dict[str, str]:
+    """`NCCL_*` variables, which steer the NCCL baselines being calibrated
+    (`NCCL_ALGO`, `NCCL_PROTO`, channel counts, ...), except NCCL's logging
+    settings."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name.startswith("NCCL_") and not name.startswith("NCCL_DEBUG")
+    }
 
 
 def build_env_signature(
@@ -238,8 +464,9 @@ def build_env_signature(
         "gpu_name": gpu_name,
         "world_size": int(world_size),
         "ranks_or_numa_sig": "|".join(sig_parts) if sig_parts else f"ws={world_size}",
-        "nccl_p2p_level": os.environ.get("NCCL_P2P_LEVEL", ""),
-        "nccl_net_disable_intra": os.environ.get("NCCL_NET_DISABLE_INTRA", ""),
+        "nccl_version": _nccl_version(),
+        "nccl_settings": _nccl_settings(),
+        "fi_tune_version": _resolve_fi_tune_version(workspace),
     }
 
 
@@ -304,14 +531,31 @@ def broadcast_from_group_rank0(
 
 
 def _next_refinement_row(eligible: list[int], measured: dict[int, bool]) -> int | None:
-    """Return an unmeasured midpoint in `eligible` bracketing a Win->Loss flip."""
+    """Return an unmeasured midpoint in `eligible` bracketing the widest
+    Win/Loss flip so non-monotonic multi-flip curves refine every transition."""
     ordered = sorted(measured.items())
+    best: list[int] = []
     for (lo_r, lo_win), (hi_r, hi_win) in zip(ordered, ordered[1:]):
-        if lo_win and not hi_win:
+        if lo_win != hi_win:
             between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
-            if between:
-                return between[len(between) // 2]
-    return None
+            if len(between) > len(best):
+                best = between
+    return best[len(best) // 2] if best else None
+
+
+def _next_codec_refinement_row(
+    eligible: list[int], measured: dict[int, str | None]
+) -> int | None:
+    """Return an unmeasured midpoint bracketing the widest codec or Win/Loss
+    flip so multi-crossover curves (`bf16 -> int8 -> None`) refine evenly."""
+    ordered = sorted(measured.items())
+    best: list[int] = []
+    for (lo_r, lo_choice), (hi_r, hi_choice) in zip(ordered, ordered[1:]):
+        if lo_choice != hi_choice:
+            between = [r for r in eligible if lo_r < r < hi_r and r not in measured]
+            if len(between) > len(best):
+                best = between
+    return best[len(best) // 2] if best else None
 
 
 def calibrate_pcie_ipc_envelope(
@@ -327,29 +571,52 @@ def calibrate_pcie_ipc_envelope(
     workspace: Any | None,
     make_ipc_fn: Callable[[int, int], Callable[[], Any]],
     make_nccl_fn: Callable[[int, int], Callable[[], Any]],
+    make_dma_fn: Callable[[int, int], Callable[[], Any] | None] | None = None,
+    make_ipc_codec_fn: Callable[[int, int, str], Callable[[], Any] | None]
+    | None = None,
+    codec: str = "bf16",
     timer: TimerFn = time_cuda_op,
+    baseline: str = "nccl",
+    timing_mode: str | None = None,
 ) -> dict[int, EnvelopeDecision]:
-    """Benchmark FlashInfer PCIe IPC vs PyNccl per width with disk caching.
+    """Benchmark FlashInfer PCIe IPC vs the fastest fallback per width (cached).
 
-    Rank 0 checks the companion JSON next to `tune_cache` and broadcasts cached
-    decisions before any GPU work so every rank either hits cache together or
-    runs the exact same collective timing sequence in lockstep.
+    When `make_dma_fn` is provided and returns a callable for `(rows, width)`,
+    IPC is compared against `min(nccl, dma)` so a slower DMA path can never
+    inflate IPC's winning envelope. When `codec="auto"` and `make_ipc_codec_fn`
+    is provided, both `"bf16"` and `"int8"` IPC paths are timed against the
+    fallback and the fastest choice per row count is recorded in
+    `EnvelopeDecision.codecs`. `baseline` identifies the fallback configuration
+    and keys the cache. Rank 0 checks the companion JSON next to `tune_cache`
+    and broadcasts cached decisions before any GPU work so every rank either
+    hits cache together or runs the exact same collective timing sequence in
+    lockstep.
     """
     cache_file = envelope_cache_path(tune_cache)
     env_sig = build_env_signature(device, world_size, tune_group, workspace)
+    int8_ver = (
+        _resolve_fi_int8_tune_version(workspace) if codec in ("int8", "auto") else ""
+    )
     width_keys: dict[int, tuple[str, dict[str, Any], list[int]]] = {}
     for width in sorted(widths_to_candidates):
         eligible = sorted({int(r) for r in widths_to_candidates[width] if int(r) > 0})
         if not eligible:
             continue
-        key_fields = {
+        key_fields: dict[str, Any] = {
             "schema_version": ENVELOPE_CACHE_SCHEMA_VERSION,
             "op_kind": op_kind,
             **env_sig,
             "dtype": str(dtype),
             "width": int(width),
             "capture_buckets": eligible,
+            "baseline": baseline,
         }
+        if timing_mode:
+            key_fields["timing_mode"] = timing_mode
+        if codec != "bf16":
+            key_fields["codec"] = codec
+            if int8_ver:
+                key_fields["fi_int8_tune_version"] = int8_ver
         entry_id = make_cache_entry_id(f"{op_kind}_w{width}", key_fields)
         width_keys[width] = (entry_id, key_fields, eligible)
 
@@ -361,11 +628,12 @@ def calibrate_pcie_ipc_envelope(
     if rank == 0:
         for width, (entry_id, _, _) in width_keys.items():
             entry = disk_entries.get(entry_id)
-            if (
-                isinstance(entry, dict)
-                and EnvelopeDecision.from_dict(entry) is not None
-            ):
-                cached_raw[width] = entry
+            if isinstance(entry, dict):
+                parsed_entry = EnvelopeDecision.from_dict(entry)
+                if parsed_entry is not None and (
+                    codec != "auto" or bool(parsed_entry.codecs)
+                ):
+                    cached_raw[width] = entry
     cached_raw = broadcast_from_group_rank0(
         cached_raw, tune_group, rank, world_size=world_size
     )
@@ -390,34 +658,87 @@ def calibrate_pcie_ipc_envelope(
     for width in missing_widths:
         entry_id, key_fields, eligible = width_keys[width]
         coarse_probes = select_probe_buckets(eligible, eligible[-1])
-        measured_wins: dict[int, bool] = {}
 
-        def _probe_row(rows: int, w: int = width) -> bool:
-            ipc_us = timer(make_ipc_fn(rows, w), device)
-            nccl_us = timer(make_nccl_fn(rows, w), device)
-            return ipc_us <= nccl_us
+        if codec == "auto" and make_ipc_codec_fn is not None:
+            measured_choices: dict[int, str | None] = {}
 
-        for rows in coarse_probes:
-            measured_wins[rows] = _probe_row(rows)
+            def _probe_auto_row(rows: int, w: int = width) -> str | None:
+                bf16_fn = make_ipc_codec_fn(rows, w, "bf16")
+                int8_fn = make_ipc_codec_fn(rows, w, "int8")
+                bf16_us = timer(bf16_fn, device) if bf16_fn is not None else math.inf
+                int8_us = timer(int8_fn, device) if int8_fn is not None else math.inf
+                best_fallback_us = timer(make_nccl_fn(rows, w), device)
+                if make_dma_fn is not None:
+                    dma_fn = make_dma_fn(rows, w)
+                    if dma_fn is not None:
+                        best_fallback_us = min(best_fallback_us, timer(dma_fn, device))
+                best_ipc_us = min(bf16_us, int8_us)
+                if not math.isfinite(best_ipc_us) or best_ipc_us > best_fallback_us:
+                    return None
+                return "int8" if int8_us < bf16_us else "bf16"
 
-        for _ in range(_MAX_REFINE_STEPS):
-            next_row = (
-                _next_refinement_row(eligible, measured_wins) if rank == 0 else None
-            )
-            next_row = broadcast_from_group_rank0(
-                next_row, tune_group, rank, world_size=world_size
-            )
-            if next_row is None:
-                break
-            measured_wins[next_row] = _probe_row(next_row)
+            for rows in coarse_probes:
+                measured_choices[rows] = _probe_auto_row(rows)
 
-        if rank == 0:
-            decision = EnvelopeDecision.from_points(measured_wins.items())
-            measured_new[width] = {
-                "key": key_fields,
-                **decision.to_dict(),
-            }
-            disk_entries[entry_id] = measured_new[width]
+            for _ in range(_MAX_REFINE_STEPS * 2):
+                next_row = (
+                    _next_codec_refinement_row(eligible, measured_choices)
+                    if rank == 0
+                    else None
+                )
+                next_row = broadcast_from_group_rank0(
+                    next_row, tune_group, rank, world_size=world_size
+                )
+                if next_row is None:
+                    break
+                measured_choices[next_row] = _probe_auto_row(next_row)
+
+            if rank == 0:
+                decision = EnvelopeDecision.from_codec_points(measured_choices.items())
+                measured_new[width] = {
+                    "key": key_fields,
+                    **decision.to_dict(),
+                }
+                disk_entries[entry_id] = measured_new[width]
+        else:
+            measured_wins: dict[int, bool] = {}
+
+            def _probe_row(rows: int, w: int = width) -> bool:
+                if make_ipc_codec_fn is not None:
+                    ipc_fn = make_ipc_codec_fn(rows, w, codec)
+                    if ipc_fn is None:
+                        return False
+                else:
+                    ipc_fn = make_ipc_fn(rows, w)
+                ipc_us = timer(ipc_fn, device)
+                best_fallback_us = timer(make_nccl_fn(rows, w), device)
+                if make_dma_fn is not None:
+                    dma_fn = make_dma_fn(rows, w)
+                    if dma_fn is not None:
+                        best_fallback_us = min(best_fallback_us, timer(dma_fn, device))
+                return ipc_us <= best_fallback_us
+
+            for rows in coarse_probes:
+                measured_wins[rows] = _probe_row(rows)
+
+            for _ in range(_MAX_REFINE_STEPS):
+                next_row = (
+                    _next_refinement_row(eligible, measured_wins) if rank == 0 else None
+                )
+                next_row = broadcast_from_group_rank0(
+                    next_row, tune_group, rank, world_size=world_size
+                )
+                if next_row is None:
+                    break
+                measured_wins[next_row] = _probe_row(next_row)
+
+            if rank == 0:
+                decision = EnvelopeDecision.from_points(measured_wins.items())
+                measured_new[width] = {
+                    "key": key_fields,
+                    **decision.to_dict(),
+                }
+                disk_entries[entry_id] = measured_new[width]
 
     measured_new = broadcast_from_group_rank0(
         measured_new, tune_group, rank, world_size=world_size
@@ -442,3 +763,95 @@ def calibrate_pcie_ipc_envelope(
         tuple((w, decisions[w].max_winning_rows) for w in sorted(decisions)),
     )
     return decisions
+
+
+def _isolated_outlier_indices(winners: Sequence[Sequence[Any]]) -> list[int]:
+    """Return interior indices whose winner differs from both equal neighbors."""
+    return [
+        i
+        for i in range(1, len(winners) - 1)
+        if winners[i - 1][1] == winners[i + 1][1] and winners[i][1] != winners[i - 1][1]
+    ]
+
+
+def calibrate_strategy_curve(
+    *,
+    op_kind: str,
+    points: Sequence[int],
+    candidates: Mapping[str, Callable[[int], Callable[[], Any]]],
+    key_fields: Mapping[str, Any],
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    tune_group: Any,
+    cache_file: Path,
+    timer: TimerFn = time_cuda_op,
+) -> StrategyCurve[str] | None:
+    """The fastest of `candidates` at each of `points`, cached in `cache_file`.
+
+    `candidates` maps a name to the factory of its zero-argument collective at
+    a point. Rank 0 reads the cache and broadcasts it, so every rank either
+    hits it or times the same collectives in the same order; rank 0's winners
+    are broadcast, so every rank dispatches alike.
+    """
+    ordered = sorted({int(p) for p in points if int(p) > 0})
+    names = sorted(candidates)
+    if not ordered or not names:
+        return None
+    key = {
+        "schema_version": ENVELOPE_CACHE_SCHEMA_VERSION,
+        "op_kind": op_kind,
+        **key_fields,
+        "candidates": names,
+        "points": ordered,
+    }
+    entry_id = make_cache_entry_id(op_kind, key)
+    disk: dict[str, Any] = load_json_cache(cache_file) if rank == 0 else {}
+    entry = disk.get(entry_id)
+    cached = entry.get("curve") if isinstance(entry, dict) else None
+    cached = broadcast_from_group_rank0(cached, tune_group, rank, world_size=world_size)
+    curve = StrategyCurve.from_list(cached, names.__contains__)
+    if curve is not None:
+        logger.info(
+            "Loaded cached %s curve from %s: %s.", op_kind, cache_file, curve.to_list()
+        )
+        return curve
+
+    trial_times: dict[int, dict[str, list[float]]] = {}
+    winners: list[list[Any]] = []
+    for point in ordered:
+        times = {name: timer(candidates[name](point), device) for name in names}
+        trial_times[point] = {name: [elapsed] for name, elapsed in times.items()}
+        winners.append([point, min(names, key=times.__getitem__)])
+
+    # Re-probe single-point interior flips in lockstep across ranks so transient
+    # startup jitter does not poison a curve entry on disk.
+    reprobe_indices = _isolated_outlier_indices(winners) if rank == 0 else []
+    reprobe_indices = broadcast_from_group_rank0(
+        reprobe_indices, tune_group, rank, world_size=world_size
+    )
+    for idx in reprobe_indices:
+        point = ordered[idx]
+        for confirm_round in range(_OUTLIER_CONFIRM_ROUNDS):
+            order = list(reversed(names)) if confirm_round % 2 == 0 else names
+            for name in order:
+                trial_times[point][name].append(timer(candidates[name](point), device))
+        medians = {
+            name: float(statistics.median(trial_times[point][name])) for name in names
+        }
+        winners[idx][1] = min(names, key=medians.__getitem__)
+
+    winners = broadcast_from_group_rank0(
+        winners, tune_group, rank, world_size=world_size
+    )
+    curve = StrategyCurve.from_items((p, name) for p, name in winners)
+    if rank == 0:
+        disk[entry_id] = {"key": key, "curve": curve.to_list()}
+        try:
+            save_json_cache(cache_file, disk)
+        except OSError as exc:
+            logger.warning("Failed to save %s curve %s: %s", op_kind, cache_file, exc)
+    logger.info(
+        "Calibrated %s curve (cache=%s): %s.", op_kind, cache_file, curve.to_list()
+    )
+    return curve

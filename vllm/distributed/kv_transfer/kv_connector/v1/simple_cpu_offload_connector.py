@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -42,10 +43,11 @@ from vllm.v1.simple_kv_offload.worker import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import KVTransferConfig
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -72,6 +74,41 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         # Runs as kv_both, but is a best-effort cache: a dropped save is just a
         # future cache miss, so opt out of the producer-role default.
         return False
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
+    @property
+    def supports_hybrid_state_assembly(self) -> bool:
+        return bool(
+            self.scheduler_manager is not None
+            and self.scheduler_manager.supports_hybrid_state_assembly
+        )
+
+    @property
+    def settles_kv_load_steps(self) -> bool:
+        # Runs as kv_both, but H2D host loads typically complete within the
+        # step that launches them; settling admits loaded requests on the
+        # immediately following schedule().
+        return (
+            self._kv_transfer_config.is_kv_consumer
+            and envs.VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS
+        )
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # The CPU pool is a per-process mirror of this engine's own KV cache:
+        # whole blocks are copied byte for byte, GPU -> host on store and
+        # host -> GPU on load, and the pool never outlives the process. The
+        # claim changes which attention path some backends select, so the
+        # operator opts in. The disk backend reads back from a file and is not
+        # claimed.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return (
+            extra_config.get("canonical_kv") is True
+            and extra_config.get("kv_offload_backend", "cpu") == "cpu"
+        )
 
     def __init__(
         self,
@@ -281,9 +318,40 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     # --- Scheduler-side methods ---
 
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.bind_gpu_coordinator(kv_cache_manager.coordinator)
+            if kv_cache_manager.coordinator.ssm_block_pool is not None:
+                self.scheduler_manager.bind_gpu_ssm_block_pool(
+                    kv_cache_manager.coordinator.ssm_block_pool
+                )
+
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         if self.scheduler_manager is not None:
             self.scheduler_manager.bind_gpu_block_pool(gpu_block_pool)
+
+    def set_encoder_only_prefill(self, enabled: bool) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.set_encoder_only_prefill(enabled)
+
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.peek_num_cached_tokens(
+                request, num_computed_tokens
+            )
+        return 0
+
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        if self.scheduler_manager is not None:
+            loaded = self.scheduler_manager.get_loaded_kv_cache_group_ids(request)
+            if loaded is not None:
+                return loaded
+        return super().get_loaded_kv_cache_group_ids(request)
 
     def get_num_new_matched_tokens(
         self,
@@ -296,6 +364,18 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return 0, False
 
+    def match_divergent_hybrid_state(
+        self,
+        request: "Request",
+        max_local_tokens: int,
+        min_local_tokens: int = 0,
+    ) -> tuple[int, bool]:
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.match_divergent_hybrid_state(
+                request, max_local_tokens, min_local_tokens
+            )
+        return 0, False
+
     def update_state_after_alloc(
         self,
         request: "Request",
@@ -305,6 +385,17 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             self.scheduler_manager.update_state_after_alloc(
                 request, blocks, num_external_tokens
+            )
+
+    def update_hybrid_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        boundary_tokens: int,
+    ) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.update_hybrid_state_after_alloc(
+                request, blocks, boundary_tokens
             )
 
     def build_connector_meta(
@@ -352,6 +443,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             return self.scheduler_manager.get_boundary_store_stats()
         return None
+
+    def get_hybrid_ssm_loads(self) -> int:
+        """Return cumulative count of hybrid SSM-only cross-tier loads."""
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.hybrid_ssm_loads
+        return 0
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         # Worker-side callers may invoke this hook on connectors constructed

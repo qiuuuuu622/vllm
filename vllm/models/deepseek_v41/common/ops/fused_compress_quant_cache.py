@@ -35,6 +35,7 @@ def fused_save_compress_norm(
     kv_cache: torch.Tensor | None = None,
     kv_slot_mapping: torch.Tensor | None = None,
     cos_sin_cache: torch.Tensor | None = None,
+    footer_scales: bool = False,
 ) -> None:
     """Pool each closed group into a normalized BF16 latent; save FP32 states.
 
@@ -72,6 +73,8 @@ def fused_save_compress_norm(
             (uint8) to insert the latent into, as `rope_quant_insert` does.
         kv_slot_mapping: Main-cache slots; at most as many as `slot_mapping`.
         cos_sin_cache: The RoPE [cos | sin] table `rope_quant_insert` reads.
+        footer_scales: When True, store 528-byte V4.1 MXFP8 scales in a
+            per-page footer instead of inline per token.
 
     """
     assert compress_ratio in (1, 2)
@@ -154,6 +157,7 @@ def fused_save_compress_norm(
         CACHE_BLOCK=cache_block,
         INSERT_CACHE=kv_cache is not None,
         MXFP8_RECORD=kv_cache is not None and kv_cache.shape[-1] == 528,
+        FOOTER_SCALES=footer_scales,
         SANITIZE_CACHE_NANS=_ON_GFX950,
         num_warps=4,
         **({"launch_pdl": False} if current_platform.is_cuda() else {}),
@@ -192,6 +196,7 @@ def _fused_save_compress_norm_kernel(
     CACHE_BLOCK: tl.constexpr,
     INSERT_CACHE: tl.constexpr,
     MXFP8_RECORD: tl.constexpr,
+    FOOTER_SCALES: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -261,6 +266,7 @@ def _fused_save_compress_norm_kernel(
                         CACHE_BLOCK,
                         COMPRESS_RATIO,
                         MXFP8_RECORD,
+                        FOOTER_SCALES,
                         SANITIZE_CACHE_NANS,
                     )
             if not HAS_PREV_ROWS:
@@ -311,6 +317,7 @@ def _fused_save_compress_norm_kernel(
             CACHE_BLOCK,
             COMPRESS_RATIO,
             MXFP8_RECORD,
+            FOOTER_SCALES,
             SANITIZE_CACHE_NANS,
         )
 
@@ -384,6 +391,7 @@ def _insert_latent(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     MXFP8_RECORD: tl.constexpr,
+    FOOTER_SCALES: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
     slot = tl.load(cache_slots + t, t < num_cache_tokens, other=-1)
@@ -400,6 +408,7 @@ def _insert_latent(
                 CACHE_BLOCK,
                 COMPRESS_RATIO,
                 SANITIZE_CACHE_NANS,
+                FOOTER_SCALES,
             )
         else:
             _store_v4_record(
@@ -418,8 +427,10 @@ def _insert_latent(
 
 # Value bytes per packed row width. The 584-byte V4 main KV row and the FP8 and
 # MXFP4 indexer K rows keep their scales after the values of the whole page; the
-# 528-byte and 288-byte V4.1 rows keep each row's scales right after its values.
+# 528-byte and 288-byte V4.1 rows default to inline per-token scales, or use
+# page-footer scales when `footer_scales=True` (512 / 256 value bytes).
 _PIPELINE_CACHE_VALUE_BYTES = {584: 576, 528: 528, 288: 288, 132: 128, 68: 64}
+_PIPELINE_CACHE_FOOTER_VALUE_BYTES = {584: 576, 528: 512, 288: 256, 132: 128, 68: 64}
 
 
 def copy_pipeline_cache_rows(
@@ -430,6 +441,7 @@ def copy_pipeline_cache_rows(
     compress_ratio: int,
     *,
     scatter: bool,
+    footer_scales: bool = False,
 ) -> None:
     assert cache.dtype == rows.dtype == torch.uint8
     assert cache.ndim == 3 and cache.stride(-1) == 1
@@ -437,7 +449,12 @@ def copy_pipeline_cache_rows(
     assert rows.is_contiguous() and positions.is_contiguous()
     assert slot_mapping.is_contiguous() and slot_mapping.numel() <= rows.shape[0]
     assert compress_ratio in (1, 2)
-    value_bytes = _PIPELINE_CACHE_VALUE_BYTES.get(cache.shape[-1])
+    value_table = (
+        _PIPELINE_CACHE_FOOTER_VALUE_BYTES
+        if footer_scales
+        else _PIPELINE_CACHE_VALUE_BYTES
+    )
+    value_bytes = value_table.get(cache.shape[-1])
     assert value_bytes is not None, f"unsupported paged cache row {cache.shape[-1]} B"
     if rows.shape[0] == 0:
         return
@@ -507,6 +524,7 @@ def rope_quant_insert(
     slot_mapping: torch.Tensor,
     compress_ratio: int,
     fp8_scale: torch.Tensor | None = None,
+    footer_scales: bool = False,
 ) -> None:
     """Apply GPT-J RoPE and publish a latent to the compressed KV cache.
 
@@ -517,8 +535,10 @@ def rope_quant_insert(
     UE8M0 scale bytes, including one zero padding scale), 528 B for V4.1
     (512 MXFP8 value bytes covering the RoPE dims too, then 16 UE8M0 scales of
     32 dims each), or 288 B for V4.1 NVFP4 (256 bytes of e2m1 pairs then 32
-    e4m3 scales of 16 dims each), which only the compressed cache uses. The
-    two V4.1 records keep each token's scales right after its own values.
+    e4m3 scales of 16 dims each), which only the compressed cache uses. By
+    default the two V4.1 records keep each token's scales right after its own
+    values (inline); with `footer_scales=True` they store all value rows of a
+    page before all scale rows of that page (FlashInfer Cake SM120 footer ABI).
     `bfloat16` and `float8_e4m3fn` are the plain [448 NoPE | 64 RoPE] rows
     read by FlashInfer, the latter scaled by the per-tensor `fp8_scale`.
     """
@@ -531,14 +551,14 @@ def rope_quant_insert(
         return
     launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
     if kv_cache.dtype == torch.uint8:
+        row_bytes = kv_cache.shape[-1]
         kernel = {
             584: _rope_quant_insert_kernel,
             528: _rope_quant_insert_mxfp8_kernel,
             288: _rope_quant_insert_nvfp4_kernel,
-        }.get(kv_cache.shape[-1])
-        assert kernel is not None, (
-            f"unsupported paged KV record width {kv_cache.shape[-1]}"
-        )
+        }.get(row_bytes)
+        assert kernel is not None, f"unsupported paged KV record width {row_bytes}"
+        footer_kwargs = {"FOOTER_SCALES": footer_scales} if row_bytes != 584 else {}
         kernel[(num_tokens,)](
             latent,
             positions,
@@ -550,6 +570,7 @@ def rope_quant_insert(
             CACHE_BLOCK=kv_cache.shape[1],
             COMPRESS_RATIO=compress_ratio,
             SANITIZE_CACHE_NANS=_ON_GFX950,
+            **footer_kwargs,
             num_warps=4,
             **launch_kwargs,
         )
@@ -670,6 +691,7 @@ def _rope_quant_insert_mxfp8_kernel(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    FOOTER_SCALES: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     slot = tl.load(cache_slots + t)
@@ -691,6 +713,7 @@ def _rope_quant_insert_mxfp8_kernel(
         CACHE_BLOCK,
         COMPRESS_RATIO,
         SANITIZE_CACHE_NANS,
+        FOOTER_SCALES,
     )
 
 
@@ -701,16 +724,19 @@ def _store_v41_mxfp8_record(
     slot,
     cos_sin,
     cache,
-    COS_STRIDE: tl.constexpr,
-    CACHE_STRIDE: tl.constexpr,
+    COS_STRIDE,
+    CACHE_STRIDE,
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    FOOTER_SCALES: tl.constexpr = False,
 ):
     """V4.1 record: RoPE first, then MXFP8-quantize all 512 dims.
 
     The RoPE dims are quantized here too, so unlike the V4 record the rotation
-    has to happen before the scales are picked.
+    has to happen before the scales are picked. With `FOOTER_SCALES=True`, each
+    page stores `CACHE_BLOCK * 512` data bytes followed by `CACHE_BLOCK * 16`
+    UE8M0 scale bytes (FlashInfer Cake SM120 footer ABI).
     """
     d = tl.arange(0, 512)
     # NoPE pairs load (cos, sin) = (1, 0), so the rotation is the identity there.
@@ -724,8 +750,13 @@ def _store_v41_mxfp8_record(
         rotated = tl.where(rotated == rotated, rotated, 0.0)
 
     page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
-    values = page + (slot % CACHE_BLOCK) * 528
-    scales = values + 512
+    pos_in_block = slot % CACHE_BLOCK
+    if FOOTER_SCALES:
+        values = page + pos_in_block * 512
+        scales = page + CACHE_BLOCK * 512 + pos_in_block * 16
+    else:
+        values = page + pos_in_block * 528
+        scales = values + 512
 
     quant = tl.reshape(rotated, (16, 32))
     amax = tl.maximum(tl.max(tl.abs(quant), 1), 1e-4)
@@ -751,11 +782,14 @@ def _rope_quant_insert_nvfp4_kernel(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    FOOTER_SCALES: tl.constexpr = False,
 ):
     """V4.1 NVFP4 record: RoPE, then e2m1 with one e4m3 scale per 16 dims.
 
     The scale is `amax / 6` (6 is e2m1's largest magnitude) clamped to the
-    e4m3 range, with no per-tensor scale on top.
+    e4m3 range, with no per-tensor scale on top. With `FOOTER_SCALES=True`,
+    each page stores `CACHE_BLOCK * 256` data bytes followed by
+    `CACHE_BLOCK * 32` scale bytes (FlashInfer Cake SM120 footer ABI).
     """
     t = tl.program_id(0)
     slot = tl.load(cache_slots + t)
@@ -787,9 +821,148 @@ def _rope_quant_insert_nvfp4_kernel(
     lo, hi = tl.split(tl.reshape(tl.reshape(scaled, (512,)), (256, 2)))
 
     page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
-    values = page + (slot % CACHE_BLOCK) * 288
+    pos_in_block = slot % CACHE_BLOCK
+    if FOOTER_SCALES:
+        values = page + pos_in_block * 256
+        scales = page + CACHE_BLOCK * 256 + pos_in_block * 32
+    else:
+        values = page + pos_in_block * 288
+        scales = values + 256
     tl.store(values + tl.arange(0, 256), _fp32x2_to_fp4x2(lo, hi))
-    tl.store(values + 256 + tl.arange(0, 32), scale.to(tl.uint8, bitcast=True))
+    tl.store(scales + tl.arange(0, 32), scale.to(tl.uint8, bitcast=True))
+
+
+def fused_qrope_kv_mxfp8_footer_insert(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    swa_kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_head_padded: int,
+) -> torch.Tensor:
+    """Fused Q GPT-J RoPE + zero-pad and KV RoPE + MXFP8 footer-scale insert.
+
+    Single Triton launch mirroring `fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert`
+    (with `apply_q_norm=False`, `apply_q_rope=True`, `is_q_interleaved=False`,
+    `kv_mxfp8=True`) while writing 528-byte V4.1 MXFP8 KV pages in the
+    page-footer layout required by FlashInfer's SM120 Cake decode kernel:
+    `[block_size * 512 B E4M3 data | block_size * 16 B UE8M0 scales]`.
+    """
+    assert q.ndim == 3 and q.shape[2] == 512 and q.dtype == torch.bfloat16
+    assert kv.ndim == 2 and kv.shape[1] == 512 and kv.dtype == torch.bfloat16
+    assert q.shape[0] == kv.shape[0] == positions.shape[0]
+    assert swa_kv_cache.ndim == 3 and swa_kv_cache.dtype == torch.uint8
+    assert swa_kv_cache.shape[2] == 528 and swa_kv_cache.stride(2) == 1
+    assert swa_kv_cache.stride(1) == 528
+    assert q_head_padded >= q.shape[1]
+    assert slot_mapping.ndim == 1 and slot_mapping.numel() <= q.shape[0]
+
+    q = q.contiguous()
+    kv = kv.contiguous()
+    positions = positions.contiguous()
+    slot_mapping = slot_mapping.contiguous()
+    num_tokens_full, num_heads_q, _ = q.shape
+    num_tokens_insert = slot_mapping.numel()
+    q_out = q.new_empty((num_tokens_full, q_head_padded, 512))
+    if num_tokens_full == 0:
+        return q_out
+
+    launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
+    _fused_qrope_kv_mxfp8_footer_insert_kernel[(num_tokens_full, q_head_padded + 1)](
+        q,
+        q_out,
+        kv,
+        swa_kv_cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        num_tokens_full,
+        num_tokens_insert,
+        cos_sin_cache.stride(0),
+        swa_kv_cache.stride(0),
+        NUM_HEADS_Q=num_heads_q,
+        NUM_HEADS_Q_PADDED=q_head_padded,
+        CACHE_BLOCK=swa_kv_cache.shape[1],
+        SANITIZE_CACHE_NANS=_ON_GFX950,
+        num_warps=4,
+        **launch_kwargs,
+    )
+    return q_out
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens_full",
+        "num_tokens_insert",
+        "cos_stride",
+        "cache_stride",
+    ]
+)
+def _fused_qrope_kv_mxfp8_footer_insert_kernel(
+    q_in,
+    q_out,
+    kv_in,
+    cache,
+    slot_mapping,
+    positions,
+    cos_sin,
+    num_tokens_full,
+    num_tokens_insert,
+    cos_stride,
+    cache_stride,
+    NUM_HEADS_Q: tl.constexpr,
+    NUM_HEADS_Q_PADDED: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
+    SANITIZE_CACHE_NANS: tl.constexpr,
+):
+    token_idx = tl.program_id(0).to(tl.int64)
+    slot_idx = tl.program_id(1).to(tl.int64)
+    if token_idx >= num_tokens_full:
+        return
+    d = tl.arange(0, 512)
+
+    if slot_idx == NUM_HEADS_Q_PADDED:
+        if token_idx >= num_tokens_insert:
+            return
+        slot = tl.load(slot_mapping + token_idx)
+        if slot < 0:
+            return
+        position = tl.load(positions + token_idx)
+        normed = tl.load(kv_in + token_idx * 512 + d).to(tl.float32)
+        _store_v41_mxfp8_record(
+            normed,
+            position,
+            slot,
+            cos_sin,
+            cache,
+            cos_stride,
+            cache_stride,
+            CACHE_BLOCK,
+            1,  # COMPRESS_RATIO
+            SANITIZE_CACHE_NANS,
+            True,  # FOOTER_SCALES
+        )
+        return
+
+    out_ptr = q_out + (token_idx * NUM_HEADS_Q_PADDED + slot_idx) * 512 + d
+    if slot_idx >= NUM_HEADS_Q:
+        tl.store(out_ptr, tl.zeros([512], dtype=tl.bfloat16))
+        return
+
+    q_row = tl.load(q_in + (token_idx * NUM_HEADS_Q + slot_idx) * 512 + d).to(
+        tl.float32
+    )
+    position = tl.load(positions + token_idx)
+    even, odd = tl.split(tl.reshape(q_row, (256, 2)))
+    pair = tl.arange(0, 256) - 224
+    cs = cos_sin + position * cos_stride
+    c = tl.load(cs + tl.maximum(pair, 0), pair >= 0, other=1.0).to(tl.float32)
+    s = tl.load(cs + 32 + tl.maximum(pair, 0), pair >= 0, other=0.0).to(tl.float32)
+    rot_even = tl.where(pair >= 0, even * c - odd * s, even)
+    rot_odd = tl.where(pair >= 0, odd * c + even * s, odd)
+    rotated = tl.interleave(rot_even, rot_odd).to(tl.bfloat16)
+    tl.store(out_ptr, rotated)
 
 
 @triton.jit

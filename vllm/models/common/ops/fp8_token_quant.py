@@ -12,52 +12,25 @@ from __future__ import annotations
 import torch
 
 from vllm import envs
-from vllm.config.vllm import get_current_vllm_config_or_none
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    FP8_E4M3_MAX,
+    FP8_E4M3_MIN_SCALE,
+    QuantizedActivation,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    consumer_quant_fp8_uses_cuda as _consumer_quant_fp8_uses_cuda,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
 from vllm.models.common.ops.sequence_parallel import (
-    fp8_token_quant_runs_cuda_kernel,
     takes_fp8_token_rows,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import next_power_of_2
 
-FP8_E4M3_MAX = 448.0
-FP8_E4M3_MIN_SCALE = 1.0 / (448.0 * 512.0)
 _MAX_REGISTER_ROW_DIM = 8192
-
-
-def _consumer_quant_fp8_uses_cuda(consumer: torch.nn.Module) -> bool:
-    """Whether `consumer`'s FP8 activation quantizer executes on CUDA.
-
-    Safe both during model construction (when `current_vllm_config` is set) and
-    during `forward()` (when `current_vllm_config` is unset and `QuantFP8` has
-    already resolved its `_forward_method`).
-    """
-    if not current_platform.is_cuda():
-        return False
-    if get_current_vllm_config_or_none() is not None:
-        return fp8_token_quant_runs_cuda_kernel()
-    qm = getattr(consumer, "quant_method", None)
-    for attr in ("quant_fp8", "fp8_linear", "w8a8_linear", "kernel"):
-        obj = getattr(qm, attr, None)
-        if obj is None:
-            continue
-        qop = (
-            obj
-            if hasattr(obj, "_forward_method") and hasattr(obj, "forward_native")
-            else getattr(obj, "quant_fp8", None)
-        )
-        if (
-            qop is not None
-            and hasattr(qop, "_forward_method")
-            and hasattr(qop, "forward_native")
-        ):
-            return qop._forward_method != qop.forward_native
-    return True
 
 
 def can_pdl_fp8_token_quant(
@@ -181,16 +154,26 @@ def _unpack_sp_fp8_rows_pdl_kernel(
     tl.store(scale_ptr + row, s_val)
 
 
-def per_token_fp8_quant_pdl(x: torch.Tensor) -> QuantizedActivation:
+def per_token_fp8_quant_pdl(
+    x: torch.Tensor,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> QuantizedActivation:
     """Single-pass register-resident PDL dynamic per-token FP8 quantization."""
     assert x.ndim == 2 and x.stride(1) == 1
     rows, dim = x.shape
     fp8_dtype = torch.float8_e4m3fn
-    q = torch.empty((rows, dim), dtype=fp8_dtype, device=x.device)
-    s = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    if out is None:
+        q = torch.empty((rows, dim), dtype=fp8_dtype, device=x.device)
+        s = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    else:
+        q, s = out
+        assert q.shape == (rows, dim) and q.stride(1) == 1 and q.dtype == fp8_dtype
+        assert s.shape == (rows, 1) and s.is_contiguous() and s.dtype == torch.float32
     if rows > 0:
         block = max(16, next_power_of_2(dim))
         num_warps = 8 if block >= 2048 else (4 if block >= 512 else 2)
+        use_pdl = current_platform.is_arch_support_pdl()
+        pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
         _per_token_fp8_quant_pdl_kernel[(rows,)](
             x,
             q,
@@ -201,8 +184,9 @@ def per_token_fp8_quant_pdl(x: torch.Tensor) -> QuantizedActivation:
             BLOCK=block,
             FP8_MAX=FP8_E4M3_MAX,
             MIN_SCALE=FP8_E4M3_MIN_SCALE,
-            LAUNCH_PDL=current_platform.is_arch_support_pdl(),
+            LAUNCH_PDL=use_pdl,
             num_warps=num_warps,
+            **pdl_kwargs,
         )
     return QuantizedActivation(
         data=q,

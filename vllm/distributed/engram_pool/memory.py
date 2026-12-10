@@ -16,7 +16,12 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.host_memory import exclude_from_core_dump, pin_tensor
+from vllm.utils.host_memory import (
+    collapse_huge_pages,
+    exclude_from_core_dump,
+    huge_page_bytes,
+    pin_tensor,
+)
 from vllm.utils.math_utils import round_up
 from vllm.utils.numa_utils import get_libnuma
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -143,7 +148,7 @@ class SharedHost:
     translation cache on nearly every row."""
 
     def __init__(self, num_bytes: int, name: str, thp_dir: str | None = None) -> None:
-        page = _huge_page_bytes() if thp_dir else mmap.PAGESIZE
+        page = huge_page_bytes() if thp_dir else mmap.PAGESIZE
         self.nbytes = round_up(max(num_bytes, 1), page)
         if thp_dir:
             path = os.path.join(thp_dir, f"vllm_engram_{name}_{uuid.uuid4().hex}")
@@ -166,12 +171,8 @@ class SharedHost:
         _fault_on_node(owner, node)
         if thp_dir:
             # ...and collapse ranges that still fell back to base pages (e.g.
-            # when memory was too fragmented), 1 GB at a time.
-            for start in range(0, self.nbytes, 1 << 30):
-                with contextlib.suppress(OSError):
-                    mapping.madvise(
-                        MADV_COLLAPSE, start, min(1 << 30, self.nbytes - start)
-                    )
+            # when memory was too fragmented).
+            collapse_huge_pages(pointer, self.nbytes)
         _check_pages(pointer, self.nbytes, node, huge=thp_dir is not None)
         self.cpu = torch.from_numpy(owner)
         pin_tensor(self.cpu)

@@ -290,7 +290,6 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
             min(max_m, max_token_ctas) if include_reduce_scatter else max_m
         )
         self.fp32_internal = fp32_internal
-        self.include_reduce_scatter = include_reduce_scatter
         self.include_routed = include_routed
         self.top_k = top_k
 
@@ -621,7 +620,7 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
                 init_val=Float32(0.0),
                 reduction_profile=0,
             )
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             cluster_sums = smem.allocate_tensor(
                 Float32,
                 cute.make_layout((2 * self.cluster_ctas * self.warps,)),
@@ -1412,10 +1411,6 @@ class CollectiveKernel:
             self._latent_output[:m],
             self._shared_shard,
         )
-
-    @property
-    def latent_output(self) -> torch.Tensor:
-        return self._latent_output
 
     @property
     def shared_output(self) -> torch.Tensor:

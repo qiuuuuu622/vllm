@@ -92,9 +92,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 With GPU prefix caching, `kv_both` requests reuse local KV directly when it
 covers the reusable prompt prefix. A partial GPU hit queries the Store only for
-the suffix after it, including arrival-time prefetch. P/D legs whose Store
-prefix Decode reads directly (`mooncake_direct_decode_load`) verify the Store
-from token 0.
+the suffix after it, including arrival-time prefetch.
 
 ### Disaggregated Prefill-Decode (XpYd)
 
@@ -274,8 +272,8 @@ that pack layers with different layouts. The Store TP and global head-slot count
 must divide one another; MQA and replicated GQA use the smaller head-slot count
 as the physical Store shard count. `MambaSpec` state segments map in complete
 state units; a replicated local unit can serve multiple Store shards. All
-endpoints use the same PP size and Store TP; PCP, DCP, and cross-layer blocks
-remain rank-local. Each group namespace records its Store value format and
+endpoints use the same Store TP, and the same PP size unless `store_pp_size` is set;
+PCP, DCP, and cross-layer blocks remain rank-local. Each group namespace records its Store value format and
 normalized value schema. Incompatible configurations use an isolated rank-local
 namespace.
 
@@ -286,6 +284,65 @@ groups use the rank-local fallback.
 When `enable_store_tp_lcm` is absent or false, neither `tp_sizes` nor
 `prefill_tp_sizes` has any effect. An invalid active list uses the rank-local
 fallback, including when a valid legacy list is also present.
+
+#### Sharing one Store across PP sizes
+
+Keys name the global layer range of the KV each object holds
+(`@layers:<start>-<end>`). By default, each PP stage stores one object per
+block holding its own layers, so instances with different PP sizes or layer
+partitions use different keys and do not reuse each other's entries.
+
+To share entries, set `store_pp_size` to split the model's layers into the
+layer ranges that Store objects hold. Every instance then stores one object per
+layer range:
+
+```json
+{
+    "kv_connector_extra_config": {
+        "store_pp_size": 4
+    }
+}
+```
+
+An integer splits the layers like the default partition of that PP size. A
+list gives the layer count of each range, for example `[38, 42]` for an
+80-layer model whose PP = 2 instances run with
+`VLLM_PP_LAYER_PARTITION=38,42`.
+
+Set the same `store_pp_size` on every instance. Every PP stage boundary of an
+instance must be a layer range boundary; an instance with another boundary
+fails to start. For example, with `"store_pp_size": 4`, PP = 1, 2 and 4
+instances of an 80-layer model share the Store. Default partitions of a model
+whose layer count is not divisible by the PP sizes may not align: for 61
+layers, PP = 2 splits at layer 31 and PP = 4 at layers 15, 30 and 46. Align
+them with `VLLM_PP_LAYER_PARTITION=16,15,15,15` for PP = 4 and
+`"store_pp_size": [16, 15, 15, 15]`.
+
+A stage stores one object per layer range it holds: with `"store_pp_size": 4`,
+a PP = 1 instance stores 4 objects per block, a PP = 2 stage 2, and a PP = 4
+stage 1. Each object adds one Store operation per block to saves, loads, and
+lookups, so use the fewest layer ranges that every instance aligns with. The
+connector logs the number of objects it writes per block at startup.
+
+`store_pp_size` supports the following configurations:
+
+- Without Store TP sharing, it works with hybrid models. Each KV cache group
+  stores one object per layer range that contains some of its layers.
+- With Store TP sharing, it requires a single KV cache group whose attention
+  layers all have the same KV cache spec. Instances can then differ in both TP
+  and PP size, for example PP = 2, TP = 1 and PP = 1, TP = 2 with
+  `"store_tp_size": 2`.
+
+`store_pp_size` does not support Falcon-H1: an instance that stores more than
+one object per block fails to start.
+
+The connector logs a warning and ignores `store_pp_size` when:
+
+- HiSparse is enabled.
+- Store TP sharing is used with several KV cache groups, Mamba layers, or
+  attention layers with different KV cache specs.
+
+An instance that ignores `store_pp_size` uses the default keys.
 
 **Proxy:**
 
@@ -361,15 +418,13 @@ Set `tenant_id` in the Mooncake JSON config when different vLLM deployments shou
 
 Strict isolation requires a Mooncake master started with `--enable_multi_tenants=true` and a tenant quota policy that registers each tenant. Non-default `tenant_id` also requires a Mooncake version whose `MooncakeDistributedStore.setup()` accepts the `tenant_id` parameter. In `standalone-store` mode, start the external `mooncake_client` with the matching tenant id because that process owns the real store client.
 
-### Early Receive Reporting
+### Scheduler state
 
-By default, a completed load is reported to the scheduler with the output of a later step, so the request is scheduled several steps after its KV cache has been loaded, and the delay grows with the PP size. Set `enable_early_recv` to report successful loads before that output. Failed loads are still reported with the step output.
-
-```bash
---kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","enable_early_recv":true}'
-```
-
-PP > 1 is supported, unlike with NixlConnector (pull). See [Early Receive Reporting](nixl_connector_usage.md#early-receive-reporting) for the other supported setups and the polling overhead.
+`mooncake_store/coordinator.py` owns each request's `PrefixStoreState`, shared
+with its save tracker. It separates token-zero lookup coverage, block-aligned
+verified coverage, and scheduled save progress. Full-attention producers reuse
+verified coverage with non-selective leases. Failed loads invalidate the shared
+watermarks; preemption and completion release the request state.
 
 ## Environment Variables
 
@@ -381,6 +436,8 @@ PP > 1 is supported, unlike with NixlConnector (pull). See [Early Receive Report
 | `MOONCAKE_REQUESTER_LOCAL_HOSTNAME` | Override the hostname the vLLM rank registers with Mooncake as a requester. Defaults to the rank's resolved IP. | — |
 | `VLLM_MOONCAKE_STORE_TIER_LOG` | When `1`, logs a per-batch tier summary (memory vs disk hits) for observability | disabled |
 | `VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO` | Fraction of the owner's DirectIO staging buffer that the requester will fill in a single `batch_get_into_multi_buffers` call. Lower → more conservative pre-split, more round trips. | 0.9 |
+| `VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES` | Maximum entries in the per-rank confirmed-saved key LRU cache used to skip redundant `save_exists` RPCs. Set to `<= 0` to disable. | 262144 |
+| `VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S` | Fixed TTL (seconds) for entries in the per-rank confirmed-saved key cache before re-verifying against Mooncake Master. Set to `<= 0` to disable. | 300.0 |
 
 ## KV Transfer Config
 
@@ -401,6 +458,26 @@ Positive integers cap writes at that token offset. For example,
 first 100 tokens. Partial-tail attention proofs must also fit within the cap.
 Omit the option or set it to `null` for no cap. Invalid values, including
 booleans, negatives, strings, and floats, are ignored with a warning.
+
+### Stride-based boundary-state offload throttling
+
+Set `boundary_state_offload_stride` in `kv_connector_extra_config`, for example
+to `4096`, to write a hybrid model's recurrent boundary state only when it enters
+a new token bucket. The default `0` keeps the existing checkpoint cadence.
+Positive values must be at least the largest Mamba group block size.
+
+Each request counts from its observed Store hit when a full lookup from token 0
+runs, or at least its local prefix hit when lookup is disabled, bypassed by a
+full GPU hit, or restricted to the suffix past HBM. Full Store lookups allow
+later requests to recover coverage after checkpoint loss. The watermark advances
+when a write is scheduled; it represents accepted work rather than a Store
+write ACK.
+
+Local GPU prefix caching and complete attention-block saves retain their existing
+behavior. Recurrent prefixes shorter than the stride and same-bucket request-end
+states are skipped; partial attention tails follow accepted recurrent checkpoints.
+This trades external checkpoint coverage for lower write traffic. With successful,
+retained checkpoints, the skipped interval adds less than one stride of recompute.
 
 ### KV Role Options
 
@@ -429,7 +506,7 @@ reset waits at most 60 seconds.
 
 - `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
-- `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
+- `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. A positive value enables arrival-time lookup with either value of `lookup_async`. Default: `0` (disabled).
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
 - `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including time queued on worker rank 0. Default: `1.0` seconds.
 - `lookup_server_threads` (int): Number of prefix lookups worker rank 0 runs at once. Default: `4`.
@@ -440,9 +517,13 @@ reset waits at most 60 seconds.
   incompatible with sleep mode and the CuMem allocator.
 - `cache_prefix` (str): Namespace prepended to every store key. Different prefixes isolate cached blocks, even for identical prompts. Set to `"auto"` to derive a deployment fingerprint automatically (see below). Other strings remain literal custom prefixes. Default: `""` (no prefix; existing key format).
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
+- `boundary_state_offload_stride` (int): Token stride for [external recurrent-state checkpoint throttling](#stride-based-boundary-state-offload-throttling). Default: `0` (disabled); positive values must be at least the largest Mamba group block size.
 - `store_tp_size` (int): Common Store TP, divisible by every participating local TP,
   for heterogeneous-TP
   sharing. See [Sharing one Store across Prefill and Decode TP sizes](#sharing-one-store-across-prefill-and-decode-tp-sizes).
+- `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
+  one Store across PP sizes, as a PP size or per-range layer counts. See
+  [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
 - `colocate_pipeline_stages` (bool): With pipeline parallelism, put every stage's object for a chunk on the same Mooncake segment, chosen from the chunk hash and weighted by segment capacity, so the stages are offloaded to the same SSD and evicted together. Applies when `pipeline_parallel_size > 1` and no preferred segment is configured; a full segment falls back to Mooncake's own placement. Default: `true`.
 - `master_metrics_url` (str): Master metrics endpoint that `colocate_pipeline_stages` reads the segment list and capacities from, refreshed every 60 seconds. Default: `http://<master host>:9003/metrics` (the master's `--http_metrics_port`).
 

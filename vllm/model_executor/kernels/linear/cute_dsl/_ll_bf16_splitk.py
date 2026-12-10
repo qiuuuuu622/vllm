@@ -235,9 +235,7 @@ class LLBf16SplitK:
             ]
 
         atom_g2s = cute.make_copy_atom(
-            cute.nvgpu.cpasync.CopyG2SOp(
-                cache_mode=cute.nvgpu.cpasync.LoadCacheMode.GLOBAL
-            ),
+            cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
             mA.element_type,
             num_bits_per_copy=copy_bits,
         )  # cp.async GMEM -> SMEM, bypassing L1
@@ -259,32 +257,55 @@ class LLBf16SplitK:
         )
         tiler_mn = (bM, bN)
         grid_m, grid_n = cute.ceil_div(mC.shape, tiler_mn)
-        self.kernel(
-            mA,
-            mB,
-            mC,
-            scale,
-            sA_layout,
-            sB_layout,
-            tiled_copy_A,
-            tiled_copy_B,
-            tiled_mma,
-            SharedStorage,
-        ).launch(
-            grid=[
-                cute.size(grid_m),
-                cute.size(grid_n),
-                self.split_k,
-            ],
-            block=[self.num_threads, 1, 1],
-            cluster=[
-                1,
-                1,
-                self.split_k,
-            ],  # split-K CTAs form one cluster
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
+        if const_expr(self.split_k > 1):
+            self.kernel(
+                mA,
+                mB,
+                mC,
+                scale,
+                sA_layout,
+                sB_layout,
+                tiled_copy_A,
+                tiled_copy_B,
+                tiled_mma,
+                SharedStorage,
+            ).launch(
+                grid=[
+                    cute.size(grid_m),
+                    cute.size(grid_n),
+                    self.split_k,
+                ],
+                block=[self.num_threads, 1, 1],
+                cluster=[
+                    1,
+                    1,
+                    self.split_k,
+                ],  # split-K CTAs form one cluster
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+        else:
+            self.kernel(
+                mA,
+                mB,
+                mC,
+                scale,
+                sA_layout,
+                sB_layout,
+                tiled_copy_A,
+                tiled_copy_B,
+                tiled_mma,
+                SharedStorage,
+            ).launch(
+                grid=[
+                    cute.size(grid_m),
+                    cute.size(grid_n),
+                    1,
+                ],
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.kernel
     def kernel(
@@ -337,7 +358,7 @@ class LLBf16SplitK:
         gA = cute.make_tensor(gA.iterator.align(16), gA.layout)
         gB = cute.make_tensor(gB.iterator.align(16), gB.layout)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage_ptr = smem.allocate(shared_storage.size_in_bytes(), byte_alignment=16)  # type: ignore[attr-defined]
         storage = shared_storage(storage_ptr)  # type: ignore[call-arg]
         sA = storage.a.get_tensor(sA_layout)
@@ -358,7 +379,8 @@ class LLBf16SplitK:
         )
 
         # Peer CTAs must be running before the epilogue's DSMEM stores.
-        cute.arch.cluster_arrive_relaxed()
+        if const_expr(self.split_k > 1):
+            cute.arch.cluster_arrive_relaxed()
 
         # Round-robin split-K: split z handles tiles z, z+split_k, ...
         K_total = cute.size(mA, mode=[1])
@@ -405,7 +427,8 @@ class LLBf16SplitK:
                 pred=tApA,
             )
             mainloop_pipeline.producer_commit(producer_state)
-            cute.arch.cluster_wait()
+            if const_expr(self.split_k > 1):
+                cute.arch.cluster_wait()
             producer_state.advance()
 
             for k_tile in cutlass.range(
@@ -432,7 +455,8 @@ class LLBf16SplitK:
             mainloop_pipeline.producer_tail(producer_state)
 
         else:
-            cute.arch.cluster_wait()
+            if const_expr(self.split_k > 1):
+                cute.arch.cluster_wait()
             # MMA warps with k-phase interleaving
             cute.arch.setmaxregister_increase(232)  # large MMA fragments
 
@@ -526,65 +550,95 @@ class LLBf16SplitK:
             cute.autovec_copy(tCrC, tCsC_partial)
             cute.arch.sync_threads()
 
-            # Layout: (split-K rank, linear MN element).
-            partials = cute.make_tensor(
-                cute.arch.alloc_smem(
-                    cutlass.Float32, num_elems * self.split_k, alignment=16
-                ),
-                cute.make_layout((self.split_k, num_elems), stride=(num_elems, 1)),
-            )
-            cta_rank = cute.arch.block_idx_in_cluster()
-
-            for ei in cutlass.range_constexpr(elems_per_thread):
-                elem_idx = epilogue_slots[ei, mma_tidx]
-                local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])
-                total = cutlass.Float32(0.0)
-                if cute.elem_less(local_coord, gC.shape):
-                    total = (
-                        smem_red[None, elem_idx]
-                        .load()
-                        .reduce(
-                            cute.ReductionOp.ADD,
-                            init_val=cutlass.Float32(0.0),
-                            reduction_profile=0,
-                        )
+            if const_expr(self.split_k == 1):
+                # Single K-split needs no cluster DSMEM reduction or partials
+                # buffer: reduce MMA warps in SMEM and write global output.
+                if const_expr(self.use_pdl) and mma_tidx == 0:
+                    cute.arch.griddepcontrol_launch_dependents()
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    local_coord = cute.select(
+                        epilogue_slot_coords[elem_idx], mode=[1, 0]
                     )
-                    total = total * scale
-                partials[cta_rank, elem_idx] = total
-
-            cute.arch.sync_threads()
-
-            # Broadcast this CTA's partials to peer DSMEM.
-            for ei in cutlass.range_constexpr(elems_per_thread):
-                elem_idx = epilogue_slots[ei, mma_tidx]
-                my_slot = cute.domain_offset((cta_rank, elem_idx), partials).iterator
-                my_val = partials[cta_rank, elem_idx]
-                for peer in cutlass.range_constexpr(self.split_k):
-                    remote = set_block_rank(my_slot, cutlass.Int32(peer))
-                    st_shared_remote_f32(remote, my_val)
-
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()  # peer DSMEM stores are now visible
-
-            if const_expr(self.use_pdl) and mma_tidx == 0:
-                cute.arch.griddepcontrol_launch_dependents()
-            cute.arch.sync_threads()
-
-            # Reduce split-K partials and write global output.
-            for ei in cutlass.range_constexpr(elems_per_thread):
-                elem_idx = epilogue_slots[ei, mma_tidx]
-                local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])
-                global_coord = cC[local_coord]
-                if cute.elem_less(global_coord, mC.shape):
-                    acc = (
-                        partials[None, elem_idx]
-                        .load()
-                        .reduce(
-                            cute.ReductionOp.ADD,
-                            init_val=cutlass.Float32(0.0),
-                            reduction_profile=0,
+                    global_coord = cC[local_coord]
+                    if cute.elem_less(global_coord, mC.shape):
+                        acc = (
+                            smem_red[None, elem_idx]
+                            .load()
+                            .reduce(
+                                cute.ReductionOp.ADD,
+                                init_val=cutlass.Float32(0.0),
+                                reduction_profile=0,
+                            )
                         )
+                        acc = acc * scale
+                        gC[local_coord] = cutlass.Float32(acc).to(gC.element_type)
+            else:
+                # Layout: (split-K rank, linear MN element).
+                partials = cute.make_tensor(
+                    cute.arch.alloc_smem(
+                        cutlass.Float32, num_elems * self.split_k, alignment=16
+                    ),
+                    cute.make_layout((self.split_k, num_elems), stride=(num_elems, 1)),
+                )
+                cta_rank = cute.arch.block_idx_in_cluster()
+
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    local_coord = cute.select(
+                        epilogue_slot_coords[elem_idx], mode=[1, 0]
                     )
-                    gC[local_coord] = cutlass.Float32(acc).to(gC.element_type)
+                    total = cutlass.Float32(0.0)
+                    if cute.elem_less(local_coord, gC.shape):
+                        total = (
+                            smem_red[None, elem_idx]
+                            .load()
+                            .reduce(
+                                cute.ReductionOp.ADD,
+                                init_val=cutlass.Float32(0.0),
+                                reduction_profile=0,
+                            )
+                        )
+                        total = total * scale
+                    partials[cta_rank, elem_idx] = total
+
+                cute.arch.sync_threads()
+
+                # Broadcast this CTA's partials to peer DSMEM.
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    my_slot = cute.domain_offset(
+                        (cta_rank, elem_idx), partials
+                    ).iterator
+                    my_val = partials[cta_rank, elem_idx]
+                    for peer in cutlass.range_constexpr(self.split_k):
+                        remote = set_block_rank(my_slot, cutlass.Int32(peer))
+                        st_shared_remote_f32(remote, my_val)
+
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()  # peer DSMEM stores are now visible
+
+                if const_expr(self.use_pdl) and mma_tidx == 0:
+                    cute.arch.griddepcontrol_launch_dependents()
+                cute.arch.sync_threads()
+
+                # Reduce split-K partials and write global output.
+                for ei in cutlass.range_constexpr(elems_per_thread):
+                    elem_idx = epilogue_slots[ei, mma_tidx]
+                    local_coord = cute.select(
+                        epilogue_slot_coords[elem_idx], mode=[1, 0]
+                    )
+                    global_coord = cC[local_coord]
+                    if cute.elem_less(global_coord, mC.shape):
+                        acc = (
+                            partials[None, elem_idx]
+                            .load()
+                            .reduce(
+                                cute.ReductionOp.ADD,
+                                init_val=cutlass.Float32(0.0),
+                                reduction_profile=0,
+                            )
+                        )
+                        gC[local_coord] = cutlass.Float32(acc).to(gC.element_type)
 
         cute.arch.sync_threads()

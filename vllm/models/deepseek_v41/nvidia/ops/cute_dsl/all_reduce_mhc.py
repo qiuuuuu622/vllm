@@ -412,7 +412,7 @@ class _QuadFinalizePublishDeviceKernel:
         cta_in_token = block % self.ctas_per_token
         fragment = cta_in_token * self.threads + tidx
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         staged_indices = smem.allocate_array(Int32, self.top_k)
         staged_weights = smem.allocate_array(Float32, self.top_k)
         metadata_index = Int32(tidx)
@@ -1061,7 +1061,7 @@ class _LamportMHCDeviceKernel:
                         reduction_profile=0,
                     )
 
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             warp_sums = smem.allocate_array(Float32, self.warps)
             cluster_sums = smem.allocate_array(Float32, self.cluster_size)
             cta_sum = group_leader_block_sum(
@@ -1216,7 +1216,6 @@ class AllReduceMHC:
         self.capacity = capacity = max_num_tokens
         self.top_k = top_k
         self.quantize_layer_input = quantize_layer_input
-        self.residual_only = residual_only
         tp = dist.get_world_size(group)
         rank = dist.get_rank(group)
         device = torch.device(device)
@@ -1287,7 +1286,7 @@ class AllReduceMHC:
             self.bt_min_finalize_rows = (
                 BT_MIN_FINALIZE_ROWS if bt_enabled else capacity + 1
             )
-            self._owner_capacity = owner_capacity = math.ceil(capacity / tp)
+            owner_capacity = math.ceil(capacity / tp)
             if bt_enabled:
                 self._compile_bt(hidden, top_k, tp, rank, capacity, owner_capacity)
             # Stand-ins for the MXFP8 outputs of the unquantized variants,

@@ -131,11 +131,21 @@ class InputBatch:
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
+    # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
+    # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+
     # Row of this batch's first request in the step's batch. Nonzero only for
     # a DBO microbatch after the first.
     req_offset: int = 0
+    # Tokens of a DBO microbatch's first request that earlier microbatches ran.
+    first_req_tokens_before: int = 0
     # Tokens of a DBO microbatch's last request that later microbatches run.
     last_req_tokens_after: int = 0
+
+    # True for synthetic batches created by `make_dummy` (DP idle ranks,
+    # profiling, CUDA graph capture).
+    is_dummy: bool = False
 
     @classmethod
     def make_dummy(
@@ -145,9 +155,17 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        uniform_token_count: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
+        num_reqs_after_padding = num_reqs
+        num_tokens_after_padding = num_tokens
+        if uniform_token_count is not None:
+            # Keep the uniform rows; any remaining graph capacity is padding.
+            num_reqs = min(num_reqs, num_tokens // uniform_token_count)
+            assert num_reqs > 0
+            num_tokens = num_reqs * uniform_token_count
 
         req_ids = [f"req_{i}_{random_uuid()}" for i in range(num_reqs)]
         idx_mapping_np = np.arange(num_reqs, dtype=np.intp)
@@ -155,10 +173,9 @@ class InputBatch:
         expanded_idx_mapping = idx_mapping
         expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
 
-        # Distribute the remainder evenly so that no dummy request exceeds
-        # ceil(num_tokens / num_reqs) <= max_model_len tokens. Varlen graphs
-        # accept any split with non-empty slots, so this shape works for them
-        # too; attention metadata is built from the promised max_query_len.
+        # Active rows follow the uniform query length when specified. Otherwise,
+        # spread the tokens evenly across requests. Unused graph slots have
+        # zero query length.
         base_tokens = num_tokens // num_reqs
         num_extra = num_tokens % num_reqs
         assert max_query_len is None or base_tokens + (num_extra > 0) <= max_query_len
@@ -172,42 +189,48 @@ class InputBatch:
         input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = base_tokens + 1
         # Pad for full CUDA graph mode.
         input_buffers.seq_lens[num_reqs:] = 0
-        seq_lens = input_buffers.seq_lens[:num_reqs]
+        seq_lens = input_buffers.seq_lens[:num_reqs_after_padding]
 
-        query_start_loc_np = np.empty(num_reqs + 1, dtype=np.int32)
+        query_start_loc_np = np.full(
+            num_reqs_after_padding + 1, num_tokens, dtype=np.int32
+        )
         query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
+        np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1 : num_reqs + 1])
         input_buffers.query_start_loc[:1] = 0
         torch.cumsum(
-            seq_lens, dim=0, out=input_buffers.query_start_loc[1 : num_reqs + 1]
+            seq_lens[:num_reqs],
+            dim=0,
+            out=input_buffers.query_start_loc[1 : num_reqs + 1],
         )
         # Pad for full CUDA graph mode.
         input_buffers.query_start_loc[num_reqs + 1 :] = num_tokens
-        query_start_loc = input_buffers.query_start_loc[: num_reqs + 1]
+        query_start_loc = input_buffers.query_start_loc[: num_reqs_after_padding + 1]
 
-        input_ids = input_buffers.input_ids[:num_tokens].zero_()
-        positions = input_buffers.positions[:num_tokens].zero_()
+        input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
+        positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 
-        input_buffers.is_padding[:num_tokens].fill_(is_padding)
-        is_padding = input_buffers.is_padding[:num_tokens]
+        input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
+        is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
-        logits_indices = query_start_loc[1:] - 1
+        logits_indices = query_start_loc[1 : num_reqs + 1] - 1
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
         # Copy so set_dummy_context can add context in place without touching
         # num_scheduled_tokens.
-        seq_lens_cpu_upper_bound = torch.from_numpy(num_scheduled_tokens.copy())
+        seq_lens_cpu_upper_bound = torch.from_numpy(
+            np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
+        )
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
-            num_reqs_after_padding=num_reqs,
+            num_reqs_after_padding=num_reqs_after_padding,
             idx_mapping=idx_mapping,
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
             num_scheduled_tokens=num_scheduled_tokens,
             num_tokens=num_tokens,
-            num_tokens_after_padding=num_tokens,
+            num_tokens_after_padding=num_tokens_after_padding,
             num_draft_tokens=0,
             num_draft_tokens_per_req=None,
             query_start_loc=query_start_loc,
@@ -231,6 +254,7 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            is_dummy=True,
         )
 
 
@@ -238,7 +262,7 @@ def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
     context_len: int,
-    num_kv_blocks: int | Sequence[int],
+    num_kv_blocks_per_group: Sequence[int],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
 ) -> None:
@@ -257,29 +281,27 @@ def set_dummy_context(
 
     # Decode-like shape: each request continues after context_len
     # already-computed tokens.
-    input_batch.seq_lens += context_len
-    input_batch.seq_lens_cpu_upper_bound += context_len
+    input_batch.seq_lens[:num_reqs] += context_len
+    input_batch.seq_lens_cpu_upper_bound[:num_reqs] += context_len
     input_batch.num_computed_tokens_np.fill(context_len)
     input_batch.num_computed_prefill_tokens_np.fill(context_len)
     local_pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
-        input_batch.query_start_loc_np[:-1], input_batch.num_scheduled_tokens
+        input_batch.query_start_loc_np[:num_reqs], input_batch.num_scheduled_tokens
     )
-    input_batch.positions.copy_(torch.from_numpy(local_pos + context_len))
+    input_batch.positions[: input_batch.num_tokens].copy_(
+        torch.from_numpy(local_pos + context_len)
+    )
 
     seq_len = context_len + query_len
     groups = list(zip(input_block_tables, block_tables.block_sizes))
-    if isinstance(num_kv_blocks, int):
-        per_group_num_blocks = [num_kv_blocks] * len(groups)
-    else:
-        assert len(num_kv_blocks) == len(groups)
-        per_group_num_blocks = list(num_kv_blocks)
+    assert len(num_kv_blocks_per_group) == len(groups)
     # Cache groups overlay one another's bytes block by block, so each group
     # takes its own block ids (after the null block): with shared ids a group
     # would read what another wrote in its format. Within a group, spans are
     # disjoint until its ids run out, then they wrap and share blocks:
     # profiling only needs the reads to be realistic, not distinct.
     for group, ((block_table, block_size), group_cap) in enumerate(
-        zip(groups, per_group_num_blocks, strict=True)
+        zip(groups, num_kv_blocks_per_group, strict=True)
     ):
         group_blocks = (group_cap - 1) // len(groups)
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])

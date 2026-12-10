@@ -92,6 +92,23 @@ mknod /dev/nvidia-caps-imex-channels/channel0 c "$major" 0
 
 Check the transport with `UCX_PROTO_INFO=y`: KV reads should show `cuda_ipc`, not `tcp`. Transfers across hosts use RDMA and need no channel: pass `--enable-extensible-kv-cache` to keep the feature on.
 
+#### Intel XPU
+
+The XPU Docker image builds UCX with Level Zero support, so NIXL can move KV cache directly between XPU device memory:
+
+- **Intra-node:** Level Zero IPC (`ze_ipc`), GPU-to-GPU.
+- **Inter-node:** GPUDirect RDMA over InfiniBand/RoCE (e.g. `UCX_TLS=ib,rc,ze_copy`). Without an RDMA NIC, UCX falls back to host staging over TCP.
+
+`ze_ipc` currently requires:
+
+- **Same `ZE_AFFINITY_MASK` for P and D; pick cards with `--device-ids`** (e.g. both `ZE_AFFINITY_MASK=0,1`, P `--device-ids 0`, D `--device-ids 1`). With per-instance masks, D cannot see P's GPU and the copy fails with `0x70000003` (`GET_ZCOPY failed`).
+- **`--cap-add SYS_PTRACE`** (or `--privileged`) in containers. Otherwise: `pidfd_getfd ... Operation not permitted`.
+- **Separate containers on one node:** also `--pid=host` and all participating GPUs mounted. Otherwise: `pidfd_open(<pid>) failed: No such process`.
+
+See [run_xpu_disagg_accuracy_test.sh](../../tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh) for a full example.
+
+If these can't be met, set `UCX_TLS=^ze_ipc`: intra-node transfers are then staged through host memory (`ze_copy` + `cma`), which is slower.
+
 ## Basic Usage (on the same host)
 
 ### Producer (Prefiller) Configuration
@@ -154,6 +171,7 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: "localhost"
     - Set when prefiller and decoder are on different machines
     - Connection info is passed via KVTransferParams from prefiller to decoder for handshake
+    - After a [process checkpoint](../serving/online_serving/README.md#process-checkpoint-apis) restore, an interface address the restored pod lacks becomes its address on the same interface. Process checkpoints need `--checkpoint-prepare-on-startup` and pull mode, and a checkpoint taken after a restore cannot be restored.
 
 - `kv_lease_duration` (via `kv_connector_extra_config`): Lease duration (in seconds) for the prefiller's KV cache blocks. (Optional)
     - Default: 30
@@ -165,10 +183,12 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
-- `enable_chunked_push` (via `kv_connector_extra_config`, `NixlPushConnector` prefiller only): Write each prefill step's completed KV blocks to the decoder while the request is still running, instead of after its prefill finishes. (Optional)
+- `mamba_checkpoint_backoff` (via `kv_connector_extra_config`): For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (Optional)
     - Default: `false`
-    - Supported on device KV buffers with PP=1, PCP=1, DCP=1, matching P/D TP, and full-attention transfer groups alongside Mamba, sliding-window, or circular-buffer state groups. Other configurations fall back to whole-request push with a warning. See [Chunked prefill push](../design/nixl_kv_push_connector.md#chunked-prefill-push).
-    - Example: `--kv-transfer-config '{"kv_connector": "NixlPushConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"enable_chunked_push": true}}'`
+    - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
+    - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
+    - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)
 
@@ -454,19 +474,6 @@ Support use case: Prefill with `LBHNC` and decode with `LBNHC` with experimental
 ```bash
 --kv-transfer-config '{..., "enable_permute_local_kv":"True"}'
 ```
-
-## Early Receive Reporting
-
-A decoder normally starts a NIXL pull when its workers reach the step that scheduled it, and learns that the pull finished from the output of a later step. With async scheduling both wait for the steps in flight. Set `enable_early_recv` (disabled by default) on the decoder to start pulls as soon as their step is scheduled and to report completed pulls before that output, so the request can be scheduled sooner:
-
-```bash
---kv-transfer-config '{..., "enable_early_recv": true}'
-```
-
-- **Supported**: the `uni` executor or single-node `mp`, sync or async scheduling, and TP, with NixlConnector (pull) or MooncakeStoreConnector, used directly or inside MultiConnector. NIXL pull requires PP to be 1 regardless of the KV role; MooncakeStoreConnector also works with PP > 1.
-- **Unchanged**: a request still waits for every rank and for free KV blocks, and transfer failures and invalid blocks follow `kv_load_failure_policy`; a load with an error on any rank completes through step outputs, after the error. Unexpected polling errors stop the engine, even while it is paused.
-- **Overhead**: with `mp`, workers poll every 0.2 ms between RPCs while pulls are pending, and a worker thread that starts pulls early polls them every 1 ms. An RPC that arrives during a poll waits for it to finish.
-- **NIXL scope**: pulls start early with NixlConnector (pull) alone or as the only loading child of a MultiConnector; the step's lease heartbeats are sent with them. Early reporting is limited to direct receives with matching block sizes and physical block layouts, without layout conversion or padding zeroing. Receives requiring any of those operations or host-buffer staging use regular step outputs even when `enable_early_recv` is true. Transfer metrics are still reported with regular step outputs.
 
 ## Metrics Reference
 

@@ -393,6 +393,7 @@ def fused_inv_rope_fp8_quant(
     quant_group_size: int = 128,
     tma_aligned_scales: bool = False,
     quantize: bool = True,
+    group_major: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused inverse RoPE + block-scaled FP8 quantization.
 
@@ -408,6 +409,10 @@ def fused_inv_rope_fp8_quant(
         tma_aligned_scales: Output INT32 packed UE8M0 for SM100 (True)
                             or FP32 for SM90 (False).
         quantize: Quantize the rotated output to FP8 and return its scales.
+        group_major: Back the returned `[T, G, D]` view with a contiguous
+            `[G, T, D]` buffer (required by `fp8_einsum`/`torch.bmm`). Set
+            False with `quantize=False` to write a contiguous `[T, G, D]`
+            buffer directly.
 
     Returns:
         Rotated output in [T, G, D] and its FP8 scales. The scale tensor is
@@ -460,6 +465,7 @@ def fused_inv_rope_fp8_quant(
         d,
         scale_inner,
         quantize,
+        group_major,
     )
     output = out_buf.transpose(0, 1)
     scales = scale_buf.transpose(0, 1) if quantize else scale_buf
@@ -483,13 +489,21 @@ def _fused_inv_rope_fp8_quant_kernel_impl(
     d: int,
     scale_inner: int,
     quantize: bool,
+    group_major: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
-    out_buf = torch.empty(
-        (n_groups, num_tokens, d),
-        dtype=torch.float8_e4m3fn if quantize else o.dtype,
-        device=o.device,
-    )
+    if not quantize and not group_major:
+        out_buf = torch.empty(
+            (num_tokens, n_groups, d),
+            dtype=o.dtype,
+            device=o.device,
+        ).transpose(0, 1)
+    else:
+        out_buf = torch.empty(
+            (n_groups, num_tokens, d),
+            dtype=torch.float8_e4m3fn if quantize else o.dtype,
+            device=o.device,
+        )
     if quantize:
         scale_buf = torch.empty(
             n_groups * scale_inner * tma_aligned_T,
@@ -548,13 +562,21 @@ def _fused_inv_rope_fp8_quant_kernel_fake(
     d: int,
     scale_inner: int,
     quantize: bool,
+    group_major: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
-    out_buf = torch.empty(
-        (n_groups, num_tokens, d),
-        dtype=torch.float8_e4m3fn if quantize else o.dtype,
-        device=o.device,
-    )
+    if not quantize and not group_major:
+        out_buf = torch.empty(
+            (num_tokens, n_groups, d),
+            dtype=o.dtype,
+            device=o.device,
+        ).transpose(0, 1)
+    else:
+        out_buf = torch.empty(
+            (n_groups, num_tokens, d),
+            dtype=torch.float8_e4m3fn if quantize else o.dtype,
+            device=o.device,
+        )
     if not quantize:
         return out_buf, torch.empty(0, dtype=scale_dtype, device=o.device)
     scale_buf = torch.empty(

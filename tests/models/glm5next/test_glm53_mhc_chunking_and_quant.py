@@ -12,7 +12,6 @@ from unittest import mock
 import pytest
 import torch
 
-import vllm.envs as envs
 import vllm.model_executor.kernels.mhc.tilelang as tilelang_mhc
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
@@ -172,30 +171,10 @@ def _make_mhc_inputs(
     }
 
 
-def test_resolve_mhc_l2_chunk_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 0)
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(2500) is None
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(1792, default_chunk=1792) is None
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(2500, default_chunk=1792) == 1792
-
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 1024)
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(1024) is None
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(2500) == 1024
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(2500, default_chunk=1792) == 1024
-
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 4096)
-    assert tilelang_mhc._resolve_mhc_l2_chunk_tokens(2500, default_chunk=1792) is None
-
-
-def test_mhc_pre_tilelang_l2_chunking_matches_single_pass(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_mhc_pre_tilelang_runs_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     events = _install_fake_tilelang_kernels(monkeypatch)
     inp = _make_mhc_inputs(num_tokens=2500)
-
-    # Default (0): single-pass execution without slicing.
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 0)
-    expected = tilelang_mhc.mhc_pre_tilelang(
+    tilelang_mhc.mhc_pre_tilelang(
         inp["residual"],
         inp["fn"],
         inp["hc_scale"],
@@ -209,53 +188,6 @@ def test_mhc_pre_tilelang_l2_chunking_matches_single_pass(
         norm_eps=1e-6,
     )
     assert events == [("gemm", 2500, True), ("big_fuse", 2500, True)]
-
-    # Opt-in chunking (1024): exact [0:1024], [1024:2048], [2048:2500] slices.
-    events.clear()
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 1024)
-    chunked = tilelang_mhc.mhc_pre_tilelang(
-        inp["residual"],
-        inp["fn"],
-        inp["hc_scale"],
-        inp["hc_base"],
-        1e-6,
-        1e-6,
-        1e-6,
-        2.0,
-        20,
-        norm_weight=inp["norm_weight"],
-        norm_eps=1e-6,
-    )
-    assert events == [
-        ("gemm", 1024, True),
-        ("big_fuse", 1024, True),
-        ("gemm", 1024, True),
-        ("big_fuse", 1024, True),
-        ("gemm", 452, True),
-        ("big_fuse", 452, True),
-    ]
-    for got, want in zip(chunked, expected, strict=True):
-        assert torch.equal(got, want)
-
-    # Override >= num_tokens: single-pass execution.
-    events.clear()
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 4096)
-    single_override = tilelang_mhc.mhc_pre_tilelang(
-        inp["residual"],
-        inp["fn"],
-        inp["hc_scale"],
-        inp["hc_base"],
-        1e-6,
-        1e-6,
-        1e-6,
-        2.0,
-        20,
-        norm_weight=inp["norm_weight"],
-        norm_eps=1e-6,
-    )
-    assert events == [("gemm", 2500, True), ("big_fuse", 2500, True)]
-    for got, want in zip(single_override, expected, strict=True):
-        assert torch.equal(got, want)
 
 
 @pytest.mark.parametrize("reuse_residual", [False, True])
@@ -266,8 +198,7 @@ def test_mhc_fused_post_pre_tilelang_l2_chunking_and_reuse_residual(
     events = _install_fake_tilelang_kernels(monkeypatch)
     inp = _make_mhc_inputs(num_tokens=2500)
 
-    # Default (0) delegates to `_l2_token_chunk`; large default chunk -> single pass.
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 0)
+    # A chunk covering every token runs one pass.
     monkeypatch.setattr(tilelang_mhc, "_l2_token_chunk", lambda dev, row_bytes: 4096)
     expected = tilelang_mhc.mhc_fused_post_pre_tilelang(
         inp["x"],
@@ -291,15 +222,10 @@ def test_mhc_fused_post_pre_tilelang_l2_chunking_and_reuse_residual(
         ("big_fuse", 2500, True),
     ]
 
-    # Explicit VLLM_MHC_TILELANG_L2_CHUNK_TOKENS=1024 overrides `_l2_token_chunk`
-    # and runs post -> gemm -> big_fuse per [0:1024], [1024:2048], [2048:2500] chunk.
+    # A 1024-token chunk runs post -> gemm -> big_fuse per [0:1024], [1024:2048],
+    # [2048:2500].
     events.clear()
-    monkeypatch.setattr(envs, "VLLM_MHC_TILELANG_L2_CHUNK_TOKENS", 1024)
-
-    def _fail_l2_heuristic(*args: Any) -> int:
-        raise AssertionError("_l2_token_chunk should be bypassed when env override > 0")
-
-    monkeypatch.setattr(tilelang_mhc, "_l2_token_chunk", _fail_l2_heuristic)
+    monkeypatch.setattr(tilelang_mhc, "_l2_token_chunk", lambda dev, row_bytes: 1024)
 
     residual_arg = inp["residual"].clone()
     residual_orig = inp["residual"].clone()
@@ -432,10 +358,6 @@ def test_indexer_wq_b_forwards_online_quant_targets_when_quant_config_none(
     monkeypatch.setattr(
         "vllm.models.glm5next.common.attention.init_indexer_wk_weights_proj",
         lambda *a, **k: None,
-    )
-    monkeypatch.setattr(
-        "vllm.models.glm5next.common.attention.dsa_indexer_uses_fp4",
-        lambda _: False,
     )
     monkeypatch.setattr(
         "vllm.models.glm5next.common.attention.Glm5NextIndexerCache",

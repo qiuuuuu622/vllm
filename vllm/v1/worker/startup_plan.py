@@ -16,6 +16,9 @@ if and only if the fingerprint matches and the device has at least as much
 free memory as when the plan was recorded. On any mismatch the worker
 falls back to full profiling, so a stale plan costs nothing and is never
 trusted.
+
+Ranks in lockstep apply their plans together or not at all, and the key covers
+the sizing settings the compile factors leave out; see `startup_plan_safety`.
 """
 
 import hashlib
@@ -30,6 +33,12 @@ from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.artifact_cache import atomic_write_json, read_json
+from vllm.v1.worker.startup_plan_safety import (
+    agree_on_plan,
+    lacks_free_memory,
+    memory_sizing_factors,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -40,7 +49,11 @@ PLAN_SCHEMA_VERSION = 2
 
 
 def _pp_transport_in_use(worker: "Worker") -> str:
-    return "nccl" if worker._pp_transport is None else "copy_engine"
+    from vllm.distributed.pp_transport.copy_engine import CopyEngineTransport
+
+    if isinstance(worker._pp_transport, CopyEngineTransport):
+        return "copy_engine"
+    return "nccl"
 
 
 def compute_plan_fingerprint(
@@ -57,6 +70,8 @@ def compute_plan_fingerprint(
     Rank is included because per-rank memory use differs under TP/PP.
     Driver-only changes are not part of the key; the free-memory gate at
     apply time bounds the residual risk.
+    `memory_sizing_factors` adds the settings that size the value without
+    changing compiled graphs, and the data-parallel rank.
     """
     # Imported here (as VllmConfig.compile_factors does) to avoid a cycle with
     # the top-level vllm package.
@@ -77,9 +92,32 @@ def compute_plan_fingerprint(
         # The PP transport in use changes the memory reserved beside the KV
         # cache, and "auto" may pick either.
         "pp_transport": pp_transport,
+        "sizing": memory_sizing_factors(vllm_config),
     }
     digest = hashlib.sha256(json.dumps(factors, sort_keys=True).encode()).hexdigest()
     return digest[:16]
+
+
+def _boot_fingerprint(worker: "Worker") -> str:
+    """This boot's plan fingerprint, computed once at its first use.
+
+    The apply step runs before memory profiling and the save step after
+    warmup, and the config can change in between: B300 Kimi-K3.1 boots see
+    `hf_config.model_type` go from "kimi_k3" to "kimi_k31", because both model
+    types register the same config class and registration sets the class
+    attribute. A plan saved under the later key is never found by the next
+    boot's apply step, so both steps use the key the apply step computes.
+    """
+    fingerprint = getattr(worker, "_startup_plan_fingerprint", None)
+    if fingerprint is None:
+        fingerprint = compute_plan_fingerprint(
+            worker.vllm_config,
+            worker.rank,
+            worker.parallel_config.world_size,
+            _pp_transport_in_use(worker),
+        )
+        worker._startup_plan_fingerprint = fingerprint
+    return fingerprint
 
 
 def _plan_path(fingerprint: str) -> str:
@@ -94,17 +132,10 @@ def _plan_path(fingerprint: str) -> str:
 
 def _load_plan(fingerprint: str) -> dict | None:
     """Load a plan for this fingerprint; None if absent or unreadable."""
-    path = _plan_path(fingerprint)
-    try:
-        with open(path) as f:
-            plan = json.load(f)
-    except FileNotFoundError:
-        return None
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning("Ignoring unreadable startup plan %s: %s", path, e)
-        return None
+    plan = read_json(_plan_path(fingerprint), warn_on_error=True)
     if (
-        plan.get("schema") != PLAN_SCHEMA_VERSION
+        not isinstance(plan, dict)
+        or plan.get("schema") != PLAN_SCHEMA_VERSION
         or plan.get("fingerprint") != fingerprint
     ):
         return None
@@ -120,6 +151,7 @@ def _applicable_kv_cache_memory_bytes(
     free memory now as when the plan was measured (co-tenants, leaked
     allocations, or MIG changes all reduce it). Outside that envelope,
     return None and let the caller re-profile.
+    A shortfall within allocator noise still counts as enough.
     """
     kv_bytes = plan.get("kv_cache_memory_bytes")
     baseline = plan.get("free_memory_baseline")
@@ -127,8 +159,8 @@ def _applicable_kv_cache_memory_bytes(
         return None
     if kv_bytes <= 0:
         return None
-    if current_free_memory < baseline:
-        logger.info(
+    if lacks_free_memory(current_free_memory, baseline):
+        logger.debug(
             "Startup plan not applied: current free memory (%.2f GiB) is "
             "below the recorded baseline (%.2f GiB); falling back to full "
             "memory profiling.",
@@ -148,17 +180,15 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
         or worker.cache_config.kv_cache_memory_bytes is not None
     ):
         return
-    fingerprint = compute_plan_fingerprint(
-        worker.vllm_config,
-        worker.rank,
-        worker.parallel_config.world_size,
-        _pp_transport_in_use(worker),
-    )
+    fingerprint = _boot_fingerprint(worker)
     plan = _load_plan(fingerprint)
     if plan is None:
+        # The other ranks wait for this rank's vote.
+        agree_on_plan(None, None, worker.init_snapshot.free_memory)
         return
     current_free_memory = worker.init_snapshot.free_memory
     kv_bytes = _applicable_kv_cache_memory_bytes(plan, current_free_memory)
+    kv_bytes = agree_on_plan(plan, kv_bytes, current_free_memory)
     if kv_bytes is None:
         return
     logger.info(
@@ -177,29 +207,18 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
 
 def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
     """Atomically persist this boot's profiling result for future boots.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`; failures are logged,
-    never raised."""
+    Active when `VLLM_ENABLE_STARTUP_PLAN=1`; I/O failures log a warning."""
     if not envs.VLLM_ENABLE_STARTUP_PLAN:
         return
-    fingerprint = compute_plan_fingerprint(
-        worker.vllm_config,
-        worker.rank,
-        worker.parallel_config.world_size,
-        _pp_transport_in_use(worker),
-    )
+    fingerprint = _boot_fingerprint(worker)
     path = _plan_path(fingerprint)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        payload = {
-            "schema": PLAN_SCHEMA_VERSION,
-            "fingerprint": fingerprint,
-            "kv_cache_memory_bytes": int(kv_cache_memory_bytes),
-            "free_memory_baseline": int(worker.init_snapshot.free_memory),
-        }
-        tmp = f"{path}.tmp.{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(payload, f)
-        os.replace(tmp, path)
+    payload = {
+        "schema": PLAN_SCHEMA_VERSION,
+        "fingerprint": fingerprint,
+        "kv_cache_memory_bytes": int(kv_cache_memory_bytes),
+        "free_memory_baseline": int(worker.init_snapshot.free_memory),
+    }
+    if atomic_write_json(path, payload):
         logger.info("Saved startup plan to %s", path)
-    except OSError as e:
-        logger.warning("Failed to save startup plan to %s: %s", path, e)
+    else:
+        logger.warning("Failed to save startup plan to %s", path)

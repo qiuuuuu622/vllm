@@ -149,11 +149,16 @@ def _make_engine_args(args: argparse.Namespace, cases: list[BenchCase]):
 
 
 def _setup_tp_collectives(worker, cases: list[BenchCase]) -> None:
-    """Prepare the FlashInfer PCIe IPC TP collectives for the CUDA graph sizes a
-    server captures up to the largest case, as its kernel warmup does; without
-    them every TP collective of the bench falls back to NCCL."""
+    """Calibrate the PCIe DMA ring and prepare the FlashInfer PCIe IPC TP
+    collectives for the CUDA graph sizes a server captures up to the largest
+    case, as its kernel warmup does; without them every TP collective of the
+    bench falls back to NCCL."""
     import vllm.envs as envs
+    from vllm.distributed.device_communicators.pcie_dma_ring import (
+        warmup_pcie_dma_ring,
+    )
 
+    warmup_pcie_dma_ring(worker)
     if not envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
         return
     from vllm.distributed.device_communicators import flashinfer_pcie_ipc_all_reduce

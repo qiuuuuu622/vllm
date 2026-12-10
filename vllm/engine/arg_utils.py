@@ -37,6 +37,7 @@ from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
+    CommConfig,
     CompilationConfig,
     ConfigType,
     DeviceConfig,
@@ -546,9 +547,6 @@ class EngineArgs:
     enable_batch_sharded_sampling: bool | None = (
         ParallelConfig.enable_batch_sharded_sampling
     )
-    enable_vocab_sharded_sampling: bool | None = (
-        ParallelConfig.enable_vocab_sharded_sampling
-    )
     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
     moe_backend: MoEBackend = KernelConfig.moe_backend
     linear_backend: LinearBackend = KernelConfig.linear_backend
@@ -672,6 +670,9 @@ class EngineArgs:
     mm_encoder_fp8_scale_save_margin: float = (
         MultiModalConfig.mm_encoder_fp8_scale_save_margin
     )
+    mm_encoder_fp8_scale_save_every_wrap: bool = (
+        MultiModalConfig.mm_encoder_fp8_scale_save_every_wrap
+    )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
@@ -685,6 +686,7 @@ class EngineArgs:
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
+    max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
     lora_split_k_reduction: Literal["atomic", "kernel"] = LoRAConfig.split_k_reduction
@@ -709,6 +711,10 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    prefill_target_tpot_ms: float | None = SchedulerConfig.prefill_target_tpot_ms
+    enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
+    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
+    prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -768,7 +774,6 @@ class EngineArgs:
     residual_sjf_aged_budget_fraction: float = (
         SchedulerConfig.residual_sjf_aged_budget_fraction
     )
-    ttft_slo_s: float = SchedulerConfig.ttft_slo_s
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
 
     pooler_config: PoolerConfig | None = ModelConfig.pooler_config
@@ -777,6 +782,7 @@ class EngineArgs:
     engram_config: EngramConfig | None = VllmConfig.engram_config
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
+    comm_config: CommConfig = get_field(VllmConfig, "comm_config")
     enable_flashinfer_autotune: bool = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
@@ -910,6 +916,8 @@ class EngineArgs:
             self.mamba_config = MambaConfig(**self.mamba_config)
         if isinstance(self.kernel_config, dict):
             self.kernel_config = KernelConfig(**self.kernel_config)
+        if isinstance(self.comm_config, dict):
+            self.comm_config = CommConfig(**self.comm_config)
         if isinstance(self.ec_manager_config, dict):
             self.ec_manager_config = EncoderCacheManagerConfig(**self.ec_manager_config)
         if isinstance(self.eplb_config, dict):
@@ -1338,10 +1346,6 @@ class EngineArgs:
             **parallel_kwargs["enable_batch_sharded_sampling"],
         )
         parallel_group.add_argument(
-            "--enable-vocab-sharded-sampling",
-            **parallel_kwargs["enable_vocab_sharded_sampling"],
-        )
-        parallel_group.add_argument(
             "--enable-ep-weight-filter",
             **parallel_kwargs["enable_ep_weight_filter"],
         )
@@ -1592,6 +1596,10 @@ class EngineArgs:
             **multimodal_kwargs["mm_encoder_fp8_scale_save_margin"],
         )
         multimodal_group.add_argument(
+            "--mm-encoder-fp8-scale-save-every-wrap",
+            **multimodal_kwargs["mm_encoder_fp8_scale_save_every_wrap"],
+        )
+        multimodal_group.add_argument(
             "--interleave-mm-strings", **multimodal_kwargs["interleave_mm_strings"]
         )
         multimodal_group.add_argument(
@@ -1657,6 +1665,9 @@ class EngineArgs:
         )
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
+        lora_group.add_argument(
+            "--max-expert-lora-rank", **lora_kwargs["max_expert_lora_rank"]
+        )
         lora_group.add_argument(
             "--lora-split-k-reduction", **lora_kwargs["split_k_reduction"]
         )
@@ -1847,10 +1858,6 @@ class EngineArgs:
             **scheduler_kwargs["residual_sjf_aged_budget_fraction"],
         )
         scheduler_group.add_argument(
-            "--ttft-slo-s",
-            **scheduler_kwargs["ttft_slo_s"],
-        )
-        scheduler_group.add_argument(
             "--enable-chunked-prefill",
             **{
                 **scheduler_kwargs["enable_chunked_prefill"],
@@ -1874,6 +1881,22 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-target-tpot-ms",
+            **scheduler_kwargs["prefill_target_tpot_ms"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-hold",
+            **scheduler_kwargs["enable_prefill_hold"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-ttft-weight",
+            **scheduler_kwargs["prefill_hold_ttft_weight"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-max-wait",
+            **scheduler_kwargs["prefill_hold_max_wait"],
         )
         scheduler_group.add_argument(
             "--cache-aware-admission-window",
@@ -1980,6 +2003,7 @@ class EngineArgs:
         vllm_group.add_argument("--engram-config", **vllm_kwargs["engram_config"])
         vllm_group.add_argument("--reasoning-config", **vllm_kwargs["reasoning_config"])
         vllm_group.add_argument("--kernel-config", **vllm_kwargs["kernel_config"])
+        vllm_group.add_argument("--comm-config", **vllm_kwargs["comm_config"])
         vllm_group.add_argument(
             "--additional-config", **vllm_kwargs["additional_config"]
         )
@@ -2126,6 +2150,9 @@ class EngineArgs:
             mm_encoder_fp8_scale_path=self.mm_encoder_fp8_scale_path,
             mm_encoder_fp8_scale_save_path=self.mm_encoder_fp8_scale_save_path,
             mm_encoder_fp8_scale_save_margin=self.mm_encoder_fp8_scale_save_margin,
+            mm_encoder_fp8_scale_save_every_wrap=(
+                self.mm_encoder_fp8_scale_save_every_wrap
+            ),
             pooler_config=self.pooler_config,
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
@@ -2675,7 +2702,6 @@ class EngineArgs:
             enable_hc_sp=self.enable_hc_sp,
             enable_expert_parallel=self.enable_expert_parallel,
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
-            enable_vocab_sharded_sampling=self.enable_vocab_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
             enable_elastic_ep=self.enable_elastic_ep,
@@ -2772,7 +2798,6 @@ class EngineArgs:
             residual_sjf_max_wait_ms=self.residual_sjf_max_wait_ms,
             residual_sjf_preempt_prefills=self.residual_sjf_preempt_prefills,
             residual_sjf_aged_budget_fraction=self.residual_sjf_aged_budget_fraction,
-            ttft_slo_s=self.ttft_slo_s,
             scheduler_cls=self.scheduler_cls,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive=(
@@ -2782,6 +2807,10 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            prefill_target_tpot_ms=self.prefill_target_tpot_ms,
+            enable_prefill_hold=self.enable_prefill_hold,
+            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
+            prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
@@ -2799,6 +2828,7 @@ class EngineArgs:
         lora_config = (
             LoRAConfig(
                 max_lora_rank=self.max_lora_rank,
+                max_expert_lora_rank=self.max_expert_lora_rank,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,
@@ -3009,6 +3039,7 @@ class EngineArgs:
             engram_config=self.engram_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
+            comm_config=self.comm_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
             watermark_config=watermark_config,

@@ -45,21 +45,14 @@ Mirrors the named-tag convention used by the NIXL connector (see
 `vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py`).
 """
 
-import json
-import struct
-from collections.abc import Sequence
-
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
-    BlobBlockHashes,
     MooncakeLookupResult,
     TailKeyBoundary,
 )
-from vllm.v1.core.kv_cache_utils import BlockHash
 
 # Request message-type tags. Frame 0 of every request.
 LOOKUP_MSG: bytes = b"lookup"
 RESET_MSG: bytes = b"reset"
-PROBE_DIRECT_MSG: bytes = b"probe_direct"
 
 # Single-byte reply status codes.
 RESP_OK: bytes = b"\x01"
@@ -71,8 +64,6 @@ BUDGET_MS_SIZE: int = 4
 
 # group_id (u32), boundary_tokens (u32).
 TAIL_KEY_BOUNDARY_ENTRY_SIZE: int = 8
-# start, target, hash_block_size, align (u32 each), hash_len (u16), memory_only (u8).
-_PROBE_HEADER_STRUCT = struct.Struct("!IIIIHB")
 
 
 def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
@@ -98,81 +89,3 @@ def decode_lookup_response(payload: bytes) -> MooncakeLookupResult:
         for offset in range(8, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE)
     )
     return MooncakeLookupResult(hit_length, boundaries, shared_prefix_boundary)
-
-
-def encode_probe_direct_request(
-    start_tokens: int,
-    target_tokens: int,
-    hash_block_size: int,
-    align_tokens: int,
-    probe_groups: Sequence[tuple[int, Sequence[str]]],
-    block_hashes: Sequence[BlockHash],
-    memory_only: bool = False,
-) -> tuple[bytes, bytes, bytes, bytes]:
-    """Encode a `PROBE_DIRECT_MSG` request into ZMQ payload frames."""
-    needed_hashes = target_tokens // hash_block_size
-    used_hashes = block_hashes[:needed_hashes]
-    hash_len = len(used_hashes[0]) if used_hashes else 0
-    header = _PROBE_HEADER_STRUCT.pack(
-        start_tokens,
-        target_tokens,
-        hash_block_size,
-        align_tokens,
-        hash_len,
-        int(memory_only),
-    )
-    groups_json = json.dumps(
-        [[chunk_size, list(prefixes)] for chunk_size, prefixes in probe_groups],
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return PROBE_DIRECT_MSG, header, groups_json, b"".join(used_hashes)
-
-
-def decode_probe_direct_request(
-    header_bytes: bytes,
-    groups_bytes: bytes,
-    hashes_buffer: memoryview,
-) -> tuple[
-    int,
-    int,
-    int,
-    int,
-    tuple[tuple[int, tuple[str, ...]], ...],
-    BlobBlockHashes,
-    bool,
-]:
-    """Decode `PROBE_DIRECT_MSG` payload frames on `LookupKeyServer`."""
-    if len(header_bytes) != _PROBE_HEADER_STRUCT.size:
-        raise ValueError("Invalid Mooncake direct-probe header")
-    (
-        start_tokens,
-        target_tokens,
-        hash_block_size,
-        align_tokens,
-        hash_len,
-        memory_only,
-    ) = _PROBE_HEADER_STRUCT.unpack(header_bytes)
-    raw_groups = json.loads(groups_bytes.decode("utf-8"))
-    probe_groups = tuple(
-        (int(chunk_size), tuple(str(p) for p in prefixes))
-        for chunk_size, prefixes in raw_groups
-    )
-    return (
-        start_tokens,
-        target_tokens,
-        hash_block_size,
-        align_tokens,
-        probe_groups,
-        BlobBlockHashes(hashes_buffer, hash_len),
-        bool(memory_only),
-    )
-
-
-def encode_probe_direct_response(verified_end_tokens: int) -> bytes:
-    return verified_end_tokens.to_bytes(4, "big")
-
-
-def decode_probe_direct_response(payload: bytes) -> int:
-    if len(payload) != 4:
-        raise ValueError("Invalid Mooncake direct-probe response")
-    return int.from_bytes(payload, "big")

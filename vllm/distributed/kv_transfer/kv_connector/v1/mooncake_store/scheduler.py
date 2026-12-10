@@ -5,18 +5,15 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Iterable, Sequence
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorHandshakeMetadata,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
+    BlockRef,
     BoundaryPut,
     LoadSpec,
     MooncakeStoreConnectorMetadata,
@@ -24,15 +21,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     RequestTracker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.direct_read import (  # noqa: E501
-    DirectProbeGroup,
-    MooncakeStoreHandshakeMetadata,
-    RemoteDirectReadSpec,
-    ResolvedDirectReadPlan,
-    build_local_probe_groups,
-    compile_direct_read_descriptor,
-    descriptor_cache_key,
-    resolve_remote_direct_read,
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_state import (
+    PrefixStoreState,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -43,6 +33,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
     is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
@@ -62,6 +53,8 @@ def _partial_tail_non_mamba_puts(
     coord: MooncakeStoreCoordinator,
     req_meta: ReqMeta,
     block_sizes: Sequence[int],
+    *,
+    allow_earlier_mamba_tail: bool = False,
 ) -> list[BoundaryPut]:
     """Locate the non-Mamba blocks a partial-tail save publishes.
 
@@ -80,6 +73,10 @@ def _partial_tail_non_mamba_puts(
 
     A Mamba state handed off at any other position, i.e. a shared-prefix
     junction (`--enable-mamba-shared-prefix-checkpoint`), adds no puts here.
+    When `allow_earlier_mamba_tail` is set (stride throttling), an accepted
+    non-LCM Mamba checkpoint inside the prompt's trailing partial LCM window
+    publishes the matching non-Mamba tail up to that checkpoint so it is not
+    orphaned when a finer prompt-end checkpoint is throttled.
 
     `block_sizes` are the per-group block sizes, indexed like
     `req_meta.block_ids`.
@@ -88,7 +85,7 @@ def _partial_tail_non_mamba_puts(
         put.num_tokens
         for put in req_meta.boundary_puts or []
         if put.group_id in coord.mamba_group_ids
-        and put.num_tokens % block_sizes[put.group_id]
+        and put.num_tokens % coord.lcm_block_size
     ]
     # The tail is due on the save that first covers the prompt, or when Mamba
     # hands off its checkpoint state.
@@ -105,30 +102,48 @@ def _partial_tail_non_mamba_puts(
         num_hash_lookahead_tokens=coord.num_hash_lookahead_tokens,
         alignment_tokens=hash_block_size,
     )
-    if not req_meta.publish_partial_tail and boundary not in mamba_tails:
+    start = boundary // coord.lcm_block_size * coord.lcm_block_size
+    if req_meta.publish_partial_tail:
+        tail_boundary = boundary
+    elif allow_earlier_mamba_tail:
+        tail_boundary = max(
+            (t for t in mamba_tails if start < t <= min(boundary, completed)),
+            default=0,
+        )
+        if not tail_boundary:
+            return []
+    elif boundary in mamba_tails:
+        tail_boundary = boundary
+    else:
         return []
     num_hashes = len(req_meta.block_hashes)
-    if not 0 < boundary <= completed or boundary // hash_block_size > num_hashes:
+    if (
+        not 0 < tail_boundary <= completed
+        or tail_boundary // hash_block_size > num_hashes
+    ):
         return []
-    start = boundary // coord.lcm_block_size * coord.lcm_block_size
     puts: list[BoundaryPut] = []
     for group_id, block_size in enumerate(block_sizes):
         if group_id in coord.mamba_group_ids:
             continue
         group_blocks = req_meta.block_ids[group_id]
-        for block_idx in range(start // block_size, cdiv(boundary, block_size)):
+        for block_idx in range(start // block_size, cdiv(tail_boundary, block_size)):
             if block_idx >= len(group_blocks):
                 break
             block_id = group_blocks[block_idx]
             if block_id == NULL_BLOCK_ID:
                 continue
-            num_tokens = min((block_idx + 1) * block_size, boundary)
+            num_tokens = min((block_idx + 1) * block_size, tail_boundary)
             puts.append(BoundaryPut(group_id, block_id, num_tokens))
     return puts
 
 
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
+
+    boundary_state_offload_stride: int = 0
+    _save_partial_tail: bool = False
+    _store_reset_epoch: int = 0
 
     def __init__(
         self,
@@ -156,6 +171,11 @@ class MooncakeStoreScheduler:
             group_id: store_group_id
             for store_group_id, group_id in enumerate(self._store_group_ids)
         }
+        # Block pool each store group's block IDs index.
+        self._store_group_pool_ids = tuple(
+            kv_cache_config.block_pool_ids[group_id]
+            for group_id in self._store_group_ids
+        )
         store_groups = kv_cache_config.prefix_cacheable_groups
 
         # Align with the engine's own scheduler_block_size and hash_block_size.
@@ -168,13 +188,30 @@ class MooncakeStoreScheduler:
             if is_mamba_group(group)
         }
         self._boundary_state_group_ids = frozenset(mamba_groups)
+        stride = kvc_extra_config.get("boundary_state_offload_stride", 0)
+        if isinstance(stride, bool) or not isinstance(stride, int) or stride < 0:
+            raise ValueError(
+                "boundary_state_offload_stride must be a non-negative integer, "
+                f"got {stride!r}"
+            )
+        mamba_block_size = max((g.block_size for g in mamba_groups.values()), default=0)
+        if 0 < stride < mamba_block_size:
+            raise ValueError(
+                f"boundary_state_offload_stride ({stride}) must be 0 or at least "
+                f"the Mamba block size ({mamba_block_size})"
+            )
+        self.boundary_state_offload_stride = stride
+        if stride:
+            logger.info(
+                "MooncakeStoreScheduler boundary_state_offload_stride=%d", stride
+            )
         if (
             self.save_decode_cache
             and mamba_groups
             and kv_cache_config.prefix_cache_retention_interval == 0
         ):
             # Decode checkpoints become reusable Store boundaries.
-            kv_cache_config.prefix_cache_retention_interval = self._block_size
+            kv_cache_config.prefix_cache_retention_interval = None
 
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
@@ -192,30 +229,24 @@ class MooncakeStoreScheduler:
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
+        # With stride throttling a Mamba tail state may be skipped, so only an
+        # accepted Mamba tail publishes the non-Mamba tail; none is orphaned.
+        self._save_partial_tail = self.enable_partial_hash_hits and not (
+            stride and self._boundary_state_group_ids
+        )
 
-        self._gpu_block_pool: BlockPool | None = None
+        self._gpu_block_pools: dict[int, BlockPool] = {}
         self._num_workers = vllm_config.parallel_config.world_size
         self._tp_size = getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
         self._pp_size = getattr(
             vllm_config.parallel_config, "pipeline_parallel_size", 1
         )
-        self._handshake_stages: dict[int, MooncakeStoreHandshakeMetadata] = {}
-        self._direct_read_descriptor: dict[str, Any] | None = None
-        self._resolved_direct_read_cache: dict[
-            tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None
-        ] = {}
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion)
-        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        # store_job_id -> (referenced blocks, ranks yet to report completion)
+        self._pinned_saves: dict[int, tuple[list[BlockRef], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
-        # Last Store hit verified from token 0 per request (used by
-        # MultiConnector direct-decode bypass even when HBM covers the prefix).
-        self._last_lookup_hit_tokens: dict[str, int] = {}
-        # P/D legs verify their Store prefix only for that bypass, which reads
-        # it on Decode; MultiConnector turns this on with the bypass.
-        self.verify_handoff_store_prefix = False
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -226,9 +257,53 @@ class MooncakeStoreScheduler:
         self._load_failed_req_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
+        self._store_reset_epoch = 0
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        self._gpu_block_pool = gpu_block_pool
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool, pool_id: int = 0) -> None:
+        """Bind block pool `pool_id` (see `KVCacheConfig.block_pool_ids`)."""
+        self._gpu_block_pools[pool_id] = gpu_block_pool
+
+    def _block_ref(self, store_group_id: int, block_id: int) -> BlockRef:
+        return BlockRef(self._store_group_pool_ids[store_group_id], block_id)
+
+    def _blocks_by_pool(
+        self, refs: Iterable[BlockRef]
+    ) -> dict[BlockPool, list[KVCacheBlock]]:
+        """The blocks `refs` name, grouped by pool in their order."""
+        blocks: dict[BlockPool, list[KVCacheBlock]] = {}
+        for ref in refs:
+            pool = self._gpu_block_pools.get(ref.pool)
+            assert pool is not None, (
+                f"Block pool {ref.pool} must be bound before any store job is emitted"
+            )
+            blocks.setdefault(pool, []).append(pool.blocks[ref.block_id])
+        return blocks
+
+    def _pin_store_job(self, store_job_id: int, refs: list[BlockRef]) -> None:
+        """Reference `refs` in their own pools until every rank reports the job."""
+        for pool, blocks in self._blocks_by_pool(refs).items():
+            pool.touch(blocks)
+        self._pinned_saves[store_job_id] = (refs, self._num_workers)
+
+    def _throttle_boundary_puts(
+        self, tracker: RequestTracker, puts: list[BoundaryPut]
+    ) -> list[BoundaryPut]:
+        """Keep new stride buckets, accepting all groups at a boundary together.
+
+        The watermark tracks scheduled checkpoints rather than Store ACKs.
+        """
+        stride = self.boundary_state_offload_stride
+        if not stride:
+            return puts
+        by_boundary: dict[int, list[BoundaryPut]] = {}
+        for put in puts:
+            by_boundary.setdefault(put.num_tokens, []).append(put)
+        kept: list[BoundaryPut] = []
+        for boundary in sorted(by_boundary):
+            if boundary // stride > tracker.last_boundary_state_tokens // stride:
+                kept.extend(by_boundary[boundary])
+                tracker.last_boundary_state_tokens = boundary
+        return kept
 
     def _lookup_align(self) -> int:
         # Fine-grained hits may land on a hash boundary inside a block; without
@@ -245,7 +320,7 @@ class MooncakeStoreScheduler:
         lookup, it checks the Store only past the prefix HBM holds now."""
         if (
             not self.enable_lookup
-            or not self.lookup_async
+            or not self.client.prefetch_enabled
             or request.skip_reading_external_kv
             or request.num_tokens < self._lookup_align()
             or not request.block_hashes
@@ -273,13 +348,8 @@ class MooncakeStoreScheduler:
         """Token the Store lookup starts at, or None when HBM's `local_hit`
         already covers the reusable prefix.
 
-        HBM holds the block-aligned `num_computed_tokens`. A P/D leg whose
-        Store prefix Decode reads directly verifies it from token 0.
+        HBM holds the block-aligned `num_computed_tokens`.
         """
-        params = getattr(request, "kv_transfer_params", None) or {}
-        handoff = params.get("do_remote_decode") or params.get("do_remote_prefill")
-        if handoff and self.verify_handoff_store_prefix:
-            return 0
         coord = self._store_coord
         if (
             self.kv_role == "kv_both"
@@ -297,6 +367,7 @@ class MooncakeStoreScheduler:
     def _looks_up(self, request: Request) -> bool:
         return (
             self.enable_lookup
+            and getattr(request, "skip_reading_external_kv", False) is not True
             and request.request_id not in self._load_failed_req_ids
             and request.num_tokens >= self._lookup_align()
         )
@@ -331,7 +402,8 @@ class MooncakeStoreScheduler:
         if start_tokens is None:
             self.client.discard(request.request_id)
             self.load_specs.pop(request.request_id, None)
-            self._lookup_hit_cache().pop(request.request_id, None)
+            assert self._store_coord is not None
+            self._store_coord.invalidate_prefix(request.request_id)
             return 0, False
 
         lookup_result = self.client.lookup(
@@ -345,11 +417,10 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
-        if start_tokens:
-            # A hit past HBM's prefix is no Store prefix from token 0.
-            self._lookup_hit_cache().pop(request.request_id, None)
-        else:
-            self._lookup_hit_cache()[request.request_id] = num_external_hit_tokens
+        assert self._store_coord is not None
+        self._store_coord.record_prefix_lookup(
+            request.request_id, num_external_hit_tokens, start_tokens
+        )
         self._pin_shared_prefix_junction(
             request,
             lookup_result.shared_prefix_boundary,
@@ -379,167 +450,6 @@ class MooncakeStoreScheduler:
             tail_key_boundaries=lookup_result.tail_key_boundaries,
         )
 
-        return need_to_allocate, self.load_async
-
-    def _lookup_hit_cache(self) -> dict[str, int]:
-        return self.__dict__.setdefault("_last_lookup_hit_tokens", {})
-
-    def _handshake_stage_map(self) -> dict[int, MooncakeStoreHandshakeMetadata]:
-        return self.__dict__.setdefault("_handshake_stages", {})
-
-    def _direct_read_plan_cache(
-        self,
-    ) -> dict[tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None]:
-        return self.__dict__.setdefault("_resolved_direct_read_cache", {})
-
-    def set_xfer_handshake_metadata(
-        self, metadata: dict[int, KVConnectorHandshakeMetadata]
-    ) -> None:
-        self.set_xfer_handshake_metadata_pp_aware(
-            {(0, tp_rank): meta for tp_rank, meta in metadata.items()}
-        )
-
-    def set_xfer_handshake_metadata_pp_aware(
-        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
-    ) -> None:
-        stages = self._handshake_stage_map()
-        stages.clear()
-        self._direct_read_plan_cache().clear()
-        for (pp_rank, tp_rank), meta in metadata.items():
-            if not isinstance(meta, MooncakeStoreHandshakeMetadata):
-                continue
-            if tp_rank == 0 or pp_rank not in stages:
-                stages[pp_rank] = meta
-        expected_pp = getattr(self, "_pp_size", 1)
-        self._direct_read_descriptor = compile_direct_read_descriptor(
-            stages, expected_pp
-        )
-
-    def get_direct_read_descriptor(self) -> dict[str, Any] | None:
-        return getattr(self, "_direct_read_descriptor", None)
-
-    def cancel_direct_load(self, req_id: str) -> None:
-        self.load_specs.pop(req_id, None)
-
-    def get_last_lookup_hit_tokens(self, req_id: str) -> int:
-        """Return the last Store hit verified from token 0 for `req_id`."""
-        return self._lookup_hit_cache().get(req_id, 0)
-
-    def prepare_direct_load(
-        self,
-        request: Request,
-        *,
-        vllm_cached_tokens: int,
-        target_tokens: int,
-        group_ids: tuple[int, ...] | None = None,
-        remote_descriptor: dict[str, Any] | None = None,
-        remote_tp_size: int | None = None,
-        remote_pp_size: int | None = None,
-        memory_only: bool = False,
-    ) -> tuple[int, bool]:
-        """Validate, verify, and stage a direct prefix load for
-        `[vllm_cached_tokens, aligned_target)`.
-
-        Supports both same-topology and validated cross-PP/cross-TP/cross-block-size
-        reads using Prefill's `remote_descriptor`, and verifies key presence on
-        rank 0 before scheduling any RDMA GET. `memory_only` stops the load at
-        the first key without a DRAM replica.
-        """
-        if (
-            self._capacity_only
-            or request.skip_reading_external_kv
-            or request.request_id in self._load_failed_req_ids
-            or not request.block_hashes
-        ):
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        max_hashed_tokens = len(request.block_hashes) * self._hash_block_size
-        capped_target = min(target_tokens, max_hashed_tokens)
-        if capped_target <= vllm_cached_tokens:
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        local_stages = self._handshake_stage_map()
-        remote_spec: RemoteDirectReadSpec | None = None
-        probe_groups: tuple[DirectProbeGroup, ...] = ()
-        align_tokens = self._hash_block_size
-        start_align = self._hash_block_size
-
-        if remote_descriptor is not None:
-            if not local_stages:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            cache_key = (descriptor_cache_key(remote_descriptor), group_ids)
-            plan_cache = self._direct_read_plan_cache()
-            if cache_key not in plan_cache:
-                plan_cache[cache_key] = resolve_remote_direct_read(
-                    local_stages,
-                    self.kv_cache_config,
-                    remote_descriptor,
-                    group_ids,
-                )
-            resolved = plan_cache[cache_key]
-            if resolved is None:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            remote_spec = resolved.remote_spec
-            probe_groups = resolved.probe_groups
-            align_tokens = resolved.align_tokens
-            start_align = resolved.start_align_tokens
-        else:
-            local_pp = getattr(self, "_pp_size", 1)
-            local_tp = getattr(self, "_tp_size", 1)
-            if remote_pp_size is not None and remote_pp_size != local_pp:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            if remote_tp_size is not None and remote_tp_size != local_tp:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-            if local_stages:
-                probe_groups, align_tokens, start_align = build_local_probe_groups(
-                    local_stages, group_ids
-                )
-                if not probe_groups:
-                    self.load_specs.pop(request.request_id, None)
-                    return 0, False
-
-        if vllm_cached_tokens % start_align != 0:
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        aligned_target = (capped_target // align_tokens) * align_tokens
-        if aligned_target <= vllm_cached_tokens:
-            self.load_specs.pop(request.request_id, None)
-            return 0, False
-
-        if probe_groups:
-            verified_end = self.client.probe_direct_prefix(
-                request.request_id,
-                vllm_cached_tokens,
-                aligned_target,
-                self._hash_block_size,
-                align_tokens,
-                [(g.chunk_size, g.key_prefixes) for g in probe_groups],
-                request.block_hashes,
-                memory_only=memory_only,
-            )
-            aligned_target = (
-                min(verified_end, aligned_target) // align_tokens
-            ) * align_tokens
-            if aligned_target <= vllm_cached_tokens:
-                self.load_specs.pop(request.request_id, None)
-                return 0, False
-
-        self.client.discard(request.request_id)
-        need_to_allocate = aligned_target - vllm_cached_tokens
-        self.load_specs[request.request_id] = LoadSpec(
-            vllm_cached_tokens=vllm_cached_tokens,
-            kvpool_cached_tokens=aligned_target,
-            can_load=False,
-            group_ids=group_ids,
-            remote_direct_read=remote_spec,
-        )
         return need_to_allocate, self.load_async
 
     def _pin_shared_prefix_junction(
@@ -604,10 +514,11 @@ class MooncakeStoreScheduler:
         is_consumer = self.kv_role == "kv_consumer"
         can_process_cached = not is_consumer or self.save_decode_cache
 
-        lookup_hits = self._lookup_hit_cache()
+        coord = self._store_coord
         for finished_req_id in scheduler_output.finished_req_ids:
             self.load_specs.pop(finished_req_id, None)
-            lookup_hits.pop(finished_req_id, None)
+            if coord is not None:
+                coord.discard_prefix(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -620,13 +531,15 @@ class MooncakeStoreScheduler:
                 continue  # Already re-admitted; the state is the new attempt's.
             self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
-            lookup_hits.pop(req_id, None)
+            if coord is not None:
+                coord.discard_prefix(req_id)
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
 
         meta = MooncakeStoreConnectorMetadata(
             self._unfinished_request_ids,
             preempted_ids,
+            store_reset_epoch=self._store_reset_epoch,
         )
 
         # Handle new requests
@@ -635,6 +548,8 @@ class MooncakeStoreScheduler:
             assert request.req_id in self._unfinished_requests
             request_tuple = self._unfinished_requests.get(request.req_id)
             request_real = request_tuple[0]  # type: ignore[index]
+            # Scheduled spec-decode drafts are not tokens yet; count only real
+            # tokens, as the cached branch does by slicing all_token_ids.
             num_tokens_to_compute = min(
                 request.num_computed_tokens
                 + scheduler_output.num_scheduled_tokens[request.req_id],
@@ -645,12 +560,18 @@ class MooncakeStoreScheduler:
                 request.block_ids[group_id].copy() for group_id in self._store_group_ids
             )
 
+            prefix_state = (
+                coord.begin_prefix_save(request.req_id, skip_save=is_consumer)
+                if coord is not None
+                else PrefixStoreState()
+            )
+
             prefill_tokens = request.prefill_token_ids
             request_tracker = RequestTracker(
                 req_id=request.req_id,
                 token_len=num_tokens_to_compute,
                 allocated_block_ids=unfolded_block_ids,
-                num_saved_tokens=0,
+                prefix_state=prefix_state,
                 token_ids=(
                     prefill_tokens[:num_tokens_to_compute]
                     if self.enable_kv_events
@@ -659,6 +580,9 @@ class MooncakeStoreScheduler:
                 prefill_end_tokens=len(prefill_tokens),
                 max_offload_tokens=get_max_offload_tokens(
                     request_real.kv_transfer_params
+                ),
+                last_boundary_state_tokens=prefix_state.initial_boundary_state_tokens(
+                    request.num_computed_tokens
                 ),
             )
             self._request_trackers[request.req_id] = request_tracker
@@ -673,7 +597,7 @@ class MooncakeStoreScheduler:
                 skip_save=is_consumer,
                 block_hashes=request_real.block_hashes,
                 num_prompt_tokens=request_real.num_prompt_tokens,
-                save_partial_tail=self.enable_partial_hash_hits,
+                save_partial_tail=self._save_partial_tail,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -727,7 +651,7 @@ class MooncakeStoreScheduler:
                     skip_save=False,
                     block_hashes=unfinished_req.block_hashes,
                     num_prompt_tokens=unfinished_req.num_prompt_tokens,
-                    save_partial_tail=self.enable_partial_hash_hits,
+                    save_partial_tail=self._save_partial_tail,
                 )
 
                 if req_meta is not None:
@@ -753,7 +677,6 @@ class MooncakeStoreScheduler:
                     req_id=request_id,
                     token_len=num_tokens_to_compute,
                     allocated_block_ids=block_ids,
-                    num_saved_tokens=0,
                 )
                 req_meta = ReqMeta.from_request_tracker(
                     request_tracker,
@@ -823,20 +746,21 @@ class MooncakeStoreScheduler:
         so a reference keeps them out of the free queue even once the request
         itself is freed, until every rank reports the job done.
         """
-        pool = self._gpu_block_pool
         coord = self._store_coord
         assert coord is not None
         block_sizes = [g.block_size for g in coord.kv_cache_groups]
         for req_meta in requests:
             if not req_meta.can_save:
                 continue
-            assert pool is not None, (
-                "GPU block pool must be bound before any store job is emitted"
-            )
             if req_meta.store_job_id is not None:
                 assert req_meta.store_job_id in self._pinned_saves
                 continue
-            if tail := _partial_tail_non_mamba_puts(coord, req_meta, block_sizes):
+            if tail := _partial_tail_non_mamba_puts(
+                coord,
+                req_meta,
+                block_sizes,
+                allow_earlier_mamba_tail=bool(self.boundary_state_offload_stride),
+            ):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
             if (
                 req_meta.max_offload_tokens is not None
@@ -856,27 +780,34 @@ class MooncakeStoreScheduler:
                 )
             req_meta.store_job_id = store_job_id = self._next_store_job_id
             self._next_store_job_id += 1
-            block_ids = [put.block_id for put in req_meta.boundary_puts or []]
-            assert NULL_BLOCK_ID not in block_ids, (
+            refs = [
+                self._block_ref(put.group_id, put.block_id)
+                for put in req_meta.boundary_puts or []
+            ]
+            assert all(ref.block_id != NULL_BLOCK_ID for ref in refs), (
                 "A null block cannot back a boundary put"
             )
             if req_meta.token_len_chunk:
-                # Each rank may retry from an earlier successful save offset.
-                block_ids.extend(
-                    block_id
+                # Each rank may retry from an earlier successful save offset,
+                # starting no earlier than `verified_store_tokens`.
+                skip_tokens = (
+                    req_meta.verified_store_tokens
+                    // coord.lcm_block_size
+                    * coord.lcm_block_size
+                )
+                refs.extend(
+                    self._block_ref(group_id, block_id)
                     for group_id, group in enumerate(req_meta.block_ids)
                     if group_id not in self._boundary_state_group_ids
-                    for block_id in group
+                    for block_id in group[skip_tokens // block_sizes[group_id] :]
                     if block_id != NULL_BLOCK_ID
                 )
             # An aligned boundary block may also be present in the request's
             # block table. Take and release exactly one reference per block.
-            block_ids = list(dict.fromkeys(block_ids))
-            assert NULL_BLOCK_ID not in block_ids
-            if not block_ids:
+            refs = list(dict.fromkeys(refs))
+            if not refs:
                 continue
-            self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
-            pool.touch([pool.blocks[block_id] for block_id in block_ids])
+            self._pin_store_job(store_job_id, refs)
 
     def register_finished_lookahead_save(
         self,
@@ -954,6 +885,8 @@ class MooncakeStoreScheduler:
             if block_id == NULL_BLOCK_ID:
                 return False
             mamba_puts.append(BoundaryPut(store_group_id, block_id, boundary))
+        if not self._throttle_boundary_puts(tracker, mamba_puts):
+            return False
         req_meta = ReqMeta(
             req_id=request.request_id,
             token_len_chunk=0,
@@ -975,22 +908,20 @@ class MooncakeStoreScheduler:
                 coord,
                 req_meta,
                 [g.block_size for g in coord.kv_cache_groups],
+                allow_earlier_mamba_tail=bool(self.boundary_state_offload_stride),
             ),
             *mamba_puts,
         ]
-        pinned_block_ids = list(
-            dict.fromkeys(put.block_id for put in req_meta.boundary_puts)
-        )
-
-        pool = self._gpu_block_pool
-        assert pool is not None, (
-            "GPU block pool must be bound before a finish-time handoff"
+        refs = list(
+            dict.fromkeys(
+                self._block_ref(put.group_id, put.block_id)
+                for put in req_meta.boundary_puts
+            )
         )
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
-        self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
-        pool.touch([pool.blocks[block_id] for block_id in pinned_block_ids])
+        self._pin_store_job(store_job_id, refs)
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta
@@ -1038,6 +969,7 @@ class MooncakeStoreScheduler:
                 if store_group_id not in self._boundary_state_group_ids:
                     continue
                 accepted.append(BoundaryPut(store_group_id, block_id, boundary_tokens))
+            accepted = self._throttle_boundary_puts(tracker, accepted)
             if not accepted:
                 continue
             tracker.has_pending_offload = True
@@ -1068,32 +1000,30 @@ class MooncakeStoreScheduler:
         # entry is not leaked.
         failed = connector_output.failed_recving & self._unfinished_request_ids
         self._load_failed_req_ids |= failed
-        if failed:
-            lookup_hits = self._lookup_hit_cache()
+        if self._store_coord is not None:
             for req_id in failed:
-                lookup_hits.pop(req_id, None)
+                self._store_coord.invalidate_prefix(req_id)
 
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
-        pool = self._gpu_block_pool
-        assert pool is not None
         for store_job_id, count in meta.completed_saves.items():
             pinned = self._pinned_saves.get(store_job_id)
             if pinned is None:
                 # The job referenced no blocks, so nothing was recorded for it.
                 continue
-            block_ids, remaining = pinned
+            refs, remaining = pinned
             remaining -= count
             if remaining > 0:
-                self._pinned_saves[store_job_id] = (block_ids, remaining)
+                self._pinned_saves[store_job_id] = (refs, remaining)
                 continue
             assert remaining == 0, (
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+            for pool, blocks in self._blocks_by_pool(reversed(refs)).items():
+                pool.free_blocks(blocks)
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.
@@ -1124,6 +1054,9 @@ class MooncakeStoreScheduler:
         try:
             ok = self.client.reset()
             if ok:
+                self._store_reset_epoch += 1
+                if self._store_coord is not None:
+                    self._store_coord.reset_prefixes()
                 logger.info("Mooncake store reset via remove_all succeeded.")
             else:
                 logger.warning("Mooncake store reset returned NACK from worker.")

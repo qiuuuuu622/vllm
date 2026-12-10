@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseFunctionToolCall,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
@@ -40,6 +41,7 @@ from starlette.requests import Request
 
 import vllm.envs as envs
 from tests.entrypoints.openai.chat_completion.test_serving_chat import MockModelConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -70,20 +72,31 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.inputs import mm_input, tokens_input
+from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
-from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
-from vllm.renderers import TokenizeParams
+from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def _mock_responses_renderer(
+    *, chat_template_config: ChatTemplateConfig | None = None, **kwargs
+) -> MagicMock:
+    renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.resolve_responses_chat_params = (
+        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
+    )
+    return renderer
 
 
 def _new_online_renderer() -> OnlineRenderer:
@@ -91,8 +104,12 @@ def _new_online_renderer() -> OnlineRenderer:
     renderer.model_config = MockModelConfig()
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
-    renderer.trust_request_chat_template = True
-    renderer.reasoning_effort_map = {}
+    renderer.renderer = MagicMock(
+        chat_template_config=ChatTemplateConfig(trust_request_chat_template=True)
+    )
+    renderer.renderer.validate_chat_template = (
+        BaseRenderer.validate_chat_template.__get__(renderer.renderer)
+    )
     return renderer
 
 
@@ -353,19 +370,26 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {"server_default": "kept"}
-    renderer.parser = None
-    preprocess_chat = AsyncMock(
+    base_renderer = _mock_responses_renderer(
+        is_mistral_tokenizer=False,
+        chat_template_config=ChatTemplateConfig(
+            chat_template="server-template",
+            chat_template_content_format="string",
+            default_chat_template_kwargs={"server_default": "kept"},
+        ),
+    )
+    renderer = OnlineRenderer(
+        model_config=MockModelConfig(),
+        renderer=base_renderer,
+        request_logger=None,
+    )
+    render_chat = AsyncMock(
         return_value=(
-            [],
+            [[]],
             [tokens_input([11, 12, 13], cache_salt="request-salt")],
         )
     )
-    monkeypatch.setattr(renderer, "preprocess_chat", preprocess_chat)
+    monkeypatch.setattr(base_renderer, "render_chat_async", render_chat)
     previous_messages = [
         {"role": "system", "content": "old instructions"},
         {"role": "user", "content": "first"},
@@ -412,11 +436,11 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert previous_messages[0]["content"] == "old instructions"
     assert previous_outputs[0].content[0].text == "prior answer"
 
-    preprocess_kwargs = preprocess_chat.call_args.kwargs
-    assert preprocess_kwargs["default_template"] == "server-template"
-    assert preprocess_kwargs["default_template_content_format"] == "string"
-    assert preprocess_kwargs["default_template_kwargs"]["server_default"] == "kept"
-    assert preprocess_kwargs["default_template_kwargs"]["request_default"] == "kept"
+    chat_params = render_chat.call_args.args[1]
+    assert chat_params.chat_template == "server-template"
+    assert chat_params.chat_template_content_format == "string"
+    assert chat_params.chat_template_kwargs["server_default"] == "kept"
+    assert chat_params.chat_template_kwargs["request_default"] == "kept"
 
 
 _REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
@@ -457,18 +481,16 @@ async def test_online_renderer_tool_search_output_follows_template(
 
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = None
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = None
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.model_config = MockModelConfig()
-    renderer.renderer = MagicMock(spec=HfRenderer)
+    renderer.renderer = MagicMock(
+        spec=HfRenderer, chat_template_config=renderer.chat_template_config
+    )
     renderer.renderer.tokenizer = MagicMock()
     renderer.exclude_tools_when_tool_choice_none = exclude_tools
-    monkeypatch.setattr(
-        online_renderer_module,
-        "resolve_chat_template",
-        MagicMock(return_value=chat_template),
-    )
+    renderer.renderer.resolve_chat_template.return_value = chat_template
     monkeypatch.setattr(
         online_renderer_module,
         "resolve_chat_template_content_format",
@@ -515,21 +537,13 @@ _IMAGE_PART = {
 async def _render_responses_with_reuse(
     request, monkeypatch: pytest.MonkeyPatch, previous_messages=None
 ):
-    # A multimodal decode stage that receives the prompt KV.
-    renderer = MagicMock()
-    renderer.model_config = SimpleNamespace(
-        multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=True),
-        uses_mrope=False,
-        is_hybrid=False,
-    )
-    renderer.config = SimpleNamespace(num_reprefillable_tokens=0)
-    renderer.get_mm_processor.return_value.info.allowed_mm_limits = {"image": 1}
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=renderer,
+        renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
+    )
+    online_renderer.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
     monkeypatch.setattr(online_renderer.renderer, "render_chat_async", render_chat)
@@ -600,87 +614,6 @@ async def test_responses_kv_transfer_prompt_token_ids_ignored_with_media_in_hist
     render_chat.assert_awaited_once()
 
 
-_PROMPT_FEATURES = {
-    "mm_hashes": {"image": ["a"]},
-    "mm_placeholders": {"image": [{"offset": 1, "length": 2}]},
-}
-
-
-@pytest.mark.asyncio
-async def test_responses_kv_transfer_prompt_reused_with_prompt_features(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """`prompt_features` let the decode stage skip rendering media."""
-    request = ResponsesRequest(
-        input=[
-            {
-                "role": "user",
-                "content": [{"type": "input_text", "text": "look"}, _IMAGE_PART],
-            }
-        ],
-        kv_transfer_params={
-            "prompt_token_ids": [7, 9, 9, 8],
-            "prompt_features": _PROMPT_FEATURES,
-        },
-    )
-
-    render_chat, engine_input = await _render_responses_with_reuse(request, monkeypatch)
-
-    render_chat.assert_not_awaited()
-    assert engine_input["prompt_token_ids"] == [7, 9, 9, 8]
-    assert engine_input["mm_hashes"] == {"image": ["a"]}
-    assert engine_input["mm_placeholders"] == {
-        "image": [PlaceholderRange(offset=1, length=2)]
-    }
-    assert request.kv_transfer_params == {}
-
-
-@pytest.mark.asyncio
-async def test_responses_prefill_returns_prompt_token_ids_and_features(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """`return_token_ids` returns the prompt ids and its multimodal items."""
-    engine_input = mm_input(
-        prompt_token_ids=[7, 9, 9, 8],
-        mm_kwargs=MultiModalKwargsItems({"image": [None]}),
-        mm_hashes={"image": ["a"]},
-        mm_placeholders={"image": [PlaceholderRange(offset=1, length=2)]},
-    )
-    output = _make_request_output("ok", [10], finish_reason="stop")
-    output.kv_transfer_params = {"remote_engine_id": "P"}
-
-    async def generate(*args, **kwargs):
-        yield output
-
-    serving = _make_serving_instance()
-    for name, mock in {
-        "_check_model": AsyncMock(return_value=None),
-        "_preflight": MagicMock(),
-        "_maybe_get_adapters": MagicMock(return_value=None),
-        "_validate_generator_input": MagicMock(return_value=None),
-        "_get_trace_headers": AsyncMock(return_value=None),
-        "_render_resolved_response_inputs": AsyncMock(
-            return_value=SimpleNamespace(messages=[], engine_input=engine_input)
-        ),
-    }.items():
-        monkeypatch.setattr(serving, name, mock)
-    monkeypatch.setattr(serving.models, "model_name", lambda lora: "test-model")
-    monkeypatch.setattr(
-        serving.online_renderer, "validate_chat_template", lambda **kwargs: None
-    )
-    monkeypatch.setattr(serving.engine_client, "generate", generate)
-    request = ResponsesRequest(input="hi", store=False, return_token_ids=True)
-
-    response = await serving._create_responses(request)
-
-    assert isinstance(response, ResponsesResponse)
-    assert response.prompt_token_ids == [7, 9, 9, 8]
-    assert response.kv_transfer_params == {
-        "remote_engine_id": "P",
-        "prompt_features": _PROMPT_FEATURES,
-    }
-
-
 @pytest.mark.asyncio
 async def test_responses_kv_transfer_prompt_token_ids_kept_with_text_input(
     monkeypatch: pytest.MonkeyPatch,
@@ -704,11 +637,11 @@ async def test_online_renderer_rejects_untrusted_responses_chat_template(
 ):
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = "server-template"
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.exclude_tools_when_tool_choice_none = False
-    renderer.trust_request_chat_template = False
+    renderer.chat_template_config.trust_request_chat_template = False
     renderer.parser = None
     preprocess_chat = AsyncMock(
         return_value=([], [tokens_input([1])]),
@@ -776,10 +709,8 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     renderer.parser = StubParser
     renderer.model_config = SimpleNamespace(max_model_len=100)
     tokenizer = SimpleNamespace(truncation_side="left")
-    renderer.renderer = SimpleNamespace(
-        tokenizer=tokenizer,
-        get_tokenizer=lambda: tokenizer,
-    )
+    renderer.renderer.tokenizer = tokenizer
+    monkeypatch.setattr(renderer.renderer, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -810,9 +741,7 @@ async def test_online_renderer_applies_responses_token_budget_to_harmony_prompt(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=5)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1, 2, 3, 4, 5, 6],
@@ -841,9 +770,7 @@ async def test_online_renderer_renders_harmony_continuation_with_call_linkage(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -932,9 +859,7 @@ async def test_online_renderer_preserves_missing_harmony_builtin_tool_behavior(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -1059,7 +984,7 @@ class TestInitializeToolSessions:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -1071,8 +996,6 @@ class TestInitializeToolSessions:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
             tool_server=tool_server,
         )
 
@@ -1241,9 +1164,7 @@ class TestInitializeToolSessions:
             lambda messages: [1, 2, 3, 4],
         )
         online_renderer = serving_responses_instance.online_renderer
-        online_renderer.renderer = SimpleNamespace(
-            tokenizer=SimpleNamespace(truncation_side="left")
-        )
+        online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
         serving_responses_instance.online_renderer.render_responses_harmony_messages = (
             OnlineRenderer.render_responses_harmony_messages.__get__(online_renderer)
         )
@@ -1442,7 +1363,7 @@ class TestValidateGeneratorInput:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -1452,8 +1373,6 @@ class TestValidateGeneratorInput:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         return instance
@@ -1502,7 +1421,7 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = _mock_responses_renderer()
 
     tokenizer = _Qwen3FakeTokenizer()
     engine_client.renderer.get_tokenizer.return_value = tokenizer
@@ -1512,8 +1431,6 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="qwen3",
     )
     return serving, tokenizer
@@ -1894,15 +1811,13 @@ def _make_serving_instance(
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = _mock_responses_renderer()
 
     return OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser=reasoning_parser,
         enable_auto_tools=tool_parser is not None,
         tool_parser=tool_parser,
@@ -2002,10 +1917,10 @@ async def test_responses_streaming_metrics_only_on_completed_event():
     )
 
 
-async def _stream_truncated_by_length(serving: OpenAIServingResponses):
+async def _stream_single_output(serving: OpenAIServingResponses, finish_reason: str):
     request = ResponsesRequest(input="hi", tools=[], stream=True, store=False)
     context = _make_simple_context_with_output(
-        "cut mid sen", [10, 20], finish_reason="length"
+        "cut mid sen", [10, 20], finish_reason=finish_reason
     )
 
     async def one_context():
@@ -2030,7 +1945,7 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
     """A max_output_tokens cut must end the stream with `response.incomplete`
     and mark the cut item `incomplete` in both `output_item.done` and the
     final response (#57998)."""
-    events = await _stream_truncated_by_length(_make_serving_instance())
+    events = await _stream_single_output(_make_serving_instance(), "length")
 
     item_done = [e for e in events if e.type == "response.output_item.done"]
     assert [e.item.status for e in item_done] == ["incomplete"]
@@ -2043,11 +1958,28 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
 
 
 @pytest.mark.asyncio
+async def test_responses_stream_generation_error_ends_with_error_event():
+    """A request that fails during generation must end the stream with an
+    `error` event instead of raising out of the SSE generator."""
+    events = await _stream_single_output(_make_serving_instance(), "error")
+
+    assert [e.type for e in events] == [
+        "response.created",
+        "response.in_progress",
+        "error",
+    ]
+    error = events[-1]
+    assert isinstance(error, ResponseErrorEvent)
+    assert (error.code, error.message) == ("500", "Internal server error")
+    assert error.sequence_number == 2
+
+
+@pytest.mark.asyncio
 async def test_background_stream_replay_stops_on_response_incomplete():
     """Replaying a stored background stream must end at `response.incomplete`
     as it does at `response.completed`, instead of waiting for more events."""
     serving = _make_serving_instance()
-    events = await _stream_truncated_by_length(serving)
+    events = await _stream_single_output(serving, "length")
     assert isinstance(events[-1], ResponseIncompleteEvent)
     serving.event_store["resp_bg"] = (deque(events), asyncio.Event())
 
@@ -2083,7 +2015,7 @@ def _identity_increment(event):
     seq = getattr(_identity_increment, "_counter", 0)
     if hasattr(event, "sequence_number"):
         event.sequence_number = seq
-    _identity_increment._counter = seq + 1  # type: ignore
+    _identity_increment._counter = seq + 1
     return event
 
 
@@ -2151,7 +2083,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2217,7 +2149,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2278,7 +2210,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2356,7 +2288,7 @@ class TestAutoToolStreaming:
         )
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(

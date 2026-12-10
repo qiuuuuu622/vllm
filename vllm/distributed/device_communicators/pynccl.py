@@ -4,6 +4,8 @@
 
 # ===================== import region =====================
 import contextlib
+import math
+import os
 import threading
 
 import torch
@@ -11,6 +13,10 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
 
 import vllm.envs as envs
+from vllm.device_allocator.alloc_conf import (
+    expandable_segments_enabled,
+    expandable_segments_enabled_from_env,
+)
 from vllm.distributed.device_communicators.pynccl_wrapper import (
     NCCL_UNIQUE_ID_BYTES,
     NCCLLibrary,
@@ -57,6 +63,64 @@ def defer_comm_warmup_on_rocm():
 _NCCL_SYMM_OPS_REGISTERED = False
 
 _NCCL_SUSPEND_MEM = 0x01
+
+# NVIDIA/nccl#2362 (fixed in NCCL 2.32.3): with expandable_segments:True,
+# NCCL_GRAPH_REGISTER=1 reuses multi-segment P2P IPC registration records
+# across shared-pool CUDA graphs of different sizes and computes shifted IPC
+# offsets, causing illegal memory access on replay (e.g. ncclSend/ncclRecv
+# in batch-sharded sampling).
+_NCCL_MULTI_SEGMENT_IPC_FIX_VERSION = 23203
+
+
+def _is_expandable_segments_active() -> bool:
+    live = expandable_segments_enabled()
+    if live is not None:
+        return live
+    return expandable_segments_enabled_from_env()
+
+
+def maybe_disable_nccl_graph_register_for_expandable_segments(
+    nccl_version: int | None = None,
+) -> bool:
+    """Disable NCCL CUDA graph buffer registration on CUDA NCCL < 2.32.3 when
+    PyTorch expandable_segments is active.
+
+    Returns True when `NCCL_GRAPH_REGISTER` was set to `"0"` by this guard.
+    """
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return False
+    if not _is_expandable_segments_active():
+        return False
+    if nccl_version is None:
+        try:
+            nccl_version = NCCLLibrary().ncclGetRawVersion()
+        except Exception:
+            return False
+    if nccl_version <= 0 or nccl_version >= _NCCL_MULTI_SEGMENT_IPC_FIX_VERSION:
+        return False
+    existing = os.environ.get("NCCL_GRAPH_REGISTER")
+    if existing is None:
+        os.environ["NCCL_GRAPH_REGISTER"] = "0"
+        logger.info_once(
+            "Disabled NCCL_GRAPH_REGISTER (set to 0) because "
+            "expandable_segments is active on NCCL %d (< %d), which can "
+            "corrupt shared-pool CUDA graph P2P IPC offsets (NVIDIA/nccl#2362).",
+            nccl_version,
+            _NCCL_MULTI_SEGMENT_IPC_FIX_VERSION,
+        )
+        return True
+    if existing != "0":
+        logger.warning_once(
+            "NCCL_GRAPH_REGISTER=%s with expandable_segments active on "
+            "NCCL %d (< %d) may trigger illegal memory access during CUDA "
+            "graph P2P replay (NVIDIA/nccl#2362).",
+            existing,
+            nccl_version,
+            _NCCL_MULTI_SEGMENT_IPC_FIX_VERSION,
+        )
+    return False
 
 
 def register_nccl_symmetric_ops(pynccl_comm):
@@ -142,6 +206,7 @@ class PyNcclCommunicator:
         self._suspended = False
 
         self.nccl_version = self.nccl.ncclGetRawVersion()
+        maybe_disable_nccl_graph_register_for_expandable_segments(self.nccl_version)
         if self.rank == 0:
             # get the unique id from NCCL
             self.unique_id = self.nccl.ncclGetUniqueId()
@@ -245,6 +310,7 @@ class PyNcclCommunicator:
         self.available = True
         self.disabled = False
         self.nccl_version = self.nccl.ncclGetRawVersion()
+        maybe_disable_nccl_graph_register_for_expandable_segments(self.nccl_version)
         self.unique_id = self.nccl.unique_id_from_bytes(unique_id_bytes)
         self._init_comm(device)
         return self
@@ -363,12 +429,19 @@ class PyNcclCommunicator:
         if stream is None:
             stream = current_stream()
         assert output_tensor.shape[0] == sum(sizes)
+        if output_tensor.numel() == 0:
+            return
         split_offset = 0
         self.nccl.ncclGroupStart()
         for root, split_size in enumerate(sizes):
+            if split_size == 0:
+                continue
             dst_slice = output_tensor[split_offset : split_offset + split_size]
+            send_ptr = (
+                input_tensor.data_ptr() if root == self.rank else dst_slice.data_ptr()
+            )
             self.nccl.ncclBroadcast(
-                buffer_type(input_tensor.data_ptr()),
+                buffer_type(send_ptr),
                 buffer_type(dst_slice.data_ptr()),
                 dst_slice.numel(),
                 ncclDataTypeEnum.from_torch(input_tensor.dtype),
@@ -524,11 +597,13 @@ class PyNcclCommunicator:
             f"but the input tensor is on {input_tensor.device}"
         )
         assert input_tensor.is_contiguous() and output_tensor.is_contiguous()
+        if not any(input_split_sizes) and not any(output_split_sizes):
+            return
         if stream is None:
             stream = current_stream()
         nccl_stream = cudaStream_t(stream.cuda_stream)
         nccl_dtype = ncclDataTypeEnum.from_torch(input_tensor.dtype)
-        row_numel = input_tensor[0].numel() if input_tensor.dim() > 1 else 1
+        row_numel = math.prod(input_tensor.shape[1:]) if input_tensor.dim() > 1 else 1
         row_bytes = row_numel * input_tensor.element_size()
         send_ptr = input_tensor.data_ptr()
         recv_ptr = output_tensor.data_ptr()

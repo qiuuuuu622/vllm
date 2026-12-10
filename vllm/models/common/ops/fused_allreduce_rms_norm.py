@@ -87,11 +87,13 @@ def fused_allreduce_rms_norm(
         from vllm._aiter_ops import rocm_aiter_ops
 
         # decode-size inputs only: beyond the one-stage kernel's limits the
-        # fused op's two-stage variant is slower than all-reduce + norm
+        # fused op's two-stage variant is slower than all-reduce + norm, and on
+        # gfx950 TP8 with Lamport active unfused Lamport AR + norm wins too
         aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
         if (
             residual is not None
             and aiter_ar is not None
+            and not aiter_ar.prefers_unfused_lamport_ar_rms
             and aiter_ar.use_1stage_fused_ar_rms(hidden_states)
         ):
             return rocm_aiter_ops.get_fused_allreduce_rmsnorm_op()(

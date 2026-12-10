@@ -1,23 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.cache import CacheDType
+from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    DCPGatherWorkspace,
+    DCPPrefillGather,
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
     SparseMLACommonMetadataBuilder,
+    dcp_prefill_gather_shard_rows,
+    get_dcp_gather_workspace,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import np_to_pinned_tensor
@@ -28,6 +39,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.rocm_aiter_mla import (
     AiterMLAHelper,
 )
@@ -37,6 +49,9 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_filter_and_convert_dcp_index,
 )
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    triton_convert_req_index_to_global_index as convert_dcp_gathered_req_index,
+)
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -44,7 +59,16 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_prefill,
     rocm_sparse_decode_bf16_num_splits,
 )
+from vllm.v1.attention.ops.rocm_dcp_scores_lamport import (
+    can_use_lamport_dcp_scores_gather,
+    maybe_lamport_dcp_scores_gather,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.worker.ubatching import (
+    dbo_comm_handoff,
+    dbo_current_ubatch_id,
+    dbo_token_rows,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -56,7 +80,7 @@ logger = init_logger(__name__)
 AITER_SPARSE_MLA_HEAD_TILE = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _pack_valid_rows(
     source,
     stride,
@@ -75,6 +99,12 @@ def _pack_valid_rows(
         keep = value >= 0
         start = tl.load(indptr + row)
         slot = tl.cumsum(keep.to(tl.int32), 0) - 1
+    elif ROWS == -1:
+        # Precomputed indptr with valid entries already compacted to a prefix.
+        start = tl.load(indptr + row)
+        count = tl.load(Counts + row)
+        keep = col < count
+        slot = col
     else:
         # Counts is given, so build indptr here instead of with a prefix sum.
         # Valid entries are then a prefix of the row, so the slot is col.
@@ -91,7 +121,11 @@ def _pack_valid_rows(
 
 
 def _compact_dcp_indices(
-    indices: torch.Tensor, counts: torch.Tensor | None = None
+    indices: torch.Tensor,
+    counts: torch.Tensor | None = None,
+    *,
+    out_indptr: torch.Tensor | None = None,
+    out_packed: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Preserve each row's valid slot order while removing invalid KV entries.
 
@@ -99,6 +133,8 @@ def _compact_dcp_indices(
         indices: Per-row KV rows, where `-1` marks an invalid entry.
         counts: Optional per-row count of valid entries, which must then be a
             prefix of the row. Pass it to save the separate prefix sum.
+        out_indptr: Optional pre-allocated `[rows + 1]` int32 buffer.
+        out_packed: Optional pre-allocated `[rows * topk]` int32 buffer.
 
     Returns:
         The CSR row pointer and the packed rows.
@@ -106,14 +142,37 @@ def _compact_dcp_indices(
     """
     rows, topk = indices.shape
     if counts is None:
-        indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        if out_indptr is None:
+            indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        else:
+            indptr = out_indptr
+            indptr[:1].zero_()
         valid = (indices >= 0).sum(dim=1, dtype=torch.int32)
         torch.cumsum(valid, dim=0, out=indptr[1:])
-    else:
+        rows_const = 0
+    elif rows <= 512:
         # _pack_valid_rows fills indptr, but it does not run without rows.
-        alloc = torch.empty if rows else torch.zeros
-        indptr = alloc(rows + 1, dtype=torch.int32, device=indices.device)
-    packed = torch.empty(indices.numel(), dtype=indices.dtype, device=indices.device)
+        if out_indptr is None:
+            alloc = torch.empty if rows else torch.zeros
+            indptr = alloc(rows + 1, dtype=torch.int32, device=indices.device)
+        else:
+            indptr = out_indptr
+            if not rows:
+                indptr.zero_()
+        rows_const = max(16, triton.next_power_of_2(rows))
+    else:
+        if out_indptr is None:
+            indptr = torch.zeros(rows + 1, dtype=torch.int32, device=indices.device)
+        else:
+            indptr = out_indptr
+            indptr[:1].zero_()
+        torch.cumsum(counts, dim=0, out=indptr[1:])
+        rows_const = -1
+    packed = (
+        out_packed
+        if out_packed is not None
+        else torch.empty(indices.numel(), dtype=indices.dtype, device=indices.device)
+    )
     if rows:
         _pack_valid_rows[(rows,)](
             indices,
@@ -124,9 +183,39 @@ def _compact_dcp_indices(
             rows,
             topk,
             triton.next_power_of_2(topk),
-            0 if counts is None else max(16, triton.next_power_of_2(rows)),
+            rows_const,
         )
     return indptr, packed
+
+
+def warm_pack_valid_rows(topk: int, device: torch.device) -> None:
+    """Compile every `ROWS` specialization of `_pack_valid_rows` eagerly.
+
+    Covers `ROWS=0` (`counts is None`), `ROWS in (16, 32, 64, 128, 256, 512)`
+    (`counts is not None` and `rows <= 512`), and `ROWS=-1` (`rows > 512`).
+    `_pack_valid_rows` uses `do_not_specialize=["rows"]`, so warming each
+    constexpr bucket once eliminates lazy compiles on live prefill/decode steps.
+    """
+    if topk <= 0:
+        return
+    max_rows = 513
+    indices = torch.full((max_rows, topk), -1, dtype=torch.int32, device=device)
+    counts = torch.zeros(max_rows, dtype=torch.int32, device=device)
+    out_indptr = torch.empty(max_rows + 1, dtype=torch.int32, device=device)
+    out_packed = torch.empty(max_rows * topk, dtype=torch.int32, device=device)
+    _compact_dcp_indices(
+        indices[:1],
+        None,
+        out_indptr=out_indptr[:2],
+        out_packed=out_packed[:topk],
+    )
+    for rows in (16, 32, 64, 128, 256, 512, max_rows):
+        _compact_dcp_indices(
+            indices[:rows],
+            counts[:rows],
+            out_indptr=out_indptr[: rows + 1],
+            out_packed=out_packed[: rows * topk],
+        )
 
 
 @triton.jit
@@ -143,6 +232,7 @@ def _select_owned_slots(
     Top,
     Local,
     Pages,
+    ReqIds,
     Staging,
     Counts,
     rank,
@@ -153,6 +243,7 @@ def _select_owned_slots(
     K: tl.constexpr,
     Page: tl.constexpr,
     Stride: tl.constexpr,
+    HAS_REQ_IDS: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, K)
@@ -175,12 +266,72 @@ def _select_owned_slots(
     keep_i = keep.to(tl.int32)
     dst = tl.cumsum(keep_i, 0) - keep_i
     local = tl.where(keep, local, 0)
-    page = tl.load(Pages + row * PS + local // Page, keep, other=0)
+    page_row = tl.load(ReqIds + row) if HAS_REQ_IDS else row
+    page = tl.load(Pages + page_row * PS + local // Page, keep, other=0)
     tl.store(Staging + row * K + dst, page * Stride + local % Page, keep)
     tl.store(Counts + row, tl.sum(keep_i))
 
 
 _score_widths: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _transpose_and_bound_dcp_scores_kernel(
+    Src,
+    Dst,
+    Ends,
+    rows,
+    WORLD_SIZE: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    rows64 = tl.cast(rows, tl.int64)
+    col = tl.arange(0, BLOCK_K)
+    mask = col < K
+    valid_total = tl.zeros((), dtype=tl.int32)
+    dst_base = row * (WORLD_SIZE * K)
+    for p in tl.static_range(WORLD_SIZE):
+        s = tl.load(
+            Src + (p * rows64 + row) * K + col,
+            mask=mask,
+            other=float("-inf"),
+        )
+        tl.store(Dst + dst_base + p * K + col, s, mask=mask)
+        valid_total += tl.sum(tl.where(mask & (s > float("-inf")), 1, 0))
+    tl.store(Ends + row, tl.where(valid_total <= K, 0, WORLD_SIZE * K))
+
+
+def transpose_and_bound_dcp_scores(
+    gathered: torch.Tensor,
+    world_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose rank-stacked `[world_size * rows, k]` DCP scores to
+    `[rows, world_size * k]` and compute per-row top-k scan bounds.
+
+    When a row has at most `k` finite candidates across all DCP ranks, every
+    valid candidate is in the global top-k. Setting its scan bound to `0` lets
+    `indexer_top_k_decode` fill `-inf` via its short-row fast path (~2.4 us)
+    instead of hitting the radix-sort `-inf` tie collision cliff (~45 us).
+    """
+    total_rows, k = gathered.shape
+    assert total_rows % world_size == 0 and gathered.is_contiguous()
+    rows = total_rows // world_size
+    width = world_size * k
+    scores = torch.empty((rows, width), dtype=gathered.dtype, device=gathered.device)
+    ends = torch.empty((rows,), dtype=torch.int32, device=gathered.device)
+    if rows:
+        _transpose_and_bound_dcp_scores_kernel[(rows,)](
+            gathered,
+            scores,
+            ends,
+            rows,
+            WORLD_SIZE=world_size,
+            K=k,
+            BLOCK_K=triton.next_power_of_2(k),
+            num_warps=8,
+        )
+    return scores, ends
 
 
 def merge_dcp_scores(
@@ -191,6 +342,11 @@ def merge_dcp_scores(
     world_size: int,
     page_size: int,
     block_stride_rows: int,
+    req_id_per_token: torch.Tensor | None = None,
+    row_ends: torch.Tensor | None = None,
+    *,
+    out_slots: torch.Tensor | None = None,
+    out_indptr: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge rank-major score candidates into this rank's physical CSR slots.
 
@@ -200,18 +356,22 @@ def merge_dcp_scores(
     rows, k = local_indices.shape
     width = scores.shape[1]
     assert width == world_size * k and scores.stride(1) == 1
-    ends = _score_widths.get((scores.device, width))
-    if ends is None or ends.numel() < rows:
-        ends = torch.full(
-            (max(rows, 1024),), width, dtype=torch.int32, device=scores.device
-        )
-        _score_widths[(scores.device, width)] = ends
+    if row_ends is None:
+        ends = _score_widths.get((scores.device, width))
+        if ends is None or ends.numel() < rows:
+            ends = torch.full(
+                (max(rows, 1024),), width, dtype=torch.int32, device=scores.device
+            )
+            _score_widths[(scores.device, width)] = ends
+        scan_ends = ends[:rows]
+    else:
+        scan_ends = row_ends[:rows]
     # Only the k-th score is used: any tie order is fine here.
     top = torch.empty(local_indices.shape, dtype=torch.float32, device=scores.device)
     rocm_aiter_ops.indexer_top_k_decode(
         scores,
         1,
-        ends,
+        scan_ends,
         torch.empty_like(local_indices),
         k,
         values=top,
@@ -223,6 +383,7 @@ def merge_dcp_scores(
         top,
         local_indices,
         token_block_table,
+        req_id_per_token if req_id_per_token is not None else counts,
         staging,
         counts,
         rank,
@@ -233,10 +394,71 @@ def merge_dcp_scores(
         k,
         page_size,
         block_stride_rows,
+        req_id_per_token is not None,
         num_warps=8,
     )
-    indptr, slots = _compact_dcp_indices(staging, counts)
+    indptr, slots = _compact_dcp_indices(
+        staging, counts, out_indptr=out_indptr, out_packed=out_slots
+    )
     return slots, indptr
+
+
+# Per-device (stream_a, stream_b, ev_fork, ev_q_ready, ev_scores_ready,
+# ev_topk_merged) cache for double-pipelining DCP score all_gather + query
+# absorption/gather + top-k merge across two streams while keeping all DCP
+# collectives strictly serialized on main_stream.
+_DCP_SCORES_OVERLAP_STATES: dict[
+    int,
+    tuple[
+        torch.cuda.Stream,
+        torch.cuda.Stream,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+    ],
+] = {}
+
+
+def get_dcp_scores_overlap_state(
+    device: torch.device,
+    main_stream: torch.cuda.Stream,
+) -> tuple[
+    torch.cuda.Stream,
+    torch.cuda.Event,
+    torch.cuda.Event,
+    torch.cuda.Event,
+    torch.cuda.Event,
+]:
+    dev_idx = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    state = _DCP_SCORES_OVERLAP_STATES.get(dev_idx)
+    if state is None:
+        stream_a = torch.cuda.Stream(device=device)
+        stream_b = torch.cuda.Stream(device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            current_platform.prepare_cudagraph_streams(device, (stream_a, stream_b))
+        ev_fork = torch.cuda.Event()
+        ev_q_ready = torch.cuda.Event()
+        ev_scores_ready = torch.cuda.Event()
+        ev_topk_merged = torch.cuda.Event()
+        state = (
+            stream_a,
+            stream_b,
+            ev_fork,
+            ev_q_ready,
+            ev_scores_ready,
+            ev_topk_merged,
+        )
+        _DCP_SCORES_OVERLAP_STATES[dev_idx] = state
+    stream_a, stream_b, ev_fork, ev_q_ready, ev_scores_ready, ev_topk_merged = state
+    side_stream = (
+        stream_a if stream_a.cuda_stream != main_stream.cuda_stream else stream_b
+    )
+    return side_stream, ev_fork, ev_q_ready, ev_scores_ready, ev_topk_merged
 
 
 def _use_rocm_sparse_triton(
@@ -556,6 +778,73 @@ def generate_sparse_seqlen_triton(
     return out
 
 
+_COMPACT_SCAN_MAX_TOKENS = 2048
+
+
+@triton.jit
+def _compact_topk_to_ragged_kernel(
+    topk_ptr,  # int32 [num_tokens, topk_stride], valid entries first
+    counts_ptr,  # int32 [num_tokens]
+    indptr_ptr,  # int32 [num_tokens + 1]
+    out_ptr,  # int32 [>= indptr[num_tokens]]
+    topk_stride,
+    num_tokens,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
+    SCAN: tl.constexpr,
+):
+    token_id = tl.program_id(0)
+    count = tl.load(counts_ptr + token_id)
+    if SCAN:
+        # Each row sums the counts before it, saving the prefix-sum launches.
+        row_start = 0
+        for scan_start in range(0, token_id, SCAN_BLOCK):
+            scan = scan_start + tl.arange(0, SCAN_BLOCK)
+            row_start += tl.sum(
+                tl.load(counts_ptr + scan, mask=scan < token_id, other=0)
+            )
+        tl.store(indptr_ptr + token_id, row_start)
+        if token_id == num_tokens - 1:
+            tl.store(indptr_ptr + num_tokens, row_start + count)
+    else:
+        row_start = tl.load(indptr_ptr + token_id)
+    offsets = tl.arange(0, BLOCK)
+    indices = tl.load(
+        topk_ptr + token_id * topk_stride + offsets,
+        mask=offsets < tl.minimum(count, WIDTH),
+    )
+    tl.store(out_ptr + row_start + offsets, indices, mask=offsets < count)
+
+
+def compact_topk_to_ragged(
+    topk_indices: torch.Tensor,
+    valid_counts: torch.Tensor,
+    indptr: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Pack each row's first valid_counts entries into a ragged index stream."""
+    num_tokens, width = topk_indices.shape
+    # The in-kernel scan is quadratic in num_tokens; past a few thousand rows
+    # a separate cumsum is cheaper.
+    scan = num_tokens <= _COMPACT_SCAN_MAX_TOKENS
+    if not scan:
+        indptr[:1].zero_()
+        torch.cumsum(valid_counts, dim=0, out=indptr[1 : num_tokens + 1])
+    _compact_topk_to_ragged_kernel[(num_tokens,)](
+        topk_indices,
+        valid_counts,
+        indptr,
+        out,
+        topk_indices.stride(0),
+        num_tokens,
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        SCAN_BLOCK=1024,
+        SCAN=scan,
+    )
+
+
 class ROCMAiterMLASparseBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -609,6 +898,53 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         from vllm.platforms.rocm import on_mi3xx
 
         return on_mi3xx()
+
+    @classmethod
+    def supports_hisparse(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_combination(
+        cls,
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: CacheDType | None,
+        block_size: int | None,
+        use_mla: bool,
+        has_sink: bool,
+        use_sparse: bool,
+        use_mm_prefix: bool,
+        device_capability: DeviceCapability,
+    ) -> str | None:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None or vllm_config.attention_config.hisparse_config is None:
+            return None
+        return cls.hisparse_unsupported_reason(
+            head_size, dtype, kv_cache_dtype, has_sink
+        )
+
+    @staticmethod
+    def hisparse_unsupported_reason(
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: str | None,
+        has_sink: bool,
+    ) -> str | None:
+        from vllm.platforms.rocm import on_gfx950
+
+        # The hot-buffer path runs aiter's Triton sparse MLA kernel, which has
+        # 64-bit offsets and no persistent metadata.
+        if not on_gfx950():
+            return "HiSparse requires gfx950"
+        if kv_cache_dtype not in (None, "auto", "bfloat16", "fp8", "fp8_e4m3"):
+            return f"HiSparse does not support kv-cache dtype {kv_cache_dtype!r}"
+        if dtype != torch.bfloat16:
+            return "HiSparse requires a bfloat16 model"
+        if has_sink:
+            return "HiSparse does not support attention sinks"
+        if head_size != 576:
+            return "HiSparse requires the 512 + 64 MLA head layout"
+        return None
 
 
 # Indexer writes per shared top-k buffer, in layer construction order.
@@ -680,12 +1016,18 @@ class ROCMAiterMLASparseMetadataBuilder(
         # never reads the persistent metadata either.
         # fp8_ds_mla never reads it either: its forward_mqa branch always
         # routes to aiter's Triton sparse_mla_fwd.
-        self._use_persistent_metadata = all(
-            getattr(attention_context[name].impl, "sinks", None) is None
-            and not getattr(attention_context[name].impl, "use_aiter_sparse_mla", False)
-            and getattr(attention_context[name].impl, "kv_cache_dtype", None)
-            != "fp8_ds_mla"
-            for name in layer_names
+        # HiSparse attends on the hot buffer through the Triton kernel too.
+        self._use_persistent_metadata = (
+            vllm_config.attention_config.hisparse_config is None
+            and all(
+                getattr(attention_context[name].impl, "sinks", None) is None
+                and not getattr(
+                    attention_context[name].impl, "use_aiter_sparse_mla", False
+                )
+                and getattr(attention_context[name].impl, "kv_cache_dtype", None)
+                != "fp8_ds_mla"
+                for name in layer_names
+            )
         )
         # Bounds the KV-split heuristic (see `_sparse_decode_max_split`).
         self._num_compute_units = current_platform.num_compute_units()
@@ -1036,6 +1378,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
+    use_hisparse = False
 
     def __init__(
         self,
@@ -1111,8 +1454,28 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         self.masked_mha_available = False
 
         vllm_config = get_current_vllm_config()
+        parallel_config = vllm_config.parallel_config
+        self.supports_dcp_prefill_gather: bool = (
+            self.dcp_world_size > 1
+            and kv_cache_dtype == "fp8_ds_mla"
+            and sinks is None
+            and parallel_config.prefill_context_parallel_size == 1
+        )
+        self.supports_dcp_mixed_prefill_gather: bool = self.supports_dcp_prefill_gather
+        self.dcp_gather_workspace: DCPGatherWorkspace | None = None
+        if self.supports_dcp_prefill_gather:
+            self.dcp_gather_workspace = get_dcp_gather_workspace(
+                dcp_prefill_gather_shard_rows(vllm_config),
+                self.dcp_world_size,
+                self.get_ds_mla_row_bytes(kv_cache_dtype),
+                2 if parallel_config.use_ubatching else 1,
+                torch.accelerator.current_device_index(),
+            )
         self.owns_indexer: bool = indexer is not None
         self.dcp_scores = getattr(indexer, "dcp_scores", None)
+        self._dcp_scores_prefill_state: list[bool] | None = getattr(
+            indexer, "dcp_scores_prefill_state", None
+        )
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
         )
@@ -1161,6 +1524,42 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             self.use_shardq = False
 
+        self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
+        if self.use_hisparse:
+            # The DeepSeek V3.2 AMD model picks this backend without the
+            # selector, so run the selector's HiSparse check here as well.
+            reason = ROCMAiterMLASparseBackend.hisparse_unsupported_reason(
+                self.kv_lora_rank + self.qk_rope_head_dim,
+                vllm_config.model_config.dtype,
+                self.kv_cache_dtype,
+                self.sinks is not None,
+            )
+            if reason is not None:
+                raise NotImplementedError(f"ROCM_AITER_MLA_SPARSE: {reason}.")
+            # Ragged index stream over the hot buffer (or the staged prefill
+            # rows), rebuilt per call from the index group's physical top-k.
+            assert self.topk_indices_buffer is not None
+            # The query is requested with them: q_concat_buffer starts at the
+            # same workspace offset, so the index stream would overwrite it.
+            self._hisparse_scratch_specs = (
+                (q_concat_shape, vllm_config.model_config.dtype),
+                ((max_tokens + 1,), torch.int32),
+                ((max_tokens * self.topk_indices_buffer.shape[1],), torch.int32),
+            )
+            current_workspace_manager().get_simultaneous(*self._hisparse_scratch_specs)
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        if self.kv_cache_dtype == "fp8_ds_mla":
+            # JIT the FlyDSL sparse MLA now, not on the first prefill that
+            # reaches it (or never, inside a CUDA-graph capture).
+            rocm_aiter_ops.flydsl_sparse_mla_warmup(self.num_heads)
+            if self.dcp_world_size > 1:
+                # The DCP branch attends every rank's heads (query gather).
+                rocm_aiter_ops.flydsl_sparse_mla_warmup(
+                    self.num_heads * self.dcp_world_size
+                )
+
     def _attn_sink(self, q: torch.Tensor) -> torch.Tensor | None:
         """Returns the sinks for the heads of `q`."""
         return self.sinks
@@ -1208,9 +1607,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         store_mxfp4_mla(kv_c_normed, slot_mapping.flatten(), kv_cache)
 
     def record_logical_topk_ready(self) -> None:
-        # This impl shares the top-k indices buffer via SharedTopkIndicesBuffer
-        # but does not participate in sparse-MLA index groups.
-        pass
+        # Only the HiSparse top-k conversion waits on this event.
+        if self.use_hisparse:
+            super().record_logical_topk_ready()
 
     def _forward_mla(
         self,
@@ -1493,15 +1892,267 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         return output
 
+    def cudagraph_pre_capture_key(self) -> str:
+        return "rocm_aiter_mla_sparse_dcp_overlap"
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Mapping[str, Any] | None,
+    ) -> None:
+        if self.dcp_world_size > 1 and self.dcp_scores is not None:
+            dev = self.dcp_scores.device
+            get_dcp_scores_overlap_state(dev, torch.cuda.current_stream(dev))
+
+    def can_overlap_dcp_scores(
+        self,
+        attn_metadata: ROCMAiterMLASparseMetadata,
+        num_actual_toks: int,
+    ) -> bool:
+        ms_state = getattr(self, "_dsa_ms_state", None)
+        if ms_state is not None and ms_state.pending is not None:
+            return False
+        if (
+            self.use_hisparse
+            or self.dcp_world_size <= 1
+            or self.topk_indices_buffer is None
+            or self.dcp_scores is None
+            or attn_metadata.dcp_prefill_gather is not None
+            or num_actual_toks <= 0
+        ):
+            return False
+        dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        if num_actual_toks > dcp_scores_buf.shape[0]:
+            return False
+        ubatch_id = dbo_current_ubatch_id()
+        prefill_score_state = (
+            self._dcp_scores_prefill_state[ubatch_id]
+            if self._dcp_scores_prefill_state is not None
+            and ubatch_id < len(self._dcp_scores_prefill_state)
+            else False
+        )
+        can = not attn_metadata.num_prefills or prefill_score_state
+        if can and not torch.cuda.is_current_stream_capturing():
+            dev = dcp_scores_buf.device
+            get_dcp_scores_overlap_state(dev, torch.cuda.current_stream(dev))
+        return can
+
+    def get_dcp_scores_overlap_state(
+        self,
+        device: torch.device,
+        main_stream: torch.cuda.Stream,
+    ) -> tuple[
+        torch.cuda.Stream,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+        torch.cuda.Event,
+    ]:
+        return get_dcp_scores_overlap_state(device, main_stream)
+
+    def alloc_dcp_topk_buffers(
+        self,
+        num_actual_toks: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.topk_indices_buffer is not None
+        topk = self.topk_indices_buffer.shape[1]
+        packed = torch.empty(
+            num_actual_toks * topk,
+            dtype=self.topk_indices_buffer.dtype,
+            device=device,
+        )
+        indptr = torch.empty(
+            num_actual_toks + 1,
+            dtype=torch.int32,
+            device=device,
+        )
+        return packed, indptr
+
+    def uses_fast_dcp_scores_gather(
+        self,
+        num_actual_toks: int,
+        attn_metadata: ROCMAiterMLASparseMetadata | None = None,
+    ) -> bool:
+        """Whether `gather_dcp_scores` runs the ~4 us 1-shot Lamport kernel,
+        which is faster than a cross-stream HIP event fork/join round-trip."""
+        if self.dcp_scores is None or attn_metadata is None:
+            return False
+        dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        return can_use_lamport_dcp_scores_gather(
+            dcp_scores_buf[:num_actual_toks],
+            getattr(attn_metadata, "req_id_per_token", None),
+            getattr(attn_metadata, "seq_lens", None),
+            interleave=getattr(attn_metadata, "cp_kv_cache_interleave_size", 0),
+            num_prefills=getattr(attn_metadata, "num_prefills", 1),
+        )
+
+    def gather_dcp_scores(
+        self,
+        num_actual_toks: int,
+        attn_metadata: ROCMAiterMLASparseMetadata | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        assert self.dcp_scores is not None
+        dcp_scores_buf = dbo_token_rows(self.dcp_scores)
+        local_scores = dcp_scores_buf[:num_actual_toks]
+        if attn_metadata is not None:
+            fused = maybe_lamport_dcp_scores_gather(
+                local_scores,
+                attn_metadata.req_id_per_token,
+                attn_metadata.seq_lens,
+                interleave=attn_metadata.cp_kv_cache_interleave_size,
+                num_prefills=attn_metadata.num_prefills,
+            )
+            if fused is not None:
+                return fused
+        return dbo_comm_handoff(
+            get_dcp_group().all_gather,
+            local_scores.view(torch.int32),
+            0,
+        ).view(torch.float32)
+
+    def merge_gathered_dcp_scores(
+        self,
+        gathered_scores: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: ROCMAiterMLASparseMetadata,
+        num_actual_toks: int,
+        *,
+        out_slots: torch.Tensor | None = None,
+        out_indptr: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.topk_indices_buffer is not None
+        topk_buf = dbo_token_rows(self.topk_indices_buffer)
+        _, block_stride_rows = flat_kv_row_view(
+            kv_c_and_k_pe_cache, attn_metadata.block_size
+        )
+        if isinstance(gathered_scores, tuple):
+            scores, score_ends = gathered_scores
+        else:
+            scores, score_ends = transpose_and_bound_dcp_scores(
+                gathered_scores, self.dcp_world_size
+            )
+        return merge_dcp_scores(
+            scores,
+            topk_buf[:num_actual_toks],
+            attn_metadata.block_table,
+            self.dcp_rank,
+            self.dcp_world_size,
+            attn_metadata.block_size,
+            block_stride_rows,
+            req_id_per_token=attn_metadata.req_id_per_token[:num_actual_toks],
+            row_ends=score_ends,
+            out_slots=out_slots,
+            out_indptr=out_indptr,
+        )
+
+    def ensure_dcp_gather_workspace(self, shard_rows: int) -> None:
+        if self.dcp_gather_workspace is not None:
+            self.dcp_gather_workspace.ensure_capacity(shard_rows)
+
+    def _concat_mqa_q(
+        self, q: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        if not isinstance(q, tuple):
+            return q
+        ql_nope, q_pe = q
+        q_buf = dbo_token_rows(self.q_concat_buffer)[: ql_nope.shape[0]]
+        if q_pe.shape[-1] == 0:
+            q_buf.copy_(ql_nope)
+        elif q_buf.dtype == torch.float16:
+            torch.cat((ql_nope, q_pe), dim=-1, out=q_buf)
+        else:
+            ops.concat_mla_q(ql_nope, q_pe, q_buf)
+        return q_buf
+
+    def forward_mqa_dcp_gathered(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: ROCMAiterMLASparseMetadata,
+        gather: DCPPrefillGather,
+        layer: AttentionLayer,
+    ) -> torch.Tensor:
+        """Attend a pure-prefill DCP step's queries (local heads) over the
+        all-gathered fp8_ds_mla context: no query gather and no LSE combine."""
+        q = self._concat_mqa_q(q)
+        num_tokens = q.shape[0]
+        block_size = attn_metadata.block_size
+        kv_rows, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
+        assert self.dcp_gather_workspace is not None
+        shard, gathered = self.dcp_gather_workspace.get_slot(
+            dbo_current_ubatch_id(), gather.shard_rows
+        )
+        local_rows = gather.local_row_indices(block_stride_rows)
+        torch.index_select(
+            kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
+        )
+        dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
+
+        assert self.topk_indices_buffer is not None
+        token_offset = gather.num_decode_tokens
+        topk_start = attn_metadata.topk_start + token_offset
+        topk = dbo_token_rows(self.topk_indices_buffer)[
+            topk_start : topk_start + num_tokens
+        ]
+        req_ids = attn_metadata.req_id_per_token[
+            token_offset : token_offset + num_tokens
+        ]
+        gathered_topk, valid_counts = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            convert_dcp_gathered_req_index(
+                req_ids,
+                attn_metadata.block_table,
+                topk,
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                HAS_PREFILL_WORKSPACE=True,
+                prefill_workspace_request_ids=req_ids,
+                prefill_workspace_starts=gather.workspace_starts,
+                prefill_workspace_rank_stride=gather.shard_rows,
+                dcp_size=self.dcp_world_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+                return_valid_counts=True,
+            ),
+        )
+        indptr, packed = _compact_dcp_indices(gathered_topk, valid_counts)
+        output = torch.empty(
+            (num_tokens, q.shape[1], self.kv_lora_rank),
+            dtype=attn_metadata.attn_out_dtype,
+            device=q.device,
+        )
+        rocm_aiter_ops.triton_sparse_mla_fwd(
+            q,
+            gathered.unsqueeze(1),
+            output,
+            self.scale,
+            indptr,
+            packed,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            has_invalid=False,
+            return_lse=False,
+        )
+        return output
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: ROCMAiterMLASparseMetadata,
         layer: AttentionLayer,
+        *,
+        precomputed_dcp_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
+
+        if self.use_hisparse:
+            # The common path resolves top-k into the hot buffer and calls
+            # _forward_mqa_kernel.
+            return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
 
         fp8_attention = self.kv_cache_dtype.startswith("fp8")
         # fp8_ds_mla is an opaque per-token byte format (fp8 latent + per-128
@@ -1515,13 +2166,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     ql_nope, q_pe, layer._q_scale
                 )
             else:
-                q = self.q_concat_buffer[: ql_nope.shape[0]]
-                if q_pe.shape[-1] == 0:
-                    q.copy_(ql_nope)
-                elif q.dtype == torch.float16:
-                    torch.cat((ql_nope, q_pe), dim=-1, out=q)
-                else:
-                    ops.concat_mla_q(ql_nope, q_pe, q)
+                q = self._concat_mqa_q(q)
 
         num_actual_toks = q.shape[0]
 
@@ -1531,59 +2176,126 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         if self.dcp_world_size > 1:
             assert self.topk_indices_buffer is not None
-            score_only = self.dcp_scores is not None and not attn_metadata.num_prefills
-            if score_only:
-                from vllm.distributed import get_dcp_group
-
-                assert self.dcp_scores is not None
-
-                scores = (
-                    get_dcp_group()
-                    .all_gather(
-                        self.dcp_scores[:num_actual_toks].view(torch.int32), dim=1
-                    )
-                    .view(torch.float32)
-                )
-                token_pages = attn_metadata._dcp_token_pages
-                if token_pages is None or token_pages.shape[0] != num_actual_toks:
-                    token_pages = attn_metadata.block_table[
-                        attn_metadata.req_id_per_token[:num_actual_toks]
-                    ]
-                    attn_metadata._dcp_token_pages = token_pages
-                packed, indptr = merge_dcp_scores(
-                    scores,
-                    self.topk_indices_buffer[:num_actual_toks],
-                    token_pages,
-                    self.dcp_rank,
-                    self.dcp_world_size,
-                    attn_metadata.block_size,
-                    block_stride_rows,
-                )
+            if precomputed_dcp_topk is not None:
+                packed, indptr = precomputed_dcp_topk
                 compact = True
             else:
-                indices = triton_filter_and_convert_dcp_index(
-                    attn_metadata.req_id_per_token[:num_actual_toks],
-                    attn_metadata.block_table,
-                    self.topk_indices_buffer[:num_actual_toks],
-                    self.dcp_world_size,
-                    self.dcp_rank,
-                    attn_metadata.cp_kv_cache_interleave_size,
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    BLOCK_STRIDE_ROWS=block_stride_rows,
-                    NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
-                    compact_valid_to_front=False,
+                topk_buf = dbo_token_rows(self.topk_indices_buffer)
+                dcp_scores_buf = (
+                    dbo_token_rows(self.dcp_scores)
+                    if self.dcp_scores is not None
+                    else None
                 )
-                compact = attn_metadata.num_prefills == 0
-                if compact:
-                    indptr, packed = _compact_dcp_indices(indices)
-                else:
-                    indptr = (
-                        torch.arange(
-                            num_actual_toks + 1, dtype=torch.int32, device=q.device
+                ubatch_id = dbo_current_ubatch_id()
+                prefill_score_state = (
+                    self._dcp_scores_prefill_state[ubatch_id]
+                    if self._dcp_scores_prefill_state is not None
+                    and ubatch_id < len(self._dcp_scores_prefill_state)
+                    else False
+                )
+                score_only = (
+                    dcp_scores_buf is not None
+                    and attn_metadata.dcp_prefill_gather is None
+                    and (
+                        not attn_metadata.num_prefills
+                        or (
+                            prefill_score_state
+                            and num_actual_toks <= dcp_scores_buf.shape[0]
                         )
-                        * attn_metadata.topk_tokens
                     )
-                    packed = cast(torch.Tensor, indices).flatten()
+                )
+                # VLLM_ROCM_DSA_MULTISTREAM: the aux stream already gathered and
+                # merged the scores; wait for it and take its CSR slots.
+                ms_state = getattr(self, "_dsa_ms_state", None)
+                ms_merged = (
+                    ms_state.take_pending(num_actual_toks)
+                    if ms_state is not None
+                    and score_only
+                    and not attn_metadata.num_prefills
+                    else None
+                )
+                if ms_merged is not None:
+                    packed, indptr = ms_merged
+                    compact = True
+                elif score_only:
+                    akr_dsa = (
+                        getattr(self, "_akr_dsa", None)
+                        if not attn_metadata.num_prefills
+                        else None
+                    )
+                    akr_merged = None
+                    if akr_dsa is not None and dcp_scores_buf is not None:
+                        token_pages = getattr(attn_metadata, "_dcp_token_pages", None)
+                        if (
+                            token_pages is None
+                            or token_pages.shape[0] != num_actual_toks
+                        ):
+                            token_pages = attn_metadata.block_table[
+                                attn_metadata.req_id_per_token[:num_actual_toks]
+                            ]
+                            attn_metadata._dcp_token_pages = token_pages
+                        akr_merged = akr_dsa.gather_merge(
+                            dcp_scores_buf[:num_actual_toks],
+                            topk_buf[:num_actual_toks],
+                            token_pages,
+                            attn_metadata.block_size,
+                            block_stride_rows,
+                        )
+                    if akr_merged is not None:
+                        packed, indptr = akr_merged
+                    else:
+                        gathered_scores = self.gather_dcp_scores(
+                            num_actual_toks, attn_metadata
+                        )
+                        if isinstance(gathered_scores, tuple):
+                            scores, score_ends = gathered_scores
+                        else:
+                            scores, score_ends = transpose_and_bound_dcp_scores(
+                                gathered_scores, self.dcp_world_size
+                            )
+                        packed, indptr = merge_dcp_scores(
+                            scores,
+                            topk_buf[:num_actual_toks],
+                            attn_metadata.block_table,
+                            self.dcp_rank,
+                            self.dcp_world_size,
+                            attn_metadata.block_size,
+                            block_stride_rows,
+                            req_id_per_token=attn_metadata.req_id_per_token[
+                                :num_actual_toks
+                            ],
+                            row_ends=score_ends,
+                        )
+                    compact = True
+                else:
+                    indices = triton_filter_and_convert_dcp_index(
+                        attn_metadata.req_id_per_token[:num_actual_toks],
+                        attn_metadata.block_table,
+                        topk_buf[:num_actual_toks],
+                        self.dcp_world_size,
+                        self.dcp_rank,
+                        attn_metadata.cp_kv_cache_interleave_size,
+                        BLOCK_SIZE=attn_metadata.block_size,
+                        BLOCK_STRIDE_ROWS=block_stride_rows,
+                        NUM_TOPK_TOKENS=attn_metadata.topk_tokens,
+                        compact_valid_to_front=False,
+                    )
+                    compact = True
+                    indptr, packed = _compact_dcp_indices(indices)
+            akr_dsa = getattr(self, "_akr_dsa", None)
+            if akr_dsa is not None and not attn_metadata.num_prefills:
+                # Kimi-K3.1 amd_kernels: the DCP decode kernel (bf16 out, natural-log
+                # lse)
+                akr_out = akr_dsa.sparse_mla_decode(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    indptr,
+                    packed,
+                    self.scale,
+                    attn_metadata.attn_out_dtype,
+                )
+                if akr_out is not None:
+                    return akr_out
             output = torch.empty(
                 (q.shape[0], q.shape[1], self.kv_lora_rank),
                 dtype=attn_metadata.attn_out_dtype,
@@ -1614,7 +2326,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             assert self.topk_indices_buffer is not None
             topk_start = attn_metadata.topk_start
             topk_indices = fit_kpool_indices_to_aiter(
-                self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
+                dbo_token_rows(self.topk_indices_buffer)[
+                    topk_start : topk_start + num_actual_toks
+                ],
                 attn_metadata.topk_tokens,
             )
 
@@ -1681,3 +2395,69 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         return self._forward_mla(
             layer, mla_padded_q, kv_c_and_k_pe_cache.unsqueeze(1), attn_metadata
         )
+
+    def _forward_mqa_kernel(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        valid_counts: torch.Tensor,
+        *,
+        layer: AttentionLayer,
+        block_size: int,
+        is_decode: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """HiSparse attention over physical rows of the hot buffer or staging."""
+        fp8_dtype = current_platform.fp8_dtype()
+        fp8_attention = self.kv_cache_dtype.startswith("fp8")
+        q_buf, indptr_buf, indices_buf = current_workspace_manager().get_simultaneous(
+            *self._hisparse_scratch_specs
+        )
+        if isinstance(q, tuple):
+            ql_nope, q_pe = q
+            if fp8_attention:
+                q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
+                    ql_nope, q_pe, layer._q_scale
+                )
+            else:
+                q = q_buf[: ql_nope.shape[0]]
+                ops.concat_mla_q(ql_nope, q_pe, q)
+        elif fp8_attention and q.dtype != fp8_dtype:
+            original_q_shape = q.shape
+            q, _ = ops.scaled_fp8_quant(q.view(q.shape[0], -1), layer._q_scale)
+            q = q.view(original_q_shape)
+        # Physical top-k are flat rows: the hot buffer and the staged prefill
+        # rows are compact, so their block size need not match block_size.
+        if kv_cache.is_contiguous():
+            kv_rows = kv_cache.view(-1, kv_cache.shape[-1])
+        else:
+            kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
+        if fp8_attention:
+            kv_rows = kv_rows.view(fp8_dtype)
+
+        num_tokens = topk_indices.shape[0]
+        indptr = indptr_buf[: num_tokens + 1]
+        compact_topk_to_ragged(topk_indices, valid_counts, indptr, indices_buf)
+        output = torch.empty(
+            [num_tokens, self.num_heads, self.kv_lora_rank],
+            dtype=self.q_concat_buffer.dtype,
+            device=q.device,
+        )
+        rocm_aiter_ops.triton_sparse_mla_fwd(
+            q,
+            kv_rows.view(-1, 1, 1, q.shape[-1]),
+            output,
+            self.scale,
+            indptr,
+            indices_buf,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            q_scale=layer._q_scale if fp8_attention else None,
+            kv_scale=layer._k_scale if fp8_attention else None,
+            attn_sink=None,
+            has_invalid=False,
+        )
+        # Graph padding rows select no keys, and the no-sink normalization of
+        # an empty row is NaN.
+        output.masked_fill_((valid_counts == 0)[:, None, None], 0)
+        return output, None

@@ -143,6 +143,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        pcp_all_keys: torch.Tensor | None = None,
+        pcp_num_rows: int | None = None,
     ) -> CompressorMetadata:
         num_tokens = common_attn_metadata.slot_mapping.numel() // self.pcp_size
         positions = common_attn_metadata.positions
@@ -169,20 +171,40 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             token_to_req_indices=token_to_req_indices,
         )
         if self.pcp_size > 1:
-            self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
+            self._link_pcp_chunks(
+                metadata,
+                common_attn_metadata.num_reqs,
+                positions,
+                all_keys=pcp_all_keys,
+                num_rows=pcp_num_rows,
+            )
         return metadata
 
     def _link_pcp_chunks(
-        self, metadata: CompressorMetadata, num_reqs: int, positions: torch.Tensor
+        self,
+        metadata: CompressorMetadata,
+        num_reqs: int,
+        positions: torch.Tensor,
+        *,
+        all_keys: torch.Tensor | None = None,
+        num_rows: int | None = None,
     ) -> None:
         """Link ratio-2 groups split across PCP chunks and pick the ring writes.
 
         Gather chunk tails to find predecessors and the newest ring rows. With
         speculative decoding, retain a full ring so rejected tokens can roll back.
+        When the caller holds every rank's keys and uniform row count (token
+        parallel), `all_keys` and `num_rows` skip the key all-gather and size
+        the runtime tail gather tightly to the batch.
         """
         num_tokens = metadata.slot_mapping.numel()
         # Equal on every rank, so the gathers line up.
-        num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
+        max_rows = (
+            2 * self.vllm_config.scheduler_config.max_num_seqs
+            if num_rows is None
+            else num_rows
+        )
+        num_rows = min(num_tokens, max_rows)
         num_reqs = min(num_reqs, num_rows)
         query_start_loc = metadata.query_start_loc.long()
         starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)
@@ -199,13 +221,18 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             (num_rows, self.tail_size), dtype=torch.int64, device=self.device
         )
         gather_tokens[:num_reqs] = tokens
-        local_keys = torch.full_like(gather_tokens, -1)
-        local_keys[:num_reqs] = key(
-            torch.where(valid, metadata.slot_mapping[tokens], -1), positions[tokens]
-        )
-        local_keys = local_keys.flatten()
-        assert self.cp_group is not None
-        sorted_keys, order = self.cp_group.all_gather(local_keys, dim=0).sort()
+        if all_keys is None:
+            local_keys = torch.full_like(gather_tokens, -1)
+            local_keys[:num_reqs] = key(
+                torch.where(valid, metadata.slot_mapping[tokens], -1),
+                positions[tokens],
+            )
+            local_keys = local_keys.flatten()
+            assert self.cp_group is not None
+            all_keys = self.cp_group.all_gather(local_keys, dim=0)
+        else:
+            assert all_keys.numel() == self.pcp_size * num_rows * self.tail_size
+        sorted_keys, order = all_keys.sort()
 
         blocks, sorted_positions = sorted_keys >> 32, sorted_keys & 0xFFFFFFFF
         if self.tail_size > 1:
@@ -293,6 +320,10 @@ class DeepseekCompressor(nn.Module):
     indexer K kernels, which the attention layer can schedule concurrently.
     """
 
+    # ROCm DeepSeek-V4.1 amd_kernels route `compressor` (amd/akr_attn), set at
+    # load
+    akr: Any = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -302,6 +333,7 @@ class DeepseekCompressor(nn.Module):
         rotate: bool = False,
         prefix: str = "",
         k_cache_prefix="",
+        footer_scales: bool = False,
     ):
         super().__init__()
         if compress_ratio not in (1, 2):
@@ -313,9 +345,9 @@ class DeepseekCompressor(nn.Module):
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
-        self.rotate = rotate
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
+        self.footer_scales = footer_scales
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.cp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.cp_group.rank_in_group if self.cp_group else 0
@@ -368,6 +400,27 @@ class DeepseekCompressor(nn.Module):
         self.pcp_rank = 0 if group is None else group.rank_in_group
         self.cp_group = group
 
+    def local_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
+        """Select this rank's chunk-tail rows for ratio-2 state linking."""
+        if self.state_cache is None or self.pcp_size <= 1:
+            return None
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None
+        state_metadata = cast(
+            CompressorMetadata, attn_metadata[self.state_cache.prefix]
+        )
+        assert state_metadata.gather_tokens is not None
+        return kv_score[state_metadata.gather_tokens]
+
+    def gather_prev_rows(self, kv_score: torch.Tensor) -> torch.Tensor | None:
+        """Gather PCP/token-parallel chunk tails for ratio-2 state linking."""
+        local_rows = self.local_prev_rows(kv_score)
+        if local_rows is None:
+            return None
+        assert self.cp_group is not None
+        return self.cp_group.all_gather(local_rows, dim=0)
+
     def forward(
         self,
         # [num_tokens, (2 if has_gate else 1) * self.head_dim]
@@ -376,6 +429,7 @@ class DeepseekCompressor(nn.Module):
         positions: torch.Tensor,
         rotary_emb: RotaryEmbedding | None = None,
         group: GroupCoordinator | None = None,
+        prev_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Save states and return the BF16 latent for cache insertion and indexing.
 
@@ -387,17 +441,26 @@ class DeepseekCompressor(nn.Module):
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
             return None
+        if self.akr is not None:
+            from vllm.models.deepseek_v41.amd import akr_attn
+
+            # amd_kernels route `compressor` (attention.compressor_insert): one
+            # launch saves the state and inserts the main and indexer keys
+            if akr_attn.compress_insert(self, kv_score, positions, attn_metadata):
+                return None
         pcp_size, pcp_rank = self.pcp_size, self.pcp_rank
         if group is not None:
             assert self.state_cache is None
             pcp_size, pcp_rank = group.world_size, group.rank_in_group
 
-        prev_rows = prev_row_indices = ring_write_slots = None
+        prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
+            prev_rows = None
             state_cache = query_start_loc = token_to_req_indices = None
             slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
             if pcp_size > 1:
-                slot_mapping = slot_mapping.chunk(pcp_size)[pcp_rank]
+                start = pcp_rank * kv_score.shape[0]
+                slot_mapping = slot_mapping[start : start + kv_score.shape[0]]
         else:
             state_metadata = cast(
                 CompressorMetadata, attn_metadata[self.state_cache.prefix]
@@ -407,13 +470,12 @@ class DeepseekCompressor(nn.Module):
             query_start_loc = state_metadata.query_start_loc
             token_to_req_indices = state_metadata.token_to_req_indices
             if self.pcp_size > 1:
-                assert state_metadata.gather_tokens is not None
-                assert self.cp_group is not None
-                prev_rows = self.cp_group.all_gather(
-                    kv_score[state_metadata.gather_tokens], dim=0
-                )
+                if prev_rows is None:
+                    prev_rows = self.gather_prev_rows(kv_score)
                 prev_row_indices = state_metadata.prev_row_indices
                 ring_write_slots = state_metadata.ring_write_slots
+            else:
+                prev_rows = None
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
         if rotary_emb is not None and pcp_size == 1:
@@ -445,6 +507,7 @@ class DeepseekCompressor(nn.Module):
             kv_cache=kv_cache,
             kv_slot_mapping=kv_slot_mapping,
             cos_sin_cache=cos_sin_cache,
+            footer_scales=self.footer_scales,
         )
         if prev_rows is not None:
             assert state_cache is not None and ring_write_slots is not None
@@ -483,4 +546,5 @@ class DeepseekCompressor(nn.Module):
             k_cache_metadata.slot_mapping,
             self.compress_ratio,
             fp8_scale=fp8_scale,
+            footer_scales=self.footer_scales,
         )

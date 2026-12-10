@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.utils.humming.linear import (
     convert_linear_layer_to_humming_standard,
     get_humming_linear_compute_config,
     prepare_humming_linear_layer_config,
+    retire_unused_humming_params,
 )
 from vllm.model_executor.layers.quantization.utils.humming.moe import (
     HummingMoEQuantConfig,
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.quantization.utils.humming.moe import (
     get_humming_moe_quant_config,
     make_humming_moe_kernel,
     make_humming_moe_quant_config,
+    prepare_humming_moe_configs_for_pre_processed,
     select_humming_moe_experts,
     stage_moe_weights_for_humming,
 )
@@ -48,6 +50,8 @@ __all__ = [
     "convert_linear_layer_to_humming_standard",
     "get_humming_linear_compute_config",
     "prepare_humming_linear_layer_config",
+    "prepare_humming_moe_configs_for_pre_processed",
+    "retire_unused_humming_params",
     "prefers_humming",
     "prioritize_humming",
     "make_humming_moe_kernel",

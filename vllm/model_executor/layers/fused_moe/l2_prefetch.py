@@ -11,9 +11,11 @@ The prefetch only moves data into the cache: outputs are unchanged.
 """
 
 from collections.abc import Iterable
+from itertools import pairwise
 
 import torch
 
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
@@ -81,23 +83,30 @@ class L2Prefetcher:
         # TMA bulk prefetch needs SM90 or newer.
         return current_platform.is_cuda() and current_platform.has_device_capability(90)
 
-    def fork(self, tensors: Iterable[object]) -> bool:
+    def fork(self, tensors: Iterable[object], table: L2Prefetch | None = None) -> bool:
         """Prefetch the leading bytes of the CUDA tensors among `tensors`, in
-        proportion to their sizes, up to the L2 budget. Returns whether anything
-        was launched."""
+        proportion to their sizes, up to the L2 budget, then all of `table`
+        (counted against the budget first). Returns whether anything was
+        launched."""
         views = [v for t in tensors if (v := _byte_view(t)) is not None]
         total = sum(v.numel() for v in views)
-        if total == 0:
+        table_bytes = table.nbytes if table is not None else 0
+        share = min(1.0, max(self.budget - table_bytes, 0) / total) if total else 0.0
+        launches = [
+            (view, num_bytes)
+            for view in views
+            if (num_bytes := int(view.numel() * share) // 16 * 16)
+        ]
+        if not launches and table_bytes == 0:
             return False
-        share = min(1.0, self.budget / total)
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
-            for view in views:
-                num_bytes = int(view.numel() * share) // 16 * 16
-                if num_bytes:
-                    _l2_prefetch_kernel[(_PROGRAMS,)](
-                        view, num_bytes, CHUNK=_CHUNK_BYTES, LANES=32, num_warps=1
-                    )
+            for view, num_bytes in launches:
+                _l2_prefetch_kernel[(_PROGRAMS,)](
+                    view, num_bytes, CHUNK=_CHUNK_BYTES, LANES=32, num_warps=1
+                )
+            if table is not None and table_bytes:
+                table.launch()
         return True
 
     def join(self) -> None:
@@ -116,3 +125,24 @@ def get_l2_prefetcher() -> L2Prefetcher | None:
     if index not in _prefetchers:
         _prefetchers[index] = L2Prefetcher(torch.device("cuda", index))
     return _prefetchers[index]
+
+
+def prefetch_next_attention(layers: Iterable[torch.nn.Module]) -> None:
+    """Stage each MoE layer's next attention projections (and EPLB routing
+    tables, when present) in L2 while its EP combine runs."""
+    for layer, next_layer in pairwise(layers):
+        shared = getattr(
+            getattr(getattr(layer, "mlp", None), "experts", None),
+            "shared_experts",
+            None,
+        )
+        next_attn = getattr(next_layer, "self_attn", None)
+        if shared is not None and next_attn is not None:
+            shared.prefetch_after = (next_attn,)
+            next_eplb = getattr(
+                getattr(getattr(next_layer, "mlp", None), "experts", None),
+                "eplb_state",
+                None,
+            )
+            if next_eplb is not None:
+                shared.prefetch_after_eplb = next_eplb

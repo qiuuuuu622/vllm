@@ -6,12 +6,12 @@ import os
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 import zmq
@@ -113,6 +113,9 @@ class EngineZmqAddresses:
     # Not used by engine, just relayed to front-end in handshake response.
     # Only required for external DP LB case.
     frontend_stats_publish_address: str | None = None
+    # Private KV event address of the Rust frontend, which the KV event
+    # publisher binds in addition to its configured endpoint.
+    kv_events: str | None = None
 
 
 @dataclass(slots=True)
@@ -1217,6 +1220,9 @@ class CoreEngineLaunch:
     # Frontend processes to watch during engine startup; may be assigned by
     # the caller before the startup barrier runs on context manager exit.
     watched_frontend_processes: Sequence[FrontendProcess] = ()
+    # Whether to give each engine a private KV event address for the Rust
+    # frontend; may be set like `watched_frontend_processes`.
+    assign_kv_event_addresses: bool = False
 
 
 @contextlib.contextmanager
@@ -1255,14 +1261,24 @@ def launch_core_engines(
 
     coord_store = None
 
-    create_coord_store = (
+    create_elastic_coord_store = (
         parallel_config.enable_elastic_ep
         and parallel_config.data_parallel_backend != "ray"
         and dp_rank == 0
         and not parallel_config._coord_store_port
     )
+    # Hold a coordination TCPStore for any online DP master (including
+    # headless API-server-only rank-0 frontends with local_engine_count == 0)
+    # so engines pick DP master ports at bind time with zero TOCTOU window.
+    create_dp_coord_store = (
+        dp_size > 1
+        and not offline_mode
+        and dp_rank == 0
+        and not parallel_config.enable_elastic_ep
+        and not parallel_config._coord_store_port
+    )
 
-    if create_coord_store:
+    if create_elastic_coord_store or create_dp_coord_store:
         from vllm.distributed.utils import create_tcp_store
 
         coord_store = create_tcp_store(
@@ -1273,11 +1289,18 @@ def launch_core_engines(
             wait_for_workers=False,
         )
         parallel_config._coord_store_port = coord_store.port
-        logger.info(
-            "Created Elastic EP coordination TCPStore on %s:%d",
-            host,
-            coord_store.port,
-        )
+        if create_elastic_coord_store:
+            logger.info(
+                "Created Elastic EP coordination TCPStore on %s:%d",
+                host,
+                coord_store.port,
+            )
+        else:
+            logger.debug(
+                "Created DP coordination TCPStore on %s:%d",
+                host,
+                coord_store.port,
+            )
 
     if run_coordinator:
         coordinator = DPCoordinator(
@@ -1285,38 +1308,26 @@ def launch_core_engines(
             enable_wave_coordination=vllm_config.model_config.is_moe,
             logging_config=vllm_config.logging_config,
         )
-
-        addresses.coordinator_input, addresses.coordinator_output = (
-            coordinator.get_engine_socket_addresses()
-        )
-        addresses.frontend_stats_publish_address = (
-            coordinator.get_stats_publish_address()
-        )
-
         logger.info("Started DP Coordinator process (PID: %d)", coordinator.proc.pid)
         if coord_store is not None:
             coordinator._coord_store = coord_store
     else:
         coordinator = None
 
-    # Hold a coordination TCPStore (alive for this frame) so engines pick DP
-    # master ports at bind time; pre-allocated ports can be taken before use.
-    if (
-        dp_size > 1
-        and not offline_mode
-        and dp_rank == 0
-        and local_engine_count > 0
-        and not parallel_config.enable_elastic_ep
-    ):
-        from vllm.distributed.utils import create_tcp_store
-
-        coord_store = create_tcp_store(
-            host, 0, is_master=True, world_size=-1, wait_for_workers=False
-        )
-        parallel_config._coord_store_port = coord_store.port
+    def wait_for_coordinator() -> None:
+        # Called after starting the engines, so they overlap coordinator startup.
+        if coordinator is not None:
+            coordinator.wait_for_startup()
+            addresses.coordinator_input, addresses.coordinator_output = (
+                coordinator.get_engine_socket_addresses()
+            )
+            addresses.frontend_stats_publish_address = (
+                coordinator.get_stats_publish_address()
+            )
 
     if parallel_config.data_parallel_backend == "ray":
         logger.info("Starting ray-based data parallel backend")
+        wait_for_coordinator()
 
         engine_actor_manager = CoreEngineActorManager(
             vllm_config=vllm_config,
@@ -1396,6 +1407,13 @@ def launch_core_engines(
         else:
             local_engine_manager = None
 
+        try:
+            wait_for_coordinator()
+        except BaseException:
+            if local_engine_manager is not None:
+                local_engine_manager.shutdown()
+            raise
+
         if (
             coord_store is not None
             and coordinator is None
@@ -1441,6 +1459,98 @@ def wait_for_engine_startup(
     # (engine index, parallel config hash) of the first READY engine, which
     # the other engines' hashes are compared with.
     reference_config_hash: tuple[int, str | None] | None = None
+
+    send_dp_rendezvous = coordinated_dp and not (
+        parallel_config.local_engines_only and parallel_config.data_parallel_rank > 0
+    )
+    # When no frontend-owned coordination store is running, defer non-rank-0
+    # INIT replies until rank 0's HELLO arrives so its bind-first coord store
+    # port can be broadcast to all ranks.
+    await_rank0_coord_store = (
+        send_dp_rendezvous
+        and not parallel_config._coord_store_port
+        and not parallel_config.enable_elastic_ep
+        and any(int.from_bytes(e.identity, "little") == 0 for e in core_engines)
+    )
+    pending_hellos: list[tuple[CoreEngine, bytes, bool]] = []
+    pending_readys: list[tuple[CoreEngine, int, bool, dict[str, Any]]] = []
+
+    def _send_init(target_engine: CoreEngine, target_identity: bytes, is_local: bool):
+        parallel_config_payload: dict[str, int | str | list[int]] = {}
+        if send_dp_rendezvous:
+            parallel_config_payload = {
+                k: getattr(parallel_config, k)
+                for k in (
+                    "data_parallel_master_ip",
+                    "data_parallel_master_port",
+                    "_data_parallel_master_port_list",
+                    "_coord_store_port",
+                    "data_parallel_size",
+                )
+            }
+            if (
+                parallel_config.enable_elastic_ep
+                and not parallel_config._coord_store_port
+            ):
+                raise RuntimeError(
+                    "Elastic EP startup requires a coordination TCPStore "
+                    "port before engine handshake."
+                )
+        addresses = launch.addresses
+        if launch.assign_kv_event_addresses:
+            kv_events = get_open_zmq_ipc_path() if is_local else "tcp://*:0"
+            addresses = replace(addresses, kv_events=kv_events)
+        init_message = msgspec.msgpack.encode(
+            EngineHandshakeMetadata(
+                addresses=addresses,
+                parallel_config=parallel_config_payload,
+            )
+        )
+        handshake_socket.send_multipart((target_identity, init_message), copy=False)
+        conn_pending[0 if is_local else 1] -= 1
+        start_pending[0 if is_local else 1] += 1
+        target_engine.state = CoreEngineState.CONNECTED
+
+    def _handle_ready(
+        target_engine: CoreEngine,
+        target_index: int,
+        is_local: bool,
+        ready_msg: dict[str, Any],
+    ) -> None:
+        nonlocal reference_config_hash
+        coord_store_port = ready_msg.get("coord_store_port")
+        if coord_store_port is not None and is_local:
+            parallel_config._coord_store_port = coord_store_port
+        num_redundant_experts = ready_msg.get("num_redundant_experts")
+        if num_redundant_experts is not None and is_local:
+            parallel_config.eplb_config.num_redundant_experts = num_redundant_experts
+        elastic_ep_max_dp_size = ready_msg.get("elastic_ep_max_dp_size")
+        if elastic_ep_max_dp_size is not None and is_local:
+            parallel_config.elastic_ep_max_dp_size = elastic_ep_max_dp_size
+
+        # Validate config hash consistency across DP workers for MoE models.
+        # Compare possibly-updated engine config hashes with each other.
+        if coordinated_dp:
+            worker_config_hash = ready_msg.get("parallel_config_hash")
+            if reference_config_hash is None:
+                reference_config_hash = (target_index, worker_config_hash)
+            elif worker_config_hash != reference_config_hash[1]:
+                reference_index, reference_hash = reference_config_hash
+                raise RuntimeError(
+                    f"Configuration mismatch detected for engine "
+                    f"{target_index}. All DP workers must have identical "
+                    f"configurations for parameters that affect collective "
+                    f"communication (e.g., enable_eplb, "
+                    f"eplb_config.log_balancedness). "
+                    f"Worker hash: {worker_config_hash}, "
+                    f"Expected hash: {reference_hash} (engine "
+                    f"{reference_index}). "
+                    f"Please ensure all workers are started with the same "
+                    f"command-line arguments."
+                )
+
+        start_pending[0 if is_local else 1] -= 1
+        target_engine.state = CoreEngineState.READY
 
     # 1. Engine processes
     if isinstance(launch.engine_manager, CoreEngineProcManager):
@@ -1536,76 +1646,37 @@ def wait_for_engine_startup(
                 )
 
         if status == "HELLO" and engine.state == CoreEngineState.NEW:
-            # Send init message with DP config info.
-            parallel_config_payload: dict[str, int | str | list[int]] = {}
-            if coordinated_dp and not (
-                parallel_config.local_engines_only
-                and parallel_config.data_parallel_rank > 0
-            ):
-                parallel_config_payload = {
-                    k: getattr(parallel_config, k)
-                    for k in (
-                        "data_parallel_master_ip",
-                        "data_parallel_master_port",
-                        "_data_parallel_master_port_list",
-                        "_coord_store_port",
-                        "data_parallel_size",
-                    )
-                }
-                if (
-                    parallel_config.enable_elastic_ep
-                    and not parallel_config._coord_store_port
-                ):
+            if await_rank0_coord_store:
+                if eng_index == 0:
+                    hello_coord_port = msg.get("coord_store_port")
+                    if hello_coord_port:
+                        parallel_config._coord_store_port = int(hello_coord_port)
+                    await_rank0_coord_store = False
+                    _send_init(engine, eng_identity, local)
+                    for p_engine, p_identity, p_local in pending_hellos:
+                        _send_init(p_engine, p_identity, p_local)
+                    pending_hellos.clear()
+                    for p_engine, p_idx, p_local, p_msg in pending_readys:
+                        _handle_ready(p_engine, p_idx, p_local, p_msg)
+                    pending_readys.clear()
+                elif any(p_eng is engine for p_eng, _, _ in pending_hellos):
                     raise RuntimeError(
-                        "Elastic EP startup requires a coordination TCPStore "
-                        "port before engine handshake."
+                        f"Unexpected {status} message for "
+                        f"{'local' if local else 'remote'} engine "
+                        f"{eng_index} in {engine.state} state."
                     )
-            init_message = msgspec.msgpack.encode(
-                EngineHandshakeMetadata(
-                    addresses=launch.addresses,
-                    parallel_config=parallel_config_payload,
-                )
-            )
-            handshake_socket.send_multipart((eng_identity, init_message), copy=False)
-            conn_pending[0 if local else 1] -= 1
-            start_pending[0 if local else 1] += 1
-            engine.state = CoreEngineState.CONNECTED
+                else:
+                    pending_hellos.append((engine, eng_identity, local))
+            else:
+                _send_init(engine, eng_identity, local)
         elif status == "READY" and engine.state == CoreEngineState.CONNECTED:
-            coord_store_port = msg.get("coord_store_port")
-            if coord_store_port is not None and local:
-                parallel_config._coord_store_port = coord_store_port
-            num_redundant_experts = msg.get("num_redundant_experts")
-            if num_redundant_experts is not None and local:
-                parallel_config.eplb_config.num_redundant_experts = (
-                    num_redundant_experts
-                )
-            elastic_ep_max_dp_size = msg.get("elastic_ep_max_dp_size")
-            if elastic_ep_max_dp_size is not None and local:
-                parallel_config.elastic_ep_max_dp_size = elastic_ep_max_dp_size
-
-            # Validate config hash consistency across DP workers for MoE models.
-            # Compare possibly-updated engine config hashes with each other.
-            if coordinated_dp:
-                worker_config_hash = msg.get("parallel_config_hash")
-                if reference_config_hash is None:
-                    reference_config_hash = (eng_index, worker_config_hash)
-                elif worker_config_hash != reference_config_hash[1]:
-                    reference_index, reference_hash = reference_config_hash
-                    raise RuntimeError(
-                        f"Configuration mismatch detected for engine "
-                        f"{eng_index}. All DP workers must have identical "
-                        f"configurations for parameters that affect collective "
-                        f"communication (e.g., enable_eplb, "
-                        f"eplb_config.log_balancedness). "
-                        f"Worker hash: {worker_config_hash}, "
-                        f"Expected hash: {reference_hash} (engine "
-                        f"{reference_index}). "
-                        f"Please ensure all workers are started with the same "
-                        f"command-line arguments."
-                    )
-
-            start_pending[0 if local else 1] -= 1
-            engine.state = CoreEngineState.READY
+            _handle_ready(engine, eng_index, local, msg)
+        elif (
+            status == "READY"
+            and await_rank0_coord_store
+            and any(p_eng is engine for p_eng, _, _ in pending_hellos)
+        ):
+            pending_readys.append((engine, eng_index, local, msg))
         else:
             raise RuntimeError(
                 f"Unexpected {status} message for "

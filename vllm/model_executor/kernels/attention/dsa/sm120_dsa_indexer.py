@@ -40,16 +40,39 @@ def use_sm120_dsa_indexer(
     )
 
 
+def can_use_sm120_dcp_kv_gather(
+    topk_backend: str,
+    *,
+    num_heads: int,
+    head_dim: int,
+    topk: int,
+    use_mx_scales: bool = False,
+    use_fp4_cache: bool = False,
+) -> bool:
+    """Whether the SM120 fused DSA indexer can score DCP-gathered full KV."""
+    return (
+        topk_backend in ("auto", "flashinfer_sm120")
+        and not use_mx_scales
+        and num_heads in SM120_DSA_INDEXER_HEADS
+        and head_dim == SM120_DSA_INDEXER_HEAD_DIM
+        and 1 <= topk <= SM120_DSA_INDEXER_MAX_TOPK
+        and has_flashinfer_sm120_dsa_indexer()
+    )
+
+
 def warmup_sm120_dsa_indexer_decode(
     device: torch.device,
     max_decode_rows: int,
+    *,
+    has_candidate_source: bool = False,
 ) -> None:
     """Eagerly allocate SM120 paged-decode long-row state outside graph capture.
 
     `flashinfer.experimental.sm120_dsa_indexer` allocates and zeroes a
-    per-device long-row selection workspace on first use and forbids doing so
-    inside CUDA graph capture. Pre-allocating it during the profiling dummy run
-    keeps subsequent graph captures self-contained.
+    per-device long-row selection workspace on first use (slot 0 for row top-k,
+    slot 1 for candidate-source block top-k) and forbids doing so inside CUDA
+    graph capture. Pre-allocating it during the profiling dummy run keeps
+    subsequent graph captures self-contained.
     """
     if max_decode_rows <= 0 or device.type != "cuda":
         return
@@ -59,6 +82,8 @@ def warmup_sm120_dsa_indexer_decode(
         from flashinfer.experimental.sm120_dsa_indexer._api import _decode_long_ws
 
         _decode_long_ws(device, max_decode_rows)
+        if has_candidate_source:
+            _decode_long_ws(device, max_decode_rows, slot=1)
     except Exception:
         logger.debug(
             "Skipping eager SM120 DSA indexer decode workspace pre-allocation.",
@@ -78,6 +103,10 @@ def sm120_dsa_indexer_prefill(
     max_seqlen_k: int,
     topk_dst: torch.Tensor,
     q_scale: torch.Tensor | None = None,
+    *,
+    candidate_blocks: torch.Tensor | None = None,
+    candidate_out: torch.Tensor | None = None,
+    candidate_block_size: int = 8,
 ) -> None:
     """Fused SM120 ragged prefill scoring + exact top-k (indices only)."""
     from flashinfer.dsa_indexer import dsa_indexer_det_topk
@@ -89,6 +118,11 @@ def sm120_dsa_indexer_prefill(
         topk_dst.shape[1],
         ratio,
     )
+    extra_kwargs: dict[str, object] = {}
+    if candidate_blocks is not None or candidate_out is not None:
+        extra_kwargs["candidate_blocks"] = candidate_blocks
+        extra_kwargs["candidate_out"] = candidate_out
+        extra_kwargs["candidate_block_size"] = candidate_block_size
     dsa_indexer_det_topk(
         q,
         k,
@@ -104,6 +138,7 @@ def sm120_dsa_indexer_prefill(
         indices=topk_dst,
         return_scores=False,
         backend="sm120",
+        **extra_kwargs,
     )
 
 

@@ -4,6 +4,7 @@ import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -15,11 +16,13 @@ from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.eplb import initial_placement
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.decode_gemv import (
     apply_gated_silu,
+    apply_gated_silu_mlp,
     pair_gate_up,
 )
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -30,7 +33,11 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_pre_broadcast_tilelang,
     mhc_pre_tilelang,
 )
-from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import (
+    SiluAndMul,
+    SiluAndMulWithClamp,
+    silu_and_mul_with_clamp,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -40,10 +47,12 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.layer import expert_params_lookup
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -94,8 +103,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
-
-logger = init_logger(__name__)
 
 
 class MegaGateRoutingMetadata(typing.NamedTuple):
@@ -192,19 +199,58 @@ class DeepseekV4MLP(nn.Module):
         # (limit, alpha, beta) when the FP8 decode GEMV of gate_up_proj writes
         # the activation.
         self.gated_silu: tuple[float, float, float] | None = None
+        # Padded K width expected by b12x MXFP8 down_proj (0 when unpadded).
+        self._down_proj_padded_k: int = 0
+        self._fused_gated_mlp: bool = False
 
     def process_weights_after_loading(self) -> None:
         act = self.act_fn
         self.gated_silu = None
         if isinstance(act, SiluAndMulWithClamp) and pair_gate_up(self.gate_up_proj):
             self.gated_silu = (act.swiglu_limit, act.alpha, act.beta)
+        padded_k_weight = getattr(self.down_proj, "b12x_mxfp8_padded_k_weight", None)
+        self._down_proj_padded_k = (
+            int(padded_k_weight.in_features) if padded_k_weight is not None else 0
+        )
+        self._fused_gated_mlp = (
+            self.gated_silu is not None
+            and self._down_proj_padded_k > 0
+            and type(self.down_proj) is RowParallelLinear
+            and self.down_proj.input_is_parallel
+            and self.down_proj.bias is None
+            and getattr(self.down_proj, "decode_gemv", None) is not None
+        )
 
-    def forward(self, x):
-        if self.gated_silu is not None:
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if self._fused_gated_mlp and isinstance(x, torch.Tensor):
+            assert self.gated_silu is not None
+            out = apply_gated_silu_mlp(
+                self.gate_up_proj,
+                self.down_proj,
+                x,
+                *self.gated_silu,
+                padded_width=self._down_proj_padded_k,
+            )
+            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+        # The decode GEMV takes BF16 rows; MXFP8 rows go to the GEMM.
+        if self.gated_silu is not None and isinstance(x, torch.Tensor):
             x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
         else:
             gate_up, _ = self.gate_up_proj(x)
-            x = self.act_fn(gate_up)
+            if self._down_proj_padded_k > 0 and isinstance(
+                self.act_fn, SiluAndMulWithClamp
+            ):
+                x = silu_and_mul_with_clamp(
+                    gate_up,
+                    self.act_fn.swiglu_limit,
+                    self.act_fn.alpha,
+                    self.act_fn.beta,
+                    padded_width=self._down_proj_padded_k,
+                )
+            else:
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -226,6 +272,77 @@ def make_deepseek_v4_expert_params_mapping(
             ("w3", "w3"),
         ]
     ]
+
+
+def build_deepseek_v4_expert_mapping_lookup(
+    model: nn.Module,
+    layers: nn.ModuleList,
+    start_layer: int,
+    end_layer: int,
+    num_routed_experts: int,
+) -> Callable[[str], list[tuple[str, str, int, str]]]:
+    """Build a checkpoint-name -> expert-mapping lookup for DeepSeek V4/V4.1.
+
+    Uses a single lookup when layers share the default placement, or per-layer
+    lookups when `EPLBConfig.initial_placement` assigns distinct `phys2log` rows.
+    """
+    first_moe = next(
+        (
+            layer.ffn
+            for layer in islice(layers, start_layer, end_layer)
+            if hasattr(layer, "ffn")
+        ),
+        None,
+    )
+    if first_moe is None:
+        return lambda _name: []
+    if first_moe.use_native_mega_moe:
+        return expert_params_lookup(
+            make_deepseek_v4_expert_params_mapping(num_routed_experts)
+        )
+
+    has_initial_placement = any(
+        getattr(getattr(layers[i], "ffn", None), "phys2log", None) is not None
+        for i in range(start_layer, end_layer)
+    )
+    if not has_initial_placement:
+        return expert_params_lookup(
+            fused_moe_make_expert_params_mapping(
+                model,
+                ckpt_gate_proj_name="w1",
+                ckpt_down_proj_name="w2",
+                ckpt_up_proj_name="w3",
+                num_experts=num_routed_experts,
+                num_redundant_experts=first_moe.n_redundant_experts,
+            )
+        )
+
+    layer_lookups: dict[int, Callable[[str], list[tuple[str, str, int, str]]]] = {}
+    for layer_idx in range(start_layer, end_layer):
+        ffn = getattr(layers[layer_idx], "ffn", None)
+        if ffn is None or not hasattr(ffn, "n_redundant_experts"):
+            continue
+        phys2log = getattr(ffn, "phys2log", None)
+        layer_lookups[layer_idx] = expert_params_lookup(
+            fused_moe_make_expert_params_mapping(
+                model,
+                ckpt_gate_proj_name="w1",
+                ckpt_down_proj_name="w2",
+                ckpt_up_proj_name="w3",
+                num_experts=num_routed_experts,
+                num_redundant_experts=ffn.n_redundant_experts,
+                physical_to_logical_map=(
+                    phys2log.tolist() if phys2log is not None else None
+                ),
+            )
+        )
+
+    def lookup(name: str) -> list[tuple[str, str, int, str]]:
+        layer_idx = extract_layer_index(name.partition(".experts.")[0])
+        layer_lookup = layer_lookups.get(layer_idx)
+        return layer_lookup(name) if layer_lookup is not None else []
+
+    return lookup
 
 
 class DeepseekV4MoE(nn.Module):
@@ -436,9 +553,24 @@ class DeepseekV4MoE(nn.Module):
         prefix: str,
     ) -> None:
         parallel_config = vllm_config.parallel_config
-        ep_group = get_ep_group()
-        ep_size = ep_group.world_size
-        ep_rank = ep_group.rank_in_group
+        use_ep = parallel_config.enable_expert_parallel
+        if use_ep:
+            ep_group = get_ep_group()
+            ep_size = ep_group.world_size
+            ep_rank = ep_group.rank_in_group
+        else:
+            ep_size = 1
+            ep_rank = 0
+        # When a model config explicitly disables EP and runs DP-local (e.g. a
+        # DSpark draft replicated per DP rank because its expert count does not
+        # divide global EP), avoid inheriting the process-global DP/PCP size
+        # into FusedMoEParallelConfig (which would flatten DP into TP).
+        dp_size = 1 if not use_ep and parallel_config.data_parallel_size == 1 else None
+        pcp_size = (
+            1
+            if not use_ep and parallel_config.prefill_context_parallel_size == 1
+            else None
+        )
 
         eplb_config = parallel_config.eplb_config
         self.n_redundant_experts = eplb_config.num_redundant_experts
@@ -451,6 +583,13 @@ class DeepseekV4MoE(nn.Module):
         self.experts_end_idx = self.experts_start_idx + self.n_local_experts
         self.physical_expert_start = self.experts_start_idx
         self.physical_expert_end = self.experts_end_idx
+        self.phys2log = initial_placement.layer_row(
+            parallel_config,
+            extract_layer_index(prefix),
+            self.n_logical_experts,
+            self.n_physical_experts,
+            ep_size,
+        )
 
         self.experts = FusedMoEFactory(
             reduce_results=self.reduce_results,
@@ -462,6 +601,8 @@ class DeepseekV4MoE(nn.Module):
             intermediate_size=config.moe_intermediate_size,
             renormalize=config.norm_topk_prob,
             quant_config=quant_config,
+            dp_size=dp_size,
+            pcp_size=pcp_size,
             prefix=f"{prefix}.experts",
             ckpt_names=("w1", "w2", "w3"),
             scoring_func=self.scoring_func,
@@ -999,10 +1140,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
         # token embedding to hc_mult streams before the first decoder
         # layer and keeps that shape until hc_head() collapses it.
+        # With sequence parallelism, each TP rank receives its own rows.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
+                    (rows, self.hc_mult, self.config.hidden_size),
                     dtype=dtype,
                     device=device,
                 ),
@@ -1033,9 +1178,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
         mega_gate_metadata = None
@@ -1084,9 +1230,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     hidden_states, residual, post_mix, res_mix
                 )
 
-        if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {
@@ -1094,6 +1237,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     **self.pack_local_aux_hidden_states(aux_hidden_states),
                 }
             )
+
+        if self.use_sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self._mtp_hidden_buffer is not None:
             num_tokens = hidden_states.shape[0]
@@ -1125,8 +1271,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        # Pre-compute expert mapping ONCE.
-        expert_mapping = self.get_expert_mapping()
+        # Pre-compute expert mapping lookup ONCE (supports per-layer initial_placement).
+        expert_lookup = build_deepseek_v4_expert_mapping_lookup(
+            self,
+            self.layers,
+            self.start_layer,
+            self.end_layer,
+            self.config.n_routed_experts,
+        )
 
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
         # block count so the standard loaders below slice it evenly (trailing
@@ -1181,32 +1333,35 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         and loaded_weight.dtype == torch.float8_e8m0fnu
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
-                    for mapping in expert_mapping:
-                        param_name, weight_name, expert_id, expert_shard_id = mapping
+                    name_mapped = None
+                    for (
+                        param_name,
+                        weight_name,
+                        expert_id,
+                        expert_shard_id,
+                    ) in expert_lookup(name):
                         if weight_name not in name:
                             continue
-                        name_mapped = name.replace(weight_name, param_name)
-                        if is_pp_missing_parameter(name_mapped, self):
+                        candidate_name = name.replace(weight_name, param_name)
+                        if is_pp_missing_parameter(candidate_name, self):
                             continue
-                        param = params_dict[name_mapped]
-                        # We should ask the weight loader to return success or not
-                        # here since otherwise we may skip experts with other
-                        # available replicas.
+                        name_mapped = candidate_name
+                        param = params_dict[candidate_name]
+                        # Load into every local replica slot assigned to this
+                        # logical expert (e.g. under a custom initial_placement).
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
-                        success = weight_loader(
+                        weight_loader(
                             param,
                             loaded_weight,
-                            name_mapped,
+                            candidate_name,
                             shard_id=expert_shard_id,
                             expert_id=expert_id,
                             return_success=True,
                         )
-                        if success:
-                            name = name_mapped
-                            break
-                    loaded_params.add(name_mapped)
+                    if name_mapped is not None:
+                        loaded_params.add(name_mapped)
                     continue
                 else:
                     if is_pp_missing_parameter(name, self):
@@ -1350,6 +1505,18 @@ class DeepseekV4MixtureOfExperts(MixtureOfExperts):
         self.num_routed_experts = example_moe.n_routed_experts
         self.num_shared_experts = example_moe.n_shared_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
+
+    def initial_physical_to_logical_map(self) -> torch.Tensor | None:
+        """The EPLB initial placement (`EPLBConfig.initial_placement`) the MoE
+        layers loaded their weights in, or None for the default placement."""
+        raw_rows: list[np.ndarray | None] = [
+            getattr(moe, "phys2log", None) for moe in self.moe_mlp_layers
+        ]
+        rows = [r for r in raw_rows if r is not None]
+        if not rows:
+            return None
+        assert len(rows) == len(raw_rows)
+        return torch.from_numpy(np.stack(rows))
 
     def update_physical_experts_metadata(
         self,

@@ -42,17 +42,27 @@ class L2Prefetch:
     """Prefetches the storages of `tensors` (each counted once) into L2."""
 
     def __init__(self, tensors: Iterable[torch.Tensor], device: torch.device):
-        storages: dict[int, int] = {}
+        regions: dict[tuple[int, int], None] = {}
         for tensor in tensors:
+            if tensor.numel() == 0:
+                continue
             storage = tensor.untyped_storage()
-            if storage.nbytes():
-                storages[storage.data_ptr()] = storage.nbytes()
+            storage_start = storage.data_ptr()
+            storage_end = (storage_start + storage.nbytes()) & ~15
+            if tensor.is_contiguous():
+                raw_start = tensor.data_ptr()
+                raw_end = raw_start + tensor.numel() * tensor.element_size()
+                base = max(storage_start, raw_start & ~15)
+                end = min(storage_end, (raw_end + 15) & ~15)
+            else:
+                base = storage_start
+                end = storage_end
+            nbytes = end - base
+            if nbytes > 0:
+                regions[(base, nbytes)] = None
         addrs: list[int] = []
         sizes: list[int] = []
-        for base, nbytes in storages.items():
-            # Regions start 16-byte aligned (allocator blocks); a trailing
-            # partial 16 bytes is left out.
-            nbytes -= nbytes % 16
+        for base, nbytes in regions:
             for offset in range(0, nbytes, CHUNK_BYTES):
                 addrs.append(base + offset)
                 sizes.append(min(CHUNK_BYTES, nbytes - offset))

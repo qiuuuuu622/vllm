@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -80,7 +84,10 @@ def _warm_attn_res(worker: Worker) -> None:
         has_delta,
         block_write_idx,
         apply_output_norm,
-    ) in get_attn_res_triton_warmup_profiles(max_blocks):
+    ) in schedule_warmup_items_for_rank(
+        get_attn_res_triton_warmup_profiles(max_blocks),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         attn_res(
             prefix,
             delta if has_delta else None,
@@ -120,7 +127,10 @@ def _warm_recurrent_kda(
     h = int(layer.local_num_heads)
     d = int(layer.head_dim)
     tokens_per_sequence = num_speculative_tokens + 1
-    for num_sequences in get_fused_recurrent_kda_fwd_warmup_profiles(h):
+    for num_sequences in schedule_warmup_items_for_rank(
+        get_fused_recurrent_kda_fwd_warmup_profiles(h),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         num_tokens = num_sequences * tokens_per_sequence
         packed_qkv = torch.empty(
             (num_tokens, 3 * h * d),
@@ -191,7 +201,10 @@ def _warm_gluon_chunk_kda(layer, input_dtype: torch.dtype) -> None:
 
     logger.info("Warming up Kimi-K3 Gluon chunk KDA prefill kernels.")
     h, d = int(layer.local_num_heads), int(layer.head_dim)
-    for num_seqs, seq_len in get_gluon_chunk_kda_warmup_profiles():
+    for num_seqs, seq_len in schedule_warmup_items_for_rank(
+        get_gluon_chunk_kda_warmup_profiles(),
+        weight_fn=estimate_shape_compile_weight,
+    ):
         num_tokens = num_seqs * seq_len
         shape = (1, num_tokens, h, d)
         chunk_kda_prefill(
@@ -219,6 +232,125 @@ def _warm_gluon_chunk_kda(layer, input_dtype: torch.dtype) -> None:
         )
 
 
+def _warm_rocm_fp4_indexer_norm_quantize(worker: Worker) -> None:
+    """Warm `_norm_quantize_key` against the bound MXFP4 indexer KV cache.
+
+    Decode FULL graphs with `akr_dsa` prologue skip `store_keys_and_reset`,
+    leaving `_norm_quantize_key` cold until the first live prefill. Using a
+    negative slot (-1) compiles every `NORM` variant with the real cache block
+    stride without mutating a single cache byte.
+    """
+    dsa_mod = sys.modules.get("vllm.models.kimi_k3.amd.dsa")
+    if dsa_mod is None:
+        return
+    get_model = getattr(worker, "get_model", None)
+    model = get_model() if callable(get_model) else None
+    if model is None:
+        return
+
+    indexer_cls = getattr(dsa_mod, "KimiK3DSAIndexer", None)
+    knorm_cls = getattr(dsa_mod, "KimiK3DSAIndexerKNorm", None)
+    if indexer_cls is None:
+        return
+
+    indexer = next(
+        (
+            m
+            for m in model.modules()
+            if isinstance(m, indexer_cls)
+            and getattr(m, "use_fp4", False)
+            and getattr(m, "fused_prep", False)
+        ),
+        None,
+    )
+    if indexer is None:
+        return
+    cache = getattr(getattr(indexer, "k_cache", None), "kv_cache", None)
+    if (
+        not isinstance(cache, torch.Tensor)
+        or not cache.is_cuda
+        or cache.numel() == 0
+        or cache.ndim != 3
+        or cache.shape[1:] != (64, 68)
+    ):
+        return
+
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer import store_keys_and_reset
+
+    dev = cache.device
+    dtype = worker.model_config.dtype
+    if not isinstance(dtype, torch.dtype):
+        return
+    topk = int(getattr(indexer, "topk_tokens", 2048))
+    keys = torch.zeros((1, 128), dtype=dtype, device=dev)
+    slots = torch.full((1,), -1, dtype=torch.int32, device=dev)
+    out = torch.empty((1, topk), dtype=torch.int32, device=dev)
+
+    # Merged-4proj path passes pre-normalized keys (NORM=False); separate
+    # wk_index / DSA_MULTISTREAM path fuses LayerNorm (NORM=True).
+    store_keys_and_reset(keys, cache, slots, out)
+    k_norm = getattr(indexer, "k_index_norm", None)
+    if knorm_cls is not None and isinstance(k_norm, knorm_cls):
+        store_keys_and_reset(
+            keys,
+            cache,
+            slots,
+            out,
+            norm_weight=k_norm.weight,
+            norm_bias=k_norm.bias,
+            norm_eps=float(k_norm.eps),
+        )
+
+
+def _warm_rocm_sparse_mla_triton(worker: Worker) -> None:
+    """Warm ROCm sparse MLA `_pack_valid_rows` and `_wuv_bmm_kernel`."""
+    compilation_config = getattr(worker.model_runner, "compilation_config", None)
+    static_context = getattr(compilation_config, "static_forward_context", None)
+    if not isinstance(static_context, dict):
+        return
+
+    vllm_config = worker.vllm_config
+    dcp_size = int(vllm_config.parallel_config.decode_context_parallel_size)
+    hf_text_config = worker.model_config.hf_text_config
+
+    has_rocm_sparse_mla = any(
+        getattr(getattr(layer, "attn_backend", None), "get_name", lambda: "")()
+        == "ROCM_AITER_MLA_SPARSE"
+        for layer in static_context.values()
+    )
+    if (
+        dcp_size > 1
+        and has_rocm_sparse_mla
+        and worker.device is not None
+        and "vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse" in sys.modules
+    ):
+        topk = int(getattr(hf_text_config, "index_topk", 0) or 0)
+        if topk > 0:
+            from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+                warm_pack_valid_rows,
+            )
+
+            warm_pack_valid_rows(topk, worker.device)
+
+    has_gate = bool(getattr(hf_text_config, "mla_use_output_gate", False))
+    for layer in static_context.values():
+        w_uv = getattr(layer, "W_UV", None)
+        if (
+            isinstance(w_uv, torch.Tensor)
+            and w_uv.is_cuda
+            and w_uv.dtype == torch.bfloat16
+            and getattr(layer, "W_UV_mxfp8", None) is None
+        ):
+            from vllm.v1.attention.ops.rocm_mla_bmm import warm_rocm_mla_wuv_bmm
+
+            warm_rocm_mla_wuv_bmm(
+                w_uv,
+                dcp_world_size=dcp_size,
+                has_gate=has_gate,
+            )
+            break
+
+
 @torch.inference_mode()
 def kimi_k3_triton_warmup(worker: Worker) -> None:
     """Warm Kimi-K3 Triton kernels reachable by this server."""
@@ -226,6 +358,8 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
         layer = _get_kda_layer(worker, "vllm.models.kimi_k3.amd.kda")
         if layer is not None:
             _warm_gluon_chunk_kda(layer, worker.model_config.dtype)
+        _warm_rocm_fp4_indexer_norm_quantize(worker)
+        _warm_rocm_sparse_mla_triton(worker)
         return
     if not current_platform.is_cuda():
         return

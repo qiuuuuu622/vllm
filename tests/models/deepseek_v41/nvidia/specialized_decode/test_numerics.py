@@ -602,7 +602,7 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
 def _index_scores(indexer, step):
     """The replicated logits, and the candidate block scores (newest block
     pinned) the candidate selection ranks."""
-    from vllm.model_executor.layers.sparse_attn_indexer import (
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
         as_fp32_logits,
         kv_cache_as_quant_view,
     )

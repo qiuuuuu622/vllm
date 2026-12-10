@@ -21,8 +21,12 @@ if TYPE_CHECKING:
     from humming.config import InputQuantizationMode as InputQuantizationMode
     from humming.config import LayerConfig as LayerConfig
     from humming.config import MmaType as MmaType
+    from humming.config import TuningConfig as TuningConfig
     from humming.config import WeightScale2Type as WeightScale2Type
     from humming.config import WeightScaleType as WeightScaleType
+    from humming.config.mma import (
+        get_register_budget_error as get_register_budget_error,
+    )
     from humming.dtypes import DataType as DataType
     from humming.forward import humming_forward as humming_forward
     from humming.forward import may_process_input as may_process_input
@@ -57,7 +61,13 @@ if TYPE_CHECKING:
     from humming.transform import (
         prepare_and_transform_humming_tensors as prepare_and_transform_humming_tensors,
     )
+    from humming.transform import (
+        prepare_layer_config as prepare_layer_config,
+    )
     from humming.tune import get_heuristics_config as get_heuristics_config
+    from humming.utils.smem import (
+        estimate_smem_size_layer as estimate_smem_size_layer,
+    )
     from humming.utils.weight import quantize_weight as quantize_weight
 
 _EXPORTS: dict[str, str] = {
@@ -69,6 +79,9 @@ _EXPORTS: dict[str, str] = {
     "WeightScale2Type": "humming.config:WeightScale2Type",
     "InputQuantizationMode": "humming.config:InputQuantizationMode",
     "MmaType": "humming.config:MmaType",
+    "TuningConfig": "humming.config:TuningConfig",
+    "get_register_budget_error": "humming.config.mma:get_register_budget_error",
+    "estimate_smem_size_layer": "humming.utils.smem:estimate_smem_size_layer",
     "humming_forward": "humming.forward:humming_forward",
     "may_process_input": "humming.forward:may_process_input",
     "process_input": "humming.ops:process_input",
@@ -76,6 +89,7 @@ _EXPORTS: dict[str, str] = {
     "prepare_and_transform_humming_tensors": (
         "humming.transform:prepare_and_transform_humming_tensors"
     ),
+    "prepare_layer_config": "humming.transform:prepare_layer_config",
     "get_heuristics_config": "humming.tune:get_heuristics_config",
     "BaseInputSchema": "humming.schema:BaseInputSchema",
     "BaseWeightSchema": "humming.schema:BaseWeightSchema",

@@ -6,12 +6,41 @@
 # version library first.  Such assumption is critical for some customization.
 from .version import __version__, __version_tuple__  # isort:skip
 
+import os
+import sys
 import typing
+
+
+def _should_defer_env_override() -> bool:
+    """Defer `vllm.env_override` on CLI warm-pool fast paths to avoid importing
+    `torch` before thin-client delegation or `deps-only` daemon startup."""
+    argv = sys.argv
+    if not argv:
+        return False
+    if argv[0] == "-m":
+        orig = getattr(sys, "orig_argv", ())
+        is_cli = False
+        for i, arg in enumerate(orig[:-1]):
+            if arg == "-m":
+                is_cli = orig[i + 1] == "vllm.entrypoints.cli.main"
+                break
+    else:
+        prog = os.path.basename(argv[0])
+        is_cli = prog in ("vllm", "vllm.exe") or argv[0].endswith(
+            os.path.join("vllm", "entrypoints", "cli", "main.py")
+        )
+    if not is_cli:
+        return False
+    return bool(os.environ.get("VLLM_WARM_POOL_SOCKET", "").strip()) or (
+        argv[1:2] == ["warm-pool"]
+    )
+
 
 # The environment variables override should be imported before any other
 # modules to ensure that the environment variables are set before any
 # other modules are imported.
-import vllm.env_override  # noqa: F401
+if not _should_defer_env_override():
+    import vllm.env_override  # noqa: F401
 
 MODULE_ATTRS = {
     "AsyncEngineArgs": ".engine.arg_utils:AsyncEngineArgs",

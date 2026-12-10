@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -19,10 +18,15 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
-
-logger = init_logger(__name__)
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+        SharedExperts,
+        SharedExpertsInput,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
 
 
 class FusedMoEMethodBase(QuantizeMethodBase):
@@ -46,6 +50,13 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         # completed migration to the new internal MK interface.
         return (
             self.moe_kernel is not None and self.moe_kernel.can_overlap_shared_experts
+        )
+
+    @property
+    def mk_prefers_multi_stream_shared_experts(self) -> bool:
+        return (
+            self.moe_kernel is not None
+            and self.moe_kernel.prefers_multi_stream_shared_experts
         )
 
     @abstractmethod
@@ -129,6 +140,11 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     def supports_eplb(self) -> bool:
         return False
 
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether `apply()` accepts `output` and `accumulate_output` to
+        accumulate routed outputs directly into a caller-provided buffer."""
+        return False
+
     @property
     def method_name(self) -> str:
         return self.__class__.__name__
@@ -145,21 +161,24 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     def apply(
         self,
         layer: "RoutedExperts",
-        x: torch.Tensor,
+        x: "torch.Tensor | QuantizedActivation",
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: "SharedExperts | None",
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: "SharedExpertsInput | None",
+        eplb_state: "EplbLayerState | None" = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Apply the MoE operation using modular kernels.
 
         Args:
             layer: RoutedExperts instance containing weight parameters
-            x: Input tensor
+            x: Input tensor, or that input quantized by the caller with the
+                key of `moe_kernel.input_quant_key()`
             topk_weights: Expert weights from router
             topk_ids: Selected expert IDs from router
             shared_experts_input: Input for shared experts (if any)
             shared_experts: The shared experts module, if any
+            eplb_state: Layer EPLB state when prepare fuses EPLB mapping
 
         Returns:
             Finalized routed states or a deferred-finalize output.

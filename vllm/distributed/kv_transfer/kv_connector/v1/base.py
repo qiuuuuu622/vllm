@@ -187,11 +187,33 @@ class KVConnectorBase_V1(ABC):
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
     @property
+    def supports_transfer_polling(self) -> bool:
+        """Whether the worker may call `get_transfer_results()` and
+        `get_block_ids_with_load_errors()` between steps, as often as every
+        fraction of a millisecond and with no finished request IDs, to report
+        finished transfers sooner, followed by `build_connector_worker_meta()`
+        when they find any. These calls are made on the thread that runs the
+        model, on its stream. Defaults to False.
+        """
+        return False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
         A capable connector restores lagging recurrent state when the local
-        full-attention group reaches a deeper boundary. Defaults to False.
+        full-attention group reaches a deeper boundary. It must also fill a
+        lagging sliding-window group's window: the load writes every block the
+        request does not share in each group, through the end of the external
+        hit, not only the tokens past the local boundary. Defaults to False.
+        """
+        return False
+
+    @property
+    def supports_hybrid_state_assembly(self) -> bool:
+        """Whether this connector can restore only lagging recurrent (Mamba/SSM)
+        state from an external tier to complete a longer local non-Mamba prefix
+        hit without reloading local primary blocks. Defaults to False.
         """
         return False
 
@@ -225,6 +247,29 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_producer
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        """Whether this connector may load KV into blocks without ordering the
+        writes after GPU work already enqueued on the compute stream.
+
+        If True, blocks must not be reused until the steps that write them have
+        completed, including the drafter. Defaults to the consumer role.
+        """
+        return self._kv_transfer_config.is_kv_consumer
+
+    @property
+    def settles_kv_load_steps(self) -> bool:
+        """Whether async scheduling without PP should settle a step that
+        started async KV loads before scheduling the next one.
+
+        Defaults to pure KV consumers (P/D decode), where loads launched in
+        step k usually complete within step k.
+        """
+        return (
+            self._kv_transfer_config.is_kv_consumer
+            and not self._kv_transfer_config.is_kv_producer
+        )
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""
@@ -252,6 +297,11 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether a process checkpoint of the engine can be restored."""
+        return False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -275,6 +325,16 @@ class KVConnectorBase_V1(ABC):
     @property
     def role(self) -> KVConnectorRole:
         return self._role
+
+    def checkpoint_prepare(self) -> None:
+        """Release transports and peer state before a process checkpoint. The
+        KV cache is already released."""
+        return
+
+    def checkpoint_restore(self) -> None:
+        """Bring back what `checkpoint_prepare` released, under the new
+        `kv_transfer_config.engine_id`."""
+        return
 
     # ==============================
     # Worker-side methods
@@ -378,7 +438,10 @@ class KVConnectorBase_V1(ABC):
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
-        Needed for connectors which use async saves (e.g., OffloadingConnector)
+
+        The model runner calls this before updating request state, including
+        steps with no scheduled tokens. Connectors with asynchronous saves must
+        ensure their reads complete before page reuse.
         """
         return
 
@@ -398,16 +461,6 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
-
-    def start_early_load_kv(self, metadata: KVConnectorMetadata) -> None:
-        """Start the loads split off by `build_early_load_meta()`.
-
-        Called as soon as their step is scheduled, before the worker runs the
-        steps already in flight. With mp it runs on a worker side thread
-        concurrently with the step methods; `has_pending_recving()` and
-        `poll_finished_recving()` are then also called from that thread.
-        """
-        raise NotImplementedError
 
     @abstractmethod
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -467,11 +520,14 @@ class KVConnectorBase_V1(ABC):
         to track which workers are done.
 
         Returns:
-            ids of requests that have finished asynchronous transfer
-            (requests that previously returned True from request_finished()),
-            tuple of (sending/saving ids, recving/loading ids).
-            The finished saves/sends req ids must belong to a set provided in a
-            call to this method (this call or a prior one).
+            ids of requests that have finished asynchronous transfer,
+            tuple of (sending/saving ids, recving/loading ids). Report each
+            completed send only once per worker. Normally these requests
+            previously returned True from request_finished() and their ids were
+            provided in this call or a prior one. A connector reporting sends
+            earlier must defer their release in update_connector_output() until
+            request_finished() and discard completions for requests whose blocks
+            have already been freed.
 
         """
         return None, None
@@ -485,21 +541,6 @@ class KVConnectorBase_V1(ABC):
             finished_sending=set(finished_sending or ()),
             finished_recving=set(finished_recving or ()),
         )
-
-    def has_pending_recving(self) -> bool:
-        """Whether `poll_finished_recving()` may return anything."""
-        return False
-
-    def poll_finished_recving(self) -> set[str]:
-        """Pop receives that completed successfully since the last poll.
-
-        Called on the worker thread before scheduling, including between RPCs
-        with mp. Returned requests must have all writes to their KV complete,
-        since an aborted request's blocks are freed once it is reported.
-        Report each load at most once, never again through
-        `get_transfer_results()`. Failed receives stay on the regular path.
-        """
-        return set()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the set of block IDs that failed to load.
@@ -625,6 +666,45 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def peek_num_cached_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int = 0,
+    ) -> int:
+        """Read-only probe of additional cached tokens beyond
+        `num_computed_tokens` available from this connector.
+
+        Must be strictly side-effect free: no block pinning, LRU mutation,
+        pending state updates, or network/async I/O.
+        """
+        return 0
+
+    def match_divergent_hybrid_state(
+        self,
+        request: "Request",
+        max_local_tokens: int,
+        min_local_tokens: int = 0,
+    ) -> tuple[int, bool]:
+        """Probe external recurrent (Mamba/SSM) state at a boundary H in
+        `(min_local_tokens, max_local_tokens]` to complete a divergent local
+        non-Mamba prefix hit without reloading non-Mamba blocks.
+
+        Returns `(boundary_tokens, load_kv_async)`. `(0, False)` means no
+        usable external recurrent state exceeds `min_local_tokens`.
+        """
+        return 0, False
+
+    def update_hybrid_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        boundary_tokens: int,
+    ) -> None:
+        """Commit a hybrid state-only external load matched by
+        `match_divergent_hybrid_state` after GPU blocks are allocated.
+        """
+        return
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",
@@ -689,19 +769,6 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
-
-    def build_early_load_meta(
-        self, metadata: KVConnectorMetadata
-    ) -> KVConnectorMetadata | None:
-        """Split this step's async loads off for `start_early_load_kv()`.
-
-        Called with `enable_early_recv` right after `build_connector_meta()`.
-        No in-flight step writes the blocks the loads fill (see
-        `Scheduler.defer_block_free`), so they may start before the workers
-        reach the step; the step's `start_load_kv()` then skips them. Return
-        None to keep the loads on the step.
-        """
-        return None
 
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.

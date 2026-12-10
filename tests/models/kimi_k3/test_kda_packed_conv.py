@@ -54,8 +54,11 @@ def _stock(x_parts, weights, bias_parts, states, qsl, cache_indices, has_init):
 @pytest.mark.parametrize("with_bias", [False, True])
 # The KDA conv state holds width - 1 + num_spec columns; prefill uses the first 3.
 @pytest.mark.parametrize("num_spec", [0, 3])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_packed_causal_conv1d_matches_stock(seqlens, dim_first, with_bias, num_spec):
+def test_packed_causal_conv1d_matches_stock(
+    seqlens, dim_first, with_bias, num_spec, state_dtype
+):
     width = 4
     state_len = width - 1 + num_spec
     torch.manual_seed(len(seqlens) * 131 + sum(seqlens))
@@ -71,12 +74,16 @@ def test_packed_causal_conv1d_matches_stock(seqlens, dim_first, with_bias, num_s
     x = proj[:, :dim]
     weight = torch.randn(dim, width, device=device, dtype=torch.float32) * 0.5
     bias = torch.randn(dim, device=device, dtype=torch.float32) if with_bias else None
-    # Conv state values as written by the stock kernels: bf16 inputs held in FP32.
+    # Conv state values as written by the stock kernels: bf16 inputs held in
+    # either BF16 (auto cache dtype on B300) or FP32.
     if dim_first:  # DS: (lines, dim, state) contiguous
-        state = torch.randn(num_lines, dim, state_len, device=device)
+        state = torch.randn(num_lines, dim, state_len, device=device, dtype=state_dtype)
     else:  # SD: (lines, state, dim) storage, viewed as (lines, dim, state)
-        state = torch.randn(num_lines, state_len, dim, device=device).transpose(-1, -2)
-    state.copy_(state.to(torch.bfloat16).float())
+        state = torch.randn(
+            num_lines, state_len, dim, device=device, dtype=state_dtype
+        ).transpose(-1, -2)
+    if state_dtype == torch.float32:
+        state.copy_(state.to(torch.bfloat16).float())
 
     qsl = torch.zeros(num_seqs + 1, dtype=torch.int32, device=device)
     qsl[1:] = torch.tensor(seqlens, device=device).cumsum(0)
@@ -119,13 +126,61 @@ def test_packed_causal_conv1d_matches_stock(seqlens, dim_first, with_bias, num_s
     torch.testing.assert_close(new_state, ref_state, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("x_dtype", [torch.float16, torch.float32])
+@torch.inference_mode()
+def test_packed_causal_conv1d_matches_stock_other_dtypes(x_dtype):
+    """FP16/FP32 inputs with matching conv state dtype match stock bit for bit."""
+    torch.manual_seed(29)
+    device = "cuda"
+    part = 128
+    dim = 3 * part
+    seqlens = [2, 17, 130]
+    num_tokens = sum(seqlens)
+    num_seqs = len(seqlens)
+    x = torch.randn(num_tokens, dim, device=device, dtype=x_dtype)
+    weight = torch.randn(dim, 4, device=device, dtype=torch.float32) * 0.5
+    state = torch.randn(num_seqs + 2, 3, dim, device=device, dtype=x_dtype).transpose(
+        -1, -2
+    )
+    qsl = torch.zeros(num_seqs + 1, dtype=torch.int32, device=device)
+    qsl[1:] = torch.tensor(seqlens, device=device).cumsum(0)
+    cache_indices = torch.arange(1, num_seqs + 1, dtype=torch.int32, device=device)
+    has_init = torch.tensor([True, False, True], device=device)
+
+    assert packed_causal_conv1d_supported(x, weight, state, part)
+    ref_state = state.clone()
+    ref = _stock(
+        x.split(part, dim=-1),
+        weight.split(part, dim=0),
+        [None] * 3,
+        ref_state.split(part, dim=-2),
+        qsl,
+        cache_indices,
+        has_init,
+    )
+    new_state = state.clone()
+    out = packed_causal_conv1d_fn(
+        x, weight, None, new_state, qsl, cache_indices, has_init, part
+    )
+    assert out.dtype == x_dtype
+    for got, want in zip(out.unbind(0), ref):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+    torch.testing.assert_close(new_state, ref_state, atol=0, rtol=0)
+
+
 def test_packed_causal_conv1d_supported_shapes():
     x = torch.zeros(4, 3 * 128, device="cuda", dtype=torch.bfloat16)
     w = torch.zeros(3 * 128, 4, device="cuda")
     state = torch.zeros(2, 3 * 128, 3, device="cuda", dtype=torch.bfloat16)
-    # The stock kernel computes in the state dtype: bf16 state is not FP32 math.
-    assert not packed_causal_conv1d_supported(x, w, state, 128)
+    # Stock promotes x and conv_state to FP32 against FP32 weights; matching
+    # x.dtype or FP32 conv state is bit-exact, mismatched narrow state is not.
+    assert packed_causal_conv1d_supported(x, w, state, 128)
     assert packed_causal_conv1d_supported(x, w, state.float(), 128)
+    assert packed_causal_conv1d_supported(x.half(), w, state.half(), 128)
+    assert packed_causal_conv1d_supported(x.half(), w, state.float(), 128)
+    assert not packed_causal_conv1d_supported(x.float(), w, state, 128)
+    assert not packed_causal_conv1d_supported(x, w, state.half(), 128)
+    assert not packed_causal_conv1d_supported(x, w.bfloat16(), state, 128)
     assert not packed_causal_conv1d_supported(x, w[:, :3], state.float(), 128)
     # The state must be (cache lines, dim, >= 3) over the same channels.
     assert not packed_causal_conv1d_supported(x, w, state.float()[:, :128], 128)
@@ -133,8 +188,9 @@ def test_packed_causal_conv1d_supported_shapes():
     assert not packed_causal_conv1d_supported(x, w, state.float()[None], 128)
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_packed_causal_conv1d_cuda_graph_replay():
+def test_packed_causal_conv1d_cuda_graph_replay(state_dtype):
     """Captured once, replayed with other sequence lengths and initial states:
     the (sequence, chunk) map is read on the device."""
     device = "cuda"
@@ -143,7 +199,7 @@ def test_packed_causal_conv1d_cuda_graph_replay():
     torch.manual_seed(5)
     x = torch.randn(num_tokens, dim, device=device, dtype=torch.bfloat16)
     weight = torch.randn(dim, 4, device=device) * 0.5
-    seed = torch.randn(8, dim, 3, device=device).to(torch.bfloat16).float()
+    seed = torch.randn(8, dim, 3, device=device, dtype=torch.bfloat16).to(state_dtype)
     state = seed.clone()
     qsl = torch.tensor([0, 1000, 2999, 3000], dtype=torch.int32, device=device)
     cache_indices = torch.tensor([3, 5, 7], dtype=torch.int32, device=device)

@@ -156,7 +156,7 @@ def test_policy_process_ignores_sigint():
 
 def test_policy_process_explains_incompatible_policy_before_starting_child():
     policy = _CountingPolicy()
-    policy.lock = threading.Lock()
+    policy.lock = threading.Lock()  # type: ignore[attr-defined]
     children = {child.pid for child in psutil.Process().children()}
     with pytest.raises(TypeError, match="__getstate__/__setstate__ or __reduce__"):
         EplbPolicyProcess(policy)
@@ -825,3 +825,116 @@ def test_preserve_intragpu_slots(
         num_ranks,
         slots_per_gpu,
     )
+
+
+def test_eplb_2wave_lpt_wave_balancing_and_preserve_skip(monkeypatch):
+    """2-bin LPT wave balancing equalizes Wave0/Wave1 load per GPU as a pure
+    intra-GPU bijection when VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1, skips
+    preserve_intragpu_slots, and leaves the default policy untouched when 0."""
+    # 2 layers, 16 logical experts, 16 physical experts across 2 GPUs on 1 node
+    # (8 experts per GPU -> Wave0 [0:4], Wave1 [4:8]).
+    weight_np = np.array(
+        [
+            [
+                1000,
+                950,
+                900,
+                850,
+                800,
+                750,
+                700,
+                650,
+                50,
+                45,
+                40,
+                35,
+                30,
+                25,
+                20,
+                15,
+            ],
+            [
+                500,
+                480,
+                10,
+                12,
+                460,
+                440,
+                14,
+                16,
+                420,
+                400,
+                18,
+                20,
+                380,
+                360,
+                22,
+                24,
+            ],
+        ],
+        dtype=np.float32,
+    )
+    num_layers = weight_np.shape[0]
+    num_replicas = 16
+    num_groups = 1
+    num_nodes = 1
+    num_gpus = 2
+    slots_per_gpu = num_replicas // num_gpus
+    half = slots_per_gpu // 2
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0")
+    base_map = DefaultEplbPolicy.rebalance_experts_hierarchical(
+        weight_np, num_replicas, num_groups, num_nodes, num_gpus
+    )
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
+    wave_map = DefaultEplbPolicy.rebalance_experts_hierarchical(
+        weight_np, num_replicas, num_groups, num_nodes, num_gpus
+    )
+
+    # Pure intra-GPU bijection with tightly balanced Wave0 vs Wave1 load.
+    for layer in range(num_layers):
+        for gpu in range(num_gpus):
+            start = gpu * slots_per_gpu
+            end = start + slots_per_gpu
+            base_gpu = base_map[layer, start:end]
+            wave_gpu = wave_map[layer, start:end]
+            assert sorted(wave_gpu.tolist()) == sorted(base_gpu.tolist())
+
+            base_w0 = float(weight_np[layer, base_gpu[:half]].sum())
+            base_w1 = float(weight_np[layer, base_gpu[half:]].sum())
+            wave_w0 = float(weight_np[layer, wave_gpu[:half]].sum())
+            wave_w1 = float(weight_np[layer, wave_gpu[half:]].sum())
+            base_imbalance = abs(base_w0 - base_w1)
+            wave_imbalance = abs(wave_w0 - wave_w1)
+            assert base_imbalance > 1000.0
+            assert wave_imbalance < base_imbalance * 0.1
+
+    # Full rebalance_experts: preserve_intragpu_slots is skipped when 2-wave
+    # expert pipeline is active so old_map cannot undo wave balancing.
+    stats = EplbStats(
+        torch.from_numpy(weight_np), num_replicas, num_groups, num_nodes, num_gpus
+    )
+    policy = DefaultEplbPolicy()
+    old_map = torch.from_numpy(base_map.copy())
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0")
+    out_default_no_old = policy.rebalance_experts(stats, None)
+    out_default_with_old = policy.rebalance_experts(stats, old_map)
+    assert torch.equal(out_default_no_old, torch.from_numpy(base_map))
+    assert torch.equal(out_default_with_old, torch.from_numpy(base_map))
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
+    out_wave_no_old = policy.rebalance_experts(stats, None)
+    out_wave_with_old = policy.rebalance_experts(stats, old_map)
+    assert torch.equal(out_wave_no_old, torch.from_numpy(wave_map))
+    assert torch.equal(out_wave_with_old, out_wave_no_old)
+    assert not torch.equal(out_wave_with_old, out_default_with_old)
+
+    # Odd experts-per-GPU skips 2-bin wave permutation safely.
+    odd_weight = np.array([[100, 90, 80, 10, 5, 1]], dtype=np.float32)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0")
+    odd_base = DefaultEplbPolicy.rebalance_experts_hierarchical(odd_weight, 6, 1, 1, 2)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
+    odd_wave = DefaultEplbPolicy.rebalance_experts_hierarchical(odd_weight, 6, 1, 1, 2)
+    assert np.array_equal(odd_wave, odd_base)

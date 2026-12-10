@@ -25,7 +25,6 @@ been registered but not fulfilled within a configurable timeout.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -37,17 +36,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
-    NixlPushChunkJob,
     ReqId,
+    TransferId,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
-from vllm.v1.core.single_type_kv_cache_manager import (
-    CircularBufferManager,
-    FullAttentionManager,
-    MambaManager,
-    SlidingWindowManager,
-)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -58,22 +51,6 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
-
-# KV cache manager types besides FullAttentionManager that chunked push
-# supports: their state is complete only after the last prefill step, so their
-# blocks go with the last chunk job, clipped and paired as in whole-request
-# push. Other group types fall back to whole-request push.
-_LAST_JOB_MANAGER_TYPES = (
-    MambaManager,
-    SlidingWindowManager,
-    CircularBufferManager,
-)
-
-
-@dataclass
-class _ChunkPushTracker:
-    request: Request
-    next_token: int = 0
 
 
 class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
@@ -111,8 +88,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # P-side: block IDs for finished requests, kept for the lease and
         # used to drive ``has_pending_push_work``.
         self._finished_request_blocks: dict[ReqId, BlockIds] = {}
-        # P-side: newly finished blocks to ship to P workers on next step.
-        self._newly_finished_push_blocks: dict[ReqId, BlockIds] = {}
+        # P-side: newly finished blocks (and their transfer_id) to ship to P
+        # workers on next step.
+        self._newly_finished_push_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
 
         # Soft watchdog timeout (seconds) for D-side registrations that
         # never receive a push completion. Defaults to the existing
@@ -124,47 +102,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self.decoder_kv_blocks_ttl,
             )
         )
-
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self._chunked_push = bool(extra_config.get("enable_chunked_push", False))
-        self._chunk_trackers: dict[ReqId, _ChunkPushTracker] = {}
-        self._direct_bypass_prefix_tokens: dict[ReqId, int] = {}
-
-        if self._chunked_push:
-            parallel_config = vllm_config.parallel_config
-            transfer_groups = kv_cache_config.transfer_groups
-            # Block size of each full-attention transfer group, 0 for the other
-            # groups.
-            block_sizes = tuple(
-                group.block_size if group.manager_cls is FullAttentionManager else 0
-                for group in transfer_groups
-            )
-            if vllm_config.kv_transfer_config.kv_role != "kv_producer":
-                self._chunked_push = False
-            elif (
-                self.use_host_buffer
-                or parallel_config.pipeline_parallel_size != 1
-                or parallel_config.prefill_context_parallel_size != 1
-                or parallel_config.decode_context_parallel_size != 1
-                or any(group.host_resident for group in transfer_groups)
-                or not any(block_sizes)
-                or not all(
-                    group.manager_cls is FullAttentionManager
-                    or issubclass(group.manager_cls, _LAST_JOB_MANAGER_TYPES)
-                    for group in transfer_groups
-                )
-            ):
-                # Chunked push is used only in the configurations it is tested
-                # in; the others push requests whole.
-                logger.warning(
-                    "NIXL chunked push needs a device KV buffer, PP=1, PCP=1, "
-                    "DCP=1, a full-attention KV cache group, and otherwise only "
-                    "KV cache group types it supports (Mamba, sliding window, "
-                    "circular buffer). Falling back to whole-request push."
-                )
-                self._chunked_push = False
-            else:
-                self._chunk_block_sizes = block_sizes
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -182,12 +119,26 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if params is not None and params.get("do_remote_prefill"):
-            actual = self._get_remote_prefill_token_count(request)
-            count = actual - num_computed_tokens
-            if count > 0:
-                return count, True
+        if params is None or not params.get("do_remote_prefill"):
+            return 0, False
+        if get_transfer_id(params) is None:
+            # P can't pair with this request, so prefill it locally.
+            logger.warning_once(
+                "Push mode: router did not set transfer_id in "
+                "kv_transfer_params; prefilling locally on D. Upgrade the "
+                "router to one that sets transfer_id on both requests."
+            )
+            logger.debug(
+                "Missing transfer_id, prefilling %s locally", request.request_id
+            )
+            params["do_remote_prefill"] = False
+            self._stop_heartbeat(request.request_id)
+            return 0, False
 
+        actual = self._get_remote_prefill_token_count(request)
+        count = actual - num_computed_tokens
+        if count > 0:
+            return count, True
         return 0, False
 
     def update_state_after_alloc(
@@ -211,12 +162,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # matches what the worker expects on the next step.
         if params.get("do_remote_decode"):
             self._reqs_in_batch.add(request.request_id)
-            if self._chunked_push:
-                # Start past any Mooncake-covered prefix bypassed to Decode.
-                start_token = self._direct_bypass_prefixes().get(request.request_id, 0)
-                self._chunk_trackers[request.request_id] = _ChunkPushTracker(
-                    request, next_token=start_token
-                )
 
         # P side with host-buffer offload: defer save to the worker.
         if self.use_host_buffer and params.get("do_remote_decode"):
@@ -246,6 +191,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # reverse handshake before WRITE-ing.
         self._push_pending_registrations[request.request_id] = {
             "request_id": request.request_id,
+            "transfer_id": params["transfer_id"],
             "decode_engine_id": self.engine_id,
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
@@ -323,13 +269,24 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if not is_p_node:
             return False, None
 
-        if self._chunked_push:
-            self._chunk_trackers.pop(request.request_id, None)
-        self._direct_bypass_prefixes().pop(request.request_id, None)
-        if request.status not in (
+        transfer_id = None
+        if request.status in (
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_STOPPED,
         ):
+            # Without a transfer_id no D can pair with this request.
+            transfer_id = get_transfer_id(params)
+            if transfer_id is None:
+                logger.warning_once(
+                    "Push mode: router did not set transfer_id in "
+                    "kv_transfer_params; P drops its prefilled KV and D "
+                    "has to prefill again. Upgrade the router to one that "
+                    "sets transfer_id on both requests."
+                )
+                logger.debug(
+                    "Missing transfer_id, not pushing KV for %s", request.request_id
+                )
+        if transfer_id is None:
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
             return False, None
@@ -353,7 +310,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # Store finished blocks for worker-level matching with D
             # registrations (via NIXL notifications).
             self._finished_request_blocks[request.request_id] = block_ids
-            self._newly_finished_push_blocks[request.request_id] = block_ids
+            self._newly_finished_push_blocks[request.request_id] = (
+                block_ids,
+                transfer_id,
+            )
 
         return delay_free_blocks, dict(
             do_remote_prefill=True,
@@ -376,9 +336,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     ) -> KVConnectorMetadata:
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, NixlConnectorMetadata)
-
-        if self._chunked_push:
-            self._build_chunk_jobs(meta, scheduler_output)
 
         # Watchdog: any D-side registration whose deadline has passed without
         # a corresponding push completion is treated as failed and cleaned up.
@@ -418,103 +375,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._newly_finished_push_blocks.clear()
 
         return meta
-
-    def _build_chunk_jobs(
-        self,
-        meta: NixlConnectorMetadata,
-        scheduler_output: SchedulerOutput,
-    ) -> None:
-        for req_id in scheduler_output.preempted_req_ids or ():
-            if req_id in self._chunk_trackers:
-                meta.push_chunk_preemptions.add(req_id)
-
-        block_state = scheduler_output.kv_connector_block_state
-        assert block_state is not None
-
-        for (
-            req_id,
-            num_scheduled_tokens,
-        ) in scheduler_output.num_scheduled_tokens.items():
-            tracker = self._chunk_trackers.get(req_id)
-            if tracker is None:
-                continue
-            request = tracker.request
-            computed_after = min(
-                request.num_computed_tokens + num_scheduled_tokens,
-                request.num_prompt_tokens,
-            )
-            if computed_after <= tracker.next_token:
-                continue
-
-            last = computed_after == request.num_prompt_tokens
-            all_block_ids = block_state.get_block_ids(req_id)
-            assert all_block_ids is not None
-            # The groups other than full attention (_LAST_JOB_MANAGER_TYPES)
-            # hold state that the last step completes; it is clipped as in a
-            # whole-request push.
-            if last:
-                # A sliding-window block table can extend past the prompt into
-                # lookahead blocks; clip the window that ends at the prompt.
-                all_block_ids = tuple(
-                    ids[: cdiv(request.num_prompt_tokens, group.block_size)]
-                    if issubclass(group.manager_cls, SlidingWindowManager)
-                    else ids
-                    for group, ids in zip(
-                        self.kv_cache_config.kv_cache_groups,
-                        all_block_ids,
-                        strict=True,
-                    )
-                )
-            groups = (
-                self.get_exchange_clipped_blocks(all_block_ids, request)
-                if last
-                else self.kv_cache_config.select_transfer_block_ids(all_block_ids)
-            )
-            block_ids: list[list[int]] = []
-            block_ranges: list[tuple[int, int] | None] = []
-            for block_size, ids in zip(self._chunk_block_sizes, groups, strict=True):
-                if not block_size:
-                    block_ids.append(list(ids) if last else [])
-                    block_ranges.append(None)
-                    continue
-                # The partial last block is complete once the whole prompt is.
-                start = tracker.next_token // block_size
-                end = (
-                    cdiv(computed_after, block_size)
-                    if last
-                    else computed_after // block_size
-                )
-                block_ids.append(list(ids[start:end]))
-                block_ranges.append(
-                    (start, cdiv(request.num_prompt_tokens, block_size))
-                )
-            if not any(block_ids):
-                continue
-
-            meta.push_chunk_jobs.append(
-                NixlPushChunkJob(
-                    request_id=req_id,
-                    block_ids=tuple(block_ids),
-                    block_ranges=tuple(block_ranges),
-                    last=last,
-                )
-            )
-            tracker.next_token = computed_after
-
-    def _direct_bypass_prefixes(self) -> dict[ReqId, int]:
-        return self.__dict__.setdefault("_direct_bypass_prefix_tokens", {})
-
-    def set_direct_bypass_prefix_tokens(self, req_id: ReqId, num_tokens: int) -> None:
-        """Advance chunked-push start past prefix tokens bypassed via Mooncake."""
-        prefixes = self._direct_bypass_prefixes()
-        if num_tokens > 0:
-            prefixes[req_id] = num_tokens
-            if (tracker := self._chunk_trackers.get(req_id)) is not None:
-                tracker.next_token = max(tracker.next_token, num_tokens)
-        else:
-            prefixes.pop(req_id, None)
-            if (tracker := self._chunk_trackers.get(req_id)) is not None:
-                tracker.next_token = 0
 
     def has_pending_push_work(self) -> bool:
         # Keep the engine main loop alive while we have:

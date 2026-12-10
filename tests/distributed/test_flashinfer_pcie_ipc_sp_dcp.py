@@ -16,6 +16,7 @@ from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
+from vllm.distributed.device_communicators.pcie_transport import PcieCollectiveRouter
 
 _NS = SimpleNamespace
 _DEV0 = torch.device("cuda:0")
@@ -49,6 +50,12 @@ def _new_cuda_comm(world_size: int = 4, **overrides: Any):
         "_owns_fi_pcie_ipc_comms": False,
         **overrides,
     }
+    attrs["pcie"] = PcieCollectiveRouter(
+        world_size,
+        attrs["pcie_dma_ring"],
+        attrs["fi_pcie_ipc_ar_comm"],
+        attrs["fi_pcie_ipc_ag_comm"],
+    )
     return _new(cuda_communicator.CudaCommunicator, **attrs)
 
 
@@ -267,7 +274,7 @@ _DEC, _PW = CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE
     ("ws", "shared", "mode", "widths", "budget"),
     [
         (8, True, _DEC, {128, 2624, 2784, 4608}, 4 << 20),
-        (8, False, _DEC, {2624, 2784}, 2 << 20),
+        (8, False, _DEC, {2624, 2784}, 4 << 20),
         (4, True, _PW, {128, 208, 2048, 2624, 2784, 4608}, 4 << 20),
         (4, False, _PW, {2624, 2784}, 2 << 20),
     ],
@@ -313,3 +320,99 @@ def test_warmup_passes_dcp_widths_and_budget_iff_shared(
     assert ag_c.setup.call_args.kwargs["widths"] == widths
     assert ag_c.setup.call_args.kwargs["max_shard_bytes"] == budget
     assert ag_c.setup.call_args.kwargs["pynccl_comm"] is tp.pynccl_comm
+
+
+@pytest.mark.parametrize("tpc_shared", [True, False])
+def test_tpc_shares_tp_pcie_ipc_and_warmup_registers_tpc_widths(
+    monkeypatch, tmp_path, tpc_shared
+):
+    """`tpc` shares TP's FlashInfer PCIe IPC workspaces when ranks/device match,
+    keeps `_owns_fi_pcie_ipc_comms=False`, and `warmup_flashinfer_pcie_ipc`
+    collects `tpc_all_gather_widths` iff `tpc` shares TP without inflating the
+    TP8 4 MiB shard budget."""
+
+    class Model(torch.nn.Module):
+        tp_all_gather_widths = (2624,)
+        tpc_all_gather_widths = (512,)
+
+    ws = 8
+    ar_c, ag_c = [Mock(disabled=False, world_size=ws) for _ in range(2)]
+    tp = _new_cuda_comm(
+        ws,
+        unique_name="tp:0",
+        fi_pcie_ipc_ar_comm=ar_c,
+        fi_pcie_ipc_ag_comm=ag_c,
+        _owns_fi_pcie_ipc_comms=True,
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        _NS(device_communicator=tp, ranks=list(range(ws))),
+    )
+    tpc = _new_cuda_comm(ws, unique_name="tpc:0")
+    if tpc_shared:
+        tpc._maybe_share_tp_pcie_ipc()
+        assert tpc.fi_pcie_ipc_ar_comm is ar_c
+        assert tpc.fi_pcie_ipc_ag_comm is ag_c
+        assert tpc._owns_fi_pcie_ipc_comms is False
+
+    cfg = _NS(cudagraph_capture_sizes=[8, 64, 256], cudagraph_mode=_PW)
+    worker = _NS(
+        vllm_config=_NS(
+            parallel_config=_NS(use_ubatching=False), compilation_config=cfg
+        ),
+        model_config=_NS(dtype=torch.bfloat16, get_hidden_size=lambda: 5120),
+        model_runner=_NS(model=Model(), speculator=None),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.warmup.flashinfer_autotune_cache.flashinfer_autotune_root",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: _NS(device_communicator=tp, ranks=list(range(ws))),
+    )
+    monkeypatch.setattr(parallel_state, "_DCP", None)
+    monkeypatch.setattr(
+        parallel_state,
+        "_TPC",
+        _NS(device_communicator=tpc, world_size=ws) if tpc_shared else None,
+    )
+    pcie_ipc.warmup_flashinfer_pcie_ipc(worker)
+    expected_widths = {512, 2624} if tpc_shared else {2624}
+    assert ag_c.setup.call_args.kwargs["widths"] == expected_widths
+    assert ag_c.setup.call_args.kwargs["max_shard_bytes"] == 4 << 20
+
+    if tpc_shared:
+        tpc.destroy()
+        ar_c.destroy.assert_not_called()
+        ag_c.destroy.assert_not_called()
+
+
+def test_pcie_ipc_stream_compatible_guard_skips_mismatched_stream(monkeypatch):
+    """Shared PCIe IPC workspaces decline dispatch when called from a different
+    CUDA stream than the one they are bound to (e.g. `aux_streams[0]`), while
+    allowing matching streams, unbound workspaces, and CUDA graph capture."""
+
+    class _FakeStream:
+        pass
+
+    stream_a = _FakeStream()
+    stream_b = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    current = stream_a
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: current)
+
+    ws_bound = _NS(_stream=stream_a)
+    ws_unbound = _NS(_stream=None)
+    assert pcie_ipc._stream_compatible(ws_unbound, _DEV0) is True
+    assert pcie_ipc._stream_compatible(ws_bound, _DEV0) is True
+
+    current = stream_b
+    assert pcie_ipc._stream_compatible(ws_bound, _DEV0) is False
+
+    # During CUDA graph capture, FlashInfer exempts single-stream checks.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert pcie_ipc._stream_compatible(ws_bound, _DEV0) is True

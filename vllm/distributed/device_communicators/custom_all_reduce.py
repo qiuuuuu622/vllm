@@ -277,10 +277,9 @@ class CustomAllreduce:
             assert current_platform.is_cuda_alike()
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
         if same_node and world_size > 2 and not fully_connected:
-            logger.warning(
+            logger.info(
                 "Custom allreduce is disabled because it's not supported on"
-                " more than two PCIe-only GPUs. To silence this warning, "
-                "specify disable_custom_all_reduce=True explicitly."
+                " more than two PCIe-only GPUs."
             )
             return
         # test P2P capability, this checks software/cudaruntime support
@@ -759,7 +758,7 @@ class CustomAllreduce:
         pointers: list[int] = []
         for i, h in enumerate(handles):
             if i == rank:
-                pointers.append(pointer)  # type: ignore
+                pointers.append(pointer)
             else:
                 pointers.append(ops.open_mem_handle(h))
         return pointers

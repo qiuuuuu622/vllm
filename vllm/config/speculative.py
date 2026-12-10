@@ -125,6 +125,7 @@ DraftSampleMethod = Literal["greedy", "probabilistic"]
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
+    "draft_temperature_scale",
     "dspark_draft_topk",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
@@ -439,6 +440,47 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 
 
 @config
+class SpeculativeDepthModelConfig:
+    """Throughput model the speculative depth of each batch size is derived
+    from: `K*(B) = argmax_K tau(K) / T(B, K)`, see
+    `vllm.v1.spec_decode.dynamic.depth_model`."""
+
+    acceptance_rates: list[float]
+    """Per draft position `j`, the probability that the first `j` drafts are
+    accepted, one entry per speculative token: the production rate of
+    `vllm:spec_decode_num_accepted_tokens_per_pos` over
+    `vllm:spec_decode_num_verified_tokens_per_pos`."""
+
+    base_ms: float = Field(ge=0)
+    """Fixed time in milliseconds of a decode step of `B` requests drafting
+    `K` tokens each, `T(B, K) = base + expert * E_eff(B * (1 + K))
+    + token * B * (1 + K) + request * B`."""
+
+    expert_ms: float = Field(default=0.0, ge=0)
+    """Step time per distinct routed expert the step reads, `E_eff(M)` taken
+    from the target model's expert count and top-k."""
+
+    token_ms: float = Field(default=0.0, ge=0)
+    """Step time per verified token."""
+
+    request_ms: float = Field(default=0.0, ge=0)
+    """Step time per running request that does not depend on K, such as the
+    DFlash or DSpark draft pass over the full block."""
+
+    @field_validator("acceptance_rates")
+    @classmethod
+    def _validate_acceptance_rates(cls, value: list[float]) -> list[float]:
+        if not value or any(not 0.0 <= a <= 1.0 for a in value):
+            raise ValueError("acceptance_rates must be non-empty and in [0, 1].")
+        if any(b > a for a, b in zip(value, value[1:])):
+            raise ValueError(
+                "acceptance_rates must not increase: drafting a position "
+                "requires accepting every earlier one."
+            )
+        return value
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
@@ -565,9 +607,9 @@ class SpeculativeConfig:
     parallel, and no other method supports it."""
 
     # required configuration params passed from engine
-    target_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    target_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the target model."""
-    target_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    target_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the target model."""
 
     # dynamic speculative decoding control
@@ -577,6 +619,10 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive range of running-request counts.
     """
+
+    num_speculative_tokens_model: SpeculativeDepthModelConfig | None = None
+    """Derive `num_speculative_tokens_per_batch_size` from this throughput model
+    instead of setting it. The derived schedule is logged at startup."""
 
     dynamic_speculative_tokens: bool = False
     """Enable adaptive speculative decoding depth controlled by active batch
@@ -606,16 +652,15 @@ class SpeculativeConfig:
     threshold."""
 
     narrow_dflash_draft_block: bool = False
-    """With a dynamic schedule, run the DFlash/DFlash2 draft pass on 1 + K
-    query positions per request, where K is the step's scheduled number of
-    speculative tokens, instead of 1 + num_speculative_tokens. Off by default:
-    the mask positions of a block attend to each other, so a shorter block can
-    change the drafts."""
+    """With a dynamic schedule, run the DFlash/DFlash2/DSpark draft pass on the
+    step's scheduled K positions instead of `num_speculative_tokens`. Off by
+    default: the mask/noise positions of a non-causal block attend to each
+    other, so a shorter block can alter draft acceptance."""
 
     # params generated in the post-init stage
-    draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
-    draft_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    draft_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the draft model initialized internal."""
 
     # Suffix decoding configuration
@@ -671,6 +716,11 @@ class SpeculativeConfig:
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
+
+    prefill_skip_draft_verification: bool = False
+    """On a P/D prefill instance, schedule no draft tokens for the target.
+    Mamba layers then reserve no per-draft state blocks. Keep the configured
+    drafter and its KV cache layout for transfer to the decode instance."""
 
     prefill_context_kv_only: bool = False
     """On a P/D prefill instance, prepare only the context needed by the
@@ -735,6 +785,18 @@ class SpeculativeConfig:
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
 
+    draft_temperature_scale: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
+    """Scale each request's target temperature for draft proposals:
+    `T_draft = draft_temperature_scale * T_target`. Unset preserves existing
+    behavior: greedy drafts use argmax and probabilistic drafts inherit the
+    target temperature. Positive scales require draft_sample_method='probabilistic';
+    zero selects greedy drafting without caching draft logits. Positive resolved
+    draft temperatures have a minimum of 0.01, matching regular temperatures.
+    Only valid for model-based speculators. Target sampling parameters are
+    unchanged."""
+
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
@@ -787,6 +849,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "num_speculative_tokens_model",
             "dynamic_speculative_tokens",
             "min_speculative_tokens",
             "dynamic_spec_batch_thresholds",
@@ -806,6 +869,7 @@ class SpeculativeConfig:
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
             "draft_sample_method",
+            "draft_temperature_scale",
             "dspark_draft_topk",
             "xpress_topc",
             "fly_window_size",
@@ -1524,6 +1588,22 @@ class SpeculativeConfig:
         return None
 
     def __post_init__(self):
+        if self.draft_temperature_scale == 0.0:
+            if self.draft_sample_method == "probabilistic":
+                logger.info(
+                    "draft_temperature_scale=0 selects greedy drafting; "
+                    "overriding draft_sample_method='probabilistic'."
+                )
+            self.draft_sample_method = "greedy"
+        elif (
+            self.draft_temperature_scale is not None
+            and self.draft_sample_method != "probabilistic"
+        ):
+            raise ValueError(
+                "A positive draft_temperature_scale requires "
+                "draft_sample_method='probabilistic'."
+            )
+
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1588,28 +1668,30 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
-        if self.prefill_context_kv_only:
-            if not (
-                config_cls.projects_context_kv
-                or config_cls.uses_only_target_kv_for_context
-            ):
-                raise ValueError(
-                    "prefill_context_kv_only is not supported with speculative "
-                    f"method {self.custom_method or self.method!r}."
-                )
-            if (
-                self.enable_adaptive_verification
-                or self.uses_dynamic_speculative_decoding()
-            ):
-                logger.warning_once(
-                    "prefill_context_kv_only schedules no drafts to verify. "
-                    "Disabling adaptive verification and dynamic speculative "
-                    "decoding."
-                )
-                self.enable_adaptive_verification = False
-                self.num_speculative_tokens_per_batch_size = None
-                self.dynamic_speculative_tokens = False
-                self.draft_confidence_threshold = None
+        if self.prefill_context_kv_only and not (
+            config_cls.projects_context_kv or config_cls.uses_only_target_kv_for_context
+        ):
+            raise ValueError(
+                "prefill_context_kv_only is not supported with speculative "
+                f"method {self.custom_method or self.method!r}."
+            )
+
+        if self.num_speculative_tokens_model is not None:
+            self._derive_num_speculative_tokens_per_batch_size()
+
+        if (self.prefill_context_kv_only or self.prefill_skip_draft_verification) and (
+            self.enable_adaptive_verification
+            or self.uses_dynamic_speculative_decoding()
+        ):
+            logger.warning_once(
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "schedules no drafts to verify. Disabling adaptive "
+                "verification and dynamic speculative decoding."
+            )
+            self.enable_adaptive_verification = False
+            self.num_speculative_tokens_per_batch_size = None
+            self.dynamic_speculative_tokens = False
+            self.draft_confidence_threshold = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1920,6 +2002,7 @@ class SpeculativeConfig:
             eplb_config=replace(
                 draft_parallel_config.eplb_config,
                 num_redundant_experts=self.resolved_draft_num_redundant_experts,
+                initial_placement=None,
             ),
         )
 
@@ -1933,8 +2016,16 @@ class SpeculativeConfig:
     def _apply_draft_eplb_override(
         self, parallel_config: ParallelConfig
     ) -> ParallelConfig:
-        """Return the parallel config with the draft EPLB settings applied."""
+        """Return the parallel config with the draft EPLB settings applied.
+        The target's `initial_placement` never applies to the draft."""
         if not self.draft_enable_eplb:
+            if (
+                not parallel_config.enable_eplb
+                and not parallel_config.enable_elastic_ep
+                and parallel_config.eplb_config.num_redundant_experts == 0
+                and parallel_config.eplb_config.initial_placement is None
+            ):
+                return parallel_config
             return replace(
                 parallel_config,
                 enable_eplb=False,
@@ -1942,28 +2033,45 @@ class SpeculativeConfig:
                 eplb_config=replace(
                     parallel_config.eplb_config,
                     num_redundant_experts=0,
+                    initial_placement=None,
                 ),
             )
-        if self.resolved_draft_num_redundant_experts is None:
+        eplb_config = parallel_config.eplb_config
+        num_redundant = self.resolved_draft_num_redundant_experts
+        if num_redundant is None:
+            num_redundant = eplb_config.num_redundant_experts
+        if not parallel_config.enable_eplb or (
+            num_redundant == eplb_config.num_redundant_experts
+            and eplb_config.initial_placement is None
+        ):
             return parallel_config
         return replace(
             parallel_config,
             eplb_config=replace(
-                parallel_config.eplb_config,
-                num_redundant_experts=self.resolved_draft_num_redundant_experts,
+                eplb_config,
+                num_redundant_experts=num_redundant,
+                initial_placement=None,
             ),
         )
 
     def apply_draft_eplb_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Apply draft-only EPLB settings without changing the target config."""
-        if self.draft_enable_eplb and self.resolved_draft_num_redundant_experts is None:
+        if (
+            self.draft_enable_eplb
+            and self.resolved_draft_num_redundant_experts is None
+            and vllm_config.parallel_config.eplb_config.initial_placement is None
+        ):
+            return vllm_config
+        parallel_config = vllm_config.parallel_config
+        draft_parallel_config = SpeculativeConfig._apply_draft_eplb_override(
+            self, parallel_config
+        )
+        if draft_parallel_config is parallel_config:
             return vllm_config
         # VllmConfig retains the target ModelConfig here. Replacing it would
         # revalidate the draft count against the target model's expert count.
         draft_vllm_config = copy.copy(vllm_config)
-        draft_vllm_config.parallel_config = self._apply_draft_eplb_override(
-            vllm_config.parallel_config
-        )
+        draft_vllm_config.parallel_config = draft_parallel_config
         return draft_vllm_config
 
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
@@ -2154,8 +2262,10 @@ class SpeculativeConfig:
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
 
-        if self.narrow_dflash_draft_block and self.method != "dflash":
-            raise ValueError("narrow_dflash_draft_block requires method='dflash'.")
+        if self.narrow_dflash_draft_block and self.method not in ("dflash", "dspark"):
+            raise ValueError(
+                "narrow_dflash_draft_block requires method='dflash' or method='dspark'."
+            )
 
         self.verify_equal_vocab_size_if_draft_model()
         return self
@@ -2190,6 +2300,47 @@ class SpeculativeConfig:
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"
+
+    def _derive_num_speculative_tokens_per_batch_size(self) -> None:
+        """Set `num_speculative_tokens_per_batch_size` to the schedule
+        `num_speculative_tokens_model` derives."""
+        from vllm.v1.spec_decode.dynamic.depth_model import SpeculativeDepthModel
+
+        model = self.num_speculative_tokens_model
+        assert model is not None
+        max_k = self.num_speculative_tokens
+        if not max_k or len(model.acceptance_rates) != max_k:
+            raise ValueError(
+                "num_speculative_tokens_model needs one acceptance rate per "
+                f"speculative token ({max_k}), got {len(model.acceptance_rates)}."
+            )
+        if self.dynamic_speculative_tokens or self.dynamic_spec_batch_thresholds:
+            raise ValueError(
+                "num_speculative_tokens_model cannot be combined with "
+                "dynamic_speculative_tokens or dynamic_spec_batch_thresholds."
+            )
+        target = self.target_model_config
+        moe = target is not None and target.is_moe
+        schedule = SpeculativeDepthModel(
+            acceptance_rates=tuple(model.acceptance_rates),
+            base_ms=model.base_ms,
+            expert_ms=model.expert_ms,
+            token_ms=model.token_ms,
+            request_ms=model.request_ms,
+            num_experts=target.get_num_experts() if moe else 0,
+            topk=target.get_num_experts_per_tok() if moe else 0,
+        ).schedule(min_k=self.min_speculative_tokens, max_k=max_k)
+        given = self.num_speculative_tokens_per_batch_size
+        if given is not None and [tuple(r) for r in given] != schedule:
+            raise ValueError(
+                "num_speculative_tokens_model derives "
+                "num_speculative_tokens_per_batch_size; do not set both."
+            )
+        logger.info_once(
+            "Speculative tokens per batch size from num_speculative_tokens_model: %s",
+            str(schedule),
+        )
+        self.num_speculative_tokens_per_batch_size = schedule
 
     def uses_dynamic_speculative_decoding(self) -> bool:
         return (

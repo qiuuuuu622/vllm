@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -38,6 +39,21 @@ else:
     SamplingParams = object
     Request = object
 
+# Shorter groups pickle, unpickle and stage faster as lists (measured break-even:
+# 40-48 ids).
+_MIN_BUFFERED_BLOCK_IDS = 48
+
+
+def _buffered_block_ids(block_ids: list[int]) -> "list[int] | array[int]":
+    """Long block-id lists as int32 arrays: they pickle as one bytes copy, and
+    a worker stages an array by reference (`StagedWriteTensor.stage_write`)
+    instead of converting a Python int per block."""
+    if len(block_ids) < _MIN_BUFFERED_BLOCK_IDS:
+        return block_ids
+    buf = array("i")
+    buf.fromlist(block_ids)
+    return buf
+
 
 @dataclass
 class NewRequestData:
@@ -55,6 +71,8 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # DeepSeek-V4.1 encoder-only handoff; see Request.boundary_replay_end.
+    boundary_replay_end: int = 0
 
     @classmethod
     def from_request(
@@ -81,12 +99,18 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            boundary_replay_end=request.boundary_replay_end,
         )
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["block_ids"] = tuple(map(_buffered_block_ids, self.block_ids))
+        return state
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         # Workers receive these by pickle and keep them only for this step.
-        untrack_long_lists((self.prompt_is_token_ids, *self.block_ids))
+        untrack_long_lists((self.prompt_is_token_ids,))
 
     @property
     def prompt_len(self) -> int:
@@ -308,6 +332,13 @@ class SchedulerOutput:
     # synchronously during this step (load_async=False).
     has_sync_kv_loads: bool = False
 
+    # Whether async KV loads or sends are in flight, so workers should poll
+    # the connector for finished transfers between steps.
+    has_pending_kv_transfers: bool = False
+
+    # Whether this step starts async KV loads (see step_with_batch_queue).
+    starts_async_kv_loads: bool = False
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 
@@ -322,6 +353,11 @@ class SchedulerOutput:
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
     # CoW copies targeting the decoupled SSM state pool, when enabled.
     ssm_kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
+
+    # Explicit per-Mamba-group prefill checkpoint exports:
+    # group_id -> {req_id: (query_offset, block_id)}.
+    # None when no request exports a prefill checkpoint in this step.
+    mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None

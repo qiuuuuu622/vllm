@@ -116,10 +116,21 @@ def _sharded_block_residual_mass_kernel(
     block_idx = tl.program_id(1)
     out_off = logit_idx * blk_stride + block_idx
     draft_step = tl.load(expanded_local_pos_ptr + logit_idx)
+    if draft_step == 0 or _is_bonus_logit(
+        expanded_local_pos_ptr, logit_idx, num_logits
+    ):
+        tl.store(out_blk_rm_ptr + out_off, 0.0)
+        return
+    # Keep the lookahead load in a separate branch after the bonus-logit return:
+    # Triton's BoolOp does not short-circuit dynamic scalars, so combining this
+    # load into the `or` above would read draft_sampled[num_logits] OOB.
     if (
-        draft_step == 0
-        or _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits)
-        or tl.load(draft_sampled_ptr + logit_idx + 1) < 0
+        tl.load(
+            draft_sampled_ptr + logit_idx + 1,
+            mask=logit_idx + 1 < num_logits,
+            other=-1,
+        )
+        < 0
     ):
         tl.store(out_blk_rm_ptr + out_off, 0.0)
         return

@@ -64,6 +64,7 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
 )
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
 from vllm.v1.simple_kv_offload.metadata import (
+    LoadSpec,
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
@@ -314,7 +315,34 @@ class _RecordingBackend:
         events_list,
         wait_event=None,
     ) -> None:
-        self.calls.append({"is_store": is_store, "wait_event": wait_event})
+        self.calls.append(
+            {
+                "src_blocks": list(src_blocks),
+                "dst_blocks": list(dst_blocks),
+                "is_store": is_store,
+                "event_idx": event_idx,
+                "wait_event": wait_event,
+            }
+        )
+
+
+def test_load_completion_reported_after_metadata_cleared():
+    """Loads that finish between steps, after the metadata is cleared, are still
+    reported, e.g. to a transfer poll."""
+    worker = _make_worker(kv_cache_config=None, cpu_capacity_bytes=0)
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            loads=[LoadSpec(load_event=0)],
+            load_event_to_reqs={0: ["req"]},
+        )
+    )
+    worker.clear_connector_metadata()
+    done = MagicMock()
+    done.query.return_value = True
+    worker._load_events.append((0, done))
+
+    assert worker.get_finished(set()) == (None, {"req"})
+    assert worker.get_finished(set()) == (None, None)
 
 
 def test_transfer_hooks_pass_wait_event_for_store_only():
@@ -326,9 +354,7 @@ def test_transfer_hooks_pass_wait_event_for_store_only():
     recording = _RecordingBackend()
     worker._backend = recording
     worker._connector_metadata = SimpleCPUOffloadMetadata(
-        load_event=0,
-        load_gpu_blocks=[0],
-        load_cpu_blocks=[0],
+        loads=[LoadSpec(load_event=0, gpu_blocks=[0], cpu_blocks=[0])],
         store_event=1,
         store_gpu_blocks=[1],
         store_cpu_blocks=[1],
@@ -861,8 +887,12 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     expected = raw.clone()
     try:
         worker.register_kv_caches(caches)
+        # The worker's copy streams are not ordered after the default stream,
+        # so let each write to `raw` land before the copy that follows it.
+        torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=True)
         raw.zero_()
+        torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=False)
         assert torch.equal(raw, expected)
     finally:

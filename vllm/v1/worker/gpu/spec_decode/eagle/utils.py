@@ -11,6 +11,7 @@ from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.utils.mem_utils import device_memory_info
 
 
 def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
@@ -33,7 +34,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
     # otherwise compare on CPU.
-    if w.is_cuda and torch.accelerator.get_memory_info(w.device)[0] < w.numel() * 2:
+    if w.is_cuda and device_memory_info(w.device)[0] < w.numel() * 2:
         return torch.equal(w.cpu(), target_w.cpu())
     return torch.equal(w, target_w)
 
@@ -67,10 +68,12 @@ def share_target_lm_head(
     head = target_lm_head
     if quantization is not None:
         from vllm.model_executor.layers.quantization.online.lm_head import (
+            is_lm_head_quantized_as,
             quantized_lm_head_copy,
         )
 
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+        if not is_lm_head_quantized_as(target_lm_head, quantization):
+            head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -118,19 +121,32 @@ def maybe_share_target_embed(
         draft_inner.embed_tokens = target_embed
 
 
-def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+def build_eagle_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    draft_vllm_config = speculative_config.apply_draft_overrides(vllm_config)
+    draft_load_config = get_draft_load_config(draft_vllm_config)
+    if draft_load_config is not draft_vllm_config.load_config:
+        draft_vllm_config = replace(draft_vllm_config, load_config=draft_load_config)
+    return draft_vllm_config
+
+
+def load_eagle_model(
+    target_model: nn.Module,
+    vllm_config: VllmConfig,
+    *,
+    draft_vllm_config: VllmConfig | None = None,
+) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
-    vllm_config = speculative_config.apply_draft_overrides(vllm_config)
-    draft_load_config = get_draft_load_config(vllm_config)
-    if draft_load_config is not vllm_config.load_config:
-        vllm_config = replace(vllm_config, load_config=draft_load_config)
+    if draft_vllm_config is None:
+        draft_vllm_config = build_eagle_draft_vllm_config(vllm_config)
     with set_model_tag("eagle_head"):
         eagle_model = get_model(
-            vllm_config=vllm_config, model_config=draft_model_config
+            vllm_config=draft_vllm_config, model_config=draft_model_config
         )
 
     target_language_model = (

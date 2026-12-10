@@ -13,11 +13,15 @@ steps:
     - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
     - tests/v1/kv_connector/unit/test_mooncake_store_layout.py
     - tests/v1/kv_connector/unit/test_mooncake_store_worker.py
+    - tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py
+    - tests/v1/kv_connector/unit/test_mooncake_store_coordinator.py
   commands:
     - >-
       pytest -v -s
       v1/kv_connector/unit/test_mooncake_store_layout.py
       v1/kv_connector/unit/test_mooncake_store_worker.py
+      v1/kv_connector/unit/test_mooncake_store_scheduler.py
+      v1/kv_connector/unit/test_mooncake_store_coordinator.py
       -m cpu_test
 
 - label: ":nvidia: (L4) [Nightly] Distributed NixlConnector PD accuracy"
@@ -26,7 +30,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -34,8 +38,8 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -52,8 +56,8 @@ steps:
         - tests/v1/kv_connector/nixl_integration/
         - vllm/platforms/rocm.py
       commands:
-        - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-        - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+        - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+        - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
 
 - label: ":nvidia: (L4) [Nightly] Distributed FlashInfer NixlConnector PD accuracy"
   key: distributed-flashinfer-nixlconnector-pd-accuracy-4-gpus
@@ -61,7 +65,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -69,8 +73,8 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - FLASHINFER=1 pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - FLASHINFER=1 pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -81,7 +85,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 60
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
         - image-build-amd
       source_file_dependencies:
@@ -95,7 +99,7 @@ steps:
         - requirements/test/rocm.txt
       commands:
         # Preserve all six model/TP pairs with native AITER attention.
-        - pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_rocm.py
+        - pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_rocm.py
 
 - label: ":nvidia: (L4) [Nightly] Push NixlConnector PP prefill PD accuracy"
   key: push-nixlconnector-pp-prefill-pd-accuracy-4-gpus
@@ -103,7 +107,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 30
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -112,8 +116,8 @@ steps:
     - tests/v1/kv_connector/nixl_push_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - pytest -v -s v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - pytest -v -s tests/v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -131,8 +135,8 @@ steps:
         - tests/v1/kv_connector/nixl_push_integration/
         - vllm/platforms/rocm.py
       commands:
-        - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-        - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
+        - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+        - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
 
 - label: ":nvidia: (L4) [Nightly] DP EP Distributed NixlConnector PD accuracy"
   key: dp-ep-distributed-nixlconnector-pd-accuracy-tests-4-gpus
@@ -140,7 +144,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 30
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -148,8 +152,8 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - DP_EP=1 pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - DP_EP=1 pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -166,8 +170,8 @@ steps:
         - tests/v1/kv_connector/nixl_integration/
         - vllm/platforms/rocm.py
       commands:
-        - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-        - DP_EP=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+        - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+        - DP_EP=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
 
 - label: ":nvidia: (L4) [Nightly] CrossLayer KV layout Distributed NixlConnector PD accuracy"
   key: crosslayer-kv-layout-distributed-nixlconnector-pd-accuracy-tests-4-gpus
@@ -175,7 +179,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -183,8 +187,8 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - CROSS_LAYERS_BLOCKS=True pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - CROSS_LAYERS_BLOCKS=True pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -201,8 +205,8 @@ steps:
         - tests/v1/kv_connector/nixl_integration/
         - vllm/platforms/rocm.py
       commands:
-        - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-        - CROSS_LAYERS_BLOCKS=True ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+        - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+        - CROSS_LAYERS_BLOCKS=True ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
 
 - label: ":nvidia: (L4) [Nightly] Hybrid SSM NixlConnector PD accuracy"
   key: hybrid-ssm-nixlconnector-pd-accuracy-tests-4-gpus
@@ -210,7 +214,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 60
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -218,8 +222,8 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - HYBRID_SSM=1 pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - HYBRID_SSM=1 pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -236,8 +240,8 @@ steps:
         - tests/v1/kv_connector/nixl_integration/
         - vllm/platforms/rocm.py
       commands:
-        - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-        - HYBRID_SSM=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_sweep.py
+        - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+        - HYBRID_SSM=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
 
 # Per-PR core of the nightly-only 4-GPU sweeps above: hetero-TP (both
 # directions), MoE DP-EP decode, push-mode PP prefill, sleep/wake, MLA,
@@ -249,7 +253,7 @@ steps:
   key: nixlconnector-pd-accuracy-core-2-gpus
   automatic_shard: true
   timeout_in_minutes: 90
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 2
   # No AMD mirror: the MI300/MI355 mirrors above are optional: false and
@@ -262,14 +266,14 @@ steps:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
     # Import canary. As `python3 -m pytest` it runs as setup, in every shard,
     # so a broken NIXL install fails each job in seconds.
-    - python3 -m pytest -s -x v1/kv_connector/nixl_integration/test_nixl_imports.py
-    - pytest -v -s v1/kv_connector/nixl_integration/test_accuracy_core_sweep.py
+    - python3 -m pytest -s -x tests/v1/kv_connector/nixl_integration/test_nixl_imports.py
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_core_sweep.py
 
 - label: ":nvidia: (L4) NixlConnector PD edge case"
   key: nixlconnector-pd-edge-cases-2-gpus
   automatic_shard: true
   timeout_in_minutes: 40
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 2
   source_file_dependencies:
@@ -281,7 +285,7 @@ steps:
     DECODE_GPU_ID: "1"
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
   mirror:
     amd:
       label: ":amd: (MI300) NixlConnector PD edge case"
@@ -297,13 +301,32 @@ steps:
         - tests/v1/kv_connector/nixl_integration/
         - vllm/platforms/rocm.py
       commands:
-        - PREFILL_GPU_ID=0 DECODE_GPU_ID=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
+        - PREFILL_GPU_ID=0 DECODE_GPU_ID=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
+
+- label: ":nvidia: (L4) NixlConnector PD checkpoint restore"
+  key: nixlconnector-pd-checkpoint-restore-2-gpus
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  device: l4
+  num_devices: 2
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+    - vllm/distributed/parallel_state.py
+    - vllm/config/kv_transfer.py
+    - vllm/entrypoints/serve/checkpoint/
+    - vllm/v1/engine/
+    - vllm/v1/worker/gpu_worker.py
+    - tests/v1/kv_connector/nixl_integration/
+  commands:
+    - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_checkpoint_restore.py
 
 - label: ":nvidia: (L4) Hybrid SSM NixlConnector PD prefix cache"
   key: hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus
   automatic_shard: true
   timeout_in_minutes: 25
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 2
   source_file_dependencies:
@@ -313,7 +336,7 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
   mirror:
     amd:
       label: ":amd: (MI355) Hybrid SSM NixlConnector PD prefix cache"
@@ -330,13 +353,13 @@ steps:
       - tests/v1/kv_connector/nixl_integration/
       - vllm/platforms/rocm.py
       commands:
-      - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
+      - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
 
 - label: ":nvidia: (L4) MultiConnector (Nixl+Offloading) PD accuracy"
   key: multiconnector-nixl-offloading-pd-accuracy-2-gpus
   automatic_shard: true
   timeout_in_minutes: 40
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 2
   source_file_dependencies:
@@ -347,7 +370,7 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
   mirror:
     amd:
       label: ":amd: (MI355) MultiConnector (Nixl+Offloading) PD accuracy"
@@ -366,7 +389,7 @@ steps:
       - requirements/test/rocm.txt
       - vllm/platforms/rocm.py
       commands:
-      - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
+      - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
 
 # Disabled until the KV connectors installation is locked.
 # - label: ":nvidia: (A100) NixlConnector PD + Spec Decode acceptance"
@@ -401,7 +424,7 @@ steps:
   key: multiconnector-nixl-offloading-pd-edge-cases-2-gpus
   automatic_shard: true
   timeout_in_minutes: 25
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 2
   source_file_dependencies:
@@ -412,7 +435,7 @@ steps:
     - tests/v1/kv_connector/nixl_integration/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
   mirror:
     amd:
       label: ":amd: (MI355) MultiConnector (Nixl+Offloading) PD edge cases"
@@ -430,7 +453,7 @@ steps:
       - tests/v1/kv_connector/nixl_integration/
       - vllm/platforms/rocm.py
       commands:
-      - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
+      - ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
 
 # P TP 4 - D DPEP 4 test case for DSv4-Flash
 - label: ":nvidia: (H200) [Nightly] DSv4-Flash Disaggregated DP EP"
@@ -439,7 +462,7 @@ steps:
   timeout_in_minutes: 60
   device: h200
   optional: true
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   num_devices: 8
   env:
     ENABLE_HMA_FLAG: "1"
@@ -457,7 +480,7 @@ steps:
     DECODER_KV_LAYOUT: ""
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
   mirror:
     amd:
       label: ":amd: (MI355) DSv4-Flash Disaggregated DP EP"
@@ -495,7 +518,7 @@ steps:
           VLLM_SERVE_EXTRA_ARGS=--kv-cache-dtype,fp8
           PREFILLER_KV_LAYOUT=
           DECODER_KV_LAYOUT=
-          pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+          pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
 
 - label: ":nvidia: (H200) [Nightly] Kimi-Linear-48B-A3B Disaggregated DP EP"
   key: kimi-linear-disaggregated
@@ -503,7 +526,7 @@ steps:
   timeout_in_minutes: 60
   device: h200
   optional: true
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   num_devices: 4
   env:
     ENABLE_HMA_FLAG: "1"
@@ -519,7 +542,7 @@ steps:
     VLLM_SERVE_EXTRA_ARGS: "--max-model-len 32768"
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
   mirror:
     amd:
       label: ":amd: (MI355) Kimi-Linear-48B-A3B Disaggregated DP EP"
@@ -528,7 +551,7 @@ steps:
       device: mi355_4
       num_devices: 4
       timeout_in_minutes: 105
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -540,4 +563,4 @@ steps:
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
-      - pytest -v -s v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+      - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy

@@ -172,7 +172,7 @@ class Sm100ChunkOKernel:
                 dtype, layout.outer, byte_alignment=128, swizzle=layout.inner
             )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sQ = allocate_tensor(smem, BFloat16, Q_tma.smem_layout)[None, 0, None, None]
         sK = allocate_tensor(smem, BFloat16, K_tma.smem_layout)[None, 0, None, None]
         sV = allocate_tensor(smem, BFloat16, V_tma.smem_layout)[None, 0, None, None]
@@ -367,6 +367,8 @@ class Sm100ChunkOKernel:
             col_indices = col_indices.load().reshape((2, 1))
 
             for global_chunk_id in range(bid, num_global_chunks, grid_x):
+                # Sync before s_g_cu writes so all previous reads finish.
+                cute.arch.barrier(barrier_id=1, number_of_threads=128)
                 if tid_ < BT:
                     seq_id = chunk_indices[global_chunk_id, 0]
                     chunk_id = chunk_indices[global_chunk_id, 1]

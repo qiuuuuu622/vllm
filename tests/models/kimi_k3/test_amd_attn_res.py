@@ -208,7 +208,9 @@ def test_amd_attn_res_fused_contract(
         (0, 0, False, False),
         (1, 0, True, True),
         (17, 4, True, True),
+        (128, 8, True, False),
         (320, 8, False, False),
+        (512, 8, True, False),
     ],
 )
 def test_amd_attn_res_fp8_preserves_prefix_and_quantized_output(
@@ -270,6 +272,168 @@ def test_amd_attn_res_fp8_preserves_prefix_and_quantized_output(
         assert (code_delta != 0).float().mean().item() < 1e-4
     torch.testing.assert_close(prefix, ref_prefix, atol=0, rtol=0)
     torch.testing.assert_close(blocks, ref_blocks, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [8, 128, 256, 512])
+@pytest.mark.parametrize("num_blocks", [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 15])
+def test_amd_attn_res_decode_and_prefill_regimes(
+    num_tokens: int,
+    num_blocks: int,
+) -> None:
+    torch.manual_seed(100 + num_blocks)
+    hidden_size = 7168
+    eps = 1e-5
+    output_eps = 1e-5
+    block_capacity = max(16, num_blocks + 1)
+    prefix = _randn_with_row_padding(num_tokens, hidden_size, padding=0)
+    delta = _randn_with_row_padding(num_tokens, hidden_size, padding=0)
+    blocks = _randn_with_row_padding(num_tokens, block_capacity, hidden_size, padding=0)
+    norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    qk_weight = (
+        torch.randn(hidden_size, device="cuda", dtype=torch.bfloat16) / hidden_size**0.5
+    )
+    output_norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+
+    expected_prefix = prefix + delta
+    values = torch.cat(
+        (blocks[:, :num_blocks].clone(), expected_prefix.unsqueeze(1)), dim=1
+    )
+    keys = F.rms_norm(values.float(), (hidden_size,), norm_weight.float(), eps)
+    probs = (keys @ qk_weight.float()).softmax(dim=-1)
+    expected = torch.matmul(probs.unsqueeze(1), values.float()).squeeze(1)
+    expected = F.rms_norm(
+        expected, (hidden_size,), output_norm_weight.float(), output_eps
+    ).to(prefix.dtype)
+
+    actual = attn_res(
+        prefix,
+        delta,
+        blocks,
+        norm_weight,
+        qk_weight,
+        output_norm_weight,
+        num_blocks,
+        -1,
+        eps,
+        output_eps,
+    )
+    assert isinstance(actual, torch.Tensor)
+    torch.testing.assert_close(actual, expected, atol=8e-2, rtol=3e-2)
+    torch.testing.assert_close(prefix, expected_prefix, atol=0, rtol=0)
+
+
+def test_amd_attn_res_overwrite_existing_block_slot() -> None:
+    torch.manual_seed(77)
+    num_tokens, hidden_size, num_blocks, write_idx = 16, 7168, 5, 2
+    eps = 1e-5
+    prefix = _randn_with_row_padding(num_tokens, hidden_size)
+    delta = _randn_with_row_padding(num_tokens, hidden_size)
+    blocks = _randn_with_row_padding(num_tokens, 8, hidden_size)
+    norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    qk_weight = (
+        torch.randn(hidden_size, device="cuda", dtype=torch.bfloat16) / hidden_size**0.5
+    )
+    output_norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+
+    expected_prefix = prefix + delta
+    expected_blocks = blocks.clone()
+    expected_blocks[:, write_idx].copy_(expected_prefix)
+    values = torch.cat(
+        (expected_blocks[:, :num_blocks], expected_prefix.unsqueeze(1)), dim=1
+    )
+    keys = F.rms_norm(values.float(), (hidden_size,), norm_weight.float(), eps)
+    probs = (keys @ qk_weight.float()).softmax(dim=-1)
+    expected = torch.matmul(probs.unsqueeze(1), values.float()).squeeze(1)
+    expected = F.rms_norm(
+        expected, (hidden_size,), output_norm_weight.float(), eps
+    ).to(prefix.dtype)
+
+    actual = attn_res(
+        prefix,
+        delta,
+        blocks,
+        norm_weight,
+        qk_weight,
+        output_norm_weight,
+        num_blocks,
+        write_idx,
+        eps,
+        eps,
+    )
+    assert isinstance(actual, torch.Tensor)
+    torch.testing.assert_close(actual, expected, atol=8e-2, rtol=3e-2)
+    torch.testing.assert_close(prefix, expected_prefix, atol=0, rtol=0)
+    torch.testing.assert_close(blocks, expected_blocks, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [8, 128, 256])
+def test_amd_attn_res_cuda_graph_capture_and_replay(num_tokens: int) -> None:
+    torch.manual_seed(23)
+    hidden_size = 7168
+    eps = 1e-5
+    initial_prefix = _randn_with_row_padding(num_tokens, hidden_size)
+    initial_blocks = _randn_with_row_padding(num_tokens, 9, hidden_size)
+    prefix, blocks = initial_prefix.clone(), initial_blocks.clone()
+    delta = _randn_with_row_padding(num_tokens, hidden_size)
+    norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    qk_weight = (
+        torch.randn(hidden_size, device="cuda", dtype=torch.bfloat16) / hidden_size**0.5
+    )
+    output_norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+
+    def run_sequence(sync: bool) -> torch.Tensor:
+        prefix.copy_(initial_prefix)
+        blocks.copy_(initial_blocks)
+        out = prefix
+        for num_blocks, write_idx, has_norm in (
+            (0, 0, True),
+            (1, -1, True),
+            (4, 4, True),
+            (5, -1, True),
+            (8, -1, False),
+        ):
+            res = attn_res(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight if has_norm else None,
+                num_blocks,
+                write_idx,
+                eps,
+                eps if has_norm else 0.0,
+            )
+            assert isinstance(res, torch.Tensor)
+            out = res
+            if sync:
+                torch.cuda.synchronize()
+        return out
+
+    expected = run_sequence(True).clone()
+    expected_prefix, expected_blocks = prefix.clone(), blocks.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run_sequence(False)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(prefix, expected_prefix, atol=0, rtol=0)
+        torch.testing.assert_close(blocks, expected_blocks, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

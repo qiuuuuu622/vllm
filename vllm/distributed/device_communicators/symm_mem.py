@@ -26,6 +26,14 @@ except ImportError:
 logger = init_logger(__name__)
 
 
+def symm_mem_all_reduce_supported(world_size: int) -> bool:
+    """Whether the symmetric-memory all-reduce supports this device and size."""
+    capability = current_platform.get_device_capability()
+    return capability is not None and world_size in SYMM_MEM_ALL_REDUCE_MAX_SIZES.get(
+        capability.as_version_str(), {}
+    )
+
+
 class SymmMemCommunicator:
     _WORLD_SIZES_MULTIMEM = {
         "9.0": [4, 6, 8],

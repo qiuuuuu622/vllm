@@ -72,6 +72,7 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        cache_slot_mapping: torch.Tensor | None = None,
     ) -> DeepseekV32IndexerMetadata:
         """Decode rows per token, stock prefill chunks."""
         m = common_attn_metadata
@@ -79,7 +80,9 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         # As in the stock builder, an index cache without compression (a layer
         # of compress ratio 1) keeps the token slots.
         slot_mapping = m.slot_mapping
-        if self.compress_ratio > 1:
+        if cache_slot_mapping is not None:
+            slot_mapping = cache_slot_mapping
+        elif self.compress_ratio > 1:
             slot_mapping = get_compressed_slot_mapping(
                 num_tokens,
                 m.slot_mapping,

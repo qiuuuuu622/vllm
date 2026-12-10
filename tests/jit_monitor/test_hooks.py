@@ -136,6 +136,9 @@ def _patch_jit_modules(fake_knobs, *, cute_compile=_fake_cute_compile):
             sys.modules,
             {
                 "triton": fake_triton,
+                "triton.runtime": SimpleNamespace(
+                    jit=SimpleNamespace(serialize_specialization_data=repr)
+                ),
                 **_fake_cute_import_modules(cute_compile),
                 **_fake_flydsl_import_modules(),
                 **_fake_tilelang_import_modules(),
@@ -264,6 +267,17 @@ def test_triton_hook_logs_warning():
     assert "test_kernel" in msg
 
 
+def test_triton_hook_verbose_logs_the_whole_key():
+    fake = _make_fake_knobs()
+    with _patch_jit_modules(fake):
+        jit_monitor.activate(verbose=True)
+    key = str([("*i64", "D"), ("*i64", "")] * 20)
+    with mock.patch.object(jit_monitor.logger, "warning") as warning:
+        fake.runtime.jit_post_compile_hook(**(_triton_hook_kwargs("k") | {"key": key}))
+    msg = warning.call_args[0][0] % warning.call_args[0][1:]
+    assert f"key={key!r}" in msg
+
+
 def test_triton_hook_chains_existing_hook():
     existing = mock.MagicMock(return_value="existing_result")
     fake = _make_fake_knobs(jit_hook=existing)
@@ -316,17 +330,21 @@ def test_cutedsl_compile_logs_warning():
 
 
 def test_cutedsl_compile_logs_verbose_warning():
+    class Gemv:
+        def __init__(self):
+            self.n, self.x_tiles, self.weight = 576, 2, object()
+
     with _patch_jit_modules(_make_fake_knobs(), cute_compile=_fake_cute_compile):
         import cutlass.cute as cute
 
         jit_monitor.activate(verbose=True)
         with mock.patch.object(jit_monitor.logger, "warning") as warning:
-            result = cute.compile(lambda: None, "arg", option=True)
+            result = cute.compile(Gemv(), "arg", option=True)
 
     assert result == "compiled"
     warning.assert_called_once()
     msg = warning.call_args[0][0] % warning.call_args[0][1:]
-    assert "CuTeDSL JIT compilation during inference" in msg
+    assert "CuTeDSL JIT compilation during inference: Gemv (n=576, x_tiles=2)" in msg
 
 
 def test_cutedsl_error_mode_raises():
@@ -336,6 +354,26 @@ def test_cutedsl_error_mode_raises():
         jit_monitor.activate(mode="error")
         with pytest.raises(RuntimeError, match="CuTeDSL JIT compilation"):
             cute.compile(lambda: None, "arg", option=True)
+
+
+def test_cutedsl_aot_hit_export_compile_is_monitored():
+    """Exporting a VLLM_CUTE_DSL_AOT_CACHE hit compiles the kernel without
+    going through `cute.compile`; strict mode must still reject it."""
+    from vllm.utils.cute_dsl_aot_cache import _LoadedKernel
+
+    compiles = []
+    kernel = _LoadedKernel(
+        "double", lambda x: 2 * x, None, lambda: compiles.append("double")
+    )
+    with (
+        mock.patch.dict(sys.modules, _fake_cute_import_modules(_fake_cute_compile)),
+        mock.patch.object(jit_monitor, "HAS_TRITON", False),
+    ):
+        jit_monitor.activate(mode="error")
+        assert kernel(3) == 6
+        with pytest.raises(RuntimeError, match="CuTeDSL JIT compilation"):
+            kernel.export_to_c("kernel.o", function_name="double")
+    assert compiles == []
 
 
 def test_cutedsl_subscripted_compile_is_monitored():

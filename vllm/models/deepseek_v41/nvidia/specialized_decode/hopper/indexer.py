@@ -58,13 +58,13 @@ import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.indexer_topk import get_indexer_topk
-from vllm.model_executor.layers.sparse_attn_indexer import (
-    SparseAttnIndexer,
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
     as_fp32_logits,
     kv_cache_as_quant_view,
-    sparse_attn_indexer,
 )
+from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.sparse_indexer.runtime import sparse_attn_indexer
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Indexer,
     DeepseekV4IndexerCache,
@@ -188,7 +188,8 @@ def dsv41_hopper_sparse_attn_indexer(
     if row_shard is not None:
         # The stock op reads this layer's metadata from the forward context:
         # give it this rank's rows for the call.
-        assert isinstance(attn_metadata, dict) and meta is not None
+        assert isinstance(attn_metadata, dict)
+        assert isinstance(meta, DeepseekV32IndexerMetadata)
         assert meta.prefill is not None
         attn_metadata[layer_name] = dataclasses.replace(
             meta, prefill=row_shard.narrow_prefill(meta.prefill)
@@ -225,6 +226,8 @@ def dsv41_hopper_sparse_attn_indexer(
         )
     finally:
         if row_shard is not None:
+            assert isinstance(attn_metadata, dict)
+            assert isinstance(meta, DeepseekV32IndexerMetadata)
             attn_metadata[layer_name] = meta
     if row_shard is not None:
         row_shard.exchange_topk(topk_indices_buffer, topk_tokens)

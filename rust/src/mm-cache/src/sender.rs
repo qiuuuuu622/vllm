@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use base64::Engine as _;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
 use tracing::{debug, warn};
 
@@ -37,9 +39,12 @@ pub struct MmCacheConfig {
 }
 
 impl MmCacheConfig {
-    /// Unique per-process name, e.g. "vllm-mm-shm-{uuid}".
+    /// Unique per-process name in Python's format: `vllm_mm_` and the
+    /// unpadded base64url UUID. Its 30 characters fit macOS, which limits shm
+    /// names to 31 bytes including the leading slash.
     pub fn unique_shm_name() -> String {
-        format!("vllm-mm-shm-{}", uuid::Uuid::new_v4())
+        let uuid = uuid::Uuid::new_v4();
+        format!("vllm_mm_{}", BASE64_URL_SAFE_NO_PAD.encode(uuid.as_bytes()))
     }
 }
 
@@ -116,6 +121,24 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
             return false;
         }
         self.inner.lock().is_cached(hash)
+    }
+
+    /// Protect a cached item from eviction until a matching [`Self::untouch`].
+    ///
+    /// Returns the item's monotonic id to pass to [`Self::untouch`], or `None`
+    /// if `hash` is not cached or before [`Self::set_n_readers`] is called.
+    pub fn touch(&self, hash: &str) -> Option<u32> {
+        if self.n_readers() == 0 {
+            return None;
+        }
+        self.inner.lock().touch(hash)
+    }
+
+    /// Release one [`Self::touch`] on the item with monotonic id `id`.
+    ///
+    /// A no-op if the item is not touched (e.g. after [`Self::clear`]).
+    pub fn untouch(&self, id: u32) {
+        self.inner.lock().untouch(id);
     }
 
     /// Bump the writer flag and return the entry with a signed address in place of its payload.
@@ -248,6 +271,14 @@ mod tests {
     use super::*;
     use vllm_engine_core_client::protocol::tensor::WireTensor;
 
+    #[test]
+    fn unique_shm_name_fits_macos() {
+        let name = MmCacheConfig::unique_shm_name();
+        assert_eq!(name.len(), 30, "{name}");
+        assert!(name.starts_with("vllm_mm_"), "{name}");
+        assert_ne!(name, MmCacheConfig::unique_shm_name());
+    }
+
     fn create_cache<Entry: MmCacheEntry>(
         data_buffer_size: usize,
         max_object_size: usize,
@@ -300,6 +331,7 @@ mod tests {
         let item = item_with_tensor(8);
 
         assert!(!cache.is_cached("hash-a"));
+        assert!(cache.touch("hash-a").is_none());
         assert!(cache.get_cached("hash-a").is_none());
 
         // The item comes back unchanged for inline sending.
@@ -392,5 +424,26 @@ mod tests {
         let returned = put(&cache, "hash-b", original.clone());
         assert_eq!(returned, original);
         assert!(!cache.is_cached("hash-b"));
+    }
+
+    #[test]
+    fn touch_and_untouch_do_not_bump_writer_flag() {
+        let cache = create_cache(1 << 20, 1 << 16);
+        cache.set_n_readers(1);
+
+        let address = put(&cache, "hash-a", item_with_tensor(8));
+        assert!(address.contains_key("address"));
+
+        let id = cache.touch("hash-a").expect("cached item should touch");
+        assert_eq!(cache.touch("hash-a"), Some(id));
+        assert!(cache.touch("hash-missing").is_none());
+
+        cache.untouch(id);
+        cache.untouch(id);
+        // Untouching after clear or extra untouch is a safe no-op.
+        cache.untouch(id);
+        cache.clear();
+        cache.untouch(id);
+        assert!(cache.touch("hash-a").is_none());
     }
 }

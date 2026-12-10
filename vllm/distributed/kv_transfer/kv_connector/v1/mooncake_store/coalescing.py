@@ -126,10 +126,6 @@ class ContiguousBlockSpan:
     def total_bytes(self) -> int:
         return sum(self.merged_sizes)
 
-    @property
-    def max_region_bytes(self) -> int:
-        return max(self.merged_sizes, default=0)
-
 
 def _can_merge_into_span(
     span: ContiguousBlockSpan,

@@ -66,7 +66,11 @@ def test_reduce_scatterv_preserves_caller_output(monkeypatch, use_aiter):
     communicator.pynccl_comm = SimpleNamespace(
         disabled=False, nccl_version=22902, reduce_scatter=reduce_scatter
     )
-    communicator._can_use_aiter_ag_rs = lambda sizes: use_aiter and sizes is None
+    monkeypatch.setattr(
+        communicator,
+        "_can_use_aiter_ag_rs",
+        lambda sizes: use_aiter and sizes is None,
+    )
     communicator.aiter_ar_comm = SimpleNamespace(
         should_custom_rs=lambda inp, dim: True,
         custom_reduce_scatter=lambda inp, out, dim: reduce_scatter(out, inp),
@@ -199,8 +203,8 @@ def nccl_symm_mem_allgather_worker(local_rank: int, world_size: int):
         group = get_tp_group().device_group
         first_expected = torch.empty(test_size_elements, dtype=dtype, device=device)
         second_expected = torch.empty(test_size_elements, dtype=dtype, device=device)
-        dist.all_gather_into_tensor(first_expected, first_input_clone, group=group)
-        dist.all_gather_into_tensor(second_expected, second_input_clone, group=group)
+        dist.all_gather_single(first_expected, first_input_clone, group=group)
+        dist.all_gather_single(second_expected, second_input_clone, group=group)
 
         assert first_output.data_ptr() != second_output.data_ptr()
         torch.testing.assert_close(first_output, first_expected, atol=0.0, rtol=0.0)
@@ -217,8 +221,8 @@ def nccl_symm_mem_allgather_worker(local_rank: int, world_size: int):
         for iteration in range(2):
             first_input.fill_(local_rank + 1 + 10 * iteration)
             second_input.fill_(local_rank + 11 + 10 * iteration)
-            dist.all_gather_into_tensor(first_expected, first_input, group=group)
-            dist.all_gather_into_tensor(second_expected, second_input, group=group)
+            dist.all_gather_single(first_expected, first_input, group=group)
+            dist.all_gather_single(second_expected, second_input, group=group)
             graph.replay()
             torch.accelerator.synchronize()
             torch.testing.assert_close(graph_first, first_expected, atol=0.0, rtol=0.0)
@@ -298,8 +302,8 @@ def nccl_symm_mem_reduce_scatter_worker(local_rank: int, world_size: int):
         group = get_tp_group().device_group
         first_expected = torch.empty(per_rank_size, dtype=dtype, device=device)
         second_expected = torch.empty(per_rank_size, dtype=dtype, device=device)
-        dist.reduce_scatter_tensor(first_expected, first_input_clone, group=group)
-        dist.reduce_scatter_tensor(second_expected, second_input_clone, group=group)
+        dist.reduce_scatter_single(first_expected, first_input_clone, group=group)
+        dist.reduce_scatter_single(second_expected, second_input_clone, group=group)
 
         assert first_output.data_ptr() != second_output.data_ptr()
         torch.testing.assert_close(first_output, first_expected, atol=2.5, rtol=0.1)
@@ -316,8 +320,8 @@ def nccl_symm_mem_reduce_scatter_worker(local_rank: int, world_size: int):
         for iteration in range(2):
             first_input.fill_(local_rank + 1 + 10 * iteration)
             second_input.fill_(local_rank + 11 + 10 * iteration)
-            dist.reduce_scatter_tensor(first_expected, first_input, group=group)
-            dist.reduce_scatter_tensor(second_expected, second_input, group=group)
+            dist.reduce_scatter_single(first_expected, first_input, group=group)
+            dist.reduce_scatter_single(second_expected, second_input, group=group)
             graph.replay()
             torch.accelerator.synchronize()
             torch.testing.assert_close(graph_first, first_expected, atol=0.0, rtol=0.0)
@@ -370,7 +374,7 @@ def nccl_symm_mem_reduce_scatter_worker(local_rank: int, world_size: int):
         assert result.data_ptr() == output.data_ptr()
 
         expected = torch.empty_like(output)
-        dist.reduce_scatter_tensor(expected, input_clone, group=group)
+        dist.reduce_scatter_single(expected, input_clone, group=group)
         torch.testing.assert_close(result, expected, atol=2.5, rtol=0.1)
 
         dist.barrier(group=get_tp_group().cpu_group)
@@ -386,7 +390,7 @@ def nccl_symm_mem_reduce_scatter_worker(local_rank: int, world_size: int):
 
         input_tensor.random_(24, 47)
         input_clone.copy_(input_tensor)
-        dist.reduce_scatter_tensor(expected, input_clone, group=group)
+        dist.reduce_scatter_single(expected, input_clone, group=group)
         captured_input_ptr = input_tensor.data_ptr()
         del input_tensor
         grown_input = cuda_communicator._get_symm_scratch(

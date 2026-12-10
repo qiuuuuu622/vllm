@@ -122,7 +122,8 @@ class ProfilerConfig:
     """If `True`, enables FLOPS counting in the torch profiler. Disabled by default."""
 
     torch_profiler_use_gzip: bool = True
-    """If `True`, saves torch profiler traces in gzip format. Enabled by default"""
+    """If `True`, gzips saved torch profiler traces in a background process.
+    Enabled by default."""
 
     torch_profiler_dump_cuda_time_total: bool = True
     """If `True`, dumps total CUDA time in torch profiler traces. Enabled by default."""

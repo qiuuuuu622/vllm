@@ -32,7 +32,6 @@ def is_fused_q_cutedsl_supported(
     *,
     has_indexer: bool,
     quantize_mqa: bool,
-    q_pe_out: torch.Tensor | None = None,
 ) -> bool:
     if not (
         current_platform.has_device_capability(100)
@@ -45,19 +44,6 @@ def is_fused_q_cutedsl_supported(
         # One warp per head group; a non-multiple would trip the kernel's own
         # assert instead of falling back to Triton.
         and q_pe.shape[1] % 4 == 0
-    ):
-        return False
-    if (
-        not quantize_mqa
-        and q_pe_out is not None
-        and not (
-            q_pe_out.dtype == torch.bfloat16
-            and q_pe_out.shape == q_pe.shape
-            and q_pe_out.stride(2) == 1
-            and q_pe_out.stride(1) % 16 == 0
-            and q_pe_out.stride(0) % 16 == 0
-            and q_pe_out.data_ptr() % 32 == 0
-        )
     ):
         return False
     return not has_indexer or (

@@ -37,6 +37,32 @@ fn test_tokenizer() -> TestTokenizer {
 }
 
 #[test]
+fn long_literal_segments_preserve_checkpoint_token_boundaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tiktoken.model");
+    std::fs::write(&path, "YQ== 0\nYg== 1\nYw== 2\nIA== 3\nYWI= 4\nYWJj 5\n").unwrap();
+    let options = vllm_tokenizer::TiktokenOptions {
+        model_type: None,
+        vocab_size: None,
+    };
+    let tokenizer = vllm_tokenizer::TiktokenTokenizer::new_tiktoken_rs(&path, options).unwrap();
+    for (text, boundary) in [
+        ("abc".repeat(8_334), 25_000),
+        (format!("ab{}", "abc ".repeat(100_001)), 400_000),
+    ] {
+        let mut expected = tokenizer.encode_ordinary(&text[..boundary]).unwrap();
+        expected.extend(tokenizer.encode_ordinary(&text[boundary..]).unwrap());
+        assert_ne!(expected, tokenizer.encode_ordinary(&text).unwrap());
+        let mut writer = super::encoding::K3TokenWriter::new(&tokenizer);
+        writer.ordinary(&text).unwrap();
+        assert!(
+            writer.finish().0 == expected,
+            "token IDs differ at boundary {boundary}"
+        );
+    }
+}
+
+#[test]
 fn standard_effort_controls_prompt_and_exported_native_effort() {
     let tokenizer = Arc::new(test_tokenizer());
     for (kwargs, typed, defaults, effort) in [

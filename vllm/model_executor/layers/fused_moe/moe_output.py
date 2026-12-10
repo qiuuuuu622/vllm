@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.utils.math_utils import round_up
+
 
 @dataclass(slots=True)
 class UnfinalizedMoEOutput:
@@ -35,6 +37,9 @@ class UnfinalizedMoEOutput:
     # Row t * top_k + k holds route (t, k): the permute map is the identity apart
     # from its -1 slots, and the row count is num_tokens * top_k on every rank.
     route_major: bool = False
+    # [num_tokens, top_k] global expert ids, for consumers that treat routes
+    # per expert. Only set by experts that pass them on.
+    topk_ids: torch.Tensor | None = None
     # [num_tokens, top_k] int32 expert ids of a route-major output whose GEMM2
     # writes no row for a negative id (padding rows' and skipped routes).
     route_ids: torch.Tensor | None = None
@@ -46,18 +51,22 @@ def route_major_moe_output(
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None,
 ) -> UnfinalizedMoEOutput:
-    """Wrap one-row-per-route GEMM2 output; remote routes map to `-1`."""
+    """Wrap one-row-per-route GEMM2 output; remote and padding routes
+    (`topk_ids < 0`) map to `-1`."""
     num_tokens, top_k = topk_ids.shape
     permuted_idx = torch.arange(
         num_tokens * top_k, dtype=torch.int32, device=routes.device
     ).view(num_tokens, top_k)
+    skipped = topk_ids < 0
     if expert_map is not None:
-        permuted_idx = permuted_idx.masked_fill(expert_map[topk_ids] < 0, -1)
+        skipped |= expert_map[topk_ids.clamp(min=0)] < 0
+    permuted_idx = permuted_idx.masked_fill(skipped, -1)
     return UnfinalizedMoEOutput(
         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
         expert_weights=topk_weights,
         expanded_idx_to_permuted_idx=permuted_idx,
         route_major=True,
+        topk_ids=topk_ids,
     )
 
 
@@ -176,3 +185,28 @@ class MoEOutput:
     # Applied to the routed sum before the shared add. Already folded into the
     # routing weights for methods that do so, in which case this is 1.0.
     routed_scaling_factor: float = 1.0
+
+
+def finalize_moe_output(x: MoEOutput, row_multiple: int = 1) -> torch.Tensor:
+    """The un-reduced layer output of a route-major `x`: its routed top-k sum
+    plus the shared output, in one kernel, for a consumer that cannot fold them
+    into its collective. Rows are padded with zeros to a multiple of
+    `row_multiple`, as a reduce-scatter of them takes them."""
+    from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import (
+        moe_fused_mul_sum,
+    )
+
+    routed = x.routed
+    assert isinstance(routed, UnfinalizedMoEOutput) and routed.route_major
+    assert x.routed_scaling_factor == 1.0
+    num_tokens, top_k = routed.expert_weights.shape
+    routes = routed.gemm2_permuted[: num_tokens * top_k]
+    hidden = routes.shape[-1]
+    out = routes.new_empty((round_up(num_tokens, row_multiple), hidden))
+    return moe_fused_mul_sum(
+        routes.view(num_tokens, top_k, hidden),
+        routed.expert_weights,
+        out,
+        topk_ids=routed.route_ids,
+        residual=x.shared_output,
+    )

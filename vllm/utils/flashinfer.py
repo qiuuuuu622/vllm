@@ -475,6 +475,47 @@ def has_flashinfer_moe_ep_nccl() -> bool:
 
 
 @functools.cache
+def has_flashinfer_moe_ep_nosync() -> bool:
+    """Return whether FlashInfer `moe_ep` exposes the SM120 MXFP4 x MXFP8
+    nosync MegaMoE kernel as a plain MegaMoE backend."""
+    if not has_flashinfer():
+        return False
+    mod = _get_submodule("flashinfer.moe_ep")
+    return mod is not None and all(
+        hasattr(mod, name)
+        for name in (
+            "BootstrapConfig",
+            "FleetParams",
+            "MegaConfig",
+            "MoEEpMegaLayer",
+            "MoEEpTensors",
+            "PrequantizedMoEWeights",
+            "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig",
+            "preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights",
+        )
+    )
+
+
+@functools.cache
+def has_flashinfer_moe_ep_nosync_activation() -> bool:
+    """Return whether FlashInfer's SM120 nosync MegaMoE config supports
+    selecting the activation format (`activation="mxfp8"|"mxfp4"`)."""
+    if not has_flashinfer_moe_ep_nosync():
+        return False
+    mod = _get_submodule("flashinfer.moe_ep")
+    cfg_cls = getattr(mod, "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig", None)
+    if cfg_cls is None:
+        return False
+    try:
+        params = inspect.signature(cfg_cls).parameters
+    except (TypeError, ValueError):
+        return False
+    return "activation" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+@functools.cache
 def has_flashinfer_sm120_dsa_indexer() -> bool:
     """Return whether FlashInfer exposes the SM120 fused DSA indexer backend."""
     if not (
@@ -621,6 +662,31 @@ def has_flashinfer_dsv41_inline_fp4_ca() -> bool:
     return "fp8_dsv41_inline_fp4_ca" in getattr(
         core, "_DSV41_INLINE_KV_CACHE_FORMATS", ()
     )
+
+
+@functools.cache
+def flashinfer_dsv41_cake_mixed_supported_heads() -> frozenset[int]:
+    """Query head counts exported by FlashInfer's SM120 Cake DSv4.1 mixed-cache
+    decode family (`backend="cake"`, `kv_cache_format="fp8_dsv41_fp4_ca"`)."""
+    if not has_flashinfer_sparse_mla_sm120():
+        return frozenset()
+    core = _get_submodule("flashinfer.mla._core")
+    if "fp8_dsv41_fp4_ca" not in getattr(core, "_DSV41_FP4_CA_KV_CACHE_FORMATS", ()):
+        return frozenset()
+    mod = _get_submodule("flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed")
+    fn = getattr(mod, "cake_sparse_mla_sm120_dsv41_mixed_supported_heads", None)
+    if not callable(fn):
+        return frozenset()
+    try:
+        return frozenset(int(h) for h in fn())
+    except (FileNotFoundError, ValueError, RuntimeError):
+        return frozenset()
+
+
+@functools.cache
+def has_flashinfer_dsv41_cake_mixed() -> bool:
+    """Whether FlashInfer ships the SM120 Cake DSv4.1 mixed-cache decode family."""
+    return len(flashinfer_dsv41_cake_mixed_supported_heads()) > 0
 
 
 @functools.cache
@@ -850,27 +916,39 @@ def has_flashinfer_cutedsl_moe_nvfp4() -> bool:
 
 @functools.cache
 def has_flashinfer_cutedsl_sm12x_moe_nvfp4() -> bool:
-    """Return `True` if FlashInfer SM12x CuTe-DSL NVFP4 MoE kernels exist."""
+    """Return `True` if FlashInfer SM12x CuTe-DSL NVFP4 MoE kernels exist and
+    accept `reserved_sms`."""
     if not has_flashinfer_cutedsl():
         return False
     required = (
         (
             "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc1_act_q1",
             "cute_dsl_sm12x_fc1_act_q1_nvfp4",
+            True,
         ),
         (
             "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize",
             "cute_dsl_sm12x_fc2_finalize_nvfp4",
+            True,
         ),
         (
             "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton",
             "nvfp4_route_meta_triton",
+            False,
         ),
     )
-    return all(
-        (mod := _get_submodule(mod_name)) is not None and hasattr(mod, attr_name)
-        for mod_name, attr_name in required
-    )
+    for mod_name, attr_name, needs_reserved_sms in required:
+        mod = _get_submodule(mod_name)
+        fn = getattr(mod, attr_name, None) if mod is not None else None
+        if fn is None:
+            return False
+        if needs_reserved_sms:
+            try:
+                if "reserved_sms" not in inspect.signature(fn).parameters:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    return True
 
 
 @functools.cache
@@ -1635,6 +1713,8 @@ __all__ = [
     "has_flashinfer_nvlink_two_sided",
     "has_flashinfer_nvlink_one_sided",
     "has_flashinfer_moe_ep_nccl",
+    "has_flashinfer_moe_ep_nosync",
+    "has_flashinfer_moe_ep_nosync_activation",
     "has_flashinfer_rdma_moe_alltoall",
     "has_flashinfer_sm120_dsa_indexer",
     "has_flashinfer_sparse_mla_glm_packed_sm120",

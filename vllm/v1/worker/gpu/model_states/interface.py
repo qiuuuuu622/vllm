@@ -47,9 +47,6 @@ class ModelState(ABC):
     """Model inputs indexed by request, which microbatches slice by request."""
     request_history_inputs: ClassVar[tuple[str, ...]] = ()
     """Request inputs containing token history before the query start."""
-    split_prefill_dbo_min_tokens: ClassVar[int | None] = None
-    """Minimum scheduled tokens of a step that permit splitting a prefill
-    between the microbatches."""
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.
@@ -136,9 +133,22 @@ class ModelState(ABC):
         prefill_len: np.ndarray,
         num_computed_prefill_tokens: np.ndarray,
         is_prefilling: np.ndarray,
+        num_tokens: int,
+        idx_mapping: np.ndarray | None = None,
     ) -> bool:
-        """Whether a step of requests with these prompt lengths and progress
-        must run eager rather than replay a CUDA graph."""
+        """Whether a step of `num_tokens` tokens of requests with these prompt
+        lengths and progress must run eager rather than replay a CUDA graph."""
+        return False
+
+    def disables_ubatching(
+        self,
+        prefill_len: np.ndarray,
+        num_computed_prefill_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_tokens: int,
+        idx_mapping: np.ndarray | None = None,
+    ) -> bool:
+        """Whether a step must run single-batch instead of DBO microbatching."""
         return False
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
@@ -166,6 +176,12 @@ class ModelState(ABC):
         eager model steps run too."""
         return False
 
+    def inner_cudagraph_capture_sizes(self) -> tuple[int, ...]:
+        """Sorted unique token counts captured by inner CUDA graphs (see
+        `capture_inner_cudagraphs`), so collective warmups prepare workspaces
+        and calibration envelopes for those buckets too."""
+        return ()
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -176,6 +192,10 @@ class ModelState(ABC):
     ) -> None:
         """Capture the CUDA graphs this state runs inside the model's forward,
         on `stream`: the model graphs' capture stream, if any."""
+        return None
+
+    def release_inner_cudagraphs(self) -> None:
+        """Release CUDA graphs captured by `capture_inner_cudagraphs`."""
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
@@ -247,6 +267,17 @@ class ModelState(ABC):
                 encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
             self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
 
+    def _get_mm_gather_min_positions(
+        self, input_batch: InputBatch
+    ) -> np.ndarray | None:
+        """Optional per-request sequence position floor for multimodal gather.
+
+        Positions below the floor skip the model's embedding/encoder layers
+        (e.g. DeepSeek-V4.1 boundary-cached handoff tokens) and require no
+        cached multimodal embeddings.
+        """
+        return None
+
     def gather_mm_embeddings(
         self, input_batch: InputBatch, draft_lookahead: int = 0
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
@@ -259,6 +290,11 @@ class ModelState(ABC):
             input_batch.prefill_len_np,
             input_batch.num_computed_tokens_np,
             draft_lookahead=draft_lookahead,
+            min_positions=(
+                None
+                if draft_lookahead
+                else self._get_mm_gather_min_positions(input_batch)
+            ),
         )
 
     @abstractmethod

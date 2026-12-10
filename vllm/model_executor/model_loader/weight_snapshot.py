@@ -2,41 +2,52 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Per-rank post-processed model weights on local storage.
 
-The aligned payload and double-buffered GPU copies are adapted from
-vllm-project/vllm#65981.
+A snapshot is found by the weight identity (`weight_snapshot_key`) and the
+tensor inventory of the freshly built model, so a configuration that resizes
+a buffer saved with the weights gets its own snapshot. The double-buffered
+GPU copies are adapted from vllm-project/vllm#65981.
 """
 
-import os
+import hashlib
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
+import msgspec
 import torch
 from torch import nn
+from torch.distributed import ProcessGroup, ReduceOp
 
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
-from vllm.config.utils import hash_config, hash_factors
 from vllm.distributed.parallel_state import get_tp_group, get_world_group
 from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.base_loader import BaseModelLoader
-from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
-from vllm.model_executor.model_loader.weight_cache.utils import (
-    EXPORTED_MODEL_ATTRS,
-    export_model_attrs,
+from vllm.model_executor.model_loader.base_loader import (
+    BaseModelLoader,
+    bind_model_loader,
 )
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.weight_snapshot_key import (
+    identity_differences,
+    identity_key,
+    snapshot_identity,
+)
+from vllm.model_executor.model_loader.weight_snapshot_save import save_snapshot
 from vllm.model_executor.model_loader.weight_snapshot_state import (
     collect_state,
     describe_state,
     restore_scales,
 )
 from vllm.model_executor.model_loader.weight_snapshot_store import (
-    CHUNK,
     SnapshotManifest,
-    aligned,
+    describe_tensors,
+    load_blobs,
     read_manifest,
-    save_snapshot,
 )
 from vllm.model_executor.model_loader.weight_utils import (
     filter_safetensors_files_by_weight_name,
@@ -47,26 +58,9 @@ from vllm.models.deepseek_v41.nvidia.dspark_checkpoint import (
     shared_dspark_checkpoint,
 )
 from vllm.platforms import current_platform
+from vllm.preload.utils import EXPORTED_MODEL_ATTRS, export_model_attrs
 
 logger = init_logger(__name__)
-# Snapshot identity is versioned independently from the manifest format.
-_FINGERPRINT_VERSION = 6
-# Configs whose compile factors can change the processed weights a snapshot holds
-# (sharding, quantization, kernel layouts, drafter). Scheduling, caching, KV
-# transfer, compilation and observability settings leave the weights alone, so
-# changing them keeps the snapshot.
-_WEIGHT_CONFIGS = (
-    "model_config",
-    "parallel_config",
-    "device_config",
-    "load_config",
-    "offload_config",
-    "attention_config",
-    "lora_config",
-    "speculative_config",
-    "kernel_config",
-    "engram_config",
-)
 _SNAPSHOT_LOAD_FORMATS = {
     "auto",
     "hf",
@@ -74,115 +68,112 @@ _SNAPSHOT_LOAD_FORMATS = {
     "instanttensor",
     "fastsafetensors",
 }
+_SNAPSHOT_DRAFT_ROLES = ("dflash", "mtp", "dspark")
+_IN_WEIGHT_SNAPSHOT_RESTORE: ContextVar[bool] = ContextVar(
+    "vllm_in_weight_snapshot_restore", default=False
+)
 
 
-def _checkpoint(src: str) -> list[tuple]:
-    """Identify the checkpoint by file name, size and modification time.
-
-    The change time is left out: copies that keep modification times (tar,
-    rsync -a) share the identity, so their hosts can share snapshots.
-    """
-    directory = Path(src)
-    files = sorted(directory.glob("*.safetensors"))
-    if not files:
-        raise ValueError("Weight snapshots require a local safetensors checkpoint")
-    files += [
-        directory / name
-        for name in ("config.json", "model.safetensors.index.json")
-        if (directory / name).is_file()
-    ]
-    result = []
-    for path in files:
-        stat = path.stat()
-        result.append((path.name, stat.st_size, stat.st_mtime_ns))
-    return result
+def is_restoring_weight_snapshot() -> bool:
+    """Whether the current thread is building a model skeleton for snapshot restore."""
+    return _IN_WEIGHT_SNAPSHOT_RESTORE.get()
 
 
-def _fingerprint(
-    config: VllmConfig,
-    model_config: ModelConfig,
-    source: str,
-    role: str,
-    prefix: str,
-) -> str:
-    spec = config.speculative_config
-    return hash_factors(
-        {
-            "schema": _FINGERPRINT_VERSION,
-            "config": hash_factors(
-                {
-                    name: {} if part is None else part.compile_factors()
-                    for name in _WEIGHT_CONFIGS
-                    for part in (getattr(config, name, None),)
-                }
-            ),
-            "model": hash_config(model_config),
-            "role": role,
-            "prefix": prefix,
-            "method": spec.method if spec is not None else None,
-            "tp_world_size": get_tp_group().world_size,
-            "env": envs.compile_factors(),
-            "checkpoint": _checkpoint(source),
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
-            "capability": torch.cuda.get_device_capability(),
-        }
-    )
+@contextmanager
+def weight_snapshot_restore_context() -> Iterator[None]:
+    token = _IN_WEIGHT_SNAPSHOT_RESTORE.set(True)
+    try:
+        yield
+    finally:
+        _IN_WEIGHT_SNAPSHOT_RESTORE.reset(token)
+
+
+class _WorldRanks:
+    def __init__(self, group: ProcessGroup) -> None:
+        self.group = group
+
+    def all(self, ok: bool) -> bool:
+        return all_reduce_int(self.group, int(ok), ReduceOp.MIN) == 1
+
+    def gather(self, item: Any) -> list[Any]:
+        items: list[Any] = [None] * self.group.size()
+        torch.distributed.all_gather_object(items, item, group=self.group)
+        return items
+
+
+class _ManifestHead(msgspec.Struct):
+    identity: dict[str, Any] = {}
+
+
+def layout_digest(model: nn.Module) -> str:
+    """Digest of the tensor inventory of a model, shapes and dtypes only."""
+    raw = msgspec.json.encode(describe_state(collect_state(model)))
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _usable_manifest(path: Path) -> SnapshotManifest | None:
+    if not path.is_file():
+        return None
+    try:
+        return read_manifest(path)
+    except Exception as exc:
+        logger.warning("Weight snapshot %s is unusable: %s", path, exc)
+        return None
+
+
+def explain_miss(directory: Path, name: str, identity: dict[str, Any]) -> None:
+    """Log what differs from the closest snapshot of the same rank."""
+    rank = name.rsplit("-", 1)[1]
+    closest: tuple[int, str, list[str]] | None = None
+    for path in directory.glob(f"*-{rank}.json"):
+        try:
+            head = msgspec.json.decode(path.read_bytes(), type=_ManifestHead)
+        except Exception:
+            continue
+        differences = identity_differences(head.identity, identity)
+        if closest is None or len(differences) < closest[0]:
+            closest = (len(differences), path.stem, differences)
+    if closest is None:
+        logger.info("Weight snapshot %s: none saved yet in %s", name, directory)
+    elif closest[2]:
+        logger.info(
+            "Weight snapshot %s: the closest one, %s, differs in %s",
+            name,
+            closest[1],
+            ", ".join(closest[2][:16]),
+        )
+    else:
+        logger.info(
+            "Weight snapshot %s: %s has the same identity and another tensor "
+            "layout (a buffer saved with the weights changed size)",
+            name,
+            closest[1],
+        )
 
 
 @torch.no_grad()
-def _restore(
-    model: nn.Module, path: Path, manifest: SnapshotManifest, payload: Path
-) -> None:
+def _restore(model: nn.Module, path: Path, manifest: SnapshotManifest) -> None:
     state = collect_state(model)
-    descriptors = describe_state(state)
-    if descriptors != manifest.tensors:
-        current = {t["key"]: t for t in descriptors}
-        saved = {t["key"]: t for t in manifest.tensors}
+    current = describe_tensors(state)
+    saved = [msgspec.structs.replace(t, digest="") for t in manifest.tensors]
+    if current != saved:
+        now = {t.key: t for t in current}
+        then = {t.key: t for t in saved}
         mismatches = sorted(
-            k for k in current.keys() | saved.keys() if current.get(k) != saved.get(k)
+            k for k in now.keys() | then.keys() if now.get(k) != then.get(k)
         )
         raise ValueError(
-            f"Weight snapshot tensor layout differs on {len(mismatches)} entries: "
-            f"{mismatches[:8]}"
+            f"Weight snapshot {path} differs from the processed model on "
+            f"{len(mismatches)} tensors: {mismatches[:8]}. A setting that "
+            "changes the processed weights is missing from the snapshot identity."
         )
     if {k: v.keys() for k, v in state.scales.items()} != {
         k: v.keys() for k, v in manifest.scales.items()
     }:
-        raise ValueError("Weight snapshot scale inventory differs")
+        raise ValueError(f"Weight snapshot {path} scale inventory differs")
 
-    buffers = [torch.empty(CHUNK, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
-    views = [memoryview(buf.numpy()) for buf in buffers]
-    events = [torch.cuda.Event(), torch.cuda.Event()]
-    torch.accelerator.synchronize()
     start = time.perf_counter()
-    fd = os.open(payload, os.O_RDONLY)
-    try:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-        i = offset = 0
-        for tensor in state.tensors.values():
-            dst = tensor.detach()
-            if dst.is_contiguous():
-                target = dst.view(-1).view(torch.uint8)
-            else:
-                target = torch.empty(dst.nbytes, dtype=torch.uint8, device=dst.device)
-            for off in range(0, target.numel(), CHUNK):
-                size = min(CHUNK, target.numel() - off)
-                read_size = aligned(size)
-                events[i].synchronize()
-                if os.preadv(fd, [views[i][:read_size]], offset + off) != read_size:
-                    raise OSError(f"Short weight snapshot read in {payload}")
-                target[off : off + size].copy_(
-                    buffers[i][:size], non_blocking=target.is_cuda
-                )
-                events[i].record()
-                i ^= 1
-            if not dst.is_contiguous():
-                dst.copy_(target.view(dst.dtype).view(dst.shape))
-            offset += aligned(target.numel())
-    finally:
-        torch.accelerator.synchronize()
-        os.close(fd)
+    load_blobs(path.parent.parent, manifest, list(state.tensors.values()))
     restore_scales(model, manifest.scales)
     for name in EXPORTED_MODEL_ATTRS:
         if name in manifest.model_attrs:
@@ -195,12 +186,16 @@ def _restore(
     )
 
 
-def _prefetch_draft_shards(config: VllmConfig) -> None:
+def _prefetch_draft_shards(config: VllmConfig, snapshot_root: str) -> None:
     load_config = config.load_config
     if load_config.safetensors_load_strategy != "prefetch":
         return
     checkpoint = shared_dspark_checkpoint(config)
     if checkpoint is None:
+        return
+    world = get_world_group()
+    draft_dir = Path(snapshot_root) / "dspark"
+    if draft_dir.is_dir() and any(draft_dir.glob(f"*-rank{world.rank}.json")):
         return
     files = sorted(str(p) for p in Path(checkpoint).glob("*.safetensors"))
     draft_files = filter_safetensors_files_by_weight_name(
@@ -208,7 +203,7 @@ def _prefetch_draft_shards(config: VllmConfig) -> None:
     )
     if 0 < len(draft_files) < len(files):
         # Wait for all ranks to finish the checkpoint eviction in model init.
-        get_world_group().barrier()
+        world.barrier()
         logger.info_once(
             "Prefetching %d DSpark shards during target snapshot restore",
             len(draft_files),
@@ -218,6 +213,15 @@ def _prefetch_draft_shards(config: VllmConfig) -> None:
             num_prefetch_threads=load_config.safetensors_prefetch_num_threads,
             block_size=load_config.safetensors_prefetch_block_size,
         )
+
+
+def _supports_weight_snapshot() -> bool:
+    return bool(
+        current_platform.device_type
+        and not current_platform.is_cpu()
+        and not current_platform.is_tpu()
+        and current_platform.is_pin_memory_available()
+    )
 
 
 def load_model_snapshot(
@@ -232,52 +236,76 @@ def load_model_snapshot(
     role = str(spec.method) if is_draft and spec is not None else "target"
     if (
         loader.load_config.load_format not in _SNAPSHOT_LOAD_FORMATS
-        or (is_draft and role not in ("dflash", "mtp"))
+        or (is_draft and role not in _SNAPSHOT_DRAFT_ROLES)
         or (not is_draft and model_config is not config.model_config)
     ):
         return loader.load_model(config, model_config, prefix)
 
+    # Every rank loads the same models, so the world group decides; its rank
+    # is unique across data-parallel replicas.
     parallel = config.parallel_config
     if (
-        not current_platform.is_cuda()
+        not _supports_weight_snapshot()
         or parallel.pipeline_parallel_size != 1
-        or parallel.data_parallel_size != 1
-        or parallel.enable_eplb
+        or parallel.enable_elastic_ep
         or config.lora_config is not None
         or (config.engram_config and config.engram_config.dp_shared_memory)
     ):
         raise ValueError(
-            "Weight snapshots require a single CUDA replica with PP=1, "
-            "static expert placement and unshared model weights"
+            "Weight snapshots require an accelerator platform with pinned host "
+            "memory, PP=1, a fixed data-parallel world and unshared model weights "
+            "without LoRA"
         )
     root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
     assert root is not None
-    source = model_config.model_weights or model_config.model
-    key = _fingerprint(config, model_config, source, role, prefix)
     world = get_world_group()
-    path = Path(root) / role / f"{key}-rank{world.rank}.json"
-    if not all_reduce_int(world.cpu_group, int(path.is_file())):
-        model = loader.load_model(config, model_config, prefix)
-        torch.accelerator.synchronize()
+    source = model_config.model_weights or model_config.model
+    identity = snapshot_identity(
+        config, model_config, source, role, prefix, get_tp_group().world_size
+    )
+    model = loader.initialize(config, model_config, prefix)
+    directory = Path(root) / role
+    name = f"{identity_key(identity)}-{layout_digest(model)}-rank{world.rank}"
+    path = directory / f"{name}.json"
+    manifest = _usable_manifest(path)
+    if all_reduce_int(world.cpu_group, int(manifest is not None)):
+        assert manifest is not None
         start = time.perf_counter()
-        nbytes = save_snapshot(path, collect_state(model), export_model_attrs(model))
+        with weight_snapshot_restore_context():
+            DummyModelLoader(
+                LoadConfig(load_format="dummy"), fill_weights=False
+            ).load_into(model, config, model_config)
+        bind_model_loader(model, loader)
         logger.info(
-            "Weight snapshot saved: %.2f GiB in %.2f s to %s",
-            nbytes / 2**30,
+            "Weight snapshot %s model built in %.2f s",
+            role,
             time.perf_counter() - start,
-            path,
         )
+        if not is_draft:
+            _prefetch_draft_shards(config, root)
+        _restore(model, path, manifest)
         return model
 
-    manifest, payload = read_manifest(path)
+    if world.rank == 0 and manifest is not None:
+        logger.info("Weight snapshot %s: another rank has no usable snapshot", name)
+    elif world.rank == 0:
+        explain_miss(directory, name, identity)
+    model = loader.load_into(model, config, model_config)
+    torch.accelerator.synchronize()
     start = time.perf_counter()
-    model = DummyModelLoader(LoadConfig(load_format="dummy")).load_model(
-        config, model_config, prefix
+    saved = save_snapshot(
+        path,
+        collect_state(model),
+        export_model_attrs(model),
+        identity,
+        _WorldRanks(world.cpu_group),
     )
-    logger.info(
-        "Weight snapshot %s model built in %.2f s", role, time.perf_counter() - start
-    )
-    if not is_draft:
-        _prefetch_draft_shards(config)
-    _restore(model, path, manifest, payload)
+    if saved is not None:
+        logger.info(
+            "Weight snapshot saved: %.2f GiB in %.2f s to %s (%.2f GiB new)",
+            saved.nbytes / 2**30,
+            time.perf_counter() - start,
+            path,
+            saved.written / 2**30,
+        )
     return model

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import regex as re
@@ -358,6 +358,9 @@ def FusedMoEFactory(
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
         )
+    elif eplb_state is not None and router.eplb_state is None:
+        # A caller-built router still needs the layer's EPLB state to map experts.
+        router.eplb_state = eplb_state
 
     if params_dtype is None:
         params_dtype = torch.get_default_dtype()
@@ -522,6 +525,7 @@ def fused_moe_make_expert_params_mapping(
     num_experts: int,
     num_redundant_experts: int = 0,
     routed_experts_prefix: str = "routed_experts",
+    physical_to_logical_map: Sequence[int] | None = None,
 ) -> list[tuple[str, str, int, str]]:
     """Delegate to EPLB manager."""
     return RoutedExperts.make_expert_params_mapping(
@@ -532,4 +536,5 @@ def fused_moe_make_expert_params_mapping(
         num_experts,
         num_redundant_experts,
         routed_experts_prefix,
+        physical_to_logical_map=physical_to_logical_map,
     )

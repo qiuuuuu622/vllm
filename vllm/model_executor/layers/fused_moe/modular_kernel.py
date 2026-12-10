@@ -5,12 +5,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, final
 
 import torch
 
+if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbLayerState
+
 import vllm.envs as envs
-from vllm.logger import init_logger
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -29,17 +33,20 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 )
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
+    SharedExpertsInput,
     SharedExpertsOrder,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     check_activation_quant_fallback,
 )
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
@@ -49,7 +56,8 @@ from vllm.v1.worker.ubatching import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-logger = init_logger(__name__)
+if TYPE_CHECKING:
+    pass
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -162,6 +170,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    expert_input_alignment: int | None = None
+    """Alignment of input rows already grouped by expert, including padding."""
 
     @staticmethod
     def make_from_list(
@@ -181,6 +191,11 @@ class ExpertTokensMetadata:
 
 class TopKWeightAndReduce(ABC):
     """An abstract base class for weight application and reduction implementations."""
+
+    def is_noop(self) -> bool:
+        """Whether `apply()` leaves an already-finalized `output` untouched
+        when `output is fused_expert_output`."""
+        return False
 
     @abstractmethod
     def apply(
@@ -314,6 +329,24 @@ class FusedMoEPrepareAndFinalize(ABC):
         """
         return False
 
+    def prefers_multi_stream_shared_experts(self) -> bool:
+        """Whether small-batch shared experts should prefer aux-stream overlap
+        (`MULTI_STREAM_OVERLAPPED`) over `MK_INTERNAL_OVERLAPPED` even when
+        `supports_async()` is True."""
+        return False
+
+    def supports_sync_single_launch(self) -> bool:
+        """Whether synchronous `prepare()` / `finalize()` fuse send+recv into a
+        single launch that should be preferred outside DBO whenever no
+        `MK_INTERNAL_OVERLAPPED` work runs between send and recv."""
+        return False
+
+    def supports_token_chunking(self) -> bool:
+        """Whether `FusedMoEKernelModularImpl.apply()` may split oversized
+        batches along the token dimension in DP/DBO lockstep using
+        `max_num_tokens_per_rank()` as the chunk capacity."""
+        return False
+
     def supports_dbo(self) -> bool:
         """Indicates whether or not this class can run under the
         `dispatch-combine-overlap` DBO schedule.
@@ -331,6 +364,21 @@ class FusedMoEPrepareAndFinalize(ABC):
         -- the top-k reduction, and any combine or reduce-scatter -- is work
         the consumer takes over.
         """
+        return False
+
+    def supports_fused_eplb(self) -> bool:
+        """Whether `prepare` fuses EPLB replica mapping and load recording
+        when passed an `EplbLayerState`."""
+        return False
+
+    def supports_prequantized_input(self) -> bool:
+        """Whether `prepare` takes an input its caller quantized, passed with
+        its scales as `a1_scale`, and hands both to the experts as they are."""
+        return False
+
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether `prepare` and `finalize` preserve a caller-provided `output`
+        buffer in place (1:1 token mapping with no dispatch/combine overwrite)."""
         return False
 
 
@@ -493,6 +541,65 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         """
         raise NotImplementedError
 
+    def supports_expert_pipeline(self) -> bool:
+        """Whether `run_expert_pipeline` can execute partitioned expert waves."""
+        return False
+
+    def run_expert_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    _chunk_pipeline_accumulate_shared_output: bool = False
+    _chunk_pipeline_defer_last_combine: bool = False
+
+    def supports_chunk_pipeline(self) -> bool:
+        """Whether `run_chunk_pipeline` can double-buffer multi-chunk batches."""
+        return False
+
+    def supports_chunk_pipeline_combine_accumulate(self) -> bool:
+        """Whether `run_chunk_pipeline` can accumulate routed outputs directly
+        into `shared_experts` output inside the combine kernel."""
+        return False
+
+    def run_chunk_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        chunk_cap: int,
+        num_chunks: int,
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        accumulate_shared_output: bool | None = None,
+        defer_last_combine: bool | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
 
 class FusedMoEPrepareAndFinalizeMonolithic(FusedMoEPrepareAndFinalize):
     """An abstract base class for the [Quantize-Prepare] and [Finalize] steps
@@ -605,28 +712,13 @@ class FusedMoEExperts(ABC):
         self.max_num_tokens = max_num_tokens
         self.num_dispatchers = num_dispatchers
 
-    @staticmethod
-    def convert_fp8_weights(
-        layer: torch.nn.Module,
-        w13: torch.Tensor,
-        w2: torch.Tensor,
-        w13_scale: torch.Tensor,
-        w2_scale: torch.Tensor,
-        w13_input_scale: torch.Tensor | None,
-        w2_input_scale: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Convert FP8 weights and scales to the layout of an out-of-tree
-        backend's experts. In-tree layouts live in the FP8 oracle."""
-        return w13, w2, w13_scale, w2_scale
-
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
-    @staticmethod
-    def uses_passthrough_all2all() -> bool:
-        """Whether these experts dispatch and combine internally under
-        `all2all_backend='passthrough'`."""
-        return False
+    # Experts whose kernels need a load-time FP8 weight layout may define
+    # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
+    # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
+    # It is optional: without it, the loaded weights are used as is.
 
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
@@ -673,6 +765,12 @@ class FusedMoEExperts(ABC):
         Sample subclasses that override are AITER and FlashInfer CUTLASS.
         """
         return False
+
+    def input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input these experts take in place of
+        quantizing their input, its scales arriving as `a1q_scale`; None when
+        they take none."""
+        return None
 
     def router_weight_application(self) -> RouterWeightApplication:
         return RouterWeightApplication.PREPARE
@@ -940,6 +1038,12 @@ class FusedMoEExperts(ABC):
         """
         return False
 
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether `apply()` accepts `accumulate_output=True` to add routed
+        outputs directly into a caller-provided `output` tensor without zeroing
+        or overwriting its existing contents."""
+        return False
+
 
 class FusedMoEExpertsModular(FusedMoEExperts):
     """An abstract base class for the [Permute-Experts-Unpermute] step described
@@ -1147,6 +1251,44 @@ class FusedMoEExpertsModular(FusedMoEExperts):
         """
         raise NotImplementedError
 
+    def supports_expert_slice(self) -> bool:
+        """Whether this kernel can execute a contiguous `[start:end)` slice of
+        its local experts for wave-pipelined all-to-all execution."""
+        return False
+
+    def workspace_shapes_for_expert_slice(
+        self,
+        M: int,
+        topk: int,
+        activation: MoEActivation,
+        num_slice_experts: int,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        raise NotImplementedError
+
+    def apply_expert_slice(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+        *,
+        expert_start: int,
+        expert_end: int,
+        num_sms: int | None = None,
+    ) -> None:
+        raise NotImplementedError
+
 
 class FusedMoEExpertsMonolithic(FusedMoEExperts):
     """An abstract base class for the [Permute-Experts-Unpermute] step described
@@ -1241,6 +1383,17 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
 ################################################################################
 # Kernel
 ################################################################################
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if two contiguous tensors on the same device share any bytes."""
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
 
 
 @final
@@ -1385,7 +1538,7 @@ class FusedMoEKernelModularImpl:
     def _maybe_apply_shared_experts(
         self,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
     ):
         if shared_experts is not None:
             assert self.prepare_finalize.supports_async()
@@ -1403,6 +1556,8 @@ class FusedMoEKernelModularImpl:
         global_num_experts: int,
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
+        eplb_state: "EplbLayerState | None" = None,
+        a1_scale: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -1411,9 +1566,25 @@ class FusedMoEKernelModularImpl:
         torch.Tensor,
     ]:
         """The _prepare method is a wrapper around self.prepare_finalize.prepare
-        that handles DBO and async.
+        that handles DBO and async. `a1_scale` holds the scales of an input the
+        caller quantized.
         """
-        if not self.prepare_finalize.supports_async():
+        extra: dict[str, Any] = {}
+        if eplb_state is not None:
+            assert self.prepare_finalize.supports_fused_eplb(), (
+                f"{type(self.prepare_finalize).__name__} does not support fused EPLB."
+            )
+            extra["eplb_state"] = eplb_state
+        if a1_scale is not None:
+            assert self.prepare_finalize.supports_prequantized_input(), (
+                f"{type(self.prepare_finalize).__name__} takes no quantized input."
+            )
+            extra["a1_scale"] = a1_scale
+
+        use_sync_prepare = not self.prepare_finalize.supports_async() or (
+            not dbo_enabled() and self.prepare_finalize.supports_sync_single_launch()
+        )
+        if use_sync_prepare:
             # We shouldn't be running an a2a kernel that doesn't
             # support async prepare/finalize
             # TODO(lucas): enable in follow-up
@@ -1437,6 +1608,7 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
                 defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                **extra,
             )
         else:
             # Overlap shared expert compute with all2all dispatch.
@@ -1450,6 +1622,7 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
                 defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                **extra,
             )
 
             # TODO(lucas): refactor this in the alternative schedules followup
@@ -1501,6 +1674,8 @@ class FusedMoEKernelModularImpl:
         apply_router_weight_on_input: bool,
         expert_tokens_meta: ExpertTokensMetadata | None,
         output_alias: torch.Tensor | None = None,
+        a1q_scale2: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         _, M_full, N, K, top_k = self.fused_experts.moe_problem_size(
             a1q, w1, w2, topk_ids
@@ -1508,12 +1683,21 @@ class FusedMoEKernelModularImpl:
 
         # After dispatch, an EP rank may have no work. With passthrough,
         # dispatch happens inside the experts, so idle ranks must participate.
-        if M_full == 0 and not (
-            self.moe_parallel_config.use_passthrough_all2all
-            and self.fused_experts.uses_passthrough_all2all()
-        ):
-            out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
-            return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
+        if M_full == 0 and not self.moe_parallel_config.use_passthrough_all2all:
+            out_dim = (
+                output_alias.size(-1)
+                if output_alias is not None
+                else self.fused_experts.output_hidden_dim(a1q.size(-1))
+            )
+            expected_empty_shape = (*a1q.shape[:-1], out_dim)
+            if (
+                output_alias is not None
+                and output_alias.shape == expected_empty_shape
+                and output_alias.dtype == in_dtype
+                and output_alias.device == a1q.device
+            ):
+                return output_alias
+            return a1q.new_empty(expected_empty_shape, dtype=in_dtype)
 
         workspace13, workspace2, fused_out, fused_out_is_specialized = (
             self._allocate_buffers(
@@ -1540,11 +1724,30 @@ class FusedMoEKernelModularImpl:
             and output_alias.is_contiguous()
         )
 
-        # If caller's output buffer already matches fused_out shape/dtype, alias
-        # to skip the redundant copy in TopKWeightAndReduceNoOP.apply downstream.
-        # This eliminates ~94% of __amd_rocclr_copyBuffer events (Copy 2 of the
-        # double-copy MoE write-back path).
-        if current_platform.is_rocm():
+        if accumulate_output:
+            if not self.fused_experts.supports_accumulate_into_output():
+                raise ValueError(
+                    f"{type(self.fused_experts).__name__} does not support "
+                    "accumulate_output=True."
+                )
+            if not use_output_alias or output_alias is None:
+                raise ValueError(
+                    "accumulate_output=True requires a contiguous output "
+                    "buffer matching fused_out shape/dtype/device."
+                )
+            if _tensors_overlap(output_alias, workspace13) or _tensors_overlap(
+                output_alias, workspace2
+            ):
+                raise ValueError(
+                    "accumulate_output=True requires output storage disjoint "
+                    "from workspace13 and workspace2."
+                )
+            fused_out = output_alias
+        elif current_platform.is_rocm():
+            # If caller's output buffer already matches fused_out shape/dtype,
+            # alias to skip the redundant copy in TopKWeightAndReduceNoOP.apply
+            # downstream. This eliminates ~94% of __amd_rocclr_copyBuffer events
+            # (Copy 2 of the double-copy MoE write-back path).
             from vllm._aiter_ops import rocm_aiter_ops
 
             if use_output_alias and rocm_aiter_ops.is_fused_moe_enabled():
@@ -1552,6 +1755,11 @@ class FusedMoEKernelModularImpl:
         elif use_output_alias:
             fused_out = output_alias
 
+        extra_kwargs: dict[str, Any] = {}
+        if a1q_scale2 is not None:
+            extra_kwargs["a1q_scale2"] = a1q_scale2
+        if accumulate_output:
+            extra_kwargs["accumulate_output"] = True
         unfinalized = self.fused_experts.apply(
             output=fused_out,
             hidden_states=a1q,
@@ -1568,6 +1776,7 @@ class FusedMoEKernelModularImpl:
             workspace2=workspace2,
             expert_tokens_meta=expert_tokens_meta,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            **extra_kwargs,
         )
 
         # Experts that stopped after GEMM2 wrote nothing into `fused_out`; the
@@ -1586,7 +1795,7 @@ class FusedMoEKernelModularImpl:
         topk_ids: torch.Tensor,
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
+        shared_experts_input: SharedExpertsInput | None,
     ) -> torch.Tensor:
         """The _finalize method is a wrapper around self.prepare_finalize.finalize
         that handles DBO, async and shared expert overlap.
@@ -1607,11 +1816,27 @@ class FusedMoEKernelModularImpl:
                 dimension) needed by the shared expert MLP.
 
         """
-        if not self.prepare_finalize.supports_async():
+        run_mk_shared_experts = (
+            shared_experts is not None
+            and shared_experts_input is not None
+            and shared_experts.uses_mk_internal_overlap(shared_experts_input)
+        )
+        use_sync_finalize = not self.prepare_finalize.supports_async() or (
+            not dbo_enabled()
+            and self.prepare_finalize.supports_sync_single_launch()
+            and not run_mk_shared_experts
+        )
+        if use_sync_finalize:
             assert (
                 not dbo_enabled("dispatch-combine-overlap")
                 or self.prepare_finalize.supports_dbo()
             )
+            table = (
+                shared_experts.prefetch_after_table()
+                if shared_experts is not None and self._l2_prefetch_enabled()
+                else None
+            )
+            prefetching = table is not None and self._l2_prefetch((), table)
 
             self.prepare_finalize.finalize(
                 output,
@@ -1621,9 +1846,15 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
+            if prefetching:
+                self._l2_prefetch_join()
         else:
-            prefetching = shared_experts is not None and self._l2_prefetch(
-                shared_experts.weights()
+            prefetching = (
+                shared_experts is not None
+                and self._l2_prefetch_enabled()
+                and self._l2_prefetch(
+                    shared_experts.weights(), shared_experts.prefetch_after_table()
+                )
             )
             finalize_ret = self.prepare_finalize.finalize_async(
                 output,
@@ -1660,20 +1891,154 @@ class FusedMoEKernelModularImpl:
 
         return output
 
-    def _l2_prefetch(self, tensors) -> bool:
-        """Start prefetching `tensors` into L2 on a side stream; DBO keeps its
-        own stream schedule, so it is left alone."""
-        if self.l2_prefetcher is None or dbo_enabled():
+    def _l2_prefetch_enabled(self) -> bool:
+        return self.l2_prefetcher is not None and not dbo_enabled()
+
+    def _l2_prefetch(self, tensors, table: L2Prefetch | None = None) -> bool:
+        """Start prefetching `tensors` (and `table`) into L2 on a side stream;
+        DBO uses its own stream schedule."""
+        if not self._l2_prefetch_enabled():
             return False
-        return self.l2_prefetcher.fork(tensors)
+        assert self.l2_prefetcher is not None
+        return self.l2_prefetcher.fork(tensors, table)
 
     def _l2_prefetch_join(self) -> None:
         assert self.l2_prefetcher is not None
         self.l2_prefetcher.join()
 
+    def input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input `apply` takes (see
+        `FusedMoEExperts.input_quant_key`)."""
+        if not self.prepare_finalize.supports_prequantized_input():
+            return None
+        return self.fused_experts.input_quant_key()
+
+    def supports_accumulate_into_output(self) -> bool:
+        """Whether this modular kernel can accumulate routed outputs directly
+        into a caller-provided `output` tensor in place."""
+        return (
+            self.fused_experts.supports_accumulate_into_output()
+            and self.prepare_finalize.supports_accumulate_into_output()
+            and not self.prepare_finalize.output_is_reduced()
+            and not self.prepare_finalize.supports_async()
+            and self.fused_experts.finalize_weight_and_reduce_impl().is_noop()
+        )
+
+    def _num_token_chunks(self, local_num_tokens: int, chunk_cap: int) -> int:
+        max_tokens = local_num_tokens
+        if is_forward_context_available():
+            ctx = get_forward_context()
+            if ctx.dp_metadata is not None:
+                dp_max = int(ctx.dp_metadata.num_tokens_across_dp_cpu.max().item())
+                if dp_max > max_tokens:
+                    max_tokens = dp_max
+            if dbo_enabled() and ctx.ubatch_slices is not None:
+                ubatch_max = max((s.num_tokens for s in ctx.ubatch_slices), default=0)
+                if ubatch_max > max_tokens:
+                    max_tokens = ubatch_max
+        if max_tokens <= chunk_cap:
+            return 1
+        return cdiv(max_tokens, chunk_cap)
+
+    def _run_chunk(
+        self,
+        *,
+        a1: torch.Tensor,
+        a1_scale: torch.Tensor | None,
+        a1_scale2: torch.Tensor | None,
+        in_dtype: torch.dtype,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        apply_router_weight_in_prepare: bool,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: SharedExpertsInput | None,
+        eplb_state: "EplbLayerState | None",
+        output: torch.Tensor,
+        accumulate_output: bool,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        # The experts read w1 first: fetch its leading bytes during dispatch.
+        quant_config = self.fused_experts.quant_config
+        prefetching = self._l2_prefetch(
+            (w1, quant_config.w1_scale if quant_config is not None else None)
+        )
+        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
+            a1,
+            topk_weights,
+            topk_ids,
+            global_num_experts,
+            expert_map,
+            apply_router_weight_in_prepare,
+            eplb_state=eplb_state,
+            a1_scale=a1_scale,
+        )
+
+        # Stash the original unquantized hidden states on the LoRA context
+        # so apply_w13_lora sees correct-magnitude activations instead of
+        # the potentially quantized values produced by _prepare().
+        lora_ctx = getattr(self.fused_experts, "_lora_context", None)
+        if lora_ctx is not None:
+            assert a1_scale is None, "LoRA experts take unquantized input"
+            lora_ctx.original_hidden_states = a1
+
+        fused_out = self._fused_experts(
+            in_dtype=in_dtype,
+            a1q=a1q,
+            a1q_scale=a1q_scale,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=activation,
+            global_num_experts=global_num_experts,
+            local_num_experts=local_num_experts,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            expert_tokens_meta=expert_tokens_meta,
+            output_alias=output,
+            a1q_scale2=a1_scale2,
+            accumulate_output=accumulate_output,
+        )
+
+        if lora_ctx is not None:
+            lora_ctx.original_hidden_states = None
+        if prefetching:
+            self._l2_prefetch_join()
+
+        if isinstance(fused_out, UnfinalizedMoEOutput):
+            assert not accumulate_output, (
+                "Deferred MoE output cannot accumulate into caller output."
+            )
+            # Nothing below can run on an unfinalized output: finalize is the
+            # local top-k reduction (and, for DP/EP, the combine) that the
+            # consumer takes over.
+            if not self.prepare_finalize.supports_deferred_moe_finalize():
+                raise RuntimeError(
+                    f"{type(self.prepare_finalize).__name__} cannot pass through "
+                    "a deferred MoE output."
+                )
+            return fused_out
+
+        return self._finalize(
+            output,
+            fused_out,
+            a1,
+            topk_weights,
+            topk_ids,
+            apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
+
     def apply(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         w1: torch.Tensor,
         w2: torch.Tensor,
         topk_ids: torch.Tensor,
@@ -1683,13 +2048,18 @@ class FusedMoEKernelModularImpl:
         expert_map: torch.Tensor | None = None,
         apply_router_weight_on_input: bool = False,
         shared_experts: SharedExperts | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """This function computes a Mixture of Experts (MoE) layer using two sets
         of weights, w1 and w2, and top-k gating mechanism.
 
         Args:
-            hidden_states: (torch.Tensor): The input tensor to the MoE layer.
+            hidden_states: (torch.Tensor | QuantizedActivation): The input to
+                the MoE layer, or that input quantized by the caller with the
+                key of `input_quant_key`.
             w1 (torch.Tensor): The first set of expert weights.
             w2 (torch.Tensor): The second set of expert weights.
             topk_ids (torch.Tensor): A map of row to expert id.
@@ -1706,9 +2076,16 @@ class FusedMoEKernelModularImpl:
                 activation. The expert selects whether prepare or GEMM1 applies
                 them; GEMM2 and finalize must not apply them again.
             shared_experts: SharedExperts | None. The shared experts if any.
-            shared_experts_input (Optional[torch.Tensor]): Optional separate
+            shared_experts_input (Optional[SharedExpertsInput]): Optional separate
                 input for shared experts. For latent MoE, this is the original
-                hidden_states before latent projection.
+                hidden_states before latent projection; for fused norm-quant, a
+                pre-quantized activation.
+            eplb_state (Optional[EplbLayerState]): Layer EPLB state forwarded
+                to prepare when the backend supports fused EPLB mapping.
+            output (Optional[torch.Tensor]): Optional pre-allocated contiguous
+                output buffer written in place instead of allocating a new one.
+            accumulate_output (bool): When True, accumulate routed outputs
+                directly into `output` without zeroing it first.
 
         Returns:
             torch.Tensor: The output tensor after applying the MoE layer, or
@@ -1716,12 +2093,50 @@ class FusedMoEKernelModularImpl:
             a fused consumer.
 
         """
-        output = hidden_states.new_empty(
-            (
-                *hidden_states.shape[:-1],
-                self.fused_experts.output_hidden_dim(hidden_states.size(-1)),
+        a1_scale = None
+        a1_scale2 = None
+        if isinstance(hidden_states, QuantizedActivation):
+            assert hidden_states.quant_key == self.input_quant_key(), (
+                f"{type(self.fused_experts).__name__} takes no "
+                f"{hidden_states.quant_key} input"
             )
+            a1, a1_scale, a1_scale2 = (
+                hidden_states.data,
+                hidden_states.scale,
+                hidden_states.scale2,
+            )
+            in_dtype = hidden_states.orig_dtype
+            in_hidden_dim = hidden_states.orig_shape[-1]
+        else:
+            a1, in_dtype = hidden_states, hidden_states.dtype
+            in_hidden_dim = a1.size(-1)
+        expected_out_shape = (
+            *a1.shape[:-1],
+            self.fused_experts.output_hidden_dim(in_hidden_dim),
         )
+        if accumulate_output:
+            if not self.supports_accumulate_into_output():
+                raise ValueError(
+                    f"{type(self.fused_experts).__name__} with "
+                    f"{type(self.prepare_finalize).__name__} does not support "
+                    "accumulate_output=True."
+                )
+            if output is None:
+                raise ValueError("accumulate_output=True requires an output tensor.")
+        if output is None:
+            output = a1.new_empty(expected_out_shape, dtype=in_dtype)
+        elif (
+            output.shape != expected_out_shape
+            or output.dtype != in_dtype
+            or output.device != a1.device
+            or not output.is_contiguous()
+        ):
+            raise ValueError(
+                "Caller-provided output buffer must be contiguous with shape "
+                f"{expected_out_shape}, dtype {in_dtype}, device {a1.device}; "
+                f"got shape {tuple(output.shape)}, dtype {output.dtype}, "
+                f"device {output.device}, contiguous={output.is_contiguous()}."
+            )
 
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:
@@ -1731,69 +2146,175 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
-        # The experts read w1 first: fetch its leading bytes during dispatch.
-        quant_config = self.fused_experts.quant_config
-        prefetching = self._l2_prefetch(
-            (w1, quant_config.w1_scale if quant_config is not None else None)
+        chunk_cap = (
+            self.prepare_finalize.max_num_tokens_per_rank()
+            if self.prepare_finalize.supports_token_chunking()
+            else None
         )
-        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            global_num_experts,
-            expert_map,
-            apply_router_weight_in_prepare,
+        num_chunks = (
+            self._num_token_chunks(a1.size(0), chunk_cap)
+            if chunk_cap is not None and chunk_cap > 0
+            else 1
         )
+        if self.prepare_finalize.supports_expert_pipeline():
+            unsupported_reasons: list[str] = []
+            if not self.fused_experts.supports_expert_slice():
+                unsupported_reasons.append(
+                    f"{type(self.fused_experts).__name__} does not support "
+                    "expert slicing"
+                )
+            if dbo_enabled():
+                unsupported_reasons.append("DBO is enabled")
+            if accumulate_output:
+                unsupported_reasons.append("accumulate_output=True")
+            if apply_router_weight_on_input:
+                unsupported_reasons.append("apply_router_weight_on_input=True")
+            if getattr(self.fused_experts, "_lora_context", None) is not None:
+                unsupported_reasons.append("LoRA is active")
+            if eplb_state is not None:
+                unsupported_reasons.append("fused EPLB state was passed")
+            if a1_scale is not None:
+                unsupported_reasons.append("pre-quantized a1_scale was passed")
+            if local_num_experts < 2 or local_num_experts % 2 != 0:
+                unsupported_reasons.append(
+                    f"local_num_experts={local_num_experts} is not even >= 2"
+                )
+            if unsupported_reasons:
+                raise NotImplementedError(
+                    "2-wave expert-partitioned RDMA pipeline cannot fall back "
+                    "to monolithic execution (buffers are sized for E/2 "
+                    "experts): " + ", ".join(unsupported_reasons)
+                )
+            pipeline_l2_prefetcher = (
+                self.l2_prefetcher if self._l2_prefetch_enabled() else None
+            )
+            if num_chunks > 1:
+                assert chunk_cap is not None
+                num_local_tokens = a1.size(0)
+                for chunk_idx in range(num_chunks):
+                    start = min(chunk_idx * chunk_cap, num_local_tokens)
+                    end = min((chunk_idx + 1) * chunk_cap, num_local_tokens)
+                    is_last_chunk = chunk_idx == num_chunks - 1
+                    self.prepare_finalize.run_expert_pipeline(
+                        output=output[start:end],
+                        a1=a1[start:end],
+                        w1=w1,
+                        w2=w2,
+                        topk_weights=topk_weights[start:end],
+                        topk_ids=topk_ids[start:end],
+                        activation=activation,
+                        global_num_experts=global_num_experts,
+                        local_num_experts=local_num_experts,
+                        expert_map=expert_map,
+                        fused_experts=self.fused_experts,
+                        shared_experts=shared_experts if is_last_chunk else None,
+                        shared_experts_input=(
+                            shared_experts_input if is_last_chunk else None
+                        ),
+                        l2_prefetcher=pipeline_l2_prefetcher,
+                    )
+                return output
+            return self.prepare_finalize.run_expert_pipeline(
+                output=output,
+                a1=a1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                fused_experts=self.fused_experts,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+                l2_prefetcher=pipeline_l2_prefetcher,
+            )
+        if num_chunks > 1:
+            assert chunk_cap is not None
+            assert not accumulate_output, (
+                "Token-chunked modular MoE does not support accumulate_output=True."
+            )
+            if (
+                self.prepare_finalize.supports_chunk_pipeline()
+                and not dbo_enabled()
+                and not apply_router_weight_on_input
+                and a1_scale is None
+                and a1_scale2 is None
+                and eplb_state is None
+                and getattr(self.fused_experts, "_lora_context", None) is None
+                and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
+            ):
+                return self.prepare_finalize.run_chunk_pipeline(
+                    output=output,
+                    a1=a1,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=local_num_experts,
+                    expert_map=expert_map,
+                    fused_experts=self.fused_experts,
+                    chunk_cap=chunk_cap,
+                    num_chunks=num_chunks,
+                    shared_experts=shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+            num_local_tokens = a1.size(0)
+            for chunk_idx in range(num_chunks):
+                start = min(chunk_idx * chunk_cap, num_local_tokens)
+                end = min((chunk_idx + 1) * chunk_cap, num_local_tokens)
+                is_last_chunk = chunk_idx == num_chunks - 1
+                chunk_out = self._run_chunk(
+                    a1=a1[start:end],
+                    a1_scale=None if a1_scale is None else a1_scale[start:end],
+                    a1_scale2=None if a1_scale2 is None else a1_scale2[start:end],
+                    in_dtype=in_dtype,
+                    w1=w1,
+                    w2=w2,
+                    topk_ids=topk_ids[start:end],
+                    topk_weights=topk_weights[start:end],
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=local_num_experts,
+                    expert_map=expert_map,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    apply_router_weight_in_prepare=apply_router_weight_in_prepare,
+                    shared_experts=shared_experts if is_last_chunk else None,
+                    shared_experts_input=(
+                        shared_experts_input if is_last_chunk else None
+                    ),
+                    eplb_state=eplb_state,
+                    output=output[start:end],
+                    accumulate_output=False,
+                )
+                assert not isinstance(chunk_out, UnfinalizedMoEOutput), (
+                    "Token-chunked modular MoE cannot return UnfinalizedMoEOutput."
+                )
+            return output
 
-        # Stash the original unquantized hidden states on the LoRA context
-        # so apply_w13_lora sees correct-magnitude activations instead of
-        # the potentially quantized values produced by _prepare().
-        lora_ctx = getattr(self.fused_experts, "_lora_context", None)
-        if lora_ctx is not None:
-            lora_ctx.original_hidden_states = hidden_states
-
-        fused_out = self._fused_experts(
-            in_dtype=hidden_states.dtype,
-            a1q=a1q,
-            a1q_scale=a1q_scale,
+        return self._run_chunk(
+            a1=a1,
+            a1_scale=a1_scale,
+            a1_scale2=a1_scale2,
+            in_dtype=in_dtype,
             w1=w1,
             w2=w2,
-            topk_weights=topk_weights,
             topk_ids=topk_ids,
+            topk_weights=topk_weights,
             activation=activation,
             global_num_experts=global_num_experts,
             local_num_experts=local_num_experts,
             expert_map=expert_map,
             apply_router_weight_on_input=apply_router_weight_on_input,
-            expert_tokens_meta=expert_tokens_meta,
-            output_alias=output,
-        )
-
-        if lora_ctx is not None:
-            lora_ctx.original_hidden_states = None
-        if prefetching:
-            self._l2_prefetch_join()
-
-        if isinstance(fused_out, UnfinalizedMoEOutput):
-            # Nothing below can run on an unfinalized output: finalize is the
-            # local top-k reduction (and, for DP/EP, the combine) that the
-            # consumer takes over.
-            if not self.prepare_finalize.supports_deferred_moe_finalize():
-                raise RuntimeError(
-                    f"{type(self.prepare_finalize).__name__} cannot pass through "
-                    "a deferred MoE output."
-                )
-            return fused_out
-
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
+            apply_router_weight_in_prepare=apply_router_weight_in_prepare,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )
 
 
@@ -1976,6 +2497,12 @@ class FusedMoEKernel:
             return False
 
     @property
+    def prefers_multi_stream_shared_experts(self) -> bool:
+        if isinstance(self.impl, FusedMoEKernelModularImpl):
+            return self.impl.prepare_finalize.prefers_multi_stream_shared_experts()
+        return False
+
+    @property
     def is_monolithic(self) -> bool:
         return isinstance(self.impl, FusedMoEKernelMonolithicImpl)
 
@@ -2011,6 +2538,18 @@ class FusedMoEKernel:
 
     def supports_deferred_moe_finalize(self) -> bool:
         return self.prepare_finalize.supports_deferred_moe_finalize()
+
+    def supports_accumulate_into_output(self) -> bool:
+        return (
+            isinstance(self.impl, FusedMoEKernelModularImpl)
+            and self.impl.supports_accumulate_into_output()
+        )
+
+    def input_quant_key(self) -> QuantKey | None:
+        """The key of a pre-quantized input `apply` takes, if any."""
+        if isinstance(self.impl, FusedMoEKernelModularImpl):
+            return self.impl.input_quant_key()
+        return None
 
     def apply_monolithic(
         self,
@@ -2086,7 +2625,7 @@ class FusedMoEKernel:
 
     def apply(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         w1: torch.Tensor,
         w2: torch.Tensor,
         topk_weights: torch.Tensor,
@@ -2096,7 +2635,10 @@ class FusedMoEKernel:
         expert_map: torch.Tensor | None,
         apply_router_weight_on_input: bool,
         shared_experts: SharedExperts | None = None,
-        shared_experts_input: torch.Tensor | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        eplb_state: "EplbLayerState | None" = None,
+        output: torch.Tensor | None = None,
+        accumulate_output: bool = False,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert isinstance(self.impl, FusedMoEKernelModularImpl)
         return self.impl.apply(
@@ -2111,4 +2653,7 @@ class FusedMoEKernel:
             apply_router_weight_on_input=apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+            eplb_state=eplb_state,
+            output=output,
+            accumulate_output=accumulate_output,
         )

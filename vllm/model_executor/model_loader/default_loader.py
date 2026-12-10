@@ -93,6 +93,7 @@ class DefaultModelLoader(BaseModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         self.local_expert_ids: set[int] | None = None
+        self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
         self._encoder_only_weights_mapper: WeightsMapper | None = None
@@ -356,9 +357,11 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
                     local_expert_ids=self.local_expert_ids,
+                    ep_filter_enabled=self.ep_filter_enabled,
                     load_engram_on_cpu=bool(
                         engram_config and engram_config.cpu_offload
                     ),
+                    is_unused_weight=source.is_unused_weight,
                 )
             else:
                 if extra_config.get("enable_multithread_load"):
@@ -387,6 +390,7 @@ class DefaultModelLoader(BaseModelLoader):
                         shuffle_safetensors_files=(
                             self.load_config.shuffle_safetensors_files
                         ),
+                        is_unused_weight=source.is_unused_weight,
                     )
         else:
             if extra_config.get("enable_multithread_load"):
@@ -471,7 +475,7 @@ class DefaultModelLoader(BaseModelLoader):
         """
         from vllm.config import get_current_vllm_config
 
-        vllm_config = get_current_vllm_config()
+        vllm_config = self._vllm_config or get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
         if not (
@@ -502,6 +506,20 @@ class DefaultModelLoader(BaseModelLoader):
         pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
         ep_size = dp_size * pcp_size * tp_size
         ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
+
+        # From the config alone, so that every rank agrees on it: the layout
+        # check below can differ across pipeline stages.
+        self.ep_filter_enabled = ep_size > 1 and not parallel_config.enable_elastic_ep
+        if self.ep_filter_enabled:
+            # Sized from the experts the model allocated, not the HF config.
+            from vllm.model_executor.model_loader.ep_weight_filter_layout import (
+                allocated_local_expert_ids,
+            )
+
+            self.local_expert_ids = allocated_local_expert_ids(
+                model, parallel_config, num_experts, ep_size, ep_rank
+            )
+            return
 
         if parallel_config.enable_eplb:
             # Redundant slots replicate experts from other ranks' shards, so

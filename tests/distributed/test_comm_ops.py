@@ -26,10 +26,11 @@ from vllm.distributed.device_communicators.cuda_communicator import CudaCommunic
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
+    _RetainedHandle,
     single_pp_stage,
 )
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 from ..utils import (
     init_test_distributed_environment,
@@ -202,6 +203,7 @@ def send_recv_tensor_dict_test_worker(
         get_pp_group().send_tensor_dict(test_dict)
 
     if not get_pp_group().is_first_rank:
+        assert recv_dict is not None
         assert len(recv_dict) == len(test_dict)
         torch.testing.assert_close(recv_dict["a"], test_dict["a"])
         torch.testing.assert_close(recv_dict["b"], test_dict["b"])
@@ -222,7 +224,7 @@ def single_pp_stage_test_worker(
     """A model built in `single_pp_stage()`, such as a draft model, sees this
     rank alone as the PP group, and its PP communication stays on this rank."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    device = torch.device(f"cuda:{rank}")
+    device = torch.device(f"{current_platform.device_type}:{rank}")
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
 
@@ -289,7 +291,7 @@ def test_irecv_tensor_dict_send_allgather_postprocess_binds_keys(
         ("a", TensorMetadata("cpu", torch.int32, torch.Size([4]))),
         ("b", TensorMetadata("cpu", torch.int32, torch.Size([4]))),
     ]
-    g.recv_object = lambda src=None: metadata_list  # type: ignore[method-assign]
+    g.recv_object = lambda src=None: metadata_list  # type: ignore[method-assign,misc]
 
     ag = _DummyAllGatherGroup(world_size=2, rank_in_group=0)
     td, handles, postprocess = g.irecv_tensor_dict(all_gather_group=ag)
@@ -394,8 +396,10 @@ def test_cuda_communicator_suspend_detaches_flashinfer_workspaces(
     for workspace in workspaces:
         workspace.checkpoint_prepare.assert_called_once_with()
         workspace.checkpoint_restore.assert_called_once_with(group)
-    communicator.pynccl_comm.suspend.assert_called_once_with()
-    communicator.pynccl_comm.resume.assert_called_once_with()
+    pynccl_comm = communicator.pynccl_comm
+    assert isinstance(pynccl_comm, Mock)
+    pynccl_comm.suspend.assert_called_once_with()
+    pynccl_comm.resume.assert_called_once_with()
 
 
 def test_cuda_communicator_checkpoint_rejects_symm_mem_workspace(
@@ -759,7 +763,7 @@ def test_reduce_scatter_falls_back_when_pynccl_disabled(
         (True, 4, (8, 12), 1, torch.bfloat16, False, None),
         (True, 4, (0, 1536), 1, torch.bfloat16, False, None),
         (True, 4, ((1 << 19) + 8,), 0, torch.bfloat16, False, None),
-        (True, 4, (7, 64), 0, torch.int32, False, None),
+        (True, 4, (7, 64), 0, torch.bool, False, None),
         (True, 4, (64, 7), -1, torch.bfloat16, True, None),
     ],
 )
@@ -778,7 +782,7 @@ def test_rocm_tp_all_gather_uses_aiter(
 
     aiter_comm = Mock()
     aiter_comm.should_custom_ag.side_effect = lambda inp: inp.nbytes <= 1 << 20
-    aiter_comm.all_gather_unreg.side_effect = gather
+    aiter_comm.custom_all_gather.side_effect = gather
     communicator = CudaCommunicator.__new__(CudaCommunicator)
     communicator.world_size = world_size
     communicator.use_aiter_tp_all_gather = enabled
@@ -798,10 +802,223 @@ def test_rocm_tp_all_gather_uses_aiter(
         inp = inp.t()
     assert torch.equal(communicator.all_gather(inp, dim), gather(inp, dim))
     if aiter_args is None:
-        aiter_comm.all_gather_unreg.assert_not_called()
+        aiter_comm.custom_all_gather.assert_not_called()
     else:
-        (aiter_inp,), kwargs = aiter_comm.all_gather_unreg.call_args
+        (aiter_inp,), kwargs = aiter_comm.custom_all_gather.call_args
         assert (aiter_inp.shape, kwargs["dim"]) == aiter_args
+
+
+@pytest.mark.parametrize(
+    (
+        "world_size",
+        "shape",
+        "dim",
+        "dtype",
+        "expected_view_shape",
+        "expected_view_dtype",
+    ),
+    [
+        (8, (8, 2048), 0, torch.int32, (8, 2048), torch.float32),
+        (8, (8, 64), -1, torch.int32, (8, 64), torch.float32),
+        (4, (7, 64), 0, torch.int16, (7, 64), torch.float16),
+        (4, (7, 64), 0, torch.int64, (7 * 64 * 2,), torch.float32),
+        (4, (7, 64), 0, torch.uint8, (7 * 64 // 4,), torch.float32),
+        (4, (7, 4, 16), 1, torch.uint8, (7, 16), torch.float32),
+    ],
+)
+def test_rocm_aiter_all_gather_integer_bit_exact_views(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    shape: tuple[int, ...],
+    dim: int,
+    dtype: torch.dtype,
+    expected_view_shape: tuple[int, ...],
+    expected_view_dtype: torch.dtype,
+) -> None:
+    """Integer/byte gathers view as fp32/fp16 for AITER without altering bits."""
+
+    def raw_gather(inp: torch.Tensor, dim: int) -> torch.Tensor:
+        return torch.cat([inp.clone() for _ in range(world_size)], dim=dim)
+
+    aiter_comm = Mock()
+    aiter_comm.should_custom_ag.side_effect = (
+        lambda inp: inp.nbytes % 16 == 0 and inp.nbytes <= 1 << 20
+    )
+    aiter_comm.custom_all_gather.side_effect = raw_gather
+    communicator = CudaCommunicator.__new__(CudaCommunicator)
+    communicator.world_size = world_size
+    communicator.use_aiter_tp_all_gather = True
+    communicator.aiter_ar_comm = aiter_comm
+    communicator.pynccl_comm = Mock(disabled=False)
+    module = "vllm.distributed.device_communicators"
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.current_platform.is_rocm", lambda: True
+    )
+
+    if dtype == torch.int32:
+        # Include -inf, sNaN, all-ones, and subnormal bit patterns.
+        pat = torch.tensor(
+            [-8388608, 2139095041, -1, 1], dtype=torch.int32
+        )
+        inp = pat.repeat((int(torch.tensor(shape).prod().item()) + 3) // 4)[
+            : int(torch.tensor(shape).prod().item())
+        ].view(shape)
+    else:
+        inp = torch.arange(
+            int(torch.tensor(shape).prod().item()), dtype=torch.int64
+        ).to(dtype).view(shape)
+
+    out = communicator.all_gather(inp, dim)
+    expected = torch.cat([inp for _ in range(world_size)], dim=dim)
+    assert out.dtype == dtype
+    assert out.shape == expected.shape
+    assert torch.equal(out, expected)
+    (aiter_inp,), kwargs = aiter_comm.custom_all_gather.call_args
+    assert aiter_inp.shape == expected_view_shape
+    assert aiter_inp.dtype == expected_view_dtype
+    assert kwargs["dim"] == (0 if dim == 0 else -1)
+
+
+def test_rocm_dcp_shares_tp_aiter_all_gather(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.distributed import parallel_state
+
+    aiter_comm = Mock(disabled=False)
+    device = torch.device("cuda:0")
+
+    tp_comm = CudaCommunicator.__new__(CudaCommunicator)
+    tp_comm.unique_name = "tp:0"
+    tp_comm.ranks = [0, 1, 2, 3, 4, 5, 6, 7]
+    tp_comm.rank_in_group = 0
+    tp_comm.world_size = 8
+    tp_comm.device = device
+    tp_comm.aiter_ar_comm = aiter_comm
+    tp_comm._owns_aiter_ar_comm = True
+    tp_comm.use_aiter_tp_all_gather = True
+
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        Mock(device_communicator=tp_comm),
+    )
+
+    # Matching ordered ranks share TP's AITER comm without taking ownership.
+    dcp_comm = CudaCommunicator.__new__(CudaCommunicator)
+    dcp_comm.unique_name = "dcp:0"
+    dcp_comm.ranks = [0, 1, 2, 3, 4, 5, 6, 7]
+    dcp_comm.rank_in_group = 0
+    dcp_comm.world_size = 8
+    dcp_comm.device = device
+    dcp_comm.device_group = Mock()
+    dcp_comm.aiter_ar_comm = None
+    dcp_comm._owns_aiter_ar_comm = False
+    dcp_comm.use_aiter_tp_all_gather = False
+    dcp_comm.pcie_dma_ring = None
+    dcp_comm.pynccl_comm = None
+    dcp_comm.ca_comm = None
+    dcp_comm.fi_ar_comm = None
+    dcp_comm.fi_pcie_ipc_ar_comm = None
+    dcp_comm.fi_pcie_ipc_ag_comm = None
+    dcp_comm.all2all_manager = None
+
+    dcp_comm._maybe_share_tp_aiter_all_gather()
+    assert dcp_comm.aiter_ar_comm is aiter_comm
+    assert dcp_comm._owns_aiter_ar_comm is False
+    assert dcp_comm.use_aiter_tp_all_gather is True
+
+    # Destroying the borrower must not close TP's IPC buffers.
+    dcp_comm.destroy()
+    assert dcp_comm.aiter_ar_comm is None
+    aiter_comm.close.assert_not_called()
+
+    # Mismatched ranks must not share.
+    other = CudaCommunicator.__new__(CudaCommunicator)
+    other.unique_name = "dcp:1"
+    other.ranks = [0, 2, 4, 6]
+    other.rank_in_group = 0
+    other.world_size = 4
+    other.device = device
+    other.device_group = Mock()
+    other.aiter_ar_comm = None
+    other._owns_aiter_ar_comm = False
+    other.use_aiter_tp_all_gather = False
+    other._maybe_share_tp_aiter_all_gather()
+    assert other.aiter_ar_comm is None
+    assert other.use_aiter_tp_all_gather is False
+
+
+@pytest.mark.parametrize(
+    ("enabled", "world_size", "shape", "dim", "dtype", "transpose", "expect_aiter"),
+    [
+        (True, 8, (96, 16, 128), 0, torch.bfloat16, False, True),
+        (True, 8, (16, 96, 512), 1, torch.bfloat16, False, True),
+        (True, 4, (16, 64), -1, torch.float32, False, True),
+        (False, 8, (16, 96, 512), 1, torch.bfloat16, False, False),
+        (True, 8, (0, 96, 512), 1, torch.bfloat16, False, False),
+        (True, 8, (16, 96, 512), 1, torch.int32, False, False),
+        (True, 4, (64, 16), 0, torch.bfloat16, True, False),
+    ],
+)
+def test_rocm_tp_dcp_reduce_scatter_uses_aiter(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    world_size: int,
+    shape: tuple[int, ...],
+    dim: int,
+    dtype: torch.dtype,
+    transpose: bool,
+    expect_aiter: bool,
+) -> None:
+    def fake_rs(inp: torch.Tensor, out: torch.Tensor, dim: int = 0) -> None:
+        chunks = inp.chunk(world_size, dim=dim)
+        out.copy_(chunks[0] * world_size)
+
+    aiter_comm = Mock()
+    aiter_comm.disabled = False
+    aiter_comm.should_custom_rs.side_effect = (
+        lambda inp, d: inp.shape[d] % world_size == 0
+    )
+    aiter_comm.custom_reduce_scatter.side_effect = fake_rs
+
+    communicator = CudaCommunicator.__new__(CudaCommunicator)
+    communicator.world_size = world_size
+    communicator.use_aiter_tp_all_gather = enabled
+    communicator.aiter_ar_comm = aiter_comm
+    communicator.pynccl_comm = Mock(disabled=False)
+    communicator.pcie = Mock(enabled=False)
+
+    module = "vllm.distributed.device_communicators"
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.current_platform.is_rocm", lambda: True
+    )
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.envs.VLLM_BATCH_INVARIANT", False
+    )
+    monkeypatch.setattr(
+        f"{module}.cuda_communicator.should_nccl_symm_mem_ag_rs", lambda: False
+    )
+
+    inp = (
+        torch.arange(int(torch.tensor(shape).prod().item()), dtype=torch.float32)
+        .to(dtype)
+        .view(shape)
+    )
+    if transpose:
+        inp = inp.transpose(0, 1)
+
+    res = communicator.reduce_scatter(inp, dim)
+    norm_dim = dim + inp.dim() if dim < 0 else dim
+    if expect_aiter:
+        expected = inp.chunk(world_size, dim=norm_dim)[0] * world_size
+        assert res.shape == expected.shape
+        assert res.dtype == dtype
+        assert torch.equal(res, expected)
+        aiter_comm.custom_reduce_scatter.assert_called_once()
+        communicator.pynccl_comm.reduce_scatter.assert_not_called()
+    else:
+        aiter_comm.custom_reduce_scatter.assert_not_called()
+        communicator.pynccl_comm.reduce_scatter.assert_called_once()
 
 
 def test_isend_object_posts_size_then_object_and_releases_on_wait(
@@ -827,6 +1044,7 @@ def test_isend_object_posts_size_then_object_and_releases_on_wait(
     assert posted[1][0].dtype == torch.uint8
 
     # retain holds both source tensors until wait.
+    assert isinstance(handle, _RetainedHandle)
     assert handle._retained == (posted[0][0], posted[1][0])
 
     handle.wait()
@@ -870,6 +1088,7 @@ def test_isend_tensor_dict_includes_metadata_handle(
 
     for handle in handles:
         handle.wait()
+    assert isinstance(handles[0], _RetainedHandle)
     assert handles[0]._retained == ()
 
 
@@ -912,6 +1131,7 @@ def test_isend_tensor_dict_self_retains_for_fire_and_forget(
     g.isend_tensor_dict(td, dst=1)
     assert len(g._pending_isends) == 1
     # reaped entries had their metadata handles waited as a backstop.
+    assert isinstance(handles0[0], _RetainedHandle)
     assert handles0[0]._retained == ()
 
 

@@ -433,6 +433,15 @@ def checkpoint_restore_fi_ar_workspaces(
 atexit.register(destroy_fi_ar_workspace)
 
 
+def fi_allreduce_supported(world_size: int) -> bool:
+    """Whether FlashInfer all-reduce has a workspace size for this device and size."""
+    return (
+        fi_ar_available
+        and current_platform.is_cuda()
+        and bool(PassConfig.default_fi_allreduce_fusion_max_size_mb().get(world_size))
+    )
+
+
 class FlashInferAllReduce:
     def __init__(
         self,

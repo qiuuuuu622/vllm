@@ -46,6 +46,9 @@ from vllm.distributed import (
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.indexer_quantization import (
+    fused_indexer_q_rope_quant,
+)
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import (
     Attention,
@@ -62,6 +65,8 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -81,7 +86,6 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     fuse_indexer_wk_weights_proj,
-    fused_indexer_q_rope_quant,
     init_indexer_wk_weights_proj,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -286,9 +290,9 @@ class DeepseekV2MLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 
@@ -1300,13 +1304,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         llama_4_scaling: torch.Tensor | None = None,
+        input_is_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         full_num_tokens = positions.shape[0]
-        input_is_sequence_parallel = (
-            self.use_sequence_parallel_moe
-            and residual is not None
-            and hidden_states.shape[0] != full_num_tokens
-        )
 
         # Self Attention
         if residual is None:
@@ -1432,8 +1432,15 @@ class DeepseekV2Model(nn.Module, EagleModelMixin):
             self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        # With sequence-parallel MoE, PP stages exchange each TP rank's rows of
+        # the hidden states and residual.
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
 
         # Needed by load_weights
@@ -1489,13 +1496,16 @@ class DeepseekV2Model(nn.Module, EagleModelMixin):
         aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
+        hidden_states_are_sequence_parallel = (
+            not get_pp_group().is_first_rank and self.use_sequence_parallel_moe
+        )
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
             # all gather if we need to use the whole states
             if (
-                hidden_states.shape[0] != positions.shape[0]
+                hidden_states_are_sequence_parallel
                 and not layer.use_sequence_parallel_moe
             ):
                 combined_states = torch.cat([hidden_states, residual], dim=-1)
@@ -1504,12 +1514,18 @@ class DeepseekV2Model(nn.Module, EagleModelMixin):
                 hidden_states, residual = combined_states.split(
                     [self.hidden_size, self.hidden_size], dim=-1
                 )
+                hidden_states_are_sequence_parallel = False
             hidden_states, residual = layer(
-                positions, hidden_states, residual, llama_4_scaling
+                positions,
+                hidden_states,
+                residual,
+                llama_4_scaling,
+                input_is_sequence_parallel=hidden_states_are_sequence_parallel,
             )
+            hidden_states_are_sequence_parallel = layer.use_sequence_parallel_moe
             if idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = hidden_states + residual
-                if aux_hidden_state.shape[0] != positions.shape[0]:
+                if hidden_states_are_sequence_parallel:
                     aux_hidden_state = tensor_model_parallel_all_gather(
                         aux_hidden_state, 0
                     )
@@ -1517,14 +1533,12 @@ class DeepseekV2Model(nn.Module, EagleModelMixin):
                 aux_hidden_states.append(aux_hidden_state)
 
         if not get_pp_group().is_last_rank:
-            if self.layers[self.end_layer - 1].use_sequence_parallel_moe:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                combined_states = torch.cat([hidden_states, residual], dim=-1)
-                combined_states = tensor_model_parallel_all_gather(combined_states, 0)
-                combined_states = combined_states[: positions.shape[0]]
-                hidden_states, residual = combined_states.split(
-                    [self.hidden_size, self.hidden_size], dim=-1
-                )
+            if (
+                self.use_sequence_parallel_moe
+                and not hidden_states_are_sequence_parallel
+            ):
+                hidden_states = sequence_parallel_chunk(hidden_states)
+                residual = sequence_parallel_chunk(residual)
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,
@@ -1533,7 +1547,7 @@ class DeepseekV2Model(nn.Module, EagleModelMixin):
                 }
             )
 
-        if hidden_states.shape[0] != positions.shape[0]:
+        if hidden_states_are_sequence_parallel:
             combined_states = torch.cat([hidden_states, residual], dim=-1)
             combined_states = tensor_model_parallel_all_gather(combined_states, 0)
             combined_states = combined_states[: positions.shape[0]]
@@ -1895,10 +1909,6 @@ class DeepseekV2ForCausalLM(
             self.model._set_aux_hidden_state_layers(layers)
         else:
             self.model.aux_hidden_state_layers = layers
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

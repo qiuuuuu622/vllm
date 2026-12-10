@@ -348,6 +348,53 @@ def test_merge_dcp_scores_keeps_padding_out_of_a_short_row():
     assert taken == [5 * stride + 0, 5 * stride + 1, 5 * stride + 2]
 
 
+@pytest.mark.parametrize("rows,k,world_size", [(8, 16, 4), (4, 512, 8)])
+def test_transpose_and_bound_dcp_scores_matches_merge(rows, k, world_size):
+    """Fused transpose + valid-count bound matches reference on mixed short/long rows."""
+    page, stride = 4, 37
+    # Mix empty, short (< k), exact (= k), and long (> k) rows.
+    live_per_row = [
+        0 if i == 0 else (k // 2 if i % 3 == 1 else (k if i % 3 == 2 else 2 * k))
+        for i in range(rows)
+    ]
+    scores, local_indices, token_block_table = _merge_inputs(
+        rows, k, world_size, 16, page, live_per_row, seed=11
+    )
+    gathered = (
+        scores.reshape(rows, world_size, k)
+        .transpose(0, 1)
+        .reshape(world_size * rows, k)
+        .contiguous()
+    )
+    transposed, row_ends = sparse_mod.transpose_and_bound_dcp_scores(
+        gathered, world_size
+    )
+    torch.testing.assert_close(transposed, scores, atol=0, rtol=0)
+    expected_ends = [0 if live <= k else world_size * k for live in live_per_row]
+    assert row_ends.tolist() == expected_ends
+
+    for rank in range(world_size):
+        slots, indptr = sparse_mod.merge_dcp_scores(
+            transposed,
+            local_indices[rank],
+            token_block_table,
+            rank,
+            world_size,
+            page,
+            stride,
+            row_ends=row_ends,
+        )
+        want_indptr, want_slots = _reference_merge(
+            scores, local_indices, token_block_table, rank, page, stride
+        )
+        torch.testing.assert_close(
+            indptr.cpu(), want_indptr, atol=0, rtol=0, check_dtype=False
+        )
+        torch.testing.assert_close(
+            slots[: want_slots.numel()], want_slots, atol=0, rtol=0
+        )
+
+
 @pytest.fixture(autouse=True)
 def _reset_index_epochs():
     # The counter is keyed by id(), and a freed test buffer can hand its id to
@@ -623,3 +670,57 @@ def test_forward_mqa_indexer_layer_always_remaps(monkeypatch):
 
     _run_forward(impl, metadata)
     assert len(remap_calls) == 1
+
+
+def test_compact_topk_to_ragged_packs_valid_prefixes():
+    # HiSparse hands physical top-k with each row's valid entries first; the
+    # ragged stream must hold exactly those, back to back.
+    topk = torch.tensor(
+        [[5, 7, -1, -1], [1, -1, -1, -1], [-1, -1, -1, -1], [9, 8, 6, 4]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    counts = torch.tensor([2, 1, 0, 4], dtype=torch.int32, device="cuda")
+    indptr = torch.full((topk.shape[0] + 1,), -7, dtype=torch.int32, device="cuda")
+    out = torch.full((topk.numel(),), -7, dtype=torch.int32, device="cuda")
+
+    sparse_mod.compact_topk_to_ragged(topk, counts, indptr, out)
+
+    assert indptr.tolist() == [0, 2, 3, 3, 7]
+    assert out[:7].tolist() == [5, 7, 1, 9, 8, 6, 4]
+    assert out[7:].tolist() == [-7] * (topk.numel() - 7)
+
+
+@pytest.mark.parametrize("num_tokens", [2000, 2500])
+def test_compact_topk_to_ragged_scans_across_blocks(num_tokens: int):
+    # Up to 2048 rows sum their offsets in-kernel over 1024-row blocks; more
+    # rows take a separate cumsum.
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    width = 64
+    topk = torch.randint(
+        0,
+        1 << 20,
+        (num_tokens, width),
+        dtype=torch.int32,
+        device="cuda",
+        generator=generator,
+    )
+    counts = torch.randint(
+        0,
+        width + 1,
+        (num_tokens,),
+        dtype=torch.int32,
+        device="cuda",
+        generator=generator,
+    )
+    indptr = torch.empty(num_tokens + 1, dtype=torch.int32, device="cuda")
+    out = torch.empty(topk.numel(), dtype=torch.int32, device="cuda")
+
+    sparse_mod.compact_topk_to_ragged(topk, counts, indptr, out)
+
+    expected_indptr = torch.zeros_like(indptr)
+    torch.cumsum(counts, dim=0, out=expected_indptr[1:])
+    torch.testing.assert_close(indptr, expected_indptr)
+    mask = torch.arange(width, device="cuda") < counts[:, None]
+    total = int(expected_indptr[-1])
+    torch.testing.assert_close(out[:total], topk[mask])

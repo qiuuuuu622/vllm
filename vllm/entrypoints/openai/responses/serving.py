@@ -7,10 +7,11 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import Any, Final, cast
+from typing import Any, cast
 
 from fastapi import Request
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseOutputItem,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
@@ -18,7 +19,6 @@ from openai.types.responses import (
     ResponseStatus,
 )
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
-from pydantic import TypeAdapter
 
 from vllm import envs
 from vllm.config.utils import replace
@@ -86,15 +86,11 @@ from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import TokenizeParams
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-)
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     ResponsesPreviousMessages,
     ResponsesRenderResult,
 )
-from vllm.renderers.prompt_reuse import get_prompt_features, with_prompt_features
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
@@ -111,8 +107,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         online_renderer: OnlineRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -123,7 +117,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         enable_force_include_usage: bool = False,
         enable_per_request_metrics: bool = False,
         enable_log_outputs: bool = False,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -133,9 +126,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         )
 
         self.online_renderer = online_renderer
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
 
         # Set up the unified parser - either a unified parser or fall back to
@@ -206,15 +196,9 @@ class OpenAIServingResponses(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ResponsesRequest
     ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.chat_template_kwargs)
-            .chat_template_kwargs
-        )
+        return self.renderer.resolve_responses_chat_params(
+            request.build_chat_params()
+        ).chat_template_kwargs
 
     def _make_response_parser(
         self,
@@ -338,9 +322,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         maybe_template_error = self.online_renderer.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=(
-                self.online_renderer.trust_request_chat_template
-            ),
         )
         if maybe_template_error is not None:
             return maybe_template_error
@@ -476,19 +457,12 @@ class OpenAIServingResponses(GenerateBaseServing):
                         request=request,
                         response_parser=response_parser,
                         available_tools=available_tools,
-                        chat_template=self.chat_template,
-                        chat_template_content_format=self.chat_template_content_format,
                         enable_auto_tools=self.enable_auto_tools,
                     )
                 else:
                     context = SimpleContext(
                         response_parser=response_parser,
                     )
-            if request.return_token_ids:
-                context.prompt_token_ids = self._extract_prompt_components(
-                    engine_input
-                ).token_ids
-                context.prompt_features = get_prompt_features(engine_input)
 
             reasoning_parser_kwargs = None
             if (
@@ -740,8 +714,8 @@ class OpenAIServingResponses(GenerateBaseServing):
                     max_model_len,
                     context.request.max_output_tokens,
                     self._extract_prompt_len(engine_input),
-                    self.default_sampling_params,  # type: ignore
-                    self.override_max_tokens,  # type: ignore
+                    self.default_sampling_params,
+                    self.override_max_tokens,
                     truncate_prompt_tokens=(
                         -1 if context.request.truncation != "disabled" else None
                     ),
@@ -946,11 +920,8 @@ class OpenAIServingResponses(GenerateBaseServing):
             status=status,
             usage=usage,
             metrics=per_request_metrics,
-            kv_transfer_params=with_prompt_features(
-                context.kv_transfer_params, context.prompt_features
-            ),
+            kv_transfer_params=context.kv_transfer_params,
             ec_transfer_params=context.ec_transfer_params,
-            prompt_token_ids=context.prompt_token_ids,
         )
 
         if request.store:
@@ -1478,9 +1449,15 @@ class OpenAIServingResponses(GenerateBaseServing):
                 ):
                     yield event_data
             except GenerationError as e:
-                error_json = self._convert_generation_error_to_streaming_response(e)
+                error = self.create_error_response(e).error
                 yield _increment_sequence_number_and_return(
-                    TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
+                    ResponseErrorEvent(
+                        type="error",
+                        sequence_number=-1,
+                        code=str(error.code),
+                        message=error.message,
+                        param=error.param,
+                    )
                 )
                 return
 

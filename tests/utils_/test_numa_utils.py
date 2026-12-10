@@ -814,13 +814,12 @@ def _raise_probe_error():
 @pytest.mark.parametrize(
     ("start_method", "detect", "assigned_gpus"),
     [
-        ("fork", lambda: [0], None),
         ("spawn", lambda: None, None),
         ("spawn", lambda: [], None),
         ("spawn", _raise_probe_error, None),
         ("spawn", lambda: [0, 1], [1]),
     ],
-    ids=["fork", "no-topology", "no-visible-gpus", "probe-raises", "device-ids"],
+    ids=["no-topology", "no-visible-gpus", "probe-raises", "device-ids"],
 )
 def test_configure_subprocess_auto_falls_back_to_unbound(
     monkeypatch, start_method, detect, assigned_gpus
@@ -1004,6 +1003,7 @@ def test_explicit_numa_requires_detectable_topology(monkeypatch):
 
 @pytest.mark.parametrize("numa_bind", [False, True])
 def test_explicit_numa_handles_missing_numactl(monkeypatch, numa_bind):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setattr("shutil.which", lambda name: None)
     vllm_config = _make_config(numa_bind=numa_bind, numa_bind_nodes=[0])
     if numa_bind:
@@ -1015,6 +1015,87 @@ def test_explicit_numa_handles_missing_numactl(monkeypatch, numa_bind):
     else:
         with numa_utils.configure_subprocess(vllm_config, local_rank=0):
             assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+
+
+def test_configure_subprocess_fork_defers_to_in_process_binding(monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(numa_utils, "supports_in_process_numa_binding", lambda: True)
+    vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[0, 1])
+    before = multiprocessing.spawn.get_executable()
+    with numa_utils.configure_subprocess(vllm_config, local_rank=1):
+        assert multiprocessing.spawn.get_executable() == before
+        assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+
+
+def test_auto_numa_fork_falls_back_without_in_process_support(monkeypatch):
+    _patch_auto_numa(monkeypatch, "fork", lambda: [0])
+    monkeypatch.setattr(numa_utils, "supports_in_process_numa_binding", lambda: False)
+    vllm_config = _make_config(numa_bind=None)
+    with numa_utils.configure_subprocess(vllm_config, local_rank=0):
+        assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+    assert vllm_config.parallel_config.numa_bind is False
+
+
+def test_apply_process_numa_binding_sets_affinity_and_mempolicy(monkeypatch):
+    applied_cpus: list[tuple[int, list[int]]] = []
+    applied_mempolicy: list[tuple[int, int, int]] = []
+
+    monkeypatch.setattr(numa_utils, "supports_in_process_numa_binding", lambda: True)
+    monkeypatch.setattr(
+        numa_utils.os,
+        "sched_setaffinity",
+        lambda pid, cpus: applied_cpus.append((pid, list(cpus))),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        numa_utils,
+        "_read_numa_node_cpus",
+        lambda nodes: [c for n in nodes for c in range(n * 4, n * 4 + 4)],
+    )
+
+    def fake_set_mempolicy(mode, nodemask, maxnode):
+        applied_mempolicy.append((mode.value, nodemask[0], maxnode.value))
+        return 0
+
+    monkeypatch.setattr(
+        numa_utils,
+        "get_libnuma",
+        lambda: SimpleNamespace(
+            numa_available=lambda: 0, set_mempolicy=fake_set_mempolicy
+        ),
+    )
+
+    vllm_config = _make_config(
+        numa_bind=True,
+        numa_bind_nodes=[0, 1],
+        tensor_parallel_size=2,
+    )
+    assert numa_utils.apply_process_numa_binding(
+        vllm_config, local_rank=0, process_kind="EngineCore"
+    )
+    assert applied_cpus[-1] == (0, [0, 1, 2, 3, 4, 5, 6, 7])
+    assert applied_mempolicy[-1] == (numa_utils._MPOL_BIND, 0b11, 3)
+
+    assert numa_utils.apply_process_numa_binding(
+        vllm_config, local_rank=1, process_kind="worker"
+    )
+    assert applied_cpus[-1] == (0, [4, 5, 6, 7])
+    assert applied_mempolicy[-1] == (numa_utils._MPOL_BIND, 0b10, 3)
+
+
+def test_log_current_affinity_state_skips_subprocess_at_info(monkeypatch):
+    called = []
+    monkeypatch.setattr(numa_utils.logger, "isEnabledFor", lambda lvl: False)
+    monkeypatch.setattr(
+        numa_utils.subprocess,
+        "run",
+        lambda *a, **kw: called.append(a),
+    )
+    numa_utils.log_current_affinity_state("Worker_0")
+    assert called == []
 
 
 @pytest.mark.parametrize("affinity", [[0, 1], None, [3, 2, 1, 0]])
@@ -1035,3 +1116,107 @@ def test_auto_numa_checks_cpu_affinity(monkeypatch, affinity):
     assert numa_utils._is_auto_numa_available(
         verbose=False, require_unbound_process=True
     ) is (affinity == [3, 2, 1, 0])
+
+
+class _StopBeforeWorkerStart(Exception):
+    pass
+
+
+def _worker_start_mode(monkeypatch, vllm_config):
+    """Run MultiprocExecutor._init_executor up to its choice of worker start
+    mode and return (concurrent, numa_bind seen by that choice).
+
+    It stops at the start-mode branch by raising _StopBeforeWorkerStart. If
+    _init_executor starts using an executor attribute this helper does not set
+    before that branch, the test fails loudly with an AttributeError instead."""
+    from vllm.v1.executor import multiproc_executor
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    parallel_config = vllm_config.parallel_config
+    parallel_config.world_size = parallel_config.local_world_size
+    parallel_config.node_rank_within_dp = 1  # headless: no broadcast queue
+    monkeypatch.setattr(
+        multiproc_executor, "set_multiprocessing_worker_envs", lambda n: None
+    )
+    seen = {}
+    real_check = MultiprocExecutor._can_start_workers_concurrently
+
+    def check(self, inherited_fds):
+        seen["numa_bind"] = self.parallel_config.numa_bind
+        seen["concurrent"] = real_check(self, inherited_fds)
+        raise _StopBeforeWorkerStart
+
+    monkeypatch.setattr(MultiprocExecutor, "_can_start_workers_concurrently", check)
+    executor = object.__new__(MultiprocExecutor)
+    executor.vllm_config = vllm_config
+    executor.parallel_config = parallel_config
+    with pytest.raises(_StopBeforeWorkerStart):
+        executor._init_executor()
+    return seen["concurrent"], seen["numa_bind"]
+
+
+def test_auto_numa_bind_disables_concurrent_worker_start(monkeypatch):
+    """With automatic binding (numa_bind=None), the executor must resolve it
+    before choosing concurrent worker start: each worker's configure_subprocess
+    swaps the process-wide multiprocessing executable, so threads would race
+    (#67851)."""
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
+    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+
+    concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
+
+    assert numa_bind is True
+    assert not concurrent
+    assert vllm_config.parallel_config._numa_bind_auto is True
+
+
+def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setattr("shutil.which", lambda name: None)  # no numactl
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
+    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+
+    concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
+
+    assert numa_bind is False
+    assert concurrent
+
+
+def test_numa_wrapper_script_is_packaged_in_setup_py():
+    """Verify `vllm/utils/numa_wrapper.sh` exists and is included in wheel
+    `package_data["vllm"]` so installed wheels do not break NUMA binding."""
+    import ast
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    wrapper = repo_root / "vllm" / "utils" / "numa_wrapper.sh"
+    assert wrapper.is_file(), f"missing {wrapper}"
+    assert os.access(wrapper, os.X_OK), f"{wrapper} must be executable"
+
+    setup_py = repo_root / "setup.py"
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    vllm_entries: list[str] | None = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(
+            isinstance(t, ast.Name) and t.id == "package_data" for t in node.targets
+        ):
+            continue
+        if not isinstance(node.value, ast.Dict):
+            continue
+        for key, val in zip(node.value.keys, node.value.values):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == "vllm"
+                and isinstance(val, ast.List)
+            ):
+                vllm_entries = [
+                    elt.value
+                    for elt in val.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+                break
+    assert vllm_entries is not None, 'package_data["vllm"] not found in setup.py'
+    assert "utils/numa_wrapper.sh" in vllm_entries

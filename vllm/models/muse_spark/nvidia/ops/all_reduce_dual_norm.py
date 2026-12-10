@@ -202,7 +202,7 @@ class _AllReduceDualNormKernel:
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         post_slots = smem.allocate_array(Float32, self.cluster_size * self.warps)
         next_slots = smem.allocate_array(Float32, self.cluster_size * self.warps)
 
@@ -336,15 +336,6 @@ class AllReduceDualNorm(LLColumnGather):
             make_fake_compact_tensor(Int32, (2,), assumed_align=4),
             Int32(self.capacity_m),
             current_cu_stream(),
-        )
-
-    def fits(self, partial: torch.Tensor) -> bool:
-        return (
-            partial.dim() == 2
-            and 1 <= partial.shape[0] <= self.capacity_m
-            and partial.shape[1] == self.hidden_size
-            and partial.dtype == torch.bfloat16
-            and partial.is_contiguous()
         )
 
     def __call__(

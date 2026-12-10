@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -12,7 +12,6 @@ if TYPE_CHECKING:
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -178,19 +177,6 @@ class SchedulerInterface(ABC):
         """
         raise NotImplementedError
 
-    def build_early_kv_load_meta(
-        self, scheduler_output: "SchedulerOutput"
-    ) -> "KVConnectorMetadata | None":
-        """Split the step's async KV loads off so the workers can start them
-        before reaching the step (see `KVTransferConfig.enable_early_recv`).
-        Call before the step is sent to the workers."""
-        raise NotImplementedError
-
-    def add_finished_recving(self, request_ids: set[str]) -> None:
-        """Mark remote KV loads finished before the step output reports them,
-        so the requests can run in the next schedule()."""
-        raise NotImplementedError
-
     @abstractmethod
     def get_num_unfinished_requests(self) -> int:
         """Number of unfinished requests in the scheduler's internal queue."""
@@ -284,6 +270,20 @@ class SchedulerInterface(ABC):
     def shutdown(self) -> None:
         """Shutdown the scheduler."""
         raise NotImplementedError
+
+    def collect_dp_state(self) -> Sequence[float] | None:
+        """Collect optional per-rank scheduler state to all-gather across DP
+        ranks this step. Called once per step before the DP state sync and may
+        consume per-step state. Returning a non-None sequence forces a DP state
+        sync on every step, so a scheduler must return a fixed-length sequence
+        on every rank and step, or always None (the default)."""
+        return None
+
+    def update_dp_state(  # noqa: B027
+        self, scheduler_states: list[list[float]], all_idle: bool
+    ) -> None:
+        """Apply every rank's `collect_dp_state` result, in rank order, from a
+        DP state sync. `all_idle` is True when no rank has unfinished work."""
 
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None

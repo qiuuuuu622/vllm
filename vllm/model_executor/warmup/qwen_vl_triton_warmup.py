@@ -7,6 +7,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
@@ -43,7 +47,10 @@ def _warm_vision(model: torch.nn.Module, device: torch.device) -> None:
                 spatial_sizes.append(2)
         grids = [(1, h, w) for h in spatial_sizes for w in spatial_sizes]
 
-        for grid in grids:
+        for grid in schedule_warmup_items_for_rank(
+            grids,
+            weight_fn=estimate_shape_compile_weight,
+        ):
             grid_thw = [list(grid)]
             visual.fast_pos_embed_interpolate(grid_thw)
             cos, sin = visual.rot_pos_emb(grid_thw)
@@ -83,7 +90,10 @@ def _warm_mrope(runner: "GPUModelRunner", model: torch.nn.Module) -> None:
     parallel_config = runner.parallel_config
     num_query_heads = int(model_config.get_num_attention_heads(parallel_config))
     num_kv_heads = int(model_config.get_num_kv_heads(parallel_config))
-    for num_tokens in _MROPE_TOKEN_COUNTS:
+    for num_tokens in schedule_warmup_items_for_rank(
+        _MROPE_TOKEN_COUNTS,
+        weight_fn=estimate_shape_compile_weight,
+    ):
         positions = torch.arange(
             num_tokens, dtype=torch.long, device=runner.device
         ).expand(3, -1)

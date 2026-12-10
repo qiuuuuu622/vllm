@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -69,7 +70,9 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
         # The draft hf_config reports deepseek_mtp; the target keeps glm_moe_dsa.
         self._eh_plan = (
-            build_glm52_plan(self.eh_proj.weight, vllm_config.model_config.dtype)
+            build_glm52_plan(
+                self.eh_proj.weight, cast(torch.dtype, vllm_config.model_config.dtype)
+            )
             if vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
             else None
         )
@@ -247,17 +250,6 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
         # second RMSNorm.
         return self.logits_processor(mtp_layer.shared_head.head, hidden_states)
 
-    def compute_logits_local(
-        self,
-        hidden_states: torch.Tensor,
-        spec_step_idx: int = 0,
-    ) -> torch.Tensor:
-        current_step_idx = spec_step_idx % self.num_mtp_layers
-        mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
-        return self.logits_processor(
-            mtp_layer.shared_head.head, hidden_states, skip_gather=True
-        )
-
     def get_top_tokens(
         self,
         hidden_states: torch.Tensor,
@@ -328,13 +320,6 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, spec_step_idx)
 
-    def compute_logits_local(
-        self,
-        hidden_states: torch.Tensor,
-        spec_step_idx: int = 0,
-    ) -> torch.Tensor:
-        return self.model.compute_logits_local(hidden_states, spec_step_idx)
-
     def get_top_tokens(
         self,
         hidden_states: torch.Tensor,
@@ -375,6 +360,14 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # An MTP head is loaded as a standalone draft model, so it never goes
+        # through `AutoWeightsLoader`, which is where these mappers are applied.
+        if self.quant_config is not None:
+            weights = (
+                self.quant_config.get_cache_scale_mapper()
+                | self.quant_config.get_checkpoint_weight_mapper()
+            ).apply(weights)
+
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),

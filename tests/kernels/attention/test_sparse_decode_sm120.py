@@ -21,7 +21,7 @@ from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (  # n
     sparse_decode_topk,
 )
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk  # noqa: E402
-from vllm.model_executor.layers.sparse_attn_indexer import (  # noqa: E402
+from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
     _fused_sm120_decode_topk,
     _fused_sm120_indexer,
 )
@@ -172,3 +172,51 @@ def test_fused_decode_matches_dense(mode, seqs, next_n, context):
         assert torch.equal(
             got_blocks.sort(dim=1).values, want_blocks.sort(dim=1).values
         )
+
+
+@pytest.mark.parametrize("mode", ["plain", "source"])
+@pytest.mark.parametrize("context", [30000, 300])
+@pytest.mark.parametrize("rows_per_req", [[5, 4, 6, 1, 3], [6, 6, 6, 6], [1, 2]])
+def test_fused_decode_flattened_rows(mode, context, rows_per_req):
+    """Flattened verify rows scored by request (query_start_loc) select what
+    one-row requests do, bit for bit."""
+    if not _fused_sm120_indexer():
+        pytest.skip("FlashInfer's fused SM120 indexer sources are not installed")
+    torch.manual_seed(2)
+    seqs, rows = len(rows_per_req), sum(rows_per_req)
+    pages_per_seq = -(-context // PAGE)
+    kv = _paged_cache(seqs * pages_per_seq)
+    table = torch.randperm(seqs * pages_per_seq, device="cuda", dtype=torch.int32)
+    table = table.view(seqs, pages_per_seq)
+    counts = torch.tensor(rows_per_req, device="cuda")
+    req = torch.repeat_interleave(torch.arange(seqs, device="cuda"), counts)
+    query_start_loc = torch.zeros(seqs + 1, dtype=torch.int32, device="cuda")
+    query_start_loc[1:] = counts.cumsum(0)
+    # Row j of a request of n rows sees context - n + j + 1 keys.
+    j = torch.arange(rows, device="cuda") - query_start_loc[req]
+    lens = (context - counts[req] + j + 1).int().view(rows, 1)
+    q = (torch.randn(rows, 1, H, D, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    weights = torch.randn(rows, H, device="cuda")
+    results = []
+    for grouped in (False, True):
+        topk = torch.full((rows, TOPK), -2, dtype=torch.int32, device="cuda")
+        blocks = torch.full((rows, CANDIDATES), -1, dtype=torch.int32, device="cuda")
+        _fused_sm120_decode_topk(
+            q,
+            None,
+            weights,
+            kv,
+            table if grouped else table[req],
+            lens,
+            topk,
+            TOPK,
+            blocks if mode == "source" else None,
+            BLOCK,
+            mode == "source",
+            query_start_loc if grouped else None,
+            max(rows_per_req),
+        )
+        # The per-row top-k lists its picks in no fixed order.
+        results.append((topk.sort(dim=1).values, blocks.sort(dim=1).values))
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][1], results[1][1])

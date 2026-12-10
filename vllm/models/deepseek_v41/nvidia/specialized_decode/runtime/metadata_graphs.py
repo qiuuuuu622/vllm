@@ -30,6 +30,9 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_shapes,
 )
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.boundary_cache import (
+    DeepseekV4BoundaryCacheMetadataBuilder,
+)
 from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
 from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekSparseSWAFlashInferMetadataBuilder,
@@ -70,6 +73,7 @@ def _recordable_builders() -> frozenset[type]:
             DeepseekSparseSWAFlashInferMetadataBuilder,
             DeepseekV32IndexerMetadataBuilder,
             DeepseekV41SparseIndexerMetadataBuilder,
+            DeepseekV4BoundaryCacheMetadataBuilder,
             DeepseekV4FlashInferSparseMLAMetadataBuilder,
             DeepseekV4FlashMLAMetadataBuilder,
             HopperIndexerMetadataBuilder,
@@ -111,13 +115,15 @@ class AttnMetadataCudaGraphs:
         """The graph key of a step whose metadata build can be recorded, or None.
 
         Only FULL steps of uniform decodes qualify; their key fixes every host
-        value the build reads. Under adaptive verification (`max_query_len`
-        set) the device splits the drafts, so the host query lengths are only
-        bounds.
+        value the build reads. That includes the prefill rows that run as
+        decodes (a prompt's last token over loaded KV, as when a P/D decode
+        admits a request): they replay the same FULL graph, so their metadata
+        is a decode's. Under adaptive verification (`max_query_len` set) the
+        device splits the drafts, so the host query lengths are only bounds.
         """
         if (
             cudagraph_mode != CUDAGraphMode.FULL
-            or input_batch.has_prefill
+            or not input_batch.decode_graph_eligible
             or input_batch.max_query_len is not None
         ):
             return None

@@ -8,13 +8,17 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+import vllm.model_executor.layers.sparse_indexer.decode as decode
+import vllm.model_executor.layers.sparse_indexer.decode_layout as decode_layout
+import vllm.model_executor.layers.sparse_indexer.runtime as runtime
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+    kv_cache_as_quant_view,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
-from vllm.model_executor.layers.sparse_attn_indexer import kv_cache_as_quant_view
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAIndexer
 from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (
     dsa_fused_prologue,
@@ -712,7 +716,7 @@ def test_indexer_score_reads_its_cache_format(
         ),
     )
     monkeypatch.setattr(
-        sparse_indexer,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={prefix: metadata},
@@ -721,15 +725,16 @@ def test_indexer_score_reads_its_cache_format(
     )
     # The indexer's logits dtype reaches the decode logits kernel.
     seen_dtypes = []
-    paged_logits = sparse_indexer.fp8_fp4_paged_mqa_logits
+    paged_logits = decode.fp8_fp4_paged_mqa_logits
 
     def recording_paged_logits(*args, **kwargs):
         seen_dtypes.append(kwargs["logits_dtype"])
         return paged_logits(*args, **kwargs)
 
-    monkeypatch.setattr(
-        sparse_indexer, "fp8_fp4_paged_mqa_logits", recording_paged_logits
-    )
+    for _indexer_module in (decode, decode_layout):
+        monkeypatch.setattr(
+            _indexer_module, "fp8_fp4_paged_mqa_logits", recording_paged_logits
+        )
     q = torch.randn(batch, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(batch, NUM_HEADS, dtype=torch.bfloat16, device="cuda")
     hidden_states = torch.empty(batch, 16, dtype=torch.bfloat16, device="cuda")

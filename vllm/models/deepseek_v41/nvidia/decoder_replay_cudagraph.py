@@ -5,6 +5,7 @@
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import replace
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -13,9 +14,12 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
+    collect_dispatch_breakpoints,
+    collect_pre_capture_planners,
 )
 from vllm.v1.worker.ubatching import dbo_wait_comm_stream
 
@@ -24,6 +28,10 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
     """Breakable PIECEWISE graphs of the replay layers keyed by the replay batch's
     padded size, for microbatch `ubatch_idx`'s replay batch. They read the layer
     inputs from static buffers."""
+
+    _warmed_sizes_by_layers: WeakKeyDictionary[DecoderReplayLayers, set[int]] = (
+        WeakKeyDictionary()
+    )
 
     def __init__(
         self,
@@ -85,6 +93,28 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             for s, d in zip(shapes, dtypes)
         ]
 
+    def _warmed_sizes(self) -> set[int]:
+        return self._warmed_sizes_by_layers.setdefault(self.layers, set())
+
+    def _should_warmup_for_capture(self, desc: BatchExecutionDescriptor) -> bool:
+        return desc.num_tokens not in self._warmed_sizes()
+
+    def _on_warmup_for_capture_complete(self, desc: BatchExecutionDescriptor) -> None:
+        self._warmed_sizes().add(desc.num_tokens)
+
+    def release_graphs(self) -> None:
+        """Drop only this replay manager's captured PIECEWISE graphs."""
+        self.graphs.clear()
+        self._warmed_full_regimes.clear()
+        self._warmup_breakpoints = collect_dispatch_breakpoints(None, self.vllm_config)
+        self._pre_capture_planners = collect_pre_capture_planners(
+            None, self.vllm_config
+        )
+        self._pending_pre_capture_metadatas = ()
+        self._graphs_captured = False
+        self.breakable_cg_runner.clear_graphs()
+        self._warmed_sizes().clear()
+
     def capture_replay_graphs(
         self,
         prepare: Callable[[BatchExecutionDescriptor], None],
@@ -99,6 +129,10 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         tensor in the pool is live while it runs. Aux hidden states captured
         before the replay layers would be, so with those it keeps its own.
         """
+        self.release_graphs()
+        if self.cudagraph_mode:
+            self.pool = current_platform.get_global_graph_pool()
+            self.breakable_cg_runner.graph_pool = self.pool
         if self.layers.has_early_aux():
             stream = None
 

@@ -854,7 +854,7 @@ def test_sparse_attn_indexer_op_breaks_during_piecewise_capture(monkeypatch):
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import set_forward_context
-    from vllm.model_executor.layers.sparse_attn_indexer import sparse_attn_indexer
+    from vllm.model_executor.layers.sparse_indexer.runtime import sparse_attn_indexer
 
     empty = torch.empty(0)
     indices = torch.empty(0, dtype=torch.int32)
@@ -896,10 +896,54 @@ def test_sparse_attn_indexer_op_breaks_during_piecewise_capture(monkeypatch):
     with (
         set_forward_context(None, config, cudagraph_runtime_mode=CUDAGraphMode.FULL),
         patch(
-            "vllm.model_executor.layers.sparse_attn_indexer.get_forward_context",
+            "vllm.model_executor.layers.sparse_indexer.runtime.get_forward_context",
             side_effect=RuntimeError("entered body"),
         ),
         pytest.raises(RuntimeError, match="entered body"),
     ):
         index()
     capture.add_eager.assert_called_once()
+
+
+def test_pending_stream_joins_before_eager_break_and_on_exit(monkeypatch):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    events: list[tuple[str, object]] = []
+
+    class FakeGraph:
+        def capture_begin(self, pool=None):
+            events.append(("begin", pool))
+
+        def capture_end(self):
+            events.append(("end", None))
+
+        def replay(self):
+            events.append(("replay", None))
+
+    class FakeCurrentStream:
+        def wait_stream(self, stream):
+            events.append(("wait", stream))
+
+    side_a = object()
+    side_b = object()
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeGraph)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: FakeCurrentStream())
+
+    cap = BreakableCUDAGraphCapture()
+    with cap:
+        cap.register_pending_stream(side_a)  # type: ignore[arg-type]
+        cap.register_pending_stream(side_a)  # type: ignore[arg-type]
+        cap.add_eager(lambda: events.append(("eager", None)))
+        # Already joined before the break: subsequent explicit join is a no-op.
+        cap.join_pending_stream(side_a)  # type: ignore[arg-type]
+        cap.register_pending_stream(side_b)  # type: ignore[arg-type]
+
+    assert events == [
+        ("begin", None),
+        ("wait", side_a),
+        ("end", None),
+        ("eager", None),
+        ("begin", None),
+        ("wait", side_b),
+        ("end", None),
+    ]

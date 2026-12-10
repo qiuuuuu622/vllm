@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
@@ -30,6 +31,8 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -46,7 +49,7 @@ from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
-from vllm.utils import numa_utils
+from vllm.utils import numa_utils, random_uuid
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -74,6 +77,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.prompt_hash_cache import PromptBlockHashCache
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -91,6 +95,7 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     EngineHealthState,
     FinishReason,
+    KVCacheGroupMetadata,
     PauseMode,
     PrefixHashConfig,
     ReconfigureDistributedRequest,
@@ -98,6 +103,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine.cache_only import validate_dsv41_cache_only_request
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -165,8 +171,6 @@ class EngineCore:
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
-        kv_config = vllm_config.kv_transfer_config
-        self._enable_early_recv = bool(kv_config and kv_config.enable_early_recv)
         self._pooler_config_logged = False
         if executor_fail_callback is not None:
             self.model_executor.register_failure_callback(executor_fail_callback)
@@ -218,9 +222,9 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
-        if self.scheduler.connector is not None:  # type: ignore
-            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
-        if self.scheduler.ec_connector is not None:  # type: ignore
+        if self.scheduler.connector is not None:
+            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+        if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
         self.mm_receiver_cache = engine_receiver_cache_from_config(vllm_config)
@@ -248,11 +252,31 @@ class EngineCore:
             and parallel_config.pipeline_parallel_size > 1
             and parallel_config.data_parallel_size == 1
         )
+        # A connector that settles async KV load steps under async scheduling
+        # without PP (P/D decode or SimpleCPUOffload) settles a step that
+        # starts KV loads before scheduling the next one. Under DP > 1 lockstep,
+        # early per-rank settling drains the cluster's async pipeline whenever
+        # any rank starts a load, stalling all peer GPUs; disable by default
+        # unless VLLM_DP_SETTLE_KV_LOAD_STEPS=1 is explicitly requested.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        dp_allows_kv_load_settle = (
+            getattr(parallel_config, "data_parallel_size", 1) == 1
+            or envs.VLLM_DP_SETTLE_KV_LOAD_STEPS
+        )
+        self._settles_kv_load_steps = (
+            self.batch_queue_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and dp_allows_kv_load_settle
+            and kv_transfer_config is not None
+            and kv_connector is not None
+            and kv_connector.settles_kv_load_steps
+        )
 
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
 
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
+        self.prompt_hash_cache: PromptBlockHashCache | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
         if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
@@ -265,6 +289,9 @@ class EngineCore:
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+            )
+            self.prompt_hash_cache = PromptBlockHashCache(
+                hash_block_size, vllm_config.num_hash_lookahead_tokens
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -279,6 +306,15 @@ class EngineCore:
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
+        is_dsv41_boundary_decode = (
+            getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+            and getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is not True
+        )
+        self._boundary_replay_coalesce_steps = (
+            max(1, envs.VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS)
+            if is_dsv41_boundary_decode
+            else 1
+        )
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
 
@@ -542,29 +578,30 @@ class EngineCore:
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
         be kept.
         """
+        return [asdict(group) for group in self._kv_cache_group_metadata()]
+
+    def _kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
         if kv_cache_config is None:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
         managers = kv_cache_manager.coordinator.single_type_managers
-        metadata: list[dict[str, int | str | None]] = []
-        for group_idx, (group, manager) in enumerate(
-            zip(kv_cache_config.kv_cache_groups, managers, strict=True)
-        ):
-            metadata.append(
-                {
-                    "group_idx": group_idx,
-                    "kind": get_kv_cache_kind(
-                        group.manager_config, group.distinct_specs
-                    ).value,
-                    "block_size": manager.block_size,
-                    "sliding_window": getattr(
-                        group.manager_config.params, "sliding_window", None
-                    ),
-                }
+        return [
+            KVCacheGroupMetadata(
+                group_idx=group_idx,
+                kind=get_kv_cache_kind(
+                    group.manager_config, group.distinct_specs
+                ).value,
+                block_size=manager.block_size,
+                sliding_window=getattr(
+                    group.manager_config.params, "sliding_window", None
+                ),
             )
-        return metadata
+            for group_idx, (group, manager) in enumerate(
+                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            )
+        ]
 
     def add_request(self, request: Request, request_wave: int = 0):
         """Add request to the scheduler.
@@ -712,19 +749,13 @@ class EngineCore:
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
         Overridden by the DP engine core to align across ranks."""
-        interval = self.prefill_schedule_interval
+        coalesce = getattr(self, "_boundary_replay_coalesce_steps", 1)
+        interval = (
+            self.prefill_schedule_interval
+            if self.prefill_schedule_interval > 1
+            else coalesce
+        )
         return interval > 1 and self.num_executed_steps % interval != 0
-
-    def _poll_early_finished_recving(self) -> None:
-        # Requests whose KV loads finished since the last step can run in this one.
-        if finished_recving := self.model_executor.take_early_finished_recving():
-            self.scheduler.add_finished_recving(finished_recving)
-
-    def _start_early_kv_loads(self, scheduler_output: SchedulerOutput) -> None:
-        # Workers start the step's loads now instead of after the in-flight steps.
-        loads = self.scheduler.build_early_kv_load_meta(scheduler_output)
-        if loads is not None:
-            self.model_executor.start_kv_loads(loads)
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
@@ -736,11 +767,7 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        if self._enable_early_recv:
-            self._poll_early_finished_recving()
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-        if self._enable_early_recv:
-            self._start_early_kv_loads(scheduler_output)
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -792,6 +819,29 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
+    def _settle_oldest_batch(self) -> dict[int, EngineCoreOutputs]:
+        """Wait for the oldest queued batch and update the scheduler from it."""
+        assert self.batch_queue is not None
+        future, scheduler_output, exec_model_fut = self.batch_queue.pop()
+        with self.log_error_detail(scheduler_output):
+            model_output = self._wait_for_output(future)
+            if model_output is None:
+                # None from sample_tokens() implies that the original execute_model()
+                # call failed - raise that exception.
+                exec_model_fut.result()
+                raise RuntimeError("unexpected error")
+        iteration_details = self._untimed_iteration_details(scheduler_output)
+
+        # Before processing the model output, process any aborts that happened
+        # during the model execution.
+        self._process_aborts_queue()
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_output
+        )
+        self._attach_iteration_details(engine_core_outputs, iteration_details)
+        self._attach_weight_version(engine_core_outputs)
+        return engine_core_outputs
+
     def step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
@@ -817,13 +867,20 @@ class EngineCore:
         assert len(batch_queue) < self.batch_queue_size
 
         model_executed = False
+        # The output of a step that starts async KV loads usually reports them
+        # finished: settle it first so this schedule() admits those requests.
+        settled_outputs = None
+        if (
+            self._settles_kv_load_steps
+            and self.deferred_step is None
+            and batch_queue
+            and batch_queue[-1][1].starts_async_kv_loads
+        ):
+            settled_outputs = self._settle_oldest_batch()
+
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
-            if self._enable_early_recv:
-                self._poll_early_finished_recving()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            if self._enable_early_recv:
-                self._start_early_kv_loads(scheduler_output)
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -865,37 +922,23 @@ class EngineCore:
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
-                    return None, model_executed
+                    return settled_outputs, model_executed
 
         elif not batch_queue:
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
-            return None, False
+            return settled_outputs, False
+
+        if settled_outputs is not None:
+            return settled_outputs, model_executed
 
         if self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
             return None, model_executed
 
         # Block until the next result is available.
-        future, scheduler_output, exec_model_fut = batch_queue.pop()
-        with self.log_error_detail(scheduler_output):
-            model_output = self._wait_for_output(future)
-            if model_output is None:
-                # None from sample_tokens() implies that the original execute_model()
-                # call failed - raise that exception.
-                exec_model_fut.result()
-                raise RuntimeError("unexpected error")
-        iteration_details = self._untimed_iteration_details(scheduler_output)
-
-        # Before processing the model output, process any aborts that happened
-        # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        engine_core_outputs = self._settle_oldest_batch()
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -1068,8 +1111,15 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
+                # The scheduler-side connector stops first and restarts last.
+                if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                    kv_connector.checkpoint_prepare()
                 self.collective_rpc("checkpoint_prepare")
                 self.collective_rpc("synchronize_device")
                 self._checkpoint_state = CheckpointState.PREPARED
@@ -1328,6 +1378,22 @@ class EngineCore:
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
+        if (
+            getattr(self.vllm_config, "is_dsv41_cache_only_prefill", False) is True
+            or getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        ):
+            mode_name = (
+                "dsv41_exact_yoco_handoff"
+                if getattr(self.vllm_config, "is_dsv41_exact_yoco_prefill", False)
+                is True
+                else "dsv41_encoder_only_prefill"
+            )
+            validate_dsv41_cache_only_request(
+                request.sampling_params,
+                request.pooling_params,
+                bool(request.mm_features),
+                mode_name=mode_name,
+            )
         if self.mm_receiver_cache is not None and request.mm_features:
             request.mm_features = self.mm_receiver_cache.get_and_update_features(
                 request.mm_features
@@ -1353,10 +1419,20 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.aux_output_config.object_key_prefix is not None:
+            prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
-        req = Request.from_engine_core_request(
-            request, self.request_block_hasher, frontend_hashes
-        )
+        cache = self.prompt_hash_cache
+        if cache is None or frontend_hashes is not None:
+            req = Request.from_engine_core_request(
+                request, self.request_block_hasher, frontend_hashes
+            )
+        else:
+            match = cache.lookup(request)
+            req = Request.from_engine_core_request(
+                request, self.request_block_hasher, match.block_hashes
+            )
+            cache.add(request, req.block_hashes, match)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -1401,6 +1477,8 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    # Whether _report_idle() last reported the engine as idle.
+    _reported_idle = False
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1430,12 +1508,21 @@ class EngineCoreProc(EngineCore):
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
         self.reject_new_requests = False
+        # Restores suffix this id, which already has the DP rank.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._startup_kv_engine_id = (
+            kv_transfer_config.engine_id if kv_transfer_config is not None else None
+        )
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
         if tensor_queue is not None:
             self.tensor_ipc_receiver = TensorIpcReceiver(tensor_queue)
             logger.info("Using tensor IPC queue for multimodal tensor sharing")
+
+        # Rank-0 coordination TCPStore retained when adopted by the frontend
+        # (e.g. vllm-rs) so DP group ports are exchanged at bind time.
+        self._coord_store: object | None = None
 
         with self._perform_handshakes(
             handshake_address,
@@ -1465,6 +1552,8 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            if (kv_events_config := vllm_config.kv_events_config) is not None:
+                kv_events_config._frontend_endpoint = addresses.kv_events
             self._init_data_parallel(vllm_config)
 
             super().__init__(
@@ -1594,10 +1683,41 @@ class EngineCoreProc(EngineCore):
                 #    (client_addresses).
                 addresses.inputs = client_addresses.inputs
                 addresses.outputs = client_addresses.outputs
+                addresses.kv_events = client_addresses.kv_events
                 yield addresses
 
         # Update config which may have changed from the handshake
         vllm_config.__post_init__()
+
+    @staticmethod
+    def _maybe_create_rank0_coord_store(
+        parallel_config: ParallelConfig | None,
+    ) -> object | None:
+        """Bind a port-0 coordination TCPStore on DP rank 0 before HELLO.
+
+        Allows frontends without an embedded PyTorch TCPStore (such as
+        ``vllm-rs``) to broadcast rank 0's live store port to all DP ranks
+        during handshake so group ports are picked at bind time with zero
+        TOCTOU window.
+        """
+        if (
+            parallel_config is None
+            or parallel_config.data_parallel_size <= 1
+            or parallel_config.data_parallel_rank != 0
+            or parallel_config._coord_store_port
+            or parallel_config.enable_elastic_ep
+            or parallel_config.distributed_executor_backend == "external_launcher"
+        ):
+            return None
+        from vllm.distributed.utils import create_tcp_store
+
+        return create_tcp_store(
+            parallel_config.data_parallel_master_ip,
+            0,
+            is_master=True,
+            world_size=-1,
+            wait_for_workers=False,
+        )
 
     @contextmanager
     def _perform_handshake(
@@ -1618,10 +1738,36 @@ class EngineCoreProc(EngineCore):
             linger=5000,
             bind=False,
         ) as handshake_socket:
-            # Register engine with front-end.
-            addresses = self.startup_handshake(
-                handshake_socket, local_client, headless, parallel_config_to_update
+            rank0_coord_store = self._maybe_create_rank0_coord_store(
+                parallel_config_to_update
             )
+            coord_store_port = (
+                int(getattr(rank0_coord_store, "port", 0))
+                if rank0_coord_store is not None
+                else None
+            )
+            # Register engine with front-end.
+            if coord_store_port:
+                addresses = self.startup_handshake(
+                    handshake_socket,
+                    local_client,
+                    headless,
+                    parallel_config_to_update,
+                    coord_store_port=coord_store_port,
+                )
+            else:
+                addresses = self.startup_handshake(
+                    handshake_socket, local_client, headless, parallel_config_to_update
+                )
+            if rank0_coord_store is not None:
+                if (
+                    parallel_config_to_update is not None
+                    and parallel_config_to_update._coord_store_port == coord_store_port
+                ):
+                    self._coord_store = rank0_coord_store
+                else:
+                    # Frontend supplied its own store or did not adopt ours.
+                    rank0_coord_store = None
             yield addresses
 
             # Send ready message.
@@ -1654,17 +1800,17 @@ class EngineCoreProc(EngineCore):
         local_client: bool,
         headless: bool,
         parallel_config: ParallelConfig | None = None,
+        coord_store_port: int | None = None,
     ) -> EngineZmqAddresses:
         # Send registration message.
-        handshake_socket.send(
-            msgspec.msgpack.encode(
-                {
-                    "status": "HELLO",
-                    "local": local_client,
-                    "headless": headless,
-                }
-            )
-        )
+        hello_msg: dict[str, Any] = {
+            "status": "HELLO",
+            "local": local_client,
+            "headless": headless,
+        }
+        if coord_store_port:
+            hello_msg["coord_store_port"] = coord_store_port
+        handshake_socket.send(msgspec.msgpack.encode(hello_msg))
 
         # Receive initialization message.
         logger.debug("Waiting for init message from front-end.")
@@ -1702,6 +1848,13 @@ class EngineCoreProc(EngineCore):
         if parallel_config is not None:
             for key, value in init_message.parallel_config.items():
                 setattr(parallel_config, key, value)
+            if (
+                "VLLM_DP_MASTER_PORT" in os.environ
+                and envs.VLLM_DP_MASTER_PORT > 0
+                and not parallel_config._coord_store_port
+            ):
+                parallel_config.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
+                parallel_config._data_parallel_master_port_list = []
             if num_redundant_experts is not None:
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts
@@ -1710,8 +1863,14 @@ class EngineCoreProc(EngineCore):
         return init_message.addresses
 
     @staticmethod
-    def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
-        """Launch EngineCore busy loop in background process."""
+    def run_engine_core(
+        *args,
+        dp_rank: int = 0,
+        local_dp_rank: int = 0,
+        in_process: bool = False,
+        **kwargs,
+    ):
+        """Launch EngineCore busy loop in background process (or in-process)."""
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
@@ -1732,7 +1891,14 @@ class EngineCoreProc(EngineCore):
                 process_title = "EngineCore"
             set_process_title(process_title)
             maybe_init_worker_tracer("vllm.engine_core", "engine_core", process_title)
-            decorate_logs()
+            decorate_logs(process_title)
+            if in_process or envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
+                numa_utils.apply_process_numa_binding(
+                    vllm_config,
+                    local_rank=0,
+                    dp_local_rank=local_dp_rank,
+                    process_kind="EngineCore",
+                )
             if parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(process_title)
 
@@ -1920,6 +2086,7 @@ class EngineCoreProc(EngineCore):
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
+            self._report_idle(True)
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
                 with self.aborts_queue.mutex:
@@ -1944,6 +2111,22 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        if self._reported_idle and self.has_work():
+            self._report_idle(False)
+
+    def _report_idle(self, idle: bool) -> None:
+        """Send stat loggers the scheduler stats when the engine stops or
+        resumes stepping."""
+        if idle == self._reported_idle:
+            return
+        self._reported_idle = idle
+        if (
+            self.vllm_config.observability_config.enable_logging_iteration_details
+            and (stats := self.scheduler.make_stats()) is not None
+        ):
+            stats.engine_idle = idle
+            self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()
@@ -2269,10 +2452,15 @@ class EngineCoreProc(EngineCore):
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
+            is_kv_consumer=(
+                self.vllm_config.kv_transfer_config is not None
+                and self.vllm_config.kv_transfer_config.is_kv_consumer
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
     def process_input_sockets(
@@ -2606,6 +2794,14 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
+        kv_connector = self.scheduler.get_kv_connector()
+        if kv_connector is not None and not kv_connector.supports_checkpoint(
+            self.vllm_config
+        ):
+            return (
+                f"{type(kv_connector).__name__} does not support process "
+                "checkpoints with this configuration"
+            )
         self._checkpoint_state = CheckpointState.PREPARING
         try:
             self.pause_generation(mode=mode, clear_cache=False)
@@ -2626,7 +2822,15 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            self.collective_rpc("checkpoint_restore")
+            args: tuple[str, ...] = ()
+            if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
+                # New KV engine to avoid caching on peers
+                engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
+                kv_transfer_config.engine_id = engine_id
+                args = (engine_id,)
+            self.collective_rpc("checkpoint_restore", args=args)
+            if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                kv_connector.checkpoint_restore()
             self.wake_up(["kv_cache"])
         except Exception as e:
             self._fail_checkpoint(e)
@@ -2664,6 +2868,8 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
@@ -2744,6 +2950,7 @@ class DPEngineCoreProc(EngineCoreProc):
         super().shutdown()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+        self._coord_store = None
 
     def _pause_complete(self) -> bool:
         """Two-phase DP-aware pause.
@@ -2859,13 +3066,17 @@ class DPEngineCoreProc(EngineCoreProc):
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _should_throttle_prefills(self) -> bool:
-        # Throttle new prefills to cadence-aligned steps for DP balancing.
-        # step_counter is identical across DP ranks. On a fresh wave the
-        # counter is 0, so prefills are admitted immediately after idle.
-        return (
-            self.prefill_schedule_interval > 1
-            and self.step_counter % self.prefill_schedule_interval != 0
+        # Throttle new prefills (and coalesced DSv4.1 boundary replays) to
+        # cadence-aligned steps for DP balancing. step_counter is identical
+        # across DP ranks. On a fresh wave the counter is 0, so prefills are
+        # admitted immediately after idle.
+        coalesce = getattr(self, "_boundary_replay_coalesce_steps", 1)
+        interval = (
+            self.prefill_schedule_interval
+            if self.prefill_schedule_interval > 1
+            else coalesce
         )
+        return interval > 1 and self.step_counter % interval != 0
 
     @fault_tolerant_wrapper
     def run_busy_loop(self):
@@ -2960,15 +3171,24 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
-            self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
+        if scheduler_states is not None:
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

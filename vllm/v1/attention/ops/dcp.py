@@ -33,10 +33,6 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.attention.backend import max_decode_query_len
-from vllm.v1.attention.ops.b12x_dcp_a2a import (
-    B12xPcieDcpA2A,
-    get_b12x_pcie_dcp_a2a,
-)
 from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
@@ -45,20 +41,8 @@ from vllm.v1.attention.ops.cp_common import (
 from vllm.v1.attention.ops.dcp_combine_policy import (
     DCPCombinePolicy,
     default_a2a_v_up_proj_strategy,
-    default_ag_rs_v_up_proj_strategy,
 )
-from vllm.v1.attention.ops.dcp_v_first_int8_rs import (
-    PcieVFirstInt8RSWorkspace,
-    dcp_v_first_int8_rs_enabled,
-    get_pcie_v_first_int8_rs_workspace,
-    lookup_pcie_v_first_int8_rs_workspace,
-    register_v_first_int8_rs_warmup,
-)
-from vllm.v1.worker.ubatching import (
-    dbo_comm_handoff,
-    dbo_current_ubatch_id,
-    dbo_enabled,
-)
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
 
@@ -66,6 +50,23 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
     from vllm.distributed.parallel_state import GroupCoordinator
+    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
+        B12xMxfp8BmmWeight,
+    )
+
+
+_b12x_mla_bmm_mod: Any = None
+
+
+def _get_b12x_mla_bmm() -> Any:
+    """Lazy-load `b12x_mla_bmm` to break the `dcp -> layers.attention -> dcp` cycle."""
+    global _b12x_mla_bmm_mod
+    mod = _b12x_mla_bmm_mod
+    if mod is None:
+        from vllm.model_executor.layers.attention import b12x_mla_bmm as mod
+
+        _b12x_mla_bmm_mod = mod
+    return mod
 
 
 # LSE/output combine
@@ -94,6 +95,41 @@ def _validate_dcp_empty_shard_args(
     return True
 
 
+@triton.jit(
+    do_not_specialize=["num_seqs", "num_heads", "lse_stride_B", "lse_stride_H"]
+)
+def _mask_dcp_empty_shards_kernel(
+    lse_ptr,
+    seq_lens_ptr,
+    query_start_loc_ptr,
+    num_seqs,
+    num_heads,
+    lse_stride_B,
+    lse_stride_H,
+    NUM_SEQS_POW2: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    seq_offsets = tl.arange(0, NUM_SEQS_POW2)
+    boundaries = tl.load(
+        query_start_loc_ptr + 1 + seq_offsets,
+        mask=seq_offsets < num_seqs,
+        other=2**31 - 1,
+    )
+    seq_idx = tl.sum((boundaries <= row_idx).to(tl.int32), axis=0)
+    seq_idx = tl.minimum(seq_idx, num_seqs - 1)
+    num_rows = tl.load(query_start_loc_ptr + num_seqs)
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    if (row_idx >= num_rows) | (seq_len == 0):
+        h_offsets = tl.arange(0, BLOCK_H)
+        neg_inf = tl.full([BLOCK_H], float("-inf"), dtype=lse_ptr.dtype.element_ty)
+        tl.store(
+            lse_ptr + row_idx * lse_stride_B + h_offsets * lse_stride_H,
+            neg_inf,
+            mask=h_offsets < num_heads,
+        )
+
+
 def mask_dcp_empty_shards_(
     lse: torch.Tensor,
     seq_lens: torch.Tensor | None,
@@ -103,6 +139,9 @@ def mask_dcp_empty_shards_(
         return
     assert seq_lens is not None and query_start_loc is not None
 
+    if lse.shape[0] == 0:
+        return
+
     # A DCP rank can receive no local sequences during CUDA graph warmup even
     # though the padded LSE buffer still has rows. In that case every row is an
     # empty shard; avoid indexing the empty seq_lens tensor below.
@@ -110,12 +149,40 @@ def mask_dcp_empty_shards_(
         lse.fill_(float("-inf"))
         return
 
+    num_seqs = seq_lens.shape[0]
+    if (
+        lse.is_cuda
+        and seq_lens.is_cuda
+        and query_start_loc.is_cuda
+        and num_seqs <= 1024
+        and (lse.ndim == 2 or (lse.ndim > 2 and lse.is_contiguous()))
+    ):
+        lse_2d = lse if lse.ndim == 2 else lse.view(lse.shape[0], -1)
+        num_rows, num_heads = lse_2d.shape
+        if num_heads == 0:
+            return
+        if num_heads <= 4096:
+            num_seqs_pow2 = max(16, triton.next_power_of_2(num_seqs))
+            block_h = max(16, triton.next_power_of_2(num_heads))
+            _mask_dcp_empty_shards_kernel[(num_rows,)](
+                lse_2d,
+                seq_lens,
+                query_start_loc,
+                num_seqs,
+                num_heads,
+                lse_2d.stride(0),
+                lse_2d.stride(1),
+                NUM_SEQS_POW2=num_seqs_pow2,
+                BLOCK_H=block_h,
+            )
+            return
+
     row_indices = torch.arange(
         lse.shape[0], device=lse.device, dtype=query_start_loc.dtype
     )
     sequence_indices = torch.searchsorted(
         query_start_loc[1:], row_indices, right=True
-    ).clamp_max(seq_lens.shape[0] - 1)
+    ).clamp_max(num_seqs - 1)
     empty_rows = (row_indices >= query_start_loc[-1]) | (
         seq_lens[sequence_indices] == 0
     )
@@ -493,31 +560,6 @@ def _cp_lse_common(
     return out, lse
 
 
-# Bytes of partial output reduce-scattered per call. The collective needs a head-major
-# copy of its input, so a long prefill chunk (32K tokens x 64 heads x 512) would
-# otherwise allocate a second full-size copy that the memory profile never sees.
-_HEAD_REDUCE_SCATTER_CHUNK_BYTES = 256 << 20
-
-
-def _reduce_scatter_heads(
-    out: torch.Tensor, cp_group: GroupCoordinator
-) -> torch.Tensor:
-    """`cp_group.reduce_scatter(out, dim=1)` over bounded token chunks.
-
-    out: [ B, H, D ]; returns [ B, H / world_size, D ].
-    """
-    row_bytes = out[0].numel() * out.element_size()
-    rows = max(1, _HEAD_REDUCE_SCATTER_CHUNK_BYTES // row_bytes)
-    if out.shape[0] <= rows:
-        return cp_group.reduce_scatter(out, dim=1)
-    num_tokens, num_heads, head_dim = out.shape
-    result = out.new_empty(num_tokens, num_heads // cp_group.world_size, head_dim)
-    for start in range(0, num_tokens, rows):
-        end = min(start + rows, num_tokens)
-        result[start:end] = cp_group.reduce_scatter(out[start:end], dim=1)
-    return result
-
-
 def cp_lse_ag_out_rs(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -540,8 +582,7 @@ def cp_lse_ag_out_rs(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    # One hand-off for every chunk, so both microbatches yield equally often.
-    out = dbo_comm_handoff(_reduce_scatter_heads, out, cp_group)
+    out = cp_group.reduce_scatter(out, dim=1)
 
     if return_lse:
         cp_num_heads = lse.shape[1] // cp_group.world_size
@@ -549,366 +590,6 @@ def cp_lse_ag_out_rs(
         lse = lse[:, cp_num_heads * cp_rank : cp_num_heads * (cp_rank + 1)]
         return out, lse
     return out
-
-
-def _reduce_scatter_heads_hbv(
-    out_hbv: torch.Tensor, cp_group: GroupCoordinator
-) -> torch.Tensor:
-    """`cp_group.reduce_scatter(out_hbv, dim=0)` over bounded token chunks.
-
-    out_hbv: contiguous [ H, B, D ]; returns contiguous [ H / world_size, B, D ].
-    """
-    num_heads, num_tokens, head_dim = out_hbv.shape
-    token_bytes = num_heads * head_dim * out_hbv.element_size()
-    rows = max(1, _HEAD_REDUCE_SCATTER_CHUNK_BYTES // token_bytes)
-    if num_tokens <= rows:
-        return cp_group.reduce_scatter(out_hbv, dim=0)
-    result = out_hbv.new_empty(num_heads // cp_group.world_size, num_tokens, head_dim)
-    for start in range(0, num_tokens, rows):
-        end = min(start + rows, num_tokens)
-        result[:, start:end, :] = cp_group.reduce_scatter(
-            out_hbv[:, start:end, :].contiguous(), dim=0
-        )
-    return result
-
-
-def _run_b12x_combine(
-    b12x_a2a: B12xPcieDcpA2A,
-    partial_output: torch.Tensor,
-    partial_lse: torch.Tensor,
-    *,
-    is_lse_base_on_e: bool,
-    seq_lens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if partial_lse.dtype != torch.float32:
-        partial_lse = partial_lse.to(torch.float32)
-    partial_lse = partial_lse.contiguous()
-    mask_dcp_empty_shards_(partial_lse, seq_lens, query_start_loc)
-    return b12x_a2a.lse_reduce_scatter(
-        partial_output,
-        partial_lse,
-        is_lse_base_on_e=is_lse_base_on_e,
-    )
-
-
-# Per-device (stream_a, stream_b, ev_fork, ev_join) cache for overlapping the
-# W_UV_dcp BMM with LSE all_gather on `ag_rs_v_first`. Two pool streams ensure
-# a side stream distinct from `main_stream` even if a capture stream lands on
-# the same PyTorch stream-pool slot, with zero per-call allocations.
-_DCP_LSE_OVERLAP_STATES: dict[
-    int,
-    tuple[
-        torch.cuda.Stream,
-        torch.cuda.Stream,
-        torch.cuda.Event,
-        torch.cuda.Event,
-    ],
-] = {}
-
-
-def _get_dcp_lse_overlap_state(
-    device: torch.device,
-    main_stream: torch.cuda.Stream,
-) -> tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
-    dev_idx = (
-        device.index
-        if device.index is not None
-        else torch.accelerator.current_device_index()
-    )
-    state = _DCP_LSE_OVERLAP_STATES.get(dev_idx)
-    if state is None:
-        stream_a = torch.cuda.Stream(device=device)
-        stream_b = torch.cuda.Stream(device=device)
-        ev_fork = torch.cuda.Event()
-        ev_join = torch.cuda.Event()
-        state = (stream_a, stream_b, ev_fork, ev_join)
-        _DCP_LSE_OVERLAP_STATES[dev_idx] = state
-    stream_a, stream_b, ev_fork, ev_join = state
-    side_stream = (
-        stream_a if stream_a.cuda_stream != main_stream.cuda_stream else stream_b
-    )
-    return side_stream, ev_fork, ev_join
-
-
-def _should_overlap_lse_ag(
-    cp_attn_out: torch.Tensor,
-    cp_attn_lse: torch.Tensor,
-) -> bool:
-    return bool(
-        envs.VLLM_DCP_OVERLAP_LSE_AG
-        and cp_attn_out.is_cuda
-        and cp_attn_lse.is_cuda
-        and not dbo_enabled("all-reduce-overlap")
-    )
-
-
-def _cp_lse_v_first_bmm_and_lse_ag(
-    cp_attn_out: torch.Tensor,
-    cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
-    cp_group: GroupCoordinator,
-    *,
-    seq_lens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-    int8_ws: PcieVFirstInt8RSWorkspace | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    B, H, _ = cp_attn_out.shape
-    V = w_uv.shape[-1]
-    device = cp_attn_out.device
-    main_stream = torch.cuda.current_stream(device)
-    side_stream, ev_fork, ev_join = _get_dcp_lse_overlap_state(device, main_stream)
-
-    # Pre-allocate v_hbv on main_stream before forking so every temporary
-    # buffer stays in main_stream's memory pool (reused across layers inside
-    # CUDA graphs without record_stream leaks) and outlives ev_join.
-    v_hbv = cp_attn_out.new_empty((H, B, V))
-    ev_fork.record(main_stream)
-    side_stream.wait_event(ev_fork)
-
-    # Launch LSE all_gather on main_stream first:
-    # 1. Keeps single-stream PCIe IPC workspaces (bind_stream guard in eager &
-    #    capture warmup) and PyNccl strictly on main_stream.
-    # 2. Enqueues the small collective first in the DAG so it claims SMs
-    #    before the wide W_UV_dcp BMM launches concurrently on side_stream.
-    lse_buf = cp_attn_lse.contiguous()
-    mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
-    if int8_ws is not None:
-        int8_ws.all_gather_lse_into_slot(lse_buf)
-        lses: torch.Tensor | None = None
-    else:
-        lses = cp_group.all_gather(lse_buf, dim=0).reshape(
-            (cp_group.world_size,) + lse_buf.shape
-        )
-
-    with torch.cuda.stream(side_stream):
-        torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hbv)
-        ev_join.record(side_stream)
-
-    main_stream.wait_event(ev_join)
-    return v_hbv, lses
-
-
-def _cp_lse_v_first_overlapped(
-    cp_attn_out: torch.Tensor,
-    cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
-    cp_group: GroupCoordinator,
-    *,
-    ctx: CPTritonContext | None = None,
-    is_lse_base_on_e: bool = True,
-    seq_lens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if ctx is None:
-        ctx = CPTritonContext()
-    v_hbv, lses = _cp_lse_v_first_bmm_and_lse_ag(
-        cp_attn_out,
-        cp_attn_lse,
-        w_uv,
-        cp_group,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
-    )
-    assert lses is not None
-    return correct_attn_out(
-        v_hbv.transpose(0, 1),
-        lses,
-        cp_group.rank_in_group,
-        ctx,
-        is_lse_base_on_e=is_lse_base_on_e,
-    )
-
-
-def _cp_lse_ag_rs_v_first(
-    cp_attn_out: torch.Tensor,
-    cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
-    out: torch.Tensor,
-    cp_group: GroupCoordinator,
-    *,
-    is_lse_base_on_e: bool = True,
-    seq_lens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-    ctx: CPTritonContext | None = None,
-    use_dbo_handoff: bool = True,
-    use_int8_rs: bool = False,
-) -> None:
-    B, H, _ = cp_attn_out.shape
-    V = w_uv.shape[-1]
-    H_per_rank = H // cp_group.world_size
-    int8_ws = (
-        lookup_pcie_v_first_int8_rs_workspace(
-            cp_group, H_per_rank, V, channel_id=dbo_current_ubatch_id()
-        )
-        if use_int8_rs
-        else None
-    )
-    if int8_ws is not None and 0 < B <= int8_ws.max_tokens:
-        if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
-            v_hbv, _ = _cp_lse_v_first_bmm_and_lse_ag(
-                cp_attn_out,
-                cp_attn_lse,
-                w_uv,
-                cp_group,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                int8_ws=int8_ws,
-            )
-        else:
-            v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
-            lse_buf = cp_attn_lse.contiguous()
-            mask_dcp_empty_shards_(lse_buf, seq_lens, query_start_loc)
-            int8_ws.all_gather_lse_into_slot(lse_buf)
-        if use_dbo_handoff:
-            dbo_comm_handoff(
-                int8_ws.reduce_scatter_lse_weighted,
-                v_hbv,
-                None,
-                out,
-                is_lse_base_on_e=is_lse_base_on_e,
-            )
-        else:
-            int8_ws.reduce_scatter_lse_weighted(
-                v_hbv,
-                None,
-                out,
-                is_lse_base_on_e=is_lse_base_on_e,
-            )
-        return
-
-    if _should_overlap_lse_ag(cp_attn_out, cp_attn_lse):
-        v_bhv, _ = _cp_lse_v_first_overlapped(
-            cp_attn_out,
-            cp_attn_lse,
-            w_uv,
-            cp_group,
-            ctx=ctx,
-            is_lse_base_on_e=is_lse_base_on_e,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-        )
-    else:
-        v_hbv = torch.bmm(cp_attn_out.transpose(0, 1), w_uv)
-        v_bhv, _ = _cp_lse_common(
-            v_hbv.transpose(0, 1),
-            cp_attn_lse,
-            cp_group,
-            ctx=ctx,
-            is_lse_base_on_e=is_lse_base_on_e,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-        )
-    if use_dbo_handoff:
-        merged_hbv = dbo_comm_handoff(
-            _reduce_scatter_heads_hbv, v_bhv.transpose(0, 1), cp_group
-        )
-    else:
-        merged_hbv = _reduce_scatter_heads_hbv(v_bhv.transpose(0, 1), cp_group)
-    out.view(B, H_per_rank, V).copy_(merged_hbv.transpose(0, 1))
-
-
-def cp_lse_ag_out_rs_v_up_proj(
-    cp_attn_out: torch.Tensor,
-    cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
-    out: torch.Tensor,
-    cp_group: GroupCoordinator,
-    is_lse_base_on_e: bool = True,
-    seq_lens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-    combine_fn: DCPCombine | None = None,
-    b12x_a2a: B12xPcieDcpA2A | None = None,
-    policy: DCPCombinePolicy | None = None,
-) -> None:
-    """Combine partial MLA outputs with AG+RS (or b12x) and up-project by W_UV.
-
-    Dispatches across `b12x_latent`, `ag_rs_v_first`, and `ag_rs_latent` using
-    the startup-calibrated `DCPCombinePolicy` (or its byte/roofline analytical
-    fallback when uncalibrated). On `ag_rs_v_first`, overlaps the LSE
-    `all_gather` with the `W_UV` BMM using a cached side stream, keeping the
-    BMM output contiguous in `[H, B, V]` layout so `reduce_scatter(dim=0)`
-    executes with zero intermediate transpose copies while preserving
-    FlashInfer PCIe IPC `rs_widths=(H/N * V,)` eligibility.
-    """
-    B, H, L = cp_attn_out.shape
-    V = w_uv.shape[-1]
-    H_per_rank = H // cp_group.world_size
-    if cp_group.world_size == 1:
-        torch.bmm(
-            cp_attn_out.transpose(0, 1),
-            w_uv,
-            out=out.view(B, H_per_rank, V).transpose(0, 1),
-        )
-        return
-
-    can_b12x = (
-        b12x_a2a is not None
-        and not dbo_enabled("all-reduce-overlap")
-        and b12x_a2a.should_combine(cp_attn_out, cp_attn_lse)
-    )
-    if policy is not None:
-        strategy = policy.select_ag_rs_v_up_proj(B, allow_b12x=can_b12x)
-    else:
-        strategy = default_ag_rs_v_up_proj_strategy(
-            num_tokens=B,
-            world_size=cp_group.world_size,
-            total_heads=H,
-            head_dim_l=L,
-            v_head_dim=V,
-            dtype=cp_attn_out.dtype,
-            group=cp_group,
-            has_b12x=can_b12x,
-        )
-
-    if strategy in ("ag_rs_v_first", "ag_rs_v_first_int8"):
-        _cp_lse_ag_rs_v_first(
-            cp_attn_out,
-            cp_attn_lse,
-            w_uv,
-            out,
-            cp_group,
-            is_lse_base_on_e=is_lse_base_on_e,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-            use_dbo_handoff=True,
-            use_int8_rs=(strategy == "ag_rs_v_first_int8"),
-        )
-        return
-
-    rank = cp_group.rank_in_group
-    if strategy == "b12x_latent" and can_b12x:
-        assert b12x_a2a is not None
-        latent = _run_b12x_combine(
-            b12x_a2a,
-            cp_attn_out,
-            cp_attn_lse,
-            is_lse_base_on_e=is_lse_base_on_e,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-        )
-    elif combine_fn is not None:
-        latent = combine_fn(
-            cp_attn_out,
-            cp_attn_lse,
-            seq_lens=seq_lens,  # type: ignore[arg-type]
-            query_start_loc=query_start_loc,  # type: ignore[arg-type]
-        )
-    else:
-        latent = cp_lse_ag_out_rs(
-            cp_attn_out,
-            cp_attn_lse,
-            cp_group=cp_group,
-            is_lse_base_on_e=is_lse_base_on_e,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-        )
-    assert isinstance(latent, torch.Tensor)
-    torch.bmm(
-        latent.transpose(0, 1),
-        w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
-        out=out.view(B, H_per_rank, V).transpose(0, 1),
-    )
 
 
 def cp_lse_ag_out_ar(
@@ -1535,7 +1216,7 @@ def dcp_a2a_lse_reduce(
 def dcp_a2a_v_up_proj_lse_reduce(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
-    w_uv: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
     out: torch.Tensor,
     cp_group: GroupCoordinator,
     is_lse_base_on_e: bool = True,
@@ -1568,15 +1249,20 @@ def dcp_a2a_v_up_proj_lse_reduce(
             query_start_loc=query_start_loc,
         )
         assert isinstance(latent, torch.Tensor)
-        torch.bmm(
+        bmm_mod = _get_b12x_mla_bmm()
+        bmm_mod.mla_bmm(
             latent.transpose(0, 1),
-            w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+            bmm_mod.slice_mla_bmm_weight(
+                w_uv, rank * H_per_rank, (rank + 1) * H_per_rank
+            ),
             out=out.view(B, H_per_rank, V).transpose(0, 1),
         )
         return
     v = cp_attn_out.new_empty((B, H, V))
     # (H, B, L) x (H, L, V) -> (H, B, V) written transposed into (B, H, V)
-    torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
+    _get_b12x_mla_bmm().mla_bmm(
+        cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1)
+    )
     dcp_a2a_lse_reduce(
         v,
         cp_attn_lse,
@@ -2099,8 +1785,6 @@ class MLADCPManager:
         self.dcp_q_replicate = dcp_q_replicate
         self.v_head_dim = v_head_dim
         self.direct_a2a: DirectDCPA2AWorkspace | None = None
-        self.b12x_dcp_a2a: B12xPcieDcpA2A | None = None
-        self.v_first_int8_rs: PcieVFirstInt8RSWorkspace | None = None
         # Set when the combine can merge W_UV-projected outputs instead.
         self.v_up_proj_combine: Callable[..., None] | None = None
         self.policy = DCPCombinePolicy(
@@ -2111,44 +1795,15 @@ class MLADCPManager:
             query_head_dim=query_head_dim,
             output_dtype=output_dtype,
             query_dtype=query_dtype,
-            use_a2a=self.use_a2a,
         )
 
         self.combine = self._init_combine(
-            vllm_config,
             num_heads,
             output_head_dim,
             output_dtype,
             is_lse_base_on_e,
             use_pcp,
         )
-        if (
-            self.v_up_proj_combine is not None
-            and not self.use_a2a
-            and self.v_head_dim is not None
-            and dcp_v_first_int8_rs_enabled()
-        ):
-            ws0 = get_pcie_v_first_int8_rs_workspace(
-                self.group,
-                self.device,
-                max_tokens=self.max_num_tokens,
-                heads_per_rank=num_heads,
-                head_dim=self.v_head_dim,
-                channel_id=0,
-            )
-            if ws0 is not None:
-                for ubatch_id in range(1, self.num_ubatches):
-                    get_pcie_v_first_int8_rs_workspace(
-                        self.group,
-                        self.device,
-                        max_tokens=self.max_num_tokens,
-                        heads_per_rank=num_heads,
-                        head_dim=self.v_head_dim,
-                        channel_id=ubatch_id,
-                    )
-                self.v_first_int8_rs = ws0
-                self.policy.has_v_first_int8 = True
-                self.policy.v_first_int8_max_tokens = ws0.max_tokens
         if vllm_config.kernel_config.enable_jit_warmup and not self.use_a2a:
             _CORRECT_ATTN_CP_OUT_KERNEL.register_warmup(
                 vllm_config,
@@ -2157,29 +1812,6 @@ class MLADCPManager:
                 head_dim=output_head_dim,
                 is_base_e=is_lse_base_on_e,
             )
-            if (
-                self.v_up_proj_combine is not None
-                and self.v_head_dim is not None
-                and self.v_head_dim != output_head_dim
-            ):
-                _CORRECT_ATTN_CP_OUT_KERNEL.register_warmup(
-                    vllm_config,
-                    output_dtype=output_dtype,
-                    num_heads=num_heads,
-                    head_dim=self.v_head_dim,
-                    is_base_e=is_lse_base_on_e,
-                )
-            if self.v_first_int8_rs is not None and self.v_head_dim is not None:
-                register_v_first_int8_rs_warmup(
-                    vllm_config,
-                    output_dtype=output_dtype,
-                    heads_per_rank=num_heads,
-                    head_dim=self.v_head_dim,
-                    is_base_e=is_lse_base_on_e,
-                    my_rank=self.group.rank_in_group,
-                    world_size=self.group.world_size,
-                    ordered_4plus4=self.v_first_int8_rs.ordered_4plus4,
-                )
         if (
             vllm_config.kernel_config.enable_jit_warmup
             and self.use_a2a
@@ -2231,8 +1863,6 @@ class MLADCPManager:
         """Row widths gathered over the DCP group (query and `ag_rs` LSE)."""
         if self.group.world_size <= 1:
             return ()
-        if self.use_a2a and getattr(self, "b12x_dcp_a2a", None) is not None:
-            return ()
         widths: list[tuple[int, torch.dtype]] = []
         if (
             not self.dcp_q_replicate
@@ -2249,20 +1879,47 @@ class MLADCPManager:
         """Row widths reduce-scattered over the DCP group (`ag_rs` head outputs)."""
         if self.group.world_size <= 1 or self.use_a2a or self.use_pcp:
             return ()
-        widths: list[tuple[int, torch.dtype]] = [
-            (self.num_heads * self.output_head_dim, self.output_dtype)
-        ]
+        return ((self.num_heads * self.output_head_dim, self.output_dtype),)
+
+    def query_token_wire_bytes(self, num_tokens: int) -> int:
+        """Wire bytes moved per query token by the non-gather DCP path
+        (query all-gather + output combine + FP32 LSE)."""
+        total_heads = self.num_heads * self.group.world_size
+        q_bytes = (
+            0
+            if self.dcp_q_replicate
+            else self.query_head_dim * self.query_dtype.itemsize
+        )
+        out_dim = self.output_head_dim
+        out_elem_bytes = self.output_dtype.itemsize
+        out_scale_bytes = 0
         if (
             self.v_up_proj_combine is not None
             and self.v_head_dim is not None
-            and self.v_head_dim != self.output_head_dim
+            and self.policy.select_a2a_v_up_proj(num_tokens) == "v_first"
         ):
-            widths.append((self.num_heads * self.v_head_dim, self.output_dtype))
-        return tuple(widths)
+            out_dim = self.v_head_dim
+        if out_elem_bytes > 1 and not self.use_a2a:
+            dev_comm = getattr(self.group, "device_communicator", None)
+            dma_ring = getattr(dev_comm, "pcie_dma_ring", None)
+            min_bytes = getattr(dma_ring, "sharded_min_bytes", 0)
+            rs_codec = getattr(dma_ring, "rs_codec", "")
+            if (
+                dma_ring is not None
+                and not getattr(dma_ring, "disabled", True)
+                and bool(rs_codec)
+                and min_bytes > 0
+                and num_tokens * total_heads * out_dim * out_elem_bytes >= min_bytes
+            ):
+                out_elem_bytes = 1
+                out_scale_bytes = max(out_dim // 128, 1) * 4
+        lse_bytes = 4
+        return total_heads * (
+            q_bytes + out_dim * out_elem_bytes + out_scale_bytes + lse_bytes
+        )
 
     def _init_combine(
         self,
-        vllm_config: VllmConfig,
         num_heads: int,
         head_dim: int,
         dtype: torch.dtype,
@@ -2289,6 +1946,14 @@ class MLADCPManager:
                 is_lse_base_on_e=is_lse_base_on_e,
             )
 
+        # PCP regroups the merged heads before the up-projection.
+        if self.use_a2a and not use_pcp:
+            self.v_up_proj_combine = functools.partial(
+                dcp_a2a_v_up_proj_lse_reduce,
+                cp_group=self.group,
+                is_lse_base_on_e=is_lse_base_on_e,
+                policy=self.policy,
+            )
         combine_fn = (
             dcp_a2a_lse_reduce
             if self.use_a2a
@@ -2302,93 +1967,7 @@ class MLADCPManager:
             is_lse_base_on_e=is_lse_base_on_e,
         )
         combine: DCPCombine = fallback
-        if not use_pcp:
-            self.b12x_dcp_a2a = get_b12x_pcie_dcp_a2a(
-                self.group,
-                self.device,
-                total_heads=num_heads * self.group.world_size,
-                head_dim=head_dim,
-                query_head_dim=self.query_head_dim,
-                dtype=dtype,
-                query_dtype=self.query_dtype,
-                max_num_tokens=self.max_num_tokens,
-                is_lse_base_on_e=is_lse_base_on_e,
-            )
-            if self.b12x_dcp_a2a is not None:
-                logger.info_once("Using b12x PCIe DCP A2A for MLA.")
-                self.policy.has_b12x = True
-                self.policy.b12x_max_batch_size = self.b12x_dcp_a2a.max_batch_size
-                combine = functools.partial(
-                    self._b12x_pcie_combine,
-                    self.b12x_dcp_a2a,
-                    fallback,
-                    is_lse_base_on_e=is_lse_base_on_e,
-                )
-
-        # PCP regroups the merged heads before the up-projection.
-        if self.use_a2a and not use_pcp and self.b12x_dcp_a2a is None:
-            self.v_up_proj_combine = functools.partial(
-                dcp_a2a_v_up_proj_lse_reduce,
-                cp_group=self.group,
-                is_lse_base_on_e=is_lse_base_on_e,
-                policy=self.policy,
-            )
-        else:
-            kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-            is_pure_kv_producer = bool(
-                kv_transfer_config is not None
-                and kv_transfer_config.is_kv_producer
-                and not getattr(kv_transfer_config, "is_kv_consumer", False)
-            )
-            if (
-                not self.use_a2a
-                and not use_pcp
-                and self.direct_a2a is None
-                and not is_pure_kv_producer
-                and self.v_head_dim is not None
-                and 0 < self.v_head_dim < head_dim
-                and (self.v_head_dim & (self.v_head_dim - 1)) == 0
-            ):
-                self.v_up_proj_combine = functools.partial(
-                    cp_lse_ag_out_rs_v_up_proj,
-                    cp_group=self.group,
-                    is_lse_base_on_e=is_lse_base_on_e,
-                    combine_fn=fallback,
-                    b12x_a2a=self.b12x_dcp_a2a,
-                    policy=self.policy,
-                )
         return combine
-
-    def _b12x_pcie_combine(
-        self,
-        b12x_a2a: B12xPcieDcpA2A,
-        fallback: DCPCombine,
-        partial_output: torch.Tensor,
-        partial_lse: torch.Tensor,
-        *,
-        is_lse_base_on_e: bool,
-        seq_lens: torch.Tensor | None = None,
-        query_start_loc: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if (
-            not dbo_enabled("all-reduce-overlap")
-            and b12x_a2a.should_combine(partial_output, partial_lse)
-            and self.policy.should_use_b12x_combine(partial_output.shape[0])
-        ):
-            return _run_b12x_combine(
-                b12x_a2a,
-                partial_output,
-                partial_lse,
-                is_lse_base_on_e=is_lse_base_on_e,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-            )
-        return fallback(
-            partial_output,
-            partial_lse,
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-        )
 
     def _direct_workspace_combine(
         self,
@@ -2442,31 +2021,38 @@ class MLADCPManager:
                 self._direct_workspace_query_gather,
                 direct_workspace,
             )
-        if self.b12x_dcp_a2a is not None:
-            return functools.partial(
-                self._b12x_pcie_query_gather,
-                self.b12x_dcp_a2a,
-            )
         return self._gather_query
 
-    def _b12x_pcie_query_gather(
-        self,
-        b12x_a2a: B12xPcieDcpA2A,
-        query: torch.Tensor,
-    ) -> torch.Tensor:
+    def _can_use_rocm_coalesced_query_gather(self, query: torch.Tensor) -> bool:
         if (
-            not dbo_enabled("all-reduce-overlap")
-            and b12x_a2a.should_gather_query(query)
-            and self.policy.should_use_b12x_query_gather(query.shape[0], query.dtype)
+            not current_platform.is_rocm()
+            or not query.is_cuda
+            or query.ndim != 3
+            or query.shape[0] == 0
+            or not query.is_contiguous()
+            or torch.cuda.is_current_stream_capturing()
+            or not hasattr(self.group, "all_gather_into")
         ):
-            query = b12x_a2a.all_gather_heads(query)
-            if self.padded_num_heads is not None:
-                query = reserve_query_head_storage(query, self.padded_num_heads)
-            return query
-        return self._gather_query(query)
+            return False
+        # Keep small tensors on AITER IPC custom all-gather (which gathers
+        # directly into head-major layout without a separate transpose pass).
+        dev_comm = getattr(self.group, "device_communicator", None)
+        aiter_comm = getattr(dev_comm, "aiter_ar_comm", None)
+        return not (
+            getattr(dev_comm, "use_aiter_tp_all_gather", False)
+            and aiter_comm is not None
+            and aiter_comm.should_custom_ag(query)
+        )
 
     def _gather_query(self, query: torch.Tensor) -> torch.Tensor:
-        query = self.group.all_gather(query, dim=1)
+        if self._can_use_rocm_coalesced_query_gather(query):
+            T, H, D = query.shape
+            W = self.group.world_size
+            raw = torch.empty((W, T, H, D), dtype=query.dtype, device=query.device)
+            self.group.all_gather_into(raw.view(W * T, H, D), query)
+            query = _transpose_dcp_gathered_query(raw)
+        else:
+            query = self.group.all_gather(query, dim=1)
         if self.padded_num_heads is not None:
             query = reserve_query_head_storage(query, self.padded_num_heads)
         return query
@@ -2513,7 +2099,7 @@ class MLADCPManager:
             self._kv_gather = direct_workspace.gather
         else:
             self._kv_gather = functools.partial(
-                torch.distributed.all_gather_into_tensor,
+                torch.distributed.all_gather_single,
                 group=self.group.device_group,
             )
 
@@ -2523,6 +2109,47 @@ class MLADCPManager:
         local_kv: torch.Tensor,
     ) -> object:
         return self._kv_gather(gathered_kv, local_kv)
+
+
+@triton.jit(do_not_specialize=["T", "M"])
+def _transpose_dcp_gathered_query_kernel(
+    src_ptr,
+    dst_ptr,
+    T,
+    M,
+    W: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Coalesced `[W, T, M] -> [T, W, M]` copy for large DCP query all-gather.
+
+    Replaces PyTorch's generic non-contiguous `movedim(0, 1).reshape(...)`
+    elementwise copy on ROCm when the query exceeds AITER's IPC buffer.
+    """
+    t = tl.program_id(0).to(tl.int64)
+    w = tl.program_id(1).to(tl.int64)
+    m_tile = tl.program_id(2)
+    offs = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = offs < M
+    t_stride = tl.cast(T, tl.int64)
+    m_stride = tl.cast(M, tl.int64)
+    src_off = (w * t_stride + t) * m_stride + offs
+    dst_off = (t * W + w) * m_stride + offs
+    val = tl.load(src_ptr + src_off, mask=mask)
+    tl.store(dst_ptr + dst_off, val, mask=mask)
+
+
+def _transpose_dcp_gathered_query(raw: torch.Tensor) -> torch.Tensor:
+    """Transpose contiguous `[W, T, H, D]` into contiguous `[T, W * H, D]`."""
+    W, T, H, D = raw.shape
+    out = torch.empty((T, W, H, D), dtype=raw.dtype, device=raw.device)
+    if T == 0 or H == 0 or D == 0:
+        return out.view(T, W * H, D)
+    M = H * D
+    block_m = 1024
+    _transpose_dcp_gathered_query_kernel[(T, W, triton.cdiv(M, block_m))](
+        raw, out, T, M, W=W, BLOCK_M=block_m, num_warps=8
+    )
+    return out.view(T, W * H, D)
 
 
 _CORRECT_ATTN_CP_OUT_KERNEL = CorrectAttnCPOutKernel()

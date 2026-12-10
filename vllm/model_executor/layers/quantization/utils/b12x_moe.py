@@ -19,7 +19,12 @@ def _pad_gated_weights(
     w13_scale: torch.Tensor,
     w2: torch.Tensor,
     w2_scale: torch.Tensor,
+    half_alignment: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if half_alignment <= 0 or half_alignment % 16 != 0:
+        raise ValueError(
+            f"half_alignment must be a positive multiple of 16, got {half_alignment}"
+        )
     if w13_scale.size(1) != w13.size(1):
         raise ValueError("w13 weight and scale row counts must match")
     half_size = w13.size(1) // 2
@@ -30,7 +35,7 @@ def _pad_gated_weights(
     if w2_scale.size(2) * 16 != half_size:
         raise ValueError("w2 scale shape does not match gated w13")
 
-    half_pad_size = round_up(half_size, 64) - half_size
+    half_pad_size = round_up(half_size, half_alignment) - half_size
     if half_pad_size == 0:
         return w13, w13_scale, w2, w2_scale
 
@@ -74,6 +79,7 @@ def prepare_nvfp4_moe_layer_for_b12x(
     a2_scale: torch.Tensor,
     is_act_and_mul: bool,
     reorder_w13: bool = False,
+    gated_half_alignment: int = 32,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -84,7 +90,14 @@ def prepare_nvfp4_moe_layer_for_b12x(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Prepare b12x NVFP4 MoE weights and scales."""
+    """Prepare b12x NVFP4 MoE weights and scales.
+
+    For gated W4A4/W4A8 NVFP4 (`gated_half_alignment=32`), b12x natively handles
+    32-aligned intermediate shards (e.g. 288 -> w13 rows 576 with 128-row
+    swizzled scales of 640 rows) via swapped FC1 / micro kernels, avoiding
+    zero-padding the FP4 weight tensors. W4A16 and CSF-compressed scales pass
+    `gated_half_alignment=64`.
+    """
     num_experts = w13.shape[0]
     a13_scale = _per_expert_scale(a13_scale, num_experts, "a13_scale")
     a2_scale = _per_expert_scale(a2_scale, num_experts, "a2_scale")
@@ -93,13 +106,17 @@ def prepare_nvfp4_moe_layer_for_b12x(
         w13 = swap_w13_to_w31(w13)
         w13_scale = swap_w13_to_w31(w13_scale)
     if is_act_and_mul:
-        w13, w13_scale, w2, w2_scale = _pad_gated_weights(w13, w13_scale, w2, w2_scale)
+        w13, w13_scale, w2, w2_scale = _pad_gated_weights(
+            w13,
+            w13_scale,
+            w2,
+            w2_scale,
+            half_alignment=gated_half_alignment,
+        )
 
     w13_scale = swizzle_blockscale(w13_scale)
     pad_size = w13_scale.size(1) - w13.size(1)
-    if pad_size > 0:
-        if is_act_and_mul:
-            raise RuntimeError("gated NVFP4 MoE padding must precede scale swizzling")
+    if pad_size > 0 and not is_act_and_mul:
         w13 = F.pad(w13, (0, 0, 0, pad_size))
         w2 = F.pad(w2, (0, pad_size // 2, 0, 0))
         w2_scale = F.pad(w2_scale, (0, pad_size // 16))

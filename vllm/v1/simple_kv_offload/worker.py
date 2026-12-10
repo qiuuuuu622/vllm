@@ -22,7 +22,10 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
-from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+from vllm.v1.simple_kv_offload.sizing import (
+    num_offload_blocks,
+    resolve_decoupled_offload_blocks,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -59,8 +62,11 @@ class SimpleCPUOffloadWorker:
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
+        self.gpu_ssm_kv_caches: dict[str, torch.Tensor] | None = None
+        self.cpu_ssm_kv_caches: dict[str, torch.Tensor] | None = None
         self.device: torch.device | None = None
         self.num_cpu_blocks: int = 0
+        self.num_ssm_cpu_blocks: int = 0
 
         # CUDA streams for the async transfers
         self.load_stream: torch.cuda.Stream | None = None
@@ -79,10 +85,9 @@ class SimpleCPUOffloadWorker:
 
         # Metadata for the current step
         self._connector_metadata: SimpleCPUOffloadMetadata | None = None
-
-        # Compute-done event recorded before each store; reused across steps
-        # (get_finished runs once per step, copy queue is FIFO).
-        self._store_compute_done: torch.Event | None = None
+        # Pending load event -> request IDs, from the latest metadata. Kept
+        # after the metadata is cleared, for get_finished() between steps.
+        self._load_event_to_reqs: dict[int, list[str]] = {}
 
         # Pending event index sets, populated in bind_connector_metadata
         self._pending_load_event_indices: set[int] = set()
@@ -111,18 +116,19 @@ class SimpleCPUOffloadWorker:
         self.device = next(iter(kv_caches.values())).device
 
         assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.num_blocks
         assert self.kv_cache_config.kv_cache_tensors
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
         # region is a [num_blocks, block_bytes] view. Block bytes come from each
         # tensor's placement -- layers in one allocation can differ in page size.
         unique_gpu_caches: dict[str, torch.Tensor] = {}
+        unique_ssm_gpu_caches: dict[str, torch.Tensor] = {}
         seen: set[tuple[torch.device, int]] = set()
         for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
             name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
             if name is None:
                 continue
+            num_blocks = self.kv_cache_config.num_blocks_of(kv_cache_tensor)
             num_layers = len(kv_cache_tensor.layers)
             block_bytes = kv_cache_tensor.block_stride
             blocks_span = num_blocks * block_bytes
@@ -151,6 +157,11 @@ class SimpleCPUOffloadWorker:
                 f"KV cache {name!r} places {len(layer_names)} layers in "
                 f"{len(regions)} block-strided regions"
             )
+            target_map = (
+                unique_ssm_gpu_caches
+                if kv_cache_tensor.ssm_state_pool
+                else unique_gpu_caches
+            )
             for idx, region in enumerate(regions):
                 key = (region.device, region.data_ptr())
                 if key in seen:
@@ -162,7 +173,7 @@ class SimpleCPUOffloadWorker:
                     if groups_per_layer == 1
                     else f"{layer_name}.{idx % groups_per_layer}"
                 )
-                unique_gpu_caches[key_name] = region
+                target_map[key_name] = region
 
         # Compute per-tensor bytes_per_block. Tensors may have different
         # page_size_bytes (e.g., layers of one group with varying head_size).
@@ -171,10 +182,24 @@ class SimpleCPUOffloadWorker:
         ]
         total_bytes_per_block = sum(per_tensor_bpb)
 
-        self.num_cpu_blocks = self._resolve_num_cpu_blocks(
-            self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,
-            total_bytes_per_block,
-        )
+        if self.kv_cache_config.has_decoupled_ssm_pool:
+            if self.disk_mode:
+                raise NotImplementedError(
+                    "SimpleCPUOffloadConnector disk backend does not yet support "
+                    "decouple_ssm_kv_pages."
+                )
+            self.num_cpu_blocks, self.num_ssm_cpu_blocks = (
+                resolve_decoupled_offload_blocks(
+                    self.kv_cache_config,
+                    self.cpu_capacity_bytes,
+                    self._num_cpu_blocks_override,
+                )
+            )
+        else:
+            self.num_cpu_blocks = self._resolve_num_cpu_blocks(
+                self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,
+                total_bytes_per_block,
+            )
 
         # Use lowest priority so KV cache I/O yields to compute streams.
         low_pri, _ = torch.cuda.Stream.priority_range()
@@ -182,11 +207,17 @@ class SimpleCPUOffloadWorker:
         self.store_stream = torch.cuda.Stream(priority=low_pri)
 
         self.gpu_kv_caches = unique_gpu_caches
+        self.gpu_ssm_kv_caches = unique_ssm_gpu_caches or None
 
         if self.disk_mode:
             self._init_disk_mode(unique_gpu_caches, total_bytes_per_block, self.device)
         else:
-            self._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, self.device)
+            self._init_cpu_mode(
+                unique_gpu_caches,
+                total_bytes_per_block,
+                self.device,
+                unique_ssm_gpu_caches=unique_ssm_gpu_caches or None,
+            )
 
     def _resolve_num_cpu_blocks(self, capacity_bytes: int, bytes_per_block: int) -> int:
         local_capacity = capacity_bytes // bytes_per_block
@@ -236,6 +267,8 @@ class SimpleCPUOffloadWorker:
         unique_gpu_caches: dict[str, torch.Tensor],
         total_bytes_per_block: int,
         device: torch.device,
+        *,
+        unique_ssm_gpu_caches: dict[str, torch.Tensor] | None = None,
     ) -> None:
         logger.info(
             "SimpleCPUOffloadWorker [CPU]: %d tensors, %d CPU blocks (%.2f GB)",
@@ -250,7 +283,22 @@ class SimpleCPUOffloadWorker:
                 "Pinned memory not available. CPU offload performance may be degraded."
             )
 
-        self.cpu_kv_caches = self._alloc_cpu_caches(unique_gpu_caches, pin_memory)
+        self.cpu_kv_caches = self._alloc_cpu_caches(
+            unique_gpu_caches, self.num_cpu_blocks, pin_memory
+        )
+        if unique_ssm_gpu_caches:
+            ssm_bpb = sum(
+                t.stride(0) * t.element_size() for t in unique_ssm_gpu_caches.values()
+            )
+            logger.info(
+                "SimpleCPUOffloadWorker [CPU SSM]: %d tensors, %d CPU blocks (%.2f GB)",
+                len(unique_ssm_gpu_caches),
+                self.num_ssm_cpu_blocks,
+                (self.num_ssm_cpu_blocks * ssm_bpb) / (1024**3),
+            )
+            self.cpu_ssm_kv_caches = self._alloc_cpu_caches(
+                unique_ssm_gpu_caches, self.num_ssm_cpu_blocks, pin_memory
+            )
 
         self._backend = DmaCopyBackend()
         self._backend.init(
@@ -259,21 +307,24 @@ class SimpleCPUOffloadWorker:
             device,
             self.load_stream,
             self.store_stream,
+            ssm_gpu_caches=unique_ssm_gpu_caches,
+            ssm_cpu_caches=self.cpu_ssm_kv_caches,
         )
 
     def _alloc_cpu_caches(
-        self, unique_gpu_caches: dict[str, torch.Tensor], pin_memory: bool
+        self,
+        unique_gpu_caches: dict[str, torch.Tensor],
+        num_cpu_blocks: int,
+        pin_memory: bool,
     ) -> dict[str, torch.Tensor]:
         """Carve per-layer caches out of one mapping, pinned in bounded chunks."""
-        layer_bytes = [
-            self.num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()
-        ]
+        layer_bytes = [num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()]
         buf = alloc_host_buffer(sum(layer_bytes), self.cpu_hugepage_size)
 
         cpu_kv_caches = {}
         offset = 0
         for size, (name, gpu_tensor) in zip(layer_bytes, unique_gpu_caches.items()):
-            cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
+            cpu_shape = (num_cpu_blocks,) + gpu_tensor.shape[1:]
             view = buf[offset : offset + size].view(gpu_tensor.dtype)
             cpu_kv_caches[name] = view.view(cpu_shape)
             offset += size
@@ -282,7 +333,7 @@ class SimpleCPUOffloadWorker:
             try:
                 for start, end in host_registration_ranges(
                     layer_bytes,
-                    self.num_cpu_blocks,
+                    num_cpu_blocks,
                     buf.nbytes,
                     page_size=self.cpu_hugepage_size or mmap.PAGESIZE,
                 ):
@@ -293,7 +344,7 @@ class SimpleCPUOffloadWorker:
                 for tensor in reversed(registered):
                     unpin_tensor(tensor)
                 raise
-            self._pinned_host_ranges = registered
+            self._pinned_host_ranges.extend(registered)
         return cpu_kv_caches
 
     def shutdown(self) -> None:
@@ -315,8 +366,10 @@ class SimpleCPUOffloadWorker:
 
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
         self._connector_metadata = metadata
-        if metadata.load_event >= 0:
-            self._pending_load_event_indices.add(metadata.load_event)
+        self._load_event_to_reqs = metadata.load_event_to_reqs
+        for spec in metadata.loads:
+            if spec.load_event >= 0:
+                self._pending_load_event_indices.add(spec.load_event)
         if metadata.store_event >= 0:
             self._pending_store_event_indices.add(metadata.store_event)
 
@@ -329,16 +382,31 @@ class SimpleCPUOffloadWorker:
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
         # issued in wait_for_save().
         metadata = self._connector_metadata
-        if metadata is not None and metadata.load_cpu_blocks:
-            backend = self._backend
-            assert backend is not None
-            backend.launch_copy(
-                metadata.load_cpu_blocks,
-                metadata.load_gpu_blocks,
-                is_store=False,
-                event_idx=metadata.load_event,
-                events_list=self._load_events,
-            )
+        if metadata is None or not metadata.loads:
+            return
+        backend = self._backend
+        assert backend is not None
+        for spec in metadata.loads:
+            if not spec.cpu_blocks and not spec.ssm_cpu_blocks:
+                continue
+            if isinstance(backend, DmaCopyBackend):
+                backend.launch_copy(
+                    spec.cpu_blocks,
+                    spec.gpu_blocks,
+                    is_store=False,
+                    event_idx=spec.load_event,
+                    events_list=self._load_events,
+                    ssm_src_blocks=spec.ssm_cpu_blocks,
+                    ssm_dst_blocks=spec.ssm_gpu_blocks,
+                )
+            else:
+                backend.launch_copy(
+                    spec.cpu_blocks,
+                    spec.gpu_blocks,
+                    is_store=False,
+                    event_idx=spec.load_event,
+                    events_list=self._load_events,
+                )
 
     def wait_for_save(self) -> None:
         """Submit async stores.
@@ -349,20 +417,33 @@ class SimpleCPUOffloadWorker:
         #45704 for the bug and #39306 for the srcAccessOrder rationale.
         """
         metadata = self._connector_metadata
-        if metadata is not None and metadata.store_gpu_blocks:
+        if metadata is not None and (
+            metadata.store_gpu_blocks or metadata.store_ssm_gpu_blocks
+        ):
             backend = self._backend
             assert backend is not None
-            if self._store_compute_done is None:
-                self._store_compute_done = torch.Event()
-            self._store_compute_done.record(torch.cuda.current_stream())
-            backend.launch_copy(
-                metadata.store_gpu_blocks,
-                metadata.store_cpu_blocks,
-                is_store=True,
-                event_idx=metadata.store_event,
-                events_list=self._store_events,
-                wait_event=self._store_compute_done,
-            )
+            compute_done = torch.Event()
+            compute_done.record(torch.cuda.current_stream())
+            if isinstance(backend, DmaCopyBackend):
+                backend.launch_copy(
+                    metadata.store_gpu_blocks,
+                    metadata.store_cpu_blocks,
+                    is_store=True,
+                    event_idx=metadata.store_event,
+                    events_list=self._store_events,
+                    wait_event=compute_done,
+                    ssm_src_blocks=metadata.store_ssm_gpu_blocks,
+                    ssm_dst_blocks=metadata.store_ssm_cpu_blocks,
+                )
+            else:
+                backend.launch_copy(
+                    metadata.store_gpu_blocks,
+                    metadata.store_cpu_blocks,
+                    is_store=True,
+                    event_idx=metadata.store_event,
+                    events_list=self._store_events,
+                    wait_event=compute_done,
+                )
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -372,34 +453,30 @@ class SimpleCPUOffloadWorker:
         Loads are submitted in start_load_kv() and stores in wait_for_save().
 
         Returns:
-            tuple of (finished_sending, finished_recving).
-            - finished_sending: always None (stores use worker metadata).
-            - finished_recving: req_ids whose loads have completed.
+            `(finished_sending, finished_recving)`, where `finished_sending` is
+                always `None` (stores are reported by
+                `build_connector_worker_meta()`) and `finished_recving` holds the
+                req_ids whose loads have completed.
 
         """
-        metadata = self._connector_metadata
         finished_recving: set[str] = set()
 
         if self._pending_load_event_indices:
             load_wm = self._poll_stream_events(is_store=False)
             for j in [j for j in self._pending_load_event_indices if j <= load_wm]:
                 self._pending_load_event_indices.discard(j)
-                req_ids = (
-                    metadata.load_event_to_reqs.get(j) if metadata is not None else None
-                )
-                if req_ids:
+                if req_ids := self._load_event_to_reqs.get(j):
                     finished_recving.update(req_ids)
-
-        if self._pending_store_event_indices:
-            store_wm = self._poll_stream_events(is_store=True)
-            for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
-                self._pending_store_event_indices.discard(j)
-                self._completed_store_events[j] = 1
 
         return None, finished_recving or None
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
         """Return completed store events since the last call."""
+        if self._pending_store_event_indices:
+            store_wm = self._poll_stream_events(is_store=True)
+            for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
+                self._pending_store_event_indices.discard(j)
+                self._completed_store_events[j] = 1
         if not self._completed_store_events:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
@@ -430,6 +507,8 @@ class SimpleCPUOffloadWorker:
 
     def _poll_stream_events(self, is_store: bool) -> int:
         """Non-blocking poll for completed events and return the high-water mark."""
+        if isinstance(self._backend, DmaCopyBackend):
+            self._backend.check_error()
         events = self._store_events if is_store else self._load_events
         hwm = self._store_hwm if is_store else self._load_hwm
         while events:

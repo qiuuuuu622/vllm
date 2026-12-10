@@ -805,6 +805,11 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     There is no need to place image placeholders in the text content of the API request - they are already represented by the image content.
     In fact, you can place image placeholders in the middle of the text by interleaving text and image content.
 
+Kimi K3 renders parallel tool results in the assistant's tool-call order when
+each result's `tool_call_id` matches a call. For example, if the assistant
+calls A then B and B's image arrives first, the renderer places A's image
+before B's and returns their image UUIDs in that same order.
+
 !!! note
     By default, the timeout for fetching images through HTTP URL is `5` seconds.
     You can override this by setting the environment variable:
@@ -820,6 +825,12 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     URLs using `VLLM_AUDIO_FETCH_TIMEOUT` and `VLLM_VIDEO_FETCH_TIMEOUT`.
     When a fetch exceeds this limit, the API returns HTTP 422 with `error.param`
     set to the request field that supplied the URL.
+
+!!! note
+    If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
+    This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
+    and 5xx responses that persist after `VLLM_MEDIA_FETCH_MAX_RETRIES` attempts (default `3`).
+    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) returns the same status after a single fetch attempt.
 
 ### Video Inputs
 

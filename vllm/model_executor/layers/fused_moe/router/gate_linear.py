@@ -65,7 +65,14 @@ class GateLinear(ReplicatedLinear):
     # On SM12x cuBLAS runs SM80 WMMA kernels and tier 1 stays ahead longer.
     SM12X_LL_BF16_MAX_TOKENS = 32
     # (K, N) router shapes measured ahead of cuBLAS for more rows on SM12x.
-    SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE = {(4096, 288): 96}  # GLM-5.3-Flash
+    SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE = {
+        (4096, 288): 96,  # GLM-5.3-Flash
+        (5120, 256): 368,  # DeepSeek-V4.1-Flash (256-expert)
+        # RTX PRO 6000 (CUDA 13.2): LLBf16 wins M<=64; torch.mm(..., out_dtype=fp32)
+        # wins by 32-59% across M=96..256.
+        (5120, 384): 64,  # DeepSeek-V4.1-Flash (384-expert)
+        (6144, 256): 64,  # GLM-5.2
+    }
 
     def __init__(
         self,
@@ -279,6 +286,11 @@ class GateLinear(ReplicatedLinear):
         )
 
     def _set_sm12x_ll_bf16(self) -> None:
+        from vllm.model_executor.kernels.linear.b12x_bf16 import (
+            B12xBf16PrefillWarmupProvider,
+            is_b12x_bf16_prefill_supported,
+            supports_b12x_bf16_prefill_shape,
+        )
         from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
             is_available as is_ll_bf16_gemm_available,
         )
@@ -288,6 +300,15 @@ class GateLinear(ReplicatedLinear):
             and self.weight.dtype == torch.bfloat16
             and self.out_dtype == torch.float32
         )
+        if (
+            self.weight.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+            and is_b12x_bf16_prefill_supported()
+            and supports_b12x_bf16_prefill_shape(
+                int(self.weight.shape[1]), int(self.weight.shape[0])
+            )
+        ):
+            self.b12x_warmup_provider = B12xBf16PrefillWarmupProvider(torch.float32)
 
     def set_out_dtype(self, out_dtype: torch.dtype) -> None:
         """Set output dtype for the router logits after init.
@@ -415,12 +436,18 @@ class GateLinear(ReplicatedLinear):
                 output = bf16x3_router_gemm(x, self.weight)
             return self._return(output)
 
-        # Tier 6: cuBLAS bf16→fp32
+        # Tier 6: SM12x b12x BF16 prefill Tensor Core GEMM -> cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
             if self.cdna_version >= 4:
                 output = torch.ops.vllm.fp32_router_gemm_dispatch(x, self.weight, False)
             else:
-                output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
+                from vllm.model_executor.kernels.linear.b12x_bf16 import (
+                    b12x_bf16_prefill_gemm,
+                )
+
+                output = b12x_bf16_prefill_gemm(x, self.weight, torch.float32)
+                if output is None:
+                    output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
             return self._return(output)
 
         # Tier 7: F.linear (ReplicatedLinear)

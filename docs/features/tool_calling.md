@@ -124,6 +124,11 @@ Structural-tag parsers resolve call obligation, grammar activation, and argument
 
 When a structural tag applies, each tool's declared parameter schema is enforced only when that tool sets `strict: true` or the server uses `--tool-strict-level parameter`. Tools with omitted or false `strict` receive broad argument-syntax constraints at levels `auto` and `function`, including for required and named calls.
 
+With `--tool-call-parser kimi_k3`, strict arguments can inherit a single explicit
+type through unescaped local `$ref` chains rooted in `$defs` or `definitions`.
+Referenced objects retain their object constraint, including recursive
+definitions, in Chat Completions and Responses.
+
 For parsers using schema-derived JSON constraints, required and named calls continue to enforce the declared parameter schemas.
 
 ### Strict Mode
@@ -156,7 +161,7 @@ Most OpenAI-compatible clients and agent frameworks never set `strict` on their 
 vllm serve ... --tool-strict-level function
 ```
 
-When the option is unset, the tool parser's default level applies: `function` for `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
+When the option is unset, the tool parser's default level applies: `function` for `ergo` and `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
 
 The floor never relaxes a constraint the request would already receive: tools the client marked `strict: true` keep their schemas at every level. With `tool_choice="auto"`, the grammar does not force a tool call; a plain text response stays valid. `VLLM_ENFORCE_STRICT_TOOL_CALLING=false` disables structural tags entirely and takes precedence over this option.
 
@@ -530,6 +535,17 @@ Supported models:
 * `Qwen/Qwen3-Coder-30B-A3B-Instruct`
 
 Flags: `--tool-call-parser qwen3_xml`
+
+### Qwen4 Models (`qwen4`)
+
+Supported models:
+
+* `Qwen/Qwen4-35B-A3B`
+* `Qwen/Qwen4-35B-A3B-FP8`
+
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+
+Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 
 ### MiMo-V2.6 Models (`mimo`)
 

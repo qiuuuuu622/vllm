@@ -105,20 +105,7 @@ class DraftLogitsCache:
         fill: float,
         device: torch.device | str,
         sharded: bool = False,
-        vocab_sharded: bool = False,
-        vocab_start: int = 0,
-        valid_vocab_width: int | None = None,
-        org_vocab_size: int | None = None,
     ):
-        assert not (sharded and vocab_sharded), (
-            "DraftLogitsCache cannot be both batch-sharded and vocab-sharded."
-        )
-        self.vocab_sharded = vocab_sharded
-        self.vocab_start = vocab_start
-        self.valid_vocab_width = (
-            vocab_size if valid_vocab_width is None else valid_vocab_width
-        )
-        self.org_vocab_size = vocab_size if org_vocab_size is None else org_vocab_size
         num_rows = max_num_reqs
         # [max_num_reqs] Each request's row in values, -1 if another rank
         # caches it. None for a replicated cache.

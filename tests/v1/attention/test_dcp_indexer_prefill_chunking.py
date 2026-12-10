@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 import torch
 
-import vllm.model_executor.layers.sparse_attn_indexer as sai
+import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
+import vllm.model_executor.layers.sparse_indexer.dcp_exchange as dcp_exchange
+import vllm.model_executor.layers.sparse_indexer.dcp_workspace as dcp_workspace
+import vllm.model_executor.layers.sparse_indexer.prefill as prefill
+import vllm.model_executor.layers.sparse_indexer.prefill_gather as prefill_gather
+import vllm.model_executor.layers.sparse_indexer.runtime as runtime
 import vllm.v1.attention.backends.mla.indexer as mla_indexer
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
@@ -420,29 +425,35 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
         def get_simultaneous(self, *specs):
             return [torch.zeros(shape, dtype=dtype) for shape, dtype in specs]
 
-    monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
-    monkeypatch.setattr(sai, "use_fused_mqa_topk", lambda **kw: False)
-    monkeypatch.setattr(sai, "dcp_shardq_context", lambda *_a: None)
-    monkeypatch.setattr(sai, "current_workspace_manager", lambda: _FakeWs())
+    monkeypatch.setattr(runtime, "use_fused_mqa_topk", lambda **kw: False)
+    monkeypatch.setattr(prefill, "dcp_shardq_context", lambda *_a: None)
+    monkeypatch.setattr(prefill, "current_workspace_manager", lambda: _FakeWs())
     monkeypatch.setattr(
-        sai.ops, "cp_gather_indexer_k_quant_cache", lambda *a, **kw: None
+        prefill.ops, "cp_gather_indexer_k_quant_cache", lambda *a, **kw: None
     )
-    monkeypatch.setattr(sai, "mqa_logits_use_mx_scales", lambda: False)
-    monkeypatch.setattr(sai, "mqa_logits_mx_inputs", lambda _q, qs, w, _dt: (qs, w))
-    monkeypatch.setattr(sai, "fp8_fp4_mqa_logits", _fake_mqa_logits)
-    monkeypatch.setattr(sai, "as_fp32_logits", lambda logits, _re: logits)
-    monkeypatch.setattr(sai, "get_indexer_topk", lambda _b: _FakeTopk())
-    monkeypatch.setattr(sai.current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(sai.current_platform, "is_rocm", lambda: False)
-    monkeypatch.setattr(sai.current_platform, "fp8_dtype", lambda: torch.float8_e4m3fn)
-    monkeypatch.setattr(sai, "_assert_cutedsl_dcp_merge_supported", lambda *a: None)
-    monkeypatch.setattr(sai, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw))
+    for _indexer_module in (prefill, runtime):
+        monkeypatch.setattr(_indexer_module, "mqa_logits_use_mx_scales", lambda: False)
+    monkeypatch.setattr(prefill, "mqa_logits_mx_inputs", lambda _q, qs, w, _dt: (qs, w))
+    monkeypatch.setattr(prefill, "fp8_fp4_mqa_logits", _fake_mqa_logits)
+    monkeypatch.setattr(prefill, "as_fp32_logits", lambda logits, _re: logits)
+    monkeypatch.setattr(prefill, "get_indexer_topk", lambda _b: _FakeTopk())
+    monkeypatch.setattr(prefill.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(prefill.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(
+        prefill.current_platform, "fp8_dtype", lambda: torch.float8_e4m3fn
+    )
+    monkeypatch.setattr(
+        dcp_aggregate, "_assert_cutedsl_dcp_merge_supported", lambda *a: None
+    )
+    for _indexer_module in (dcp_aggregate, dcp_exchange):
+        monkeypatch.setattr(
+            _indexer_module, "dbo_comm_handoff", lambda fn, *a, **kw: fn(*a, **kw)
+        )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     fake_cutedsl = SimpleNamespace(
         dcp_topk_score_bits=lambda _dt: 32,
         dcp_topk_id_bits=lambda n: max(1, min(32, (n - 1).bit_length())),
-        pack_dcp_topk_candidates_compact_cutedsl=lambda _l, _t, p, **_kw: p.zero_(),
         pack_dcp_topk_candidates_cutedsl=lambda *a, **kw: None,
         stable_topk_from_gathered_candidates_cutedsl=lambda g, k, **kw: torch.full(
             (g.shape[1], k), -1, dtype=torch.int32
@@ -459,14 +470,20 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
         seen_ag_dtypes.append(inp.dtype)
         return inp.repeat(8, *([1] * (inp.dim() - 1)))
 
-    monkeypatch.setattr(
-        sai,
-        "get_dcp_group",
-        lambda: SimpleNamespace(
-            all_to_all_single=lambda inp: inp.clone(),
-            all_gather=_fake_ag,
-        ),
-    )
+    for _indexer_module in (
+        dcp_aggregate,
+        dcp_exchange,
+        dcp_workspace,
+        prefill_gather,
+    ):
+        monkeypatch.setattr(
+            _indexer_module,
+            "get_dcp_group",
+            lambda: SimpleNamespace(
+                all_to_all_single=lambda inp: inp.clone(),
+                all_gather=_fake_ag,
+            ),
+        )
 
     meta = DeepseekV32IndexerMetadata(
         seq_lens=seq_t,
@@ -480,7 +497,7 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
         decode=None,
     )
     monkeypatch.setattr(
-        sai,
+        runtime,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={"k": meta},
@@ -490,7 +507,7 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
     )
 
     topk_buf = torch.full((rows, topk), -1, dtype=torch.int32)
-    sai.sparse_attn_indexer(
+    runtime.sparse_attn_indexer(
         hidden_states=torch.zeros((rows, 16)),
         k_cache_prefix="k",
         kv_cache=torch.zeros((1, 64, head_dim + 4), dtype=torch.uint8),

@@ -8,6 +8,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
+from vllm.distributed.aux_output_connector.params import check_object_request_n
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EngineInput,
@@ -33,6 +34,7 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.cache_only import validate_dsv41_cache_only_request
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 logger = init_logger(__name__)
@@ -498,6 +500,8 @@ class InputProcessor:
                     parameter="routed_experts_prompt_start",
                     value=sampling_params.routed_experts_prompt_start,
                 )
+            if self.vllm_config.aux_output_config.object_key_prefix is not None:
+                check_object_request_n(self.vllm_config, sampling_params)
             start = sampling_params.prompt_logprob_start or 0
             if start and start >= prompt_len - 1:
                 raise VLLMValidationError(
@@ -588,6 +592,20 @@ class InputProcessor:
                         is_metadata_only=is_metadata_only,
                     )
                 )
+
+        if (
+            getattr(self.vllm_config, "is_dsv41_cache_only_prefill", False) is True
+            or getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        ):
+            mode_name = (
+                "dsv41_exact_yoco_handoff"
+                if getattr(self.vllm_config, "is_dsv41_exact_yoco_prefill", False)
+                is True
+                else "dsv41_encoder_only_prefill"
+            )
+            validate_dsv41_cache_only_request(
+                sampling_params, pooling_params, bool(mm_features), mode_name=mode_name
+            )
 
         return EngineCoreRequest(
             request_id=request_id,

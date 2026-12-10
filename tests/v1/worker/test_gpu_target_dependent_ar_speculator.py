@@ -872,3 +872,159 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+def test_flashinfer_mla_sparse_draft_decode_metadata_update_dcp():
+    """FlashInferMLASparseMetadataBuilder supports in-place draft decode
+    updates for both DCP=1 and DCP>1 when PCP and HiSparse are disabled."""
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        FlashInferMLASparseMetadata,
+        FlashInferMLASparseMetadataBuilder,
+    )
+
+    builder = object.__new__(FlashInferMLASparseMetadataBuilder)
+    builder.pcp_world_size = 1
+    builder.dcp_world_size = 8
+    builder.supports_draft_decode_metadata_update = True
+
+    metadata = object.__new__(FlashInferMLASparseMetadata)
+    metadata.num_decode_tokens = 4
+    metadata.query_start_loc = torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32)
+    metadata.req_id_per_token = torch.full((4,), -1, dtype=torch.int32)
+
+    if torch.cuda.is_available():
+        metadata.query_start_loc = metadata.query_start_loc.cuda()
+        metadata.req_id_per_token = metadata.req_id_per_token.cuda()
+        builder.update_draft_decode_metadata(metadata)
+        assert metadata.req_id_per_token.cpu().tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("dcp_world_size", [1, 8])
+@pytest.mark.parametrize("dcp_rank", [0, 3])
+@pytest.mark.parametrize("interleave", [1, 16])
+def test_deepseek_v32_indexer_draft_decode_metadata_update_dcp(
+    dcp_world_size: int, dcp_rank: int, interleave: int
+):
+    """DeepseekV32IndexerMetadataBuilder refreshes DCP-localized decode
+    seq_lens and global_seq_lens in place matching get_dcp_local_seq_lens."""
+    if dcp_rank >= dcp_world_size:
+        pytest.skip("rank >= world_size")
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepSeekV32IndexerDecodeMetadata,
+        DeepseekV32IndexerMetadata,
+        DeepseekV32IndexerMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+    builder.dcp_world_size = dcp_world_size
+    builder.dcp_rank = dcp_rank
+    builder.dcp_rank_tensor = torch.tensor(dcp_rank, dtype=torch.int32, device=device)
+    builder.cp_kv_cache_interleave_size = interleave
+    builder.compress_ratio = 1
+    builder.use_pcp = False
+    builder.arange_buffer = torch.arange(8, dtype=torch.int32, device=device)
+    builder.num_sms = 1
+
+    num_tokens = 4
+    seq_lens = torch.tensor([17, 65, 130, 0], dtype=torch.int32, device=device)
+    block_table = torch.arange(num_tokens * 2, dtype=torch.int32, device=device).view(
+        num_tokens, 2
+    )
+    decode_seq_lens = torch.full((num_tokens, 1), -1, dtype=torch.int32, device=device)
+    global_seq_lens = (
+        torch.full((num_tokens,), -1, dtype=torch.int32, device=device)
+        if dcp_world_size > 1
+        else None
+    )
+    decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros_like(block_table),
+        seq_lens=decode_seq_lens,
+        decode_lens=torch.zeros(num_tokens, dtype=torch.int32, device=device),
+        requires_padding=False,
+        schedule_metadata=torch.zeros((2, 2), dtype=torch.int32, device=device),
+        indices=torch.full((num_tokens,), -1, dtype=torch.int32, device=device),
+        global_seq_lens=global_seq_lens,
+        per_req_decode_lens=torch.zeros(num_tokens, dtype=torch.int32, device=device),
+    )
+    metadata = DeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        max_seq_len=256,
+        slot_mapping=torch.zeros(num_tokens, dtype=torch.int64, device=device),
+        num_decodes=num_tokens,
+        num_decode_tokens=num_tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        prefill=None,
+        decode=decode,
+        block_table=block_table,
+    )
+
+    # Skip DeepGEMM schedule recomputation in isolated unit test.
+    import vllm.v1.attention.backends.mla.indexer as idx_mod
+
+    orig_has_dg = idx_mod.has_deep_gemm
+    idx_mod.has_deep_gemm = lambda: False
+    try:
+        builder.update_draft_decode_metadata(metadata)
+    finally:
+        idx_mod.has_deep_gemm = orig_has_dg
+
+    expected_local = (
+        get_dcp_local_seq_lens(seq_lens, dcp_world_size, dcp_rank, interleave)
+        if dcp_world_size > 1
+        else seq_lens
+    )
+    assert torch.equal(decode.seq_lens.view(-1), expected_local)
+    assert torch.equal(decode.block_table, block_table)
+    assert decode.decode_lens.tolist() == [1, 1, 1, 1]
+    assert decode.indices is not None and decode.indices.tolist() == [0, 1, 2, 3]
+    if global_seq_lens is not None:
+        assert torch.equal(global_seq_lens, seq_lens)
+
+
+def test_mtp_speculator_skips_indexer_metadata_when_sharing_topk():
+    """MTPSpeculator skips indexer metadata & block-table refreshes during
+    multi-step decode when share_mtp_topk_indices reuses step-0 top-k."""
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    mla_calls: list[str] = []
+    idx_calls: list[str] = []
+    idx_builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+
+    mla_group = SimpleNamespace(
+        kv_cache_group_id=0,
+        metadata_builders=[object()],
+        get_metadata_builder=lambda: object(),
+        map_to_kernel_block_table=lambda bt: mla_calls.append("map"),
+        update_draft_decode_metadata=lambda md: mla_calls.append("update"),
+    )
+    idx_group = SimpleNamespace(
+        kv_cache_group_id=1,
+        metadata_builders=[idx_builder],
+        get_metadata_builder=lambda: idx_builder,
+        map_to_kernel_block_table=lambda bt: idx_calls.append("map"),
+        update_draft_decode_metadata=lambda md: idx_calls.append("update"),
+    )
+
+    spec = object.__new__(MTPSpeculator)
+    spec.attn_groups = [[mla_group, idx_group]]  # type: ignore[list-item]
+    spec.block_tables = SimpleNamespace(
+        cp_size=1,
+        input_block_tables=[torch.zeros((2, 2)), torch.zeros((2, 2))],
+    )
+
+    spec.share_mtp_topk_indices = True
+    spec._map_kernel_block_tables()
+    spec._update_draft_decode_metadata({}, 2)
+    assert mla_calls == ["map", "update"]
+    assert idx_calls == []
+
+    mla_calls.clear()
+    spec.share_mtp_topk_indices = False
+    spec._map_kernel_block_tables()
+    spec._update_draft_decode_metadata({}, 2)
+    assert mla_calls == ["map", "update"]
+    assert idx_calls == ["map", "update"]

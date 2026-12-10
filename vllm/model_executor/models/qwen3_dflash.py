@@ -462,7 +462,6 @@ class DFlashQwen3Model(nn.Module):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
-        self.dtype = vllm_config.model_config.dtype
         self.vocab_size = self.config.vocab_size
         self.quant_config = get_draft_quant_config(vllm_config)
         if self.quant_config is not None and self.quant_config_mapper is not None:
@@ -544,9 +543,8 @@ class DFlashQwen3Model(nn.Module):
             self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        # A target embedding shared with a draft that runs in its own dtype
-        # (SpeculativeConfig.dtype) returns the target's dtype.
-        embeds = self.embed_tokens(input_ids).to(self.dtype)
+        # A shared target embedding may be wider (Ergo embeds in fp32).
+        embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
@@ -881,6 +879,8 @@ class DFlashQwen3Model(nn.Module):
 class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
     # The speculator this is a draft model of (see SpeculativeDraftModel).
     speculator_config_class = DFlashSpeculatorConfig
+    # Drafts run unpipelined: the draft parallel config has one pipeline stage.
+    supports_pp = False  # type: ignore[assignment]
 
     model_cls = DFlashQwen3Model
     # The activation dtype of a head shared with the target; set by

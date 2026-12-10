@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """b12x modular tensor-parallel fused MoE backend."""
 
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from typing import Any
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -33,8 +32,6 @@ from vllm.utils.b12x import (
     get_b12x_fused_moe,
     reuse_packed_weight_storage,
 )
-
-logger = init_logger(__name__)
 
 _B12X_MOE_MODES: dict[
     tuple[torch.dtype | str | None, torch.dtype | str | None],
@@ -207,6 +204,11 @@ def _normalize_expert_scale(scale: torch.Tensor) -> torch.Tensor:
 # is safe while layers run one at a time on one stream.
 _CSF_SCALE_SCRATCH: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
 
+# Immutable TPMoEScratchPlan cache shared across layers of identical shape and
+# config, avoiding redundant planning across 40+ identical MoE layers during
+# pre-capture preparation.
+_SHARED_PLANS: dict[tuple[Any, ...], Any] = {}
+
 
 def _csf_scale_scratch(
     w1_scale: torch.Tensor, w2_scale: torch.Tensor
@@ -286,6 +288,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         self._source_parameters_released = False
         self._unit_scales: dict[torch.device, torch.Tensor] = {}
         self._plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
+        self._activation: MoEActivation = moe_config.activation
         self._apply_router_weight_on_input = False
 
     def _unit_scale(self, device: torch.device, num_experts: int) -> torch.Tensor:
@@ -501,7 +504,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         return prepared
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        self._apply_router_weight_on_input = layer.apply_router_weight_on_input
+        activation = layer.activation
+        assert isinstance(activation, MoEActivation)
+        self._activation = activation
+        self._apply_router_weight_on_input = bool(layer.apply_router_weight_on_input)
         if self._apply_router_weight_on_input and self._quant_mode != "w4a16":
             raise ValueError(
                 "b12x MoE supports apply_router_weight_on_input only with W4A16"
@@ -731,20 +737,44 @@ class B12xExperts(mk.FusedMoEExpertsModular):
 
         limit, alpha, beta = self._swiglu_params(activation)
         prepared = self._prepared()
+        route_num_experts = (
+            self.moe_config.num_experts
+            if self.moe_config.moe_parallel_config.use_ep
+            else 0
+        )
+        device = prepared.w1_fp4.device
+        shared_key: tuple[Any, ...] | None = None
+        try:
+            hash(prepared.plan)
+        except TypeError:
+            shared_key = None
+        else:
+            shared_key = (
+                id(fused_moe.plan),
+                device,
+                prepared.plan,
+                self._quant_mode,
+                route_num_experts,
+                key,
+                limit,
+                alpha,
+                beta,
+            )
+            cached = _SHARED_PLANS.get(shared_key)
+            if cached is not None:
+                self._plans[key] = cached
+                return cached
+
         plan = fused_moe.plan(
             fused_moe.Caps(
                 max_tokens=key[0],
                 num_topk=key[1],
-                device=prepared.w1_fp4.device,
+                device=device,
                 weight_plan=prepared.plan,
                 core_token_counts=(key[0],),
                 # Under expert parallelism the route map is indexed by global
                 # expert id, so route metadata covers every global expert.
-                route_num_experts=(
-                    self.moe_config.num_experts
-                    if self.moe_config.moe_parallel_config.use_ep
-                    else 0
-                ),
+                route_num_experts=route_num_experts,
                 quant_mode=self._quant_mode,
                 apply_router_weight_on_input=key[3],
                 swiglu_limit=limit,
@@ -754,7 +784,44 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             )
         )
         self._plans[key] = plan
+        if shared_key is not None:
+            _SHARED_PLANS[shared_key] = plan
         return plan
+
+    def cudagraph_pre_capture_key(self) -> Hashable:
+        # Each B12xExperts instance owns its own `_plans` table, so every
+        # layer must be visited before skipped-warmup capture (while
+        # `_SHARED_PLANS` deduplicates the underlying `fused_moe.plan()` call
+        # across identical layers).
+        return (type(self), id(self))
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Mapping[str, Any] | None,
+    ) -> None:
+        del attn_metadata
+        if self._prepared_experts is None or num_tokens <= 0:
+            return
+        topk = int(self.moe_config.experts_per_token)
+        token_counts = {int(num_tokens)}
+        if self.moe_config.moe_parallel_config.use_ep and self.moe_config.dp_size > 1:
+            token_counts.add(int(num_tokens) * int(self.moe_config.dp_size))
+        chunk_limit = int(self.moe_config.max_num_tokens)
+        if chunk_limit > 0:
+            for count in list(token_counts):
+                if count > chunk_limit:
+                    token_counts.add(chunk_limit)
+                    rem = count % chunk_limit
+                    if rem > 0:
+                        token_counts.add(rem)
+        for tokens in sorted(token_counts):
+            self._plan(
+                tokens=tokens,
+                topk=topk,
+                activation=self._activation,
+                apply_router_weight_on_input=self._apply_router_weight_on_input,
+            )
 
     def get_b12x_warmup_unit(
         self,

@@ -55,6 +55,7 @@ class BlockHashToBlockMap:
 
     def __init__(self, blocks: list[KVCacheBlock]):
         self._blocks = blocks
+        self.version: int = 0
         # Block id of one block per key.
         # Also untracked explicitly: Python 3.14+ no longer untracks dicts of
         # atomic values by itself.
@@ -80,6 +81,8 @@ class BlockHashToBlockMap:
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+        else:
+            self.version += 1
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
@@ -88,6 +91,7 @@ class BlockHashToBlockMap:
             if self._cache.get(key) != block_id:
                 return None
             del self._cache[key]
+            self.version += 1
         else:
             if dup_ids.pop(block_id, False) is False:
                 return None
@@ -100,8 +104,10 @@ class BlockHashToBlockMap:
         return len(self._cache)
 
     def clear(self) -> None:
-        self._cache.clear()
-        self._dup_ids.clear()
+        if self._cache:
+            self._cache.clear()
+            self._dup_ids.clear()
+            self.version += 1
 
 
 class BlockPool:
@@ -463,7 +469,6 @@ class BlockPool:
         num_tokens: int,
         kv_cache_group_id: int,
         block_size: int,
-        replace_existing_hashes: bool = False,
     ) -> BlockHashWithGroupId | None:
         """Register a partial prefix-cache entry for an existing block.
 
@@ -491,9 +496,6 @@ class BlockPool:
                 entry hash itself is always the prefix-chain hash at
                 `num_tokens`; `block_size` must be a multiple of the hash
                 block size.
-            replace_existing_hashes: Whether the block contents were replaced
-                and all existing cache entries must be removed before the new
-                entry is registered.
 
         Returns:
             The hash key with group ID if a partial entry can be registered;
@@ -514,11 +516,7 @@ class BlockPool:
                 block_hash_with_group_id, block.block_id
             )
         )
-        if replace_existing_hashes:
-            removed_hashes = self._remove_cached_block_hashes(block)
-            self._emit_block_removed_events(removed_hashes)
-            already_cached = False
-        elif (
+        if (
             not already_cached
             and block.block_hash is not None
             and block.block_hash_num_tokens is not None

@@ -29,6 +29,7 @@ from vllm.utils.math_utils import cdiv
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import CacheConfig
+from .comm import CommConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -45,7 +46,12 @@ from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
-from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
+from .kv_transfer import (
+    KVCacheAccess,
+    KVTransferConfig,
+    dsv41_encoder_only_boundary_layer,
+    hisparse_host_pool_gib,
+)
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
@@ -108,6 +114,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "DeepseekV41ForCausalLM",
         "Dots3NoteForCausalLM",
         "Dots3NoteMTPModel",
+        "ErgoForCausalLM",
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
@@ -133,6 +140,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
         "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
@@ -157,6 +165,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
         # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
                 {
@@ -164,6 +173,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
+                    "GlmMoeDsaForCausalLM",
+                    "DeepseekV32MTPModel",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -476,6 +487,8 @@ class VllmConfig:
     """Mamba configuration."""
     kernel_config: KernelConfig = Field(default_factory=KernelConfig)
     """Kernel configuration."""
+    comm_config: CommConfig = Field(default_factory=CommConfig)
+    """Collective communication configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
@@ -586,6 +599,7 @@ class VllmConfig:
             "load": get_factors(self.load_config),
             "offload": get_factors(self.offload_config),
             "attention": get_factors(self.attention_config),
+            "comm": get_factors(self.comm_config),
             "engram": get_factors(self.engram_config),
             "lora": get_factors(self.lora_config),
             "speculative": get_factors(self.speculative_config),
@@ -593,7 +607,14 @@ class VllmConfig:
             "profiler": get_factors(self.profiler_config),
             "observability": get_factors(self.observability_config),
             "compilation": get_factors(self.compilation_config),
-            "kernel": get_factors(self.kernel_config),
+            "kernel": (
+                self.kernel_config.compile_factors(include_ir_impls=False)
+                if self.kernel_config is not None
+                and self.compilation_config is not None
+                and self.compilation_config.mode == CompilationMode.NONE
+                and not self.compilation_config.compile_mm_encoder
+                else get_factors(self.kernel_config)
+            ),
             "kv_transfer": get_factors(self.kv_transfer_config),
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
@@ -626,6 +647,40 @@ class VllmConfig:
             else None
         )
         return bool(mm_config and mm_config.mm_encoder_only)
+
+    @property
+    def uses_dsv41_encoder_only_handoff(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(kv_config and kv_config.dsv41_encoder_only_prefill)
+
+    @property
+    def is_dsv41_encoder_only_prefill(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(
+            kv_config
+            and kv_config.dsv41_encoder_only_prefill
+            and kv_config.dsv41_handoff_nixl_role() == "kv_producer"
+        )
+
+    @property
+    def uses_dsv41_exact_yoco_handoff(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(kv_config and kv_config.dsv41_exact_yoco_handoff)
+
+    @property
+    def is_dsv41_exact_yoco_prefill(self) -> bool:
+        kv_config = self.kv_transfer_config
+        return bool(
+            kv_config
+            and kv_config.dsv41_exact_yoco_handoff
+            and kv_config.dsv41_handoff_nixl_role() == "kv_producer"
+        )
+
+    @property
+    def is_dsv41_cache_only_prefill(self) -> bool:
+        """Whether this instance runs DeepSeek-V4.1 cache-only prefill
+        (no lm_head / sampling; finishes with FINISHED_LENGTH_CAPPED)."""
+        return self.is_dsv41_encoder_only_prefill or self.is_dsv41_exact_yoco_prefill
 
     @property
     def gpu_iteration_timing(self) -> bool:
@@ -702,6 +757,17 @@ class VllmConfig:
         return 0
 
     @property
+    def num_spec_tokens_for_verification(self) -> int:
+        """Draft positions reserved in the target model's state and CUDA graphs."""
+        speculative_config = self.speculative_config
+        if speculative_config is not None and (
+            speculative_config.prefill_skip_draft_verification
+            or self.runner_speculative_config is None
+        ):
+            return 0
+        return self.num_speculative_tokens
+
+    @property
     def runner_speculative_config(self) -> SpeculativeConfig | None:
         """Speculator to execute locally. KV transfer uses the full config."""
         spec = self.speculative_config
@@ -715,11 +781,14 @@ class VllmConfig:
 
     @property
     def num_scheduled_spec_tokens(self) -> int:
-        """See `SpeculatorConfig.num_scheduled_spec_tokens`."""
+        """Draft tokens the speculator requests and the target can verify."""
         speculative_config = self.speculative_config
         if speculative_config is None:
             return self.num_speculative_tokens
-        return speculative_config.speculator_config.num_scheduled_spec_tokens
+        return min(
+            self.num_spec_tokens_for_verification,
+            speculative_config.speculator_config.num_scheduled_spec_tokens,
+        )
 
     @property
     def num_lookahead_tokens(self) -> int:
@@ -791,12 +860,7 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
-        if (
-            self.speculative_config is not None
-            and self.runner_speculative_config is None
-        ):
-            return 1
-        return 1 + self.num_speculative_tokens
+        return 1 + self.num_spec_tokens_for_verification
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
         """Map each uniform decode query length of a target-shaped runner, whose
@@ -898,7 +962,11 @@ class VllmConfig:
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
         Breakable graphs look up tuned bf16, unquantized qkv/o/gate_up/down tiles
-        at capture; lm_head runs outside compiled forward and does not benefit."""
+        at capture; lm_head runs outside compiled forward and does not benefit.
+        gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
+        bf16. Plain "mxfp4" is excluded: as an online shorthand it also
+        quantizes Linear layers. An online quantization_config that quantizes
+        Linear layers (linear or targets) is excluded; a moe-only one is not."""
         from vllm.model_executor.determinism import batch_invariant_configs as bi
 
         model = self.model_config
@@ -907,9 +975,17 @@ class VllmConfig:
             or model is None
             or model.enforce_eager
             or model.dtype != torch.bfloat16
-            or model.quantization is not None
+            or model.quantization not in (None, "gpt_oss_mxfp4")
             or not current_platform.is_cuda()
         ):
+            return False
+        quant_cfg = getattr(model, "quantization_config", None)
+        if isinstance(quant_cfg, dict):
+            linear, targets = quant_cfg.get("linear"), quant_cfg.get("targets")
+        else:
+            linear = getattr(quant_cfg, "linear", None)
+            targets = getattr(quant_cfg, "targets", None)
+        if linear is not None or targets:
             return False
         family = bi._get_tuned_matmul_arch_family(
             current_platform.get_device_capability()
@@ -1220,6 +1296,7 @@ class VllmConfig:
             draft is not None
             and draft is not self.parallel_config
             and draft.enable_expert_parallel
+            and self.parallel_config.enable_expert_parallel
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
 
@@ -1227,10 +1304,7 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or (
-                not speculative_config.uses_dynamic_speculative_decoding()
-                and speculative_config.draft_confidence_threshold is None
-            )
+            or speculative_config.draft_confidence_threshold is None
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
@@ -1238,16 +1312,16 @@ class VllmConfig:
         ):
             return
 
+        # Batch-size dynamic SD schedules (`num_speculative_tokens_per_batch_size`
+        # and `dynamic_speculative_tokens`) are synchronized across DP ranks in
+        # `dp_utils.sync_cudagraph_and_dp_padding`. Confidence-based early exit
+        # still runs an autoregressive GPU loop that can diverge per rank.
         logger.warning_once(
-            "Dynamic speculative decoding is not supported with data "
-            "parallelism for MoE models because data-parallel ranks can select "
-            "different speculative-token counts, causing DP divergence and "
-            "deadlocks. Disabling dynamic draft depth and confidence-based early "
-            "exit; using static num_speculative_tokens=%d.",
-            speculative_config.num_speculative_tokens,
+            "Confidence-based speculative early exit is not supported with "
+            "data parallelism for MoE models because data-parallel ranks can "
+            "stop drafting at different steps, causing DP divergence and "
+            "deadlocks. Disabling draft_confidence_threshold."
         )
-        speculative_config.num_speculative_tokens_per_batch_size = None
-        speculative_config.dynamic_speculative_tokens = False
         speculative_config.draft_confidence_threshold = None
 
     def _normalize_piecewise_cudagraph_mode(
@@ -1331,25 +1405,42 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
+        # DCP shards only the KV cache: every DCP rank routes the full batch, and
+        # rows are keyed by logical token position and DCP-scaled block hashes.
+        # PCP shards the tokens themselves, which the capturer cannot restore.
+        if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
-                "context parallelism (DCP/PCP > 1)."
+                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "does not gather PCP-sharded token rows."
             )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
-        # imported only in direct mode: it loads the model loaders
-        if envs.VLLM_RELOAD_MODE != "direct":
+        transfer = self.weight_transfer_config
+        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        mode = envs.VLLM_RELOAD_MODE
+        if needs_direct and mode == "layerwise":
+            raise ValueError(
+                "The sharded_rdt weight-transfer backend requires direct reload "
+                "(VLLM_RELOAD_MODE=auto or direct)."
+            )
+        # imported only when needed: it loads the model loaders
+        if mode != "direct" and not needs_direct:
             return
         from vllm.model_executor.model_loader.reload.direct import (
             direct_reload_refusal,
         )
 
-        if reason := direct_reload_refusal(self):
+        reason = direct_reload_refusal(self)
+        if reason is None and mode == "auto" and self.lora_config is not None:
+            reason = "LoRA"  # `auto` reloads LoRA models layerwise
+        if reason and needs_direct:
+            raise ValueError(
+                "The sharded_rdt weight-transfer backend requires direct "
+                f"reload, which does not support {reason}."
+            )
+        if reason:
             raise ValueError(
                 f"Direct reload does not support {reason}. Use "
                 "VLLM_RELOAD_MODE=auto or layerwise."
@@ -1451,6 +1542,32 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.enable_trace_replay:
             return
+
+    def _verify_prefill_hold(self) -> None:
+        # Only the DP engine core feeds the hold; anywhere else it never holds.
+        if not self.scheduler_config.enable_prefill_hold:
+            return
+        if self.parallel_config.data_parallel_size == 1 or (
+            self.model_config is not None and not self.model_config.is_moe
+        ):
+            raise ValueError(
+                "enable_prefill_hold requires data parallelism "
+                "(data_parallel_size > 1) on a MoE model."
+            )
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is not None and (
+            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
+        ):
+            logger.warning(
+                "enable_prefill_hold has no effect on a prefill-only or "
+                "decode-only instance: it holds prefills only while they would "
+                "stall running decodes."
+            )
 
     def _check_supports_watermarking(
         self,
@@ -1572,18 +1689,12 @@ class VllmConfig:
             model_config is not None
             and model_config.architecture
             in (
-                "DeepseekV41ForCausalLM",
                 "HYV4FlashForCausalLM",
                 "HYV4FlashVLForConditionalGeneration",
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
-            and (
-                model_config.architecture != "DeepseekV41ForCausalLM"
-                or self.parallel_config.data_parallel_size > 1
-            )
         ):
-            # Single-rank DeepSeek V4.1 carries the Engram lookback.
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
                 "microbatching. "
@@ -1597,12 +1708,35 @@ class VllmConfig:
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
         if (
+            model_config is not None
+            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and self.parallel_config.use_ubatching
+        ):
+            if (
+                self.engram_config.embedding_across_dp
+                and self.parallel_config.data_parallel_size > 1
+            ):
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram with embedding_across_dp "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0, or "
+                    "disable embedding_across_dp."
+                )
+            if self.engram_config.peer_group_size:
+                raise ValueError(
+                    "DeepseekV41ForCausalLM Engram pool (peer_group_size) "
+                    "does not support DBO or microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size to 0."
+                )
+        if (
             self.engram_config.peer_group_size
             and model_config is not None
             and model_config.architecture
             in (
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
         ):
             if self.parallel_config.use_ubatching:
@@ -1666,6 +1800,7 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+        self._resolve_dsv41_encoder_only_prefill_speculative_config()
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
@@ -1720,6 +1855,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
@@ -1741,8 +1877,11 @@ class VllmConfig:
                     "supported for MLA models."
                 )
         if self.lora_config is not None:
+            self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
-            self.lora_config.verify_with_model_config(self.model_config)
+            self.lora_config.verify_with_compilation_config(self.compilation_config)
+            if self.model_config is not None:
+                self.lora_config.verify_with_model_config(self.model_config)
 
         if (
             self.mamba_config.enable_stochastic_rounding
@@ -1855,20 +1994,6 @@ class VllmConfig:
                 self.scheduler_config.async_scheduling = False
             else:
                 self.scheduler_config.async_scheduling = True
-
-        if (
-            self.kv_transfer_config
-            and self.kv_transfer_config.enable_early_recv
-            and (
-                executor_backend not in ("mp", "uni")
-                or self.parallel_config.nnodes_within_dp != 1
-                or not self.kv_transfer_config.is_kv_consumer
-            )
-        ):
-            raise ValueError(
-                "enable_early_recv requires a KV consumer with the uni executor "
-                "or same-node mp workers."
-            )
 
         if self.parallel_config.disable_nccl_for_dp_synchronization is None:
             if self.scheduler_config.async_scheduling:
@@ -2257,7 +2382,6 @@ class VllmConfig:
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
-        self._validate_vocab_sharded_sampling()
         self._validate_adaptive_verification()
 
         # Re-compute compile ranges after platform-specific config updates
@@ -2397,14 +2521,20 @@ class VllmConfig:
             )
         if (
             self.speculative_config is not None
-            and self.speculative_config.prefill_context_kv_only
+            and (
+                self.speculative_config.prefill_context_kv_only
+                or self.speculative_config.prefill_skip_draft_verification
+            )
             and not (self.kv_transfer_config and self.kv_transfer_config.is_kv_producer)
         ):
             raise ValueError(
-                "prefill_context_kv_only is for a P/D prefill instance: it needs a "
-                "kv_transfer_config that produces KV (kv_producer or kv_both)."
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "is for a P/D prefill instance: it needs a kv_transfer_config "
+                "that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
+        self._verify_dsv41_encoder_only_handoff()
+        self._verify_dsv41_exact_yoco_handoff()
 
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--enable-hybrid-kv-cache-manager): error if runtime
@@ -2504,7 +2634,7 @@ class VllmConfig:
                     value,
                 )
         # Log the custom passes that are enabled
-        self.compilation_config.pass_config.log_enabled_passes()
+        self.compilation_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
 
     def _set_max_num_scheduled_tokens(self):
@@ -2526,14 +2656,20 @@ class VllmConfig:
                     " to accommodate the additional draft token slots, or decrease"
                     " num_speculative_tokens."
                 )
-            if self.scheduler_config.max_num_scheduled_tokens < 8192:
+            max_num_seqs = self.scheduler_config.max_num_seqs
+            decode_len = 1 + self.num_scheduled_spec_tokens
+            if (
+                self.scheduler_config.max_num_scheduled_tokens
+                < max_num_seqs * decode_len
+            ):
                 logger.warning_once(
-                    "max_num_scheduled_tokens is set to"
-                    f" {self.scheduler_config.max_num_scheduled_tokens} based on"
-                    " the speculative decoding settings. This may lead to suboptimal"
-                    " performance. Consider increasing max_num_batched_tokens to"
-                    " accommodate the additional draft token slots, or decrease"
-                    " num_speculative_tokens.",
+                    "max_num_scheduled_tokens=%d holds fewer than max_num_seqs=%d "
+                    "decodes of %d tokens, so full decode batches are split. "
+                    "Increase max_num_batched_tokens or decrease "
+                    "num_speculative_tokens.",
+                    self.scheduler_config.max_num_scheduled_tokens,
+                    max_num_seqs,
+                    decode_len,
                 )
 
             # num_lookahead_tokens is at least every method's per-request draft
@@ -3249,6 +3385,220 @@ class VllmConfig:
             )
         mm_config.mm_encoder_only = True
 
+    def _resolve_dsv41_encoder_only_prefill_speculative_config(self) -> None:
+        """Drop `prefill_context_kv_only` DSpark config on an encoder-only P
+        so zero draft weights are loaded or validated on P."""
+        if not self.is_dsv41_encoder_only_prefill:
+            return
+        spec_config = self.speculative_config
+        if spec_config is None:
+            return
+        use_dspark = getattr(spec_config, "use_dspark", None)
+        if (
+            callable(use_dspark)
+            and use_dspark()
+            and getattr(spec_config, "prefill_context_kv_only", False)
+        ):
+            logger.warning_once(
+                "dsv41_encoder_only_prefill producer skips L20..39 and does "
+                "not populate DSpark context KV; ignoring "
+                "prefill_context_kv_only DSpark --speculative-config so zero "
+                "draft weights are loaded on P."
+            )
+            self.speculative_config = None
+
+    def _verify_dsv41_handoff_common(self, mode_name: str) -> tuple[str, int, int]:
+        """Validate connector, architecture, and base topology shared by
+        DeepSeek-V4.1 cache-only P/D handoff modes.
+
+        Returns `(nixl_role, target_window, boundary_layer)`.
+        """
+        kv_config = self.kv_transfer_config
+        model_config = self.model_config
+        assert kv_config is not None
+
+        nixl_connectors = ("NixlConnector", "NixlPullConnector")
+        supported_aux_connectors = (
+            "MooncakeStoreConnector",
+            "SimpleCPUOffloadConnector",
+        )
+        if kv_config.kv_connector in nixl_connectors:
+            nixl_role = kv_config.kv_role
+        elif kv_config.kv_connector == "MultiConnector":
+            children = kv_config.kv_connector_extra_config.get("connectors", [])
+            nixl_children = [
+                child
+                for child in children
+                if child.get("kv_connector") in nixl_connectors
+            ]
+            other_connectors = [
+                child.get("kv_connector")
+                for child in children
+                if child.get("kv_connector") not in nixl_connectors
+            ]
+            if len(nixl_children) != 1 or any(
+                name not in supported_aux_connectors for name in other_connectors
+            ):
+                raise ValueError(
+                    f"{mode_name} MultiConnector currently supports "
+                    "one NixlConnector paired with MooncakeStoreConnector or "
+                    "SimpleCPUOffloadConnector only."
+                )
+            if any(
+                child.get("kv_connector") == "SimpleCPUOffloadConnector"
+                and child.get("kv_role") != "kv_both"
+                for child in children
+            ):
+                raise ValueError(
+                    f"{mode_name} requires SimpleCPUOffloadConnector "
+                    "to use kv_role='kv_both'."
+                )
+            nixl_role = nixl_children[0].get("kv_role")
+        else:
+            raise ValueError(
+                f"{mode_name} currently supports NixlConnector "
+                "or MultiConnector[NixlConnector + "
+                "MooncakeStoreConnector|SimpleCPUOffloadConnector] only."
+            )
+
+        if nixl_role not in ("kv_producer", "kv_consumer"):
+            raise ValueError(
+                f"{mode_name} requires a dedicated kv_producer or "
+                "kv_consumer NixlConnector role."
+            )
+        if model_config is None or model_config.architecture not in (
+            "DeepseekV41ForCausalLM",
+            "DeepseekV41LLMForCausalLM",
+        ):
+            raise ValueError(
+                f"{mode_name} currently supports DeepseekV41ForCausalLM only."
+            )
+        if self.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError(f"{mode_name} requires PP=1.")
+        if getattr(self.parallel_config, "decode_context_parallel_size", 1) != 1:
+            raise ValueError(
+                f"{mode_name} does not support decode context parallelism."
+            )
+        pcp_size = self.parallel_config.prefill_context_parallel_size
+        if pcp_size != 1:
+            if nixl_role != "kv_producer":
+                raise ValueError(
+                    f"{mode_name} does not support prefill context parallelism "
+                    "on kv_consumer."
+                )
+            if self.parallel_config.use_ubatching:
+                raise ValueError(
+                    f"{mode_name} does not support prefill context parallelism "
+                    "with DBO or microbatching."
+                )
+        if not self.cache_config.swa_bounded_replay:
+            raise ValueError(f"{mode_name} requires SWA bounded replay.")
+        target_window = getattr(model_config.hf_text_config, "sliding_window", None)
+        if target_window != 128:
+            raise ValueError(
+                f"{mode_name} currently requires the validated 128-token target window."
+            )
+        boundary_layer = dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
+        return nixl_role, target_window, boundary_layer
+
+    def _verify_dsv41_encoder_only_handoff(self) -> None:
+        """Fail closed outside the validated DeepSeek-V4.1 encoder-only boundary."""
+        if not getattr(self, "uses_dsv41_encoder_only_handoff", False):
+            return
+        if getattr(self, "uses_dsv41_exact_yoco_handoff", False):
+            raise ValueError(
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "mutually exclusive; enable at most one."
+            )
+
+        nixl_role, target_window, boundary_layer = (
+            VllmConfig._verify_dsv41_handoff_common(self, "dsv41_encoder_only_prefill")
+        )
+        spec_config = self.speculative_config
+        if spec_config is not None:
+            use_dspark = getattr(spec_config, "use_dspark", None)
+            if nixl_role == "kv_producer":
+                if (
+                    callable(use_dspark)
+                    and use_dspark()
+                    and getattr(spec_config, "prefill_context_kv_only", False)
+                ):
+                    logger.warning_once(
+                        "dsv41_encoder_only_prefill producer skips L20..39 and "
+                        "does not populate DSpark context KV; ignoring "
+                        "prefill_context_kv_only DSpark --speculative-config "
+                        "so zero draft weights are loaded on P."
+                    )
+                    self.speculative_config = None
+                    return
+                raise ValueError(
+                    "The dsv41_encoder_only_prefill producer does not run a "
+                    "speculative drafter; omit --speculative-config on P."
+                )
+            draft_config = getattr(spec_config, "draft_model_config", None)
+            draft_hf_config = getattr(draft_config, "hf_config", None)
+            draft_window = getattr(draft_hf_config, "sliding_window", None)
+            draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
+            if (
+                not (callable(use_dspark) and use_dspark())
+                or draft_window is None
+                or draft_window > target_window
+                or any(t != "sliding_attention" for t in draft_layer_types)
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill consumer speculative decoding "
+                    "supports DSpark with sliding_window <= 128 only."
+                )
+            draft_target_layers = getattr(
+                draft_hf_config, "dspark_target_layer_ids", None
+            )
+            if draft_target_layers is not None and any(
+                int(layer_id) < boundary_layer for layer_id in draft_target_layers
+            ):
+                raise ValueError(
+                    "dsv41_encoder_only_prefill consumer DSpark target layers "
+                    f"must all be >= boundary layer {boundary_layer}; got "
+                    f"{list(draft_target_layers)}."
+                )
+
+    def _verify_dsv41_exact_yoco_handoff(self) -> None:
+        """Fail closed outside the validated DeepSeek-V4.1 exact YOCO boundary."""
+        if not getattr(self, "uses_dsv41_exact_yoco_handoff", False):
+            return
+        if getattr(self, "uses_dsv41_encoder_only_handoff", False):
+            raise ValueError(
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "mutually exclusive; enable at most one."
+            )
+
+        nixl_role, target_window, _ = VllmConfig._verify_dsv41_handoff_common(
+            self, "dsv41_exact_yoco_handoff"
+        )
+        spec_config = self.speculative_config
+        if spec_config is not None:
+            draft_config = getattr(spec_config, "draft_model_config", None)
+            draft_hf_config = getattr(draft_config, "hf_config", None)
+            draft_window = getattr(draft_hf_config, "sliding_window", None)
+            draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
+            use_dspark = getattr(spec_config, "use_dspark", None)
+            if (
+                not (callable(use_dspark) and use_dspark())
+                or draft_window is None
+                or draft_window > target_window
+                or any(t != "sliding_attention" for t in draft_layer_types)
+            ):
+                raise ValueError(
+                    "dsv41_exact_yoco_handoff speculative decoding supports "
+                    "DSpark with sliding_window <= 128 only."
+                )
+            if nixl_role == "kv_producer" and not getattr(
+                spec_config, "prefill_context_kv_only", False
+            ):
+                raise ValueError(
+                    "The dsv41_exact_yoco_handoff producer requires "
+                    "prefill_context_kv_only=True when speculative_config is set."
+                )
+
     def _resolve_mm_processor_device(self) -> None:
         """Settle `--mm-processor-device=auto` now that the EC role is known.
 
@@ -3430,9 +3780,6 @@ class VllmConfig:
 
         if self.parallel_config.enable_batch_sharded_sampling:
             unsupported.append("batch-sharded sampling")
-
-        if self.parallel_config.enable_vocab_sharded_sampling:
-            unsupported.append("vocab-sharded sampling")
 
         if self.parallel_config.use_ubatching:
             unsupported.append("microbatching")
@@ -3642,37 +3989,6 @@ class VllmConfig:
                 f"{'; '.join(blockers)}."
             )
 
-    def _validate_vocab_sharded_sampling(self) -> None:
-        """Validate `enable_vocab_sharded_sampling` against the rest of the config."""
-        if not self.parallel_config.enable_vocab_sharded_sampling:
-            self.parallel_config.enable_vocab_sharded_sampling = False
-            return
-
-        blockers: list[str] = []
-        tp_size = self.parallel_config.tensor_parallel_size
-        if tp_size <= 1:
-            blockers.append("tensor_parallel_size is 1, so there is nothing to shard")
-        if self.parallel_config.enable_batch_sharded_sampling:
-            blockers.append("mutually exclusive with enable_batch_sharded_sampling")
-        if self.lora_config is not None:
-            target_modules = self.lora_config.target_modules
-            targets_lm_head = target_modules is None or any(
-                target == "lm_head" or target.endswith(".lm_head")
-                for target in target_modules
-            )
-            if targets_lm_head:
-                blockers.append(
-                    "does not support LoRA targeting lm_head (requires TP gather)"
-                )
-
-        if blockers:
-            raise ValueError(
-                "Vocab-sharded sampling was explicitly enabled via "
-                "the --enable-vocab-sharded-sampling flag, but is not supported "
-                "in this configuration for the following reason(s): "
-                f"{'; '.join(blockers)}."
-            )
-
     def _raise_dbo_thresholds_for_spec_decode(self) -> None:
         """The speculative counterpart of ParallelConfig's DBO threshold check.
 
@@ -3707,18 +4023,14 @@ class VllmConfig:
         model_config = self.model_config
         parallel_config = self.parallel_config
 
-        schedule = parallel_config.dbo_schedule
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
             unsupported.append("dual batch overlap with pipeline parallelism")
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
-        if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
-            or model_config.is_encoder_decoder
-        ):
-            unsupported.append("dual batch overlap with multimodal models")
+        if model_config is not None and model_config.is_encoder_decoder:
+            unsupported.append("dual batch overlap with encoder-decoder models")
         if (
             model_config is not None
             and model_config.is_hybrid
@@ -3796,6 +4108,58 @@ class VllmConfig:
                     f"{', '.join(unsupported)}"
                 )
 
+    def will_auto_resolve_cp_interleave_size(self) -> bool:
+        """Whether `adjust_dcp_kv_cache_interleave_size` will auto-resolve
+        `cp_kv_cache_interleave_size` to the local DCP-sharded block size."""
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        parallel_config = getattr(self, "parallel_config", None)
+        if (
+            kv_transfer_config is None
+            or not kv_transfer_config.is_kv_transfer_instance
+            or parallel_config is None
+            or parallel_config.decode_context_parallel_size <= 1
+            or not getattr(
+                parallel_config, "_allow_auto_resolve_cp_interleave_size", True
+            )
+        ):
+            return False
+        if kv_transfer_config.has_connector("MoRIIOConnector"):
+            # MoRIIO copies each group of interleaved tokens separately. ROCm's
+            # MLA backend needs interleave 1 for speculative decoding with DCP.
+            return (
+                getattr(self, "speculative_config", None) is None
+                and getattr(parallel_config, "dcp_kv_cache_interleave_size", 1) <= 1
+            )
+        return kv_transfer_config.has_connector("NixlPullConnector")
+
+    def estimated_cp_kv_cache_interleave_size(self) -> int:
+        """Pre-resolution estimate of `cp_kv_cache_interleave_size`.
+
+        The final value is resolved post-load in
+        `adjust_dcp_kv_cache_interleave_size` once every worker's KV cache
+        groups exist. Load-time consumers that size workspaces or select
+        interleave-sensitive paths before KV cache initialization use this
+        estimate so they account for NIXL/MoRIIO P/D + DCP auto-resolution.
+        """
+        parallel_config = self.parallel_config
+        interleave = parallel_config.cp_kv_cache_interleave_size
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.is_kv_transfer_instance
+            and parallel_config.decode_context_parallel_size > 1
+        ):
+            interleave = max(
+                interleave,
+                getattr(parallel_config, "dcp_kv_cache_interleave_size", 1),
+            )
+        if VllmConfig.will_auto_resolve_cp_interleave_size(self):
+            cache_config = getattr(self, "cache_config", None)
+            block_size = getattr(cache_config, "block_size", None)
+            if block_size is not None:
+                interleave = max(interleave, block_size)
+        return interleave
+
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -3827,22 +4191,7 @@ class VllmConfig:
                 "deprecated when PCP is fully supported."
             )
 
-        if self.kv_transfer_config.has_connector("MoRIIOConnector"):
-            # MoRIIO copies each group of interleaved tokens separately. ROCm's
-            # MLA backend needs interleave 1 for speculative decoding with DCP.
-            if (
-                self.speculative_config is not None
-                or self.parallel_config.dcp_kv_cache_interleave_size > 1
-            ):
-                return
-            # Recurrent-state groups are not split by DCP and can have block
-            # sizes that do not divide the attention block size.
-            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
-            if not kv_cache_groups:
-                return
-        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
-            return
-        if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
+        if not VllmConfig.will_auto_resolve_cp_interleave_size(self):
             return
 
         # The local (unscaled) block of the caches DCP shards by token position;

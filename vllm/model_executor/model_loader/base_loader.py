@@ -12,6 +12,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.device_allocator import release_mem_allocator_cached_memory
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
 from vllm.model_executor.model_loader.reload.direct import (
@@ -36,6 +37,9 @@ class BaseModelLoader(ABC):
 
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
+        # The config `load_into` loads for; while a draft loads, the current
+        # config is still the target's.
+        self._vllm_config: VllmConfig | None = None
 
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         """Get weights memory from external process;
@@ -131,36 +135,51 @@ class BaseModelLoader(ABC):
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         """Load a model with the given configurations."""
-        device_config = vllm_config.device_config
-        load_config = vllm_config.load_config
-        load_device = (
-            device_config.device if load_config.device is None else load_config.device
-        )
-        target_device = torch.device(load_device)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                time_before_load = time.perf_counter()
-                model = self.create_model(
-                    vllm_config=vllm_config,
-                    model_config=model_config,
-                    prefix=prefix,
-                )
-                time_after_load = time.perf_counter()
-                logger.info_once(
-                    "Initializing model took %.6f seconds",
-                    time_after_load - time_before_load,
-                )
+        model = self.initialize(vllm_config, model_config, prefix)
+        return self.load_into(model, vllm_config, model_config)
 
+    def initialize(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        """Build the model on the load device, before any weights load."""
+        with (
+            set_default_torch_dtype(model_config.dtype),
+            _load_device(vllm_config),
+        ):
+            time_before_load = time.perf_counter()
+            model = self.create_model(
+                vllm_config=vllm_config,
+                model_config=model_config,
+                prefix=prefix,
+            )
+            logger.info_once(
+                "Initializing model took %.6f seconds",
+                time.perf_counter() - time_before_load,
+            )
+        return model
+
+    def load_into(
+        self, model: nn.Module, vllm_config: VllmConfig, model_config: ModelConfig
+    ) -> nn.Module:
+        """Load this loader's weights into a model from `initialize` and
+        process them into kernel format."""
+        target_device = _load_device(vllm_config)
+        self._vllm_config = vllm_config
+        with set_default_torch_dtype(model_config.dtype):
             try:
-                logger.debug("Loading weights on %s ...", load_device)
+                logger.debug("Loading weights on %s ...", target_device)
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
                 self.load_weights(model, model_config)
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
+                # Rotate any active CuMemAllocator weights pool so loaded
+                # weights reside in a retired pool whose segments can be
+                # unmapped layer-by-layer if post-processing pads/replaces them.
                 gc.collect()
                 torch.accelerator.empty_cache()
+                release_mem_allocator_cached_memory(rotate_active=True)
 
                 # Log peak GPU memory after loading weights. This is needed
                 # to have test coverage on peak memory for online quantization.
@@ -186,10 +205,18 @@ class BaseModelLoader(ABC):
 
             gc.collect()
             torch.accelerator.empty_cache()
+            release_mem_allocator_cached_memory(rotate_active=True)
 
         model = model.eval()
         bind_model_loader(model, self)
         return model
+
+
+def _load_device(vllm_config: VllmConfig) -> torch.device:
+    load_device = vllm_config.load_config.device
+    if load_device is None:
+        load_device = vllm_config.device_config.device
+    return torch.device(load_device)
 
 
 _MODEL_LOADERS: WeakKeyDictionary[nn.Module, BaseModelLoader] = WeakKeyDictionary()

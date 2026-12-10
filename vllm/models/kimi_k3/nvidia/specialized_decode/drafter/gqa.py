@@ -139,6 +139,7 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     of `Qwen3DSparkForCausalLM` (`model.register`). Same weights and names."""
 
     model_cls = SpecializedQwen3DSparkModel
+    supports_narrow_draft_block = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -158,6 +159,8 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         from .markov import sample_sequential as fused
 
         return fused(speculator, self, num_reqs, head_hidden)
+
+    sample_sequential.supports_narrow_draft_block = True  # type: ignore[attr-defined]
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

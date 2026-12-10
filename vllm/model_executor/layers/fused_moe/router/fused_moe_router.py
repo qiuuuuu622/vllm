@@ -66,6 +66,7 @@ class FusedMoERouter(PluggableLayer, ABC):
         topk_indices_dtype: torch.dtype | None = None,
         *,
         input_ids: torch.Tensor | None = None,
+        skip_eplb: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError
 
@@ -76,6 +77,7 @@ class FusedMoERouter(PluggableLayer, ABC):
         topk_indices_dtype: torch.dtype | None = None,
         *,
         input_ids: torch.Tensor | None = None,
+        skip_eplb: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Route the input hidden states to the top-k experts based on the
         router logits.
@@ -95,6 +97,7 @@ class FusedMoERouter(PluggableLayer, ABC):
             router_logits,
             topk_indices_dtype=topk_indices_dtype,
             input_ids=input_ids,
+            skip_eplb=skip_eplb,
         )
         # MoE kernels read routing tensors as dense buffers and ignore strides
         if not (topk_weights.is_contiguous() and topk_ids.is_contiguous()):

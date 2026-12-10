@@ -18,6 +18,11 @@ from dataclasses import dataclass, fields
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
+
 __all__ = [
     "JitWarmupRegistry",
     "VllmJitKernel",
@@ -26,6 +31,7 @@ __all__ = [
     "get_ast_full_name",
     "get_function_source_node",
     "kernel_launcher",
+    "schedule_warmup_items_for_rank",
     "zip_inputs",
 ]
 
@@ -71,11 +77,6 @@ class WarmupChoices:
 
     def __init__(self, *values: Any) -> None:
         object.__setattr__(self, "values", values)
-
-
-def _when(condition: bool) -> None:
-    """Filter symbolic cases in an AST-traced warmup-cases method."""
-    raise RuntimeError("_when() is only valid in an AST-traced warmup method")
 
 
 WarmupValues = Any
@@ -801,7 +802,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
 
         domains: list[tuple[str, tuple[Any, ...]]] = []
         local_exprs: list[tuple[str, ast.AST]] = []
-        predicates: list[ast.AST] = []
         return_expr: ast.AST | None = None
         for statement in function_def.body:
             if (
@@ -824,17 +824,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
                 else:
                     local_exprs.append((name, value_expr))
                 continue
-            if (
-                isinstance(statement, ast.Expr)
-                and isinstance(statement.value, ast.Call)
-                and (get_ast_full_name(statement.value.func) or "").endswith("_when")
-            ):
-                if len(statement.value.args) != 1 or statement.value.keywords:
-                    raise _dispatch_expr_error(
-                        statement, "_when requires exactly one positional expression"
-                    )
-                predicates.append(statement.value.args[0])
-                continue
             if isinstance(statement, ast.Return):
                 if return_expr is not None or statement.value is None:
                     raise _dispatch_expr_error(
@@ -844,7 +833,7 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
                 continue
             raise _dispatch_expr_error(
                 statement,
-                "AST-traced warmup cases support assignments, _when, and return",
+                "AST-traced warmup cases support assignments and return",
             )
 
         if return_expr is None or not isinstance(return_expr, ast.Call):
@@ -881,8 +870,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
 
         for _, expr in dynamic_local_exprs:
             _validate_dispatch_expr(expr)
-        for predicate in predicates:
-            _validate_dispatch_expr(predicate)
         _validate_dispatch_expr(return_expr)
 
         case_body: list[ast.stmt] = [
@@ -892,22 +879,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
             )
             for name, expr in dynamic_local_exprs
         ]
-        if predicates:
-            predicate = (
-                predicates[0]
-                if len(predicates) == 1
-                else ast.BoolOp(
-                    op=ast.And(),
-                    values=[cast(ast.expr, value) for value in predicates],
-                )
-            )
-            case_body.append(
-                ast.If(
-                    test=ast.UnaryOp(op=ast.Not(), operand=cast(ast.expr, predicate)),
-                    body=[ast.Return(value=ast.Constant(value=None))],
-                    orelse=[],
-                )
-            )
         case_body.append(ast.Return(value=cast(ast.expr, return_expr)))
         # FunctionDef fields vary across the supported Python versions, so no
         # single constructor overload matches every mypy target.
@@ -1146,4 +1117,46 @@ class JitWarmupRegistry:
                     lambda: compile_kernels(parallel_items),
                     sum(len(keys) for _, keys in parallel_items),
                 )
-            compile_kernels(serial_items)
+            if serial_items:
+                batch_items: list[tuple[VllmJitKernel[Any], dict[Any, None]]] = []
+                flat_units: list[tuple[VllmJitKernel[Any], Any]] = []
+                remaining_by_kernel: dict[VllmJitKernel[Any], int] = {}
+                key_counts_by_kernel: dict[VllmJitKernel[Any], int] = {}
+                for kernel, compile_keys in serial_items:
+                    if type(kernel).compile_many is VllmJitKernel.compile_many:
+                        keys_list = list(compile_keys)
+                        remaining_by_kernel[kernel] = len(keys_list)
+                        key_counts_by_kernel[kernel] = len(keys_list)
+                        flat_units.extend((kernel, key) for key in keys_list)
+                    else:
+                        batch_items.append((kernel, compile_keys))
+
+                for kernel, compile_key in schedule_warmup_items_for_rank(
+                    flat_units,
+                    weight_fn=lambda unit: estimate_shape_compile_weight(unit[1]),
+                ):
+                    progress.set_postfix_str(
+                        f"{kernel.__class__.__name__} "
+                        f"({key_counts_by_kernel[kernel]} keys)",
+                        refresh=False,
+                    )
+                    kernel.compile(compile_key)
+                    remaining_by_kernel[kernel] -= 1
+                    if remaining_by_kernel[kernel] == 0:
+                        progress.update()
+
+                for kernel, compile_keys in schedule_warmup_items_for_rank(
+                    batch_items,
+                    weight_fn=lambda item: float(len(item[1])),
+                ):
+                    progress.set_postfix_str(
+                        f"{kernel.__class__.__name__} ({len(compile_keys)} keys)",
+                        refresh=False,
+                    )
+                    kernel.compile_many(
+                        schedule_warmup_items_for_rank(
+                            list(compile_keys),
+                            weight_fn=estimate_shape_compile_weight,
+                        )
+                    )
+                    progress.update()

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Warm b12x JIT kernels used by a loaded model."""
 
+import time
 from collections import Counter
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
@@ -9,6 +10,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.scheduler import (
+    estimate_shape_compile_weight,
+    schedule_warmup_items_for_rank,
+)
 from vllm.platforms import current_platform
 from vllm.utils.b12x import B12xWarmupUnit, b12x_warmup_token_counts
 
@@ -39,8 +44,12 @@ def _compile_warmup_units(
     units: Iterable[B12xWarmupUnit],
 ) -> Counter[str]:
     warmed: Counter[str] = Counter()
+    ordered_units = schedule_warmup_items_for_rank(
+        list(units),
+        weight_fn=lambda unit: estimate_shape_compile_weight(unit.key),
+    )
     with torch.inference_mode():
-        for unit in units:
+        for unit in ordered_units:
             unit.compile()
             warmed[unit.name] += 1
         if warmed:
@@ -62,10 +71,18 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
     if output_dtype not in (torch.bfloat16, torch.float16):
         output_dtype = torch.bfloat16
     compile_sizes = worker.vllm_config.compilation_config.compile_sizes or []
+    model_state = getattr(getattr(worker, "model_runner", None), "model_state", None)
+    inner_sizes = (
+        model_state.inner_cudagraph_capture_sizes()
+        if model_state is not None
+        and hasattr(model_state, "inner_cudagraph_capture_sizes")
+        else ()
+    )
     max_num_batched_tokens = worker.scheduler_config.max_num_batched_tokens
     serving_sizes = [
         max_num_batched_tokens,
         *cudagraph_capture_sizes,
+        *inner_sizes,
         *(size for size in compile_sizes if isinstance(size, int)),
     ]
     max_tokens = max_num_batched_tokens
@@ -76,14 +93,19 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
         max_tokens=max_tokens,
         cudagraph_capture_sizes=serving_sizes,
     )
-    units = _collect_warmup_units(
-        worker.get_model(),
-        token_counts,
-        output_dtype,
-    )
-    for name, count in _compile_warmup_units(units).items():
+    units: dict[object, B12xWarmupUnit] = {}
+    # The drafter is outside the target's module tree.
+    for model in (worker.get_model(), worker.get_draft_model()):
+        if model is not None:
+            for unit in _collect_warmup_units(model, token_counts, output_dtype):
+                units.setdefault(unit.key, unit)
+    start = time.perf_counter()
+    warmed = _compile_warmup_units(units.values())
+    for name, count in warmed.items():
         logger.info_once(
-            "Warmed up %d b12x %s kernel signature(s).",
+            "Warmed up %d b12x %s kernel signature(s) at %d token counts in %.2f s.",
             count,
             name,
+            len(token_counts),
+            time.perf_counter() - start,
         )

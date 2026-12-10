@@ -4,6 +4,7 @@
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.cache import CacheConfig
+from vllm.config.comm import CommConfig
 from vllm.config.compilation import (
     CompilationConfig,
     CompilationMode,
@@ -77,6 +78,8 @@ __all__ = [
     "HiSparseConfig",
     # From vllm.config.cache
     "CacheConfig",
+    # From vllm.config.comm
+    "CommConfig",
     # From vllm.config.compilation
     "CompilationConfig",
     "CompilationMode",

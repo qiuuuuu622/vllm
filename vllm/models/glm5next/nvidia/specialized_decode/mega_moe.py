@@ -190,7 +190,7 @@ class _MegaKernel:
         blocks1, nk2, tiles2 = self.blocks1, self.nk2, self.tiles2
         first = half * blocks1
 
-        sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem, 1024)
+        sm = alloc(cutlass.memory.SmemAllocator(), Uint8, self.smem, 1024)
         bars = view(sm.iterator, self.off_bar, Uint64, self.bars)
         full = bars.iterator
         empty = full + STAGES

@@ -750,12 +750,16 @@ def _mock_config_for_cudagraph_sizes(
             num_speculative_tokens_per_batch_size=schedule,
             uses_dynamic_speculative_decoding=lambda: schedule is not None,
             enable_adaptive_verification=False,
+            prefill_skip_draft_verification=False,
         )
         if num_speculative_tokens
         else None
     )
-    config.num_speculative_tokens = VllmConfig.num_speculative_tokens.fget(config)
-    config.uniform_decode_query_len = VllmConfig.uniform_decode_query_len.fget(config)
+    config.num_speculative_tokens = VllmConfig.num_speculative_tokens.fget(config)  # type: ignore[attr-defined]
+    config.num_spec_tokens_for_verification = (
+        VllmConfig.num_spec_tokens_for_verification.fget(config)  # type: ignore[attr-defined]
+    )
+    config.uniform_decode_query_len = VllmConfig.uniform_decode_query_len.fget(config)  # type: ignore[attr-defined]
     config.get_decode_cudagraph_query_lens = lambda decode_query_len: (
         VllmConfig.get_decode_cudagraph_query_lens(config, decode_query_len)
     )
@@ -1734,3 +1738,32 @@ def test_combo_kernel_defaults_without_inductor_deterministic_setting():
 
     assert config.inductor_compile_config["combo_kernels"] is True
     assert config.inductor_compile_config["benchmark_combo_kernel"] is True
+
+
+@pytest.mark.parametrize(
+    ("mode", "backend", "should_log"),
+    [
+        (CompilationMode.NONE, "inductor", False),
+        (CompilationMode.STOCK_TORCH_COMPILE, "inductor", False),
+        (CompilationMode.DYNAMO_TRACE_ONCE, "inductor", False),
+        (CompilationMode.VLLM_COMPILE, "eager", False),
+        (CompilationMode.VLLM_COMPILE, "inductor", True),
+    ],
+)
+def test_log_enabled_passes_gated_by_compilation_mode(mode, backend, should_log):
+    config = CompilationConfig(
+        mode=mode,
+        backend=backend,
+        pass_config=PassConfig(fuse_norm_quant=True, fuse_act_quant=True),
+    )
+    with patch("vllm.config.compilation.logger.info_once") as mock_info:
+        config.log_enabled_passes()
+
+    if should_log:
+        mock_info.assert_called_once()
+        args = mock_info.call_args.args
+        assert "Enabled custom fusions" in args[0]
+        assert "norm_quant" in args[1]
+        assert "act_quant" in args[1]
+    else:
+        mock_info.assert_not_called()

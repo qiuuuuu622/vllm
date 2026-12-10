@@ -7,6 +7,9 @@ import torch
 import torch.nn as nn
 
 from vllm.model_executor.kernels.linear.decode_gemv import decode_gemv_of
+from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+    apply_b12x_mxfp8_inv_rope,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -60,8 +63,27 @@ def _wo_a_decode_gemv_impl(
         )
         return x.flatten(1)
 
+    def fused_fallback(layer: nn.Module) -> torch.Tensor | None:
+        packed = getattr(layer, "b12x_mxfp8_packed_weight", None)
+        if packed is None or getattr(layer, "bias", None) is not None:
+            return None
+        return apply_b12x_mxfp8_inv_rope(
+            packed,
+            o,
+            positions,
+            cos_sin_cache,
+            heads_per_group=o.shape[1],
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+        )
+
     return decode_gemv_of(index).inverse_rope(
-        o, positions, cos_sin_cache, rope_dim, rotate
+        o,
+        positions,
+        cos_sin_cache,
+        rope_dim,
+        rotate,
+        fused_fallback=fused_fallback,
     )
 
 
@@ -116,8 +138,9 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
-    if getattr(wo_a, "b12x_mxfp8_packed_weight", None) is not None:
-        # SM12x: the BF16 inverse-RoPE group through the native MXFP8 GEMM.
+    packed_b12x = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    if packed_b12x is not None:
+        # SM12x: the BF16 inverse-RoPE group(s) through the native MXFP8 GEMM.
         assert not isinstance(o, QuantizedActivation)
         gemv = getattr(wo_a, "decode_gemv", None)
         if n_groups == 1 and gemv is not None:
@@ -132,6 +155,18 @@ def deep_gemm_fp8_o_proj(
                     o_lora_rank,
                 )
             )
+        if getattr(wo_a, "bias", None) is None:
+            z = apply_b12x_mxfp8_inv_rope(
+                packed_b12x,
+                o,
+                positions,
+                cos_sin_cache,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
+            if z is not None:
+                return wo_b(z.flatten(1))
         x, _ = fused_inv_rope_fp8_quant(
             o,
             positions,
@@ -141,6 +176,7 @@ def deep_gemm_fp8_o_proj(
             nope_dim=nope_dim,
             rope_dim=rope_dim,
             quantize=False,
+            group_major=False,
         )
         return wo_b(wo_a.quant_method.apply(wo_a, x).flatten(1))
     use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn

@@ -53,6 +53,11 @@ def _make_eep_experts(
             source_experts, "activation_key", None
         )
         generic_arg_names.add("activation_key")
+    if "defer_finalize" in ctor_arg_names:
+        experts_kwargs["defer_finalize"] = getattr(
+            source_experts, "defer_finalize", False
+        )
+        generic_arg_names.add("defer_finalize")
     unsupported_args = ctor_arg_names - generic_arg_names
     missing_args = set(experts_kwargs) - ctor_arg_names
     if unsupported_args or missing_args:
@@ -93,9 +98,6 @@ def make_eep_staged_quant_method(
             "MoE quant config."
         )
 
-    source_experts = moe_kernel.fused_experts
-    assert isinstance(source_experts, FusedMoEExpertsModular)
-
     prepare_finalize = maybe_make_prepare_finalize(
         moe_config,
         quant_method.moe_quant_config,
@@ -103,10 +105,12 @@ def make_eep_staged_quant_method(
         allow_new_interface=True,
         use_monolithic=quant_method.is_monolithic,
         all2all_manager=all2all_manager,
-        use_passthrough=source_experts.uses_passthrough_all2all(),
     )
     assert prepare_finalize is not None
     assert isinstance(prepare_finalize, FusedMoEPrepareAndFinalizeModular)
+
+    source_experts = moe_kernel.fused_experts
+    assert isinstance(source_experts, FusedMoEExpertsModular)
 
     experts = _make_eep_experts(
         quant_method,

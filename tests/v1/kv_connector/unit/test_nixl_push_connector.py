@@ -30,62 +30,49 @@ from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
 import msgspec
+import numpy as np
 import pytest
-import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
-    NixlBaseConnectorWorker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
-    NixlPushChunkJob,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
-    NixlPushConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
-    _ChunkRetirement,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
-    ReadSpec,
-    TPMapping,
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
+    validate_push_block_sizes,
+    validate_remote_agent_handshake,
+    validate_remote_parallel_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
-    get_base_request_id,
-)
-from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import (
-    CircularBufferManager,
-    MambaManager,
-)
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-    MambaSpec,
-    MLAAttentionSpec,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
     create_request,
-    create_vllm_config,
     expand_strided_descs,
-    make_kv_cache_config,
-    make_kv_cache_group,
     make_nixl_push_scheduler,
+    pair_groups,
+    pair_locals,
+    pair_remotes,
     region_pairs_by_index,
     remote_stage,
 )
+
+
+def _recv_engine_id(worker, request_id: str) -> str:
+    meta = worker._recving_metadata[request_id]
+    assert meta is not None and meta.remote is not None
+    return meta.remote.engine_id
+
 
 # ----------------------------------------------------------------- #
 #  Helpers / fakes                                                   #
@@ -102,6 +89,7 @@ def _make_request(
     remote_port: int = 5601,
     tp_size: int = 1,
     finished: bool = True,
+    transfer_id: str | None = "xfer-0",
 ) -> MagicMock:
     """Build a minimal Request mock used by request_finished."""
     from vllm.v1.request import RequestStatus
@@ -127,6 +115,8 @@ def _make_request(
             "do_remote_prefill": False,
             "do_remote_decode": True,
         }
+    if transfer_id is not None:
+        params["transfer_id"] = transfer_id
     req.kv_transfer_params = params
     req.status = (
         RequestStatus.FINISHED_LENGTH_CAPPED if finished else RequestStatus.RUNNING
@@ -203,6 +193,40 @@ class TestPushScheduler:
         # Tracked as awaiting a recv.
         assert request.request_id in sched._reqs_need_recv
 
+    def test_d_side_without_transfer_id_prefills_locally(self):
+        # Given
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-d-1", transfer_id=None)
+        request.prompt_token_ids = list(range(64))
+        sched.on_new_request(request)
+
+        # When
+        matched = sched.get_num_new_matched_tokens(request, 0)
+        heartbeats = dict(sched._heartbeat_req_engine)
+        sched.update_state_after_alloc(request, _BlocksMock(([1],)), 0)
+        sched.request_finished(request, ([1],))
+
+        # Then
+        assert matched == (0, False)
+        assert heartbeats == {}
+        assert sched._push_pending_registrations == {}
+        assert sched._reqs_need_recv == {}
+
+    def test_p_side_without_transfer_id_frees_blocks(self):
+        # Given
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-p-1", is_d_side=False, transfer_id=None)
+
+        # When
+        result = sched.request_finished(request, ([4, 5],))
+
+        # Then
+        assert result == (False, None)
+        assert sched._newly_finished_push_blocks == {}
+        assert sched._reqs_not_processed == {"req-p-1"}
+
     def test_p_side_request_finished_stages_blocks(self):
         """P scheduler pushes blocks into both _finished_request_blocks (lease)
         and _newly_finished_push_blocks (metadata for next step)."""
@@ -229,16 +253,20 @@ class TestPushScheduler:
         _stub_sw_clipping(sched)
 
         # Stage one D registration and one P finished entry.
-        d_req = _make_request(request_id="req-d-9")
+        d_req = _make_request(request_id="req-d-9", transfer_id="xfer-9")
         sched.update_state_after_alloc(
             d_req, _BlocksMock(([1, 2, 3],)), num_external_tokens=48
         )
-        p_req = _make_request(request_id="req-p-9", is_d_side=False)
+        p_req = _make_request(
+            request_id="req-p-9", is_d_side=False, transfer_id="xfer-9"
+        )
         sched.request_finished(p_req, ([4, 5, 6],))
 
         scheduler_output = MagicMock()
         scheduler_output.scheduled_new_reqs = []
-        scheduler_output.scheduled_cached_reqs = MagicMock(req_ids=[])
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], resumed_req_ids=set()
+        )
 
         # Patch parent build_connector_meta so we don't have to set up
         # all the base scheduler plumbing.
@@ -250,8 +278,8 @@ class TestPushScheduler:
             meta = sched.build_connector_meta(scheduler_output)
 
         assert isinstance(meta, NixlConnectorMetadata)
-        assert "req-d-9" in meta.push_registrations
-        assert "req-p-9" in meta.push_finished_blocks
+        assert meta.push_registrations["req-d-9"]["transfer_id"] == "xfer-9"
+        assert meta.push_finished_blocks == {"req-p-9": (([4, 5, 6],), "xfer-9")}
         # Staging dicts cleared.
         assert sched._push_pending_registrations == {}
         assert sched._newly_finished_push_blocks == {}
@@ -272,7 +300,9 @@ class TestPushScheduler:
         # Drain via build_connector_meta - lease still pending until WRITE.
         scheduler_output = MagicMock()
         scheduler_output.scheduled_new_reqs = []
-        scheduler_output.scheduled_cached_reqs = MagicMock(req_ids=[])
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], resumed_req_ids=set()
+        )
         with patch.object(
             sched.__class__.__mro__[1],
             "build_connector_meta",
@@ -334,7 +364,9 @@ class TestPushScheduler:
 
         scheduler_output = MagicMock()
         scheduler_output.scheduled_new_reqs = []
-        scheduler_output.scheduled_cached_reqs = MagicMock(req_ids=[])
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], resumed_req_ids=set()
+        )
         with patch.object(
             sched.__class__.__mro__[1],
             "build_connector_meta",
@@ -345,261 +377,6 @@ class TestPushScheduler:
         assert d_req.request_id not in sched._push_registration_deadlines
         assert d_req.request_id not in sched._push_pending_registrations
         assert d_req.request_id not in meta.push_registrations
-
-
-class TestChunkedPushScheduler:
-    @staticmethod
-    def _scheduler_with_request(
-        kv_cache_config=None,
-        block_ids=([1, 2, 3],),
-        *,
-        extra_config: dict[str, Any] | None = None,
-        pp_size: int = 1,
-        num_tokens: int = 40,
-        run_on_new_request: bool = False,
-    ):
-        """A chunked-push scheduler and a request on `block_ids`
-        (full-attention blocks 1-3 of 16 tokens by default), with the scheduler
-        output that resolves the request's blocks."""
-        cfg_extra = {"enable_chunked_push": True, **(extra_config or {})}
-        vllm_config = create_vllm_config(
-            kv_connector="NixlPushConnector",
-            kv_role="kv_producer",
-            kv_connector_extra_config=cfg_extra,
-        )
-        vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-        vllm_config.parallel_config.pipeline_parallel_size = pp_size
-        resolved_kv_cfg = kv_cache_config or make_kv_cache_config(
-            block_size=16, num_blocks=8
-        )
-        resolved_kv_cfg.hash_block_size = 16
-        sched = NixlPushConnectorScheduler(
-            vllm_config,
-            "test-prefill-engine",
-            resolved_kv_cfg,
-        )
-        request = create_request(
-            num_tokens=num_tokens, block_size=16, do_remote_decode=True
-        )
-        if run_on_new_request:
-            sched.on_new_request(request)
-        sched.update_state_after_alloc(request, _BlocksMock(block_ids), 0)
-
-        output = SchedulerOutput.make_empty()
-        output.preempted_req_ids = set()
-        output.kv_connector_block_state = KVConnectorBlockState(
-            req_ids={request.request_id},
-            resolve_block_ids=lambda _: block_ids,
-            boundary_state_offloads={},
-        )
-        return sched, request, output
-
-    @staticmethod
-    def _jobs(sched, output, request, num_computed, num_scheduled):
-        request.num_computed_tokens = num_computed
-        output.num_scheduled_tokens = {request.request_id: num_scheduled}
-        return [
-            (job.block_ids, job.block_ranges, job.last)
-            for job in sched.build_connector_meta(output).push_chunk_jobs
-        ]
-
-    def test_chunk_jobs_cover_newly_computed_blocks(self):
-        sched, request, output = self._scheduler_with_request()
-        assert self._jobs(sched, output, request, 0, 32) == [
-            (([1, 2],), ((0, 3),), False)
-        ]
-        # The partial last block goes out once the prompt is complete.
-        assert self._jobs(sched, output, request, 32, 8) == [(([3],), ((2, 3),), True)]
-        # Steps after the prompt add no jobs.
-        assert self._jobs(sched, output, request, 40, 1) == []
-
-    def test_full_attention_groups_use_their_own_block_size(self):
-        groups = [
-            make_kv_cache_group(
-                [f"layer{block_size}"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=4,
-                    head_size=16,
-                    dtype=torch.float16,
-                ),
-            )
-            for block_size in (16, 32)
-        ]
-        sched, request, output = self._scheduler_with_request(
-            KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups),
-            block_ids=([1, 2, 3], [8, 9]),
-        )
-        assert self._jobs(sched, output, request, 0, 24) == [
-            (([1], []), ((0, 3), (0, 2)), False)
-        ]
-        assert self._jobs(sched, output, request, 24, 8) == [
-            (([2], [8]), ((1, 3), (0, 2)), False)
-        ]
-        assert self._jobs(sched, output, request, 32, 8) == [
-            (([3], [9]), ((2, 3), (1, 2)), True)
-        ]
-
-    def test_mamba_state_rides_on_the_last_chunk_job(self):
-        sched, request, output = self._scheduler_with_request(
-            make_kv_cache_config(block_size=16, num_blocks=8, mamba_enabled=True),
-            block_ids=([1, 2, 3], [7]),
-        )
-        assert self._jobs(sched, output, request, 0, 32) == [
-            (([1, 2], []), ((0, 3), None), False)
-        ]
-        assert self._jobs(sched, output, request, 32, 8) == [
-            (([3], [7]), ((2, 3), None), True)
-        ]
-
-    def test_circular_buffer_rides_on_the_last_chunk_job(self):
-        groups = [
-            make_kv_cache_group(
-                ["attn"],
-                AttentionSpec(
-                    block_size=16, num_kv_heads=4, head_size=16, dtype=torch.float16
-                ),
-            ),
-            make_kv_cache_group(
-                ["compressor"],
-                AttentionSpec(
-                    block_size=8,
-                    num_kv_heads=1,
-                    head_size=16,
-                    head_size_v=0,
-                    dtype=torch.float32,
-                ),
-                CircularBufferManager,
-            ),
-        ]
-        sched, request, output = self._scheduler_with_request(
-            KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups),
-            block_ids=([1, 2, 3], [7]),
-        )
-        assert self._jobs(sched, output, request, 0, 32) == [
-            (([1, 2], []), ((0, 3), None), False)
-        ]
-        assert self._jobs(sched, output, request, 32, 8) == [
-            (([3], [7]), ((2, 3), None), True)
-        ]
-
-    def test_sliding_window_state_ends_at_the_prompt(self):
-        # Speculative decoding adds lookahead blocks past the prompt.
-        sched, request, output = self._scheduler_with_request(
-            make_kv_cache_config(block_size=16, num_blocks=8, swa_enabled=True),
-            block_ids=([1, 2, 3], [5, 6, 7, 8]),
-        )
-        assert self._jobs(sched, output, request, 0, 40) == [
-            (([1, 2, 3], [5, 6, 7]), ((0, 3), None), True)
-        ]
-
-    def test_glm53_hybrid_mla_kda_defers_kda_and_tail_until_last_chunk(self):
-        """GLM-5.3-Flash hybrid layout: MLA + Indexer full-attention groups push
-        chunk-by-chunk while Tail (CircularBuffer) and KDA (Mamba with prefix
-        caching + spec scratch) push ONLY on the final chunk, clipped to the
-        final running state block."""
-        groups = [
-            make_kv_cache_group(
-                ["mla.0"],
-                MLAAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=512,
-                    dtype=torch.uint8,
-                ),
-            ),
-            make_kv_cache_group(
-                ["indexer.0"],
-                MLAAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=68,
-                    dtype=torch.uint8,
-                    tokens_per_state=4,
-                ),
-            ),
-            make_kv_cache_group(
-                ["tail.0"],
-                AttentionSpec(
-                    block_size=8,
-                    num_kv_heads=2,
-                    head_size=128,
-                    head_size_v=0,
-                    dtype=torch.bfloat16,
-                ),
-                CircularBufferManager,
-            ),
-            make_kv_cache_group(
-                ["kda.0"],
-                MambaSpec(
-                    block_size=16,
-                    shapes=((16,), (16,)),
-                    dtypes=(torch.bfloat16, torch.float32),
-                ),
-                MambaManager,
-                MambaManager.config(
-                    enable_prefix_caching=True, num_speculative_blocks=1
-                ),
-            ),
-        ]
-        # Prompt of 41 tokens -> Mamba backoff truncates P prompt to 40 tokens
-        # (3 blocks of 16). KDA block list has [NULL, boundary_ckpt, running, spec].
-        block_ids = ([10, 11, 12], [20, 21, 22], [30], [0, 40, 41, 42])
-        sched, request, output = self._scheduler_with_request(
-            KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
-            block_ids=block_ids,
-            num_tokens=41,
-            run_on_new_request=True,
-        )
-        assert sched._chunked_push is True
-        assert request.num_prompt_tokens == 40
-
-        # Chunk 1 (tokens 0..16): MLA + Indexer block 0 only; Tail & KDA empty.
-        assert self._jobs(sched, output, request, 0, 16) == [
-            (([10], [20], [], []), ((0, 3), (0, 3), None, None), False)
-        ]
-        # Chunk 2 (tokens 16..32): MLA + Indexer block 1 only; Tail & KDA empty.
-        assert self._jobs(sched, output, request, 16, 16) == [
-            (([11], [21], [], []), ((1, 3), (1, 3), None, None), False)
-        ]
-        # Chunk 3 (tokens 32..40, last): final MLA + Indexer block + Tail + clipped
-        # KDA running state [41] (dropping NULL 0, boundary ckpt 40, spec 42).
-        assert self._jobs(sched, output, request, 32, 8) == [
-            (([12], [22], [30], [41]), ((2, 3), (2, 3), None, None), True)
-        ]
-
-    def test_chunked_push_pp_gt_1_falls_back_to_whole_request_push(self, caplog):
-        """PP>1 hybrid MLA+KDA safely falls back to whole-request push."""
-        with caplog.at_level(
-            logging.WARNING,
-            logger="vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler",
-        ):
-            sched, request, output = self._scheduler_with_request(
-                make_kv_cache_config(block_size=16, num_blocks=8, mamba_enabled=True),
-                block_ids=([1, 2, 3], [7]),
-                pp_size=2,
-            )
-        assert sched._chunked_push is False
-        assert "Falling back to whole-request push" in caplog.text
-        assert self._jobs(sched, output, request, 0, 32) == []
-
-    def test_preempted_request_pushes_again_from_first_block(self):
-        sched, request, output = self._scheduler_with_request()
-        output.num_scheduled_tokens = {request.request_id: 32}
-        sched.build_connector_meta(output)
-
-        output.preempted_req_ids = {request.request_id}
-        output.num_scheduled_tokens = {}
-        meta = sched.build_connector_meta(output)
-        assert meta.push_chunk_preemptions == {request.request_id}
-        assert meta.push_chunk_jobs == []
-
-        # Scheduled again once recomputed.
-        sched.update_state_after_alloc(request, _BlocksMock(([1, 2, 3],)), 0)
-        output.preempted_req_ids = set()
-        output.num_scheduled_tokens = {request.request_id: 32}
-        (job,) = sched.build_connector_meta(output).push_chunk_jobs
-        assert (job.block_ids, job.block_ranges) == (([1, 2],), ((0, 3),))
 
 
 # ----------------------------------------------------------------- #
@@ -640,16 +417,6 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
-        w._chunked_push = False
-        w._chunk_job_inbox = queue.Queue()
-        w._chunk_deferred = []
-        w._chunk_states = {}
-        w._chunk_transfers = {}
-        w._chunk_transfer_tasks = {}
-        w._chunk_failed_handles = set()
-        w._next_chunk_transfer_id = 0
-        w._chunk_retirements = []
-        w._inflight_chunk_transfers = {}
 
         # Base worker fields touched by start_load_kv / _get_new_notifs.
         w._recving_metadata = {}
@@ -658,20 +425,26 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._recv_failures = set()
         w._recving_transfers = defaultdict(list)
         w._is_hma_required = False
+        w.remote_group_ids = {}
         w.xfer_stats = NixlKVConnectorStats()
         w._has_packed_cache = False
         w._reqs_to_process = set()
         w._reqs_to_send = {}
-        w.draft_tp_mappings = {}
-        w._head_sharded_draft_kv_heads = None
-        w._head_sharded_draft_regions = set()
+        w._remote_stages = {}
+        w._local_desc_lists = {}
+        w._physical_blocks_per_group = [1]
+        w._remote_physical_blocks_per_group = {}
+        w._remote_block_splits = {}
+        w._push_senders = defaultdict(dict)
+        w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
         w.tp_rank = 0
         w.pcp_rank = 0
+        w.dcp_size = 1
         w.pcp_dcp_sharded = False
         w.world_size = 1
         w.pp_size = 1
-        w._remote_pp_sizes = {}
+        w.dcp_size = 1
         w.engine_id = "test-decode-engine"
         w._remote_agents = {}
         w._failed_remote_engines = set()
@@ -680,11 +453,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._handshake_lock = threading.RLock()
         w._physical_blocks_per_logical_kv_block = 1
         w.region_group_ids = [0]
-        w._packed_member_layouts = {}
-        w._remote_stages = {}
         # Single non-hybrid attention group, matching the stub block id lists.
         w._has_mamba = False
-        w._conv_decomp = None
         w._is_csa_linear = False
         w._group_spec_types = (AttentionSpec,)
         w._engine_ttl = 0.0
@@ -720,8 +490,9 @@ def _registration_data(
     remote_host: str = "10.0.0.1",
     remote_port: int = 5601,
     remote_tp_size: int = 1,
+    transfer_id: str | None = "xfer-0",
 ) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "request_id": request_id,
         "decode_engine_id": decode_engine_id,
         "decode_host": decode_host,
@@ -733,298 +504,9 @@ def _registration_data(
         "remote_port": remote_port,
         "remote_tp_size": remote_tp_size,
     }
-
-
-def _chunk_job(start_block: int, end_block: int) -> NixlPushChunkJob:
-    return NixlPushChunkJob(
-        request_id="req-p",
-        block_ids=([1, 2][start_block:end_block],),
-        block_ranges=((start_block, 2),),
-        last=end_block == 2,
-    )
-
-
-def _chunk_worker() -> _StubWriterWorker:
-    """A chunked-push worker for request "req-p", whose D side "req-d" has
-    registered blocks 100 and 101 and is handshaked. WRITEs are recorded as
-    (local blocks, remote blocks, notif_msg)."""
-    w = _StubWriterWorker.fresh()
-    w._chunked_push = True
-    w._pending_d_registrations["req-p"] = _registration_data(
-        "req-d", local_block_ids=((100, 101),)
-    )
-    w._ensure_handshake = lambda *a, **k: None
-    w._chunk_path_supported = lambda job, reg_data: True
-    w._logical_to_kernel_block_ids = lambda blocks, ratio: blocks
-    w.nixl_wrapper = MagicMock()
-    w.xfer_stats = MagicMock()
-    w._lease_extension = 20
-    w.writes = []
-
-    def xfer(req_id, meta, *, notif_msg=None, track_request=True):
-        w.writes.append((meta.local_block_ids, meta.remote.block_ids, notif_msg))
-        return [len(w.writes)]
-
-    w._xfer_blocks_for_req = xfer
-    return w
-
-
-def _publish(w: _StubWriterWorker, *jobs: NixlPushChunkJob, ready: bool = True):
-    """Publish jobs as `wait_for_save` does; their event reports `ready`."""
-    meta = NixlConnectorMetadata()
-    meta.push_chunk_jobs = list(jobs)
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker.torch.Event"
-    ) as event:
-        event.return_value.query.return_value = ready
-        w.finish_chunk_step(meta)
-
-
-def _run_writer_until_idle(w: _StubWriterWorker) -> None:
-    """Run the writer thread until it has no queued or deferred chunk jobs."""
-    t = threading.Thread(target=w._push_writer_loop, daemon=True)
-    t.start()
-    try:
-        deadline = time.perf_counter() + 2.0
-        while (
-            w._chunk_deferred or not w._chunk_job_inbox.empty()
-        ) and time.perf_counter() < deadline:
-            time.sleep(0.01)
-    finally:
-        w._push_writer_stop.set()
-        w._push_writer_wake.set()
-        t.join(timeout=2)
-
-
-def test_state_groups_are_written_with_the_last_job_only():
-    w = _chunk_worker()
-    reg_data = _registration_data("req-d", local_block_ids=((100, 101), (200,)))
-
-    w._submit_chunk_job(
-        NixlPushChunkJob("req-p", ([1], []), ((0, 2), None), False),
-        reg_data,
-        notify=False,
-    )
-    w._submit_chunk_job(
-        NixlPushChunkJob("req-p", ([2], [7]), ((1, 2), None), True),
-        reg_data,
-        notify=True,
-    )
-    assert w.writes == [
-        (([1], []), ([100], []), b""),
-        (([2], [7]), ([101], [200]), None),
-    ]
-
-
-def test_glm53_hybrid_mla_kda_worker_chunked_push_ordering_and_inflight_guards():
-    """Hybrid MLA+Indexer chunks push immediately with empty Tail/KDA lists and
-    b'' notif; the final chunk waits for earlier chunks before pushing Tail +
-    KDA state with completion notif, while guarding lease reaping & eviction."""
-    w = _chunk_worker()
-    w._pending_d_registrations["req-p"] = _registration_data(
-        "req-d",
-        local_block_ids=((100, 101, 102), (200, 201, 202), (300,), (400,)),
-    )
-    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
-
-    j1 = NixlPushChunkJob(
-        "req-p", ([10], [20], [], []), ((0, 3), (0, 3), None, None), False
-    )
-    j2 = NixlPushChunkJob(
-        "req-p", ([11], [21], [], []), ((1, 3), (1, 3), None, None), False
-    )
-    j3 = NixlPushChunkJob(
-        "req-p", ([12], [22], [30], [41]), ((2, 3), (2, 3), None, None), True
-    )
-    _publish(w, j1, j2, j3)
-    w._process_chunk_jobs()
-
-    # Only chunks 1 and 2 are submitted; Tail and KDA are empty and no notif sent.
-    assert w.writes == [
-        (([10], [20], [], []), ([100], [200], [], []), b""),
-        (([11], [21], [], []), ([101], [201], [], []), b""),
-    ]
-    assert w._has_inflight_send("req-p") is True
-    assert "decode-engine" in w._engines_with_inflight_transfers()
-
-    # Complete chunks 1 and 2; now chunk 3 submits with Tail + KDA + notif.
-    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
-    w._poll_chunk_transfers()
-    w._process_chunk_jobs()
-    assert w.writes[2:] == [
-        (([12], [22], [30], [41]), ([102], [202], [300], [400]), None),
-    ]
-
-    w._poll_chunk_transfers()
-    assert w._has_inflight_send("req-p") is False
-    assert "decode-engine" not in w._engines_with_inflight_transfers()
-    # Chunk telemetry was forwarded via _completed_push_inbox, not mutated off-main.
-    assert not w._completed_push_inbox.empty()
-
-
-def test_last_chunk_waits_for_earlier_writes_and_carries_notification():
-    w = _chunk_worker()
-    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
-    _publish(w, _chunk_job(0, 1), _chunk_job(1, 2))
-    w._process_chunk_jobs()
-    assert w.writes == [(([1],), ([100],), b"")]
-    assert "decode-engine" in w._engine_last_active
-
-    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
-    w._poll_chunk_transfers()
-    w._process_chunk_jobs()
-    assert w.writes[1:] == [(([2],), ([101],), None)]
-
-
-def test_handed_off_request_is_reported_once_it_finishes():
-    w = _chunk_worker()
-    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
-    _publish(w, _chunk_job(0, 2))
-    w._process_chunk_jobs()
-    w._poll_chunk_transfers()
-    assert "req-p" not in w._sending_transfers
-
-    # Reported with no further WRITE, as a whole-request push whose WRITEs
-    # completed.
-    w._set_chunk_finished("req-p", ([1, 2],))
-    w._process_chunk_handoffs()
-    assert w._sending_transfers["req-p"] == []
-    assert len(w.writes) == 1
-
-
-def _fail_writes(w: _StubWriterWorker) -> None:
-    """Make in-flight WRITEs report failure when polled."""
-    w._log_failure = MagicMock()
-    w.nixl_wrapper.check_xfer_state.return_value = "ERR"
-
-
-@pytest.mark.parametrize(
-    "cause", ["failed_write", "incompatible_peer", "failed_handshake"]
-)
-def test_request_with_an_unwritten_chunk_is_pushed_whole(cause):
-    w = _chunk_worker()
-    if cause == "failed_write":
-        _fail_writes(w)
-    elif cause == "incompatible_peer":  # e.g. a decode peer with a different TP
-        w._chunk_path_supported = lambda job, reg_data: False
-    else:
-        handshake: Future = Future()
-        w._ensure_handshake = MagicMock(return_value=handshake)
-    _publish(w, _chunk_job(0, 1), _chunk_job(1, 2))
-    w._process_chunk_jobs()
-    if cause == "failed_handshake":
-        handshake.set_exception(RuntimeError("decode is unreachable"))
-    w._poll_chunk_transfers()
-    w._process_chunk_jobs()
-    if cause == "failed_handshake":
-        # Each job tries the handshake once, as a whole-request push does.
-        assert w._ensure_handshake.call_count == 2
-    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
-    w._poll_chunk_transfers()
-    assert all(notif_msg == b"" for _, _, notif_msg in w.writes)
-
-    w._set_chunk_finished("req-p", ([1, 2],))
-    w._process_chunk_handoffs()
-    assert w.start_push_calls == [
-        ("req-p", ([1, 2],), _registration_data("req-d", local_block_ids=((100, 101),)))
-    ]
-
-
-def test_finished_request_without_registration_waits_as_whole_push():
-    w = _chunk_worker()
-    w._pending_d_registrations.clear()
-    _publish(w, _chunk_job(0, 2))
-    w._process_chunk_jobs()
-    w._set_chunk_finished("req-p", ([1, 2],))
-    w._process_chunk_handoffs()
-    assert w._push_finished_blocks == {"req-p": ([1, 2],)}
-
-    w._process_chunk_jobs()
-    assert w._chunk_deferred == []
-    assert w.writes == []
-
-
-def _retire(w: _StubWriterWorker, preempted: bool) -> threading.Event:
-    """Hand the writer what handle_preemptions sends for "req-p" when it is
-    preempted or aborted; the event is set once its WRITEs have settled."""
-    retirement = _ChunkRetirement(
-        preempted={"req-p"} if preempted else set(),
-        aborted=set() if preempted else {"req-p"},
-    )
-    w._chunk_job_inbox.put(retirement)
-    w._process_chunk_jobs()
-    w._poll_chunk_transfers()
-    return retirement.done
-
-
-@pytest.mark.parametrize("preempted", [True, False])
-def test_retired_request_settles_its_writes_and_drops_its_jobs(preempted):
-    w = _chunk_worker()
-    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
-    _publish(w, _chunk_job(0, 1))
-    w._process_chunk_jobs()
-    _publish(w, _chunk_job(1, 2), ready=False)
-
-    # The job still waiting for its event is dropped, and the wait lasts
-    # until the WRITE no longer reads the blocks.
-    settled = _retire(w, preempted)
-    assert w._chunk_deferred == []
-    assert not settled.is_set()
-    w.nixl_wrapper.check_xfer_state.return_value = "DONE"
-    w._poll_chunk_transfers()
-    assert settled.is_set()
-    assert len(w.writes) == 1
-
-    if preempted:
-        # The recomputed prompt is pushed again from the first block.
-        _publish(w, _chunk_job(0, 2))
-        w._process_chunk_jobs()
-        assert w.writes[1:] == [(([1, 2],), ([100, 101],), None)]
-
-
-@pytest.mark.parametrize("handed_off", [True, False])
-def test_request_preempted_during_its_handoff(handed_off):
-    w = _chunk_worker()
-    _fail_writes(w)
-    w.nixl_wrapper.check_xfer_state.return_value = "PROC"
-    _publish(w, _chunk_job(0, 2))
-    w._process_chunk_jobs()
-    settled = _retire(w, preempted=True)
-    w.nixl_wrapper.check_xfer_state.return_value = "DONE" if handed_off else "ERR"
-    w._poll_chunk_transfers()
-    assert settled.is_set()
-
-    # Once handed off, the recomputed prompt is not pushed again.
-    _publish(w, _chunk_job(0, 2))
-    w._process_chunk_jobs()
-    assert len(w.writes) == (1 if handed_off else 2)
-
-
-def test_preemption_stops_waiting_for_a_write_that_never_completes():
-    w = _chunk_worker()
-    w._lease_extension = 0
-    meta = NixlConnectorMetadata()
-    meta.push_chunk_preemptions = {"req-p"}
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker.logger"
-    ) as mock_logger:
-        w.handle_preemptions(meta)
-    mock_logger.error.assert_called_once()
-
-
-def test_evicted_request_drops_its_chunk_jobs():
-    # Its lease expired, e.g. because the handshake to D never completed.
-    w = _chunk_worker()
-    w._ensure_handshake = MagicMock(return_value=Future())
-    w.nixl_wrapper.get_new_notifs.return_value = {}
-    _publish(w, _chunk_job(0, 2))
-    w._process_chunk_jobs()
-    w._evict_finished_inbox.put("req-p")
-
-    _run_writer_until_idle(w)
-    assert w._chunk_deferred == []
-    assert "req-p" not in w._chunk_states
-    assert w.writes == []
+    if transfer_id is not None:
+        data["transfer_id"] = transfer_id
+    return data
 
 
 class TestPushWriterRegSend:
@@ -1120,7 +602,7 @@ class TestPushWriterMatching:
         """PUSH_REG arrives second (P finished first): match + fire."""
         w = _StubWriterWorker.fresh()
         # P had already finished; its blocks were stashed via metadata.
-        w._push_finished_blocks["req-A"] = ([200, 201, 202],)
+        w._push_finished_blocks["req-A"] = (([200, 201, 202],), "xfer-0")
 
         notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
             _registration_data("req-A")
@@ -1146,30 +628,7 @@ class TestPushWriterMatching:
         w._handle_push_reg_notif(notif)
 
         assert len(w.start_push_calls) == 0
-        assert "req-B" in w._pending_d_registrations
-
-    def test_handle_push_reg_matches_after_stripping_random_suffix(self):
-        """P and D assign the same logical request the same
-        `cmpl-<uuid>-<index>` but different per-engine random suffixes;
-        the writer should still match P's finished blocks via the
-        suffix-stripping fallback in `_pop_matching_finished_blocks`.
-        """
-        w = _StubWriterWorker.fresh()
-        # Same base id + completion index; differ only in the trailing
-        # `-<8 hex>` randomization suffix.
-        p_id = "cmpl-12345678-aaaa-bbbb-cccc-1234567890ab-0-aaaaaaaa"
-        d_id = "cmpl-12345678-aaaa-bbbb-cccc-1234567890ab-0-bbbbbbbb"
-        # Sanity: same base id under the helper used by the connector.
-        assert get_base_request_id(p_id) == get_base_request_id(d_id)
-
-        w._push_finished_blocks[p_id] = ([1, 2, 3],)
-        notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(_registration_data(d_id))
-        w._handle_push_reg_notif(notif)
-
-        # Suffix-stripped fallback matched and fired.
-        assert len(w.start_push_calls) == 1
-        assert w.start_push_calls[0][0] == p_id
-        assert p_id not in w._push_finished_blocks
+        assert "xfer-0" in w._pending_d_registrations
 
     def test_handle_push_reg_drops_malformed(self, caplog):
         # The writer logs WARNING/ERROR when it sees these bad payloads;
@@ -1191,32 +650,104 @@ class TestPushWriterMatching:
         assert w.start_push_calls == []
 
 
-class TestPushWriterStartLoadKv:
-    def test_finished_blocks_inbox_matches_stashed_registration(self):
-        """Run the writer-loop's finished-blocks drain against a
-        pre-populated _pending_d_registrations entry."""
+class TestPushWriterTransferId:
+    def test_pairs_by_transfer_id_when_prefill_finishes_first(self):
+        # Given
+        p_1, p_2 = "cmpl-shared-0-aaaaaaaa", "cmpl-shared-0-cccccccc"
+        d_1, d_2 = "cmpl-shared-0-bbbbbbbb", "cmpl-shared-0-dddddddd"
         w = _StubWriterWorker.fresh()
-        w._pending_d_registrations["req-C"] = _registration_data("req-C")
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+        w._handle_finished_blocks(p_2, ([2],), "xfer-2")
 
-        # Simulate start_load_kv enqueuing finished blocks.
-        w._finished_blocks_inbox.put(("req-C", ([10, 11, 12],)))
+        # When
+        for d_id, transfer_id in ((d_2, "xfer-2"), (d_1, "xfer-1")):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX
+                + msgspec.msgpack.encode(
+                    _registration_data(d_id, transfer_id=transfer_id)
+                )
+            )
 
-        # Drain like the writer loop does.
-        while True:
-            try:
-                rid, blocks = w._finished_blocks_inbox.get_nowait()
-            except queue.Empty:
-                break
-            matched = w._pop_matching_registration(rid)
-            if matched is not None:
-                w._do_start_push_kv(rid, blocks, matched)
-            else:
-                w._push_finished_blocks[rid] = blocks
+        # Then
+        pushes = [
+            (p_id, blocks, reg["request_id"])
+            for p_id, blocks, reg in w.start_push_calls
+        ]
+        assert pushes == [(p_2, ([2],), d_2), (p_1, ([1],), d_1)]
 
-        assert len(w.start_push_calls) == 1
-        assert w.start_push_calls[0][0] == "req-C"
-        assert "req-C" not in w._pending_d_registrations
+    def test_pairs_by_transfer_id_when_registration_arrives_first(self):
+        # Given
+        p_1, p_2 = "cmpl-shared-0-aaaaaaaa", "cmpl-shared-0-cccccccc"
+        d_1, d_2 = "cmpl-shared-0-bbbbbbbb", "cmpl-shared-0-dddddddd"
+        w = _StubWriterWorker.fresh()
+        for d_id, transfer_id in ((d_2, "xfer-2"), (d_1, "xfer-1")):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX
+                + msgspec.msgpack.encode(
+                    _registration_data(d_id, transfer_id=transfer_id)
+                )
+            )
 
+        # When
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+        w._handle_finished_blocks(p_2, ([2],), "xfer-2")
+
+        # Then
+        pushes = [
+            (p_id, blocks, reg["request_id"])
+            for p_id, blocks, reg in w.start_push_calls
+        ]
+        assert pushes == [(p_1, ([1],), d_1), (p_2, ([2],), d_2)]
+
+    def test_same_request_id_on_two_decode_engines(self):
+        # Given
+        p_1, p_2 = "cmpl-shared-0-aaaaaaaa", "cmpl-shared-0-cccccccc"
+        d_id = "cmpl-shared-0"
+        w = _StubWriterWorker.fresh()
+        for engine_id, transfer_id in (("decode-1", "xfer-1"), ("decode-2", "xfer-2")):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX
+                + msgspec.msgpack.encode(
+                    _registration_data(
+                        d_id, decode_engine_id=engine_id, transfer_id=transfer_id
+                    )
+                )
+            )
+
+        # When
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+        w._handle_finished_blocks(p_2, ([2],), "xfer-2")
+
+        # Then
+        pushes = [
+            (p_id, blocks, reg["decode_engine_id"])
+            for p_id, blocks, reg in w.start_push_calls
+        ]
+        assert pushes == [(p_1, ([1],), "decode-1"), (p_2, ([2],), "decode-2")]
+
+    def test_registration_without_transfer_id_is_dropped(self, caplog):
+        # Given
+        caplog.set_level(
+            logging.CRITICAL,
+            logger=("vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker"),
+        )
+        p_1 = "cmpl-shared-0-aaaaaaaa"
+        d_1 = "cmpl-shared-0-bbbbbbbb"
+        w = _StubWriterWorker.fresh()
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+
+        # When
+        w._handle_push_reg_notif(
+            PUSH_REG_NOTIF_PREFIX
+            + msgspec.msgpack.encode(_registration_data(d_1, transfer_id=None))
+        )
+
+        # Then
+        assert w.start_push_calls == []
+        assert w._pending_d_registrations == {}
+
+
+class TestPushWriterStartLoadKv:
     def test_start_load_kv_enqueues_to_writer(self, monkeypatch: pytest.MonkeyPatch):
         """`start_load_kv` should hand registrations + finished blocks
         to the writer queues without doing matching itself."""
@@ -1232,14 +763,18 @@ class TestPushWriterStartLoadKv:
             "req-D": _registration_data("req-D"),
         }
         meta.push_finished_blocks = {
-            "req-E": ([5, 6, 7],),
+            "req-E": (([5, 6, 7],), "xfer-E"),
         }
 
         w.start_load_kv(meta)
 
         # Things are queued for the writer; nothing fires yet.
         assert w._reg_send_inbox.qsize() == 1
-        assert w._finished_blocks_inbox.qsize() == 1
+        assert w._finished_blocks_inbox.get_nowait() == (
+            "req-E",
+            ([5, 6, 7],),
+            "xfer-E",
+        )
         assert w._push_writer_wake.is_set()
         assert w.start_push_calls == []
 
@@ -1253,7 +788,7 @@ class TestPushWriterStartLoadKv:
         monkeypatch.setattr(w, "_send_heartbeats", MagicMock())
 
         meta = NixlConnectorMetadata()
-        meta.push_finished_blocks["req"] = ([1, 2],)
+        meta.push_finished_blocks["req"] = (([1, 2],), "xfer-0")
         meta.reqs_in_batch.add("req")
         meta.reqs_to_send["req"] = time.perf_counter() + 10
 
@@ -1393,10 +928,9 @@ def _eviction_worker(
     w._handshake_lock = threading.RLock()
     # _cleanup_remote_engine touches these when reaping an engine.
     w.nixl_wrapper = MagicMock()
-    w._remote_stages = {}
     w.kv_caches_base_addr = {}
     w.dst_num_blocks = {}
-    w.tp_mappings = {}
+    w.source_ranks = {}
     w.transfer_topo = None
     monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda blocks, ratio: blocks)
     w.writes = []
@@ -1531,6 +1065,12 @@ def test_start_load_kv_skips_liveness_for_unconnected_engine(
 
 
 class TestPushWriterNotifs:
+    @staticmethod
+    def _step(w):
+        # Leases are reaped in start_load_kv(), before this step's results.
+        w._step_housekeeping()
+        return w.get_transfer_results()
+
     def test_get_new_notifs_processes_forwarded_completion_notif(self):
         """Non-PUSH_REG notifs forwarded by the writer thread are drained
         on the engine main thread inside `_get_new_notifs`."""
@@ -1538,7 +1078,8 @@ class TestPushWriterNotifs:
         # Pretend the writer thread already forwarded a completion notif
         # for a request whose KV is being received.
         request_id = "req-recv-1"
-        w._recving_metadata[request_id] = MagicMock(pp_size=1)
+        w._recving_metadata[request_id] = MagicMock()
+        w._push_senders[_recv_engine_id(w, request_id)] = {0: 1}
         # Compose the standard completion notif: req_id:tp_size.
         notif_msg = f"{request_id}:1".encode()
         w._pending_completion_notifs.put(notif_msg)
@@ -1582,6 +1123,7 @@ class TestPushWriterNotifs:
         w._invalid_block_ids = queue.Queue()
         w._pending_recv_notifs = {}
         w._replicated_pcp_done_sending = set()
+        w._expired_send_reqs = set()
         w.use_host_buffer = False
         return w
 
@@ -1649,16 +1191,16 @@ class TestPushWriterNotifs:
         request_id = self._make_sending_req(w)
         w.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "PROC", sibling_state]
 
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._step(w).finished_sending == set()
         assert w._sending_transfers[request_id] == [102]
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._step(w).finished_sending == set()
         assert request_id not in w._sending_transfers
         assert request_id in w._reqs_to_send
         assert w._evict_finished_inbox.empty()
 
         w.expected_consumer_notifications_by_req = {}
         w._reqs_to_send[request_id] = time.perf_counter() - 1
-        assert w.get_transfer_results().finished_sending == {request_id}
+        assert self._step(w).finished_sending == {request_id}
         assert request_id not in w._send_failures
         assert w._evict_finished_inbox.get_nowait() == request_id
 
@@ -1669,15 +1211,15 @@ class TestPushWriterNotifs:
         """A submission error remains a failure even if later polls succeed."""
         w = self._pollable_worker()
         request_id = self._make_sending_req(w)
-        monkeypatch.setattr(
-            w, "_apply_prefix_caching", MagicMock(return_value=([[1]], [[1]]))
+        assert isinstance(w.transfer_topo, MagicMock)
+        w.transfer_topo.block_size_ratio.return_value = 1
+        w._apply_prefix_caching = MagicMock(  # type: ignore[method-assign]
+            return_value=([[1]], [[1]])
         )
-        monkeypatch.setattr(w, "_compute_desc_ids", MagicMock(return_value=[0]))
-        w.dst_num_blocks = {w.engine_id: 8}
-        w.region_num_blocks = [8]
-        w._remote_stages[w.engine_id] = remote_stage(
-            region_pairs_by_index(1), region_num_blocks=[8]
-        )
+        w._compute_desc_ids = MagicMock(return_value=([0], [0]))  # type: ignore[method-assign]
+        stage = remote_stage(w, w.engine_id)
+        stage.local_descs = MagicMock(handle=1)
+        stage.xfer_side_handles = {0: 2}
         w.nixl_wrapper.make_prepped_xfer.return_value = 101
         w.nixl_wrapper.transfer.side_effect = RuntimeError("submit")
         if release_fails:
@@ -1688,12 +1230,13 @@ class TestPushWriterNotifs:
             ]
 
         handle = w._xfer_blocks(
-            read_spec=ReadSpec(0, [[1]], [[1]]),
+            remote_rank=0,
+            local_block_ids=[[1]],
+            remote_block_ids=[[1]],
             dst_engine_id=w.engine_id,
             request_id=request_id,
             remote_request_id="decode-request",
-            local_xfer_side_handle=1,
-            remote_xfer_side_handle=2,
+            stage=stage,
         )
         assert handle == (101 if release_fails else None)
         w._sending_transfers[request_id] = [102]
@@ -1721,24 +1264,24 @@ class TestPushWriterNotifs:
             "PROC",
             "DONE",
         ]
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._step(w).finished_sending == set()
 
         w.expected_consumer_notifications_by_req = {}
         w._reqs_to_send[request_id] = time.perf_counter() - 1
         # The second WRITE is still in flight: the lease does not expire yet.
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._step(w).finished_sending == set()
         assert request_id in w._reqs_to_send
         assert w._evict_finished_inbox.empty()
 
-        reported = w.get_transfer_results().finished_sending
+        reported = self._step(w).finished_sending
         if first_state == "ERR":
             # A failed WRITE is not success; the expired lease reclaims it.
             assert reported == set()
-            reported = w.get_transfer_results().finished_sending
+            reported = self._step(w).finished_sending
         assert reported == {request_id}
         assert w._evict_finished_inbox.get_nowait() == request_id
 
-        assert w.get_transfer_results().finished_sending == set()
+        assert self._step(w).finished_sending == set()
         assert request_id not in w._reqs_to_send
         assert request_id not in w._sending_transfers
         assert request_id not in w._send_failures
@@ -1755,7 +1298,7 @@ class TestPushWriterNotifs:
         during: list[set[str]] = []
 
         def submit(*args):
-            during.append(w.get_transfer_results().finished_sending)
+            during.append(self._step(w).finished_sending)
 
         monkeypatch.setattr(w, "_start_push_kv", submit)
         NixlPushConnectorWorker._do_start_push_kv(
@@ -1763,7 +1306,7 @@ class TestPushWriterNotifs:
         )
 
         assert during == [set()]
-        assert w.get_transfer_results().finished_sending == {request_id}
+        assert self._step(w).finished_sending == {request_id}
 
     def test_released_request_is_not_pushed(self, monkeypatch: pytest.MonkeyPatch):
         """A registration arriving after the request's blocks were released
@@ -1900,29 +1443,9 @@ class TestPushSchedulerNegative:
 class TestPushWriterNegative:
     """Failure / drop / idempotence paths in the writer thread."""
 
-    def test_pop_matching_registration_returns_none_when_empty(self):
-        w = _StubWriterWorker.fresh()
-        assert w._pop_matching_registration("nope") is None
-
     def test_pop_matching_finished_blocks_returns_none_when_empty(self):
         w = _StubWriterWorker.fresh()
         assert w._pop_matching_finished_blocks("nope") is None
-
-    def test_pop_matching_registration_no_match_when_base_ids_differ(self):
-        """A registration whose base id (after stripping the random suffix)
-        does NOT match the lookup request_id must not be popped."""
-        w = _StubWriterWorker.fresh()
-        # Two unrelated requests: different base UUIDs, so stripping the
-        # trailing `-<8 hex>` suffix still yields different base ids.
-        unrelated_d = "cmpl-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa-0-11111111"
-        lookup = "cmpl-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb-0-22222222"
-        assert get_base_request_id(unrelated_d) != get_base_request_id(lookup)
-
-        w._pending_d_registrations[unrelated_d] = _registration_data(unrelated_d)
-        result = w._pop_matching_registration(lookup)
-        assert result is None
-        # Original entry untouched.
-        assert unrelated_d in w._pending_d_registrations
 
     def test_handle_push_reg_with_non_dict_payload_is_dropped(self, caplog):
         """msgpack-encoded non-dict payload (e.g. a list) should be
@@ -1961,7 +1484,7 @@ class TestPushWriterNegative:
         )
         w._handle_push_reg_notif(notif)
         w._handle_push_reg_notif(notif)
-        assert "req-dup" in w._pending_d_registrations
+        assert "xfer-0" in w._pending_d_registrations
         assert len(w._pending_d_registrations) == 1
         assert w.start_push_calls == []
 
@@ -2106,10 +1629,14 @@ class TestPushPipelineParallel:
 
     def test_completion_waits_for_one_notif_per_pp_stage(self):
         """Each PP stage WRITEs its own layers and sends one notif; D must
-        collect pp_size notifs before reporting the recv done."""
+        collect one notif per stage before reporting the recv done."""
         w = _StubWriterWorker.fresh()
         request_id = "req-pp-2"
-        w._recving_metadata[request_id] = MagicMock(pp_size=2)
+        w._recving_metadata[request_id] = MagicMock()
+        w._push_senders[_recv_engine_id(w, request_id)] = {
+            0: 1,
+            1: 1,
+        }
         notif = f"{request_id}:1".encode()
 
         # First stage: counted, not yet done.
@@ -2144,16 +1671,15 @@ class TestPushPipelineParallel:
         metadata.add_new_req_to_recv("req-default", ([0],), params)
         assert metadata.reqs_to_recv["req-default"].pp_size == 1
 
-    def test_add_remote_agent_keeps_the_remote_regions_of_local_layers(self):
+    def test_add_remote_agent_pairs_the_remote_regions_of_local_layers(self):
         """With PP>1 the consumer registered regions for the full model, but
-        this worker holds only a layer slice; add_remote_agent keeps the
+        this worker holds only a layer slice; add_remote_agent pairs the
         consumer's regions holding those layers before building descriptors.
         We stop right after via a sentinel on the next collaborator call."""
         block_len = 4096 * 16
         w = _StubWriterWorker.fresh()  # seeds writer-thread state for teardown
         w.pp_size = 2
         w.block_len_per_layer = [block_len, block_len]  # 2 local layers
-        w._region_is_mla = [False, False]
         w.region_group_ids = [0, 0]
         w.kv_cache_config = MagicMock(
             transfer_group_index_by_layer={f"L{i}": 0 for i in range(4)}
@@ -2178,18 +1704,16 @@ class TestPushPipelineParallel:
             block_strides=[block_len] * 4,
             kv_cache_layout="HND",
             block_size=16,
-            ssm_sizes=(0, 0),
             attn_backend_name="FLASH_ATTN",
-            physical_blocks_per_logical_kv_block=1,
+            physical_blocks_per_group=[1],
             region_members=[["L0"], ["L1"], ["L2"], ["L3"]],
         )
 
         with pytest.raises(_StopAfterSlice):
             w.add_remote_agent(meta, remote_tp_rank=0, remote_tp_size=1)
 
-        # Down to the regions of this worker's layers.
-        assert meta.kv_caches_base_addr == [12, 13]
-        assert meta.block_lens == [block_len, block_len]
+        pairs = remote_stage(w, "p-engine").pairs
+        assert (pair_remotes(pairs), pair_locals(pairs)) == ([2, 3], [0, 1])
 
 
 class TestPushWriterMlaReplication:
@@ -2199,12 +1723,8 @@ class TestPushWriterMlaReplication:
     leave the un-written ranks decoding against stale KV."""
 
     @staticmethod
-    def _mla_worker_writing_to(d_ranks, monkeypatch: pytest.MonkeyPatch):
+    def _mla_worker_writing_to(d_ranks):
         from types import SimpleNamespace
-
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
-            TPMapping,
-        )
 
         engine_id = "decode-engine"
         w = _StubWriterWorker.fresh()
@@ -2216,50 +1736,25 @@ class TestPushWriterMlaReplication:
             remote_block_size=16,
             remote_physical_blocks_per_logical=1,
         )
-        # D_TP > P_TP => negative ratio (one P rank feeds |ratio| D ranks).
-        w.transfer_topo.tp_ratio.return_value = -len(d_ranks)
-        # The tp-mapping collapses MLA to a single source rank (correct for
-        # the pull/read direction); the push path must fan it back out.
-        w.tp_mappings = {
-            engine_id: TPMapping(
-                source_ranks_per_group=((0,),),
-                all_source_ranks=(0,),
-                rank_to_attention_slot={0: 0},
-                rank_offset_factor=0,
-            )
-        }
-        monkeypatch.setattr(
-            w, "_logical_to_kernel_block_ids", lambda block_ids, ratio: block_ids
-        )
-        w._remote_stages[engine_id] = remote_stage(
-            region_pairs_by_index(1),
-            region_num_blocks=[100],
-            xfer_side_handles={r: 1000 + r for r in d_ranks},
-        )
-        w.src_xfer_handles_by_block_size = {16: 2000}
+        # The push direction's ranges write the replicated latent to every
+        # D rank (see test_tp_mapping).
+        w.source_ranks = {engine_id: [tuple(d_ranks)]}
+        w.remote_group_ids = {engine_id: [0]}
+        w._remote_physical_blocks_per_group = {engine_id: [1]}
+        stage = remote_stage(w, engine_id)
+        stage.pairs = region_pairs_by_index(1)
+        stage.xfer_side_handles = {r: 1000 + r for r in d_ranks}
         w._remote_agents = {engine_id: {(0, r): f"agent-{r}" for r in d_ranks}}
         return w, engine_id
 
-    def test_mla_hetero_tp_writes_every_d_rank(self, monkeypatch: pytest.MonkeyPatch):
+    @staticmethod
+    def _req(engine_id):
         from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
             RemoteMeta,
             ReqMeta,
         )
 
-        w, engine_id = self._mla_worker_writing_to(
-            d_ranks=(0, 1), monkeypatch=monkeypatch
-        )
-
-        written: list[int] = []
-
-        def _fake_xfer(**kw):
-            rank = kw["read_spec"].remote_rank
-            written.append(rank)
-            return 1000 + rank  # in-flight handle, as the real method returns
-
-        w._xfer_blocks = _fake_xfer
-
-        meta = ReqMeta(
+        return ReqMeta(
             local_block_ids=([100, 101],),
             local_physical_block_ids=([100, 101],),
             tp_size=1,
@@ -2272,7 +1767,19 @@ class TestPushWriterMlaReplication:
             ),
         )
 
-        w._xfer_blocks_for_req(req_id="p-req", meta=meta)
+    def test_mla_hetero_tp_writes_every_d_rank(self):
+        w, engine_id = self._mla_worker_writing_to(d_ranks=(0, 1))
+
+        written: list[int] = []
+
+        def _fake_xfer(**kw):
+            rank = kw["remote_rank"]
+            written.append(rank)
+            return 1000 + rank  # in-flight handle, as the real method returns
+
+        w._xfer_blocks = _fake_xfer
+
+        w._xfer_blocks_for_req(req_id="p-req", meta=self._req(engine_id))
 
         # Every handshook D rank must receive a real WRITE of the latent...
         assert sorted(written) == [0, 1]
@@ -2282,84 +1789,16 @@ class TestPushWriterMlaReplication:
         # engine thread never sees a partial set and double-frees the request.
         assert sorted(w._sending_transfers["p-req"]) == [1000, 1001]
 
-    def test_csa_linear_writes_every_group_to_each_target(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
-        from types import SimpleNamespace
+    def test_replica_rank_with_nothing_to_write_finishes_at_once(self):
+        """With P TP > D TP, another P rank writes the replicated latent; this
+        one writes nothing and reports the request done rather than holding its
+        blocks until the lease expires."""
+        w, engine_id = self._mla_worker_writing_to(d_ranks=())
+        w._xfer_blocks = MagicMock(side_effect=AssertionError("nothing to write"))
 
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
-            RemoteMeta,
-            ReqMeta,
-        )
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
-            TPMapping,
-        )
+        w._xfer_blocks_for_req(req_id="p-req", meta=self._req(engine_id))
 
-        engine_id = "decode-engine"
-        w = _StubWriterWorker.fresh()
-        w.world_size = 2
-        w.use_mla = False
-        w._has_mamba = True
-        w._is_csa_linear = True
-        w.nixl_wrapper = MagicMock()
-        w.transfer_topo = MagicMock()
-        w.transfer_topo.get_engine_info.return_value = SimpleNamespace(
-            remote_tp_size=4,
-            remote_block_size=16,
-            remote_physical_blocks_per_logical=1,
-        )
-        w.transfer_topo.tp_ratio.return_value = -2
-        w.transfer_topo.handshake_target_ranks.return_value = (0, 1)
-        w.tp_mappings = {
-            engine_id: TPMapping(
-                source_ranks_per_group=((0,), (0,), (0, 1), (0, 1)),
-                all_source_ranks=(0, 1),
-                rank_to_attention_slot={0: 0, 1: 0},
-                rank_offset_factor=0,
-            )
-        }
-        monkeypatch.setattr(
-            w, "_logical_to_kernel_block_ids", lambda block_ids, ratio: block_ids
-        )
-        w.region_group_ids = [0, 1, 2, 3]
-        w._remote_stages[engine_id] = remote_stage(
-            region_pairs_by_index(4, groups=[0, 1, 2, 3]),
-            region_num_blocks=[100] * 4,
-            region_group_ids=[0, 1, 2, 3],
-            xfer_side_handles={0: 1000, 1: 1001},
-        )
-        w.src_xfer_handles_by_tp_ratio = {(-2, 16): [2000, 2001]}
-
-        writes = []
-
-        def _fake_xfer(**kwargs):
-            writes.append(kwargs)
-            return 3000 + kwargs["read_spec"].remote_rank
-
-        monkeypatch.setattr(w, "_xfer_blocks", _fake_xfer)
-        block_ids = ([10], [20], [30], [40])
-        meta = ReqMeta(
-            local_block_ids=block_ids,
-            local_physical_block_ids=block_ids,
-            tp_size=2,
-            remote=RemoteMeta(
-                block_ids=([50], [60], [70], [80]),
-                host="",
-                port=0,
-                engine_id=engine_id,
-                request_id="d-req",
-            ),
-        )
-
-        w._xfer_blocks_for_req(req_id="p-req", meta=meta)
-
-        assert [write["read_spec"].remote_rank for write in writes] == [0, 1]
-        assert [write["read_spec"].local_block_ids for write in writes] == [
-            list(block_ids),
-            list(block_ids),
-        ]
-        assert [write["local_xfer_side_handle"] for write in writes] == [2000, 2001]
-        assert sorted(w._sending_transfers["p-req"]) == [3000, 3001]
+        assert w._pop_done_transfers(w._sending_transfers) == ({"p-req"}, set())
 
 
 class TestPushPrefixCaching:
@@ -2381,10 +1820,6 @@ class TestPushPrefixCaching:
     ):
         from types import SimpleNamespace
 
-        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
-            TPMapping,
-        )
-
         w = _StubWriterWorker.fresh()
         w._has_mamba = False
         w.use_mla = False
@@ -2399,24 +1834,25 @@ class TestPushPrefixCaching:
             remote_tp_size=1,
         )
         w.transfer_topo.tp_ratio.return_value = 1
-        w.tp_mappings = {
-            engine_id: TPMapping(
-                source_ranks_per_group=((0,),),
-                all_source_ranks=(0,),
-                rank_to_attention_slot={0: 0},
-                rank_offset_factor=0,
-            )
+        assert isinstance(w.transfer_topo, MagicMock)
+        w.transfer_topo.block_size_ratio.return_value = 1
+        w.source_ranks = {engine_id: [(0,)]}
+        w._remote_physical_blocks_per_group = {engine_id: [1]}
+        stage = remote_stage(w, engine_id)
+        w.remote_group_ids = {engine_id: [0]}
+        stage.pairs = region_pairs_by_index(1)
+        stage.xfer_side_handles = {0: 5000}
+        # One whole-block desc per block on both sides, so desc ids are the
+        # block ids.
+        stage.desc_starts = {
+            0: {
+                0: (
+                    np.array([0], dtype=np.int32),
+                    np.array([0], dtype=np.int32),
+                )
+            }
         }
-        w.dst_num_blocks = {engine_id: 10_000, w.engine_id: 10_000}
-        w.region_num_blocks = [10_000]
-        w._remote_stages = {
-            engine_id: remote_stage(
-                region_pairs_by_index(1),
-                region_num_blocks=[10_000],
-                xfer_side_handles={0: 5000},
-            )
-        }
-        w.src_xfer_handles_by_block_size = {16: 2000}
+        stage.local_descs = MagicMock(handle=2000)
 
         # Stub only the NIXL WRITE; kernel expansion, prefix-cache trim, desc
         # computation and count assertions all run for real.
@@ -2465,14 +1901,12 @@ class TestPushPrefixCaching:
 
     @pytest.mark.parametrize("groups_match", [False, True])
     def test_push_requires_each_layer_in_the_same_cache_group(
-        self, groups_match, monkeypatch: pytest.MonkeyPatch
+        self, groups_match, monkeypatch
     ):
-        """A layer in a pooled remote region still receives its blocks; a layer
-        in another cache group on D is refused."""
+        """A layer in another cache group on D is refused."""
         w, engine_id = self._worker_driving_xfer(monkeypatch=monkeypatch)
-        stage = w._remote_stages[engine_id][0]
-        stage.region_group_ids = [-1]
-        stage.pairs.groups_match = groups_match
+        # Group 0 of the peer != our group 0 means the layouts differ.
+        w.remote_group_ids[engine_id] = [0] if groups_match else [1]
         reg = _registration_data("req-groups", local_block_ids=([500, 501],))
 
         if not groups_match:
@@ -2506,9 +1940,8 @@ def _agent_metadata(
         block_strides=list(block_lens if block_strides is None else block_strides),
         kv_cache_layout="LBHNC",
         block_size=16,
-        ssm_sizes=(0, 0),
         attn_backend_name="FLASH_ATTN",
-        physical_blocks_per_logical_kv_block=1,
+        physical_blocks_per_group=[1],
         region_members=region_layers,
     )
 
@@ -2527,148 +1960,94 @@ def _layer_routing_worker(
     worker.kv_cache_config = MagicMock(transfer_group_index_by_layer=group_by_layer)
     worker._group_spec_types = (AttentionSpec,) * (max(group_by_layer.values()) + 1)
     worker.transfer_topo = MagicMock()
-    worker.region_group_ids = [
-        groups.pop() if len(groups := {group_by_layer[n] for n in layers}) == 1 else -1
-        for layers in region_layers
-    ]
+    worker.region_group_ids = [group_by_layer[layers[0]] for layers in region_layers]
     worker.block_len_per_layer = [128] * len(region_layers)
-    worker._region_is_mla = [False] * len(region_layers)
     worker._set_region_layers(region_layers)
     return worker
 
 
-def test_shared_region_reads_once_per_group_from_one_descriptor_list():
-    """A region shared by two cache groups keeps one descriptor list and is
-    read at each group's blocks."""
-    worker = _layer_routing_worker(
-        [["a", "a.swa"], ["b"]], {"a": 0, "a.swa": 1, "b": 0}
+def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarray]:
+    """Prepare desc lists moving every paired block whole with remote rank 0,
+    and return them expanded to one row per block."""
+    engine_id = metadata.engine_id
+    num_remote = len(metadata.kv_caches_base_addr)
+    stage = remote_stage(worker, engine_id)
+    stage.pairs = pairs
+    stage.byte_ranges = [
+        {0: [(0, 0, worker.block_len_per_layer[local])]} for local in pair_locals(pairs)
+    ]
+    stage.region_num_blocks = metadata.region_num_blocks or (
+        [metadata.num_blocks] * num_remote
     )
-    pairs = worker._pair_regions(
-        _agent_metadata([["a", "a.swa"], ["b"]], [0xA000, 0xB000], [128, 128])
+    worker.nixl_memory_type = "VRAM"
+    worker.kv_caches_base_addr = {worker.engine_id: {worker.tp_rank: base_addresses}}
+    worker.block_stride_per_layer = getattr(
+        worker, "block_stride_per_layer", list(worker.block_len_per_layer)
     )
-    assert (pairs.local, pairs.group) == ([0, 0, 1], [0, 1, 0])
-    desc_ids = worker._compute_desc_ids(
-        block_ids=[[1, 2], [5]],
-        dst_num_blocks=10,
-        block_size_ratio=None,
-        physical_blocks_per_logical=1,
-        region_num_blocks=[4, 7],
-        pairs=(pairs.local, pairs.group),
-    )
-    assert desc_ids.tolist() == [1, 2, 5, 6, 5]
+    worker.device_id = 0
+    worker._mixed_mem_types = False
+    worker.region_mem_types = ["VRAM"] * len(base_addresses)
+    lists: list[np.ndarray] = []
+
+    def prep_xfer_dlist(agent, descs, **_) -> int:
+        lists.append(expand_strided_descs(descs))
+        return len(lists) - 1
+
+    worker.nixl_wrapper = MagicMock()
+    worker.nixl_wrapper.prep_xfer_dlist.side_effect = prep_xfer_dlist
+    worker._prep_descs(metadata, 0, "remote-agent", 1, stage)
+    return lists
 
 
 def test_layer_metadata_round_trip():
     metadata = _agent_metadata([["L0", "L1"]], [0x10000], [256])
     metadata.region_num_blocks = [4]
-    metadata.region_group_ids = [-1]
-    metadata.region_names = ["L0"]
+    metadata.region_group_ids = [0]
     metadata.region_mem_types = ["VRAM"]
-    metadata.layer_group_ids = {"L0": 0, "L1": 1}
+    metadata.layer_group_ids = {"L0": 0, "L1": 0}
 
     encoded = msgspec.msgpack.encode(metadata)
     assert msgspec.msgpack.Decoder(NixlAgentMetadata).decode(encoded) == metadata
 
 
-@pytest.mark.parametrize(
-    ("l0_layout", "error"),
-    [
-        ((-1, 64), "escapes its block"),
-        ((0, 0), "escapes its block"),
-        ((200, 64), "escapes its block"),
-        (None, "without a layout"),
-    ],
-)
-def test_packed_row_expansion_rejects_invalid_page_layout(l0_layout, error):
+def test_push_requires_identical_block_sizes():
     worker = _layer_routing_worker([["L0"]], {"L0": 0})
-    metadata = _agent_metadata([["L0", "L1"]], [0x10000], [256])
-    metadata.packed_member_layouts = {"L1": (128, 64)}
-    if l0_layout is not None:
-        metadata.packed_member_layouts["L0"] = l0_layout
-    with pytest.raises(AssertionError, match=error):
-        worker._pair_regions(metadata)
-
-
-def test_pairing_expands_packed_rows_alongside_nonpacked_regions():
-    worker = _layer_routing_worker([["a"], ["b"]], {"a": 0, "b": 1})
-    worker.block_len_per_layer = [64, 128]
-    metadata = _agent_metadata(
-        [["a", "other"], ["b"]], [0x1000, 0x2000], [192, 128], [256, 128]
-    )
-    metadata.packed_member_layouts = {"a": (64, 64), "other": (128, 64)}
-
-    pairs = worker._pair_regions(metadata)
-    worker._select_remote_regions(metadata, pairs.remote_regions)
-
-    assert (pairs.remote, pairs.local) == ([0, 1], [0, 1])
-    assert metadata.kv_caches_base_addr == [0x1040, 0x2000]
-    assert metadata.block_lens == [64, 128]
-    assert metadata.block_strides == [256, 128]
-
-
-def test_pairing_keeps_pooled_regions_once():
-    worker = _layer_routing_worker(
-        [["a", "a.swa"], ["b"]], {"a": 0, "a.swa": 1, "b": 0}
-    )
-    metadata = _agent_metadata([["a", "a.swa"], ["b"]], [0xA000, 0xB000], [128, 128])
-    metadata.region_num_blocks = [4, 6]
-    metadata.region_group_ids = [-1, 0]
-
-    pairs = worker._pair_regions(metadata)
-
-    assert pairs.remote_regions == [0, 1]
-    assert (pairs.remote, pairs.local, pairs.group) == (
-        [0, 0, 1],
-        [0, 0, 1],
-        [0, 1, 0],
-    )
-    assert pairs.groups_match
-
-
-@pytest.mark.parametrize(
-    ("remote_layer_groups", "groups_match"),
-    [({"a": 0, "a.swa": 1, "b": 0}, True), ({"a": 0, "a.swa": 0, "b": 0}, False)],
-)
-def test_pairing_compares_each_layer_s_group_in_a_shared_region(
-    remote_layer_groups, groups_match
-):
-    """A region shared by two groups advertises group -1, so only the
-    per-layer groups show that the peer puts a layer in another group (here P
-    treats its sliding-window layer as full attention)."""
-    worker = _layer_routing_worker(
-        [["a", "a.swa"], ["b"]], {"a": 0, "a.swa": 1, "b": 0}
-    )
-    metadata = _agent_metadata([["a", "a.swa"], ["b"]], [0xA000, 0xB000], [128, 128])
-    metadata.region_group_ids = [-1, 0]
-    metadata.layer_group_ids = remote_layer_groups
-
-    assert worker._pair_regions(metadata).groups_match is groups_match
+    worker.pcp_size = 1
+    worker._physical_blocks_per_logical_kv_block = 1
+    metadata = _agent_metadata([["L0"]], [0x10000], [128])
+    validate_remote_parallel_config(worker.pcp_size, worker.dcp_size, metadata)
+    validate_push_block_sizes(worker, metadata)
+    metadata.block_size = 32
+    with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
+        validate_push_block_sizes(worker, metadata)
 
 
 def test_pairing_keeps_a_pp_stage_s_regions():
     worker = _layer_routing_worker([["l2"], ["l3"]], {"l2": 0, "l3": 1})
+    worker.block_len_per_layer = [65536, 32768]
+    worker.region_num_blocks = [4, 8]
     metadata = _agent_metadata(
         [["l2"], ["l0"], ["l3"], ["l1"]],
-        [0xC000, 0xA000, 0xD000, 0xB000],
+        [0xC0000, 0xA0000, 0xD0000, 0xB0000],
         [65536, 65536, 32768, 32768],
         [131072, 131072, 65536, 65536],
     )
     metadata.region_num_blocks = [4, 6, 8, 10]
     metadata.region_group_ids = [0, 0, 1, 1]
-    metadata.region_names = ["l2", "l0", "l3", "l1"]
     metadata.region_mem_types = ["VRAM"] * 4
 
-    pairs = worker._pair_regions(metadata)
-    worker._select_remote_regions(metadata, pairs.remote_regions)
+    pairs, _ = worker._pair_regions(metadata)
+    assert (pair_remotes(pairs), pair_locals(pairs), pair_groups(pairs)) == (
+        [0, 2],
+        [0, 1],
+        [0, 1],
+    )
 
-    assert (pairs.remote, pairs.local, pairs.group) == ([0, 1], [0, 1], [0, 1])
-    assert metadata.kv_caches_base_addr == [0xC000, 0xD000]
-    assert metadata.block_lens == [65536, 32768]
-    assert metadata.block_strides == [131072, 65536]
-    assert metadata.region_num_blocks == [4, 8]
-    assert metadata.region_group_ids == [0, 1]
-    assert metadata.region_names == ["l2", "l3"]
-    assert metadata.region_mem_types == ["VRAM", "VRAM"]
+    # Only the stage's layers are addressed on the peer.
+    _, remote_descs = _prep_whole_blocks(worker, metadata, pairs, [0x1000, 0x80000])
+    assert remote_descs.tolist() == [
+        [0xC0000 + block * 131072, 65536, 7] for block in range(4)
+    ] + [[0xD0000 + block * 65536, 32768, 7] for block in range(8)]
 
 
 @pytest.mark.parametrize(
@@ -2680,60 +2059,41 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
 ):
     """A PP split can leave each stage a different mix of attention types.
 
-    Stage 1 owns L3 (full) pooled with L4 (sliding) in region 0, and L5 (full)
-    alone in region 1. The consumer holds every layer and pools them
-    differently, so region indices cannot be paired positionally.
+    Stage 1 owns L3 and L5 (full) and L4 (sliding). The consumer holds every
+    layer in another order, so region indices cannot be paired positionally.
     """
-    worker = _layer_routing_worker([["L3", "L4"], ["L5"]], {"L3": 0, "L4": 1, "L5": 0})
-    worker.block_stride_per_layer = [256, 512]
+    worker = _layer_routing_worker(
+        [["L3"], ["L4"], ["L5"]], {"L3": 0, "L4": 1, "L5": 0}
+    )
+    worker.block_stride_per_layer = [256, 256, 512]
     worker.num_blocks = 4
-    worker.region_num_blocks = local_num_blocks
+    worker.region_num_blocks = [*local_num_blocks, local_num_blocks[0]]
     worker.device_id = 0
 
     consumer = _agent_metadata(
-        [["L0", "L1"], ["L3", "L2"], ["L5", "L4"]],
-        [0xA000, 0xB000, 0xC000],
-        [128, 128, 128],
-        [256, 512, 1024],
+        [["L0"], ["L5"], ["L4"], ["L3"]],
+        [0xA000, 0xB000, 0xC000, 0xD000],
+        [128, 128, 128, 128],
+        [256, 512, 1024, 256],
     )
     consumer.num_blocks = 4
-    consumer.region_num_blocks = remote_num_blocks
-    pairs = worker._pair_regions(consumer)
-    worker._select_remote_regions(consumer, pairs.remote_regions)
+    consumer.region_num_blocks = [*remote_num_blocks, remote_num_blocks[0]]
+    pairs, _ = worker._pair_regions(consumer)
 
-    # L3 -> remote region 1, L4 and L5 -> 2; region 0 holds no local layer.
-    assert consumer.kv_caches_base_addr == [0xB000, 0xC000]
+    # L5 -> remote region 1, L4 -> 2, L3 -> 3; region 0 holds no local layer.
+    assert (pair_remotes(pairs), pair_locals(pairs)) == ([1, 2, 3], [2, 1, 0])
 
-    plan = TPMapping(((0,), (0,)), (0,), {0: 0}, 0)
-    # Builders emit one strided run per region; expand to per-block descriptors.
-    local_descs = expand_strided_descs(
-        worker._build_fa_local([0x1000, 0x2000], block_size_ratio=1)
+    # Every region moves whole blocks from remote rank 0.
+    local_descs, remote_descs = _prep_whole_blocks(
+        worker, consumer, pairs, [0x1000, 0x2000, 0x3000]
     )
-    remote_descs = expand_strided_descs(
-        worker._build_fa_remote(
-            plan, consumer, block_size_ratio=1, local_region_ids=pairs.partner
-        )
+    local_ids, remote_ids = worker._compute_desc_ids(
+        remote_stage(worker, consumer.engine_id), 0, [[1, 2], [3]], [[0, 1], [2]]
     )
-    local_ids = worker._compute_desc_ids(
-        [[1, 2], [3]],
-        4,
-        None,
-        1,
-        region_num_blocks=local_num_blocks,
-        pairs=(pairs.local, pairs.group),
-    )
-    remote_ids = worker._compute_desc_ids(
-        [[0, 1], [2]],
-        4,
-        None,
-        1,
-        region_num_blocks=consumer.region_num_blocks,
-        pairs=(pairs.remote, pairs.group),
-    )
-    assert len(local_descs) == sum(local_num_blocks)
-    assert len(remote_descs) == sum(consumer.region_num_blocks)
+    assert len(local_descs) == sum(worker.region_num_blocks)
+    assert len(remote_descs) == sum(consumer.region_num_blocks[1:])
 
-    # Each pair addresses the same layer's blocks despite different pooling
+    # Each pair addresses the same layer's blocks despite different orders
     # and strides. L3 and L5 use group 0; L4 uses group 1.
     assert sorted(
         zip(
@@ -2742,11 +2102,11 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
             strict=True,
         )
     ) == [
-        ([0x1100, 128, 0], [0xB000, 128, 7]),
-        ([0x1200, 128, 0], [0xB200, 128, 7]),
-        ([0x1300, 128, 0], [0xC800, 128, 7]),
-        ([0x2200, 128, 0], [0xC000, 128, 7]),
-        ([0x2400, 128, 0], [0xC400, 128, 7]),
+        ([0x1100, 128, 0], [0xD000, 128, 7]),
+        ([0x1200, 128, 0], [0xD100, 128, 7]),
+        ([0x2300, 128, 0], [0xC800, 128, 7]),
+        ([0x3200, 128, 0], [0xB000, 128, 7]),
+        ([0x3400, 128, 0], [0xB200, 128, 7]),
     ]
 
 
@@ -2759,7 +2119,6 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
         ([["a"], ["b"]], 2, [["a"]], RuntimeError, "does not hold the KV layers"),
         # Only a PP stage may hold a slice of the peer's layers.
         ([["a"]], 1, [["a"], ["b"]], RuntimeError, "has no counterpart here"),
-        ([["a"]], 2, [["a"], ["a"]], NotImplementedError, "spans 2 NIXL regions"),
     ],
 )
 def test_pairing_rejects_unpairable_peers(
@@ -2777,24 +2136,12 @@ def test_pairing_rejects_unpairable_peers(
         worker._pair_regions(metadata)
 
 
-def test_pairing_pairs_split_layers_in_order():
-    """A layer registered as two regions (K and V apart) pairs them in order."""
-    worker = _layer_routing_worker([["a"], ["a"]], {"a": 0})
-    metadata = _agent_metadata([["a"], ["a"]], [0xA000, 0xB000], [128, 128])
-
-    pairs = worker._pair_regions(metadata)
-
-    assert worker._regions_by_layer == {"a": [0, 1]}
-    assert (pairs.remote, pairs.local) == ([0, 1], [0, 1])
-
-
 @pytest.mark.parametrize(
     "field",
     [
         "block_lens",
         "region_num_blocks",
         "region_group_ids",
-        "region_names",
         "region_mem_types",
     ],
 )
@@ -2807,35 +2154,50 @@ def test_pairing_rejects_inconsistent_region_geometry(field):
         worker._pair_regions(metadata)
 
 
-def test_head_sharded_draft_push_rejects_heterogeneous_tp():
-    """Push mode writes a head-sharded draft's KV under an MLA target only at
-    equal TP; heterogeneous TP is the pull path's job."""
-    w = _StubWriterWorker.fresh()
-    w._head_sharded_draft_regions = {1}
-    w.transfer_topo = MagicMock(tp_size=4)
-    meta = MagicMock(spec=NixlAgentMetadata)
-    with patch.object(
-        NixlBaseConnectorWorker, "_validate_remote_agent_handshake", return_value=None
-    ):
-        w._validate_remote_agent_handshake(meta, remote_tp_size=4)
-        with pytest.raises(NotImplementedError, match="push mode"):
-            w._validate_remote_agent_handshake(meta, remote_tp_size=1)
+def test_push_requires_equal_dcp():
+    """Push pairs DCP shards rank to rank; unequal shard counts are the pull
+    path's job."""
+    worker = _layer_routing_worker([["a"]], {"a": 0})
+    worker.dcp_size = 2
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.get_engine_info.return_value = MagicMock(
+        remote_tp_size=1, remote_dcp_size=1
+    )
+    metadata = _agent_metadata([["a"]], [0xA000], [128])
+    metadata.dcp_size = 1
+
+    with pytest.raises(NotImplementedError, match="same DCP size"):
+        validate_remote_agent_handshake(
+            worker, metadata, remote_tp_size=1, remote_dcp_size=1
+        )
 
 
-def test_layer_handshake_rejects_unsupported_geometry():
+@pytest.mark.parametrize(
+    ("local_block_size", "remote_block_size", "remote_tp_size", "error"),
+    [
+        (32, 16, 1, "identical P/D block sizes"),
+        (16, 32, 1, "identical P/D block sizes"),
+        (16, 16, 2, "decode TP greater"),
+    ],
+)
+def test_layer_handshake_rejects_unsupported_geometry(
+    local_block_size: int, remote_block_size: int, remote_tp_size: int, error: str
+):
     """Reject unsupported peers without registering agents or transfer state."""
     metadata = _agent_metadata([["a"]], [0xA000], [128])
+    metadata.block_size = remote_block_size
     worker = _layer_routing_worker([["a"]], {"a": 0})
+    worker.block_size = local_block_size
     worker.block_len_per_layer = [128]
     worker.use_mla = False
     worker.nixl_wrapper = MagicMock()
     worker.kv_caches_base_addr = defaultdict(dict)
     worker.dst_num_blocks = {}
-    worker.tp_mappings = {}
+    worker.source_ranks = {}
     worker.transfer_topo = TransferTopology(
         tp_rank=0,
         tp_size=1,
-        block_size=16,
+        block_size=local_block_size,
         engine_id=worker.engine_id,
         is_mla=False,
         is_mamba=False,
@@ -2843,31 +2205,15 @@ def test_layer_handshake_rejects_unsupported_geometry():
         attn_backends=[],
     )
 
-    with pytest.raises(NotImplementedError, match="decode TP greater"):
-        worker.add_remote_agent(metadata, remote_tp_size=2)
+    with pytest.raises(NotImplementedError, match=error):
+        worker.add_remote_agent(metadata, remote_tp_size=remote_tp_size)
     worker.nixl_wrapper.add_remote_agent.assert_not_called()
     worker.nixl_wrapper.prep_xfer_dlist.assert_not_called()
-    assert not worker.tp_mappings
+    assert not worker.source_ranks
     assert not worker.dst_num_blocks
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)
-
-
-@pytest.mark.parametrize(
-    ("remote_block_size", "remote_ppl"), [(8, 1), (32, 1), (16, 2)]
-)
-def test_push_handshake_rejects_different_block_sizes(
-    remote_block_size: int, remote_ppl: int
-):
-    metadata = _agent_metadata([["a"]], [0xA000], [128])
-    metadata.block_size = remote_block_size
-    metadata.physical_blocks_per_logical_kv_block = remote_ppl
-    worker = _layer_routing_worker([["a"]], {"a": 0})
-    worker.pcp_size = 1
-
-    with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
-        worker._validate_remote_parallel_config(metadata)
 
 
 class TestPushWriterUcxProgress:
@@ -2941,7 +2287,9 @@ class TestPushWriterUcxProgress:
         assert "req-fast" not in w._reqs_to_send
         assert not w.xfer_stats.is_empty()
 
-    def test_writer_completed_push_not_falsely_expired_before_get_results(self):
+    def test_writer_completed_push_not_falsely_expired_before_get_results(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """A WRITE that finished on the writer thread after its lease passed
         must still be reported as sent rather than reaped as expired."""
         w = _StubWriterWorker.fresh()
@@ -2952,8 +2300,8 @@ class TestPushWriterUcxProgress:
         )
         w.transfer_topo = MagicMock()
         w._replicated_pcp_done_sending = set()
-        w._cleanup_remote_engines = lambda: None
-        w._sync_device_after_direct_recv = lambda done: None
+        monkeypatch.setattr(w, "_cleanup_remote_engines", lambda: None)
+        monkeypatch.setattr(w, "_sync_device_after_direct_recv", lambda done: None)
 
         w._reqs_to_send["req-late"] = time.perf_counter() - 1.0
         w._reqs_to_process.add("req-late")
@@ -2968,7 +2316,9 @@ class TestPushWriterUcxProgress:
         assert w.xfer_stats.data["num_kv_expired_reqs"] == []
         assert "req-late" not in w._inflight_pushes
 
-    def test_writer_counts_an_unreleasable_failed_write_once(self):
+    def test_writer_counts_an_unreleasable_failed_write_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """A failed WRITE whose handle cannot be released stays outstanding;
         later writer polls leave it to the main thread instead of recounting
         the failure every millisecond."""
@@ -2976,7 +2326,7 @@ class TestPushWriterUcxProgress:
         w.nixl_wrapper = MagicMock()
         w.nixl_wrapper.check_xfer_state.return_value = "ERR"
         w.nixl_wrapper.release_xfer_handle.side_effect = RuntimeError("busy")
-        w._log_failure = MagicMock()
+        monkeypatch.setattr(w, "_log_failure", MagicMock())
         w._inflight_pushes["req-bad"] = "decode-engine"
         w._sending_transfers["req-bad"] = [9]
 
@@ -2989,12 +2339,16 @@ class TestPushWriterUcxProgress:
         assert failed[0][1] == {"req-bad"} and failed[0][3] == 1
         assert w._sending_transfers["req-bad"] == [9]
 
-    def test_writer_loop_polls_notifs_while_recvs_active(self):
+    def test_writer_loop_polls_notifs_while_recvs_active(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """On decode, active receives keep the writer polling `get_new_notifs`
         until the main thread drains the completed receive."""
         w = _StubWriterWorker.fresh()
-        w._send_heartbeats = lambda metadata: None
-        w._logical_to_kernel_block_ids = lambda blocks, ratio: blocks
+        monkeypatch.setattr(w, "_send_heartbeats", lambda metadata: None)
+        monkeypatch.setattr(
+            w, "_logical_to_kernel_block_ids", lambda blocks, ratio: blocks
+        )
         w.nixl_wrapper = MagicMock()
 
         notif_calls = 0

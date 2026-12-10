@@ -17,8 +17,10 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
     get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import (
@@ -234,6 +236,20 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+        # Per-version memoization for read-only prefix probes (`get_num_cached_tokens`),
+        # invalidated automatically whenever any cached block hash is inserted,
+        # evicted, or cleared.
+        self._cached_tokens_probe_version: int = -1
+        self._cached_tokens_probe_cache: dict[
+            str, tuple[int, int, bytes | None, int]
+        ] = {}
+
+    @property
+    def prefix_cache_version(self) -> int:
+        version = self.block_pool.cached_block_hash_to_block.version
+        if self.ssm_block_pool is not None:
+            version += self.ssm_block_pool.cached_block_hash_to_block.version
+        return version
 
     @property
     def usage(self) -> float:
@@ -281,9 +297,30 @@ class KVCacheManager:
         """
         if not self.prefix_cache_lookup_enabled(request):
             return 0
+        version = self.prefix_cache_version
+        if version != self._cached_tokens_probe_version:
+            self._cached_tokens_probe_version = version
+            self._cached_tokens_probe_cache.clear()
+        block_hashes = request.block_hashes
+        tail_hash = block_hashes[-1] if block_hashes else None
+        req_id = request.request_id
+        cached = self._cached_tokens_probe_cache.get(req_id)
+        if (
+            cached is not None
+            and cached[0] == request.num_tokens
+            and cached[1] == len(block_hashes)
+            and cached[2] == tail_hash
+        ):
+            return cached[3]
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            block_hashes, request.num_tokens - 1
+        )
+        self._cached_tokens_probe_cache[req_id] = (
+            request.num_tokens,
+            len(block_hashes),
+            tail_hash,
+            num_computed_tokens,
         )
         return num_computed_tokens
 
@@ -425,9 +462,112 @@ class KVCacheManager:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         num_local = per_group_hits[fa_group_id]
+        for group_blocks, hit, manager in zip(
+            computed, per_group_hits, coordinator.single_type_managers
+        ):
+            if hit < num_local and isinstance(manager, SlidingWindowManager):
+                # The connector loads only blocks the request does not share,
+                # so a shared block that a lagging hit ends in would stay stale.
+                del group_blocks[hit // manager.block_size :]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
+
+    def get_computed_blocks_for_hybrid_assembly(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, KVCacheBlocks, int]:
+        """Single-pass split lookup returning both non-Mamba-only and full local
+        prefix cache hits for connectors supporting hybrid state assembly.
+
+        Returns `(non_mamba_blocks, non_mamba_hit_len, full_blocks, full_hit_len)`.
+        """
+        if not self.prefix_cache_lookup_enabled(request):
+            return (
+                self.empty_kv_cache_blocks,
+                0,
+                self.empty_kv_cache_blocks,
+                0,
+            )
+
+        coordinator = self.coordinator
+        if not (
+            self.kv_cache_config.has_mamba_layers
+            and isinstance(coordinator, HybridKVCacheCoordinator)
+        ):
+            blocks, num_local, _ = self.get_computed_blocks(
+                request, max_cache_hit_length
+            )
+            return blocks, num_local, blocks, num_local
+
+        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        (
+            non_mamba_raw,
+            non_mamba_hit_len,
+            full_raw,
+            full_hit_len,
+        ) = coordinator.find_longest_cache_hit_split_mamba(
+            request.block_hashes, max_cache_hit_length, request.num_tokens
+        )
+        if (
+            full_hit_len > 0
+            and non_mamba_hit_len == full_hit_len
+            and self.enable_kv_cache_events
+            and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+        ):
+            coordinator.emit_cached_block_events(request, full_raw)
+        return (
+            self.create_kv_cache_blocks(non_mamba_raw),
+            non_mamba_hit_len,
+            self.create_kv_cache_blocks(full_raw),
+            full_hit_len,
+        )
+
+    def slice_hybrid_assembly_blocks(
+        self,
+        non_mamba_blocks: KVCacheBlocks,
+        target_tokens: int,
+        request: Request,
+    ) -> KVCacheBlocks | None:
+        """Slice a non-Mamba local hit to `target_tokens` for hybrid state
+        assembly (GPU non-Mamba + external Mamba state).
+
+        Sets Mamba group lists to `[]`. Re-verifies plain (non-DFlash) sliding
+        window and chunked-local groups at `target_tokens`; returns `None` if a
+        re-verified group no longer covers `target_tokens`.
+        """
+        sliced: list[list[KVCacheBlock]] = []
+        for group_id, (group_blocks, manager, group) in enumerate(
+            zip(
+                non_mamba_blocks.blocks,
+                self.coordinator.single_type_managers,
+                self.kv_cache_config.kv_cache_groups,
+                strict=True,
+            )
+        ):
+            if not group.prefix_cacheable or isinstance(manager, MambaManager):
+                sliced.append([])
+                continue
+            if isinstance(manager, (FullAttentionManager, DFlashSlidingWindowManager)):
+                num_blocks = cdiv(target_tokens, manager.block_size)
+                if num_blocks > len(group_blocks):
+                    return None
+                sliced.append(list(group_blocks[:num_blocks]))
+                continue
+            verified_blocks, verified_len = type(manager).find_longest_cache_hit(
+                block_hashes=request.block_hashes,
+                max_length=target_tokens,
+                kv_cache_group_ids=[group_id],
+                block_pool=manager.block_pool,
+                block_size=manager.group_block_size,
+                manager_config=manager.manager_config,
+                alignment_tokens=manager.cache_hit_alignment_tokens,
+                dcp_world_size=manager.dcp_world_size,
+                num_request_tokens=request.num_tokens,
+            )
+            if verified_len != target_tokens:
+                return None
+            sliced.append(verified_blocks[0])
+        return self.create_kv_cache_blocks(tuple(sliced))
 
     def allocate_slots(
         self,
@@ -443,6 +583,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        allocate_external_mamba_state: bool = False,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -477,6 +618,9 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            allocate_external_mamba_state: If True and
+                `num_external_computed_tokens == 0`, allocate the missing
+                Mamba state block for hybrid cross-tier assembly.
 
         Blocks layout:
         ```
@@ -598,6 +742,8 @@ class KVCacheManager:
                     num_tokens_main_model=full_num_tokens,
                     apply_admission_cap=True,
                     prefill_end=prefill_end,
+                    num_prompt_tokens=request.num_prompt_tokens,
+                    allocate_external_mamba_state=allocate_external_mamba_state,
                 )
                 if (
                     blocks_by_pool[self.ssm_block_pool]
@@ -616,6 +762,8 @@ class KVCacheManager:
                     num_tokens_main_model=full_num_tokens,
                     apply_admission_cap=True,
                     prefill_end=prefill_end,
+                    num_prompt_tokens=request.num_prompt_tokens,
+                    allocate_external_mamba_state=allocate_external_mamba_state,
                 )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
@@ -655,6 +803,8 @@ class KVCacheManager:
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                allocate_external_mamba_state=allocate_external_mamba_state,
             )
             if (
                 blocks_by_pool[self.ssm_block_pool]
@@ -673,6 +823,8 @@ class KVCacheManager:
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                allocate_external_mamba_state=allocate_external_mamba_state,
             )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -697,6 +849,7 @@ class KVCacheManager:
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
+            or allocate_external_mamba_state
         ):
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
@@ -707,6 +860,7 @@ class KVCacheManager:
                 num_external_computed_tokens=num_external_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+                allocate_external_mamba_state=allocate_external_mamba_state,
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(
@@ -720,6 +874,17 @@ class KVCacheManager:
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
+
+        for mgr in self.coordinator.single_type_managers:
+            if isinstance(mgr, MambaManager):
+                mgr.prepare_prefill_checkpoint(
+                    request=request,
+                    total_computed_tokens=num_local_computed_tokens
+                    + num_external_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    prefill_end=prefill_end,
+                    retention_interval=self.coordinator.retention_interval,
+                )
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -743,6 +908,7 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self._cached_tokens_probe_cache.pop(request.request_id, None)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -870,9 +1036,9 @@ class KVCacheManager:
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
         cached_tokens: int | None = None
-        for group, blocks in zip(
+        for group, manager in zip(
             self.kv_cache_config.kv_cache_groups,
-            self.get_blocks(request.request_id).blocks,
+            self.coordinator.single_type_managers,
         ):
             if not group.prefix_cacheable:
                 continue
@@ -880,13 +1046,7 @@ class KVCacheManager:
                 # Cross-attention groups are not prefix cached.
                 continue
 
-            # Coverage grows along the block table: the last hashed block has the most.
-            group_cached_tokens = 0
-            for block in reversed(blocks):
-                if block.block_hash_num_tokens:
-                    group_cached_tokens = block.block_hash_num_tokens
-                    break
-
+            group_cached_tokens = manager.estimate_cached_tokens(request.request_id)
             cached_tokens = (
                 group_cached_tokens
                 if cached_tokens is None
@@ -918,8 +1078,9 @@ class KVCacheManager:
     ) -> KVCacheBlocks:
         """Return a lookup-result view truncated at an aligned token endpoint.
 
-        An external hit can supply the final Mamba state even when the local
-        Mamba group ends before this endpoint. Other groups must cover it.
+        An external hit can supply the final Mamba state, or the window of a
+        sliding-window group, even when that local group ends before this
+        endpoint. Other groups must cover it.
         Pure slicing: refcounts are untouched and `blocks` is not mutated.
         """
         truncated: list[list[KVCacheBlock]] = []
@@ -939,7 +1100,7 @@ class KVCacheManager:
                 continue
             assert num_computed_tokens % manager.block_size == 0
             num_blocks = num_computed_tokens // manager.block_size
-            if issubclass(group.manager_cls, MambaManager):
+            if issubclass(group.manager_cls, (MambaManager, SlidingWindowManager)):
                 num_blocks = min(num_blocks, len(group_blocks))
             else:
                 assert num_blocks <= len(group_blocks)
@@ -1001,6 +1162,26 @@ class KVCacheManager:
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
             alignment_tokens=self.state_checkpoint_alignment,
         )
+
+    def take_mamba_prefill_checkpoints(
+        self,
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+        """Drain pending detached prefill checkpoints and return their retained
+        blocks."""
+        checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+        retained_blocks: list[KVCacheBlock] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            if not isinstance(mgr, MambaManager):
+                continue
+            pending = mgr.take_pending_prefill_checkpoints()
+            if not pending:
+                continue
+            checkpoints[group_id] = {
+                req_id: (offset, block.block_id)
+                for req_id, (offset, block) in pending.items()
+            }
+            retained_blocks.extend(block for _, block in pending.values())
+        return checkpoints, retained_blocks
 
     def take_ssm_kv_cache_block_copies(
         self,

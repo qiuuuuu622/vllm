@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass
 
+import torch
+
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
@@ -51,3 +53,8 @@ class Mxfp8LinearKernel(LinearKernel[Mxfp8LinearLayerConfig]):
         externally quantized inputs, not the precision used inside the GEMM.
         """
         return weight_key == kMxfp8Static and activation_key == kMxfp8Dynamic
+
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        """Recreate process-local runtime state after pre-processed weights are
+        installed (used by the weight cache IPC loader)."""
+        return None

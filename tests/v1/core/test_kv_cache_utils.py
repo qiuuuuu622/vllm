@@ -3,11 +3,14 @@
 import copy
 import hashlib
 import importlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -35,6 +38,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -68,6 +77,7 @@ from vllm.v1.core.kv_cache_utils import (
     to_event_extra_keys,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     CircularBufferManager,
     FullAttentionManager,
     HiSparseHotManager,
@@ -1218,6 +1228,87 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys(None) is None
 
 
+def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
+    """The Rust frontend decodes KV events field by field to serve them over
+    gRPC, so it does not forward an event type or field it does not know."""
+    (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+    fields = {
+        struct.__name__: [field.encode_name for field in msgspec.structs.fields(struct)]
+        for struct in (KVEventBatch, *get_args(events))
+    }
+    assert fields == {
+        "KVEventBatch": ["ts", "events", "data_parallel_rank"],
+        "BlockStored": [
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
+        ],
+        "BlockRemoved": [
+            "block_hashes",
+            "medium",
+            "group_idx",
+            "locality",
+            "ownership",
+        ],
+        "AllBlocksCleared": [],
+    }, (
+        "KV cache events changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
+        "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
+    )
+
+
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_hash_block_tokens(hash_fn):
     parent_block_hash = BlockHash(b"123")
@@ -2076,8 +2167,6 @@ def _hybrid_prefix_match_config(
 @pytest.mark.parametrize(
     ("layout", "unit", "error_match"),
     [
-        ((768, 6144, 768, 1), 128, "SlidingWindowManager"),
-        ((768, 768, 768, 1), 128, "SlidingWindowManager"),
         ((64, None, 64, 1), 16, "scheduler block size"),
         ((1024, 8192, None, 128), 64, "per-state compression"),
     ],
@@ -2096,10 +2185,38 @@ def test_explicit_prefix_match_unit_rejects_fallback_to_scheduler_block(
         kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
 
 
+@pytest.mark.parametrize("mamba_block_size", [6144, 768])
+def test_explicit_prefix_match_unit_rejects_block_aligned_manager(
+    mamba_block_size: int,
+):
+    kv_cache_config = _hybrid_prefix_match_config(768, mamba_block_size)
+    kv_cache_config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["chunked_local"],
+            AttentionSpec(
+                block_size=768,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+            ChunkedLocalAttentionManager.config(attention_chunk_size=768),
+        )
+    )
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=128)
+    )
+
+    with pytest.raises(ValueError, match="ChunkedLocalAttentionManager"):
+        kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+
+
 @pytest.mark.parametrize(
     ("layout", "unit", "enable_prefix_caching", "expected"),
     [
         ((768, 6144, 768, 1), 768, True, (6144, 768, 768)),
+        # Sliding-window groups take fine-grained hits with an explicit unit.
+        ((768, 6144, 768, 1), 128, True, (6144, 128, 128)),
+        ((768, 768, 768, 1), 128, True, (768, 128, 128)),
         ((1024, 8192, None, 1), 128, True, (8192, 128, 128)),
         ((384, 6144, 768, 1), None, True, (6144, 384, 6144)),
         ((768, 6144, 768, 1), 128, False, (6144, 128, 6144)),

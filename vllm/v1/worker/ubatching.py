@@ -2,15 +2,35 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 from contextlib import contextmanager
+from typing import Any
 
 import torch
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
-from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
 
-logger = init_logger(__name__)
+_TORCH_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+
+
+def _is_current_stream_capturing() -> bool:
+    fn = torch.cuda.is_current_stream_capturing
+    # Capture needs an initialized device; probing without one raises on hosts
+    # without a driver.
+    if torch.cuda.is_initialized() or fn is not _TORCH_IS_CAPTURING:
+        return bool(fn())
+    return False
+
+
+def _record_stream_on_tensors(obj: Any, stream: Any) -> None:
+    """Inform the caching allocator that `stream` reads comm-stream outputs."""
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda and isinstance(stream, torch.cuda.Stream):
+            obj.record_stream(stream)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _record_stream_on_tensors(item, stream)
+
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
@@ -35,6 +55,8 @@ class UBatchContext:
         gpu_compute_done_event: torch.Event,
         schedule: str | None = "default",
         token_offset: int = 0,
+        serialize_comm: bool = False,
+        green_ctx_active: bool = False,
     ):
         self.id = id
         self.comm_stream = comm_stream
@@ -46,14 +68,20 @@ class UBatchContext:
         self.current_stream = compute_stream
         self.gpu_comm_done_event = gpu_comm_done_event
         self.gpu_compute_done_event = gpu_compute_done_event
+        self.gpu_inline_comm_in_event = torch.Event()
+        self.gpu_inline_comm_out_event = torch.Event()
         self.schedule = schedule
         self.token_offset = token_offset
+        self.serialize_comm = serialize_comm
+        self.green_ctx_active = green_ctx_active
         self.recv_hook = None
         # `dbo_handoff_slot` state: None outside a slot, else whether the
         # slot's hand-off was taken.
         self.handoff_taken: bool | None = None
         # Times this microbatch has yielded to its peer (`dbo_yield_count`).
         self.num_yields = 0
+        # Whether this microbatch has queued work onto `comm_stream`.
+        self.comm_stream_used = False
 
     def __enter__(self):
         global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
@@ -116,6 +144,7 @@ class UBatchContext:
         self._restore_context()
 
     def switch_to_comm(self):
+        self.comm_stream_used = True
         self.update_stream(self.comm_stream)
 
     def switch_to_compute(self):
@@ -125,6 +154,7 @@ class UBatchContext:
         """With `schedule`, a no-op unless that schedule is running."""
         if schedule is not None and schedule != self.schedule:
             return
+        self.comm_stream_used = True
         self._signal_compute_done()
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
@@ -146,6 +176,7 @@ class UBatchContext:
 
     def yield_and_switch_from_compute_to_comm(self):
         assert current_stream() == self.compute_stream
+        self.comm_stream_used = True
         self._signal_compute_done()
         self._cpu_yield()
         assert self.current_stream == self.compute_stream
@@ -164,15 +195,23 @@ class UBatchContext:
         self._wait_comm_done()
 
 
+def _current_ubatch_context_or_none() -> UBatchContext | None:
+    ctx_idx = _THREAD_ID_TO_CONTEXT.get(threading.get_ident())
+    if ctx_idx is None:
+        return None
+    return _CURRENT_CONTEXTS[ctx_idx]
+
+
 def dbo_enabled(schedule: str | None = None) -> bool:
-    """With `schedule`, whether that schedule is running."""
-    return len(_THREAD_ID_TO_CONTEXT) > 0 and schedule in (None, _SCHEDULE)
+    """With `schedule`, whether that schedule is running on this thread."""
+    return _current_ubatch_context_or_none() is not None and schedule in (
+        None,
+        _SCHEDULE,
+    )
 
 
 def dbo_current_ubatch_id() -> int:
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
-        return 0
-    return _THREAD_ID_TO_CONTEXT[threading.get_ident()]
+    return _THREAD_ID_TO_CONTEXT.get(threading.get_ident(), 0)
 
 
 def dbo_current_ubatch_token_offset() -> int:
@@ -180,10 +219,8 @@ def dbo_current_ubatch_token_offset() -> int:
 
     Returns 0 when no DBO context is active on this thread.
     """
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
-        return 0
-    ctx = _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
-    return ctx.token_offset
+    ctx = _current_ubatch_context_or_none()
+    return 0 if ctx is None else ctx.token_offset
 
 
 def dbo_token_rows(tensor: torch.Tensor) -> torch.Tensor:
@@ -198,9 +235,8 @@ def dbo_token_rows(tensor: torch.Tensor) -> torch.Tensor:
 
 def _register_ubatch_function(func):
     def wrapper(*args, **kwargs):
-        if len(_THREAD_ID_TO_CONTEXT) > 0:
-            ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
-            ctx = _CURRENT_CONTEXTS[ctx_idx]
+        ctx = _current_ubatch_context_or_none()
+        if ctx is not None:
             func(ctx, *args, **kwargs)
 
     return wrapper
@@ -229,9 +265,8 @@ def dbo_yield_count() -> int:
     workspace under all-reduce-overlap) stays valid only until its next
     yield: the peer may overwrite it meanwhile.
     """
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
-        return 0
-    return _current_ubatch_context().num_yields
+    ctx = _current_ubatch_context_or_none()
+    return 0 if ctx is None else ctx.num_yields
 
 
 def _current_ubatch_context() -> UBatchContext:
@@ -240,12 +275,80 @@ def _current_ubatch_context() -> UBatchContext:
 
 def dbo_wait_comm_stream() -> None:
     """Make the calling microbatch's compute stream wait for every collective
-    queued on the comm stream so far, its peer's included; no-op without DBO.
-    Collectives captured in a CUDA graph then never run beside a peer's."""
-    if len(_THREAD_ID_TO_CONTEXT) == 0:
+    queued on the comm stream so far, its peer's included; no-op without DBO
+    or when no microbatch has used the comm stream (e.g. NIC-driven RDMA)."""
+    ctx = _current_ubatch_context_or_none()
+    if ctx is None:
         return
-    ctx = _current_ubatch_context()
+    if not any(
+        c is not None and getattr(c, "comm_stream_used", True)
+        for c in _CURRENT_CONTEXTS
+    ):
+        return
     ctx.compute_stream.wait_stream(ctx.comm_stream)
+
+
+def dbo_should_serialize_comm(schedule: str = "all-reduce-overlap") -> bool:
+    """Whether all collectives under `schedule` must execute on the shared DBO
+    comm stream to keep a shared-bus interconnect mutually exclusive across
+    peer microbatches (`I(u_0) ∩ I(u_1) = ∅`)."""
+    if not dbo_enabled(schedule):
+        return False
+    ctx = _current_ubatch_context_or_none()
+    return ctx is not None and bool(getattr(ctx, "serialize_comm", False))
+
+
+def dbo_in_handoff_slot(schedule: str = "all-reduce-overlap") -> bool:
+    """Whether the calling microbatch is currently inside a `dbo_handoff_slot`."""
+    if not dbo_enabled(schedule):
+        return False
+    ctx = _current_ubatch_context_or_none()
+    return ctx is not None and ctx.handoff_taken is not None
+
+
+def dbo_serialize_on_comm_stream(
+    collective,
+    *args,
+    schedule: str = "all-reduce-overlap",
+    allow_slot_handoff: bool = False,
+    **kwargs,
+):
+    """Run `collective` on the shared DBO comm stream without breaking lockstep.
+
+    Enforces interconnect mutual exclusion across peer microbatches on
+    shared-bus topologies (e.g. PCIe without NVLink):
+    - Runs inline outside `schedule`, during graph capture, or when already on
+      `comm_stream` (re-entrant).
+    - Inside an active `dbo_handoff_slot` on `compute_stream` (when
+      `allow_slot_handoff=True`), delegates to `dbo_comm_handoff` so the first
+      collective in the slot yields to the peer microbatch.
+    - Otherwise brackets `collective` on `comm_stream` with monotonic
+      caller->comm and comm->caller events without CPU yielding.
+    """
+    if _is_current_stream_capturing() or not dbo_enabled(schedule):
+        return collective(*args, **kwargs)
+    ctx = _current_ubatch_context()
+    caller_stream = current_stream()
+    if caller_stream == ctx.comm_stream:
+        return collective(*args, **kwargs)
+    if (
+        allow_slot_handoff
+        and ctx.handoff_taken is not None
+        and caller_stream == ctx.compute_stream
+    ):
+        return dbo_comm_handoff(collective, *args, schedule=schedule, **kwargs)
+    ctx.comm_stream_used = True
+    ctx.gpu_inline_comm_in_event.record(caller_stream)
+    ctx.comm_stream.wait_event(ctx.gpu_inline_comm_in_event)
+    torch.cuda.set_stream(ctx.comm_stream)
+    try:
+        output = collective(*args, **kwargs)
+    finally:
+        torch.cuda.set_stream(caller_stream)
+    ctx.gpu_inline_comm_out_event.record(ctx.comm_stream)
+    caller_stream.wait_event(ctx.gpu_inline_comm_out_event)
+    _record_stream_on_tensors(output, caller_stream)
+    return output
 
 
 def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **kwargs):
@@ -259,7 +362,7 @@ def dbo_comm_handoff(collective, *args, schedule: str = "all-reduce-overlap", **
     `dbo_handoff_slot` whose hand-off was taken, it runs on the comm stream
     without yielding.
     """
-    if torch.cuda.is_current_stream_capturing() or not dbo_enabled(schedule):
+    if _is_current_stream_capturing() or not dbo_enabled(schedule):
         return collective(*args, **kwargs)
     ctx = _current_ubatch_context()
     ctx.switch_to_comm_sync(schedule)
@@ -294,11 +397,7 @@ def dbo_handoff_slot(enabled: bool = True, schedule: str = "all-reduce-overlap")
     off, later ones stay on the comm stream without yielding, and a microbatch
     that ran none takes an empty hand-off when the block ends.
     """
-    if (
-        not enabled
-        or torch.cuda.is_current_stream_capturing()
-        or not dbo_enabled(schedule)
-    ):
+    if not enabled or _is_current_stream_capturing() or not dbo_enabled(schedule):
         yield
         return
     ctx = _current_ubatch_context()
@@ -317,16 +416,16 @@ def _no_collective() -> None:
 
 
 def dbo_register_recv_hook(recv_hook):
-    if len(_THREAD_ID_TO_CONTEXT) > 0:
-        ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
-        next_ctx = _CURRENT_CONTEXTS[(ctx_idx + 1) % _NUM_UBATCHES]
-        next_ctx.recv_hook = recv_hook
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None:
+        next_ctx = _CURRENT_CONTEXTS[(ctx.id + 1) % _NUM_UBATCHES]
+        if next_ctx is not None:
+            next_ctx.recv_hook = recv_hook
 
 
 def dbo_get_previous_event(func, *args, **kwargs):
-    if len(_THREAD_ID_TO_CONTEXT) > 0:
-        ctx_idx = _THREAD_ID_TO_CONTEXT[threading.get_ident()]
-        ctx = _CURRENT_CONTEXTS[ctx_idx]
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None:
         # execute callable on the ubatch compute stream to record/wait events there
         with torch.cuda.stream(ctx.compute_stream):
             return func(*args, **kwargs)
@@ -340,6 +439,8 @@ def make_ubatch_contexts(
     ready_barrier: threading.Barrier,
     schedule: str | None = "default",
     token_offsets: list[int] | None = None,
+    serialize_comm: bool = False,
+    green_ctx_active: bool = False,
 ) -> list[UBatchContext]:
     global _NUM_UBATCHES, _CURRENT_CONTEXTS, _SCHEDULE
     assert num_micro_batches > 1, "num_micro_batches must be greater than 1"
@@ -371,6 +472,8 @@ def make_ubatch_contexts(
             gpu_compute_done_event=gpu_compute_done_events[i],
             schedule=schedule,
             token_offset=token_offsets[i] if token_offsets else 0,
+            serialize_comm=serialize_comm,
+            green_ctx_active=green_ctx_active,
         )
         ctxs.append(ctx)
 
@@ -381,3 +484,40 @@ def dbo_comm_stream_priority() -> int:
     """Above compute: comm kernels then take SMs as compute CTAs retire, and on
     ROCm comm and compute stay off one serializing hardware queue."""
     return -1
+
+
+def dbo_has_comm_stream() -> bool:
+    """Whether the active DBO microbatch owns a distinct comm CUDA stream."""
+    ctx = _current_ubatch_context_or_none()
+    return (
+        ctx is not None
+        and ctx.comm_stream is not None
+        and ctx.comm_stream != ctx.compute_stream
+    )
+
+
+def dbo_green_ctx_active() -> bool:
+    """Whether the calling microbatch is actively executing on a hardware-
+    partitioned Green Context ``(comm_stream, compute_stream)`` pair."""
+    ctx = _current_ubatch_context_or_none()
+    return ctx is not None and ctx.green_ctx_active
+
+
+def dbo_green_ctx_streams(
+    device: torch.device | int | None = None,
+) -> tuple[torch.cuda.Stream, torch.cuda.Stream] | None:
+    """Return hardware-partitioned ``(comm_stream, compute_stream)`` if active.
+
+    Exposes the cached CUDA Green Context stream pair created for DBO so
+    single-batch overlapped pipelines (e.g. 2-wave expert-partitioned decode)
+    can reuse the same SM partition without duplicating contexts. Returns
+    ``None`` inside a DBO step whose execution window intentionally stays on
+    full-SM streams (e.g. non-overlapping CUDA graph capture).
+    """
+    ctx = _current_ubatch_context_or_none()
+    if ctx is not None and not ctx.green_ctx_active:
+        return None
+    from vllm.utils.cuda_green_ctx import get_comm_compute_green_ctx
+
+    green_ctx = get_comm_compute_green_ctx(device)
+    return green_ctx.stream_pair if green_ctx is not None else None

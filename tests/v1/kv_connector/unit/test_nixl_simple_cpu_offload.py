@@ -254,7 +254,7 @@ def test_nixl_wins_load_over_cpu_offload():
 
     cpu_meta = meta.metadata[1]
     assert isinstance(cpu_meta, SimpleCPUOffloadMetadata)
-    assert not cpu_meta.load_gpu_blocks
+    assert not cpu_meta.loads
 
 
 @patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
@@ -348,3 +348,94 @@ def test_request_finished_no_async_save(swa_enabled: bool):
     assert txfer_params is None
     assert len(mc._extra_async_saves) == 0
     assert request.request_id not in mc._requests_to_connector
+
+
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_multi_connector_peek_num_cached_tokens_is_read_only():
+    """MultiConnector.peek_num_cached_tokens surfaces CPU hits without pinning
+    or mutating SimpleCPUOffloadScheduler state."""
+    vllm_config, kv_cache_config = _multi_connector_config()
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+    mc = scheduler.connector
+    assert isinstance(mc, MultiConnector)
+
+    req1 = create_request(
+        request_id=11,
+        num_tokens=BLOCK_SIZE * 3,
+        block_size=BLOCK_SIZE,
+    )
+    scheduler.add_request(req1)
+    sched_out1 = scheduler.schedule()
+    scheduler.update_from_output(sched_out1, create_model_runner_output(reqs=[req1]))
+
+    sched_out2 = scheduler.schedule()
+    meta2 = sched_out2.kv_connector_metadata
+    assert isinstance(meta2, MultiKVConnectorMetadata)
+    cpu_meta = meta2.metadata[1]
+    assert isinstance(cpu_meta, SimpleCPUOffloadMetadata)
+    assert cpu_meta.store_event >= 0
+
+    cpu_connector = mc._connectors[1]
+    assert isinstance(cpu_connector, SimpleCPUOffloadConnector)
+    mgr = cpu_connector.scheduler_manager
+    assert mgr is not None
+    cpu_connector.update_connector_output(
+        KVConnectorOutput(
+            finished_recving=set(),
+            kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                completed_store_events={
+                    cpu_meta.store_event: mgr._expected_worker_count
+                }
+            ),
+        )
+    )
+
+    req2 = Request(
+        request_id="id-cpu-peek-ro",
+        prompt_token_ids=req1.prompt_token_ids,
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+    )
+
+    free_before = mgr.cpu_block_pool.get_num_free_blocks()
+    lru_before = [
+        blk.block_id
+        for blk in mgr.cpu_block_pool.free_block_queue.iter_blocks_after(None)
+    ]
+    ref_cnts_before = [blk.ref_cnt for blk in mgr.cpu_block_pool.blocks]
+
+    # Full peek from 0 and partial suffix peek after 1 local GPU block.
+    assert mc.peek_num_cached_tokens(req2, num_computed_tokens=0) == BLOCK_SIZE * 2
+    assert mc.peek_num_cached_tokens(req2, num_computed_tokens=BLOCK_SIZE) == BLOCK_SIZE
+
+    assert mgr.cpu_block_pool.get_num_free_blocks() == free_before
+    assert [
+        blk.block_id
+        for blk in mgr.cpu_block_pool.free_block_queue.iter_blocks_after(None)
+    ] == lru_before
+    assert [blk.ref_cnt for blk in mgr.cpu_block_pool.blocks] == ref_cnts_before
+    assert req2.request_id not in mgr._pending_cpu_hits
+    assert req2.request_id not in mgr._pending_local_hits
+    assert req2.request_id not in mc._requests_to_connector
+
+
+@patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
+def test_multi_connector_propagates_encoder_only_prefill_flag():
+    """MultiConnector propagates is_dsv41_encoder_only_prefill to SimpleCPUOffload."""
+    vllm_config, kv_cache_config = _multi_connector_config()
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.dsv41_encoder_only_prefill = True
+    vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"][0][
+        "kv_role"
+    ] = "kv_producer"
+    assert vllm_config.is_dsv41_encoder_only_prefill is True
+
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+    mc = scheduler.connector
+    assert isinstance(mc, MultiConnector)
+    cpu_connector = mc._connectors[1]
+    assert isinstance(cpu_connector, SimpleCPUOffloadConnector)
+    assert cpu_connector.scheduler_manager is not None
+    assert cpu_connector.scheduler_manager._is_dsv41_encoder_only_prefill is True
