@@ -1517,10 +1517,13 @@ class DeepseekV4MixtureOfExperts(MixtureOfExperts):
     def initial_physical_to_logical_map(self) -> torch.Tensor | None:
         """The EPLB initial placement (`EPLBConfig.initial_placement`) the MoE
         layers loaded their weights in, or None for the default placement."""
-        rows = [getattr(moe, "phys2log", None) for moe in self.moe_mlp_layers]
-        if not rows or all(r is None for r in rows):
+        raw_rows: list[np.ndarray | None] = [
+            getattr(moe, "phys2log", None) for moe in self.moe_mlp_layers
+        ]
+        rows = [r for r in raw_rows if r is not None]
+        if not rows:
             return None
-        assert all(r is not None for r in rows)
+        assert len(rows) == len(raw_rows)
         return torch.from_numpy(np.stack(rows))
 
     def update_physical_experts_metadata(
