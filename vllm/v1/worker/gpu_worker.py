@@ -256,6 +256,10 @@ class Worker(WorkerBase):
         # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
         self._pp_transport: PPTransport | None = None
 
+        # This boot's startup-plan key, set by the apply step and reused by the
+        # save step (vllm/v1/worker/startup_plan.py).
+        self._startup_plan_fingerprint: str | None = None
+
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
 

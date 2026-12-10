@@ -106,3 +106,29 @@ def test_startup_plan_roundtrip_corrupt_nondict_and_readonly(
             )
             maybe_save_startup_plan(_fake_worker(), 42 * GIB)
         assert list(ro_dir.iterdir()) == []
+
+
+def test_save_uses_the_key_the_apply_step_computed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The config can change between a boot's apply and save steps (a shared HF
+    config class re-registered under another model type); the plan must land
+    under the key the next boot's apply step computes."""
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+
+    with patch.object(startup_plan, "current_platform", _fake_platform()):
+        factors = {"model_type": "kimi_k3"}
+        worker = _fake_worker()
+        worker.vllm_config = SimpleNamespace(compile_factors=lambda: dict(factors))
+        maybe_apply_startup_plan(worker)
+        assert worker.cache_config.kv_cache_memory_bytes is None
+
+        factors["model_type"] = "kimi_k31"
+        maybe_save_startup_plan(worker, 42 * GIB)
+
+        factors["model_type"] = "kimi_k3"
+        next_boot = _fake_worker()
+        next_boot.vllm_config = SimpleNamespace(compile_factors=lambda: dict(factors))
+        maybe_apply_startup_plan(next_boot)
+        assert next_boot.cache_config.kv_cache_memory_bytes == 42 * GIB
