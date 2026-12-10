@@ -11,13 +11,15 @@ from vllm.distributed.device_communicators.pcie_transport import (
     PcieCollectiveRouter,
     TransportContext,
 )
+from vllm.logger import init_logger
 
-from .backend import CollectiveBackend, CollectiveOp
+from .backend import ALL_REDUCE, CollectiveBackend
 
 if TYPE_CHECKING:
     from ..flashinfer_pcie_ipc_all_reduce import FlashInferPcieIpcAllReduce
 
-ALL_REDUCE = CollectiveOp.ALL_REDUCE
+logger = init_logger(__name__)
+
 # The smallest all-reduce the PCIe DMA ring prepares for. Below it the
 # copy-engine launch loses to NCCL LL on PRO 6000 TP8 decode, where it was
 # tuned; the calibration curve or the cost model decides above it.
@@ -28,9 +30,11 @@ class PcieIpcAllReduce(CollectiveBackend):
     """FlashInfer PCIe CUDA-IPC all-reduce with one wire codec.
 
     The BF16 and INT8 codecs share one workspace, which serves one stream at a
-    time, so dual-batch-overlap steps never take it. Upstream's chain reaches
-    it through `FlashInferPcieIpcAllReduce.should_use`, whose startup envelope
-    picks the codec.
+    time, so dual-batch-overlap steps never take it. The workspace and its
+    codec come from warmup, after the selector was built, so feasibility reads
+    the resolved codec on every call. Upstream's chain reaches it through
+    `FlashInferPcieIpcAllReduce.should_use`, whose startup envelope picks the
+    codec.
     """
 
     deterministic = False
@@ -75,13 +79,6 @@ class PcieIpcAllReduce(CollectiveBackend):
             return self.codec == "bf16" and bool(workspace.supports(inp))
         return bool(workspace.supports(inp, codec=self.codec))
 
-    def preferred_by_tables(self, op, inp, regime) -> bool:
-        comm = self.comm
-        return (
-            comm.should_use(inp, context=regime.transport_context)
-            and comm._resolve_dispatch_codec(inp) == self.codec
-        )
-
     def breakpoints(self, op) -> tuple[int, ...]:
         return self._breakpoints
 
@@ -98,7 +95,7 @@ class PcieIpcAllReduce(CollectiveBackend):
 
 class PcieDmaAllReduce(CollectiveBackend):
     """All-reduce on the FlashInfer B12X PCIe copy-engine ring, with a BF16
-    or INT8 all-gather leg."""
+    or INT8 all-gather leg. A ring that fails leaves the call to NCCL."""
 
     deterministic = False
     upstream = False
@@ -116,17 +113,27 @@ class PcieDmaAllReduce(CollectiveBackend):
     def preferred_by_tables(self, op, inp, regime) -> bool:
         return self.router.use_dma_all_reduce(inp, regime.transport_context)
 
-    def run(self, op, inp) -> torch.Tensor:
+    def run(self, op, inp) -> torch.Tensor | None:
         eager_replay = (
             TransportContext.current() is TransportContext.SM_CONTENDED_DBO
             or self.ring.should_use_eager_replay(inp)
         )
-        return self.ring.all_reduce(inp, use_eager_replay=eager_replay)
+        try:
+            return self.ring.all_reduce(inp, use_eager_replay=eager_replay)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning_once(
+                "PCIe DMA all_reduce failed for shape=%s dtype=%s (%s); "
+                "falling back to NCCL.",
+                tuple(inp.shape),
+                inp.dtype,
+                exc,
+            )
+            return None
 
 
 class PcieDmaShardedAllReduce(CollectiveBackend):
     """Eager all-reduce as a copy-engine ring reduce-scatter and all-gather of
-    BF16 words."""
+    BF16 words. A ring that fails leaves the call to NCCL."""
 
     name = "pcie_dma_rs_ag"
     deterministic = False
@@ -151,6 +158,16 @@ class PcieDmaShardedAllReduce(CollectiveBackend):
             for sharded_op in ("all_gather", "reduce_scatter")
         )
 
-    def run(self, op, inp) -> torch.Tensor:
-        shard = self.ring.reduce_scatter(inp.reshape(-1))
-        return self.ring.all_gather(shard).view(inp.shape)
+    def run(self, op, inp) -> torch.Tensor | None:
+        try:
+            shard = self.ring.reduce_scatter(inp.reshape(-1))
+            return self.ring.all_gather(shard).view(inp.shape)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning_once(
+                "PCIe DMA sharded all_reduce failed for shape=%s dtype=%s "
+                "(%s); falling back to NCCL.",
+                tuple(inp.shape),
+                inp.dtype,
+                exc,
+            )
+            return None

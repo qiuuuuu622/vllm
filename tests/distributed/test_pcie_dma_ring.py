@@ -317,7 +317,7 @@ def _fake_cuda_comm(
         comm.fi_pcie_ipc_ar_comm,
         comm.fi_pcie_ipc_ag_comm,
     )
-    comm.collectives = build_all_reduce_selector(comm)
+    comm.collectives = build_all_reduce_selector(comm, CommConfig())
     return comm
 
 
@@ -794,7 +794,7 @@ def test_dcp_shares_tp_pcie_dma_ring_only_on_exact_match_and_keeps_ownership(
     )
     assert dcp._maybe_share_tp_pcie_dma_ring(1 << 20) is shared
     dcp.pcie = PcieCollectiveRouter(len(ranks), dcp.pcie_dma_ring)
-    dcp.collectives = build_all_reduce_selector(dcp)
+    dcp.collectives = build_all_reduce_selector(dcp, CommConfig())
     assert (dcp.pcie_dma_ring is tp_ring) is shared
     assert dcp._owns_pcie_dma_ring is False
     if shared:
@@ -2123,10 +2123,42 @@ def test_router_falls_back_to_pynccl_on_dma_runtime_error():
     assert _as_mock(comm.pynccl_comm).all_gather.call_count == 1
     _assert_gathered_bytes(out_u8, inp_u8, ws)
 
-    # dma_scatter and all_reduce return None (signaling PyNccl fallback).
+    # dma_scatter returns None (signaling PyNccl fallback).
     inp_bf16 = torch.ones((64, 64), dtype=torch.bfloat16)
     assert comm.pcie.dma_scatter(inp_bf16, TransportContext.SM_FREE) is None
-    assert (
-        comm.pcie.all_reduce(inp_bf16, TransportContext.SM_FREE, allow_quantized=True)
-        is None
+
+
+@pytest.mark.parametrize("path", ["all_reduce", "reduce_scatter_all_gather"])
+def test_all_reduce_falls_back_to_pynccl_on_dma_runtime_error(monkeypatch, path):
+    """#370's fallback: a PCIe DMA all-reduce, or its eager RS+AG form, that
+    raises leaves the call to upstream's chain, which ends in PyNccl."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a: False)
+    ws = 4
+    ring, _ = _fake_dma_ring(
+        ws,
+        sharded_min_bytes=4096,
+        all_reduce_min_bytes=4096 if path == "all_reduce" else 0,
     )
+    ring.should_use_eager_replay = Mock(return_value=False)  # type: ignore[method-assign]
+    failure = RuntimeError(
+        "cudaErrorInvalidValue in cudaGraphExecMemcpyNodeSetParams1D"
+    )
+    ring_all_reduce = Mock(side_effect=failure)
+    ring_reduce_scatter = Mock(side_effect=failure)
+    ring.all_reduce = ring_all_reduce  # type: ignore[method-assign]
+    ring.reduce_scatter = ring_reduce_scatter  # type: ignore[method-assign]
+    comm = _fake_cuda_comm(ws, pcie_dma_ring=ring, _owns_pcie_dma_ring=True)
+    nccl = _as_mock(comm.pynccl_comm).all_reduce
+    nccl.side_effect = lambda inp: inp * ws
+
+    inp = torch.ones((64, 64), dtype=torch.bfloat16)
+    torch.testing.assert_close(comm.all_reduce(inp), inp * ws)
+    if path == "all_reduce":
+        # The ring is tried once; its RS+AG form never runs after a failure.
+        assert ring_all_reduce.call_count == 1
+        assert ring_reduce_scatter.call_count == 0
+    else:
+        assert ring_reduce_scatter.call_count == 1
+    assert nccl.call_count == 1

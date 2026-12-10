@@ -6,13 +6,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .backend import CollectiveBackend, CollectiveOp
+from .backend import ALL_REDUCE, CollectiveBackend
 
 if TYPE_CHECKING:
     from ..aiter_custom_all_reduce import AiterCustomAllreduce
     from ..quick_all_reduce import QuickAllReduce
-
-ALL_REDUCE = CollectiveOp.ALL_REDUCE
 
 
 class QuickReduceAllReduce(CollectiveBackend):

@@ -29,7 +29,7 @@ from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 from .collectives.all_reduce import build_all_reduce_selector
-from .collectives.backend import CollectiveOp
+from .collectives.backend import ALL_REDUCE
 from .collectives.pcie import PCIE_DMA_ALL_REDUCE_MIN_BYTES
 from .collectives.selector import CollectiveSelector
 from .pcie_all_gatherv import UniformAllGather
@@ -388,7 +388,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
-        self.collectives = build_all_reduce_selector(self)
+        self.collectives = build_all_reduce_selector(self, comm_config)
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
 
@@ -715,9 +715,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
-        backend = self.collectives.choose(CollectiveOp.ALL_REDUCE, input_)
-        if backend is not None:
-            return backend.run(CollectiveOp.ALL_REDUCE, input_)
+        if (out := self.collectives.run_by_cost_model(ALL_REDUCE, input_)) is not None:
+            return out
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -786,6 +785,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if symm_mem_comm is not None and symm_mem_comm.should_use_symm_mem(input_):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
+            return out
+        if (out := self.collectives.run_by_tables(ALL_REDUCE, input_)) is not None:
             return out
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:

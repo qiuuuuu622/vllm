@@ -5,11 +5,12 @@ the selector hook.
 
 Each production topology (B300 SM103 TP8 NVLink; PRO 6000 SM120 PCIe TP8
 decode, TP4 prefill and DP8; MI350X gfx950 TP8) is built from resources whose
-size gates hold the tuned table values and whose runs return the path's name.
-Every sampled message must reach the backend the old chain chose, both through
-the tables (the hook runs only the fork's own backends, upstream's chain the
-rest) and through a cost model whose synthetic alpha-beta lines cross exactly
-where those tables switch.
+size gates hold the tuned table values and whose runs return the path's name,
+in the communicator's order: the selector first, the PCIe IPC workspace and its
+codec at warmup. Every sampled message must reach the backend the old chain
+chose, both through the tables (upstream's chain routes upstream's backends,
+the selector only the fork's own) and through a cost model whose synthetic
+alpha-beta lines cross exactly where those tables switch.
 """
 
 import math
@@ -22,6 +23,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm.config.comm import CommConfig
 from vllm.distributed.device_communicators import cuda_communicator
 from vllm.distributed.device_communicators import flashinfer_all_reduce as fi_ar
 from vllm.distributed.device_communicators import (
@@ -106,6 +108,9 @@ class FakeTensor:
 
     def storage_offset(self) -> int:
         return 0
+
+    def data_ptr(self) -> int:
+        return 1 << 20
 
     def reshape(self, *_shape) -> "FakeTensor":
         return self
@@ -243,7 +248,10 @@ class _IpcWorkspace:
         return "pcie_ipc" if codec == "bf16" else f"pcie_ipc_{codec}"
 
 
-def _pcie_ipc(width: int, envelope: EnvelopeDecision):
+def _pcie_ipc() -> pcie_ipc.FlashInferPcieIpcAllReduce:
+    """The PCIe IPC all-reduce of a lossy configuration as the communicator
+    builds it: `setup()` at warmup allocates the workspace and resolves the
+    requested `"auto"` codec, which reads `"bf16"` until then."""
     comm = pcie_ipc.FlashInferPcieIpcAllReduce.__new__(
         pcie_ipc.FlashInferPcieIpcAllReduce
     )
@@ -251,6 +259,23 @@ def _pcie_ipc(width: int, envelope: EnvelopeDecision):
         disabled=False,
         device=CUDA,
         world_size=8,
+        dtype=None,
+        hidden_dim=0,
+        widths=frozenset(),
+        workspace=None,
+        _requested_ar_codec="auto",
+        ar_codec="bf16",
+        ar_envelope={},
+        ar_max_rows={},
+    )
+    return comm
+
+
+def _set_up_pcie_ipc(
+    comm: pcie_ipc.FlashInferPcieIpcAllReduce, width: int, envelope: EnvelopeDecision
+) -> None:
+    """What `FlashInferPcieIpcAllReduce.setup()` leaves for BF16 at `width`."""
+    comm.__dict__.update(
         dtype=torch.bfloat16,
         hidden_dim=width,
         widths=frozenset({width}),
@@ -259,7 +284,6 @@ def _pcie_ipc(width: int, envelope: EnvelopeDecision):
         ar_envelope={width: envelope},
         ar_max_rows={width: envelope.max_winning_rows},
     )
-    return comm
 
 
 def _dma_ring(world_size: int, max_bytes: int, curves, **mins) -> PcieDmaRing:
@@ -315,7 +339,14 @@ def _quick_reduce_off() -> QuickAllReduce:
     return comm
 
 
-def _communicator(world_size: int, unique_name: str = "tp:0", **resources):
+def _communicator(
+    world_size: int,
+    unique_name: str = "tp:0",
+    config: CommConfig | None = None,
+    **resources,
+):
+    """A communicator over `resources`, its selector built as `__init__`
+    builds it."""
     ring = resources.get("pcie_dma_ring")
     ipc = resources.get("fi_pcie_ipc_ar_comm")
     aiter = resources.get("aiter_ar_comm")
@@ -345,7 +376,7 @@ def _communicator(world_size: int, unique_name: str = "tp:0", **resources):
         pcie=PcieCollectiveRouter(world_size, ring, ipc, None),
     )
     _label_runs(comm)
-    comm.collectives = build_all_reduce_selector(comm)
+    comm.collectives = build_all_reduce_selector(comm, config or CommConfig())
     return comm
 
 
@@ -424,10 +455,33 @@ B300 = Topology(
 )
 
 
+LOSSY_DMA = CommConfig(lossy_all_reduce=True, pcie_dma_all_reduce=True)
+
+
+def _pro6000_tp8_lossy(width: int, envelope: EnvelopeDecision, curve: StrategyCurve):
+    """8x PRO 6000 with `lossy_all_reduce` and `pcie_dma_all_reduce`: PCIe IPC
+    (BF16/INT8 by the startup envelope), the copy-engine ring (INT8 leg,
+    startup curve), NCCL; warmed up after the communicator was built."""
+    ring = _dma_ring(
+        8,
+        16 * MiB,
+        {"all_reduce": curve},
+        all_reduce_min_bytes=PCIE_DMA_ALL_REDUCE_MIN_BYTES,
+    )
+    ipc = _pcie_ipc()
+    comm = _communicator(
+        8,
+        config=LOSSY_DMA,
+        fi_pcie_ipc_ar_comm=ipc,
+        ca_comm=_custom_all_reduce(8, 8 * MiB, fully_connected=False),
+        pcie_dma_ring=ring,
+    )
+    _set_up_pcie_ipc(ipc, width, envelope)
+    return comm
+
+
 def _pro6000_decode(monkeypatch):
-    """DeepSeek-V4.1 decode on 8x PRO 6000 with `lossy_all_reduce` and
-    `pcie_dma_all_reduce`: PCIe IPC (BF16/INT8 by the startup envelope), the
-    copy-engine ring (INT8 leg, startup curve), NCCL."""
+    """DeepSeek-V4.1 decode on 8x PRO 6000, lossy configuration."""
     envelope = EnvelopeDecision.from_codec_points(
         [(1, "bf16"), (4, "bf16"), (8, "int8"), (32, "int8"), (128, "int8")]
         + [(256, None)]
@@ -436,18 +490,7 @@ def _pro6000_decode(monkeypatch):
         [(512 * KiB, "nccl"), (MiB, "dma_ring"), (2 * MiB, "dma_ring")]
         + [(8 * MiB, "dma_ring")]
     )
-    ring = _dma_ring(
-        8,
-        16 * MiB,
-        {"all_reduce": curve},
-        all_reduce_min_bytes=PCIE_DMA_ALL_REDUCE_MIN_BYTES,
-    )
-    return _communicator(
-        8,
-        fi_pcie_ipc_ar_comm=_pcie_ipc(4096, envelope),
-        ca_comm=_custom_all_reduce(8, 8 * MiB, fully_connected=False),
-        pcie_dma_ring=ring,
-    )
+    return _pro6000_tp8_lossy(4096, envelope, curve)
 
 
 _PCIE_NCCL = line(25.0, 1 / 20e3)
@@ -551,16 +594,7 @@ def test_all_reduce_reproduces_production_choices(monkeypatch, name, selection):
         for regime in REGIMES:
             if not regime.sm_contended:
                 selector.use_cost_model(AR, regime, topology.models)
-    hooked: list[CollectiveBackend] = []
-    choose = selector.choose
-
-    def recording_choose(op, inp, regime=None):
-        backend = choose(op, inp, regime)
-        if backend is not None:
-            hooked.append(backend)
-        return backend
-
-    monkeypatch.setattr(selector, "choose", recording_choose)
+    hooked = _record_hooks(monkeypatch, selector)
 
     chosen: set[str] = set()
     mismatches = []
@@ -581,5 +615,61 @@ def test_all_reduce_reproduces_production_choices(monkeypatch, name, selection):
     assert not mismatches, mismatches[:8]
     assert chosen == topology.expected
     if selection == "tables":
-        # The hook takes only the fork's backends; upstream's chain the rest.
-        assert all(not backend.upstream for backend in hooked)
+        # Without a cost model upstream's chain routes upstream's backends.
+        assert not hooked["cost_model"]
+    assert all(not backend.upstream for backend in hooked["tables"])
+
+
+def _record_hooks(monkeypatch, selector) -> dict[str, list[CollectiveBackend]]:
+    """The backends each of the communicator's two hooks picks."""
+    hooked: dict[str, list[CollectiveBackend]] = {"cost_model": [], "tables": []}
+    for hook, picks in hooked.items():
+        choose = getattr(selector, f"by_{hook}")
+
+        def recording(op, inp, regime=None, choose=choose, picks=picks):
+            backend = choose(op, inp, regime)
+            if backend is not None:
+                picks.append(backend)
+            return backend
+
+        monkeypatch.setattr(selector, f"by_{hook}", recording)
+    return hooked
+
+
+@pytest.mark.parametrize("selection", ["tables", "cost_model"])
+def test_pcie_int8_ipc_resolved_at_warmup_keeps_64_to_192_rows(monkeypatch, selection):
+    """c33 lane C: DeepSeek-V4.1 TP8 BF16 `[rows, 5120]`. From 64 rows (640
+    KiB) the INT8 DMA ring beats NCCL too, but the startup envelope keeps up
+    to 192 rows on INT8 IPC, which comes first; the ring starts at 256 rows.
+    The IPC workspace resolves `"auto"` only at warmup, after the
+    communicator built the selector."""
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    width = 5120
+    envelope = EnvelopeDecision.from_codec_points(
+        [(1, "bf16"), (8, "bf16"), (32, "int8"), (192, "int8"), (256, None)]
+    )
+    curve = StrategyCurve.from_items([(512 * KiB, "dma_ring"), (16 * MiB, "dma_ring")])
+    comm = _pro6000_tp8_lossy(width, envelope, curve)
+    selector = comm.collectives
+    assert "pcie_ipc_int8" in [b.name for b in selector.candidates]
+    if selection == "cost_model":
+        # INT8 IPC is the cheapest up to 224 rows, as on c33 (30.7-67 us
+        # against the ring's 84.8-138 us at 64-192 rows).
+        nccl = line(25.0, 1 / 20e3)
+        dma = crossing(60.0, nccl, 768 * KiB)
+        ipc_int8 = crossing(8.0, dma, 224 * width * 2)
+        models = {"nccl": nccl, "pcie_dma_i8": dma, "pcie_ipc_int8": ipc_int8}
+        for regime in REGIMES:
+            if not regime.sm_contended:
+                selector.use_cost_model(AR, regime, models)
+    for graph in (False, True):
+        monkeypatch.setattr(
+            torch.cuda, "is_current_stream_capturing", lambda g=graph: g
+        )
+        for rows in (64, 96, 128, 192):
+            inp = FakeTensor((rows, width), torch.bfloat16)
+            assert legacy_choice(comm, inp) == "pcie_ipc_int8"
+            assert comm.all_reduce(inp) == "pcie_ipc_int8", (graph, rows)
+        inp = FakeTensor((256, width), torch.bfloat16)
+        assert comm.all_reduce(inp) == legacy_choice(comm, inp) == "pcie_dma_i8"

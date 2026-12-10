@@ -157,6 +157,15 @@ def fingerprint(comm: CudaCommunicator) -> dict[str, Any]:
     }
 
 
+def _probe(backend: CollectiveBackend, op: CollectiveOp, inp: torch.Tensor) -> None:
+    # A backend that falls back at run time ran nothing worth timing.
+    if backend.run(op, inp) is None:
+        raise RuntimeError(
+            f"All-reduce backend {backend.name} failed a calibration probe of "
+            f"{inp.nbytes} bytes"
+        )
+
+
 def measure(
     backends: Sequence[CollectiveBackend],
     op: CollectiveOp,
@@ -173,8 +182,7 @@ def measure(
         timed: list[Sample] = []
         for r in plans.get(backend.name, ()):
             inp = buffer[: r * width].view(r, width)
-            run = lambda b=backend, x=inp: b.run(op, x)
-            elapsed = timer(run, buffer.device)
+            elapsed = timer(partial(_probe, backend, op, inp), buffer.device)
             timed.append((r * row_bytes, elapsed))
         if timed:
             samples[backend.name] = timed

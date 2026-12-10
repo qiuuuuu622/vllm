@@ -11,14 +11,17 @@ from .cost_model import AlphaBeta, Ranking
 
 
 class CollectiveSelector:
-    """Chooses the backend of every collective call on one process group.
+    """Chooses collective backends for one process group alongside
+    upstream's dispatch chain.
 
-    `backends` come in the priority order of the tuned tables. A call whose
-    `(op, regime)` has a validated cost model goes to the feasible backend
-    with the lowest predicted cost. Any other call follows the tables: when
-    the first feasible backend they prefer is one upstream's dispatch chain
-    reaches itself, `choose` returns None and leaves the call to that chain.
-    With `require_deterministic` only deterministic backends compete.
+    The communicator consults it at two points of that chain. At the entry, a
+    call whose `(op, regime)` has a validated cost model runs on the feasible
+    backend with the lowest predicted cost. Any other call follows upstream's
+    chain, which routes upstream's backends by its own tables; where that
+    chain would hand the call to NCCL, the fork's own backends
+    (`upstream=False`) take it by theirs, in registration order. Upstream's
+    predicates thus run once per call, in upstream's order. With
+    `require_deterministic` only deterministic backends compete.
     """
 
     def __init__(
@@ -27,35 +30,59 @@ class CollectiveSelector:
         self.candidates = tuple(
             b for b in backends if b.deterministic or not require_deterministic
         )
-        # Past the last backend the fork runs itself, the tables are exactly
-        # upstream's chain.
-        forked = [i for i, b in enumerate(self.candidates) if not b.upstream]
-        self._table_scan = self.candidates[: forked[-1] + 1] if forked else ()
+        self._forked = tuple(b for b in self.candidates if not b.upstream)
         self._cost_rankings: dict[
             tuple[CollectiveOp, Regime],
             tuple[Ranking, tuple[CollectiveBackend, ...]],
         ] = {}
 
-    def choose(
+    def by_cost_model(
         self, op: CollectiveOp, inp: torch.Tensor, regime: Regime | None = None
     ) -> CollectiveBackend | None:
-        """The backend to run `op` on `inp` with, or None to leave the call
-        to upstream's dispatch chain."""
-        if not self._table_scan and not self._cost_rankings:
+        """The feasible backend predicted cheapest for `inp`, or None where no
+        validated cost model covers the call."""
+        if not self._cost_rankings:
             return None
         if regime is None:
             regime = Regime.of(inp)
-        if ranked := self._cost_rankings.get((op, regime)):
-            ranking, backends = ranked
-            for k in ranking.order(inp.nbytes):
-                if backends[k].feasible(op, inp, regime):
-                    return backends[k]
-        for backend in self._table_scan:
+        ranked = self._cost_rankings.get((op, regime))
+        if ranked is None:
+            return None
+        ranking, backends = ranked
+        for k in ranking.order(inp.nbytes):
+            if backends[k].feasible(op, inp, regime):
+                return backends[k]
+        return None
+
+    def by_tables(
+        self, op: CollectiveOp, inp: torch.Tensor, regime: Regime | None = None
+    ) -> CollectiveBackend | None:
+        """The first of the fork's backends whose tables take `inp`, or None
+        to leave it to NCCL."""
+        if not self._forked:
+            return None
+        if regime is None:
+            regime = Regime.of(inp)
+        for backend in self._forked:
             if backend.feasible(op, inp, regime) and backend.preferred_by_tables(
                 op, inp, regime
             ):
-                return None if backend.upstream else backend
+                return backend
         return None
+
+    def run_by_cost_model(
+        self, op: CollectiveOp, inp: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Run `op` where the cost model routes it; None leaves the call to
+        upstream's chain."""
+        backend = self.by_cost_model(op, inp)
+        return None if backend is None else backend.run(op, inp)
+
+    def run_by_tables(self, op: CollectiveOp, inp: torch.Tensor) -> torch.Tensor | None:
+        """Run `op` on the fork's backend the tables route it to; None leaves
+        the call to NCCL."""
+        backend = self.by_tables(op, inp)
+        return None if backend is None else backend.run(op, inp)
 
     def use_cost_model(
         self,

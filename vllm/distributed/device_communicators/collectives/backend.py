@@ -14,6 +14,9 @@ class CollectiveOp(enum.Enum):
     ALL_REDUCE = "all_reduce"
 
 
+ALL_REDUCE = CollectiveOp.ALL_REDUCE
+
+
 class Regime(NamedTuple):
     """Execution conditions under which backends are timed and compared."""
 
@@ -59,7 +62,7 @@ class CollectiveBackend(Protocol):
     batch-invariant execution requires."""
     upstream: bool
     """Upstream vLLM's dispatch chain in `CudaCommunicator` reaches this
-    backend itself, so calls the tables route here stay with that chain."""
+    backend itself and keeps routing it outside a cost model."""
 
     def feasible(self, op: CollectiveOp, inp: torch.Tensor, regime: Regime) -> bool:
         """Whether `run(op, inp)` can execute under `regime`.
@@ -70,8 +73,12 @@ class CollectiveBackend(Protocol):
         """
         ...
 
-    def run(self, op: CollectiveOp, inp: torch.Tensor) -> torch.Tensor:
-        """Run `op` out of place on a tensor that `feasible` accepted."""
+    def run(self, op: CollectiveOp, inp: torch.Tensor) -> torch.Tensor | None:
+        """Run `op` out of place on a tensor that `feasible` accepted.
+
+        None means the backend failed at run time and leaves the call to
+        upstream's dispatch chain, which ends in NCCL.
+        """
         ...
 
     def preferred_by_tables(
@@ -80,8 +87,9 @@ class CollectiveBackend(Protocol):
         """Whether the tuned tables and the startup per-point calibration
         curves route `inp` to this backend.
 
-        The selector applies this rule, in registration order, to every call
-        no validated cost model covers.
+        Upstream's chain applies its own rules to upstream's backends; the
+        selector applies this one to the fork's backends, in registration
+        order, for the calls that chain would hand to NCCL.
         """
         return True
 

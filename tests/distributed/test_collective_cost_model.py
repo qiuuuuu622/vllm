@@ -132,19 +132,35 @@ def test_selection_regret_stays_within_two_eps():
             assert true[chosen].predict(n) <= (1 + eps) / (1 - eps) * best * (1 + 1e-9)
 
 
-def test_tables_run_only_the_fork_backends_and_leave_the_rest_upstream():
+def test_tables_route_only_the_fork_backends():
     ipc = _Backend("ipc", max_bytes=64 * KiB)
     shy = _Backend("shy", preferred=False, upstream=False)
     ring = _Backend("ring", max_bytes=8 * MiB, upstream=False)
     nccl = _Backend("nccl")
     selector = CollectiveSelector([ipc, shy, ring, nccl], require_deterministic=False)
-    # Upstream's chain reaches the IPC all-reduce first and NCCL last itself.
-    assert selector.choose(AR, _message(KiB), EAGER) is None
-    assert selector.choose(AR, _message(2 * MiB), EAGER) is ring
-    assert selector.choose(AR, _message(16 * MiB), EAGER) is None
-    # Without backends of its own the selector never takes a call.
+    # Upstream's chain routes the IPC all-reduce and NCCL itself; the tables
+    # see the calls it would hand to NCCL.
+    assert selector.by_tables(AR, _message(KiB), EAGER) is ring
+    assert selector.by_tables(AR, _message(16 * MiB), EAGER) is None
+    # Without validated models the entry hook never takes a call.
+    assert selector.by_cost_model(AR, _message(KiB), EAGER) is None
     upstream_only = CollectiveSelector([ipc, nccl], require_deterministic=False)
-    assert upstream_only.choose(AR, _message(KiB)) is None
+    assert upstream_only.by_tables(AR, _message(KiB)) is None
+
+
+def test_a_backend_failing_at_run_time_leaves_the_call_to_the_chain():
+    class _Failing(_Backend):
+        def run(self, op, inp):
+            return None
+
+    ring = _Failing("ring", upstream=False)
+    selector = CollectiveSelector([ring], require_deterministic=False)
+    selector.use_cost_model(AR, EAGER, {"ring": _line(1.0, 0.0)})
+    message = SimpleNamespace(nbytes=MiB, is_cuda=False)
+    assert selector.by_tables(AR, message) is ring
+    assert selector.run_by_tables(AR, message) is None
+    assert selector.by_cost_model(AR, message) is ring
+    assert selector.run_by_cost_model(AR, message) is None
 
 
 def test_batch_invariance_keeps_only_deterministic_backends():
@@ -156,8 +172,8 @@ def test_batch_invariance_keeps_only_deterministic_backends():
     selector.use_cost_model(
         AR, EAGER, {"fast": _line(1.0, 0.0), "ordered": _line(5.0, 1e-6)}
     )
-    assert selector.choose(AR, _message(KiB), EAGER) is ordered
-    assert selector.choose(AR, _message(2 * MiB), EAGER) is None
+    assert selector.by_cost_model(AR, _message(KiB), EAGER) is ordered
+    assert selector.by_cost_model(AR, _message(2 * MiB), EAGER) is None
 
 
 def test_cost_model_routes_only_its_regime():
@@ -168,10 +184,10 @@ def test_cost_model_routes_only_its_regime():
         AR, EAGER, {"small": _line(5.0, 4e-6), "nccl": _line(20.0, 2e-6)}
     )
     assert summary == "small from 0 B, nccl from 7.2 MiB"
-    assert selector.choose(AR, _message(MiB), EAGER) is small
-    assert selector.choose(AR, _message(16 * MiB), EAGER) is nccl
+    assert selector.by_cost_model(AR, _message(MiB), EAGER) is small
+    assert selector.by_cost_model(AR, _message(16 * MiB), EAGER) is nccl
     # Uncalibrated regimes keep the tables, here upstream's chain.
-    assert selector.choose(AR, _message(MiB), GRAPH) is None
+    assert selector.by_cost_model(AR, _message(MiB), GRAPH) is None
 
 
 def test_plan_probes_log_spaced_with_three_per_protocol_segment():
@@ -274,12 +290,32 @@ def test_calibration_routes_by_the_measured_crossover_and_caches(monkeypatch, tm
     _calibrate(monkeypatch, tmp_path, selector, timer)
     # Measured crossover: (4 - 30) / (1e-5 - 2e-5) = 2.6 MB.
     for regime in (GRAPH, EAGER):
-        assert selector.choose(AR, _message(2 * MiB), regime) is ipc
-        assert selector.choose(AR, _message(3 * MiB), regime) is nccl
+        assert selector.by_cost_model(AR, _message(2 * MiB), regime) is ipc
+        assert selector.by_cost_model(AR, _message(3 * MiB), regime) is nccl
 
     cached = CollectiveSelector([ipc, nccl], require_deterministic=False)
     _calibrate(monkeypatch, tmp_path, cached, Mock(side_effect=AssertionError))
-    assert cached.choose(AR, _message(3 * MiB), EAGER) is nccl
+    assert cached.by_cost_model(AR, _message(3 * MiB), EAGER) is nccl
+
+
+def test_calibration_refuses_to_time_a_backend_that_fell_back(monkeypatch, tmp_path):
+    """A backend whose run falls back to NCCL ran nothing: timing it would
+    model it as free."""
+
+    class _Failing(_Backend):
+        def run(self, op, inp):
+            return None
+
+    selector = CollectiveSelector(
+        [_Failing("ring", upstream=False)], require_deterministic=False
+    )
+
+    def timer(fn, _device):
+        fn()
+        return 1.0
+
+    with pytest.raises(RuntimeError, match="ring failed a calibration probe"):
+        _calibrate(monkeypatch, tmp_path, selector, timer)
 
 
 def test_calibration_keeps_the_tables_when_a_fit_misses(monkeypatch, tmp_path):
@@ -295,7 +331,8 @@ def test_calibration_keeps_the_tables_when_a_fit_misses(monkeypatch, tmp_path):
 
     _calibrate(monkeypatch, tmp_path, selector, timer)
     # A model would send this to `shy`, whose constant timing fits exactly.
-    assert selector.choose(AR, _message(KiB), EAGER) is None
+    assert selector.by_cost_model(AR, _message(KiB), EAGER) is None
+    assert selector.by_tables(AR, _message(KiB), EAGER) is None
 
 
 def test_comm_config_never_enters_the_compile_hash():
