@@ -425,7 +425,6 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
         def get_simultaneous(self, *specs):
             return [torch.zeros(shape, dtype=dtype) for shape, dtype in specs]
 
-    monkeypatch.delenv("VLLM_DCP_TOPK_COMPACT_WIRE", raising=False)
     monkeypatch.setattr(runtime, "use_fused_mqa_topk", lambda **kw: False)
     monkeypatch.setattr(prefill, "dcp_shardq_context", lambda *_a: None)
     monkeypatch.setattr(prefill, "current_workspace_manager", lambda: _FakeWs())
@@ -455,7 +454,6 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
     fake_cutedsl = SimpleNamespace(
         dcp_topk_score_bits=lambda _dt: 32,
         dcp_topk_id_bits=lambda n: max(1, min(32, (n - 1).bit_length())),
-        pack_dcp_topk_candidates_compact_cutedsl=lambda _l, _t, p, **_kw: p.zero_(),
         pack_dcp_topk_candidates_cutedsl=lambda *a, **kw: None,
         stable_topk_from_gathered_candidates_cutedsl=lambda g, k, **kw: torch.full(
             (g.shape[1], k), -1, dtype=torch.int32

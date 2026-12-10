@@ -484,12 +484,6 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         warmup_dcp_combine_policy(worker)
 
-        from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_calibration import (
-            warmup_dcp_topk_pcie_sharded_policy,
-        )
-
-        warmup_dcp_topk_pcie_sharded_policy(worker)
-
     # Time the all-reduce backends once their workspaces exist, before capture.
     if current_platform.is_cuda_alike():
         from vllm.distributed.device_communicators.collectives.calibration import (

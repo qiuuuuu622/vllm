@@ -12,7 +12,6 @@ import vllm.model_executor.layers.sparse_indexer.runtime  # noqa: F401
 from vllm import _cpu_ops as cpu_ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
-    VllmConfig,
     get_current_vllm_config,
 )
 from vllm.distributed import (
@@ -28,9 +27,6 @@ from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
     get_indexer_dcp_gather_workspace,
     indexer_kv_row_layout,
     register_dcp_indexer_kv_gather_warmup,
-)
-from vllm.model_executor.kernels.attention.dsa.dcp_topk_plan import (
-    dcp_topk_compact_wire_spec,
 )
 from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
     dcp_topk_u20_packed_cols,
@@ -56,8 +52,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.sparse_indexer.dcp_workspace import (
     _get_direct_dcp_topk_workspace,
-    _maybe_init_dcp_pairwise_exchanges,
-    _maybe_init_dcp_pcie_sharded_workspace,
 )
 from vllm.model_executor.utils import storage_view
 from vllm.platforms import current_platform
@@ -182,29 +176,12 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        compact_spec = None
         if self.dcp_world_size > 1 and self.dcp_direct_topk_max_rows == 0:
-            # Declare the DCP merge all-gather row widths: compact 4B
-            # candidates viewed as BF16 when eligible (else 8B fp32 pairs) and
-            # int32 winning-id shards for owner-sharded PCIe IPC decode merge,
-            # plus sharded-prefill bf16/int32 winning-id shards.
-            compact_spec = (
-                dcp_topk_compact_wire_spec(
-                    self.max_model_len,
-                    self.dcp_world_size,
-                    VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config),
-                    self.logits_dtype,
-                )
-                if current_platform.is_cuda() and has_cutedsl()
-                else None
-            )
-            candidate_width = (
-                (topk_tokens * 2, torch.bfloat16)
-                if compact_spec is not None
-                else (topk_tokens * 2, torch.float32)
-            )
+            # Declare the DCP merge all-gather row widths: 8B fp32 candidate
+            # pairs and int32 winning-id shards, plus the sharded-prefill
+            # bf16/u20/int32 winning-id shards and indexer KV rows.
             self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
-                candidate_width,
+                (topk_tokens * 2, torch.float32),
                 (topk_tokens, torch.int32),
             )
             _, _, kv_row_bytes = indexer_kv_row_layout(
@@ -250,17 +227,6 @@ class SparseAttnIndexer(CustomOp):
                     logger.debug(
                         "Skipping eager SM120 DSA indexer module load.", exc_info=True
                     )
-        if not self.use_pcp and self.dcp_direct_topk_max_rows == 0:
-            _maybe_init_dcp_pairwise_exchanges(
-                vllm_config, topk_indices_buffer.device, self.dcp_world_size
-            )
-            _maybe_init_dcp_pcie_sharded_workspace(
-                vllm_config,
-                topk_indices_buffer.device,
-                self.dcp_world_size,
-                topk_tokens,
-                compact_spec is not None,
-            )
         if current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
@@ -307,34 +273,12 @@ class SparseAttnIndexer(CustomOp):
 
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
-                    _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL,
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
                     _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
-                    _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL,
-                )
-                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_barrier import (  # noqa: E501
-                    _PCIE_PUBLISH_AND_WAIT_KERNEL,
-                )
-                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_kernels import (  # noqa: E501
-                    _PACK_SCATTER_DCP_TOPK_KERNEL,
-                )
-                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pcie_owner_scatter import (  # noqa: E501
-                    _SCATTER_OWNER_FILTERED_DCP_TOPK_KERNEL,
-                    _UNPACK_OWNER_FILTERED_DCP_TOPK_KERNEL,
-                )
-                from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
-                    _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL,
                 )
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
-                _PACK_DCP_TOPK_CANDIDATES_COMPACT_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
-                _STABLE_TOPK_FROM_PAIR_CANDIDATES_KERNEL.register_warmup()
-                _PACK_SCATTER_DCP_TOPK_KERNEL.register_warmup()
-                _SCATTER_OWNER_FILTERED_DCP_TOPK_KERNEL.register_warmup()
-                _UNPACK_OWNER_FILTERED_DCP_TOPK_KERNEL.register_warmup()
-                _PCIE_PUBLISH_AND_WAIT_KERNEL.register_warmup()
-                _STABLE_TOPK_FROM_PINGPONG_RANK_MAJOR_KERNEL.register_warmup()
 
     def forward_native(
         self,

@@ -7,13 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import vllm.model_executor.kernels.attention.dsa.dcp_topk_plan as dcp_topk_plan
 import vllm.model_executor.layers.sparse_attn_indexer as sai
 import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_aggregate
 import vllm.model_executor.layers.sparse_indexer.dcp_exchange as dcp_exchange
 import vllm.model_executor.layers.sparse_indexer.dcp_workspace as dcp_workspace
 import vllm.model_executor.layers.sparse_indexer.prefill_gather as prefill_gather
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+    DCP_TOPK_U16_SENTINEL,
+)
 
 
 def _ref_pack_candidates(
@@ -198,14 +200,9 @@ def test_sharded_dcp_topk_merge_matches_unsharded_reference(
         local_topk = _ref_stable_topk_select(
             a2a_outputs[r].view(world_size, shard_rows, topk, 2), topk
         )
-        if (
-            num_positions is not None
-            and num_positions <= dcp_topk_plan._DCP_TOPK_U16_SENTINEL
-        ):
+        if num_positions is not None and num_positions <= DCP_TOPK_U16_SENTINEL:
             ag_inputs[r] = (
-                torch.where(
-                    local_topk < 0, dcp_topk_plan._DCP_TOPK_U16_SENTINEL, local_topk
-                )
+                torch.where(local_topk < 0, DCP_TOPK_U16_SENTINEL, local_topk)
                 .to(torch.uint16)
                 .view(torch.bfloat16)
             )
