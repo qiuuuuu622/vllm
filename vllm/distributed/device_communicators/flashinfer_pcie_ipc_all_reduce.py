@@ -444,10 +444,8 @@ except ImportError:
 
 
 def _normalize_ar_codec(requested: str | None = None) -> str:
-    import vllm.envs as envs
-
     if requested is None:
-        return envs.VLLM_ALLREDUCE_PCIE_IPC_CODEC
+        return "bf16"
     if not isinstance(requested, str):
         raise ValueError(
             f"PCIe IPC all-reduce codec must be a string, got {requested!r}."

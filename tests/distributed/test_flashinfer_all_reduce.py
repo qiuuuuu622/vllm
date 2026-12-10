@@ -74,16 +74,3 @@ def test_narrow_row_does_not_allocate_a_workspace(monkeypatch):
 
     comm = _uninitialized_comm()
     assert comm.should_use_fi_ar(_fake_tensor((16, 1), torch.float32)) is False
-
-
-@pytest.mark.parametrize("backend", ["mnnvl", "trtllm"])
-def test_max_size_env_overrides_tuned_table(monkeypatch, backend):
-    monkeypatch.setenv("VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB", "48")
-    size = fi_ar._get_tuned_standalone_max_size(8, backend, object())
-    assert size == 48 * MiB
-
-
-def test_max_size_env_rejects_non_positive(monkeypatch):
-    monkeypatch.setenv("VLLM_FLASHINFER_ALLREDUCE_MAX_SIZE_MB", "0")
-    with pytest.raises(ValueError, match="must be positive"):
-        fi_ar._get_tuned_standalone_max_size(8, "mnnvl", object())

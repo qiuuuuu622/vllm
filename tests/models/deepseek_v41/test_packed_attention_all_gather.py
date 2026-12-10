@@ -420,7 +420,6 @@ def test_cuda_communicator_wires_dbo_ag_subfloor_env(
     passes `sharded_subfloor_bytes` to `PcieDmaRing`."""
     from vllm.distributed import parallel_state
 
-    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_INT8_MIN_MB", 0)
     monkeypatch.setattr(envs, "VLLM_AG_RS_PCIE_DMA_MIN_MB", 2)
     monkeypatch.setattr(envs, "VLLM_AG_PCIE_DMA_DBO_MIN_KB", 256)
     monkeypatch.setattr(envs, "VLLM_RS_PCIE_DMA_CODEC", "")
@@ -510,8 +509,6 @@ def test_cuda_communicator_default_dbo_ag_subfloor_on_tp_and_tpc(
     else:
         monkeypatch.setenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", env_val)
     monkeypatch.setenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "2")
-    monkeypatch.setenv("VLLM_ALLREDUCE_INT8_MIN_MB", "0")
-    monkeypatch.setenv("VLLM_AR_PCIE_DMA_MIN_MB", "0")
     monkeypatch.setenv("VLLM_RS_PCIE_DMA_CODEC", "i8_ring")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)

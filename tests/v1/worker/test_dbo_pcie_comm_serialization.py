@@ -578,7 +578,6 @@ def test_tpc_group_shares_tp_pcie_dma_ring_without_duplicate(
         SimpleNamespace(device_communicator=tp_comm, ranks=tp_comm.ranks),
     )
 
-    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_INT8_MIN_MB", 0)
     monkeypatch.setattr(envs, "VLLM_AG_RS_PCIE_DMA_MIN_MB", 2)
     monkeypatch.setattr(envs, "VLLM_AG_PCIE_DMA_DBO_MIN_KB", 256)
     monkeypatch.setattr(envs, "VLLM_RS_PCIE_DMA_CODEC", "")

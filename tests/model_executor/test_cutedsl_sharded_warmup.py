@@ -15,6 +15,8 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state
+from vllm.model_executor.kernels.linear.cost_model import DeviceSpec
+from vllm.model_executor.kernels.linear.cute_dsl import _ll_bf16_sm12x as sm12x
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.warmup import (
     cutedsl_warmup as cutedsl_warmup_mod,
@@ -66,6 +68,10 @@ def _mock_family(monkeypatch: pytest.MonkeyPatch, family: int) -> None:
     monkeypatch.setattr(
         platforms.current_platform, "is_device_capability_family", lambda f: f == family
     )
+    # RTX PRO 6000: the device limits of the SM12x cost model.
+    device = DeviceSpec(188, 102400, 101376, 65536, 1536, 128 << 20, 1.792e12, 2.43e9)
+    monkeypatch.setattr(sm12x, "device_spec", lambda index: device)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
 
 
 def _reset_ll_bf16(monkeypatch: pytest.MonkeyPatch) -> None:

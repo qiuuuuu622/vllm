@@ -89,24 +89,6 @@ def resolve_pcie_dma_max_bytes(
     return min(DEFAULT_MAX_BYTES, max(MIN_AUTO_MAX_BYTES, next_pow2))
 
 
-def resolve_pcie_dma_all_reduce_min_bytes(
-    ar_min_mb: float,
-    legacy_int8_min_mb: int,
-    *,
-    ar_min_mb_is_set: bool = False,
-) -> int:
-    """Resolve PCIe DMA all-reduce minimum bytes from generic and legacy envs."""
-    if ar_min_mb < 0:
-        raise ValueError(f"VLLM_AR_PCIE_DMA_MIN_MB must be >= 0, got {ar_min_mb}")
-    if ar_min_mb > 0:
-        return int(round(ar_min_mb * (1 << 20)))
-    if ar_min_mb_is_set:
-        return 0
-    if legacy_int8_min_mb > 0:
-        return legacy_int8_min_mb << 20
-    return 0
-
-
 def resolve_pcie_dma_dbo_ag_subfloor_bytes(
     dbo_min_kb: int,
     sharded_min_bytes: int,

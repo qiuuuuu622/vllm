@@ -860,7 +860,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             self.dcp_manager = MLADCPManager(
                 vllm_config=vllm_config,
-                device=next(kv_b_proj.parameters()).device,
+                device=get_dcp_group().device,
                 num_heads=self.num_heads,
                 query_head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
                 output_head_dim=self.kv_lora_rank,
@@ -2214,12 +2214,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dcp_group=get_dcp_group() if has_dcp_v_up_proj else None,
             )
             if restored_uk and restored_uv:
-                if (
-                    self.dcp_manager is not None
-                    and self.dcp_manager.device.type == "meta"
-                    and self.W_UV_mxfp8 is not None
-                ):
-                    self.dcp_manager.device = self.W_UV_mxfp8.values.device
                 quant_method = (
                     resolve_quant_method(
                         self.quant_config, self, prefix=self.layer_name
@@ -2238,16 +2232,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             ):
                 w_uk_t = cast(torch.Tensor, self.W_UK_T)
                 w_uv = cast(torch.Tensor, self.W_UV)
-                if (
-                    self.dcp_manager is not None
-                    and self.dcp_manager.device.type == "meta"
-                ):
-                    self.dcp_manager.device = w_uv.device
-                    ensure_mb = getattr(
-                        self.dcp_manager, "ensure_rocm_mailbox_workspaces", None
-                    )
-                    if callable(ensure_mb):
-                        ensure_mb()
                 if self.dcp_q_replicate and self.W_UK_T_dcp_qrep is None:
                     replace_parameter(
                         self,
