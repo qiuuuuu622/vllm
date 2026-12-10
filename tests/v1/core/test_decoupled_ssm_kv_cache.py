@@ -55,7 +55,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
     get_kv_cache_configs,
     get_kv_cache_groups,
-    shrink_kv_cache_configs,
+    shrink_kv_cache_configs_with_ssm_pool,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -2354,10 +2354,12 @@ def test_extensible_kv_cache_full_lifecycle_with_decoupled_ssm(
     assert sched_cfg.num_blocks == final_num_blocks
     assert sched_cfg.ssm_num_blocks == final_ssm_blocks
 
-    # Too-small SSM pool is rejected by shrink_kv_cache_configs.
+    # Too-small SSM pool is rejected by shrink_kv_cache_configs_with_ssm_pool.
     bad_cfg = generate_scheduler_kv_cache_config(worker_cfgs)
     with pytest.raises(ValueError, match="Decoupled SSM state pool"):
-        shrink_kv_cache_configs(vllm_cfg, [bad_cfg], final_num_blocks, ssm_num_blocks=1)
+        shrink_kv_cache_configs_with_ssm_pool(
+            vllm_cfg, [bad_cfg], final_num_blocks, ssm_num_blocks=1
+        )
 
     # 5. Run extend_kv_cache end-to-end and verify BOTH primary and SSM pools
     # commit to their measured sizes, rebind tight views, and register cleanly.
