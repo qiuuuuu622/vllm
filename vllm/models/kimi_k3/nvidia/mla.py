@@ -45,6 +45,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.parallel_state import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.attention import (
     _init_kv_cache_quant,
@@ -389,7 +390,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             )
             self.dcp_manager = MLADCPManager(
                 vllm_config=vllm_config,
-                device=next(self.kv_b_proj.parameters()).device,
+                device=get_dcp_group().device,
                 num_heads=self.num_local_heads,
                 query_head_dim=self.head_size,
                 output_head_dim=self.kv_lora_rank,

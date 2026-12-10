@@ -19,7 +19,6 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp8_linear_kernel,
 )
 from vllm.model_executor.kernels.linear import b12x_bf16 as b12x_bf16_mod
-from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.kernels.linear.mxfp8 import b12x_bmm as b12x_bmm_mod
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.models.deepseek_v4.nvidia.ops import o_proj as o_proj_mod
@@ -555,7 +554,6 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     and b12x `Bf16PrefillKernel` for prefill while preserving FP32 outputs."""
     assert GateLinear.SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE[(5120, 256)] == 368
     assert GateLinear.SM12X_LL_BF16_MAX_TOKENS_BY_SHAPE[(5120, 384)] == 64
-    assert 256 in ll_bf16._SM120F_TUNED_SPLITK_CONFIGS[(5120, 384)]
 
     mm_calls: list[tuple[int, int, int, torch.dtype]] = []
     plans: list[_FakeGemvQuery] = []

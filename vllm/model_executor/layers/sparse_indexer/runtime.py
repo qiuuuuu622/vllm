@@ -72,6 +72,7 @@ def sparse_attn_indexer(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
     cp_group_name: str | None = None,
+    compress_ratio: int = 1,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -130,6 +131,7 @@ def sparse_attn_indexer(
             decode_budget=decode_budget,
             max_model_len=max_model_len,
             logits_dtype=logits_dtype,
+            candidate_write=candidate_write,
         )
         return sparse_attn_indexer_fake(
             hidden_states,
@@ -246,6 +248,7 @@ def sparse_attn_indexer(
             topk_backend=topk_backend,
             logits_dtype=logits_dtype,
             fused_mqa_topk=fused_mqa_topk,
+            compress_ratio=compress_ratio,
         )
 
     if has_decode:
@@ -313,6 +316,7 @@ def sparse_attn_indexer_fake(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
     cp_group_name: str | None = None,
+    compress_ratio: int = 1,
 ) -> torch.Tensor:
     return topk_indices_buffer
 

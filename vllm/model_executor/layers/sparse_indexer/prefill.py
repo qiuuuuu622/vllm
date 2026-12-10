@@ -23,6 +23,10 @@ from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
     _gather_workspace_shapes,
     as_fp32_logits,
 )
+from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+    sm120_dsa_indexer_prefill,
+    use_sm120_dsa_indexer,
+)
 from vllm.model_executor.layers.indexer_topk import (
     deep_select_topk,
     get_indexer_topk,
@@ -48,6 +52,8 @@ from vllm.v1.attention.backends.mla.indexer import (
     dense_logits_rows,
 )
 from vllm.v1.worker.ubatching import (
+    dbo_enabled,
+    dbo_wait_comm_stream,
     dbo_yield_count,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -83,6 +89,7 @@ def run_prefill(
     topk_backend: str,
     logits_dtype: torch.dtype,
     fused_mqa_topk: bool,
+    compress_ratio: int = 1,
 ) -> None:
     """Score prefill chunks with their metadata-selected KV and query layouts."""
     attn_metadata = forward_context.attn_metadata
@@ -170,6 +177,15 @@ def run_prefill(
     # A chunk continuing a request reuses the K its first chunk gathered,
     # unless this microbatch yielded since (a DBO hand-off at the DCP
     # merge): the other microbatch gathers into the same workspace.
+    sm120_dsa_indexer = use_sm120_dsa_indexer(
+        topk_backend,
+        num_heads=prefill_q.shape[1],
+        head_dim=head_dim,
+        topk=topk_tokens,
+        full_context=prefill_dcp_world_size == 1 and indices is None,
+        use_mx_scales=not use_fp4_cache and mqa_logits_use_mx_scales(),
+        use_fp4_cache=use_fp4_cache,
+    )
     k_gathered_at = None
     for chunk in prefill_chunks:
         row_start, row_end = chunk.token_start, chunk.token_end
@@ -254,6 +270,81 @@ def run_prefill(
         if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
             logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             topk_indices.fill_(-1)
+            if candidate_blocks is not None and candidate_write:
+                candidate_blocks[row_start:row_end].fill_(-1)
+        elif (
+            sm120_dsa_indexer
+            and chunk.cu_seqlens_q is not None
+            and chunk.q_causal_offsets is not None
+            and deinterleave_idx is None
+        ):
+            if dbo_enabled():
+                # Cooperative SM120 indexer kernels need all SMs; drain DMA's
+                # communication work before launching.
+                dbo_wait_comm_stream()
+            if use_fp4_cache:
+                assert q_scale_slice is not None
+                q_slice_cast = q_slice.view(torch.int8)
+                k_quant_cast = k_quant.view(torch.int8)
+                k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
+                q_scale_sm120: torch.Tensor | None = (
+                    q_scale_slice.contiguous()
+                    .view(torch.int32)
+                    .reshape(q_slice.shape[0], q_slice.shape[1])
+                )
+            else:
+                q_slice_cast = q_slice
+                k_quant_cast = k_quant
+                k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
+                q_scale_sm120 = None
+            chunk_candidates = (
+                candidate_blocks[row_start:row_end]
+                if candidate_blocks is not None
+                else None
+            )
+            cand_out: torch.Tensor | None = None
+            cand_in: torch.Tensor | None = None
+            if chunk_candidates is not None:
+                if candidate_write:
+                    cand_out = (
+                        chunk_candidates
+                        if chunk_candidates.is_contiguous()
+                        else torch.empty_like(chunk_candidates)
+                    )
+                else:
+                    cand_in = chunk_candidates
+            topk_out = (
+                topk_indices
+                if topk_indices.is_contiguous()
+                else torch.empty_like(topk_indices)
+            )
+            sm120_dsa_indexer_prefill(
+                q_slice_cast,
+                k_quant_cast,
+                k_scale_cast,
+                prefill_weights[row_start:row_end],
+                chunk.cu_seqlens_q,
+                chunk.cu_seq_lens,
+                chunk.q_causal_offsets,
+                compress_ratio,
+                chunk.max_seqlen_k,
+                topk_out,
+                q_scale=q_scale_sm120,
+                candidate_blocks=cand_in,
+                candidate_out=cand_out,
+                candidate_block_size=(
+                    candidate_block_size if chunk_candidates is not None else 8
+                ),
+            )
+            if topk_out is not topk_indices:
+                topk_indices.copy_(topk_out)
+            if (
+                cand_out is not None
+                and chunk_candidates is not None
+                and cand_out is not chunk_candidates
+            ):
+                chunk_candidates.copy_(cand_out)
+            logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
         elif fused_mqa_topk and fused_mqa_topk_chunk(
             chunk.max_seqlen_k,
             k_quant.shape[0],
