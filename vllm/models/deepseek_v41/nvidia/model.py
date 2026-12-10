@@ -67,6 +67,9 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    quantize_mxfp8_rows,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4Dynamic,
@@ -139,7 +142,6 @@ from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
     gathers_on_ring,
     pack_rows,
-    quantize_mxfp8_rows,
     unpack_rows,
 )
 from vllm.models.deepseek_v41.nvidia.ops.nvfp4_row_gather import (

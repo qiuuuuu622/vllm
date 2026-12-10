@@ -14,6 +14,10 @@ from typing import Any, Literal, overload
 import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    mxfp8_quantize,
+    mxfp8_quantize_reference,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -206,13 +210,7 @@ def _transpose_quantize_mxfp8_grouped_kernel(
     vals = tl.load(x_ptr + in_offs, mask=row_mask[:, None], other=0.0).to(tl.float32)
     vals_g = tl.reshape(vals, [BLOCK_M, 4, 32])
 
-    amax = tl.max(tl.abs(vals_g), axis=2)
-    raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-    bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-    inv_scale = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-    codes_g = (
-        (vals_g * inv_scale[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    )
+    codes_g, exponent = mxfp8_quantize(vals_g)
     codes = tl.reshape(codes_g, [BLOCK_M, 128])
 
     out_cols = g.to(tl.int64) * N_GROUP + cols_in_g
@@ -224,7 +222,7 @@ def _transpose_quantize_mxfp8_grouped_kernel(
 
     # Pad out-of-range rows within the 128-row MMA tile with UE8M0 1.0 (127),
     # matching b12x `pack_mxfp8_scales_for_dense_gemm`.
-    scale_u8 = tl.where(row_mask[:, None], (bits >> 23).to(tl.uint8), 127)
+    scale_u8 = tl.where(row_mask[:, None], exponent, 127)
     k4 = tl.arange(0, 4)
     scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
     scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
@@ -266,13 +264,8 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
         flat = out_mng.transpose(1, 2).contiguous().view(tokens, total_k)
         sf_k = total_k // MXFP8_BLOCK_SIZE
         val = flat.to(torch.float32).view(tokens, sf_k, MXFP8_BLOCK_SIZE)
-        amax = val.abs().amax(dim=-1)
-        raw = torch.clamp(amax / 448.0, min=1e-30)
-        bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-        inv_scale = 1.0 / bits.view(torch.float32)
-        quant_flat = (val * inv_scale[:, :, None]).view(tokens, total_k)
-        codes.copy_(quant_flat.to(MXFP8_VALUE_DTYPE))
-        compact_u8 = (bits >> 23).to(torch.uint8)
+        quant, compact_u8 = mxfp8_quantize_reference(val)
+        codes.copy_(quant.view(tokens, total_k))
         padded_u8 = torch.full(
             (m_tiles * _GROUPED_DENSE_ALIGN, sf_k),
             127,

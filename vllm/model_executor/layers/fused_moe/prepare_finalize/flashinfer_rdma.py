@@ -30,6 +30,13 @@ from vllm.model_executor.layers.fused_moe.utils import (
     normalize_batched_scales_shape,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    quantize_mxfp8_rows,
+)
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    _e2m1_inline,
+    break_fp4_bytes,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -419,22 +426,6 @@ def _dequantize_fp8_wire_batched(
 
 
 @triton.jit
-def _e2m1_nibble_to_f32(nibble):
-    nibble_i32 = nibble.to(tl.int32)
-    sign = (nibble_i32 & 8) != 0
-    mag = nibble_i32 & 7
-    exp = mag >> 1
-    mant = (mag & 1).to(tl.float32)
-    shift = tl.maximum(exp - 1, 0)
-    val = tl.where(
-        exp == 0,
-        0.5 * mant,
-        (1.0 + 0.5 * mant) * (1 << shift).to(tl.float32),
-    )
-    return tl.where(sign, -val, val)
-
-
-@triton.jit
 def _dequantize_nvfp4_wire_batched_kernel(
     x_ptr,
     scale_ptr,
@@ -476,8 +467,8 @@ def _dequantize_nvfp4_wire_batched_kernel(
         packed_u8 = tl.load(
             x_base + row_i64 * stride_xm + byte_cols, mask=byte_mask, other=0
         )
-        lo_f = _e2m1_nibble_to_f32(packed_u8 & 0x0F)
-        hi_f = _e2m1_nibble_to_f32((packed_u8 >> 4) & 0x0F)
+        lo_f = _e2m1_inline(packed_u8 & 0x0F)
+        hi_f = _e2m1_inline((packed_u8 >> 4) & 0x0F)
         vals = tl.interleave(lo_f, hi_f)
         s = (
             tl.load(s_base + row_i64 * stride_sm + g_offs, mask=g_mask, other=0.0).to(
@@ -513,35 +504,10 @@ def _dequantize_nvfp4_wire_batched(
         return out
     scales_fp8 = scales.view(torch.float8_e4m3fn)
     if not packed.is_cuda:
-        lut = torch.tensor(
-            [
-                0.0,
-                0.5,
-                1.0,
-                1.5,
-                2.0,
-                3.0,
-                4.0,
-                6.0,
-                -0.0,
-                -0.5,
-                -1.0,
-                -1.5,
-                -2.0,
-                -3.0,
-                -4.0,
-                -6.0,
-            ],
-            dtype=torch.float32,
-            device=packed.device,
-        )
         for e in range(num_experts):
             n = int(expert_num_tokens[e].item())
             if n > 0:
-                p = packed[e, :n].to(torch.int64)
-                lo = lut[p & 0x0F]
-                hi = lut[(p >> 4) & 0x0F]
-                vals = torch.stack((lo, hi), dim=-1).view(
+                vals = break_fp4_bytes(packed[e, :n], torch.float32).view(
                     n, num_groups, _NVFP4_GROUP_SIZE
                 )
                 s = scales_fp8[e, :n].to(torch.float32) * inv_global_scale
@@ -575,42 +541,6 @@ def _dequantize_nvfp4_wire_batched(
     return out
 
 
-@triton.jit(do_not_specialize=["num_rows"])
-def _quantize_mxfp8_packed_kernel(
-    x_ptr,
-    out_ptr,
-    scales_ptr,
-    num_rows,
-    stride_xm,
-    stride_om,
-    stride_sm,
-    NUM_GROUPS: tl.constexpr,
-    GROUPS_PER_TILE: tl.constexpr,
-):
-    row = tl.program_id(0)
-    if row >= num_rows:
-        return
-    tile = tl.program_id(1)
-    group = tile * GROUPS_PER_TILE + tl.arange(0, GROUPS_PER_TILE)
-    in_row = group < NUM_GROUPS
-    cols = group[:, None] * 32 + tl.arange(0, 32)[None, :]
-
-    row_i64 = row.to(tl.int64)
-    val = tl.load(
-        x_ptr + row_i64 * stride_xm + cols, mask=in_row[:, None], other=0.0
-    ).to(tl.float32)
-
-    amax = tl.max(tl.abs(val), axis=1)
-    raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-    bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-    multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-    codes = (val * multiplier[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    scale_u8 = (bits >> 23).to(tl.uint8)
-
-    tl.store(out_ptr + row_i64 * stride_om + cols, codes, mask=in_row[:, None])
-    tl.store(scales_ptr + row_i64 * stride_sm + group, scale_u8, mask=in_row)
-
-
 def _quantize_mxfp8_packed_into(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -618,38 +548,8 @@ def _quantize_mxfp8_packed_into(
 ) -> None:
     """Quantize `[T, H]` BF16 tokens into pre-allocated Humming MXFP8 buffers:
     `out` (`float8_e4m3fn` `[T, H]`) and `scales` (`int32` `[T, H // 128]`)."""
-    num_rows, hidden = x.shape
-    assert hidden % (RDMA_MXFP8_GROUP_SIZE * 4) == 0
-    num_groups = hidden // RDMA_MXFP8_GROUP_SIZE
-    if num_rows == 0:
-        return
-    if not x.is_cuda:
-        val = x.to(torch.float32).view(num_rows, num_groups, RDMA_MXFP8_GROUP_SIZE)
-        amax = val.abs().amax(dim=-1)
-        raw = torch.clamp(amax / 448.0, min=1e-30)
-        bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-        scale_f32 = bits.view(torch.float32)
-        codes = (val * (1.0 / scale_f32)[:, :, None]).view(num_rows, hidden)
-        out.copy_(codes.to(torch.float8_e4m3fn))
-        scale_u8 = (bits >> 23).to(torch.uint8).contiguous()
-        scales.copy_(scale_u8.view(torch.int32))
-        return
-
-    groups_per_tile = 16  # 16 * 32 = 512 channels per CTA
-    scales_u8 = scales.view(torch.uint8)
-    grid = (num_rows, triton.cdiv(num_groups, groups_per_tile))
-    _quantize_mxfp8_packed_kernel[grid](
-        x,
-        out.view(torch.uint8),
-        scales_u8,
-        num_rows,
-        x.stride(0),
-        out.stride(0),
-        scales_u8.stride(0),
-        NUM_GROUPS=num_groups,
-        GROUPS_PER_TILE=groups_per_tile,
-        num_warps=4,
-    )
+    assert x.shape[1] % (RDMA_MXFP8_GROUP_SIZE * 4) == 0
+    quantize_mxfp8_rows(x, out, scales.view(torch.uint8))
 
 
 def _quantize_mxfp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

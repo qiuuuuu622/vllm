@@ -19,6 +19,9 @@ from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    mxfp8_quantize,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -196,12 +199,8 @@ def _masked_gated_activation_mxfp8_kernel(
         else:
             val = _div_approx(a, 1.0 + _ex2_approx_ftz(-a * _LOG2E)) * b
 
-        amax = tl.max(tl.abs(val), axis=1)
-        raw = tl.maximum(tl.math.div_rn(amax, 448.0), 1e-30)
-        bits = (raw.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-        multiplier = tl.math.div_rn(1.0, bits.to(tl.float32, bitcast=True))
-        codes = (val * multiplier[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-        scale_u8 = tl.where(in_row, (bits >> 23).to(tl.uint8), 0)
+        codes, exponent = mxfp8_quantize(val)
+        scale_u8 = tl.where(in_row, exponent, 0)
 
         tl.store(out_base + row_i64 * stride_om + cols, codes, mask=in_row[:, None])
         tl.store(
