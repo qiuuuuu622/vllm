@@ -17,8 +17,14 @@ from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
     _gather_workspace_shapes,
     dcp_decode_logits_width,
 )
+from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+    warmup_sm120_dsa_indexer_decode,
+)
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
+)
+from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
+    _fused_sm120_indexer,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -41,6 +47,7 @@ def reserve_workspace(
     decode_budget: int,
     max_model_len: int,
     logits_dtype: torch.dtype,
+    candidate_write: bool = False,
 ) -> None:
     """Reserve the peak scoring and collective scratch for memory profiling."""
     fp8_dtype = current_platform.fp8_dtype()
@@ -74,6 +81,12 @@ def reserve_workspace(
             cfg.scheduler_config.max_num_seqs,
             cfg.scheduler_config.max_num_batched_tokens,
         ) * (1 + cfg.num_speculative_tokens)
+    if dcp_world_size == 1 and _fused_sm120_indexer():
+        warmup_sm120_dsa_indexer_decode(
+            hidden_states.device,
+            max_decode_tokens or q_quant.shape[0],
+            has_candidate_source=candidate_write,
+        )
 
     # Needed with the fused kernel too: chunks fused_mqa_topk_chunk keeps
     # dense take this path (row-split to stay within the budget).

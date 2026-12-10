@@ -1028,6 +1028,7 @@ class Scheduler(SchedulerInterface):
 
         prefill_limits: dict[str, int] = {}
         reserved_waiting = False
+        reserved_async_loads = False
         plan_prefills = (
             self.scheduler_config.residual_sjf_preempt_prefills
             and not defer_prefills
@@ -1059,15 +1060,17 @@ class Scheduler(SchedulerInterface):
                     if preempted_reqs or self._prefill_plan_retry_running
                     else self._waiting_prefill_candidates()
                 )
-                prefill_limits, reserved_waiting = self._plan_prefill_limits(
-                    candidates,
-                    token_budget,
-                    input_budget,
-                    long_prefill_token_threshold,
-                    self.max_num_active_reqs
-                    - len(self.running)
-                    - self.num_waiting_for_streaming_input,
-                    draft_slots,
+                prefill_limits, reserved_waiting, reserved_async_loads = (
+                    self._plan_prefill_limits(
+                        candidates,
+                        token_budget,
+                        input_budget,
+                        long_prefill_token_threshold,
+                        self.max_num_active_reqs
+                        - len(self.running)
+                        - self.num_waiting_for_streaming_input,
+                        draft_slots,
+                    )
                 )
 
             if self._needs_no_more_steps(request):
@@ -1418,15 +1421,17 @@ class Scheduler(SchedulerInterface):
                 plan_prefills = False
                 candidates = self._waiting_prefill_candidates()
                 if candidates:
-                    prefill_limits, reserved_waiting = self._plan_prefill_limits(
-                        candidates,
-                        token_budget,
-                        input_budget,
-                        long_prefill_token_threshold,
-                        self.max_num_active_reqs
-                        - len(self.running)
-                        - self.num_waiting_for_streaming_input,
-                        draft_slots,
+                    prefill_limits, reserved_waiting, reserved_async_loads = (
+                        self._plan_prefill_limits(
+                            candidates,
+                            token_budget,
+                            input_budget,
+                            long_prefill_token_threshold,
+                            self.max_num_active_reqs
+                            - len(self.running)
+                            - self.num_waiting_for_streaming_input,
+                            draft_slots,
+                        )
                     )
 
             if self.cache_aware_window and not defer_prefills:
@@ -1482,6 +1487,14 @@ class Scheduler(SchedulerInterface):
                     # No running slot or token budget left: start async KV loads
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
+                elif (
+                    reserved_async_loads
+                    and num_running < self.max_num_active_reqs
+                    and self._pause_state == PauseState.UNPAUSED
+                ):
+                    # Waiting requests with external CPU hits start async H2D
+                    # loads in parallel with full running prefills (0 compute).
+                    request_queue = self.waiting
                 else:
                     break
                 if not request_queue or (
@@ -1494,6 +1507,15 @@ class Scheduler(SchedulerInterface):
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    not loads_only
+                    and prefill_limits.get(request_id) == 0
+                ):
+                    # Deferred for this step by dual-lane residual_sjf so fresh
+                    # express turns behind an unserved aged request can admit.
                     skip_request(request_queue)
                     continue
 
@@ -3759,6 +3781,24 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.residual_sjf_max_wait_ms / 1000,
         )
 
+    def _will_start_async_kv_load(self, request: Request) -> bool:
+        """Read-only check whether admitting `request` starts an async KV load
+        (consuming 0 compute tokens on this step)."""
+        if (
+            self.connector is None
+            or request.status == RequestStatus.RUNNING
+            or request.num_computed_tokens > 0
+            or request.boundary_replay_end > 0
+            or request.skip_reading_external_kv
+            or self._holds_kv_blocks(request)
+        ):
+            return False
+        local_hit = self.kv_cache_manager.get_num_cached_tokens(request)
+        partial_tail = local_hit % self.block_size
+        block_aligned_local = local_hit - partial_tail
+        ext_hit = self.connector.peek_num_cached_tokens(request, block_aligned_local)
+        return ext_hit > partial_tail
+
     def _plan_prefill_limits(
         self,
         candidates: Iterable[Request],
@@ -3767,7 +3807,7 @@ class Scheduler(SchedulerInterface):
         chunk_limit: int,
         free_slots: int,
         draft_slots: int,
-    ) -> tuple[dict[str, int], bool]:
+    ) -> tuple[dict[str, int], bool, bool]:
         return get_prefill_token_limits(
             self.running,
             candidates,
@@ -3779,6 +3819,7 @@ class Scheduler(SchedulerInterface):
             free_slots,
             draft_slots,
             self.scheduler_config.residual_sjf_aged_budget_fraction,
+            is_async_load_fn=self._will_start_async_kv_load,
         )
 
     def _waiting_prefill_candidates(self) -> Iterable[Request]:

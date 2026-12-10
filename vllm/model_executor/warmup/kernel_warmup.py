@@ -490,6 +490,14 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         warmup_dcp_topk_pcie_sharded_policy(worker)
 
+    # Time the all-reduce backends once their workspaces exist, before capture.
+    if current_platform.is_cuda_alike():
+        from vllm.distributed.device_communicators.collectives.calibration import (
+            calibrate_all_reduce,
+        )
+
+        calibrate_all_reduce(worker)
+
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune
     )
