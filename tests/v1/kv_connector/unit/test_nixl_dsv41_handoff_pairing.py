@@ -26,12 +26,12 @@ def _pull(monkeypatch, handoff, local_block_ids, remote_block_ids, num_computed)
     stages = [_make_pp_attn_worker("prefill", LAYERS)]
     monkeypatch.setattr(VllmConfig, handoff, property(lambda _: True))
     add = NixlConnectorMetadata.add_new_req_to_recv
+
+    def add_with_prefix_hit(self, **kwargs):
+        add(self, local_num_computed_blocks=num_computed, **kwargs)
+
     monkeypatch.setattr(
-        NixlConnectorMetadata,
-        "add_new_req_to_recv",
-        lambda self, *args, **kwargs: add(
-            self, *args, local_num_computed_blocks=num_computed, **kwargs
-        ),
+        NixlConnectorMetadata, "add_new_req_to_recv", add_with_prefix_hit
     )
     pairs = _pull_page_pairs(
         decode, stages, local_block_ids, remote_block_ids, remote_num_tokens=13
