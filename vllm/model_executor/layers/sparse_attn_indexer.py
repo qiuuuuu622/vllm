@@ -420,6 +420,7 @@ class SparseAttnIndexer(CustomOp):
                 logits_dtype=self.logits_dtype,
                 dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
                 cp_group_name=self.cp_group_name,
+                compress_ratio=self.compress_ratio,
             )
 
     def forward_xpu(
