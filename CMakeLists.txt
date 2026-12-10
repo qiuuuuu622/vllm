@@ -814,7 +814,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # PDL on SM90+); their family-specific targets need CUDA 13.0.
   optional_cuda_sources(fused_kda_decode
     ARCHS 9.0a 10.0af 10.3a 12.0af 12.1a
-    SRCS "csrc/kimi_k3/fused_kda_decode_kernel.cu"
+    SRCS "csrc/kimi_k3/fork/fused_kda_decode_kernel.cu"
     DEFINES VLLM_ENABLE_FUSED_KDA_DECODE=1
     COMPILE_OPTIONS --use_fast_math
   )
@@ -853,7 +853,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   optional_cuda_sources(kimi_k3_attn_res
     ARCHS 13.0: 10.0f
-    SRCS "csrc/kimi_k3/attn_res_kernel.cu"
+    SRCS "csrc/kimi_k3/fork/attn_res_kernel.cu"
     DEFINES VLLM_ENABLE_KIMI_K3_ATTN_RES=1
     COMPILE_OPTIONS
       --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math
