@@ -2804,6 +2804,41 @@ class Scheduler(SchedulerInterface):
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
         """Fail a request whose item would be encoded here with no input.
 
+        A metadata-only item (the consumer side of EPD) can only be served from
+        the EC connector or from transferred KV. When neither covers it, such as
+        an EC miss or a KV consumer recomputing a failed load, scheduling a
+        local encode would hand the model no pixels and kill the engine core.
+        """
+        mm_config = self.vllm_config.model_config.multimodal_config
+        if (
+            mm_config is None
+            or not mm_config.allow_missing_mm_embeddings
+            or self.is_encoder_decoder
+        ):
+            return False
+        if self._ec_metadata_resolver is None:
+            self._ec_metadata_resolver = PlaceholderMetadataResolver(
+                self.vllm_config.model_config
+            )
+        feature = request.mm_features[input_id]
+        if self._ec_metadata_resolver.has_encoder_input(feature):
+            return False
+        logger.warning(
+            "Request %s input %d (identifier %r) has only placeholder metadata "
+            "and neither the EC connector nor transferred KV covers it; failing "
+            "the request instead of encoding it with no input.",
+            request.request_id,
+            input_id,
+            feature.identifier,
+        )
+        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        return True
+
+    def _fail_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
+        """`_reject_on_missing_encoder_input` for EPD and P/D consumers: a
+        metadata-only item never has input here, and the failure is reported
+        as a retryable `RequestError`.
+
         A metadata-only item (the consumer side of EPD or P/D) can only be
         served from the EC connector or from transferred KV/boundary cache.
         When neither covers it, such as an EC miss or a KV consumer recomputing
@@ -3143,7 +3178,7 @@ class Scheduler(SchedulerInterface):
                 num_embeds_to_schedule += num_encoder_embeds
                 continue
 
-            if self._reject_on_missing_encoder_input(request, i):
+            if self._fail_on_missing_encoder_input(request, i):
                 return [], 0, encoder_compute_budget, [], []
 
             num_embeds_to_schedule += num_encoder_embeds
@@ -4987,21 +5022,12 @@ class Scheduler(SchedulerInterface):
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
         it should be skipped for this step."""
-        struct_output_req = request.structured_output_request
-        if self._blocked_on_input(request):
-            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                logger.debug(
-                    "%s is still in WAITING_FOR_REMOTE_KVS state.", request.request_id
-                )
-            elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                assert not request.streaming_queue
-            elif struct_output_req and isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
-                    code="validation_error",
-                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
-                )
-            return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            # Check whether async loading requests are finished.
+            request_id = request.request_id
+            if request_id not in self.finished_recving_kv_req_ids:
+                logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
+                return False
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)
             self._reserve_parked(request)
@@ -5012,8 +5038,24 @@ class Scheduler(SchedulerInterface):
             self._refresh_queued_workload(request)
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            # Check whether grammar compilation has finished.
+            struct_output_req = request.structured_output_request
+            if not struct_output_req or struct_output_req.grammar is None:
+                return False
+            if isinstance(struct_output_req.grammar, Exception):
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    code="validation_error",
+                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
+                )
+                return False
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING
+
+        elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            # Streaming input request waiting for more input.
+            assert not request.streaming_queue
+            return False
+
         return True
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):

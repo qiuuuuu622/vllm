@@ -5132,7 +5132,7 @@ def test_scheduler_metadata_only_feature_fails_closed_with_retryable_error():
         ),
     )
 
-    assert scheduler._reject_on_missing_encoder_input(req, 0) is True
+    assert scheduler._fail_on_missing_encoder_input(req, 0) is True
     assert "req-meta-fail" in scheduler.encoder_cache_mismatch_reqs
     err = scheduler._encoder_input_error_reqs["req-meta-fail"]
     assert err.code == "missing_encoder_input"
