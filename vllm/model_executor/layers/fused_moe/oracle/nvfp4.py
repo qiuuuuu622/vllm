@@ -90,6 +90,17 @@ FLASHINFER_MOE_EP_NVFP4_BACKENDS = frozenset(
     }
 )
 
+# Backends whose ModelOpt NVFP4 MoE layers load pre-processed weights (the
+# weight cache IPC loader); ``ModelOptNvFp4FusedMoE`` declares the others
+# unsupported, so the weight cache daemon rejects them before loading.
+PRE_PROCESSED_NVFP4_MOE_BACKENDS = frozenset(
+    {
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.VLLM_CUTLASS,
+        NvFp4MoeBackend.HUMMING,
+    }
+)
+
 
 def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
     # Checks whether `backend` supports quantizing with scaling factors
@@ -640,6 +651,25 @@ def convert_to_nvfp4_moe_kernel_format(
         w2_scale,
         w2_scale_2,
         a2_scale,
+    )
+
+
+def prepare_pre_processed_humming_nvfp4_moe_layer(
+    layer: RoutedExperts, use_a16: bool, per_token_activation: bool
+) -> None:
+    """Rebuild the Humming state that the HUMMING branch of
+    `convert_to_nvfp4_moe_kernel_format` leaves on a ModelOpt NVFP4 layer,
+    for weights loaded pre-processed, without converting them."""
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        prepare_humming_moe_configs_for_pre_processed,
+    )
+
+    input_schema = _humming_input_schema(use_a16, per_token_activation)
+    prepare_humming_moe_configs_for_pre_processed(
+        layer,
+        quant_config={"quant_method": "modelopt", "quant_algo": "nvfp4"},
+        input_schema=input_schema,
+        allow_input_schema_fallback=input_schema is None,
     )
 
 

@@ -61,12 +61,14 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     select_mxfp8_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    PRE_PROCESSED_NVFP4_MOE_BACKENDS,
     NvFp4MoeBackend,
     convert_to_nvfp4_moe_kernel_format,
     is_global_sf_supported_for_nvfp4_backend,
     make_nvfp4_moe_kernel,
     make_nvfp4_moe_quant_config,
     nvfp4_backend_supports_csf_scales,
+    prepare_pre_processed_humming_nvfp4_moe_layer,
     select_nvfp4_moe_backend,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -984,6 +986,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             weight_key=kNvfp4Static,
             activation_key=activation_key,
         )
+        self.supports_pre_processed_weights = (
+            self.nvfp4_backend in PRE_PROCESSED_NVFP4_MOE_BACKENDS
+        )
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
@@ -1147,6 +1152,12 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
         if is_weights_pre_processed():
+            if self.nvfp4_backend == NvFp4MoeBackend.HUMMING:
+                prepare_pre_processed_humming_nvfp4_moe_layer(
+                    layer, self.use_a16, self.per_token_activation
+                )
+                self._build_moe_kernel(layer)
+                return
             if self.nvfp4_backend not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
                 NvFp4MoeBackend.VLLM_CUTLASS,

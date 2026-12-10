@@ -603,6 +603,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   ModelOpt NVFP4 MoE supports the TRT-LLM and vLLM CUTLASS backends. With
   CUTLASS, the daemon fuses activation scales once; engines reuse the fused
   scales without modifying the daemon's shared tensors.
+  Humming serves ModelOpt NVFP4 and MXFP4 MoE layers as well: engines rebuild
+  its layer configs from the cached weights, including the per-channel global
+  scale of gate and up projections whose global scales differ.
 - **Consistency**: the daemon and engine must run the same vLLM version and
   agree on model, dtype, quantization, and TP/DP layout, otherwise the
   fingerprint mismatch triggers the disk fallback. For multimodal models, also
