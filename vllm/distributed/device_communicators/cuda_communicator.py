@@ -1392,12 +1392,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (  # noqa: E501
                 close_indexer_dcp_gather_workspaces,
             )
-            from vllm.v1.attention.ops.rocm_dcp_mailbox import (
-                close_rocm_dcp_mailbox_workspaces,
-            )
 
             close_indexer_dcp_gather_workspaces(unique_name)
-            close_rocm_dcp_mailbox_workspaces(unique_name)
         self.pcie = PcieCollectiveRouter(self.world_size)
         self._uniform_all_gather = None
         if self.pcie_dma_ring is not None:

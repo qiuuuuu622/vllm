@@ -193,31 +193,6 @@ def test_dcp_workspaces_live_on_the_group_device(monkeypatch, symm_mem):
     assert paths["meta"] == paths["regular"]
 
 
-def test_rocm_mailbox_gate_reads_the_group_device(monkeypatch):
-    """Without a direct workspace the A2A combine pre-allocates the ROCm
-    mailboxes when the DCP group's device is an accelerator; a meta build
-    allocates them as a regular build does instead of skipping them."""
-    group = _DCPGroup(torch.device("cuda", 0))
-    monkeypatch.setattr(dcp, "get_dcp_group", lambda: group)
-    for name in (
-        "get_direct_dcp_a2a_workspace",
-        "get_direct_dcp_q_gather_workspace",
-    ):
-        monkeypatch.setattr(dcp, name, lambda *args, **kwargs: None)
-    mailboxes: list[tuple[torch.device, int]] = []
-    monkeypatch.setattr(
-        dcp,
-        "get_rocm_dcp_mailbox_workspace",
-        lambda _group, device, **kwargs: mailboxes.append((device, kwargs["head_dim"])),
-    )
-    calls = {}
-    for build in BUILDS:
-        mailboxes.clear()
-        _build_manager(build)
-        calls[build] = list(mailboxes)
-    assert calls["meta"] == calls["regular"] == [(group.device, KV_LORA_RANK)]
-
-
 def test_kda_projection_overlap_is_selected_on_the_bound_weights(monkeypatch):
     """Built on meta, the KDA projections are not accelerator tensors and the
     constructor leaves the TP8 projection overlap off; the language model's
