@@ -11,6 +11,7 @@ heads instead, and each rank's shard is copied into its own memfd.
 """
 
 import gc
+import logging
 import os
 import socket
 from contextlib import ExitStack, suppress
@@ -42,6 +43,8 @@ from vllm.preload.ipc_backends.serial_utils import (
 )
 from vllm.preload.ipc_backends.torch_ipc import TorchIPCBackend
 from vllm.preload.weight_seed.utils import rebuild_tensors
+from vllm.utils import huge_page_mapping
+from vllm.utils.huge_page_mapping import huge_page_bytes
 from vllm.utils.network_utils import get_open_port
 
 pytestmark = pytest.mark.cpu_test
@@ -52,6 +55,7 @@ HEAD_SIZES = (97, 101, 103, 107, 109, 113)
 ROWS = sum(HEAD_SIZES)
 READ_ONLY = 0x08  # cudaHostRegisterReadOnly
 NOT_SUPPORTED = 801  # cudaErrorNotSupported
+HUGE_PAGE = 2 << 20
 
 
 class _HostRegistry:
@@ -278,6 +282,8 @@ def _rank_worker(rank: int, port: int, shm_dir: str, dp_shared_memory: bool) -> 
             assert torch.equal(engine.weight_scale_inv, expected[1])
             fields = _mapping_at(engine.weight.data_ptr())
             assert int(fields[4]) == stat.st_ino
+            if dp_shared_memory:
+                assert engine.weight.data_ptr() % huge_page_bytes() == 0
             assert fields[1] == ("r--s" if dp_shared_memory else "rw-s")
             # Both parameters are views of the one mapping of the table.
             assert _mapping_at(engine.weight_scale_inv.data_ptr()) == fields
@@ -324,10 +330,10 @@ def test_daemon_serves_one_engram_table_per_node(tmp_path, dp_shared_memory):
 
 
 @pytest.mark.parametrize("read_only_supported", [True, False])
-def test_shared_host_file_maps_read_only(monkeypatch, read_only_supported):
-    """Engines map shared tables read-only with the THP hint but no collapse
-    (siblings pin the pages), or writable where the device cannot register
-    read-only host memory."""
+def test_shared_host_file_maps_read_only(monkeypatch, caplog_vllm, read_only_supported):
+    """Engines map shared tables read-only, or writable where the device cannot
+    register read-only host memory, on a huge page boundary and without
+    collapsing pages their siblings pin; the log reports what huge pages back."""
     nbytes = 3 * 4096 + 100
     content = torch.randint(0, 256, (nbytes,), dtype=torch.uint8)
     fd = os.memfd_create("vllm_test_table", os.MFD_CLOEXEC)
@@ -346,23 +352,25 @@ def test_shared_host_file_maps_read_only(monkeypatch, read_only_supported):
         "_collapse_mapping_huge_pages",
         lambda address, n: events.append("collapse"),
     )
+    monkeypatch.setattr(huge_page_mapping, "huge_page_bytes", lambda: HUGE_PAGE)
+    # What the kernel reports as PMD-mapped once registration faulted it in.
+    huge_bytes = nbytes // 4 if read_only_supported else 0
+    monkeypatch.setattr(memfd_storage, "huge_page_mapped_bytes", lambda _: huge_bytes)
 
-    record = entry.rebuild(device_index=0)
+    with caplog_vllm.at_level(logging.INFO, logger=memfd_storage.__name__):
+        record = entry.rebuild(device_index=0)
     table = torch.empty(0, dtype=torch.uint8).set_(record.storage)
     assert torch.equal(table, content)
+    assert table.data_ptr() % HUGE_PAGE == 0
+    coverage = f"huge pages back {100 * huge_bytes / nbytes:.0f}%"
+    assert any(coverage in r.getMessage() for r in caplog_vllm.records)
     perms = _mapping_at(table.data_ptr())[1]
     if read_only_supported:
-        assert events == ["advise", "register:0x8"]
+        assert events == ["register:0x8"]
         assert perms == "r--s"
     else:
         # The failed attempt's error is drained before the writable mapping.
-        assert events == [
-            "advise",
-            "register:0x8",
-            "advise",
-            "collapse",
-            "register:0x0",
-        ]
+        assert events == ["register:0x8", "register:0x0"]
         assert registry.pending_error == 0
         assert perms == "rw-s"
     del record, table

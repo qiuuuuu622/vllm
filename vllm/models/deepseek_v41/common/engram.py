@@ -88,6 +88,11 @@ from vllm.utils.host_memory import (
     pin_tensor,
     unpin_tensor,
 )
+from vllm.utils.huge_page_mapping import (
+    collapse_slice,
+    huge_page_mapped_bytes,
+    map_huge_page_aligned,
+)
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
@@ -1062,6 +1067,20 @@ def _allow_any_numa_node(address: int, num_bytes: int) -> None:
         )
 
 
+def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
+    """Report the share of a pinned /dev/shm table that huge pages back."""
+    coverage = huge_page_mapped_bytes(mapping) / num_bytes
+    args = (100 * coverage, num_bytes / 2**30)
+    if coverage >= 0.9:
+        logger.info("Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB", *args)
+    else:
+        logger.warning(
+            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB; the rest "
+            "uses base pages (MADV_COLLAPSE needs Linux 6.1+ and free huge pages)",
+            *args,
+        )
+
+
 class DPSharedEngramStorage:
     """Host weights shared by a node-local DP group with one writer: host-NUMA
     cuMem where FABRIC handles work, opt-in HIP VMM host memory on ROCm, else a
@@ -1140,20 +1159,11 @@ class DPSharedEngramStorage:
             file: BinaryIO | None = None
             try:
                 file = stack.enter_context(open(path, "r+b"))
-                mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
-                if (
-                    use_thp
-                    and sys.platform == "linux"
-                    and hasattr(mmap, "MADV_HUGEPAGE")
-                ):
-                    try:
-                        mapping.madvise(mmap.MADV_HUGEPAGE)
-                    except OSError as exc:
-                        logger.warning_once(
-                            "Engram shared-memory MADV_HUGEPAGE failed (%s); "
-                            "continuing with default /dev/shm page size.",
-                            exc,
-                        )
+                # Aligned, so huge pages back the table even with shmem THP off.
+                mapping = map_huge_page_aligned(file.fileno(), num_bytes)
+                if use_thp:
+                    # The collapse ends before any rank pins pages below.
+                    collapse_slice(mapping, group.rank_in_group, group.world_size)
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -1195,6 +1205,8 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
+            if use_thp and group.rank_in_group == 0:
+                _log_shared_huge_pages(mapping, num_bytes)
             gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
             stack.pop_all()
             return tensor, gpu_view, file
@@ -1215,7 +1227,7 @@ class DPSharedEngramStorage:
         return host, gpu
 
     @staticmethod
-    def _unregister(mapping: mmap.mmap, pointer: int) -> None:
+    def _unregister(mapping: object, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
         result = torch.cuda.cudart().cudaHostUnregister(pointer)

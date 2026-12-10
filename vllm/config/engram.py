@@ -70,9 +70,10 @@ class EngramConfig:
     use_thp: bool = False
     """Back CPU-offloaded tables with transparent huge pages (best effort,
     falls back to ordinary pinned pages). Prefaulting private tables at
-    startup takes longer; with dp_shared_memory, applies best-effort
-    MADV_HUGEPAGE to /dev/shm mappings (cuMem FABRIC tables already use 2 MiB
-    pages). Requires cpu_offload=True. Always on for private tables on ROCm."""
+    startup takes longer; with dp_shared_memory, the ranks collapse the
+    /dev/shm table into huge pages (MADV_COLLAPSE) before pinning it (cuMem
+    FABRIC tables already use 2 MiB pages). Requires cpu_offload=True. Always
+    on for private tables on ROCm."""
 
     peer_group_size: int = 0
     """Split each table's rows over this many GPUs of several engines (the sum

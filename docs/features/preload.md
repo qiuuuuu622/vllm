@@ -191,7 +191,14 @@ descriptor. Every engine rank maps that file read-only
 read-only host memory), as it does any shared host table, Qwen4Exp PLE
 included. Daemons and engines together hold one copy of each table per node,
 an engine keeps its mapping after its daemon exits, and the kernel frees the
-table once the last daemon and engine release it. Without `dp_shared_memory`,
+table once the last daemon and engine release it.
+
+Every rank maps a shared table at a huge-page-aligned address. With `use_thp`,
+each rank of the node-local group collapses its slice of the table into huge
+pages (`MADV_COLLAPSE`, Linux 6.1+) before any rank pins it, so the table gets
+2 MiB pages even where shmem THP is disabled; pages that do not collapse stay
+4 KiB. Rank 0 logs the share that huge pages back, and each engine rank logs
+the share of its mapping. Without `dp_shared_memory`,
 co-located ranks split each table's heads, and each daemon rank copies its own
 shard into a memfd. Tables in host-NUMA cuMem (FABRIC handles) or HIP VMM host
 memory keep that per-rank memfd copy.

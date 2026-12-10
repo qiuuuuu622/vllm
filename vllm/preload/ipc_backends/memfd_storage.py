@@ -10,7 +10,6 @@ import mmap
 import os
 import sys
 import time
-import warnings
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +23,11 @@ from vllm.logger import init_logger
 from vllm.preload.ipc_backends.base import StorageRecord, storage_bytes
 from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
 from vllm.utils.host_memory import collapse_huge_pages, huge_page_bytes
+from vllm.utils.huge_page_mapping import (
+    buffer_address,
+    huge_page_mapped_bytes,
+    map_huge_page_aligned,
+)
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
@@ -112,10 +116,8 @@ class MemfdStorageEntry:
 _HOST_REGISTER_READ_ONLY = 0x08
 
 
-def _unregister_read_only(
-    cudart: CudaRTLibrary, address: int, mapping: mmap.mmap
-) -> None:
-    # The finalizer holds the mmap until the registration is released.
+def _unregister_host(cudart: CudaRTLibrary, address: int, mapping: memoryview) -> None:
+    # The finalizer holds the mapping until the registration is released.
     cudart.cudaHostUnregister(address)
 
 
@@ -123,33 +125,34 @@ def _unregister_read_only(
 class SharedHostFileEntry(MemfdStorageEntry):
     """A host table that co-located ranks map from one file (e.g. a DP-shared
     Engram table). Consumers map it read-only, so no engine writes the pages
-    its siblings and later engines read; devices without read-only host
-    registration map it writable. The table's creator chose its pages, and
-    siblings pin them, so consumers do not collapse them."""
+    its siblings and later engines read, and huge-page-aligned, so the huge
+    pages its creator collapsed stay PMD-mapped and pin quickly. Devices
+    without read-only host registration map it writable."""
 
     def rebuild(self, device_index: int, cache: dict | None = None) -> StorageRecord:
-        mapping = mmap.mmap(self.fd.fileno(), self.nbytes, prot=mmap.PROT_READ)
-        _advise_huge_pages(mapping, self.nbytes)
-        owner = np.frombuffer(mapping, dtype=np.uint8)
-        address = owner.ctypes.data
         cudart = CudaRTLibrary()
+        mapping = map_huge_page_aligned(self.fd.fileno(), self.nbytes, writable=False)
+        address = buffer_address(mapping)
         if cudart.cudaHostRegister(address, self.nbytes, _HOST_REGISTER_READ_ONLY):
             cudart.cudaGetLastError()
-            del owner
-            mapping.close()
             logger.warning_once(
                 "Read-only host registration failed; mapping shared host "
                 "tables writable"
             )
-            return MemfdStorageEntry.rebuild(self, device_index, cache)
-        finalizer = weakref.finalize(
-            owner, _unregister_read_only, cudart, address, mapping
+            mapping = map_huge_page_aligned(self.fd.fileno(), self.nbytes)
+            address = buffer_address(mapping)
+            if cudart.cudaHostRegister(address, self.nbytes, 0):
+                cudart.cudaGetLastError()
+                raise ValueError("Could not register pinned CPU weights")
+        logger.info_once(
+            "Shared host table: huge pages back %.0f%% of %.1f GiB",
+            100 * huge_page_mapped_bytes(mapping) / self.nbytes,
+            self.nbytes / 2**30,
         )
+        owner = np.frombuffer(mapping, dtype=np.uint8)
+        finalizer = weakref.finalize(owner, _unregister_host, cudart, address, mapping)
         finalizer.atexit = False  # type: ignore[misc]
-        with warnings.catch_warnings():
-            # Torch cannot mark tensors read-only; writes fault instead.
-            warnings.simplefilter("ignore", UserWarning)
-            tensor = torch.from_numpy(owner)
+        tensor = torch.from_numpy(owner)
         return StorageRecord(owner=tensor, storage=tensor.untyped_storage())
 
 
