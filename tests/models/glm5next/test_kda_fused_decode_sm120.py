@@ -614,7 +614,7 @@ def test_cpp_binding_and_cmake_sm120_consistency() -> None:
     cmake_text = (REPO_ROOT / "CMakeLists.txt").read_text()
     ops_h_text = (REPO_ROOT / "csrc/ops.h").read_text()
     bindings_text = (REPO_ROOT / "csrc/torch_bindings.cpp").read_text()
-    cuda_text = (REPO_ROOT / "csrc/kimi_k3/fused_kda_decode_kernel.cu").read_text()
+    cuda_text = (REPO_ROOT / "csrc/kimi_k3/fork/fused_kda_decode_kernel.cu").read_text()
     rocm_text = (REPO_ROOT / "csrc/kimi_k3/fused_kda_decode_kernel_rocm.cu").read_text()
 
     assert '"9.0a;10.0f;12.0f"' in cmake_text
