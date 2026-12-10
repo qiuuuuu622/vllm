@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import cutlass
 import cutlass.cute as cute
@@ -529,7 +529,7 @@ class StableTopKFromGatheredCandidatesKernel(
                             if key != Uint64(0):
                                 id_key = Uint32(key >> Uint64(id_shift))
                                 token_id = recast_val(~id_key & Uint32(id_mask), Int32)
-                            output[dst] = token_id
+                            output[cast(Int32, dst)] = token_id
             cute.arch.sync_threads()
 
             pass_finished = include_threshold_bin_smem.load()
