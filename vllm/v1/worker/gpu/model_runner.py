@@ -856,6 +856,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
+            input_block_table_enabled=[
+                g.uses_input_block_table for g in kv_cache_groups
+            ],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
             cp_size=self.dcp_size,
@@ -1140,6 +1143,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            dummy_num_spec_tokens = None if is_profile else num_spec_tokens
             with self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
@@ -1162,7 +1166,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     skip_attn_for_dummy_run=skip_attn,
                     mm_inputs=mm_inputs,
                     is_profile=is_profile,
-                    num_speculative_tokens=num_spec_tokens,
+                    num_speculative_tokens=dummy_num_spec_tokens,
                 )
             self.step_timing.drafter_end()
 
@@ -2246,6 +2250,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 idx_mapping=batch_req_state.idx_mapping_np,
             )
         )
+        disables_ubatching = (
+            batch_req_state is not None
+            and self.model_state.disables_ubatching(
+                batch_req_state.prefill_len_np,
+                batch_req_state.num_computed_prefill_tokens_np,
+                batch_req_state.is_prefilling_np,
+                num_toks,
+                idx_mapping=batch_req_state.idx_mapping_np,
+            )
+        )
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
@@ -2278,6 +2292,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 min_intra_req_tokens=self.ubatch_runner.prefill_split_min_req_tokens,
             )
+        has_mm_ubatch_blocker = self._has_multimodal_ubatch_blocker(
+            scheduler_output, batch_req_state, dummy_run
+        )
+        local_num_spec_tokens = (
+            None
+            if dummy_run or getattr(self, "num_speculative_steps", 0) == 0
+            else scheduler_output.num_spec_tokens_to_schedule
+        )
+        scheduler_config = getattr(self, "scheduler_config", None)
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2292,10 +2315,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_ubatching=(
                 self.ubatch_runner is not None
                 and not skip_attn_for_dummy_run
+                and not has_mm_ubatch_blocker
+                and not disables_ubatching
                 and (self.dp_size > 1 or split_point is not None)
             ),
-            uniform_decode=uniform_tok_count == self.decode_query_len,
+            uniform_decode=uniform_tok_count is not None,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            num_spec_tokens=local_num_spec_tokens,
+            sync_num_spec_tokens_max=bool(
+                scheduler_config is not None and scheduler_config.async_scheduling
+            ),
         )
 
         if batch_desc.num_tokens == 0:
@@ -2597,12 +2626,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = model_output
 
         finished_req_ids = scheduler_output.finished_req_ids
-        # Propose no drafts (K=0) when no DP rank's scheduled requests can use them.
+        # Propose no drafts (K=0) when no DP rank's scheduled requests can use them,
+        # and otherwise use the DP-agreed speculative depth so every rank runs the
+        # same draft width and CUDA graph in lockstep.
         skip_drafts = (
             dp_sync_state.skip_drafts
             if dp_sync_state is not None
             else scheduler_output.skip_drafts
         )
+        local_spec_tokens = scheduler_output.num_spec_tokens_to_schedule
+        if skip_drafts:
+            synced_spec_tokens = 0
+        elif dp_sync_state is not None and dp_sync_state.num_spec_tokens is not None:
+            synced_spec_tokens = dp_sync_state.num_spec_tokens
+        else:
+            synced_spec_tokens = local_spec_tokens
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,
@@ -2613,10 +2651,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             finished_req_ids=finished_req_ids,
             ec_connector_output=ec_connector_output,
             cudagraph_stats=cudagraph_stats,
-            num_spec_tokens_to_schedule=(
-                0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
-            ),
+            num_spec_tokens_to_schedule=synced_spec_tokens,
             logits=logits,
+            local_num_spec_tokens_to_schedule=local_spec_tokens,
         )
 
         if not self.is_last_pp_rank:
@@ -2653,6 +2690,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        local_num_spec_tokens = (
+            self.execute_model_state.local_num_spec_tokens_to_schedule
+        )
         token_logits = self.execute_model_state.logits
         self.execute_model_state = None
 
@@ -2850,8 +2890,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            scheduler_config = getattr(self, "scheduler_config", None)
+            num_reported_tokens = (
+                min(local_num_spec_tokens, num_proposed_tokens)
+                if (
+                    scheduler_config is not None
+                    and scheduler_config.async_scheduling
+                    and local_num_spec_tokens is not None
+                )
+                else num_proposed_tokens
+            )
             self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_proposed_tokens]
+                input_batch, draft_tokens[:, :num_reported_tokens]
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
@@ -3028,6 +3078,46 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     ########### EPLB methods end ###########
 
+    def _has_multimodal_ubatch_blocker(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState | None",
+        dummy_run: bool,
+    ) -> bool:
+        """Whether this step carries multimodal prefill work that must stay
+        non-microbatched under dispatch-combine-overlap."""
+        parallel_config = getattr(self, "parallel_config", None)
+        if (
+            dummy_run
+            or not getattr(self, "supports_mm_inputs", False)
+            or (
+                parallel_config is not None
+                and getattr(parallel_config, "dbo_schedule", None)
+                == "all-reduce-overlap"
+            )
+        ):
+            return False
+        if scheduler_output.scheduled_encoder_inputs:
+            return True
+        if batch_req_state is None or not batch_req_state.has_prefill:
+            return False
+        if self.model_config.is_mm_prefix_lm:
+            return True
+        mm_features = (
+            self.encoder_cache.mm_features if self.encoder_cache is not None else None
+        )
+        mm_ranges = getattr(self.model_state, "mm_prefix_ranges", None)
+        for req_id, is_prefilling in zip(
+            batch_req_state.req_ids, batch_req_state.is_prefilling_np
+        ):
+            if not is_prefilling:
+                continue
+            if (mm_features and mm_features.get(req_id)) or (
+                mm_ranges and mm_ranges.get(req_id)
+            ):
+                return True
+        return False
+
     # Out-of-tree hardware runners can select a PCP manager class.
     @property
     def pcp_manager_cls(self) -> type[pcp.PCPManager]:
@@ -3047,6 +3137,9 @@ class ExecuteModelState(NamedTuple):
     num_spec_tokens_to_schedule: int
     # Every token's logits, when the FULL graph computed them.
     logits: torch.Tensor | None = None
+    # This rank's local scheduler draft depth before DP agreement (used to
+    # report the expected draft width back under async scheduling).
+    local_num_spec_tokens_to_schedule: int | None = None
 
 
 class BatchReqState(NamedTuple):

@@ -87,8 +87,7 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     merged: List[Dict[str, Any]] = []
 
     for msg in messages:
-        # Shallow: below, only the copy and its own content_blocks list change.
-        msg = dict(msg)
+        msg = copy.deepcopy(msg)
         role = msg.get("role")
 
         if role == "tool":
@@ -123,8 +122,6 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                         "_image_indices": msg.get("_image_indices", []),
                     }
                 ]
-            else:
-                content_blocks = list(content_blocks)
             if (
                 merged
                 and merged[-1].get("role") == "user"
@@ -350,12 +347,9 @@ def render_message(
     image_order: Optional[List[int]] = None,
     add_generation_prompt: bool = True,
     continue_final_message: bool = False,
-    last_user_idx: Optional[int] = None,
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
-
-    `last_user_idx` is the cached `find_last_user_index(messages)`.
     """
     assert 0 <= index < len(messages)
     assert thinking_mode in ["chat", "thinking"], (
@@ -363,8 +357,7 @@ def render_message(
     )
 
     msg = messages[index]
-    if last_user_idx is None:
-        last_user_idx = find_last_user_index(messages)
+    last_user_idx = find_last_user_index(messages)
 
     role = msg.get("role")
     content = msg.get("content")
@@ -647,7 +640,6 @@ def encode_messages(
         num_to_render = len(messages)
         context_len = len(context)
 
-    last_user_idx = find_last_user_index(full_messages)
     for idx in range(num_to_render):
         prompt += render_message(
             idx + context_len,
@@ -658,7 +650,6 @@ def encode_messages(
             image_order=image_order,
             add_generation_prompt=add_generation_prompt,
             continue_final_message=continue_final_message,
-            last_user_idx=last_user_idx,
         )
 
     return prompt

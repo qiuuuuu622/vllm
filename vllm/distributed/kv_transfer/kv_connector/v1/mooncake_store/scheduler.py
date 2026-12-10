@@ -5,7 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
+    BlockRef,
     BoundaryPut,
     LoadSpec,
     MooncakeStoreConnectorMetadata,
@@ -46,6 +47,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
     is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
@@ -183,6 +185,11 @@ class MooncakeStoreScheduler:
             group_id: store_group_id
             for store_group_id, group_id in enumerate(self._store_group_ids)
         }
+        # Block pool each store group's block IDs index.
+        self._store_group_pool_ids = tuple(
+            kv_cache_config.block_pool_ids[group_id]
+            for group_id in self._store_group_ids
+        )
         store_groups = kv_cache_config.prefix_cacheable_groups
 
         # Align with the engine's own scheduler_block_size and hash_block_size.
@@ -242,7 +249,7 @@ class MooncakeStoreScheduler:
             stride and self._boundary_state_group_ids
         )
 
-        self._gpu_block_pool: BlockPool | None = None
+        self._gpu_block_pools: dict[int, BlockPool] = {}
         self._num_workers = vllm_config.parallel_config.world_size
         self._tp_size = getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
         self._pp_size = getattr(
@@ -254,8 +261,8 @@ class MooncakeStoreScheduler:
             tuple[str, tuple[int, ...] | None], ResolvedDirectReadPlan | None
         ] = {}
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion)
-        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        # store_job_id -> (referenced blocks, ranks yet to report completion)
+        self._pinned_saves: dict[int, tuple[list[BlockRef], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
@@ -274,8 +281,31 @@ class MooncakeStoreScheduler:
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
         self._store_reset_epoch = 0
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        self._gpu_block_pool = gpu_block_pool
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool, pool_id: int = 0) -> None:
+        """Bind block pool `pool_id` (see `KVCacheConfig.block_pool_ids`)."""
+        self._gpu_block_pools[pool_id] = gpu_block_pool
+
+    def _block_ref(self, store_group_id: int, block_id: int) -> BlockRef:
+        return BlockRef(self._store_group_pool_ids[store_group_id], block_id)
+
+    def _blocks_by_pool(
+        self, refs: Iterable[BlockRef]
+    ) -> dict[BlockPool, list[KVCacheBlock]]:
+        """The blocks `refs` name, grouped by pool in their order."""
+        blocks: dict[BlockPool, list[KVCacheBlock]] = {}
+        for ref in refs:
+            pool = self._gpu_block_pools.get(ref.pool)
+            assert pool is not None, (
+                f"Block pool {ref.pool} must be bound before any store job is emitted"
+            )
+            blocks.setdefault(pool, []).append(pool.blocks[ref.block_id])
+        return blocks
+
+    def _pin_store_job(self, store_job_id: int, refs: list[BlockRef]) -> None:
+        """Reference `refs` in their own pools until every rank reports the job."""
+        for pool, blocks in self._blocks_by_pool(refs).items():
+            pool.touch(blocks)
+        self._pinned_saves[store_job_id] = (refs, self._num_workers)
 
     def _throttle_boundary_puts(
         self, tracker: RequestTracker, puts: list[BoundaryPut]
@@ -894,16 +924,12 @@ class MooncakeStoreScheduler:
         so a reference keeps them out of the free queue even once the request
         itself is freed, until every rank reports the job done.
         """
-        pool = self._gpu_block_pool
         coord = self._store_coord
         assert coord is not None
         block_sizes = [g.block_size for g in coord.kv_cache_groups]
         for req_meta in requests:
             if not req_meta.can_save:
                 continue
-            assert pool is not None, (
-                "GPU block pool must be bound before any store job is emitted"
-            )
             if req_meta.store_job_id is not None:
                 assert req_meta.store_job_id in self._pinned_saves
                 continue
@@ -932,8 +958,11 @@ class MooncakeStoreScheduler:
                 )
             req_meta.store_job_id = store_job_id = self._next_store_job_id
             self._next_store_job_id += 1
-            block_ids = [put.block_id for put in req_meta.boundary_puts or []]
-            assert NULL_BLOCK_ID not in block_ids, (
+            refs = [
+                self._block_ref(put.group_id, put.block_id)
+                for put in req_meta.boundary_puts or []
+            ]
+            assert all(ref.block_id != NULL_BLOCK_ID for ref in refs), (
                 "A null block cannot back a boundary put"
             )
             if req_meta.token_len_chunk:
@@ -944,8 +973,8 @@ class MooncakeStoreScheduler:
                     // coord.lcm_block_size
                     * coord.lcm_block_size
                 )
-                block_ids.extend(
-                    block_id
+                refs.extend(
+                    self._block_ref(group_id, block_id)
                     for group_id, group in enumerate(req_meta.block_ids)
                     if group_id not in self._boundary_state_group_ids
                     for block_id in group[skip_tokens // block_sizes[group_id] :]
@@ -953,12 +982,10 @@ class MooncakeStoreScheduler:
                 )
             # An aligned boundary block may also be present in the request's
             # block table. Take and release exactly one reference per block.
-            block_ids = list(dict.fromkeys(block_ids))
-            assert NULL_BLOCK_ID not in block_ids
-            if not block_ids:
+            refs = list(dict.fromkeys(refs))
+            if not refs:
                 continue
-            self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
-            pool.touch([pool.blocks[block_id] for block_id in block_ids])
+            self._pin_store_job(store_job_id, refs)
 
     def register_finished_lookahead_save(
         self,
@@ -1063,19 +1090,16 @@ class MooncakeStoreScheduler:
             ),
             *mamba_puts,
         ]
-        pinned_block_ids = list(
-            dict.fromkeys(put.block_id for put in req_meta.boundary_puts)
-        )
-
-        pool = self._gpu_block_pool
-        assert pool is not None, (
-            "GPU block pool must be bound before a finish-time handoff"
+        refs = list(
+            dict.fromkeys(
+                self._block_ref(put.group_id, put.block_id)
+                for put in req_meta.boundary_puts
+            )
         )
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
-        self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
-        pool.touch([pool.blocks[block_id] for block_id in pinned_block_ids])
+        self._pin_store_job(store_job_id, refs)
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta
@@ -1161,24 +1185,23 @@ class MooncakeStoreScheduler:
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
-        pool = self._gpu_block_pool
-        assert pool is not None
         for store_job_id, count in meta.completed_saves.items():
             pinned = self._pinned_saves.get(store_job_id)
             if pinned is None:
                 # The job referenced no blocks, so nothing was recorded for it.
                 continue
-            block_ids, remaining = pinned
+            refs, remaining = pinned
             remaining -= count
             if remaining > 0:
-                self._pinned_saves[store_job_id] = (block_ids, remaining)
+                self._pinned_saves[store_job_id] = (refs, remaining)
                 continue
             assert remaining == 0, (
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+            for pool, blocks in self._blocks_by_pool(reversed(refs)).items():
+                pool.free_blocks(blocks)
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.

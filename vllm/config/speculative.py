@@ -1984,7 +1984,8 @@ class SpeculativeConfig:
                 ),
             )
         if (
-            self.resolved_draft_num_redundant_experts is None
+            not parallel_config.enable_eplb
+            or self.resolved_draft_num_redundant_experts is None
             or self.resolved_draft_num_redundant_experts
             == parallel_config.eplb_config.num_redundant_experts
         ):

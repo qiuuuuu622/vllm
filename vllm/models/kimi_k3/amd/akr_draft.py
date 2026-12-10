@@ -209,6 +209,7 @@ class ContextProj:
         # zero once: rows past a call's rows keep their (finite) previous content,
         # as the stock staging does
         rows = min(graph_rows, self.max_rows)
+        self.graph_max_rows = rows
         self.graph_stage = torch.zeros(
             max(self._numel(r) for r in range(1, rows + 1)),
             dtype=torch.bfloat16,
@@ -314,6 +315,84 @@ def combine_rows(
         ctx.combine_eager(aux, s, e, out[s - start : e - start])
 
 
+def _spec_ladder_schedule(spec: Any) -> list[int] | None:
+    """1-indexed `batch_size -> K` lookup when a static batch-size spec ladder
+    (`num_speculative_tokens_per_batch_size`) is configured, else None."""
+    vllm_cfg = getattr(spec, "vllm_config", None)
+    spec_cfg = getattr(vllm_cfg, "speculative_config", None) or getattr(
+        spec, "speculative_config", None
+    )
+    schedule = getattr(spec_cfg, "num_speculative_tokens_per_batch_size", None)
+    if not schedule:
+        return None
+    max_reqs = getattr(spec, "max_num_reqs", 0)
+    max_k = getattr(spec, "num_speculative_steps", 0)
+    if not isinstance(max_reqs, int) or max_reqs <= 0:
+        return None
+    if not isinstance(max_k, int) or max_k <= 0:
+        return None
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+    try:
+        return build_dynamic_sd_schedule_lookup(
+            schedule,
+            vllm_max_batch_size=max_reqs,
+            vllm_num_speculative_tokens=max_k,
+        )
+    except ValueError:
+        return None
+
+
+def _ctx_graph_rows(spec: Any) -> int:
+    """Maximum decode/context rows staged for a FULL draft graph.
+
+    When `num_speculative_tokens_per_batch_size` is configured, compute the true
+    ladder peak `max(bs * (k + 1))` across `1..max_num_reqs` (clamped by
+    `max_num_tokens` and `max_cudagraph_capture_size` when positive). Otherwise
+    preserve the exact unladdered `spec._num_graph_context_tokens(max_num_reqs)`.
+    """
+    dense = _spec_ladder_schedule(spec)
+    if dense is None:
+        return spec._num_graph_context_tokens(spec.max_num_reqs)
+    rows = max(bs * (dense[bs] + 1) for bs in range(1, spec.max_num_reqs + 1))
+    max_num_tokens = getattr(spec, "max_num_tokens", None)
+    if (
+        isinstance(max_num_tokens, int)
+        and not isinstance(max_num_tokens, bool)
+        and max_num_tokens > 0
+    ):
+        rows = min(rows, max_num_tokens)
+    vllm_cfg = getattr(spec, "vllm_config", None)
+    comp_cfg = getattr(vllm_cfg, "compilation_config", None)
+    cg_max = getattr(comp_cfg, "max_cudagraph_capture_size", None)
+    if isinstance(cg_max, int) and not isinstance(cg_max, bool) and cg_max > 0:
+        rows = min(rows, cg_max)
+    return rows
+
+
+def _mlp_draft_rows(spec: Any) -> int:
+    """Maximum draft query rows executed in a decode step.
+
+    When `num_speculative_tokens_per_batch_size` is configured, compute the true
+    ladder peak `max(bs * (k + offset))` over positive-`k` batch sizes (`offset`
+    is 0 for anchor-first Kimi-K3.1 DSpark where `q == K`, or `q - K` for
+    fill-in blocks). Otherwise preserve the exact unladdered `max_num_reqs * q`.
+    """
+    q = getattr(spec, "num_query_per_req", spec.num_speculative_steps)
+    dense = _spec_ladder_schedule(spec)
+    if dense is None:
+        return spec.max_num_reqs * q
+    offset = max(0, q - spec.num_speculative_steps)
+    return max(
+        (
+            bs * (k + offset)
+            for bs in range(1, spec.max_num_reqs + 1)
+            if (k := dense[bs]) > 0
+        ),
+        default=0,
+    )
+
+
 def _ctx_reason(spec, model) -> str | None:
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -342,7 +421,7 @@ def _ctx_reason(spec, model) -> str | None:
             or m._hidden_norm_weight.data_ptr() != norm.weight.data_ptr()
         ):
             return "the precompute's context norm is not hidden_norm"
-    rows = spec._num_graph_context_tokens(spec.max_num_reqs)
+    rows = _ctx_graph_rows(spec)
     world = akr_nonlayer.tp_group().world_size
     cap = (
         _ctx_max_rows(n // world, k, world)
@@ -388,9 +467,7 @@ def _context_proj(spec, model) -> ContextProj | None:
         ),
     ):
         return None
-    ctx = ContextProj(
-        model, spec.device, spec._num_graph_context_tokens(spec.max_num_reqs)
-    )
+    ctx = ContextProj(model, spec.device, _ctx_graph_rows(spec))
     if akr_nonlayer.blocked("CTXPROJ", ctx.reason(spec.device)):
         ctx.comm.close()
         return None
@@ -438,16 +515,10 @@ class _Mlp:
         # before the next layer packs (one stream)
         self.x_stage = x_stage
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def _run_chunk(self, x: torch.Tensor) -> torch.Tensor:
         from vllm.models.kimi_k3.amd.akr_draft_ops import pack_tiles
 
         rows = x.shape[0]
-        assert (
-            x.ndim == 2
-            and 1 <= rows <= self.max_rows
-            and x.is_contiguous()
-            and x.dtype == torch.bfloat16
-        )
         pack_tiles(
             x, self.x_stage, self.lib.dense_mlp_packed_tiles(rows, down=self.down)
         )
@@ -458,6 +529,23 @@ class _Mlp:
             self.down,
             rows,
         )
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        rows = x.shape[0]
+        assert (
+            x.ndim == 2
+            and rows >= 1
+            and x.is_contiguous()
+            and x.dtype == torch.bfloat16
+        )
+        if rows <= self.max_rows:
+            return self._run_chunk(x)
+        out = x.new_empty(x.shape)
+        chunk = self.max_rows
+        for s in range(0, rows, chunk):
+            e = min(s + chunk, rows)
+            out[s:e].copy_(self._run_chunk(x[s:e]))
+        return out
 
 
 def _x_numel(down: torch.Tensor, rows: int) -> int:
@@ -517,8 +605,7 @@ class AkrDenseMlp(nn.Module):
 
 def _mlp_reason(spec, model) -> str | None:
     # query rows a step (k, or 1 + k for a fill-in block without sample_from_anchor)
-    q = getattr(spec, "num_query_per_req", spec.num_speculative_steps)
-    rows = spec.max_num_reqs * q
+    rows = _mlp_draft_rows(spec)
     if rows > MLP_MAX_ROWS:
         return f"up to {rows} draft rows (max {MLP_MAX_ROWS})"
     lib = _dense()
@@ -850,7 +937,8 @@ def store_hidden_states(
     start = 0
     if num_graph_tokens and spec._aux_staging is not None:
         assert packed, "the FULL graph's context rows need the aux hidden states"
-        start = min(num_tokens, num_graph_tokens)
+        graph_cap = getattr(ctx, "graph_max_rows", ctx.max_rows)
+        start = min(num_tokens, num_graph_tokens, graph_cap)
         ctx.pack_graph(aux, start)
     if start == num_tokens:
         return True
@@ -873,7 +961,9 @@ def prepare_graph_forward(spec, num_reqs: int, attn_metadata: Any) -> bool:
     if ctx is None or spec._aux_staging is None:
         return False
     num_context = spec._num_graph_context_tokens(num_reqs)
-    ctx.combine_graph(num_context, spec.hidden_states[:num_context])
+    graph_cap = getattr(ctx, "graph_max_rows", ctx.max_rows)
+    n_graph = min(num_context, graph_cap)
+    ctx.combine_graph(n_graph, spec.hidden_states[:n_graph])
     spec.prepare_context_anchor(
         num_reqs, spec.target_input_buffers.query_start_loc, spec._num_rejected
     )

@@ -636,6 +636,41 @@ class Tensor:
     assert _describe(module.Tensor(True)) != _describe(module.Tensor(False))
 
 
+def test_cache_key_describes_the_tvm_ffi_spec(user_kernels):
+    """The stream kind and dimensions shared between fake tensors change the
+    TVM-FFI wrapper but not the traced IR, so they are part of the key."""
+    module = user_kernels(
+        "src",
+        """
+class SymInt:
+    pass
+
+
+class _FakeTensor:
+    __cache_key__ = ("keyed by SymInt id",)
+
+    def __init__(self, *shape):
+        self.shape = shape
+
+
+class _FakeStream:
+    def __init__(self, use_tvm_ffi_env_stream):
+        self.use_tvm_ffi_env_stream = use_tvm_ffi_env_stream
+""",
+    )
+
+    def args(shared: bool, env_stream: bool) -> list:
+        n = module.SymInt()
+        m = n if shared else module.SymInt()
+        tensors = [module._FakeTensor(n), module._FakeTensor(m)]
+        return [*tensors, 1, module._FakeStream(env_stream)]
+
+    key = _describe(args(shared=True, env_stream=True))
+    assert _describe(args(shared=True, env_stream=True)) == key
+    assert _describe(args(shared=False, env_stream=True)) != key
+    assert _describe(args(shared=True, env_stream=False)) != key
+
+
 @pytest.mark.parametrize("base, value", [("IntEnum", "1"), ("StrEnum", "'a'")])
 def test_plain_enums_keep_module_identity(tmp_path, monkeypatch, base, value):
     descriptions = []

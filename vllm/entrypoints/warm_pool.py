@@ -16,6 +16,7 @@ from typing import Any, Literal
 from vllm.entrypoints.warm_pool_preload import preload_module_list
 from vllm.entrypoints.warm_pool_protocol import (
     DEFAULT_SOCKET_PATH,
+    check_peer_is_self,
     drain_pipe,
     recv_frame,
     send_frame,
@@ -166,6 +167,12 @@ class WarmPoolDaemon:
     def _accept_client(self) -> None:
         assert self._server_sock is not None
         client_sock, _ = self._server_sock.accept()
+        try:
+            check_peer_is_self(client_sock)
+        except OSError as exc:
+            _log(f"Rejected warm pool client: {exc}")
+            client_sock.close()
+            return
         fds: list[int] = []
         try:
             client_sock.settimeout(5.0)

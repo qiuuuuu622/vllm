@@ -646,6 +646,77 @@ def _aiter_deferred_activation_key(
     return None
 
 
+def _humming_effective_activation_key(
+    model_activation_key: QuantKey | None,
+) -> QuantKey | None:
+    """Effective activation key Humming will run for MXFP4 MoE layers.
+
+    Mirrors `_humming_input_schema` and `_resolve_moe_schemas_and_sublayers` so
+    backend selection and validation agree with weight conversion:
+    - `VLLM_HUMMING_INPUT_QUANT_CONFIG` wins over checkpoint/CLI defaults
+      (e.g. `{"ignore": ["experts"]}` selects unquantized W4A16 -> `None`).
+    - Otherwise `--quantization-config.moe.activation` overrides
+      `model_activation_key` (with SM90 mapping default MXFP8 -> block FP8).
+    """
+    input_quant_config = envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+    if input_quant_config:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            humming_is_layer_skipped,
+            input_schema_to_quant_key,
+            resolve_humming_layer_config,
+        )
+
+        if humming_is_layer_skipped(input_quant_config, "experts"):
+            return None
+        layer_cfg = resolve_humming_layer_config(input_quant_config.copy(), "experts")
+        layer_cfg.pop("allow_fallback", None)
+        try:
+            from vllm.utils.humming import HummingInputSchema
+
+            return input_schema_to_quant_key(HummingInputSchema.from_config(layer_cfg))
+        except (ImportError, AttributeError):
+            a_dtype = layer_cfg.get("a_dtype")
+            if a_dtype is None or str(a_dtype).lower() in (
+                "bfloat16",
+                "float16",
+                "bf16",
+                "fp16",
+                "half",
+            ):
+                return None
+            return model_activation_key or kMxfp8Dynamic
+
+    has_vllm_config = get_current_vllm_config_or_none() is not None
+    activation_key = (
+        _resolve_activation_key(model_activation_key)
+        if has_vllm_config
+        else model_activation_key
+    )
+    if (
+        activation_key == kMxfp8Dynamic
+        and (not has_vllm_config or _user_moe_activation_override() is None)
+        and current_platform.is_device_capability_family(90)
+    ):
+        return kFp8Dynamic128Sym
+    return activation_key
+
+
+def _humming_selection_activation_key(
+    model_activation_key: QuantKey | None,
+) -> QuantKey | None:
+    """Activation key passed to Humming experts during MXFP4 backend selection."""
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingExpertsBase,
+    )
+
+    eff_key = _humming_effective_activation_key(model_activation_key)
+    if eff_key is not None and HummingExpertsBase._supports_quant_scheme(
+        kMxfp4Static, eff_key
+    ):
+        return eff_key
+    return None
+
+
 def _humming_input_schema(model_activation_key: QuantKey | None):
     """Humming input schema for the checkpoint activation combined with the
     user override, or None to keep Humming's default (BF16 or the
@@ -833,11 +904,12 @@ def select_mxfp4_moe_backend(
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
         for requested_backend in requested_backends:
-            act_key = (
-                requested_activation_key
-                if requested_backend == Mxfp4MoeBackend.EMULATION
-                else _backend_activation_key(requested_backend)
-            )
+            if requested_backend == Mxfp4MoeBackend.EMULATION:
+                act_key = requested_activation_key
+            elif requested_backend == Mxfp4MoeBackend.HUMMING:
+                act_key = _humming_selection_activation_key(requested_activation_key)
+            else:
+                act_key = _backend_activation_key(requested_backend)
             try:
                 selected = oracle.return_or_raise(
                     requested_backend,
@@ -860,12 +932,14 @@ def select_mxfp4_moe_backend(
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
     for backend in AVAILABLE_BACKENDS:
-        # EMULATION takes the requested key, other backends use their own
-        act_key = (
-            requested_activation_key
-            if backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(backend)
-        )
+        # EMULATION takes the requested key; HUMMING resolves its effective
+        # input quantization key; other backends use their own fixed key.
+        if backend == Mxfp4MoeBackend.EMULATION:
+            act_key = requested_activation_key
+        elif backend == Mxfp4MoeBackend.HUMMING:
+            act_key = _humming_selection_activation_key(requested_activation_key)
+        else:
+            act_key = _backend_activation_key(backend)
         kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
@@ -899,6 +973,7 @@ def select_mxfp4_moe_backend(
 
 def select_deepseek_v4_mxfp4_moe_backend(
     config: FusedMoEConfig,
+    activation_key: QuantKey | None = None,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the MXFP4 MoE backend with MXFP8 activation as top priority.
     Falls back through BF16 and other backends.
@@ -936,11 +1011,16 @@ def select_deepseek_v4_mxfp4_moe_backend(
         last_error: Exception | None = None
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
         for requested_backend in requested_backends:
+            act_key = (
+                _humming_selection_activation_key(activation_key)
+                if requested_backend == Mxfp4MoeBackend.HUMMING
+                else _backend_activation_key(requested_backend)
+            )
             try:
                 return oracle.return_or_raise(
                     requested_backend,
                     kernel_classes=_requested_kernel_cls(requested_backend, config),
-                    activation_key=_backend_activation_key(requested_backend),
+                    activation_key=act_key,
                 )
             except ValueError as e:
                 last_error = e
@@ -964,9 +1044,12 @@ def select_deepseek_v4_mxfp4_moe_backend(
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
     for backend in priority_backends:
-        kernel_cls, _ = oracle.try_backend(
-            backend, activation_key=_backend_activation_key(backend)
+        act_key = (
+            _humming_selection_activation_key(activation_key)
+            if backend == Mxfp4MoeBackend.HUMMING
+            else _backend_activation_key(backend)
         )
+        kernel_cls, _ = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
             return backend, kernel_cls
@@ -2489,23 +2572,60 @@ def _mxfp4_quant_keys_for_experts(
     return kMxfp4Static, _backend_activation_key(mxfp4_backend)
 
 
+def _humming_quant_keys_for_validation(
+    moe_quant_config: FusedMoEQuantConfig | None,
+) -> tuple[QuantKey | None, QuantKey | None]:
+    if moe_quant_config is not None:
+        if moe_quant_config.quant_dtype is None:
+            return kMxfp4Static, None
+        w1_cfg = getattr(moe_quant_config, "w1_humming_config", None)
+        if w1_cfg is not None:
+            a_dtype = getattr(w1_cfg, "a_dtype", None)
+            q_mode = getattr(w1_cfg, "input_quant_mode", None)
+            if (
+                a_dtype is None
+                or getattr(a_dtype, "num_bits", 0) >= 16
+                or (q_mode is not None and not q_mode.should_quantize)
+            ):
+                return kMxfp4Static, None
+        return kMxfp4Static, kMxfp8Dynamic
+    return kMxfp4Static, _humming_selection_activation_key(kMxfp8Dynamic)
+
+
 def _validate_mxfp4_experts_config(
     experts_cls: type[mk.FusedMoEExperts],
     moe_config: FusedMoEConfig,
     mxfp4_backend: Mxfp4MoeBackend,
+    moe_quant_config: FusedMoEQuantConfig | None = None,
 ) -> None:
     """Fail closed when a caller bypasses the oracle and picks experts directly."""
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        HummingExpertsBase,
+    )
+
     activation_format = moe_config.activation_format
-    weight_key, activation_key = _mxfp4_quant_keys_for_experts(
-        experts_cls, mxfp4_backend
-    )
-    supported, reason = experts_cls.is_supported_config(
-        experts_cls,
-        moe_config,
-        weight_key,
-        activation_key,
-        activation_format,
-    )
+    if issubclass(experts_cls, HummingExpertsBase):
+        weight_key, activation_key = _humming_quant_keys_for_validation(
+            moe_quant_config
+        )
+        supported, reason = HummingExpertsBase.validate_selected_config(
+            experts_cls,
+            moe_config,
+            weight_key,
+            activation_key,
+            activation_format,
+        )
+    else:
+        weight_key, activation_key = _mxfp4_quant_keys_for_experts(
+            experts_cls, mxfp4_backend
+        )
+        supported, reason = experts_cls.is_supported_config(
+            experts_cls,
+            moe_config,
+            weight_key,
+            activation_key,
+            activation_format,
+        )
     if not supported:
         raise ValueError(
             f"{experts_cls.__name__} does not support this MoE deployment"
@@ -2521,7 +2641,12 @@ def make_mxfp4_moe_kernel(
     routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> mk.FusedMoEKernel:
     """Create a FusedMoEKernel for the given MXFP4 backend."""
-    _validate_mxfp4_experts_config(experts_cls, moe_config, mxfp4_backend)
+    _validate_mxfp4_experts_config(
+        experts_cls,
+        moe_config,
+        mxfp4_backend,
+        moe_quant_config=moe_quant_config,
+    )
 
     expert_input_alignment = 1
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:

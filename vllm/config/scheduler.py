@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority", "residual_sjf", "slack_srpt"]
+SchedulerPolicy = Literal["fcfs", "priority", "residual_sjf"]
 
 
 @config
@@ -115,14 +115,6 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
-    max_num_partial_prefills: int | None = Field(default=None, ge=1)
-    """Maximum number of partial prefill or bounded-replay requests that may
-    be scheduled in a single step, or None for no limit. Bounding concurrent
-    partial prefills (e.g. 1 with a small `long_prefill_token_threshold`)
-    prevents burst arrivals from stacking replay/prefill chunks onto the same
-    decode step and spiking co-running ITL p99, without blocking async KV
-    loads."""
-
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Pipeline parallelism only. Size prefill chunks at the uncached prefill
     backlog / pp_size, but not below this value, so they fill every stage.
@@ -214,9 +206,7 @@ class SchedulerConfig:
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties.
     - "residual_sjf" ranks decoder-only prefills by remaining uncached tokens,
-      with oldest-waiter priority after the aging threshold.
-    - "slack_srpt" schedules decoder-only prefills via exact Moore-Hodgson
-      admission and Smith-Laxity urgency toward `ttft_slo_s`."""
+      with oldest-waiter priority after the aging threshold."""
 
     residual_sjf_max_wait_ms: int = Field(default=10_000, gt=0)
     """Promote a residual-SJF prefill into the aged progress lane once its
@@ -232,9 +222,6 @@ class SchedulerConfig:
     when `residual_sjf_preempt_prefills` is enabled. The remaining budget serves
     the SJF express lane so aged long prefills progress steadily without
     blocking short cached turns; unused budget flows between lanes."""
-
-    ttft_slo_s: float = Field(default=30.0, gt=0.0)
-    """Target TTFT P99 SLO in seconds for `slack_srpt` prefill scheduling."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -279,6 +266,21 @@ class SchedulerConfig:
     A deferred step carries no prefill at all, including chunks of an
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
+
+    prefill_target_tpot_ms: float | None = Field(default=None, gt=0)
+    """Target time-per-output-token (TPOT) budget in milliseconds for
+    closed-loop adaptive prefill cadence.
+
+    When set, the scheduler paces prefill steps with an ITL debt bucket driven
+    by measured wall-clock step durations and an EWMA of generated tokens per
+    decoding step (covering both standard and speculative decoding). Prefill
+    steps exceeding the per-step budget accumulate debt and defer subsequent
+    prefills until pure-decode steps pay it down; fast or prefix-cached
+    prefills within budget add zero debt.
+
+    Cannot be combined with `enable_prefill_hold=True` or
+    `prefill_schedule_interval > 1`. `None` (default) disables adaptive ITL
+    budgeting."""
 
     enable_prefill_hold: bool = False
     """Hold prefills across data-parallel MoE ranks and release them together.
@@ -405,7 +407,6 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
-            "max_num_partial_prefills",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
@@ -417,13 +418,13 @@ class SchedulerConfig:
             "residual_sjf_max_wait_ms",
             "residual_sjf_preempt_prefills",
             "residual_sjf_aged_budget_fraction",
-            "ttft_slo_s",
             "disable_chunked_mm_input",
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "prefill_target_tpot_ms",
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
@@ -439,12 +440,9 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
-        if self.policy in ("residual_sjf", "slack_srpt") and is_encoder_decoder:
+        if self.policy == "residual_sjf" and is_encoder_decoder:
             raise ValueError(f"{self.policy} supports decoder-only models only.")
-        if (
-            self.policy in ("residual_sjf", "slack_srpt")
-            and self.runner_type != "generate"
-        ):
+        if self.policy == "residual_sjf" and self.runner_type != "generate":
             raise ValueError(
                 f"{self.policy} requires the generate runner; "
                 f"runner_type={self.runner_type} is not supported."
@@ -470,8 +468,6 @@ class SchedulerConfig:
 
         if self.residual_sjf_preempt_prefills and not self.enable_chunked_prefill:
             raise ValueError("residual_sjf_preempt_prefills requires chunked prefill.")
-        if self.policy == "slack_srpt" and not self.enable_chunked_prefill:
-            raise ValueError("slack_srpt requires chunked prefill.")
 
         if self.enable_chunked_prefill:
             logger.info_once(
@@ -484,6 +480,17 @@ class SchedulerConfig:
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
             )
+        if self.prefill_target_tpot_ms is not None:
+            if self.enable_prefill_hold:
+                raise ValueError(
+                    "prefill_target_tpot_ms cannot be combined with "
+                    "enable_prefill_hold."
+                )
+            if self.prefill_schedule_interval > 1:
+                raise ValueError(
+                    "prefill_target_tpot_ms cannot be combined with "
+                    "prefill_schedule_interval > 1."
+                )
 
         self.verify_max_model_len(max_model_len)
 

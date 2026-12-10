@@ -8,7 +8,7 @@ from functools import partial
 import torch
 from torch import nn
 
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.engram_pool import (
     EngramFetch,
@@ -32,6 +32,8 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
     mxfp8_scale_offset,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.ubatch_utils import get_num_ubatches
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Values per E8M0 scale.
 SCALE_BLOCK = 32
@@ -235,11 +237,24 @@ class PoolEngramBatch(EngramBatch):
         assert isinstance(table, PoolEngramEmbedding)
         self.peer_exchange = None
         device = layers[0].staged_rows.device
+        vllm_config = get_current_vllm_config_or_none()
+        num_ubatches = (
+            get_num_ubatches(vllm_config.parallel_config)
+            if vllm_config is not None
+            else 1
+        )
+        self.num_ubatches = max(1, int(num_ubatches))
         width = table.n_hash_cols * table.dim
         self.fp8_values = torch.empty(
-            len(layers), max_tokens, width, dtype=torch.uint8, device=device
+            self.num_ubatches,
+            len(layers),
+            max_tokens,
+            width,
+            dtype=torch.uint8,
+            device=device,
         )
         self.fp8_scales = torch.empty(
+            self.num_ubatches,
             len(layers),
             mxfp8_scale_bytes(max_tokens, width),
             dtype=torch.uint8,
@@ -248,6 +263,7 @@ class PoolEngramBatch(EngramBatch):
         tables = [layer.embed_tokens.table for layer in layers]
         self.prefetch = EngramPrefetch(table.pool, tables, self._unpack)
         self._num_tokens = 0
+        self._active_ubatch = 0
         for layer in layers:
             layer._batch = self
             layer.staged_rows = layer.staged_rows.new_empty(
@@ -267,6 +283,7 @@ class PoolEngramBatch(EngramBatch):
         return cls(layers, max_tokens)
 
     def prepare_embeddings(self, hashes: torch.Tensor) -> None:
+        self._active_ubatch = dbo_current_ubatch_id() if self.num_ubatches > 1 else 0
         self._num_tokens = hashes.shape[0]
         self.prefetch.start(hashes[:, self.first : self.first + len(self.layers)])
 
@@ -276,12 +293,13 @@ class PoolEngramBatch(EngramBatch):
         rows, slots, ready, placed = fetch.landed(index)
         table = self.layers[0].embed_tokens
         heads = table.n_hash_cols
+        ubatch_idx = self._active_ubatch
         _unpack_fp8_kernel[(triton.cdiv(self._num_tokens, 128) * 128 * heads // 16,)](
             rows,
             slots,
             ready,
-            self.fp8_values[index],
-            self.fp8_scales[index],
+            self.fp8_values[ubatch_idx, index],
+            self.fp8_scales[ubatch_idx, index],
             self._num_tokens,
             index,
             HEADS=heads,

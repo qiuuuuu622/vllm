@@ -58,12 +58,6 @@ def install_logits_gather(model, group, tp, rank, device, dcp=1):
     installed = getattr(lp, "head_gather", None)
     if installed is not None:  # installed by an earlier call: keep that one
         return tuple(sorted(installed.rows))
-    from vllm.config import get_current_vllm_config_or_none
-    from vllm.v1.worker.gpu.sample.vocab_shard import vocab_sharded_sampling_enabled
-
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is not None and vocab_sharded_sampling_enabled(vllm_config, model):
-        return ()
     head = getattr(model, "lm_head", None)
     weight = getattr(head, "weight", None)
     if (

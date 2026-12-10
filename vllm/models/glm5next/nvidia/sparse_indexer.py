@@ -102,9 +102,8 @@ def _kpool_compress_insert(
     positions: torch.Tensor | None = None,
     tail_kv_cache: torch.Tensor | None = None,
     tail_slot_mapping: torch.Tensor | None = None,
-    use_fp4_cache: bool = False,
 ) -> None:
-    """Pool `kpool` consecutive tokens into one quantized K and write at pool slots.
+    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
 
     `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
     only the *last* token of each complete pool carries a valid (>=0) slot;
@@ -137,7 +136,6 @@ def _kpool_compress_insert(
         round_scale=round_scale,
         write_cache=True,
         return_compressed=False,
-        use_fp4_cache=use_fp4_cache,
     )
 
 
@@ -231,7 +229,6 @@ def _insert_k_cache_prefill_or_standard(
     quant_block_size: int,
     scale_fmt: str | None,
     head_dim: int,
-    use_fp4_cache: bool,
     gate_score: torch.Tensor | None,
     compress_ape: torch.Tensor | None,
     index_kpool: int,
@@ -241,7 +238,7 @@ def _insert_k_cache_prefill_or_standard(
 ) -> None:
     if index_kpool > 1 and gate_score is not None and compress_ape is not None:
         # kpool prefill write: pool kpool consecutive prefill tokens via
-        # softmax(gate+ape)-weighted sum -> Hadamard -> quant -> pool slots.
+        # softmax(gate+ape)-weighted sum -> Hadamard -> fp8 -> pool slots.
         # Decode tokens (the first num_decode_tokens in the batch) cannot be
         # pooled here — their pool's earlier tokens are not in this batch —
         # so they are deferred to the tail-buffer kernel in has_decode.
@@ -271,7 +268,6 @@ def _insert_k_cache_prefill_or_standard(
                     if tail_meta is not None
                     else None
                 ),
-                use_fp4_cache=use_fp4_cache,
             )
             # Seed only after compression has consumed the previous tail.
             # Persist the incomplete pool for the next local step.
@@ -286,7 +282,6 @@ def _insert_k_cache_prefill_or_standard(
                     head_dim,
                 )
     else:
-        assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         # standard: per-token fp8 quant + scatter (all tokens).
         assert scale_fmt is not None
         ops.indexer_k_quant_and_cache(
@@ -311,7 +306,6 @@ def _insert_kpool_decode_cache(
     index_kpool: int,
     head_dim: int,
     scale_fmt: str | None,
-    use_fp4_cache: bool,
     tail_kv_cache: torch.Tensor | None,
     tail_prefix: str | None,
     kpool_stage: Any,
@@ -407,7 +401,6 @@ def _insert_kpool_decode_cache(
                 index_kpool,
                 head_dim,
                 round_scale=(scale_fmt is not None),
-                use_fp4_cache=use_fp4_cache,
             )
         else:
             kpool_stage.update(
@@ -567,6 +560,7 @@ def sparse_attn_indexer_kpool(
         k = k[:num_tokens]
 
     if not skip_k_cache_insert:
+        assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         _insert_k_cache_prefill_or_standard(
             attn_metadata=attn_metadata,
             kv_cache=kv_cache,
@@ -577,7 +571,6 @@ def sparse_attn_indexer_kpool(
             quant_block_size=quant_block_size,
             scale_fmt=scale_fmt,
             head_dim=head_dim,
-            use_fp4_cache=use_fp4_cache,
             gate_score=gate_score,
             compress_ape=compress_ape,
             index_kpool=index_kpool,
@@ -587,7 +580,7 @@ def sparse_attn_indexer_kpool(
         )
 
     kpool_stage = SPECIALIZED_KPOOL
-    if kpool_stage is not None and (use_fp4_cache or not kpool_stage.active()):
+    if kpool_stage is not None and not kpool_stage.active():
         kpool_stage = None
     # Uniform kpool decode rows can leave their expansion to the layer's index
     # remap (the stage's fused kernel), which needs no -1 filled logical rows.
@@ -850,7 +843,6 @@ def sparse_attn_indexer_kpool(
                 index_kpool=index_kpool,
                 head_dim=head_dim,
                 scale_fmt=scale_fmt,
-                use_fp4_cache=use_fp4_cache,
                 tail_kv_cache=tail_kv_cache,
                 tail_prefix=tail_prefix,
                 kpool_stage=kpool_stage,
@@ -1286,6 +1278,7 @@ class SparseAttnIndexerKpool(CustomOp):
         )
         tail_prefix = self.tail_cache.prefix if self.tail_cache is not None else None
 
+        assert not self.use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         _insert_k_cache_prefill_or_standard(
             attn_metadata=attn_metadata,
             kv_cache=self.k_cache.kv_cache,
@@ -1296,7 +1289,6 @@ class SparseAttnIndexerKpool(CustomOp):
             quant_block_size=self.quant_block_size,
             scale_fmt=self.scale_fmt,
             head_dim=self.head_dim,
-            use_fp4_cache=self.use_fp4_cache,
             gate_score=gate_score,
             compress_ape=compress_ape,
             index_kpool=index_kpool,
@@ -1323,7 +1315,6 @@ class SparseAttnIndexerKpool(CustomOp):
                 index_kpool=index_kpool,
                 head_dim=self.head_dim,
                 scale_fmt=self.scale_fmt,
-                use_fp4_cache=self.use_fp4_cache,
                 tail_kv_cache=tail_kv_cache,
                 tail_prefix=tail_prefix,
                 kpool_stage=None,

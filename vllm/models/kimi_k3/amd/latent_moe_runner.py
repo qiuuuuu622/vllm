@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -35,6 +37,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.models.kimi_k3.amd import akr_moe
 from vllm.models.kimi_k3.amd.ops import latent_norm_up_proj  # noqa: F401
 from vllm.models.kimi_k3.amd.ops.lamport_ar_rmsnorm import maybe_lamport_ar_rmsnorm
@@ -107,6 +110,38 @@ class ROCmLatentMoERunner(MoERunner):
         self._quantized_routed_input: bool | None = None
         self._akr_tail = None
         self._akr_defer_final = False
+        self._given_routing = threading.local()
+        self.routing_front = self._consume_given_routing
+
+    def _consume_given_routing(
+        self,
+        runner: MoERunner,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        local = getattr(self, "_given_routing", None)
+        if local is None:
+            return None
+        given = getattr(local, "routing", None)
+        if given is not None:
+            local.routing = None
+        return given
+
+    @contextmanager
+    def given_routing(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> Iterator[None]:
+        """Supply precomputed `(topk_weights, topk_ids)` to the runner call inside
+        this block on the current thread (e.g. from `amd_kernels` fused router)."""
+        local = getattr(self, "_given_routing", None)
+        if local is None:
+            local = self._given_routing = threading.local()
+        local.routing = (topk_weights, topk_ids)
+        try:
+            yield
+        finally:
+            local.routing = None
 
     def _shard_up_proj_tail(
         self,
@@ -185,9 +220,20 @@ class ROCmLatentMoERunner(MoERunner):
             shared_output, trunc_size, output_is_reduced=False
         )
 
+    @property
+    def _expected_routed_input_quant_key(self) -> QuantKey | None:
+        kernel = getattr(self._quant_method, "moe_kernel", None)
+        if (
+            kernel is None
+            or getattr(self, "do_naive_dispatch_combine", False)
+            or getattr(self.moe_config, "pcp_size", 1) > 1
+        ):
+            return None
+        return kernel.input_quant_key()
+
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
@@ -206,13 +252,15 @@ class ROCmLatentMoERunner(MoERunner):
 
     def should_defer_routed_input_projection(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         shared_experts_input: torch.Tensor | None = None,
     ) -> bool:
         """Whether `KimiLatentPrepare` should project + MXFP4-quantize the local
         token shard before all-gathering instead of gathering BF16 activations."""
         if self._quantized_routed_input is None:
             self._quantized_routed_input = enable_quantized_routed_input(self)
+        if isinstance(hidden_states, QuantizedActivation):
+            return False
         transform = self.routed_input_transform
         return bool(
             self._quantized_routed_input
@@ -225,7 +273,7 @@ class ROCmLatentMoERunner(MoERunner):
 
     def _fused_forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None,
         shared_experts_input: torch.Tensor | None,
@@ -240,13 +288,16 @@ class ROCmLatentMoERunner(MoERunner):
         # already-transformed routed input as ``hidden_states`` and the original
         # hidden states as ``shared_experts_input``; skip the transform then.
         if defer_projection:
+            assert isinstance(hidden_states, torch.Tensor)
             shared_experts_input = hidden_states
             og_hidden_dim_pre_xform: int | None = self.moe_config.hidden_dim
             og_hidden_dim_post_xform: int | None = hidden_states.shape[-1]
         elif shared_experts_input is None:
-            hidden_states, shared_experts_input = self.apply_routed_input_transform(
-                hidden_states
-            )
+            assert isinstance(hidden_states, torch.Tensor)
+            transformed, shared_in = self.apply_routed_input_transform(hidden_states)
+            hidden_states = transformed
+            assert shared_in is None or isinstance(shared_in, torch.Tensor)
+            shared_experts_input = shared_in
 
         if not defer_projection:
             hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = (
@@ -256,16 +307,27 @@ class ROCmLatentMoERunner(MoERunner):
                 )
             )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded
-            if defer_projection or self._quant_method.has_unpadded_output
-            else 0,
-        )
+        if isinstance(hidden_states, QuantizedActivation):
+            assert not torch.compiler.is_compiling(), (
+                "A QuantizedActivation input requires eager or CUDA-graph execution."
+            )
+            result = self._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+            )
+        else:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded
+                if defer_projection or self._quant_method.has_unpadded_output
+                else 0,
+            )
 
         shared_output, fused_output = cast(tuple[torch.Tensor, torch.Tensor], result)
 
@@ -291,22 +353,13 @@ class KimiLatentAiterExperts(AiterMxfp4Experts):
         # Input may still be in model space when prepare owns the projection.
         return self.moe_config.hidden_dim
 
-    def moe_problem_size(self, a1, w1, w2, topk_ids):
-        experts, rows, intermediate, width, topk = super().moe_problem_size(
-            a1, w1, w2, topk_ids
-        )
-        if a1.dtype == torch.float4_e2m1fn_x2:
-            width *= 2
-        return experts, rows, intermediate, width, topk
-
 
 class KimiLatentPrepare(MoEPrepareAndFinalizeNoDPEPModular):
     def __init__(self, projection: "KimiRoutedInputLinear"):
         self.projection = projection
 
     def supports_prequantized_input(self) -> bool:
-        # `prepare` projects the input; it takes no quantized rows.
-        return False
+        return True
 
     def prepare(
         self,
@@ -320,7 +373,18 @@ class KimiLatentPrepare(MoEPrepareAndFinalizeNoDPEPModular):
         defer_input_quant=False,
         a1_scale=None,
     ):
-        assert a1_scale is None
+        if a1_scale is not None:
+            return super().prepare(
+                a1,
+                topk_weights,
+                topk_ids,
+                num_experts,
+                expert_map,
+                apply_router_weight_on_input,
+                quant_config,
+                defer_input_quant,
+                a1_scale=a1_scale,
+            )
         if a1.shape[-1] == self.projection.input_size:
             assert a1.shape[0] >= self.projection.min_sharded_tokens
             assert not apply_router_weight_on_input

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -12,7 +13,11 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.device_communicators import cuda_communicator
+from vllm.distributed.device_communicators import (
+    cuda_communicator,
+    pcie_ipc_envelope,
+    pynccl_wrapper,
+)
 from vllm.distributed.device_communicators import (
     flashinfer_pcie_ipc_all_reduce as pcie_ipc,
 )
@@ -1133,6 +1138,67 @@ def test_envelope_cache_invalidates_on_fi_tune_version_bump(
     assert make_cache_entry_id("all_reduce_w5120", sig_no_fi).startswith(
         "all_reduce_w5120:"
     )
+
+
+def _calibration_key() -> str:
+    return make_cache_entry_id(
+        "all_reduce_w5120", build_env_signature(torch.device("cpu"), 8, None)
+    )
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("NCCL_ALGO", "Tree"),
+        ("NCCL_PROTO", "Simple"),
+        ("NCCL_NVLS_ENABLE", "0"),
+        ("NCCL_CUMEM_ENABLE", "1"),
+        ("NCCL_MIN_NCHANNELS", "16"),
+        ("NCCL_MAX_NCHANNELS", "4"),
+        ("NCCL_P2P_LEVEL", "SYS"),
+    ],
+)
+def test_calibration_cache_key_follows_nccl_settings(monkeypatch, name, value):
+    """NCCL variables change the NCCL baseline that calibration measures, so
+    they key its cache; NCCL's logging settings do not."""
+    for var in list(os.environ):
+        if var.startswith("NCCL_"):
+            monkeypatch.delenv(var)
+    monkeypatch.setenv("NCCL_ALGO", "Ring")
+    monkeypatch.setenv("NCCL_PROTO", "LL,Simple")
+    key = _calibration_key()
+    assert _calibration_key() == key
+    monkeypatch.setenv("NCCL_DEBUG", "INFO")
+    monkeypatch.setenv("NCCL_DEBUG_SUBSYS", "COLL")
+    assert _calibration_key() == key
+    monkeypatch.setenv(name, value)
+    assert _calibration_key() != key
+
+
+def test_calibration_cache_key_follows_nccl_version(monkeypatch, request):
+    """The NCCL library pynccl loads keys the cache; without one the version
+    is empty."""
+
+    class Nccl:
+        version = "2.27.3"
+
+        def ncclGetVersion(self) -> str:
+            return self.version
+
+    request.addfinalizer(pcie_ipc_envelope._nccl_version.cache_clear)
+    monkeypatch.setattr(pynccl_wrapper, "NCCLLibrary", Nccl)
+    pcie_ipc_envelope._nccl_version.cache_clear()
+    key = _calibration_key()
+    Nccl.version = "2.28.1"
+    pcie_ipc_envelope._nccl_version.cache_clear()
+    assert _calibration_key() != key
+
+    def missing_library():
+        raise OSError("libnccl.so.2: cannot open shared object file")
+
+    monkeypatch.setattr(pynccl_wrapper, "NCCLLibrary", missing_library)
+    pcie_ipc_envelope._nccl_version.cache_clear()
+    assert build_env_signature(torch.device("cpu"), 8, None)["nccl_version"] == ""
 
 
 def test_pcie_ipc_rs_codec_int8_wiring_and_fallbacks(monkeypatch, tmp_path):

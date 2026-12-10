@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import errno
 import ipaddress
 import os
+import secrets
 import socket
 import sys
 import tempfile
@@ -181,6 +183,141 @@ def get_open_zmq_inproc_path() -> str:
     return f"inproc://{uuid4()}"
 
 
+_LINUX_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+_LINUX_LOCAL_RESERVED_PORTS_PATH = "/proc/sys/net/ipv4/ip_local_reserved_ports"
+_NON_EPHEMERAL_MIN_PORT = 10000
+_MAX_PORT = 65535
+_NON_EPHEMERAL_MAX_PROBES = 2048
+
+
+def _parse_port_ranges(raw: str) -> tuple[range, ...]:
+    """Parse Linux sysctl port-range syntax (e.g. '30000-40000,45000')."""
+    ranges: list[range] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            if "-" in token:
+                lo_s, hi_s = token.split("-", 1)
+                lo, hi = int(lo_s), int(hi_s)
+            else:
+                lo = hi = int(token)
+        except ValueError:
+            continue
+        if lo <= hi:
+            ranges.append(range(max(0, lo), min(_MAX_PORT, hi) + 1))
+    return tuple(ranges)
+
+
+def _read_linux_ephemeral_port_range(
+    path: str = _LINUX_LOCAL_PORT_RANGE_PATH,
+) -> tuple[int, int] | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            parts = f.read().split()
+        if len(parts) != 2:
+            return None
+        lo, hi = int(parts[0]), int(parts[1])
+    except (OSError, ValueError):
+        return None
+    if not (1 <= lo <= hi <= _MAX_PORT):
+        return None
+    return (lo, hi)
+
+
+def _read_linux_reserved_ports(
+    path: str = _LINUX_LOCAL_RESERVED_PORTS_PATH,
+) -> tuple[range, ...]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return ()
+    return _parse_port_ranges(raw)
+
+
+def _subtract_port_ranges(
+    intervals: list[range],
+    excluded: Sequence[range],
+) -> list[range]:
+    """Remove every excluded port range from `intervals`."""
+    current = [r for r in intervals if r.start < r.stop]
+    for ex in excluded:
+        if ex.start >= ex.stop:
+            continue
+        next_intervals: list[range] = []
+        for r in current:
+            if ex.stop <= r.start or ex.start >= r.stop:
+                next_intervals.append(r)
+            else:
+                if ex.start > r.start:
+                    next_intervals.append(range(r.start, ex.start))
+                if ex.stop < r.stop:
+                    next_intervals.append(range(ex.stop, r.stop))
+        current = next_intervals
+        if not current:
+            break
+    return current
+
+
+def _try_bind_port(port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("", port))
+            return True
+    except OSError as exc:
+        if exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+                    s.bind(("", port))
+                    return True
+            except OSError:
+                return False
+        return False
+
+
+def _get_non_ephemeral_open_port(
+    exclude: Sequence[range] = (),
+) -> int | None:
+    """Pick a free port outside Linux `ip_local_port_range` and reserved bands.
+
+    Ports allocated via `bind(("", 0))` come from Linux's ephemeral pool and
+    are immediately recycled by the kernel for outbound TCP connections once
+    the probe socket closes, causing `EADDRINUSE` when `TCPStore` binds the
+    port seconds later. Scanning non-ephemeral ports avoids that race.
+    """
+    ephemeral_range = _read_linux_ephemeral_port_range()
+    if ephemeral_range is None:
+        return None
+    ephem_lo, ephem_hi = ephemeral_range
+    candidates: list[range] = []
+    if ephem_lo > _NON_EPHEMERAL_MIN_PORT:
+        candidates.append(range(_NON_EPHEMERAL_MIN_PORT, ephem_lo))
+    if ephem_hi < _MAX_PORT:
+        candidates.append(range(ephem_hi + 1, _MAX_PORT + 1))
+
+    reserved = (*_read_linux_reserved_ports(), *exclude)
+    intervals = _subtract_port_ranges(candidates, reserved)
+    total = sum(len(r) for r in intervals)
+    if total == 0:
+        return None
+
+    start_idx = secrets.randbelow(total)
+    max_probes = min(total, _NON_EPHEMERAL_MAX_PROBES)
+    for step in range(max_probes):
+        idx = (start_idx + step) % total
+        for interval in intervals:
+            span = len(interval)
+            if idx < span:
+                port = interval.start + idx
+                if _try_bind_port(port):
+                    return port
+                break
+            idx -= span
+    return None
+
+
 def _get_reserved_port_range() -> range:
     """Ports reserved for the data parallel master process (empty if unset)."""
     if "VLLM_DP_MASTER_PORT" not in os.environ:
@@ -252,6 +389,9 @@ def _get_open_port(
                     f"Could not find open port after {max_attempts} "
                     f"attempts starting from port {start_port}"
                 )
+    non_ephemeral = _get_non_ephemeral_open_port(exclude=(_get_reserved_port_range(),))
+    if non_ephemeral is not None:
+        return non_ephemeral
     # try ipv4
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

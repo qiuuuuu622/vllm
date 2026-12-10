@@ -753,7 +753,6 @@ steps:
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
-  - tests/models/deepseek_v32/test_decode_indexer_overlap.py
   - tests/models/deepseek_v32/test_vocab_shard_logits_local.py
   - tests/models/deepseek_v32/test_eager_fp8_quant_fusions.py
   - tests/models/test_deepseek_v4_fi_moe_ep.py
@@ -781,7 +780,6 @@ steps:
       tests/models/test_language_model_cache_is_weak.py
       tests/models/deepseek_v32/test_sequence_parallel.py
       tests/models/deepseek_v32/test_pp_topk.py
-      tests/models/deepseek_v32/test_decode_indexer_overlap.py
       tests/models/deepseek_v32/test_vocab_shard_logits_local.py
       tests/models/deepseek_v32/test_eager_fp8_quant_fusions.py
       tests/models/test_deepseek_v4_fi_moe_ep.py
