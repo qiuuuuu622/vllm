@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import socket
 import threading
+import traceback
+from multiprocessing.queues import Queue
 from types import SimpleNamespace
 from typing import Any
 
@@ -28,6 +31,8 @@ from vllm.v1.engine.utils import (
     launch_core_engines,
     wait_for_engine_startup,
 )
+
+RESULT_TIMEOUT_S = 240
 
 
 def _bind_squatter(host: str = "127.0.0.1") -> tuple[socket.socket, int]:
@@ -361,53 +366,67 @@ def test_pick_stateless_dp_port_unique_keys_error_cleanup_and_hash() -> None:
                 v6_sock.close()
 
 
+def _join_stateless_dp_group(
+    dp_rank: int, coord_store_port: int, squatted_port: int, result: Queue
+) -> None:
+    """Bring up one DP rank's stateless DP group and report its all-reduce."""
+    try:
+        pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
+        pc.data_parallel_master_ip = "127.0.0.1"
+        pc.data_parallel_master_port = squatted_port
+        pc._data_parallel_master_port_list = [squatted_port]
+        pc._coord_store_port = coord_store_port
+        pg, _store = pc.stateless_init_dp_group(return_store=True)
+        reduced = torch.tensor([dp_rank + 10])
+        torch.distributed.all_reduce(reduced, group=pg)
+        result.put((dp_rank, int(reduced.item()), None))
+    except Exception:
+        result.put((dp_rank, None, traceback.format_exc()))
+
+
 @pytest.mark.skipif(
     not torch.distributed.is_gloo_available(), reason="gloo backend required"
 )
 def test_stateless_dp_group_survives_squatted_preallocated_port() -> None:
     """With coord_store_port active, stateless_init_dp_group binds port 0
-    directly and succeeds even when the pre-allocated port is held by a squatter."""
-    get_cached_tcp_store_client.cache_clear()
+    directly and succeeds even when the pre-allocated port is held by a squatter.
+
+    Each DP rank runs in its own process, as in production. Thread-ranks would
+    share the process-wide cached coord-store client, and rank 1 blocked in its
+    get would hold that client against rank 0's set.
+    """
     squatter, squatted_port = _bind_squatter("127.0.0.1")
-    coord_store = create_tcp_store(
-        "127.0.0.1", 0, is_master=True, world_size=-1, wait_for_workers=False
-    )
-
-    results: dict[int, int] = {}
-    errors: list[BaseException] = []
-
-    def _join(dp_rank: int) -> None:
-        try:
-            pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
-            pc.data_parallel_master_ip = "127.0.0.1"
-            pc.data_parallel_master_port = squatted_port
-            pc._data_parallel_master_port_list = [squatted_port]
-            pc._coord_store_port = coord_store.port
-            pg, store = pc.stateless_init_dp_group(return_store=True)
-            try:
-                t = torch.tensor([dp_rank + 10])
-                torch.distributed.all_reduce(t, group=pg)
-                results[dp_rank] = int(t.item())
-            finally:
-                from vllm.distributed.utils import (
-                    stateless_destroy_torch_distributed_process_group,
-                )
-
-                stateless_destroy_torch_distributed_process_group(pg)
-                del store
-        except BaseException as exc:
-            errors.append(exc)
-
-    threads = [threading.Thread(target=_join, args=(r,), daemon=True) for r in range(2)]
     try:
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=30.0)
+        coord_store = create_tcp_store(
+            "127.0.0.1", 0, is_master=True, world_size=-1, wait_for_workers=False
+        )
+        ctx = mp.get_context("spawn")
+        result: Queue = ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=_join_stateless_dp_group,
+                args=(dp_rank, coord_store.port, squatted_port, result),
+            )
+            for dp_rank in range(2)
+        ]
+        for proc in procs:
+            proc.start()
+        reports: list[tuple[int, int | None, str | None]] = []
+        try:
+            while len(reports) < len(procs):
+                reports.append(result.get(timeout=RESULT_TIMEOUT_S))
+                if reports[-1][2] is not None:
+                    break  # the peer would wait on this rank; do not wait for it
+        finally:
+            for proc in procs:
+                proc.join(timeout=30)
+                if proc.is_alive():
+                    proc.kill()
     finally:
         squatter.close()
 
-    assert not errors, f"stateless_init_dp_group failed: {errors}"
-    assert results == {0: 21, 1: 21}
+    for dp_rank, _, error in reports:
+        assert error is None, f"DP rank {dp_rank} failed:\n{error}"
+    assert {dp_rank: reduced for dp_rank, reduced, _ in reports} == {0: 21, 1: 21}
     bound_port = int(coord_store.get("dp_master_port").decode())
     assert bound_port != squatted_port
