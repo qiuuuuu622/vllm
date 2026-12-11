@@ -737,6 +737,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._expert_slice_num_sms_supported_cache: dict[type, bool] = {}
         self._ev_prep_done: torch.cuda.Event | None = None
         self._ev_moe_entry: torch.cuda.Event | None = None
+        self._ev_w13_first: torch.cuda.Event | None = None
+        self._ev_w13_last: torch.cuda.Event | None = None
         self._ev_rest_quant_done: torch.cuda.Event | None = None
         self._ev_d0_done: torch.cuda.Event | None = None
         self._ev_d1_done: torch.cuda.Event | None = None
@@ -2421,7 +2423,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         expert_out_slots: tuple[torch.Tensor, torch.Tensor] | None = None
         apply_with_num_sms_fn = getattr(fused_experts, "apply_with_num_sms", None)
         has_apply_with_num_sms = callable(apply_with_num_sms_fn)
+        apply_w13_fn = getattr(fused_experts, "apply_w13_and_prepare_w2", None)
+        apply_w2_fn = getattr(fused_experts, "apply_w2", None)
+        has_split_w13_w2 = callable(apply_w13_fn) and callable(apply_w2_fn)
         prefetch_ahead = num_buf_slots - 1 if full_duplex else 1
+        split_w2_first = (
+            use_moe_green_stream
+            and self._pipeline_moe_green_sms is not None
+            and has_split_w13_w2
+            and num_chunks >= 2
+        )
 
         # 2. Multi-buffered pipeline loop across chunks 0 .. num_chunks - 1.
         for c in range(num_chunks):
@@ -2468,6 +2479,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if use_moe_green_stream and c == 0:
                         assert self._ev_moe_entry is not None
                         moe_stream.wait_event(self._ev_moe_entry)
+                    if c == 1 and split_w2_first:
+                        moe_stream.wait_event(self._ev_chunk_moe[0])
                     if c >= 2:
                         moe_stream.wait_event(self._ev_chunk_c[c - 2])
                     moe_stream.wait_event(self._ev_chunk_d[c])
@@ -2588,8 +2601,111 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if self._ev_moe_entry is None:
                         self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
                     self._ev_moe_entry.record(compute_stream)
-                with torch.cuda.stream(moe_stream):
-                    expert_out_c = _run_chunk_moe()
+                if (
+                    (c == 0 or c == num_chunks - 1)
+                    and has_split_w13_w2
+                    and self._pipeline_moe_green_sms is not None
+                ):
+                    assert callable(apply_w13_fn) and callable(apply_w2_fn)
+                    if c == 0:
+                        if self._ev_w13_first is None:
+                            self._ev_w13_first = torch.cuda.Event(enable_timing=False)
+                        ev_w13 = self._ev_w13_first
+                    else:
+                        if self._ev_w13_last is None:
+                            self._ev_w13_last = torch.cuda.Event(enable_timing=False)
+                        ev_w13 = self._ev_w13_last
+                    with torch.cuda.stream(moe_stream):
+                        if c == 0:
+                            assert self._ev_moe_entry is not None
+                            moe_stream.wait_event(self._ev_moe_entry)
+                        if c == 1 and split_w2_first:
+                            moe_stream.wait_event(self._ev_chunk_moe[0])
+                        if c >= 2:
+                            moe_stream.wait_event(self._ev_chunk_c[c - 2])
+                        moe_stream.wait_event(self._ev_chunk_d[c])
+                        if dispatch_outs[buf_slot] is None:
+                            self._record_stream(d_c.data, moe_stream)
+                            self._record_stream(d_c.scales, moe_stream)
+                            self._record_stream(d_c.counts, moe_stream)
+                        a1q_c, a1q_scale_c = self._postprocess_recv(
+                            d_c.data,
+                            d_c.scales,
+                            d_c.counts,
+                            quant_config,
+                            defer_input_quant,
+                            dispatch_dtypes[buf_slot],
+                            wire_fp8[buf_slot],
+                            wire_mxfp8[buf_slot],
+                        )
+                        if ws13_slots is None:
+                            ws13_slots, workspace2, expert_out_slots = (
+                                self._allocate_chunk_pipeline_buffers(
+                                    fused_experts,
+                                    in_dtype=a1.dtype,
+                                    a1q=a1q_c,
+                                    w1=w1,
+                                    w2=w2,
+                                    topk_ids=topk_ids_c,
+                                    activation=activation,
+                                    global_num_experts=global_num_experts,
+                                    local_num_experts=local_num_experts,
+                                    expert_tokens_meta=expert_tokens_meta_c,
+                                )
+                            )
+                        assert (
+                            ws13_slots is not None
+                            and workspace2 is not None
+                            and expert_out_slots is not None
+                        )
+                        expert_out_c = expert_out_slots[ws_slot]
+                        w2_in, w2_s, w2_s2, valid_m_split, hdim_split = apply_w13_fn(
+                            hidden_states=a1q_c,
+                            w1=w1,
+                            topk_ids=topk_ids_c,
+                            activation=activation,
+                            a1q_scale=a1q_scale_c,
+                            workspace13=ws13_slots[ws_slot],
+                            workspace2=workspace2,
+                            expert_tokens_meta=expert_tokens_meta_c,
+                            apply_router_weight_on_input=False,
+                            num_sms=self._pipeline_moe_green_sms,
+                        )
+                        self._record_stream(topk_ids_c, moe_stream)
+                        self._record_stream(topk_weights_c, moe_stream)
+                        ev_w13.record(moe_stream)
+                    compute_stream.wait_event(ev_w13)
+                    if c == 0 and num_chunks >= 2:
+                        # D(1) overlaps w13(0) on comm_stream; wait for D(1) so
+                        # w2(0) owns all 188 SMs with zero comm contention.
+                        compute_stream.wait_event(self._ev_chunk_d[1])
+                    if c > 0:
+                        compute_stream.wait_event(self._ev_chunk_c[c - 1])
+                    self._record_stream(w2_in, compute_stream)
+                    if w2_s is not None:
+                        self._record_stream(w2_s, compute_stream)
+                    if w2_s2 is not None:
+                        self._record_stream(w2_s2, compute_stream)
+                    self._record_stream(ws13_slots[ws_slot], compute_stream)
+                    self._record_stream(workspace2, compute_stream)
+                    self._record_stream(expert_out_c, compute_stream)
+                    if dispatch_outs[buf_slot] is None:
+                        self._record_stream(d_c.counts, compute_stream)
+                    apply_w2_fn(
+                        output=expert_out_c,
+                        w2_inputs=w2_in,
+                        w2=w2,
+                        w2_input_scale=w2_s,
+                        w2_input_scale_2=w2_s2,
+                        valid_shape_m=valid_m_split,
+                        hidden_dim=hdim_split,
+                        expert_tokens_meta=expert_tokens_meta_c,
+                        num_sms=None,
+                    )
+                    self._ev_chunk_moe[c].record(compute_stream)
+                else:
+                    with torch.cuda.stream(moe_stream):
+                        expert_out_c = _run_chunk_moe()
             else:
                 expert_out_c = _run_chunk_moe()
 

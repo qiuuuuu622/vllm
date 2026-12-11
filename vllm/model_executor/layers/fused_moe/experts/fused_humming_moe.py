@@ -2597,6 +2597,107 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             num_sms=num_sms,
         )
 
+    def apply_w13_and_prepare_w2(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        a1q_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+        num_sms: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int, int]:
+        """Run w13 + w2 input activation/quant on the caller stream (e.g.
+        156-SM moe_green_stream) and return the prepared w2 inputs so unoverlapped
+        first/last chunk w2 can execute on full 188-SM compute_stream."""
+        assert not apply_router_weight_on_input
+        assert expert_tokens_meta is not None
+        hidden_dim = hidden_states.size(-1)
+        hidden_2d = hidden_states.view(-1, hidden_dim)
+        if a1q_scale is not None and a1q_scale.dim() == 3:
+            a1q_scale = a1q_scale.view(-1, a1q_scale.size(-1))
+        if a1q_scale is not None and a1q_scale.element_size() == 1:
+            a1q_scale = a1q_scale.contiguous().view(torch.uint8).view(torch.int32)
+        valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+        expert_num_tokens = expert_tokens_meta.expert_num_tokens
+        buffers = self.prepare_buffers(
+            workspace13,
+            workspace2,
+            topk_ids.size(0),
+            topk_ids.size(1),
+            activation,
+        )
+        inputs, input_scale, input_scale_2 = self.process_input(
+            "w13",
+            inputs=hidden_2d,
+            input_scale=a1q_scale,
+            quanted_input=buffers.get("quanted_gate_up_input", None),
+            group_scales=buffers.get("w13_group_scales", None),
+            expert_tokens=expert_num_tokens,
+        )
+        self.humming_forward(
+            "w13",
+            inputs=inputs,
+            weight=w1,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=buffers["gate_up_output"],
+            valid_shape_m=valid_shape_m,
+            expert_layout=expert_num_tokens,
+            compute_config=self.compute_config_str,
+            tuning_config=self._get_tuning_config_str(
+                "w13",
+                None,
+                disable_pdl=False,
+                num_sms=num_sms,
+            ),
+        )
+        w2_in, w2_scale, w2_scale_2 = self.process_input(
+            "w2",
+            inputs=buffers["gate_up_output"],
+            quanted_input=buffers["quanted_down_input"],
+            group_scales=buffers.get("w2_group_scales", None),
+            expert_tokens=expert_num_tokens,
+            activation=activation,
+        )
+        return w2_in, w2_scale, w2_scale_2, valid_shape_m, hidden_dim
+
+    def apply_w2(
+        self,
+        *,
+        output: torch.Tensor,
+        w2_inputs: torch.Tensor,
+        w2: torch.Tensor,
+        w2_input_scale: torch.Tensor | None,
+        w2_input_scale_2: torch.Tensor | None,
+        valid_shape_m: int,
+        hidden_dim: int,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        num_sms: int | None = None,
+    ) -> None:
+        assert expert_tokens_meta is not None
+        self.humming_forward(
+            "w2",
+            inputs=w2_inputs,
+            weight=w2,
+            input_scale=w2_input_scale,
+            input_scale_2=w2_input_scale_2,
+            outputs=output.view(-1, hidden_dim),
+            valid_shape_m=valid_shape_m,
+            expert_layout=expert_tokens_meta.expert_num_tokens,
+            compute_config=self.compute_config_str,
+            tuning_config=self._get_tuning_config_str(
+                "w2",
+                None,
+                disable_pdl=False,
+                num_sms=num_sms,
+            ),
+        )
+
     def apply_with_num_sms(
         self,
         output: torch.Tensor,
