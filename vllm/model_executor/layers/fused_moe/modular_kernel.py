@@ -541,8 +541,15 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         """
         raise NotImplementedError
 
+    _expert_pipeline_accumulate_shared_output: bool = False
+
     def supports_expert_pipeline(self) -> bool:
         """Whether `run_expert_pipeline` can execute partitioned expert waves."""
+        return False
+
+    def supports_expert_pipeline_combine_accumulate(self) -> bool:
+        """Whether `run_expert_pipeline` can accumulate routed outputs directly
+        into `shared_experts` output inside the Wave 0 + Wave 1 combine kernels."""
         return False
 
     def run_expert_pipeline(
@@ -562,6 +569,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         l2_prefetcher: Any | None = None,
+        accumulate_shared_output: bool | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -2212,6 +2220,7 @@ class FusedMoEKernelModularImpl:
                             shared_experts_input if is_last_chunk else None
                         ),
                         l2_prefetcher=pipeline_l2_prefetcher,
+                        accumulate_shared_output=False,
                     )
                 return output
             return self.prepare_finalize.run_expert_pipeline(

@@ -283,6 +283,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX: int = 0
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1: bool = False
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED: bool = True
     VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
     VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS: int | None = None
@@ -294,6 +296,9 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX: int = 0
     VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
+    VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
+    VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
+    VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2311,6 +2316,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": lambda: int(
         os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX", "0")
     ),
+    # Split Wave 1 combine into separate C1_send / C1_recv launches
+    # (return_recv_hook=True) in 2-wave EXPERT_PIPELINE=1. Default 0 runs
+    # monolithic C1 (and monolithic C0 under GreenCtx) after explicit _ev_c0_done
+    # synchronization to remove the 108-CTA teardown/relaunch barrier.
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1", "0").lower()
+        in ("true", "1")
+    ),
+    # Accumulate Wave 0 + Wave 1 RDMA combines directly into shared_experts
+    # output (combine(..., accumulate=True)) in 2-wave EXPERT_PIPELINE=1,
+    # eliminating the exposed post-C1 BF16 elementwise add.
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED": lambda: (
+        os.environ.get(
+            "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1"
+        ).lower()
+        in ("true", "1")
+    ),
     # SM budget for unoverlapped RDMA phases (Wave 1 combine tail)
     # in the 2-wave expert-partitioned RDMA decode pipeline.
     "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": lambda: int(
@@ -2384,6 +2406,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": lambda: int(
         os.getenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
+    ),
+    # Run CuTe DSL PostCollapse on the compute stream before launching
+    # mhc_coefficients(has_post=False) on mhc_stream so CoefficientsMma never
+    # stalls PostCollapse or recomputes the 4x4 post-mix.
+    "VLLM_DSV41_MHC_ASYNC_POST_FIRST": lambda: (
+        os.environ.get("VLLM_DSV41_MHC_ASYNC_POST_FIRST", "1").lower()
+        in ("true", "1")
+    ),
+    # Max row-tile parallelism (grid.y) for side-stream CoefficientsMma
+    # (default 2 -> 80 CTAs at hidden=5120, leaving 108 SMs free on SM120;
+    # set 0 to disable side-stream m_tiles capping).
+    "VLLM_DSV41_MHC_SIDE_MAX_M_TILES": lambda: int(
+        os.environ.get("VLLM_DSV41_MHC_SIDE_MAX_M_TILES", "2")
+    ),
+    # Defer Attn->FFN mhc_coefficients launch on mhc_stream into the 2-wave RDMA
+    # expert pipeline's post-shared_experts D0 idle window so router/topk/quant
+    # run with 100% uncontended SMs.
+    "VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE": lambda: (
+        os.environ.get("VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE", "1").lower()
+        in ("true", "1")
     ),
     "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE", "1").lower()

@@ -33,10 +33,8 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
-from vllm.utils.cuda_green_ctx import (
-    get_or_create_comm_green_streams,
-    maybe_create_comm_compute_green_ctx,
-)
+from vllm.utils import cuda_green_ctx
+from vllm.utils.cuda_green_ctx import get_or_create_comm_green_streams
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -645,7 +643,7 @@ def maybe_make_prepare_finalize(
             overlap_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS
             ep_green_req = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX
             ep_green_ctx = (
-                maybe_create_comm_compute_green_ctx(
+                cuda_green_ctx.maybe_create_comm_compute_green_ctx(
                     comm_sms=ep_green_req,
                     force_enable=True,
                 )
@@ -750,11 +748,7 @@ def maybe_make_prepare_finalize(
             chunk_green_req = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX
             chunk_green_ctx = None
             if chunk_green_req > 0 and not full_duplex:
-                from vllm.utils.cuda_green_ctx import (
-                    maybe_create_comm_compute_green_ctx,
-                )
-
-                chunk_green_ctx = maybe_create_comm_compute_green_ctx(
+                chunk_green_ctx = cuda_green_ctx.maybe_create_comm_compute_green_ctx(
                     comm_sms=chunk_green_req,
                     force_enable=True,
                 )

@@ -83,6 +83,30 @@ class PendingChunkCombine:
 
 
 _PENDING_CHUNK_COMBINE = threading.local()
+_PENDING_MHC_COEFFICIENTS = threading.local()
+
+
+def register_pending_mhc_coefficients(
+    cb: Callable[[torch.cuda.Event | None], None],
+) -> None:
+    """Register a deferred Attn->FFN mHC coefficients launcher on this thread."""
+    prev: Callable[[torch.cuda.Event | None], None] | None = getattr(
+        _PENDING_MHC_COEFFICIENTS, "pending", None
+    )
+    if prev is not None:
+        _PENDING_MHC_COEFFICIENTS.pending = None
+        prev(None)
+    _PENDING_MHC_COEFFICIENTS.pending = cb
+
+
+def pop_pending_mhc_coefficients() -> Callable[[torch.cuda.Event | None], None] | None:
+    """Pop and return any deferred Attn->FFN mHC coefficients launcher."""
+    cb: Callable[[torch.cuda.Event | None], None] | None = getattr(
+        _PENDING_MHC_COEFFICIENTS, "pending", None
+    )
+    if cb is not None:
+        _PENDING_MHC_COEFFICIENTS.pending = None
+    return cb
 
 
 def has_pending_chunk_combine() -> bool:
@@ -717,6 +741,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_moe_green_sms = pipeline_moe_green_sms
         self._pipeline_last_combine_stream = pipeline_last_combine_stream
         self._chunk_pipeline_comm_sms = chunk_pipeline_comm_sms
+        self._expert_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
         self._device_sm_count: dict[int, int] = {}
@@ -1079,6 +1104,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 supported = False
         self._combine_accumulate_supported_cache[buf_type] = supported
         return supported
+
+    def supports_expert_pipeline_combine_accumulate(self) -> bool:
+        """Whether every expert-pipeline RDMA buffer supports ``combine(...,
+        accumulate=True)`` so shared_experts output can be accumulated in place."""
+        return self._expert_pipeline and all(
+            self._buffer_supports_combine_accumulate(b) for b in self.buffers
+        )
 
     def supports_chunk_pipeline_combine_accumulate(self) -> bool:
         """Whether every chunk-pipeline RDMA buffer supports ``combine(...,
@@ -1476,6 +1508,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         l2_prefetcher: Any | None = None,
+        accumulate_shared_output: bool | None = None,
     ) -> torch.Tensor:
         """Execute single-batch 2-wave expert-partitioned RDMA MoE pipeline.
 
@@ -1557,12 +1590,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if use_cuda_streams and self._pipeline_last_combine_stream is not None
             else comm_stream_1
         )
-        split_c1 = (
+        need_c0_sync = (
             use_cuda_streams
             and c1_stream is not None
             and c1_stream is not comm_stream_0
             and self._ev_c0_done is not None
         )
+        split_c1 = (
+            need_c0_sync and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1
+        )
+        c0_return_recv_hook = split_c1 or not use_moe_green_stream
 
         # Pre-resolve wave dispatch outputs and NVFP4 combine scales on
         # compute_stream BEFORE forking comm_stream. All cross-stream tensors
@@ -1638,13 +1675,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             handle: Any,
             wave_ids: torch.Tensor,
             global_scale: torch.Tensor | None,
+            dest: torch.Tensor,
             *,
             accumulate: bool,
             return_recv_hook: bool,
         ) -> Any:
             routing = (wave_ids, weights_f32, global_scale)
             return self._combine(
-                buf, expert_out, handle, output, routing, return_recv_hook, accumulate
+                buf, expert_out, handle, dest, routing, return_recv_hook, accumulate
             )
 
         # 1. Enqueue D0 (overlap SMs) on comm_stream_0 and D1 (overlap SMs) on
@@ -1706,6 +1744,35 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
             )
 
+        want_accumulate_shared = (
+            (
+                self._expert_pipeline_accumulate_shared_output
+                and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED
+            )
+            if accumulate_shared_output is None
+            else accumulate_shared_output
+        )
+        combine_out = output
+        c0_accumulate = False
+        if (
+            want_accumulate_shared
+            and shared_experts is not None
+            and self.supports_expert_pipeline_combine_accumulate()
+        ):
+            ready_shared = shared_experts.pop_ready_output()
+            if ready_shared is not None:
+                if (
+                    ready_shared.shape == output.shape
+                    and ready_shared.dtype == output.dtype
+                    and ready_shared.device == output.device
+                    and ready_shared.is_contiguous()
+                    and ready_shared.data_ptr() != a1.data_ptr()
+                ):
+                    combine_out = ready_shared
+                    c0_accumulate = True
+                else:
+                    shared_experts.restore_output(ready_shared)
+
         prefetching_w0 = False
         if l2_prefetcher is not None:
             w1_scale = quant_config.w1_scale if quant_config is not None else None
@@ -1760,6 +1827,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if moe1_sms is not None:
                     moe1_kwargs["num_sms"] = moe1_sms
 
+        pending_mhc = pop_pending_mhc_coefficients()
         if use_moe_green_stream:
             assert compute_stream is not None
             assert moe_stream is not None
@@ -1767,8 +1835,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert self._ev_d0_done is not None
             assert self._ev_moe0_done is not None
             # Guard WorkspaceManager buffers against shared_experts before
-            # forking MoE0 onto moe_stream.
+            # forking MoE0 onto moe_stream, and launch any deferred Attn->FFN
+            # mHC coefficients into the post-shared_experts D0 idle window.
             self._ev_moe_entry.record(compute_stream)
+            if pending_mhc is not None:
+                pending_mhc(self._ev_moe_entry)
             for _t in (
                 workspace13,
                 workspace2,
@@ -1817,6 +1888,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
                 self._ev_moe0_done.record(moe_stream)
         else:
+            if pending_mhc is not None:
+                if use_cuda_streams:
+                    assert compute_stream is not None
+                    assert self._ev_moe_entry is not None
+                    self._ev_moe_entry.record(compute_stream)
+                    pending_mhc(self._ev_moe_entry)
+                else:
+                    pending_mhc(None)
             if use_cuda_streams:
                 assert compute_stream is not None
                 assert self._ev_d0_done is not None
@@ -1866,6 +1945,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert comm_stream_0 is not None
             assert self._ev_moe0_done is not None
             self._record_stream(expert_out_0, comm_stream_0)
+            self._record_stream(combine_out, comm_stream_0)
             with torch.cuda.stream(comm_stream_0):
                 comm_stream_0.wait_event(self._ev_moe0_done)
                 c0 = _combine_wave(
@@ -1874,12 +1954,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     d0.handle,
                     wave0_ids,
                     global_scale_0,
-                    accumulate=False,
-                    return_recv_hook=True,
+                    combine_out,
+                    accumulate=c0_accumulate,
+                    return_recv_hook=c0_return_recv_hook,
                 )
                 if c0.recv_hook is not None:
                     c0.recv_hook()
-                if split_c1:
+                if need_c0_sync:
                     assert self._ev_c0_done is not None
                     self._ev_c0_done.record(comm_stream_0)
         else:
@@ -1889,7 +1970,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 d0.handle,
                 wave0_ids,
                 global_scale_0,
-                accumulate=False,
+                combine_out,
+                accumulate=c0_accumulate,
                 return_recv_hook=True,
             )
             if c0.recv_hook is not None:
@@ -1988,19 +2070,22 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert self._ev_moe1_done is not None
             assert self._ev_c1_done is not None
             self._record_stream(expert_out_1, c1_stream)
+            self._record_stream(combine_out, c1_stream)
             with torch.cuda.stream(c1_stream):
                 c1_stream.wait_event(self._ev_moe1_done)
                 if split_c1:
                     assert self._ev_c0_done is not None
-                    # C1 send phase never reads or writes `output`, so it runs
-                    # immediately at _ev_moe1_done in parallel with C0_recv;
-                    # only C1_recv waits on _ev_c0_done before accumulating.
+                    # C1 send phase never reads or writes `combine_out`, so it
+                    # runs immediately at _ev_moe1_done in parallel with
+                    # C0_recv; only C1_recv waits on _ev_c0_done before
+                    # accumulating.
                     c1 = _combine_wave(
                         buf1,
                         expert_out_1,
                         d1.handle,
                         wave1_ids,
                         global_scale_1,
+                        combine_out,
                         accumulate=True,
                         return_recv_hook=True,
                     )
@@ -2008,12 +2093,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if c1.recv_hook is not None:
                         c1.recv_hook()
                 else:
+                    if need_c0_sync:
+                        assert self._ev_c0_done is not None
+                        c1_stream.wait_event(self._ev_c0_done)
                     _combine_wave(
                         buf1,
                         expert_out_1,
                         d1.handle,
                         wave1_ids,
                         global_scale_1,
+                        combine_out,
                         accumulate=True,
                         return_recv_hook=False,
                     )
@@ -2030,11 +2119,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 d1.handle,
                 wave1_ids,
                 global_scale_1,
+                combine_out,
                 accumulate=True,
                 return_recv_hook=False,
             )
 
-        return output
+        return combine_out
 
     def _allocate_chunk_pipeline_buffers(
         self,
