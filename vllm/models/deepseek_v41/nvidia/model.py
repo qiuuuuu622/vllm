@@ -1607,7 +1607,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             and not self.token_parallel
             and not self.fuse_mhc_all_reduce
             and not self.reduce_attn_in_boundary
-            and not self.ffn.defers_finalize(x.shape[0])
+            and not self.ffn.defers_finalize(residual.shape[0])
             and self._ffn_uses_expert_pipeline()
         )
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
