@@ -3,6 +3,7 @@
 """DeepseekV4 MLA Attention Layer"""
 
 import math
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cached_property
@@ -468,6 +469,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         tp_size = 1 if token_parallel else get_tensor_model_parallel_world_size()
         layer_id = extract_layer_index(prefix)
         self.layer_id = layer_id
+        self._opt13c_engram_in_flight: bool = False
 
         self.prefix = prefix  # Alias for compatibility with compressor
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -954,15 +956,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     qr_scale_h: torch.Tensor | None = None
                 else:
                     qr_h, qr_scale_h, kv_h = self._split_qkv_and_norm(qr_kv_h)
-                if q_buf is not None:
-                    if not (
-                        isinstance(qr_h, torch.Tensor)
-                        and qr_scale_h is None
-                        and apply_cublas_mxfp8_packed_linear_out(
-                            self.wq_b, qr_h, q_buf[:ready_rows]
-                        )
-                    ):
-                        q_buf = None
+                if q_buf is not None and not (
+                    isinstance(qr_h, torch.Tensor)
+                    and qr_scale_h is None
+                    and apply_cublas_mxfp8_packed_linear_out(
+                        self.wq_b, qr_h, q_buf[:ready_rows]
+                    )
+                ):
+                    q_buf = None
             finally:
                 finish_tail()
             qr_kv_t, kv_score_t, idx_w_t = self._run_parallel_input_projections(
@@ -1615,6 +1616,70 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         return qr_kv
 
+    def _try_cublas_wq_b_opt13c(self, qr: torch.Tensor) -> torch.Tensor | None:
+        """Opt13C: route large-M `wq_b` (`N=32768`) to non-persistent cuBLASLt
+        to prevent 188-CTA persistent `b12x` 2-wave cliffs when `_engram_lookup_kernel`
+        occupies 8 SMs concurrently (e.g. L00 and unaligned L13)."""
+        mode = os.environ.get("VLLM_OPT13C_WQB_CUBLAS", "engram").strip().lower()
+        if mode in ("0", "false", "no", "off"):
+            return None
+        if mode == "l0" and getattr(self, "layer_id", -1) != 0:
+            return None
+        if mode == "engram" and not getattr(self, "_opt13c_engram_in_flight", False):
+            return None
+        if (
+            not qr.is_cuda
+            or qr.ndim != 2
+            or qr.dtype != torch.bfloat16
+            or int(qr.shape[0]) < 4096
+            or envs.VLLM_BATCH_INVARIANT
+            or torch.compiler.is_compiling()
+            or type(self.wq_b) is not ColumnParallelLinear
+            or getattr(self.wq_b, "requires_unquantized_input", False)
+            or getattr(self.wq_b, "bias", None) is not None
+            or getattr(self.wq_b, "gather_output", False)
+            or getattr(self.wq_b, "return_bias", True)
+            or getattr(self.wq_b, "b12x_mxfp8_packed_weight", None) is None
+        ):
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        n = int(self.wq_b.output_size_per_partition)
+        if (n % 16) != 0:
+            return None
+        try:
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                B12xMxfp8LinearKernel,
+                apply_cublas_mxfp8_packed_linear_out,
+            )
+        except ImportError:
+            return None
+        method = getattr(self.wq_b, "scheme", None) or getattr(
+            self.wq_b, "quant_method", None
+        )
+        kernel = getattr(method, "kernel", None)
+        if kernel is None:
+            kernel = getattr(getattr(method, "scheme", None), "kernel", None)
+        if type(kernel) is not B12xMxfp8LinearKernel:
+            return None
+
+        qr_c = qr if qr.is_contiguous() else qr.contiguous()
+        m = int(qr_c.shape[0])
+        head = (m // 16) * 16
+        q_out = torch.empty((m, n), dtype=qr_c.dtype, device=qr_c.device)
+        if not apply_cublas_mxfp8_packed_linear_out(
+            self.wq_b, qr_c[:head], q_out[:head]
+        ):
+            return None
+        if head < m:
+            q_out[head:].copy_(self.wq_b(qr_c[head:]))
+        logger.info_once(
+            "Opt13C: non-persistent cuBLASLt wq_b active (mode=%s, N=%d)",
+            mode,
+            n,
+        )
+        return q_out
+
     def _wq_b_proj(
         self,
         qr: torch.Tensor | QuantizedActivation,
@@ -1622,6 +1687,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> torch.Tensor:
         """Project normalized Q, bypassing quantization when already fused."""
         assert qr_scale is None, "ROCm-only path"
+        if isinstance(qr, torch.Tensor):
+            cublas_q = DeepseekV4Attention._try_cublas_wq_b_opt13c(self, qr)
+            if cublas_q is not None:
+                return cublas_q
         return self.wq_b(qr)
 
     def _run_parallel_input_projections(
@@ -2030,11 +2099,18 @@ class DeepseekV4IndexerKWriter(nn.Module):
         latent: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        *,
+        slot_slice: tuple[int, int] | None = None,
     ) -> None:
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict) or latent is None:
             return
         indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        slot_mapping = indexer_metadata.slot_mapping
+        if slot_slice is not None:
+            s0 = min(slot_slice[0], slot_mapping.numel())
+            s1 = min(slot_slice[1], slot_mapping.numel())
+            slot_mapping = slot_mapping[s0:s1]
         k_pre, _ = self.wk(latent)
         indexer_k_norm_rope_store(
             k_pre,
@@ -2043,7 +2119,7 @@ class DeepseekV4IndexerKWriter(nn.Module):
             self.k_norm.weight,
             self.k_norm.variance_epsilon,
             self.k_cache.kv_cache,
-            indexer_metadata.slot_mapping,
+            slot_mapping,
             self.compress_ratio,
             self.use_fp4_kv,
         )
@@ -2053,9 +2129,11 @@ class DeepseekV4IndexerKWriter(nn.Module):
         latent: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        *,
+        slot_slice: tuple[int, int] | None = None,
     ) -> None:
         """Publish Indexer K without constructing query/scoring inputs."""
-        self._produce_k(latent, positions, rotary_emb)
+        self._produce_k(latent, positions, rotary_emb, slot_slice=slot_slice)
 
 
 class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
@@ -2189,19 +2267,27 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
         hidden_states: torch.Tensor,
         group: GroupCoordinator | None = None,
         full_positions: torch.Tensor | None = None,
+        *,
+        row_slice: tuple[int, int] | None = None,
     ) -> None:
         """Publish this boundary layer's Main KV and Indexer K only."""
         kv_score = self._compressor_kv_score(hidden_states)
         if group is None and self.use_pcp:
+            assert row_slice is None
             assert self.cp_group is not None
             latent = self.compressor(kv_score, positions)
             cache_positions = self.cp_group.all_gather(positions, dim=0)
             if latent is not None:
                 latent = self.cp_group.all_gather(latent, dim=0)
         elif group is None:
-            latent = self.compressor(kv_score, positions)
+            latent = (
+                self.compressor(kv_score, positions, slot_slice=row_slice)
+                if row_slice is not None
+                else self.compressor(kv_score, positions)
+            )
             cache_positions = positions
         else:
+            assert row_slice is None
             latent = self.compressor(kv_score, positions, group=group)
             cache_positions = (
                 full_positions if full_positions is not None else positions
@@ -2209,17 +2295,40 @@ class DeepseekV4GlobalCacheWriter(nn.Module, AttentionLayerBase):
             if latent is not None:
                 latent = group.all_gather(latent, dim=0)[: cache_positions.shape[0]]
         aux_stream = self.aux_stream_list[0] if self.aux_stream_list else None
-        maybe_execute_in_parallel(
-            lambda: self.indexer.insert_cache(
-                latent, cache_positions, self.indexer_rotary_emb
-            ),
-            lambda: self.compressor.insert_cache(
-                latent, cache_positions, self.rotary_emb
-            ),
-            self.ln_events[0],
-            self.ln_events[1],
-            aux_stream,
-        )
+        if row_slice is not None:
+            maybe_execute_in_parallel(
+                lambda: self.indexer.insert_cache(
+                    latent,
+                    cache_positions,
+                    self.indexer_rotary_emb,
+                    slot_slice=row_slice,
+                ),
+                lambda: self.compressor.insert_cache(
+                    latent,
+                    cache_positions,
+                    self.rotary_emb,
+                    slot_slice=row_slice,
+                ),
+                self.ln_events[0],
+                self.ln_events[1],
+                aux_stream,
+            )
+        else:
+            maybe_execute_in_parallel(
+                lambda: self.indexer.insert_cache(
+                    latent,
+                    cache_positions,
+                    self.indexer_rotary_emb,
+                ),
+                lambda: self.compressor.insert_cache(
+                    latent,
+                    cache_positions,
+                    self.rotary_emb,
+                ),
+                self.ln_events[0],
+                self.ln_events[1],
+                aux_stream,
+            )
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         self.kv_cache = kv_cache.squeeze(1)

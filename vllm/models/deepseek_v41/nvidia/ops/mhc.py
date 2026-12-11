@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
+import os
 from collections.abc import Callable
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast
@@ -221,6 +222,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     aux_out: torch.Tensor | None = None,
     mixes_buf: torch.Tensor | None = None,
     sqrsum_buf: torch.Tensor | None = None,
+    skip_next_mix: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -246,6 +248,11 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         layer_input=layer_out,
         aux=aux_out,
     )
+    if skip_next_mix:
+        empty_post = residual_c.new_empty((0, hc_mult, 1), dtype=torch.float32)
+        empty_comb = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
+        empty_pre = residual_c.new_empty((0, hc_mult), dtype=torch.float32)
+        return residual_cur, empty_post, empty_comb, layer_input, empty_pre, aux
     n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
     mixes = (
         mixes_buf
@@ -304,6 +311,7 @@ def _sm12x_prefill_shifted_post_pre(
     norm_eps: float,
     capture_aux: bool = False,
     defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
+    skip_next_mix: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -349,20 +357,12 @@ def _sm12x_prefill_shifted_post_pre(
             norm_w,
             norm_eps,
             capture_aux,
+            skip_next_mix=skip_next_mix,
         )
 
     residual_out = torch.empty_like(residual_c)
-    post_out = torch.empty(
-        (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
-    )
-    comb_out = torch.empty(
-        (num_tokens, hc_mult, hc_mult), dtype=torch.float32, device=residual.device
-    )
     layer_out = torch.empty(
         (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
-    )
-    pre_out = torch.empty(
-        (num_tokens, hc_mult), dtype=torch.float32, device=residual.device
     )
     aux_out = (
         torch.empty(
@@ -372,20 +372,63 @@ def _sm12x_prefill_shifted_post_pre(
         else residual_c.new_empty(0, hidden_size)
     )
     chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
-    input_size = hc_mult * hidden_size
-    mix_size = hc_mult * (hc_mult + 2)
-    full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
-    mixes_buf = torch.empty(
-        (full_chunk_splits, chunk, mix_size),
-        dtype=torch.float32,
-        device=residual.device,
-    )
-    sqrsum_buf = torch.empty(
-        (full_chunk_splits, chunk),
-        dtype=torch.float32,
-        device=residual.device,
-    )
+    if skip_next_mix:
+        post_out = residual_c.new_empty((0, hc_mult, 1), dtype=torch.float32)
+        comb_out = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
+        pre_out = residual_c.new_empty((0, hc_mult), dtype=torch.float32)
+        mixes_buf = None
+        sqrsum_buf = None
+    else:
+        post_out = torch.empty(
+            (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
+        )
+        comb_out = torch.empty(
+            (num_tokens, hc_mult, hc_mult), dtype=torch.float32, device=residual.device
+        )
+        pre_out = torch.empty(
+            (num_tokens, hc_mult), dtype=torch.float32, device=residual.device
+        )
+        input_size = hc_mult * hidden_size
+        mix_size = hc_mult * (hc_mult + 2)
+        full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
+        mixes_buf = torch.empty(
+            (full_chunk_splits, chunk, mix_size),
+            dtype=torch.float32,
+            device=residual.device,
+        )
+        sqrsum_buf = torch.empty(
+            (full_chunk_splits, chunk),
+            dtype=torch.float32,
+            device=residual.device,
+        )
+
     def _run_range(r_start: int, r_end: int) -> None:
+        if skip_next_mix:
+            if r_start >= r_end:
+                return
+            _sm12x_prefill_shifted_post_pre_chunk(
+                x_c[r_start:r_end],
+                residual_c[r_start:r_end],
+                post_c[r_start:r_end],
+                comb_c[r_start:r_end],
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                pre_c[r_start:r_end] if pre_c is not None else None,
+                norm_w,
+                norm_eps,
+                capture_aux,
+                residual_out=residual_out[r_start:r_end],
+                layer_out=layer_out[r_start:r_end],
+                aux_out=aux_out[r_start:r_end] if capture_aux else None,
+                skip_next_mix=True,
+            )
+            return
         for start in range(r_start, r_end, chunk):
             end = min(start + chunk, r_end)
             chunk_rows = end - start
@@ -452,6 +495,193 @@ def _sm12x_prefill_shifted_post_pre(
     finally:
         if not pending_waited and pending is not None:
             wait_pending_chunk_combine(pending)
+    return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
+
+
+def _opt13a_engram_chunk_rows() -> int:
+    raw = os.environ.get("VLLM_OPT13A_CHUNK_ROWS", str(SM12X_PREFILL_MHC_CHUNK_ROWS))
+    try:
+        val = int(raw)
+    except ValueError:
+        val = SM12X_PREFILL_MHC_CHUNK_ROWS
+    return max(128, val)
+
+
+def can_use_engram_fused_mhc(
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    pre_mix: torch.Tensor | None,
+) -> bool:
+    """Opt13A eligibility check: SM120 large-M prefill boundary with `hc_mult=4`."""
+    return (
+        pre_mix is not None
+        and residual.dtype == torch.bfloat16
+        and _sm12x_prefill_mhc(residual, norm_weight)
+    )
+
+
+def mhc_engram_fused_post_pre(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    engram: Any,
+    kv_head: torch.Tensor | list[torch.Tensor],
+    compute_tail_kv: Callable[[], torch.Tensor] | None,
+    token_mask: torch.Tensor | None = None,
+    capture_aux: bool = False,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """Opt13A: L2-chunked fused Engram boundary (`mhc_post` + `engram_post_wkv`
+    + mHC collapse + RMSNorm + DeepGEMM `tf32_hc_prenorm_gemm` + CuTe
+    `mhc_stats_finish`).
+
+    Processes `[0 : kv_head.shape[0]]` first and frees `kv_head` before invoking
+    `compute_tail_kv()` (13B hybrid b12x tail), giving zero extra copies and
+    lower peak VRAM.
+    """
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+    from vllm.models.deepseek_v41.common.engram import (
+        fused_mhc_post_engram_collapse_norm,
+    )
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
+    from ..specialized_decode.ampere.mhc import mhc_stats_finish
+
+    num_tokens, hc_mult, hidden_size = residual.shape
+    assert hc_mult == 4
+    x_c = x.contiguous()
+    residual_c = residual.contiguous()
+    post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
+    comb_c = comb_res_mix.contiguous()
+    pre_c = pre_mix.contiguous()
+    norm_w = norm_weight.contiguous()
+    q_w = engram.q_weight.contiguous()
+    k_w = engram.k_weight.contiguous()
+    mask_c = token_mask.contiguous() if token_mask is not None else None
+
+    residual_out = torch.empty_like(residual_c)
+    post_out = torch.empty(
+        (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
+    )
+    comb_out = torch.empty(
+        (num_tokens, hc_mult, hc_mult), dtype=torch.float32, device=residual.device
+    )
+    layer_out = torch.empty(
+        (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
+    )
+    pre_out = torch.empty(
+        (num_tokens, hc_mult), dtype=torch.float32, device=residual.device
+    )
+    aux_out = (
+        torch.empty(
+            (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
+        )
+        if capture_aux
+        else residual_c.new_empty(0, hidden_size)
+    )
+
+    chunk = _opt13a_engram_chunk_rows()
+    input_size = hc_mult * hidden_size
+    mix_size = hc_mult * (hc_mult + 2)
+    full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
+    mixes_buf = torch.empty(
+        (full_chunk_splits, chunk, mix_size),
+        dtype=torch.float32,
+        device=residual.device,
+    )
+    sqrsum_buf = torch.empty(
+        (full_chunk_splits, chunk),
+        dtype=torch.float32,
+        device=residual.device,
+    )
+
+    def _run_segment(seg_start: int, kv_seg: torch.Tensor) -> None:
+        kv_c = kv_seg if kv_seg.is_contiguous() else kv_seg.contiguous()
+        seg_len = int(kv_c.shape[0])
+        for rel_start in range(0, seg_len, chunk):
+            rel_end = min(rel_start + chunk, seg_len)
+            start = seg_start + rel_start
+            end = seg_start + rel_end
+            chunk_rows = end - start
+            fused_mhc_post_engram_collapse_norm(
+                x_c[start:end],
+                residual_c[start:end],
+                post_c[start:end],
+                comb_c[start:end],
+                pre_c[start:end],
+                kv_c[rel_start:rel_end],
+                q_w,
+                k_w,
+                norm_w,
+                mask_c[start:end] if mask_c is not None else None,
+                residual_out[start:end],
+                layer_out[start:end],
+                engram_eps=engram.eps,
+                clamp_value=engram.clamp_value,
+                norm_eps=norm_eps,
+                aux_out=aux_out[start:end] if capture_aux else None,
+            )
+            n_splits = compute_mhc_pre_num_splits(input_size, chunk_rows)
+            if chunk_rows == chunk and n_splits == full_chunk_splits:
+                mixes = mixes_buf
+                sqrsum = sqrsum_buf
+            else:
+                mixes = torch.empty(
+                    (n_splits, chunk_rows, mix_size),
+                    dtype=torch.float32,
+                    device=residual.device,
+                )
+                sqrsum = torch.empty(
+                    (n_splits, chunk_rows),
+                    dtype=torch.float32,
+                    device=residual.device,
+                )
+            tf32_hc_prenorm_gemm(
+                residual_out[start:end].view(chunk_rows, input_size),
+                fn,
+                mixes,
+                sqrsum,
+                n_splits,
+            )
+            mhc_stats_finish(
+                mixes,
+                sqrsum,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                rms_numel=input_size,
+                post=post_out[start:end].squeeze(-1),
+                comb=comb_out[start:end],
+                pre=pre_out[start:end],
+            )
+
+    kv_first = kv_head.pop() if isinstance(kv_head, list) else kv_head
+    head_rows = int(kv_first.shape[0])
+    _run_segment(0, kv_first)
+    del kv_first, kv_head
+    if head_rows < num_tokens:
+        assert compute_tail_kv is not None
+        kv_tail = compute_tail_kv()
+        assert int(kv_tail.shape[0]) == num_tokens - head_rows
+        _run_segment(head_rows, kv_tail)
+        del kv_tail
     return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
 
@@ -934,6 +1164,7 @@ def mhc_shifted_post_pre(
     reduce_results: bool = False,
     boundary_weight: torch.Tensor | None = None,
     defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
+    skip_next_mix: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -1253,6 +1484,7 @@ def mhc_shifted_post_pre(
             norm_eps,
             capture_aux,
             defer_tail_out=defer_tail_out,
+            skip_next_mix=skip_next_mix,
         )
 
     return mhc_fused_post_pre_delayed_tilelang(
