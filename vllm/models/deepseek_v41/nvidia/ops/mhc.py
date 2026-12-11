@@ -82,10 +82,10 @@ AMPERE_MHC_MAX_TOKENS = 256
 SM90_MHC_MAX_TOKENS = 48
 # SM12x runs them up to this many rows (matching `MAX_ROWS`), with the
 # coefficients on tensor cores (`_uses_mma`) on the side stream in FULL decode
-# graphs: on RTX PRO 6000 (188 SMs, hidden=5120) this cuts exposed mHC latency
-# by 39-70% across M=1..256 over the serialized DeepGEMM + TileLang fallback
-# with zero runtime JIT after `prepare_ampere_mhc`.
-SM12X_MHC_MAX_TOKENS = 512
+# graphs and boundary replay steps (M<=1024): on RTX PRO 6000 (188 SMs,
+# hidden=5120) this cuts exposed mHC latency over the serialized DeepGEMM +
+# TileLang fallback with zero runtime JIT after `prepare_ampere_mhc`.
+SM12X_MHC_MAX_TOKENS = 1024
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
 # ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at

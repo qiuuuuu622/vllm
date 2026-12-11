@@ -296,6 +296,9 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX: int = 0
     VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
+    VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
+    VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
+    VLLM_OPT14C_M_ALIGN: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
     VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
@@ -2406,6 +2409,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": lambda: int(
         os.getenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
+    ),
+    # Use the pre-created compute Green Context aux stream for Engram host
+    # prefetch inside FULL CUDA Graph capture so _engram_lookup_kernel never
+    # occupies comm GreenCtx SMs or locks out cooperative RDMA L00 D0.
+    "VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM": lambda: (
+        os.environ.get("VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM", "1").lower()
+        in ("true", "1")
+    ),
+    # Overlap next-layer Engram.wkv (non-persistent cuBLASLt) with L00/L13
+    # expert-pipeline C1 (108 CTAs, 80 idle SMs) inside FULL CUDA Graph.
+    "VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP": lambda: (
+        os.environ.get("VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP", "1").lower()
+        in ("true", "1")
+    ),
+    # Allow cuBLASLt MXFP8 GEMMs on unaligned M % 16 != 0 via zero-copy
+    # padding and 128-row tile splitting (100% bit-exact). Set to 0 to disable.
+    "VLLM_OPT14C_M_ALIGN": lambda: (
+        os.environ.get("VLLM_OPT14C_M_ALIGN", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # Run CuTe DSL PostCollapse on the compute stream before launching
     # mhc_coefficients(has_post=False) on mhc_stream so CoefficientsMma never

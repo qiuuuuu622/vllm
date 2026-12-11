@@ -3088,12 +3088,18 @@ class Engram(nn.Module):
             self.embed_tokens.lookup(hash_ids, rows)
         else:
             stream = self._prefetch_stream
-            if not torch.cuda.is_current_stream_capturing():
+            capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing or envs.VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM:
                 from vllm.utils.cuda_green_ctx import (
+                    get_cached_compute_aux_stream,
                     get_or_create_compute_aux_stream,
                 )
 
-                aux_stream = get_or_create_compute_aux_stream(hash_ids.device)
+                aux_stream = (
+                    get_cached_compute_aux_stream(hash_ids.device)
+                    if capturing
+                    else get_or_create_compute_aux_stream(hash_ids.device)
+                )
                 if aux_stream is not None:
                     stream = aux_stream
             assert stream is not None
@@ -3117,6 +3123,18 @@ class Engram(nn.Module):
     def _finish_prefetch(self, event: torch.cuda.Event) -> None:
         # Wait for this layer's lookup only, not for later layers on the stream.
         torch.cuda.current_stream().wait_event(event)
+
+    def prefetch_reserved_ctas(self, device: torch.device) -> int:
+        """CTAs reserved on compute GreenCtx SMs by background host prefetch."""
+        if not self.embed_tokens.cpu_offload or self._prefetch_stream is None:
+            return 0
+        grid, _, _ = _engram_lookup_launch_config(
+            rows=max(1, self.embed_tokens.part_n_hash_cols * 256),
+            num_sms=self.embed_tokens._num_sms,
+            cpu_offload=True,
+            background=True,
+        )
+        return int(grid)
 
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
@@ -3168,6 +3186,8 @@ class Engram(nn.Module):
     def try_precompute_wkv_cublas(
         self,
         hash_ids: torch.Tensor,
+        *,
+        allow_capture: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         """Precompute `wkv` via non-persistent cuBLASLt so it overlaps cleanly
         with a pending deferred final-chunk RDMA combine (`C(last)`)."""
@@ -3213,7 +3233,7 @@ class Engram(nn.Module):
             return None
         if getattr(self.wkv, "b12x_mxfp8_packed_weight", None) is None:
             return None
-        if torch.cuda.is_current_stream_capturing():
+        if not allow_capture and torch.cuda.is_current_stream_capturing():
             return None
 
         emb = self.embed(hash_ids).flatten(-2)
@@ -3235,7 +3255,13 @@ class Engram(nn.Module):
             dtype=emb.dtype,
             device=emb.device,
         )
-        ok = apply_cublas_mxfp8_packed_linear_out(self.wkv, emb[:head], kv_head)
+        ok = (
+            apply_cublas_mxfp8_packed_linear_out(
+                self.wkv, emb[:head], kv_head, allow_capture=True
+            )
+            if allow_capture
+            else apply_cublas_mxfp8_packed_linear_out(self.wkv, emb[:head], kv_head)
+        )
         if not ok:
             return None
         if head < num_kv_tokens:

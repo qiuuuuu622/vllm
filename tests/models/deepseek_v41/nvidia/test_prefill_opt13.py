@@ -509,9 +509,30 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
 
     cublas_calls.clear()
     out_unaligned = attn._wq_b_proj(qr_unaligned)
+    assert cublas_calls == [4101] and wqb_fallback_calls == []
+    assert torch.all(out_unaligned == 2.0)
+
+    # When apply_cublas_mxfp8_packed_linear_out declines unaligned M (e.g.,
+    # VLLM_OPT14C_M_ALIGN=0), fall back to head=4096 cuBLASLt + tail=5 wq_b.
+    def _fake_cublas_aligned_only(
+        layer, x: torch.Tensor, out: torch.Tensor
+    ) -> bool:
+        if (int(x.shape[0]) % 16) != 0:
+            return False
+        return _fake_cublas_out(layer, x, out)
+
+    monkeypatch.setattr(
+        b12x_mod, "apply_cublas_mxfp8_packed_linear_out", _fake_cublas_aligned_only
+    )
+    cublas_calls.clear()
+    wqb_fallback_calls.clear()
+    out_unaligned_fb = attn._wq_b_proj(qr_unaligned)
     assert cublas_calls == [4096] and wqb_fallback_calls == [5]
-    assert torch.all(out_unaligned[:4096] == 2.0)
-    assert torch.all(out_unaligned[4096:] == 3.0)
+    assert torch.all(out_unaligned_fb[:4096] == 2.0)
+    assert torch.all(out_unaligned_fb[4096:] == 3.0)
+    monkeypatch.setattr(
+        b12x_mod, "apply_cublas_mxfp8_packed_linear_out", _fake_cublas_out
+    )
 
     # Mode="l0" activates only on layer 0; mode="all" activates on any layer;
     # mode="0" disables even with in-flight Engram.

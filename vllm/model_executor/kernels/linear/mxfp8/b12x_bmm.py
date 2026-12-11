@@ -46,6 +46,7 @@ from .b12x import (
     _SWIZZLE_TYPE,
     B12xMxfp8LinearKernel,
     _get_b12x_row_quantizers,
+    _opt14c_m_align_enabled,
 )
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
@@ -346,7 +347,9 @@ def _try_cublas_grouped_dense_gemm(
         or _ATEN_SCALED_MM_V2_OUT is None
     ):
         return None
-    if tokens < _CUBLAS_BMM_MIN_M or (tokens % 16) != 0:
+    if tokens < _CUBLAS_BMM_MIN_M or (
+        (tokens % 16) != 0 and not _opt14c_m_align_enabled()
+    ):
         return None
     g_count = packed.num_groups
     k_dim = packed.in_features
@@ -466,35 +469,19 @@ def _try_cublas_grouped_dense_gemm(
 
     scaling_type = [_SCALING_TYPE.BlockWise1x32.value]
     swizzle_type = [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value]
-    try:
-        for g in range(g_count):
-            out_slice = (
-                out_buf[:, g * n_dim : (g + 1) * n_dim]
-                if return_mxfp8_mma
-                else out_buf[:, g, :]
-            )
-            a_mat = x_val[:, :, g]
-            b_mat = w_val[:, :, g].t()
-            a_sf = a_sf_all[g].view(-1).view(_E8M0_DTYPE)
-            b_sf = b_sf_all[g].view(-1).view(_E8M0_DTYPE)
-            if (g & 1) == 0:
-                _ATEN_SCALED_MM_V2_OUT(
-                    a_mat,
-                    b_mat,
-                    [a_sf],
-                    scaling_type,
-                    swizzle_type,
-                    [b_sf],
-                    scaling_type,
-                    swizzle_type,
-                    None,
-                    torch.bfloat16,
-                    [],
-                    False,
-                    out=out_slice,
+    if (tokens % 16) == 0:
+        try:
+            for g in range(g_count):
+                out_slice = (
+                    out_buf[:, g * n_dim : (g + 1) * n_dim]
+                    if return_mxfp8_mma
+                    else out_buf[:, g, :]
                 )
-            else:
-                with torch.cuda.stream(aux_stream):
+                a_mat = x_val[:, :, g]
+                b_mat = w_val[:, :, g].t()
+                a_sf = a_sf_all[g].view(-1).view(_E8M0_DTYPE)
+                b_sf = b_sf_all[g].view(-1).view(_E8M0_DTYPE)
+                if (g & 1) == 0:
                     _ATEN_SCALED_MM_V2_OUT(
                         a_mat,
                         b_mat,
@@ -510,8 +497,129 @@ def _try_cublas_grouped_dense_gemm(
                         False,
                         out=out_slice,
                     )
-    finally:
-        cur_stream.wait_stream(aux_stream)
+                else:
+                    with torch.cuda.stream(aux_stream):
+                        _ATEN_SCALED_MM_V2_OUT(
+                            a_mat,
+                            b_mat,
+                            [a_sf],
+                            scaling_type,
+                            swizzle_type,
+                            [b_sf],
+                            scaling_type,
+                            swizzle_type,
+                            None,
+                            torch.bfloat16,
+                            [],
+                            False,
+                            out=out_slice,
+                        )
+        finally:
+            cur_stream.wait_stream(aux_stream)
+    else:
+        # Unaligned tokens % 16 != 0: zero-copy 128-row tile split on outer
+        # m_tiles axis; each group's tiny tail (<= 127 rows -> padded <= 128)
+        # runs right after its head while the group's weight stays hot in L2.
+        head_tiles = tokens // 128
+        head = head_tiles * 128
+        tail = tokens - head
+        tail_pad = (tail + 15) & ~15
+        tail_a = torch.zeros(
+            (g_count, tail_pad, k_dim), dtype=x_val.dtype, device=device
+        )
+        tail_a[:, :tail, :].copy_(x_val[head:].permute(2, 0, 1))
+        tail_out = (
+            torch.empty((tail_pad, total_k), dtype=out_dtype, device=device)
+            if return_mxfp8_mma
+            else torch.empty((tail_pad, g_count, n_dim), dtype=out_dtype, device=device)
+        )
+        aux_stream.wait_stream(cur_stream)
+        try:
+            for g in range(g_count):
+                out_head = (
+                    out_buf[:head, g * n_dim : (g + 1) * n_dim]
+                    if return_mxfp8_mma
+                    else out_buf[:head, g, :]
+                )
+                out_tail = (
+                    tail_out[:, g * n_dim : (g + 1) * n_dim]
+                    if return_mxfp8_mma
+                    else tail_out[:, g, :]
+                )
+                a_head = x_val[:head, :, g]
+                a_tail_g = tail_a[g]
+                b_mat = w_val[:, :, g].t()
+                a_sf_h = a_sf_all[g, :head_tiles].view(-1).view(_E8M0_DTYPE)
+                a_sf_t = a_sf_all[g, head_tiles:].view(-1).view(_E8M0_DTYPE)
+                b_sf = b_sf_all[g].view(-1).view(_E8M0_DTYPE)
+                if (g & 1) == 0:
+                    if head > 0:
+                        _ATEN_SCALED_MM_V2_OUT(
+                            a_head,
+                            b_mat,
+                            [a_sf_h],
+                            scaling_type,
+                            swizzle_type,
+                            [b_sf],
+                            scaling_type,
+                            swizzle_type,
+                            None,
+                            torch.bfloat16,
+                            [],
+                            False,
+                            out=out_head,
+                        )
+                    _ATEN_SCALED_MM_V2_OUT(
+                        a_tail_g,
+                        b_mat,
+                        [a_sf_t],
+                        scaling_type,
+                        swizzle_type,
+                        [b_sf],
+                        scaling_type,
+                        swizzle_type,
+                        None,
+                        torch.bfloat16,
+                        [],
+                        False,
+                        out=out_tail,
+                    )
+                else:
+                    with torch.cuda.stream(aux_stream):
+                        if head > 0:
+                            _ATEN_SCALED_MM_V2_OUT(
+                                a_head,
+                                b_mat,
+                                [a_sf_h],
+                                scaling_type,
+                                swizzle_type,
+                                [b_sf],
+                                scaling_type,
+                                swizzle_type,
+                                None,
+                                torch.bfloat16,
+                                [],
+                                False,
+                                out=out_head,
+                            )
+                        _ATEN_SCALED_MM_V2_OUT(
+                            a_tail_g,
+                            b_mat,
+                            [a_sf_t],
+                            scaling_type,
+                            swizzle_type,
+                            [b_sf],
+                            scaling_type,
+                            swizzle_type,
+                            None,
+                            torch.bfloat16,
+                            [],
+                            False,
+                            out=out_tail,
+                        )
+        finally:
+            cur_stream.wait_stream(aux_stream)
+        out_buf[head:].copy_(tail_out[:tail])
 
     if not return_mxfp8_mma:
         return out_buf

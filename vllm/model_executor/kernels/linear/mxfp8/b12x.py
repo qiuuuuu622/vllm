@@ -199,6 +199,10 @@ _CUBLAS_MXFP8_MIN_M = 4096
 _CUBLAS_MXFP8_MIN_N = 128
 _CUBLAS_MXFP8_MAX_N = 16384
 
+
+def _opt14c_m_align_enabled() -> bool:
+    return bool(envs.VLLM_OPT14C_M_ALIGN)
+
 _F_SCALED_MM: Any = getattr(torch.nn.functional, "scaled_mm", None)
 _SCALING_TYPE: Any = getattr(torch.nn.functional, "ScalingType", None)
 _SWIZZLE_TYPE: Any = getattr(torch.nn.functional, "SwizzleType", None)
@@ -250,7 +254,11 @@ def _get_cublas_mxfp8_weight_views(
         or envs.VLLM_BATCH_INVARIANT
     ):
         return None
-    if m < _CUBLAS_MXFP8_MIN_M or (m % 16) != 0 or (k % 128) != 0:
+    if (
+        m < _CUBLAS_MXFP8_MIN_M
+        or ((m % 16) != 0 and not _opt14c_m_align_enabled())
+        or (k % 128) != 0
+    ):
         return None
     n = getattr(packed_weight, "out_features", None)
     in_features = getattr(packed_weight, "in_features", None)
@@ -327,21 +335,24 @@ def _try_cublas_mxfp8_packed(
     if empty_rows_fn is None or quant_rows_fn is None:
         return None
 
-    rows = empty_rows_fn(m, k, device=input_2d.device)
-    quant_rows_fn(
-        input_2d, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
-    )
+    m_pad = (m + 15) & ~15
+    rows = empty_rows_fn(m_pad, k, device=input_2d.device)
     a_val = rows.values
     if a_val.ndim == 3 and a_val.shape[2] == 1:
         a_val = a_val.squeeze(-1)
     if (
         a_val.ndim != 2
-        or a_val.shape != (m, k)
+        or a_val.shape != (m_pad, k)
         or not a_val.is_contiguous()
         or (a_val.data_ptr() % 16) != 0
     ):
         return None
-    expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
+    quant_rows_fn(
+        input_2d, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
+    )
+    if m_pad > m:
+        a_val[m:].zero_()
+    expected_a_smma = (32, 4, (m_pad + 127) // 128, 4, k // 128, 1)
     if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
         return None
     a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
@@ -349,7 +360,7 @@ def _try_cublas_mxfp8_packed(
         return None
     a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
     w_val, w_sf = w_views
-    return _F_SCALED_MM(
+    out = _F_SCALED_MM(
         a_val,
         w_val.t(),
         scale_a=a_sf,
@@ -360,6 +371,7 @@ def _try_cublas_mxfp8_packed(
         swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
+    return out[:m] if m_pad != m else out
 
 
 def _try_cublas_mxfp8_prequantized(
@@ -389,29 +401,86 @@ def _try_cublas_mxfp8_prequantized(
         return None
     m_tiles = (m + 127) // 128
     k_tiles = k // 128
-    if (
+    is_5d = (
         scale.ndim == 5
         and scale.shape == (m_tiles, k_tiles, 32, 4, 4)
         and scale.is_contiguous()
-    ):
-        a_sf = scale.view(-1).view(_E8M0_DTYPE)
-    elif scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE):
-        a_sf = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(_E8M0_DTYPE)
-    else:
+    )
+    is_2d = scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE)
+    if not (is_5d or is_2d):
         return None
 
     w_val, w_sf = w_views
-    return _F_SCALED_MM(
-        a_val,
-        w_val.t(),
-        scale_a=a_sf,
-        scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
-        scale_b=w_sf,
-        scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
-        swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
-        swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
-        output_dtype=x.orig_dtype,
+    if (m % 16) == 0:
+        a_sf = (
+            scale.view(-1).view(_E8M0_DTYPE)
+            if is_5d
+            else swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(_E8M0_DTYPE)
+        )
+        return _F_SCALED_MM(
+            a_val,
+            w_val.t(),
+            scale_a=a_sf,
+            scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+            scale_b=w_sf,
+            scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+            swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+            swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+            output_dtype=x.orig_dtype,
+        )
+
+    # Unaligned M % 16 != 0: zero-copy 128-row tile split on outer m_tiles axis.
+    if _ATEN_SCALED_MM_V2_OUT is None or _SCALING_TYPE is None or _SWIZZLE_TYPE is None:
+        return None
+    head_tiles = m // 128
+    head = head_tiles * 128
+    tail = m - head
+    tail_pad = (tail + 15) & ~15
+    n = int(w_val.shape[0])
+    out = torch.empty((m, n), dtype=x.orig_dtype, device=a_val.device)
+    if (out.data_ptr() % 16) != 0:
+        return None
+    scale_5d = (
+        scale
+        if is_5d
+        else swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(
+            m_tiles, k_tiles, 32, 4, 4
+        )
     )
+    if head > 0:
+        head_sf = scale_5d[:head_tiles].view(-1).view(_E8M0_DTYPE)
+        _ATEN_SCALED_MM_V2_OUT(
+            a_val[:head],
+            w_val.t(),
+            [head_sf],
+            [_SCALING_TYPE.BlockWise1x32.value],
+            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+            [w_sf],
+            [_SCALING_TYPE.BlockWise1x32.value],
+            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+            None,
+            x.orig_dtype,
+            [],
+            False,
+            out=out[:head],
+        )
+    if tail > 0:
+        a_tail = torch.zeros((tail_pad, k), dtype=a_val.dtype, device=a_val.device)
+        a_tail[:tail].copy_(a_val[head:])
+        tail_sf = scale_5d[head_tiles:].view(-1).view(_E8M0_DTYPE)
+        tail_out = _F_SCALED_MM(
+            a_tail,
+            w_val.t(),
+            scale_a=tail_sf,
+            scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+            scale_b=w_sf,
+            scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+            swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+            swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+            output_dtype=x.orig_dtype,
+        )
+        out[head:].copy_(tail_out[:tail])
+    return out
 
 
 _ATEN_SCALED_MM_V2 = getattr(torch.ops.aten, "_scaled_mm_v2", None)
@@ -420,12 +489,15 @@ _ATEN_SCALED_MM_V2_OUT = (
     if _ATEN_SCALED_MM_V2 is not None
     else None
 )
+_CUBLAS_MXFP8_WARMED_DEVICES: set[int] = set()
 
 
 def apply_cublas_mxfp8_packed_linear_out(
     layer: torch.nn.Module,
     x: torch.Tensor,
     out: torch.Tensor,
+    *,
+    allow_capture: bool = False,
 ) -> bool:
     """Write BF16 MXFP8 linear `x @ W^T` directly into pre-allocated `out`
     using non-persistent cuBLASLt `aten._scaled_mm_v2.out`.
@@ -462,13 +534,25 @@ def apply_cublas_mxfp8_packed_linear_out(
     if (
         int(out.shape[0]) != m
         or m < 16
-        or (m % 16) != 0
+        or ((m % 16) != 0 and not _opt14c_m_align_enabled())
         or (k % 128) != 0
         or n < _CUBLAS_MXFP8_MIN_N
         or (n % 16) != 0
     ):
         return False
-    if torch.cuda.is_current_stream_capturing():
+    capturing = torch.cuda.is_current_stream_capturing()
+    dev_idx = (
+        x.device.index
+        if x.device.index is not None
+        else (
+            torch.accelerator.current_device_index()
+            if x.device.type == "cuda"
+            else 0
+        )
+    )
+    if capturing and (
+        not allow_capture or dev_idx not in _CUBLAS_MXFP8_WARMED_DEVICES
+    ):
         return False
 
     packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
@@ -521,41 +605,126 @@ def apply_cublas_mxfp8_packed_linear_out(
     if empty_rows_fn is None or quant_rows_fn is None:
         return False
 
-    rows = empty_rows_fn(m, k, device=x.device)
-    quant_rows_fn(x, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
-    a_val = rows.values
-    if a_val.ndim == 3 and a_val.shape[2] == 1:
-        a_val = a_val.squeeze(-1)
+    head = (m // 16) * 16
+    tail = m - head
+    if tail == 0:
+        rows = empty_rows_fn(m, k, device=x.device)
+        quant_rows_fn(x, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
+        a_val = rows.values
+        if a_val.ndim == 3 and a_val.shape[2] == 1:
+            a_val = a_val.squeeze(-1)
+        if (
+            a_val.ndim != 2
+            or a_val.shape != (m, k)
+            or not a_val.is_contiguous()
+            or (a_val.data_ptr() % 16) != 0
+        ):
+            return False
+        expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
+        if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
+            return False
+        a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
+        if not a_perm.is_contiguous():
+            return False
+        a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
+
+        _ATEN_SCALED_MM_V2_OUT(
+            a_val,
+            w_val.t(),
+            [a_sf],
+            [_SCALING_TYPE.BlockWise1x32.value],
+            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+            [w_sf],
+            [_SCALING_TYPE.BlockWise1x32.value],
+            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+            None,
+            torch.bfloat16,
+            [],
+            False,
+            out=out,
+        )
+        if not capturing:
+            _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+        return True
+
+    # Unaligned M % 16 != 0: write aligned head directly into out[:head], and
+    # pad only the <= 15 tail rows into a tiny 16-row cuBLASLt launch.
+    if head > 0:
+        x_head = x[:head]
+        rows_h = empty_rows_fn(head, k, device=x.device)
+        quant_rows_fn(
+            x_head, rows_h.values, rows_h.scale_rows, rows_h.scale_mma, expected_m=head
+        )
+        a_head = rows_h.values
+        if a_head.ndim == 3 and a_head.shape[2] == 1:
+            a_head = a_head.squeeze(-1)
+        if (
+            a_head.ndim != 2
+            or a_head.shape != (head, k)
+            or not a_head.is_contiguous()
+            or (a_head.data_ptr() % 16) != 0
+        ):
+            return False
+        expected_h_smma = (32, 4, (head + 127) // 128, 4, k // 128, 1)
+        if rows_h.scale_mma.ndim != 6 or rows_h.scale_mma.shape != expected_h_smma:
+            return False
+        h_perm = rows_h.scale_mma.permute(5, 2, 4, 0, 1, 3)
+        if not h_perm.is_contiguous():
+            return False
+        a_sf_h = h_perm.view(-1).view(_E8M0_DTYPE)
+        _ATEN_SCALED_MM_V2_OUT(
+            a_head,
+            w_val.t(),
+            [a_sf_h],
+            [_SCALING_TYPE.BlockWise1x32.value],
+            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+            [w_sf],
+            [_SCALING_TYPE.BlockWise1x32.value],
+            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+            None,
+            torch.bfloat16,
+            [],
+            False,
+            out=out[:head],
+        )
+
+    x_tail = x[head:]
+    rows_t = empty_rows_fn(16, k, device=x.device)
+    a_tail = rows_t.values
+    if a_tail.ndim == 3 and a_tail.shape[2] == 1:
+        a_tail = a_tail.squeeze(-1)
     if (
-        a_val.ndim != 2
-        or a_val.shape != (m, k)
-        or not a_val.is_contiguous()
-        or (a_val.data_ptr() % 16) != 0
+        a_tail.ndim != 2
+        or a_tail.shape != (16, k)
+        or not a_tail.is_contiguous()
+        or (a_tail.data_ptr() % 16) != 0
     ):
         return False
-    expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
-    if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
-        return False
-    a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
-    if not a_perm.is_contiguous():
-        return False
-    a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
-
-    _ATEN_SCALED_MM_V2_OUT(
-        a_val,
-        w_val.t(),
-        [a_sf],
-        [_SCALING_TYPE.BlockWise1x32.value],
-        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
-        [w_sf],
-        [_SCALING_TYPE.BlockWise1x32.value],
-        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
-        None,
-        torch.bfloat16,
-        [],
-        False,
-        out=out,
+    quant_rows_fn(
+        x_tail, rows_t.values, rows_t.scale_rows, rows_t.scale_mma, expected_m=16
     )
+    a_tail[tail:].zero_()
+    expected_t_smma = (32, 4, 1, 4, k // 128, 1)
+    if rows_t.scale_mma.ndim != 6 or rows_t.scale_mma.shape != expected_t_smma:
+        return False
+    t_perm = rows_t.scale_mma.permute(5, 2, 4, 0, 1, 3)
+    if not t_perm.is_contiguous():
+        return False
+    a_sf_t = t_perm.view(-1).view(_E8M0_DTYPE)
+    tail_out = _F_SCALED_MM(
+        a_tail,
+        w_val.t(),
+        scale_a=a_sf_t,
+        scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+        scale_b=w_sf,
+        scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+        swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        output_dtype=torch.bfloat16,
+    )
+    out[head:].copy_(tail_out[:tail])
+    if not capturing:
+        _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
     return True
 
 
