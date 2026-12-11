@@ -579,6 +579,9 @@ def maybe_make_prepare_finalize(
         pipeline_comm_stream = None
         pipeline_comm_stream_wave1 = None
         pipeline_combine_stream = None
+        pipeline_moe_stream = None
+        pipeline_moe_green_sms: int | None = None
+        pipeline_last_combine_stream = None
         pipeline_dispatch_out_cache = None
         chunk_pipeline_comm_sms: tuple[int, int] | None = None
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
@@ -704,6 +707,20 @@ def maybe_make_prepare_finalize(
                 )
             full_duplex = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX
             num_slots = 3 if full_duplex else 2
+            chunk_green_req = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX
+            chunk_green_ctx = None
+            if chunk_green_req > 0 and not full_duplex:
+                from vllm.utils.cuda_green_ctx import (
+                    maybe_create_comm_compute_green_ctx,
+                )
+
+                chunk_green_ctx = maybe_create_comm_compute_green_ctx(
+                    comm_sms=chunk_green_req,
+                    force_enable=True,
+                )
+                if chunk_green_ctx is not None:
+                    dispatch_sms = min(dispatch_sms, chunk_green_ctx.comm_sms)
+                    combine_sms = min(combine_sms, chunk_green_ctx.comm_sms)
             buffers = tuple(
                 all2all_manager.get_handle(
                     {
@@ -728,7 +745,21 @@ def maybe_make_prepare_finalize(
                 else combine_sms,
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
-            if callable(get_stream):
+            if chunk_green_ctx is not None:
+                pipeline_comm_stream = chunk_green_ctx.comm_stream
+                pipeline_moe_stream = chunk_green_ctx.compute_stream
+                pipeline_moe_green_sms = chunk_green_ctx.compute_sms
+                if callable(get_stream) and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE <= 0:
+                    pipeline_last_combine_stream = get_stream(priority=-1)
+                logger.info_once(
+                    "Chunk pipeline hardware GreenCtx active: "
+                    "comm=%d SMs, moe=%d SMs (lost=%d, backend=%s).",
+                    chunk_green_ctx.comm_sms,
+                    chunk_green_ctx.compute_sms,
+                    chunk_green_ctx.lost_sms,
+                    chunk_green_ctx.backend,
+                )
+            elif callable(get_stream):
                 pipeline_comm_stream = get_stream(priority=-1)
                 if full_duplex:
                     pipeline_combine_stream = get_stream(priority=-1, channel=1)
@@ -783,6 +814,9 @@ def maybe_make_prepare_finalize(
             pipeline_comm_stream=pipeline_comm_stream,
             pipeline_comm_stream_wave1=pipeline_comm_stream_wave1,
             pipeline_combine_stream=pipeline_combine_stream,
+            pipeline_moe_stream=pipeline_moe_stream,
+            pipeline_moe_green_sms=pipeline_moe_green_sms,
+            pipeline_last_combine_stream=pipeline_last_combine_stream,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,
             prealloc_output_dtype=prealloc_output_dtype,

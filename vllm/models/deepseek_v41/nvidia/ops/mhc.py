@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
+from collections.abc import Callable
 from functools import cache, partial
 from typing import TYPE_CHECKING, cast
 
@@ -300,6 +301,7 @@ def _sm12x_prefill_shifted_post_pre(
     norm_weight: torch.Tensor,
     norm_eps: float,
     capture_aux: bool = False,
+    defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -381,13 +383,9 @@ def _sm12x_prefill_shifted_post_pre(
         dtype=torch.float32,
         device=residual.device,
     )
-    pending_waited = pending is None
-    try:
-        for start in range(0, num_tokens, chunk):
-            end = min(start + chunk, num_tokens)
-            if not pending_waited and pending is not None and end > pending.ready_rows:
-                wait_pending_chunk_combine(pending)
-                pending_waited = True
+    def _run_range(r_start: int, r_end: int) -> None:
+        for start in range(r_start, r_end, chunk):
+            end = min(start + chunk, r_end)
             chunk_rows = end - start
             use_scratch = chunk_rows == chunk
             _sm12x_prefill_shifted_post_pre_chunk(
@@ -416,6 +414,39 @@ def _sm12x_prefill_shifted_post_pre(
                 mixes_buf=mixes_buf if use_scratch else None,
                 sqrsum_buf=sqrsum_buf if use_scratch else None,
             )
+
+    if (
+        defer_tail_out is not None
+        and pending is not None
+        and 0 < pending.ready_rows < num_tokens
+    ):
+        ready_rows = pending.ready_rows
+        try:
+            _run_range(0, ready_rows)
+        except Exception:
+            wait_pending_chunk_combine(pending)
+            raise
+        tail_done = False
+
+        def _finish_tail() -> None:
+            nonlocal tail_done
+            if tail_done:
+                return
+            tail_done = True
+            wait_pending_chunk_combine(pending)
+            _run_range(ready_rows, num_tokens)
+
+        defer_tail_out.append((ready_rows, _finish_tail))
+        return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
+
+    pending_waited = pending is None
+    try:
+        for start in range(0, num_tokens, chunk):
+            end = min(start + chunk, num_tokens)
+            if not pending_waited and pending is not None and end > pending.ready_rows:
+                wait_pending_chunk_combine(pending)
+                pending_waited = True
+            _run_range(start, end)
     finally:
         if not pending_waited and pending is not None:
             wait_pending_chunk_combine(pending)
@@ -900,6 +931,7 @@ def mhc_shifted_post_pre(
     stream: torch.cuda.Stream | None = None,
     reduce_results: bool = False,
     boundary_weight: torch.Tensor | None = None,
+    defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -1218,6 +1250,7 @@ def mhc_shifted_post_pre(
             norm_weight,
             norm_eps,
             capture_aux,
+            defer_tail_out=defer_tail_out,
         )
 
     return mhc_fused_post_pre_delayed_tilelang(

@@ -1330,6 +1330,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         # The reference collapses each sublayer's input with the *previous*
         # sublayer's pre-mix: attention uses the pre-mix carried in (identity
         # for the first layer), the FFN uses this layer's attention pre-mix.
+        pending_mhc_tail: list[tuple[int, Callable[[], None]]] = []
         if residual is None:
             assert isinstance(x, torch.Tensor)
             if x.dim() == 2:
@@ -1409,6 +1410,14 @@ class DeepseekV4DecoderLayer(nn.Module):
         else:
             # The collapse already reads the post-mapped streams, so the mean
             # aux consumers want comes out of the same kernel.
+            allow_qkv_overlap = (
+                envs.VLLM_DSV41_OVERLAP_QKV_COMBINE > 0
+                and mhc_stream is None
+                and not self.fuse_mhc_all_reduce
+                and not self.use_sequence_parallel
+                and not self.token_parallel_step
+                and not self.token_parallel
+            )
             residual, post_mix, res_mix, x, attn_pre, aux = mhc_shifted_post_pre(
                 x,
                 residual,
@@ -1429,6 +1438,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 stream=mhc_stream,
                 reduce_results=self.fuse_mhc_all_reduce,
                 boundary_weight=self.hc_attn_boundary_weight,
+                defer_tail_out=pending_mhc_tail if allow_qkv_overlap else None,
             )
             if capture_previous_aux:
                 previous_aux = aux
@@ -1444,7 +1454,12 @@ class DeepseekV4DecoderLayer(nn.Module):
         else:
             if self.use_sequence_parallel:
                 x = sp_all_gather(x)[: positions.shape[0]]
-            x = self.attn(positions, x, None)
+            mhc_tail = pending_mhc_tail[0] if pending_mhc_tail else None
+            try:
+                x = self.attn(positions, x, None, pending_mhc_tail=mhc_tail)
+            finally:
+                if mhc_tail is not None:
+                    mhc_tail[1]()
             # With GEMM-RS bound, the attention output is already this rank's
             # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
             if self.use_sequence_parallel and self.attn.gemm_rs is None:

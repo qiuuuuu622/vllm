@@ -2682,3 +2682,268 @@ def test_sm12x_prefill_mhc_zero_copy_and_deferred_combine_overlap():
     flush_pending_chunk_combine()
     assert flush_called == [True]
     assert not has_pending_chunk_combine()
+
+
+def test_resolve_chunk_w13_w2_sms_split_budgets(monkeypatch):
+    """2-slot chunk pipeline splits w13 (vs C(c-1)) and w2 (vs D(c+1)) SM caps."""
+    buf0 = _SimRdmaMoeAlltoAll(capacity=64, hidden=128, num_experts=8)
+    buf1 = _SimRdmaMoeAlltoAll(capacity=64, hidden=128, num_experts=8)
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=64,
+        num_dispatchers=2,
+        chunk_pipeline=True,
+        chunk_pipeline_comm_sms=(14, 36),
+    )
+    pf._device_sm_count[0] = 188
+    cuda0 = torch.device("cuda:0")
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "")
+    assert pf._resolve_chunk_w13_w2_sms(0, 4, False, cuda0) == (174, 174)
+    assert pf._resolve_chunk_w13_w2_sms(1, 4, False, cuda0) == (152, 174)
+    assert pf._resolve_chunk_w13_w2_sms(2, 4, False, cuda0) == (152, 174)
+    assert pf._resolve_chunk_w13_w2_sms(3, 4, False, cuda0) == (152, None)
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS", "160")
+    assert pf._resolve_chunk_w13_w2_sms(1, 4, False, cuda0) == (160, 160)
+
+
+def test_chunk_pipeline_green_ctx_wiring_and_clamping(monkeypatch):
+    """CHUNK_PIPELINE_GREEN_CTX pins comm/moe streams and clamps D/C <= comm_sms."""
+    from types import SimpleNamespace
+
+    fake_comm_stream = object()
+    fake_moe_stream = object()
+    fake_primary_stream = object()
+    fake_green_ctx = SimpleNamespace(
+        comm_stream=fake_comm_stream,
+        compute_stream=fake_moe_stream,
+        comm_sms=32,
+        compute_sms=156,
+        lost_sms=0,
+        backend="flashinfer",
+    )
+
+    seen_handles: list[dict[str, Any]] = []
+
+    class _FakeAll2AllManager:
+        world_size = 4
+
+        def get_handle(self, args: dict[str, Any]):
+            seen_handles.append(dict(args))
+            return _SimRdmaMoeAlltoAll(
+                capacity=args["num_max_dispatch_tokens_per_rank"],
+                hidden=args["hidden"],
+                num_experts=args["num_experts"],
+            )
+
+        def get_pipeline_comm_stream(self, priority: int = -1, channel: int = 0):
+            return fake_primary_stream
+
+        def get_pipeline_dispatch_out_cache(self):
+            return {}
+
+    moe = _make_moe_config(
+        num_experts=16,
+        top_k=2,
+        hidden=128,
+        inter=256,
+        max_num_tokens=256,
+        ep_size=4,
+    )
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX", "32")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", "40")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS", "48")
+    monkeypatch.setenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
+
+    fake_vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_ubatching=False)
+    )
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.all2all_utils.get_current_vllm_config",
+            return_value=fake_vllm_cfg,
+        ),
+        mock.patch(
+            "vllm.utils.cuda_green_ctx.maybe_create_comm_compute_green_ctx",
+            return_value=fake_green_ctx,
+        ),
+        mock.patch.object(
+            FlashInferRdmaPrepareAndFinalize,
+            "resolve_dispatch_dtype",
+            return_value="bf16",
+        ),
+    ):
+        pf = maybe_make_prepare_finalize(
+            moe=moe,
+            quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
+            routing_tables=None,
+            allow_new_interface=True,
+            all2all_manager=_FakeAll2AllManager(),  # type: ignore[arg-type]
+        )
+
+    assert isinstance(pf, FlashInferRdmaPrepareAndFinalize)
+    assert len(seen_handles) == 2
+    assert all(h["dispatch_num_sms"] == 32 for h in seen_handles)
+    assert all(h["combine_num_sms"] == 32 for h in seen_handles)
+    assert pf._pipeline_comm_stream is fake_comm_stream
+    assert pf._pipeline_moe_stream is fake_moe_stream
+    assert pf._pipeline_moe_green_sms == 156
+    assert pf._pipeline_last_combine_stream is fake_primary_stream
+
+
+def test_sm12x_prefill_mhc_defer_tail_out_overlaps_caller_work():
+    """defer_tail_out lets caller run row-independent Q/KV projections on [0:R]
+    before waiting on deferred C(last) and finishing [R:M]."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        PendingChunkCombine,
+        has_pending_chunk_combine,
+        register_pending_chunk_combine,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.mhc import (
+        SM12X_PREFILL_MHC_CHUNK_ROWS,
+        _sm12x_prefill_shifted_post_pre,
+    )
+
+    num_tokens = 3 * SM12X_PREFILL_MHC_CHUNK_ROWS + 128
+    ready_rows = 2 * SM12X_PREFILL_MHC_CHUNK_ROWS + 64
+    hc, hidden = 4, 32
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
+    residual = torch.randn((num_tokens, hc, hidden), dtype=torch.bfloat16)
+    post_mix = torch.ones((num_tokens, hc, 1), dtype=torch.float32)
+    comb_mix = torch.ones((num_tokens, hc, hc), dtype=torch.float32)
+    pre_mix = torch.ones((num_tokens, hc), dtype=torch.float32)
+    fn = torch.ones((hc * (hc + 2), hc * hidden), dtype=torch.float32)
+    hc_scale = torch.ones((3,), dtype=torch.float32)
+    hc_base = torch.zeros((hc * (hc + 2),), dtype=torch.float32)
+    norm_w = torch.ones((hidden,), dtype=torch.bfloat16)
+
+    events: list[str] = []
+
+    class _FakeEvent:
+        def wait(self, stream=None):
+            events.append("wait_c_last")
+
+    def _fake_post_collapse(
+        x_c,
+        residual_c,
+        post_c,
+        comb_c,
+        pre_c,
+        norm_w_c,
+        norm_eps,
+        write_aux=False,
+        *,
+        vecs_per_thread=1,
+        residual_out=None,
+        layer_input=None,
+        aux=None,
+    ):
+        events.append(f"chunk_{x_c.shape[0]}")
+        residual_out.copy_(residual_c + x_c.unsqueeze(1))
+        layer_input.copy_(x_c * 2.0)
+        if write_aux:
+            aux.copy_(x_c)
+        return residual_out, layer_input, aux
+
+    def _fake_gemm(res_flat, fn_w, mixes, sqrsum, n_splits):
+        mixes.fill_(1.0)
+        sqrsum.fill_(2.0)
+
+    def _fake_stats_finish(
+        mixes,
+        sqrsum,
+        hc_scale_c,
+        hc_base_c,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        rms_numel,
+        *,
+        post=None,
+        comb=None,
+        pre=None,
+    ):
+        post.fill_(0.25)
+        comb.fill_(0.5)
+        pre.fill_(0.75)
+        return post, comb, pre
+
+    register_pending_chunk_combine(
+        PendingChunkCombine(
+            tensor_data_ptr=x.data_ptr(),
+            ready_rows=ready_rows,
+            done_event=_FakeEvent(),
+            keepalive=(x,),
+        )
+    )
+    fake_ampere_mhc = SimpleNamespace(
+        mhc_post_collapse=_fake_post_collapse,
+        mhc_stats_finish=_fake_stats_finish,
+    )
+    fake_mhc_warmup = SimpleNamespace(compute_mhc_pre_num_splits=lambda *a: 2)
+    deferred: list[Any] = []
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc": (
+                    fake_ampere_mhc
+                ),
+                "vllm.model_executor.kernels.mhc.warmup": fake_mhc_warmup,
+            },
+        ),
+        mock.patch(
+            "vllm.utils.deep_gemm.tf32_hc_prenorm_gemm",
+            side_effect=_fake_gemm,
+        ),
+    ):
+        res_out, post_out, comb_out, layer_out, pre_out, aux_out = (
+            _sm12x_prefill_shifted_post_pre(
+                x,
+                residual,
+                post_mix,
+                comb_mix,
+                fn,
+                hc_scale,
+                hc_base,
+                1e-6,
+                1e-6,
+                1e-6,
+                2.0,
+                20,
+                pre_mix,
+                norm_w,
+                1e-6,
+                capture_aux=True,
+                defer_tail_out=deferred,
+            )
+        )
+        assert len(deferred) == 1
+        out_ready_rows, finish_tail = deferred[0]
+        assert out_ready_rows == ready_rows
+        assert "wait_c_last" not in events
+        torch.testing.assert_close(layer_out[:ready_rows], x[:ready_rows] * 2.0)
+        events.append("caller_qkv_head")
+        finish_tail()
+        finish_tail()  # idempotent
+
+    assert not has_pending_chunk_combine()
+    assert events == [
+        f"chunk_{SM12X_PREFILL_MHC_CHUNK_ROWS}",
+        f"chunk_{SM12X_PREFILL_MHC_CHUNK_ROWS}",
+        "chunk_64",
+        "caller_qkv_head",
+        "wait_c_last",
+        f"chunk_{SM12X_PREFILL_MHC_CHUNK_ROWS}",
+        "chunk_64",
+    ]
+    torch.testing.assert_close(res_out, residual + x.unsqueeze(1))
+    torch.testing.assert_close(layer_out, x * 2.0)
+    torch.testing.assert_close(aux_out, x)

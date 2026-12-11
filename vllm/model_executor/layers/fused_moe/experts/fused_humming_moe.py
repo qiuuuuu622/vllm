@@ -2309,6 +2309,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         apply_router_weight_on_input: bool,
         expert_slice: tuple[int, int] | None = None,
         num_sms: int | None = None,
+        w2_num_sms: int | None = None,
     ) -> None:
         assert not apply_router_weight_on_input
         assert expert_tokens_meta is not None
@@ -2397,7 +2398,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 "w2",
                 slice_experts,
                 disable_pdl=expert_slice is not None,
-                num_sms=num_sms,
+                num_sms=w2_num_sms if w2_num_sms is not None else num_sms,
             ),
             expert_slice=expert_slice,
         )
@@ -2459,8 +2460,9 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         apply_router_weight_on_input: bool,
         *,
         num_sms: int | None = None,
+        w2_num_sms: int | None = None,
     ) -> None:
-        """Apply batched grouped experts with an optional runtime SM cap."""
+        """Apply batched grouped experts with optional split w13/w2 runtime SM caps."""
         self._apply_experts(
             output=output,
             hidden_states=hidden_states,
@@ -2474,6 +2476,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             expert_tokens_meta=expert_tokens_meta,
             apply_router_weight_on_input=apply_router_weight_on_input,
             num_sms=num_sms,
+            w2_num_sms=w2_num_sms,
         )
 
     def apply(

@@ -886,6 +886,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        pending_mhc_tail: tuple[int, Callable[[], None]] | None = None,
     ) -> torch.Tensor:
         # The eager attention region writes into a caller-owned buffer
         # (breakable_cudagraph needs in-place outputs); its shape and how it is
@@ -896,10 +897,51 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # sparse indexer and MLA attention run in the eager break below; a
         # token-parallel step's whole preparation reads the shard's metadata,
         # so it joins them there.
-        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
-            hidden_states
-        )
-        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        if (
+            pending_mhc_tail is not None
+            and 0 < pending_mhc_tail[0] < hidden_states.shape[0]
+        ):
+            ready_rows, finish_tail = pending_mhc_tail
+            try:
+                qr_kv_h, kv_score_h, idx_w_h = self._run_parallel_input_projections(
+                    hidden_states[:ready_rows]
+                )
+                qr_h, qr_scale_h, kv_h = self._split_qkv_and_norm(qr_kv_h)
+            finally:
+                finish_tail()
+            qr_kv_t, kv_score_t, idx_w_t = self._run_parallel_input_projections(
+                hidden_states[ready_rows:]
+            )
+            qr_t, qr_scale_t, kv_t = self._split_qkv_and_norm(qr_kv_t)
+            if isinstance(qr_h, torch.Tensor) and isinstance(qr_t, torch.Tensor):
+                qr: torch.Tensor | QuantizedActivation = torch.cat((qr_h, qr_t), dim=0)
+                qr_scale = (
+                    None
+                    if qr_scale_h is None or qr_scale_t is None
+                    else torch.cat((qr_scale_h, qr_scale_t), dim=0)
+                )
+                kv = torch.cat((kv_h, kv_t), dim=0)
+            else:
+                qr, qr_scale, kv = self._split_qkv_and_norm(
+                    torch.cat((qr_kv_h, qr_kv_t), dim=0)
+                )
+            kv_score = (
+                None
+                if kv_score_h is None or kv_score_t is None
+                else torch.cat((kv_score_h, kv_score_t), dim=0)
+            )
+            indexer_weights = (
+                None
+                if idx_w_h is None or idx_w_t is None
+                else torch.cat((idx_w_h, idx_w_t), dim=0)
+            )
+        else:
+            if pending_mhc_tail is not None:
+                pending_mhc_tail[1]()
+            qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+                hidden_states
+            )
+            qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
         prepare_and_attn = (
             self._prepare_and_attn_in_graph_break
