@@ -403,7 +403,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
         and not use_batch_invariant
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
-        and getattr(layer_config, "num_experts", 0)
+        and layer_config.num_experts
         and layer_config.a_dtype.is_floating_point_type
         and layer_config.a_dtype.num_bits == 8
         and layer_config.b_dtype.is_floating_point_type

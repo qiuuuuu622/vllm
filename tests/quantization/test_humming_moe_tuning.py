@@ -765,7 +765,7 @@ def test_sm120_grouped_masked_mxfp8_mxfp4_large_m_s6_sk0(monkeypatch) -> None:
         "use_warp_spec": True,
         "use_tma": True,
     }
-    raw = [
+    raw: list[list] = [
         [0, 4096, small_cfg],
         [4096, 1 << 30, large_cfg],
     ]
