@@ -453,7 +453,9 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
     unaligned tail fallback) and `DeepseekV4Model._run_layers` tracking of
     `in_flight_engram_lids` across upfront and deferred Engram prefetches."""
     n_out = 32
-    attn = object.__new__(attn_mod.DeepseekV4Attention)
+    attn: attn_mod.DeepseekV4Attention = object.__new__(
+        cast(Any, attn_mod.DeepseekV4Attention)
+    )
     torch.nn.Module.__init__(attn)
     attn.layer_id = 0
     attn._opt13c_engram_in_flight = False
