@@ -67,7 +67,7 @@ _DEQUANT_ROW_PROGRAMS = 16
 _PLANNED_REDUCTION = "bf16_local_partial_planned"
 _NVFP4_LOCAL_PARTIAL_REDUCTION = "nvfp4_local_partial"
 # Shared-expert prequantized MXFP8 handoff threshold (matches SM12X_DECODE_GEMV).
-_SHARED_EXPERT_PREQUANT_MIN_ROWS = 48
+_SHARED_EXPERT_PREQUANT_MIN_ROWS = 32
 
 
 @dataclass(slots=True)
@@ -1678,8 +1678,31 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         #    any remaining D0 DRAM idle window (never during combine).
         if shared_experts is not None:
             assert shared_experts_input is not None
+            se_input: SharedExpertsInput = shared_experts_input
+            if (
+                x_mxfp8 is not None
+                and x_mxfp8_scales is not None
+                and se_input is a1
+                and a1.size(0) > _SHARED_EXPERT_PREQUANT_MIN_ROWS
+                and getattr(
+                    getattr(
+                        getattr(shared_experts, "_layer", None),
+                        "gate_up_proj",
+                        None,
+                    ),
+                    "prequantized_input",
+                    False,
+                )
+            ):
+                se_input = QuantizedActivation(
+                    x_mxfp8,
+                    x_mxfp8_scales.view(torch.uint8),
+                    a1.dtype,
+                    a1.shape,
+                    kMxfp8Dynamic,
+                )
             shared_experts(
-                shared_experts_input,
+                se_input,
                 SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
             )
 

@@ -331,14 +331,18 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             "moe_kernel",
             None,
         )
-        chunk_pipe_mxfp8_shared = (
+        rdma_pf = (
+            getattr(moe_kernel, "prepare_finalize", None)
+            if moe_kernel is not None
+            else None
+        )
+        rdma_pipe_mxfp8_shared = (
             shared_is_b12x_mxfp8
-            and moe_kernel is not None
-            and getattr(
-                getattr(moe_kernel, "prepare_finalize", None),
-                "supports_chunk_pipeline",
-                lambda: False,
-            )()
+            and rdma_pf is not None
+            and (
+                getattr(rdma_pf, "supports_chunk_pipeline", lambda: False)()
+                or getattr(rdma_pf, "supports_expert_pipeline", lambda: False)()
+            )
             and getattr(
                 getattr(moe_kernel, "fused_experts", None),
                 "input_quant_key",
@@ -346,7 +350,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             )()
             == kMxfp8Dynamic
         )
-        if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8 or chunk_pipe_mxfp8_shared:
+        if self.takes_mxfp8_rows or self._nvfp4_shared_mxfp8 or rdma_pipe_mxfp8_shared:
             assert gate_up is not None
             gate_up.prequantized_input = True
 

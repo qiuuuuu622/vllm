@@ -2410,7 +2410,7 @@ def test_chunk_pipeline_mxfp8_chunk0_first_and_shared_expert_reuse():
     torch.manual_seed(123)
     chunk_cap = 32
     num_chunks = 2
-    num_tokens = 64  # > _SHARED_EXPERT_PREQUANT_MIN_ROWS (48)
+    num_tokens = 64  # > _SHARED_EXPERT_PREQUANT_MIN_ROWS (32)
     hidden = 4096
     num_experts = 4
 
