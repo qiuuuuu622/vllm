@@ -809,6 +809,31 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             extra_cache.dtype == torch.uint8 and extra_cache.shape[-1] == 288
         )
 
+    def _can_use_cake_prefill(
+        self,
+        q: torch.Tensor,
+        swa_cache: torch.Tensor,
+        extra_cache: torch.Tensor | None,
+        swa_indices: torch.Tensor,
+        extra_indices: torch.Tensor | None,
+    ) -> bool:
+        # Use Cake only for dual-cache (SWA + compressed NVFP4) prefill layers;
+        # SWA-only layers stay on FlashInfer's "sparse" path.
+        if extra_cache is None or extra_indices is None:
+            return False
+        if not self._can_use_cake_decode(q, swa_cache, extra_cache):
+            return False
+        if not (swa_indices.is_contiguous() and extra_indices.is_contiguous()):
+            return False
+        swa_width = int(swa_indices.shape[-1])
+        extra_width = int(extra_indices.shape[-1])
+        return (
+            0 < swa_width <= 128
+            and swa_width % 4 == 0
+            and 0 < extra_width <= 512
+            and extra_width % 4 == 0
+        )
+
     def cudagraph_pre_capture_key(self) -> Hashable:
         swa_kv = self.swa_cache_layer.kv_cache
         swa_only = self.compress_ratio == 0
@@ -1254,6 +1279,13 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed sparse MLA prefill requires compressed sparse indices."
                 )
+            use_cake_prefill = self._can_use_cake_prefill(
+                q_chunk,
+                swa_kv_paged,
+                extra_kv_paged,
+                swa_indices_chunk,
+                extra_sparse_indices_chunk,
+            )
             flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
                 query=q_chunk,
                 swa_kv_cache=swa_kv_paged,
@@ -1267,6 +1299,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_topk_lens=swa_lens_chunk,
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
-                kv_cache_format=self._kv_cache_format,
-                backend="sparse",
+                kv_cache_format=(
+                    "fp8_dsv41_fp4_ca" if use_cake_prefill else self._kv_cache_format
+                ),
+                backend="cake" if use_cake_prefill else "sparse",
             )
