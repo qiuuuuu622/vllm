@@ -34,7 +34,10 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.utils import cuda_green_ctx
-from vllm.utils.cuda_green_ctx import get_or_create_comm_green_streams
+from vllm.utils.cuda_green_ctx import (
+    get_or_create_comm_green_streams,
+    get_or_create_compute_aux_stream,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -682,6 +685,10 @@ def maybe_make_prepare_finalize(
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
             if ep_green_ctx is not None:
+                # Eagerly pre-create the compute GreenCtx aux stream outside
+                # CUDA Graph capture so FULL CG Engram prefetch can isolate
+                # _engram_lookup_kernel onto compute SMs with zero driver calls.
+                get_or_create_compute_aux_stream()
                 comm_streams = get_or_create_comm_green_streams(count=2, priority=-1)
                 if comm_streams is not None and len(comm_streams) == 2:
                     pipeline_comm_stream, pipeline_comm_stream_wave1 = comm_streams

@@ -60,8 +60,12 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     flush_pending_chunk_combine,
     has_pending_chunk_combine,
+    pop_pending_engram_moe_sms_reserve,
     pop_pending_mhc_coefficients,
+    pop_pending_post_moe1_overlap,
+    register_pending_engram_moe_sms_reserve,
     register_pending_mhc_coefficients,
+    register_pending_post_moe1_overlap,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
@@ -1323,6 +1327,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         *,
         capture_previous_aux: bool = False,
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+        precomputed_engram: tuple[torch.Tensor, torch.Tensor | None] | None = None,
     ) -> tuple[
         torch.Tensor | MoEOutput,
         torch.Tensor,
@@ -1414,11 +1419,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             # the post out of the pre-norm GEMM's fused prologue. The layer
             # before an engram layer finalizes its own MoE.
             assert isinstance(x, torch.Tensor)
-            precomputed_engram: tuple[torch.Tensor, torch.Tensor | None] | None = None
             layer_hash_ids = engram_hashes[:, self.engram.layer_hash_index]
             try:
                 if (
-                    has_pending_chunk_combine()
+                    precomputed_engram is None
+                    and has_pending_chunk_combine()
                     and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
                     and mhc_stream is None
                     and not self.fuse_mhc_all_reduce
@@ -3313,6 +3318,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else None,
         )
 
+    @staticmethod
+    def _layer_uses_expert_pipeline(layer: nn.Module) -> bool:
+        ffn = getattr(layer, "ffn", None)
+        experts = getattr(ffn, "experts", None)
+        routed = getattr(experts, "routed_experts", None)
+        moe_kernel = getattr(getattr(routed, "quant_method", None), "moe_kernel", None)
+        rdma_pf = getattr(moe_kernel, "prepare_finalize", None)
+        return bool(
+            rdma_pf is not None
+            and getattr(rdma_pf, "supports_expert_pipeline", lambda: False)()
+        )
+
     def _run_layers(
         self,
         layer_ids: range,
@@ -3336,6 +3353,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # hidden states are read back from there instead of recomputed.
         full_num_tokens = positions.shape[0]
         mega_gate_metadata = self._mega_gate_metadata(input_ids)
+        pending_precomputed_engram: (
+            tuple[torch.Tensor, torch.Tensor | None] | None
+        ) = None
         for idx in layer_ids:
             if deferred_engram_prep is not None:
                 prep_list = deferred_engram_prep.get(idx)
@@ -3355,21 +3375,124 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 layer_attn = getattr(self.layers[idx], "attn", None)
                 if layer_attn is not None:
                     layer_attn._opt13c_engram_in_flight = bool(in_flight_engram_lids)
-            hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
-                self.layers[idx](
-                    hidden_states,
-                    positions,
-                    input_ids,
-                    pre_mix,
-                    post_mix,
-                    res_mix,
-                    residual,
-                    engram_hashes,
-                    engram_mask,
-                    capture_previous_aux=idx in self.aux_hidden_state_layers,
-                    mega_gate_metadata=mega_gate_metadata,
-                )
+            cur_precomputed_engram = pending_precomputed_engram
+            pending_precomputed_engram = None
+            next_engram_box: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+            armed_sms_reserve = False
+            armed_c1_overlap = False
+            if (
+                engram_hashes is not None
+                and not torch.compiler.is_compiling()
+                and self._layer_uses_expert_pipeline(self.layers[idx])
+            ):
+                # 12-1A: When an un-deferred late Engram prefetch (e.g. L14)
+                # shares the compute GreenCtx with L00 MoE, reserve its CTAs
+                # so static-persistent Humming avoids a 2-wave cliff on L00.
+                if (
+                    idx == getattr(self, "start_layer", layer_ids.start)
+                    and envs.VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM
+                ):
+                    deferred_engrams: set[typing.Any] = (
+                        {
+                            e
+                            for lst in deferred_engram_prep.values()
+                            for e in lst
+                        }
+                        if deferred_engram_prep
+                        else set()
+                    )
+                    reserve_ctas = 0
+                    for late_lid in range(idx + 2, layer_ids.stop):
+                        late_engram = getattr(self.layers[late_lid], "engram", None)
+                        if (
+                            late_engram is not None
+                            and late_engram not in deferred_engrams
+                            and getattr(late_engram, "_prefetch_stream", None)
+                            is not None
+                            and hasattr(late_engram, "prefetch_reserved_ctas")
+                        ):
+                            reserve_ctas = max(
+                                reserve_ctas,
+                                int(
+                                    late_engram.prefetch_reserved_ctas(
+                                        positions.device
+                                    )
+                                ),
+                            )
+                    if reserve_ctas > 0:
+                        register_pending_engram_moe_sms_reserve(reserve_ctas)
+                        armed_sms_reserve = True
+
+                # 12-1B: Overlap next-layer Engram.wkv (non-persistent cuBLASLt)
+                # with this layer's solo C1 (108 CTAs, 80 idle SMs) inside FULL CG.
+                if (
+                    idx + 1 < layer_ids.stop
+                    and envs.VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP
+                    and not dbo_enabled()
+                    and not in_piecewise_cudagraph()
+                ):
+                    next_layer = self.layers[idx + 1]
+                    next_engram = getattr(next_layer, "engram", None)
+                    if (
+                        isinstance(next_layer, DeepseekV4DecoderLayer)
+                        and next_engram is not None
+                        and hasattr(next_engram, "try_precompute_wkv_cublas")
+                        and not next_layer.fuse_mhc_all_reduce
+                        and not next_layer.use_sequence_parallel
+                        and not next_layer.token_parallel_step
+                        and not next_layer.token_parallel
+                    ):
+                        next_hash_ids = engram_hashes[
+                            :, next_engram.layer_hash_index
+                        ]
+
+                        def _precompute_next_engram_wkv(
+                            _eng: typing.Any = next_engram,
+                            _hids: torch.Tensor = next_hash_ids,
+                            _box: list[
+                                tuple[torch.Tensor, torch.Tensor | None]
+                            ] = next_engram_box,
+                        ) -> None:
+                            res = _eng.try_precompute_wkv_cublas(
+                                _hids, allow_capture=True
+                            )
+                            if res is not None:
+                                _box.append(res)
+
+                        register_pending_post_moe1_overlap(
+                            _precompute_next_engram_wkv
+                        )
+                        armed_c1_overlap = True
+
+            layer_extra_kwargs: dict[str, typing.Any] = (
+                {"precomputed_engram": cur_precomputed_engram}
+                if cur_precomputed_engram is not None
+                else {}
             )
+            try:
+                hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
+                    self.layers[idx](
+                        hidden_states,
+                        positions,
+                        input_ids,
+                        pre_mix,
+                        post_mix,
+                        res_mix,
+                        residual,
+                        engram_hashes,
+                        engram_mask,
+                        capture_previous_aux=idx in self.aux_hidden_state_layers,
+                        mega_gate_metadata=mega_gate_metadata,
+                        **layer_extra_kwargs,
+                    )
+                )
+            finally:
+                if armed_sms_reserve:
+                    pop_pending_engram_moe_sms_reserve()
+                if armed_c1_overlap:
+                    pop_pending_post_moe1_overlap()
+            if next_engram_box:
+                pending_precomputed_engram = next_engram_box.pop()
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
                 if self.use_sequence_parallel or (

@@ -64,7 +64,7 @@ def test_boundary_rows(capability, value):
 
     limit = mhc.ampere_mhc_max_tokens()
     if value == 120:
-        assert limit == mhc.SM12X_MHC_MAX_TOKENS == 512
+        assert limit == mhc.SM12X_MHC_MAX_TOKENS == 1024
         assert mhc.AMPERE_MHC_MAX_TOKENS <= limit
     assert takes(1) and takes(limit)
     assert not takes(limit + 1)
@@ -81,12 +81,12 @@ def test_sm12x_supports_ampere_mhc_overlap(capability, use_ubatching):
     assert mhc.supports_ampere_mhc_overlap(config) is (not use_ubatching)
 
 
-@pytest.mark.parametrize("rows", [64, 128, 256, 384, 512, 513])
+@pytest.mark.parametrize("rows", [64, 128, 256, 384, 512, 768, 1024, 1025])
 def test_sm12x_shifted_post_pre_dispatch_across_threshold(
     capability, monkeypatch, rows
 ):
     """SM12x dispatches `mhc_shifted_post_pre` to CuTe DSL `mhc_post_pre` with
-    the side stream up to `SM12X_MHC_MAX_TOKENS` (512), and falls back to
+    the side stream up to `SM12X_MHC_MAX_TOKENS` (1024), and falls back to
     TileLang above it."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
         mhc as ampere_mhc,
@@ -139,8 +139,9 @@ def test_sm12x_shifted_post_pre_dispatch_across_threshold(
     ("cap", "deep_gemm", "rows", "has_norm", "expected"),
     [
         (120, True, 512, True, "cute"),
-        (120, True, 513, True, "tilelang"),
-        (120, True, 1024, True, "sm12x_prefill"),
+        (120, True, 768, True, "cute"),
+        (120, True, 1024, True, "cute"),
+        (120, True, 1025, True, "sm12x_prefill"),
         (120, True, 1438, True, "sm12x_prefill"),
         (120, False, 1438, True, "tilelang"),
         (120, True, 1438, False, "tilelang"),

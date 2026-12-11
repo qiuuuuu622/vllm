@@ -954,12 +954,12 @@ def test_inv_rope_token_major_sparse_tail_zero_and_dspark_expand(monkeypatch):
 
 
 def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
-    """D10A + mHC-512: verify MAX_ROWS=512, side-stream m_tiles capping,
+    """D10A + mHC-1024: verify MAX_ROWS=1024, side-stream m_tiles capping,
     deferred Attn->FFN coefficients callback with wait_event, and mhc_pre
     post-first launch ordering."""
     mhc_mod = _load_ampere_mhc(monkeypatch)
-    assert mhc_mod.MAX_ROWS == 512
-    assert mhc_mod.MAX_ROW_GROUPS == 32
+    assert mhc_mod.MAX_ROWS == 1024
+    assert mhc_mod.MAX_ROW_GROUPS == 64
 
     mhc_mod._sm_count.cache_clear()
     monkeypatch.setattr(mhc_mod, "is_ampere", lambda: False)
@@ -990,7 +990,7 @@ def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
-    monkeypatch.setattr(mhc_mod, "_counters", lambda dev: torch.zeros(32))
+    monkeypatch.setattr(mhc_mod, "_counters", lambda dev: torch.zeros(64))
     monkeypatch.setattr(mhc_mod, "current_cu_stream", lambda: 0)
     monkeypatch.setattr(
         mhc_mod,
@@ -1005,15 +1005,15 @@ def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
     side = _FakeSideStream()
 
     try:
-        # Side-stream cap default=2 bounds m_tiles at M=384 and M=512 (<= MAX_ROWS).
+        # Side-stream cap default=2 bounds m_tiles at M=384, 512, 768, 1024 (<= MAX_ROWS).
         monkeypatch.setenv("VLLM_DSV41_MHC_SIDE_MAX_M_TILES", "2")
-        for rows in (384, 512):
+        for rows in (384, 512, 768, 1024):
             res = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
             mhc_mod.mhc_coefficients(
                 None, res, None, None, fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
                 stream=side,  # type: ignore[arg-type]
             )
-        assert launched_m_tiles == [2, 2]
+        assert launched_m_tiles == [2, 2, 2, 2]
 
         # Setting VLLM_DSV41_MHC_SIDE_MAX_M_TILES=0 disables the side-stream cap.
         launched_m_tiles.clear()

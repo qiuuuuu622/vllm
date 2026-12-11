@@ -1252,9 +1252,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             or torch.compiler.is_compiling()
             or dtype != torch.bfloat16
             or ready_rows < 16
-            or (ready_rows % 16) != 0
+            or ((ready_rows % 16) != 0 and not envs.VLLM_OPT14C_M_ALIGN)
             or tail_rows < 16
-            or (tail_rows % 16) != 0
+            or ((tail_rows % 16) != 0 and not envs.VLLM_OPT14C_M_ALIGN)
             or type(self.wq_b) is not ColumnParallelLinear
             or getattr(self.wq_b, "requires_unquantized_input", False)
             or getattr(self.wq_b, "bias", None) is not None
@@ -1665,14 +1665,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         qr_c = qr if qr.is_contiguous() else qr.contiguous()
         m = int(qr_c.shape[0])
-        head = (m // 16) * 16
         q_out = torch.empty((m, n), dtype=qr_c.dtype, device=qr_c.device)
-        if not apply_cublas_mxfp8_packed_linear_out(
-            self.wq_b, qr_c[:head], q_out[:head]
-        ):
-            return None
-        if head < m:
-            q_out[head:].copy_(self.wq_b(qr_c[head:]))
+        if apply_cublas_mxfp8_packed_linear_out(self.wq_b, qr_c, q_out):
+            pass
+        else:
+            head = (m // 16) * 16
+            if head < 16 or not apply_cublas_mxfp8_packed_linear_out(
+                self.wq_b, qr_c[:head], q_out[:head]
+            ):
+                return None
+            if head < m:
+                q_out[head:].copy_(self.wq_b(qr_c[head:]))
         logger.info_once(
             "Opt13C: non-persistent cuBLASLt wq_b active (mode=%s, N=%d)",
             mode,

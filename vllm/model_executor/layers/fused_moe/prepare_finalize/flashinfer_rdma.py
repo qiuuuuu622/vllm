@@ -84,6 +84,38 @@ class PendingChunkCombine:
 
 _PENDING_CHUNK_COMBINE = threading.local()
 _PENDING_MHC_COEFFICIENTS = threading.local()
+_PENDING_ENGRAM_MOE_SMS_RESERVE = threading.local()
+_PENDING_POST_MOE1_OVERLAP = threading.local()
+
+
+def register_pending_engram_moe_sms_reserve(ctas: int) -> None:
+    """Reserve `ctas` compute SMs from the next expert-pipeline MoE launch
+    while an async Engram host prefetch shares the compute Green Context."""
+    _PENDING_ENGRAM_MOE_SMS_RESERVE.ctas = max(0, int(ctas))
+
+
+def pop_pending_engram_moe_sms_reserve() -> int:
+    """Pop and return any pending compute-SM reservation for Engram prefetch."""
+    ctas = int(getattr(_PENDING_ENGRAM_MOE_SMS_RESERVE, "ctas", 0))
+    if ctas:
+        _PENDING_ENGRAM_MOE_SMS_RESERVE.ctas = 0
+    return ctas
+
+
+def register_pending_post_moe1_overlap(cb: Callable[[], None]) -> None:
+    """Register a compute-stream callback to run concurrently with solo `C1`
+    in the next `run_expert_pipeline` call (e.g., next-layer `Engram.wkv`)."""
+    _PENDING_POST_MOE1_OVERLAP.pending = cb
+
+
+def pop_pending_post_moe1_overlap() -> Callable[[], None] | None:
+    """Pop and return any pending post-MoE1 `C1`-overlap callback."""
+    cb: Callable[[], None] | None = getattr(
+        _PENDING_POST_MOE1_OVERLAP, "pending", None
+    )
+    if cb is not None:
+        _PENDING_POST_MOE1_OVERLAP.pending = None
+    return cb
 
 
 def register_pending_mhc_coefficients(
@@ -1799,6 +1831,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         # 3. Wave 0 MoE compute on moe_stream (compute GreenCtx when active,
         #    otherwise compute_stream), overlapping with D1 on comm_stream_1.
+        engram_sms_reserve = pop_pending_engram_moe_sms_reserve()
         slice_supports_num_sms = (
             use_cuda_streams and self._supports_expert_slice_num_sms(fused_experts)
         )
@@ -1813,14 +1846,20 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if override is not None and override > 0
                     else self._pipeline_moe_green_sms
                 )
+                if engram_sms_reserve > 0:
+                    moe_sms = max(
+                        max(1, self._pipeline_moe_green_sms // 2),
+                        moe_sms - engram_sms_reserve,
+                    )
                 moe0_kwargs["num_sms"] = moe_sms
                 moe1_kwargs["num_sms"] = moe_sms
             else:
+                eff_overlap_sms = overlap_sms + engram_sms_reserve
                 moe0_sms = self._resolve_expert_pipeline_moe_sms(
-                    overlap_sms, a1.device
+                    eff_overlap_sms, a1.device
                 )
                 moe1_sms = self._resolve_expert_pipeline_moe_sms(
-                    overlap_sms, a1.device
+                    eff_overlap_sms, a1.device
                 )
                 if moe0_sms is not None:
                     moe0_kwargs["num_sms"] = moe0_sms
@@ -2109,8 +2148,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._ev_c1_done.record(c1_stream)
             if prefetching_w0 and l2_prefetcher is not None:
                 l2_prefetcher.join()
+            pending_c1_overlap = pop_pending_post_moe1_overlap()
+            if pending_c1_overlap is not None:
+                compute_stream.wait_event(self._ev_moe1_done)
+                if need_c0_sync:
+                    assert self._ev_c0_done is not None
+                    compute_stream.wait_event(self._ev_c0_done)
+                pending_c1_overlap()
             compute_stream.wait_event(self._ev_c1_done)
         else:
+            pop_pending_post_moe1_overlap()
             if prefetching_w0 and l2_prefetcher is not None:
                 l2_prefetcher.join()
             _combine_wave(

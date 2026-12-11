@@ -582,6 +582,18 @@ def get_comm_compute_green_ctx(
     return _COMM_COMPUTE_GREEN_CTXS.get(device_index)
 
 
+def get_cached_compute_aux_stream(
+    device: torch.device | int | None = None,
+) -> torch.cuda.Stream | None:
+    """Return an already-created compute Green Context aux stream without
+    invoking CUDA driver creation APIs (safe inside CUDA Graph capture)."""
+    ctx = get_comm_compute_green_ctx(device)
+    if ctx is None:
+        return None
+    cached = _COMPUTE_AUX_STREAMS.get(ctx.device_index)
+    return cached[0] if cached is not None else None
+
+
 def get_or_create_compute_aux_stream(
     device: torch.device | int | None = None,
 ) -> torch.cuda.Stream | None:

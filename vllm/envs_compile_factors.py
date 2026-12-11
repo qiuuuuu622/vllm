@@ -64,6 +64,14 @@ COMPILE_FACTORS: dict[str, str] = {
     "path, and the EPLB placement it implies.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": "Hardware Green Context "
     "SM split of the RDMA expert pipeline.",
+    "VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM": "Routes Engram host prefetch "
+    "onto the pre-created compute Green Context aux stream during CUDA Graph "
+    "capture.",
+    "VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP": "Overlaps next-layer Engram.wkv "
+    "(non-persistent cuBLASLt) with L00/L13 expert-pipeline C1 inside CUDA "
+    "Graphs.",
+    "VLLM_OPT14C_M_ALIGN": "Allows cuBLASLt MXFP8 GEMMs on unaligned "
+    "M % 16 != 0 via zero-copy padding and 128-row tile splitting.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
     "monolithic C1 combine in the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED": "Accumulates "
