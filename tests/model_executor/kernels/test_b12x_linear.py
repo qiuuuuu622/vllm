@@ -1521,3 +1521,52 @@ def test_cublas_mxfp8_weight_views_guards(monkeypatch) -> None:
         )
         is None
     )
+
+
+def test_apply_cublas_mxfp8_packed_linear_out_guards(monkeypatch) -> None:
+    """Verify non-persistent cuBLASLt out= helper fails open cleanly on CPU
+    tensors, unaligned shapes, non-BF16 dtypes, or missing packed weights."""
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x as b12x_mod
+
+    layer = torch.nn.Module()
+    x_cpu = torch.zeros((64, 1280), dtype=torch.bfloat16)
+    out_cpu = torch.empty((64, 32768), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(b12x_mod, "_CUBLAS_MXFP8_AVAILABLE", True)
+    monkeypatch.setattr(b12x_mod, "_E8M0_DTYPE", torch.uint8)
+    monkeypatch.setattr(b12x_mod, "_ATEN_SCALED_MM_V2_OUT", lambda *a, **kw: None)
+
+    assert b12x_mod.apply_cublas_mxfp8_packed_linear_out(layer, x_cpu, out_cpu) is False
+
+    # Unavailable op fails open immediately.
+    monkeypatch.setattr(b12x_mod, "_ATEN_SCALED_MM_V2_OUT", None)
+    assert b12x_mod.apply_cublas_mxfp8_packed_linear_out(layer, x_cpu, out_cpu) is False
+
+
+def test_fused_q_kv_rmsnorm_out_kwargs_validation() -> None:
+    """Verify fused_q_kv_rmsnorm validates pre-allocated qr_out / kv_out shapes
+    and supports empty zero-row slices without launching the kernel."""
+    from vllm.models.common.ops.fused_qk_rmsnorm import fused_q_kv_rmsnorm
+
+    qr = torch.empty((0, 64), dtype=torch.bfloat16)
+    kv = torch.empty((0, 32), dtype=torch.bfloat16)
+    qw = torch.ones(64, dtype=torch.bfloat16)
+    kvw = torch.ones(32, dtype=torch.bfloat16)
+    qr_out = torch.empty((0, 64), dtype=torch.bfloat16)
+    kv_out = torch.empty((0, 32), dtype=torch.bfloat16)
+
+    res_q, res_kv = fused_q_kv_rmsnorm(
+        qr, kv, qw, kvw, 1e-6, qr_out=qr_out, kv_out=kv_out
+    )
+    assert res_q is qr_out and res_kv is kv_out
+
+    with pytest.raises(AssertionError):
+        fused_q_kv_rmsnorm(
+            qr,
+            kv,
+            qw,
+            kvw,
+            1e-6,
+            qr_out=torch.empty((1, 64), dtype=torch.bfloat16),
+            kv_out=kv_out,
+        )

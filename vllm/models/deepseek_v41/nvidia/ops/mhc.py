@@ -428,15 +428,15 @@ def _sm12x_prefill_shifted_post_pre(
         except Exception:
             wait_pending_chunk_combine(pending)
             raise
-        tail_done = False
+        _tail_state: list[Any] = [pending, _run_range]
 
         def _finish_tail() -> None:
-            nonlocal tail_done
-            if tail_done:
+            if not _tail_state:
                 return
-            tail_done = True
-            wait_pending_chunk_combine(pending)
-            _run_range(ready_rows, num_tokens)
+            pend, run_fn = _tail_state
+            _tail_state.clear()
+            wait_pending_chunk_combine(pend)
+            run_fn(ready_rows, num_tokens)
 
         defer_tail_out.append((ready_rows, _finish_tail))
         return residual_out, post_out, comb_out, layer_out, pre_out, aux_out

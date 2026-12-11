@@ -414,6 +414,151 @@ def _try_cublas_mxfp8_prequantized(
     )
 
 
+_ATEN_SCALED_MM_V2 = getattr(torch.ops.aten, "_scaled_mm_v2", None)
+_ATEN_SCALED_MM_V2_OUT = (
+    getattr(_ATEN_SCALED_MM_V2, "out", None)
+    if _ATEN_SCALED_MM_V2 is not None
+    else None
+)
+
+
+def apply_cublas_mxfp8_packed_linear_out(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> bool:
+    """Write BF16 MXFP8 linear `x @ W^T` directly into pre-allocated `out`
+    using non-persistent cuBLASLt `aten._scaled_mm_v2.out`.
+
+    Unlike 188-CTA persistent `b12x.mm`, cuBLASLt tile grids co-execute cleanly
+    on the 156 free SMs while a 32-SM GreenCtx RDMA combine runs concurrently.
+    Allows wide `N` (e.g. `wq_b` `N=32768`). Returns False if any guard fails.
+    """
+    if (
+        not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or _ATEN_SCALED_MM_V2_OUT is None
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return False
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or (x.data_ptr() % 16) != 0
+        or not out.is_cuda
+        or out.ndim != 2
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or (out.data_ptr() % 16) != 0
+    ):
+        return False
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(out.shape[1])
+    if (
+        int(out.shape[0]) != m
+        or m < 16
+        or (m % 16) != 0
+        or (k % 128) != 0
+        or n < _CUBLAS_MXFP8_MIN_N
+        or (n % 16) != 0
+    ):
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+
+    packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
+    if packed_weight is None:
+        return False
+    if (
+        getattr(packed_weight, "out_features", None) != n
+        or getattr(packed_weight, "in_features", None) != k
+        or getattr(packed_weight, "padded_in_features", None) != k
+    ):
+        return False
+
+    pw_id = id(packed_weight)
+    cached = getattr(layer, "_cublas_mxfp8_weight_cache", None)
+    if cached is not None and cached[0] == pw_id:
+        w_val, w_sf = cached[1], cached[2]
+    else:
+        weight_obj = getattr(packed_weight, "weight", None)
+        if weight_obj is None:
+            return False
+        w_val = getattr(weight_obj, "values", None)
+        scale_mma = getattr(weight_obj, "scale_mma", None)
+        if not isinstance(w_val, torch.Tensor) or not isinstance(
+            scale_mma, torch.Tensor
+        ):
+            return False
+        if (
+            not w_val.is_cuda
+            or w_val.ndim != 2
+            or w_val.shape != (n, k)
+            or w_val.dtype != MXFP8_VALUE_DTYPE
+            or not w_val.is_contiguous()
+            or (w_val.data_ptr() % 16) != 0
+        ):
+            return False
+        expected_smma_shape = (32, 4, (n + 127) // 128, 4, k // 128, 1)
+        if (
+            not scale_mma.is_cuda
+            or scale_mma.ndim != 6
+            or scale_mma.shape != expected_smma_shape
+        ):
+            return False
+        perm = scale_mma.permute(5, 2, 4, 0, 1, 3)
+        if not perm.is_contiguous():
+            return False
+        w_sf = perm.view(-1).view(_E8M0_DTYPE)
+        setattr(layer, "_cublas_mxfp8_weight_cache", (pw_id, w_val, w_sf))
+
+    empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+    if empty_rows_fn is None or quant_rows_fn is None:
+        return False
+
+    rows = empty_rows_fn(m, k, device=x.device)
+    quant_rows_fn(x, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
+    a_val = rows.values
+    if a_val.ndim == 3 and a_val.shape[2] == 1:
+        a_val = a_val.squeeze(-1)
+    if (
+        a_val.ndim != 2
+        or a_val.shape != (m, k)
+        or not a_val.is_contiguous()
+        or (a_val.data_ptr() % 16) != 0
+    ):
+        return False
+    expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
+    if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
+        return False
+    a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
+    if not a_perm.is_contiguous():
+        return False
+    a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
+
+    _ATEN_SCALED_MM_V2_OUT(
+        a_val,
+        w_val.t(),
+        [a_sf],
+        [_SCALING_TYPE.BlockWise1x32.value],
+        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+        [w_sf],
+        [_SCALING_TYPE.BlockWise1x32.value],
+        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+        None,
+        torch.bfloat16,
+        [],
+        False,
+        out=out,
+    )
+    return True
+
+
 def _apply_b12x_mxfp8_packed_linear(
     layer: torch.nn.Module,
     x: torch.Tensor,

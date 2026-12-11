@@ -1170,6 +1170,9 @@ class EplbState:
                 "(profile)" if is_profile else "",
             )
 
+        if is_profile and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         # Map the physical expert load to global logical experts
         global_expert_load_windows = []
         for eplb_model_state in self.model_states.values():
