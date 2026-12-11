@@ -1016,6 +1016,154 @@ def test_footer_triton_launch_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("num_heads_q", "expected_heads_per_cta", "expected_grid_y"),
+    [
+        (64, 8, 9),
+        (10, 8, 3),
+        (4, 4, 2),
+    ],
+)
+def test_fused_qrope64_inplace_footer_dispatch(
+    num_heads_q: int,
+    expected_heads_per_cta: int,
+    expected_grid_y: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unpadded `q_head_padded == num_heads_q` routes to the in-place 64-dim
+    Q RoPE kernel without allocating `q_out`, while padded calls keep the
+    out-of-place zero-padding kernel."""
+    launches: list[tuple[str, Any, tuple[Any, ...], dict[str, Any]]] = []
+
+    class _FakeKernel:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def __getitem__(self, grid: Any) -> Any:
+            def _run(*args: Any, **kwargs: Any) -> None:
+                launches.append((self.name, grid, args, kwargs))
+
+            return _run
+
+    monkeypatch.setattr(fcqc_mod.current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(
+        fcqc_mod,
+        "_fused_qrope64_inplace_kv_mxfp8_footer_insert_kernel",
+        _FakeKernel("inplace64"),
+    )
+    monkeypatch.setattr(
+        fcqc_mod,
+        "_fused_qrope_kv_mxfp8_footer_insert_kernel",
+        _FakeKernel("out_of_place"),
+    )
+
+    num_tokens = 4
+    q = torch.zeros((num_tokens, num_heads_q, 512), dtype=torch.bfloat16)
+    kv = torch.zeros((num_tokens, 512), dtype=torch.bfloat16)
+    positions = torch.arange(num_tokens, dtype=torch.int64)
+    slots = torch.arange(2, dtype=torch.int64)
+    cos_sin = torch.zeros((16, 64), dtype=torch.float32)
+    swa_cache = torch.zeros((2, 32, 528), dtype=torch.uint8)
+
+    q_out = fcqc_mod.fused_qrope_kv_mxfp8_footer_insert(
+        q, kv, swa_cache, slots, positions, cos_sin, num_heads_q
+    )
+    assert q_out is q
+    assert len(launches) == 1
+    name, grid, args, kwargs = launches[0]
+    assert name == "inplace64"
+    assert grid == (num_tokens, expected_grid_y)
+    assert args[0] is q
+    assert args[6] == num_tokens
+    assert args[7] == 2
+    assert args[8] == cos_sin.stride(0)
+    assert args[9] == swa_cache.stride(0)
+    assert kwargs["NUM_HEADS_Q"] == num_heads_q
+    assert kwargs["HEADS_PER_CTA"] == expected_heads_per_cta
+    assert kwargs["CACHE_BLOCK"] == 32
+
+    # Zero-token unpadded call returns `q` directly without launching a kernel.
+    launches.clear()
+    q_empty = torch.zeros((0, num_heads_q, 512), dtype=torch.bfloat16)
+    q_empty_out = fcqc_mod.fused_qrope_kv_mxfp8_footer_insert(
+        q_empty,
+        kv[:0],
+        swa_cache,
+        slots[:0],
+        positions[:0],
+        cos_sin,
+        num_heads_q,
+    )
+    assert q_empty_out is q_empty
+    assert launches == []
+
+    # Padded call still allocates and uses the out-of-place zero-pad kernel.
+    q_pad_out = fcqc_mod.fused_qrope_kv_mxfp8_footer_insert(
+        q, kv, swa_cache, slots, positions, cos_sin, num_heads_q + 4
+    )
+    assert q_pad_out is not q
+    assert q_pad_out.shape == (num_tokens, num_heads_q + 4, 512)
+    assert len(launches) == 1
+    assert launches[0][0] == "out_of_place"
+    assert launches[0][1] == (num_tokens, num_heads_q + 5)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_fused_qrope64_inplace_tail_rope_bit_exact() -> None:
+    """In-place 64-dim tail rotation matches full 512-dim identity+RoPE
+    bit-exactly while leaving the 448 NoPE dims untouched."""
+    torch.manual_seed(0)
+    num_tokens, num_heads_q = 5, 10
+    q_orig = torch.randn((num_tokens, num_heads_q, 512), dtype=torch.bfloat16)
+    angles = torch.randn((16, 32), dtype=torch.float32)
+    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    positions = torch.tensor([0, 3, 7, 11, 15], dtype=torch.int64)
+
+    # Full 512-dim out-of-place kernel formula.
+    q_f32 = q_orig.float()
+    even_full, odd_full = q_f32.reshape(num_tokens, num_heads_q, 256, 2).unbind(-1)
+    pair = torch.arange(256) - 224
+    c_full = torch.where(
+        pair >= 0,
+        cos_sin[positions][:, pair.clamp(min=0)][:, None, :],
+        torch.ones(1, dtype=torch.float32),
+    )
+    s_full = torch.where(
+        pair >= 0,
+        cos_sin[positions][:, 32 + pair.clamp(min=0)][:, None, :],
+        torch.zeros(1, dtype=torch.float32),
+    )
+    rot_even_full = torch.where(
+        pair >= 0, even_full * c_full - odd_full * s_full, even_full
+    )
+    rot_odd_full = torch.where(
+        pair >= 0, odd_full * c_full + even_full * s_full, odd_full
+    )
+    expected = (
+        torch.stack((rot_even_full, rot_odd_full), dim=-1)
+        .reshape(num_tokens, num_heads_q, 512)
+        .to(torch.bfloat16)
+    )
+
+    # In-place 64-dim tail kernel formula.
+    q_inplace = q_orig.clone()
+    tail_f32 = q_inplace[:, :, 448:].float()
+    even_t, odd_t = tail_f32.reshape(num_tokens, num_heads_q, 32, 2).unbind(-1)
+    c_t = cos_sin[positions, :32][:, None, :]
+    s_t = cos_sin[positions, 32:64][:, None, :]
+    q_inplace[:, :, 448:] = (
+        torch.stack((even_t * c_t - odd_t * s_t, odd_t * c_t + even_t * s_t), dim=-1)
+        .reshape(num_tokens, num_heads_q, 64)
+        .to(torch.bfloat16)
+    )
+
+    assert torch.equal(q_inplace[:, :, :448], q_orig[:, :, :448])
+    assert torch.equal(q_inplace, expected)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
 def test_nixl_compatibility_hash_distinguishes_cake_footer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
