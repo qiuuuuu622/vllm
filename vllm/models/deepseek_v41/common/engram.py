@@ -1784,6 +1784,569 @@ class ParallelEngramEmbedding(nn.Module):
         return out[:, : self.n_hash_cols]
 
 
+def _opt13b_hybrid_wkv_enabled() -> bool:
+    return os.environ.get("VLLM_OPT13B_HYBRID_WKV", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _opt13b_wkv_head_rows() -> int:
+    raw = os.environ.get("VLLM_OPT13B_WKV_HEAD_ROWS", "3328")
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 3328
+    # Keep MXFP8 128-row scale-tile alignment and cuBLASLt 16-row alignment.
+    return max(128, (val // 128) * 128)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _fused_mhc_post_engram_collapse_norm_kernel(
+    x_ptr,
+    res_in_ptr,
+    post_mix_ptr,
+    comb_mix_ptr,
+    pre_mix_ptr,
+    kv_ptr,
+    q_w_ptr,
+    k_w_ptr,
+    norm_w_ptr,
+    token_mask_ptr,
+    res_out_ptr,
+    layer_out_ptr,
+    aux_out_ptr,
+    num_tokens,
+    x_stride_t,
+    res_in_stride_t,
+    res_in_stride_h,
+    post_stride_t,
+    comb_stride_t,
+    comb_stride_k,
+    pre_stride_t,
+    kv_stride_t,
+    q_stride_h,
+    k_stride_h,
+    mask_stride,
+    res_out_stride_t,
+    res_out_stride_h,
+    layer_out_stride_t,
+    aux_out_stride_t,
+    engram_eps,
+    clamp_value,
+    norm_eps,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    WRITE_AUX: tl.constexpr,
+):
+    """Opt13A: fuse mHC post-mix (`hc_mult=4`) + Engram gated value injection +
+    mHC pre-collapse + RMSNorm in 1 CTA per token with L2-friendly eviction
+    hints so `res_out` stays L2-resident for subsequent `tf32_hc_prenorm_gemm`.
+    """
+    tok = tl.program_id(0).to(tl.int64)
+    if tok >= num_tokens:
+        return
+
+    post_base = post_mix_ptr + tok * post_stride_t
+    pm0 = tl.load(post_base + 0).to(tl.float32)
+    pm1 = tl.load(post_base + 1).to(tl.float32)
+    pm2 = tl.load(post_base + 2).to(tl.float32)
+    pm3 = tl.load(post_base + 3).to(tl.float32)
+
+    comb_base = comb_mix_ptr + tok * comb_stride_t
+    c00 = tl.load(comb_base + 0 * comb_stride_k + 0).to(tl.float32)
+    c01 = tl.load(comb_base + 0 * comb_stride_k + 1).to(tl.float32)
+    c02 = tl.load(comb_base + 0 * comb_stride_k + 2).to(tl.float32)
+    c03 = tl.load(comb_base + 0 * comb_stride_k + 3).to(tl.float32)
+    c10 = tl.load(comb_base + 1 * comb_stride_k + 0).to(tl.float32)
+    c11 = tl.load(comb_base + 1 * comb_stride_k + 1).to(tl.float32)
+    c12 = tl.load(comb_base + 1 * comb_stride_k + 2).to(tl.float32)
+    c13 = tl.load(comb_base + 1 * comb_stride_k + 3).to(tl.float32)
+    c20 = tl.load(comb_base + 2 * comb_stride_k + 0).to(tl.float32)
+    c21 = tl.load(comb_base + 2 * comb_stride_k + 1).to(tl.float32)
+    c22 = tl.load(comb_base + 2 * comb_stride_k + 2).to(tl.float32)
+    c23 = tl.load(comb_base + 2 * comb_stride_k + 3).to(tl.float32)
+    c30 = tl.load(comb_base + 3 * comb_stride_k + 0).to(tl.float32)
+    c31 = tl.load(comb_base + 3 * comb_stride_k + 1).to(tl.float32)
+    c32 = tl.load(comb_base + 3 * comb_stride_k + 2).to(tl.float32)
+    c33 = tl.load(comb_base + 3 * comb_stride_k + 3).to(tl.float32)
+
+    pre_base = pre_mix_ptr + tok * pre_stride_t
+    pre0 = tl.load(pre_base + 0).to(tl.float32)
+    pre1 = tl.load(pre_base + 1).to(tl.float32)
+    pre2 = tl.load(pre_base + 2).to(tl.float32)
+    pre3 = tl.load(pre_base + 3).to(tl.float32)
+
+    x_base = x_ptr + tok * x_stride_t
+    r_in_base = res_in_ptr + tok * res_in_stride_t
+    kv_base = kv_ptr + tok * kv_stride_t
+    r_out_base = res_out_ptr + tok * res_out_stride_t
+    layer_base = layer_out_ptr + tok * layer_out_stride_t
+    aux_base = aux_out_ptr + tok * aux_out_stride_t
+
+    p_sq_0 = tl.full((), 0.0, dtype=tl.float32)
+    p_sq_1 = tl.full((), 0.0, dtype=tl.float32)
+    p_sq_2 = tl.full((), 0.0, dtype=tl.float32)
+    p_sq_3 = tl.full((), 0.0, dtype=tl.float32)
+    k_sq_0 = tl.full((), 0.0, dtype=tl.float32)
+    k_sq_1 = tl.full((), 0.0, dtype=tl.float32)
+    k_sq_2 = tl.full((), 0.0, dtype=tl.float32)
+    k_sq_3 = tl.full((), 0.0, dtype=tl.float32)
+    dot_0 = tl.full((), 0.0, dtype=tl.float32)
+    dot_1 = tl.full((), 0.0, dtype=tl.float32)
+    dot_2 = tl.full((), 0.0, dtype=tl.float32)
+    dot_3 = tl.full((), 0.0, dtype=tl.float32)
+
+    # Pass 1: compute BF16-rounded post-mix streams `p0..p3`, optional pre-Engram
+    # aux mean, and Engram gate dot/RMS statistics. Keep `x` & `res_in` warm in
+    # L1/L2 for Pass 2 while streaming `kv` keys with `evict_first`.
+    for d_start in tl.range(0, DIM, BLOCK_D):
+        offs = d_start + tl.arange(0, BLOCK_D)
+        if EVEN_D:
+            xv = tl.load(x_base + offs).to(tl.float32)
+            r0 = tl.load(r_in_base + 0 * res_in_stride_h + offs).to(tl.float32)
+            r1 = tl.load(r_in_base + 1 * res_in_stride_h + offs).to(tl.float32)
+            r2 = tl.load(r_in_base + 2 * res_in_stride_h + offs).to(tl.float32)
+            r3 = tl.load(r_in_base + 3 * res_in_stride_h + offs).to(tl.float32)
+        else:
+            valid = offs < DIM
+            xv = tl.load(x_base + offs, mask=valid, other=0.0).to(tl.float32)
+            r0 = tl.load(
+                r_in_base + 0 * res_in_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            r1 = tl.load(
+                r_in_base + 1 * res_in_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            r2 = tl.load(
+                r_in_base + 2 * res_in_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            r3 = tl.load(
+                r_in_base + 3 * res_in_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+
+        p0 = (
+            (pm0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        p1 = (
+            (pm1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        p2 = (
+            (pm2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        p3 = (
+            (pm3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+
+        if WRITE_AUX:
+            aux_v = ((p0 + p1 + p2 + p3) * 0.25).to(tl.bfloat16)
+            if EVEN_D:
+                tl.store(aux_base + offs, aux_v, eviction_policy="evict_first")
+            else:
+                tl.store(
+                    aux_base + offs,
+                    aux_v,
+                    mask=offs < DIM,
+                    eviction_policy="evict_first",
+                )
+
+        p_sq_0 += tl.sum(p0 * p0, axis=0)
+        p_sq_1 += tl.sum(p1 * p1, axis=0)
+        p_sq_2 += tl.sum(p2 * p2, axis=0)
+        p_sq_3 += tl.sum(p3 * p3, axis=0)
+
+        if EVEN_D:
+            key0 = tl.load(kv_base + 0 * DIM + offs, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            qw0 = tl.load(q_w_ptr + 0 * q_stride_h + offs).to(tl.float32)
+            kw0 = tl.load(k_w_ptr + 0 * k_stride_h + offs).to(tl.float32)
+            k_sq_0 += tl.sum(key0 * key0, axis=0)
+            dot_0 += tl.sum(p0 * qw0 * kw0 * key0, axis=0)
+
+            key1 = tl.load(kv_base + 1 * DIM + offs, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            qw1 = tl.load(q_w_ptr + 1 * q_stride_h + offs).to(tl.float32)
+            kw1 = tl.load(k_w_ptr + 1 * k_stride_h + offs).to(tl.float32)
+            k_sq_1 += tl.sum(key1 * key1, axis=0)
+            dot_1 += tl.sum(p1 * qw1 * kw1 * key1, axis=0)
+
+            key2 = tl.load(kv_base + 2 * DIM + offs, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            qw2 = tl.load(q_w_ptr + 2 * q_stride_h + offs).to(tl.float32)
+            kw2 = tl.load(k_w_ptr + 2 * k_stride_h + offs).to(tl.float32)
+            k_sq_2 += tl.sum(key2 * key2, axis=0)
+            dot_2 += tl.sum(p2 * qw2 * kw2 * key2, axis=0)
+
+            key3 = tl.load(kv_base + 3 * DIM + offs, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            qw3 = tl.load(q_w_ptr + 3 * q_stride_h + offs).to(tl.float32)
+            kw3 = tl.load(k_w_ptr + 3 * k_stride_h + offs).to(tl.float32)
+            k_sq_3 += tl.sum(key3 * key3, axis=0)
+            dot_3 += tl.sum(p3 * qw3 * kw3 * key3, axis=0)
+        else:
+            valid = offs < DIM
+            key0 = tl.load(
+                kv_base + 0 * DIM + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            qw0 = tl.load(q_w_ptr + 0 * q_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            kw0 = tl.load(k_w_ptr + 0 * k_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            k_sq_0 += tl.sum(key0 * key0, axis=0)
+            dot_0 += tl.sum(p0 * qw0 * kw0 * key0, axis=0)
+
+            key1 = tl.load(
+                kv_base + 1 * DIM + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            qw1 = tl.load(q_w_ptr + 1 * q_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            kw1 = tl.load(k_w_ptr + 1 * k_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            k_sq_1 += tl.sum(key1 * key1, axis=0)
+            dot_1 += tl.sum(p1 * qw1 * kw1 * key1, axis=0)
+
+            key2 = tl.load(
+                kv_base + 2 * DIM + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            qw2 = tl.load(q_w_ptr + 2 * q_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            kw2 = tl.load(k_w_ptr + 2 * k_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            k_sq_2 += tl.sum(key2 * key2, axis=0)
+            dot_2 += tl.sum(p2 * qw2 * kw2 * key2, axis=0)
+
+            key3 = tl.load(
+                kv_base + 3 * DIM + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            qw3 = tl.load(q_w_ptr + 3 * q_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            kw3 = tl.load(k_w_ptr + 3 * k_stride_h + offs, mask=valid, other=0.0).to(
+                tl.float32
+            )
+            k_sq_3 += tl.sum(key3 * key3, axis=0)
+            dot_3 += tl.sum(p3 * qw3 * kw3 * key3, axis=0)
+
+    inv_sqrt_dim = tl.rsqrt(DIM * 1.0)
+    d0 = (
+        dot_0
+        * tl.rsqrt(p_sq_0 / DIM + engram_eps)
+        * tl.rsqrt(k_sq_0 / DIM + engram_eps)
+        * inv_sqrt_dim
+    )
+    d1 = (
+        dot_1
+        * tl.rsqrt(p_sq_1 / DIM + engram_eps)
+        * tl.rsqrt(k_sq_1 / DIM + engram_eps)
+        * inv_sqrt_dim
+    )
+    d2 = (
+        dot_2
+        * tl.rsqrt(p_sq_2 / DIM + engram_eps)
+        * tl.rsqrt(k_sq_2 / DIM + engram_eps)
+        * inv_sqrt_dim
+    )
+    d3 = (
+        dot_3
+        * tl.rsqrt(p_sq_3 / DIM + engram_eps)
+        * tl.rsqrt(k_sq_3 / DIM + engram_eps)
+        * inv_sqrt_dim
+    )
+
+    gi0 = tl.sqrt(tl.maximum(tl.abs(d0), clamp_value))
+    gi1 = tl.sqrt(tl.maximum(tl.abs(d1), clamp_value))
+    gi2 = tl.sqrt(tl.maximum(tl.abs(d2), clamp_value))
+    gi3 = tl.sqrt(tl.maximum(tl.abs(d3), clamp_value))
+    g0 = tl.sigmoid(tl.where(d0 < 0.0, -gi0, gi0))
+    g1 = tl.sigmoid(tl.where(d1 < 0.0, -gi1, gi1))
+    g2 = tl.sigmoid(tl.where(d2 < 0.0, -gi2, gi2))
+    g3 = tl.sigmoid(tl.where(d3 < 0.0, -gi3, gi3))
+    if HAS_MASK:
+        active = tl.load(token_mask_ptr + tok * mask_stride)
+        g0 = tl.where(active, g0, 0.0)
+        g1 = tl.where(active, g1, 0.0)
+        g2 = tl.where(active, g2, 0.0)
+        g3 = tl.where(active, g3, 0.0)
+
+    # Pass 2: recompute `p0..p3` from L1/L2-hot `x` & `res_in` (evicting them
+    # after final read), add `gate * value`, store BF16 `res_out` (kept warm in
+    # L2 for Pass 3 and `tf32_hc_prenorm_gemm`), and accumulate collapsed sqsum.
+    c_sq = tl.full((), 0.0, dtype=tl.float32)
+    for d_start in tl.range(0, DIM, BLOCK_D):
+        offs = d_start + tl.arange(0, BLOCK_D)
+        if EVEN_D:
+            xv = tl.load(x_base + offs, eviction_policy="evict_first").to(tl.float32)
+            r0 = tl.load(
+                r_in_base + 0 * res_in_stride_h + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
+            r1 = tl.load(
+                r_in_base + 1 * res_in_stride_h + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
+            r2 = tl.load(
+                r_in_base + 2 * res_in_stride_h + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
+            r3 = tl.load(
+                r_in_base + 3 * res_in_stride_h + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
+            val = tl.load(kv_base + 4 * DIM + offs, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        else:
+            valid = offs < DIM
+            xv = tl.load(
+                x_base + offs, mask=valid, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            r0 = tl.load(
+                r_in_base + 0 * res_in_stride_h + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            r1 = tl.load(
+                r_in_base + 1 * res_in_stride_h + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            r2 = tl.load(
+                r_in_base + 2 * res_in_stride_h + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            r3 = tl.load(
+                r_in_base + 3 * res_in_stride_h + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            val = tl.load(
+                kv_base + 4 * DIM + offs,
+                mask=valid,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+
+        p0 = (
+            (pm0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        p1 = (
+            (pm1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        p2 = (
+            (pm2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        p3 = (
+            (pm3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+
+        o0 = (p0 + g0 * val).to(tl.bfloat16)
+        o1 = (p1 + g1 * val).to(tl.bfloat16)
+        o2 = (p2 + g2 * val).to(tl.bfloat16)
+        o3 = (p3 + g3 * val).to(tl.bfloat16)
+
+        if EVEN_D:
+            tl.store(r_out_base + 0 * res_out_stride_h + offs, o0)
+            tl.store(r_out_base + 1 * res_out_stride_h + offs, o1)
+            tl.store(r_out_base + 2 * res_out_stride_h + offs, o2)
+            tl.store(r_out_base + 3 * res_out_stride_h + offs, o3)
+        else:
+            valid = offs < DIM
+            tl.store(r_out_base + 0 * res_out_stride_h + offs, o0, mask=valid)
+            tl.store(r_out_base + 1 * res_out_stride_h + offs, o1, mask=valid)
+            tl.store(r_out_base + 2 * res_out_stride_h + offs, o2, mask=valid)
+            tl.store(r_out_base + 3 * res_out_stride_h + offs, o3, mask=valid)
+
+        col = (
+            (
+                pre0 * o0.to(tl.float32)
+                + pre1 * o1.to(tl.float32)
+                + pre2 * o2.to(tl.float32)
+                + pre3 * o3.to(tl.float32)
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        if not EVEN_D:
+            col = tl.where(offs < DIM, col, 0.0)
+        c_sq += tl.sum(col * col, axis=0)
+
+    # Order CTA-wide L1 visibility of `res_out` writes before Pass 3 reads them.
+    tl.debug_barrier()
+    inv_rms = tl.rsqrt(c_sq / DIM + norm_eps)
+
+    # Pass 3: read L1/L2-hot `res_out`, apply collapse + RMSNorm, evict output.
+    for d_start in tl.range(0, DIM, BLOCK_D):
+        offs = d_start + tl.arange(0, BLOCK_D)
+        if EVEN_D:
+            o0 = tl.load(r_out_base + 0 * res_out_stride_h + offs).to(tl.float32)
+            o1 = tl.load(r_out_base + 1 * res_out_stride_h + offs).to(tl.float32)
+            o2 = tl.load(r_out_base + 2 * res_out_stride_h + offs).to(tl.float32)
+            o3 = tl.load(r_out_base + 3 * res_out_stride_h + offs).to(tl.float32)
+            nw = tl.load(norm_w_ptr + offs).to(tl.float32)
+            col = (
+                (pre0 * o0 + pre1 * o1 + pre2 * o2 + pre3 * o3)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
+            tl.store(
+                layer_base + offs,
+                (col * inv_rms * nw).to(tl.bfloat16),
+                eviction_policy="evict_first",
+            )
+        else:
+            valid = offs < DIM
+            o0 = tl.load(
+                r_out_base + 0 * res_out_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            o1 = tl.load(
+                r_out_base + 1 * res_out_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            o2 = tl.load(
+                r_out_base + 2 * res_out_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            o3 = tl.load(
+                r_out_base + 3 * res_out_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            nw = tl.load(norm_w_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+            col = (
+                (pre0 * o0 + pre1 * o1 + pre2 * o2 + pre3 * o3)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
+            tl.store(
+                layer_base + offs,
+                (col * inv_rms * nw).to(tl.bfloat16),
+                mask=valid,
+                eviction_policy="evict_first",
+            )
+
+
+def fused_mhc_post_engram_collapse_norm(
+    x: torch.Tensor,
+    residual_in: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    kv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    token_mask: torch.Tensor | None,
+    residual_out: torch.Tensor,
+    layer_out: torch.Tensor,
+    *,
+    engram_eps: float,
+    clamp_value: float,
+    norm_eps: float,
+    aux_out: torch.Tensor | None = None,
+) -> None:
+    """Run `_fused_mhc_post_engram_collapse_norm_kernel` for `hc_mult=4`."""
+    num_tokens, hc_mult, dim = residual_in.shape
+    assert hc_mult == 4
+    assert x.shape == (num_tokens, dim) and x.stride(1) == 1
+    assert residual_in.stride(2) == 1 and residual_out.stride(2) == 1
+    assert post_mix.shape == (num_tokens, 4) and post_mix.stride(1) == 1
+    assert comb_mix.shape == (num_tokens, 4, 4) and comb_mix.stride(2) == 1
+    assert pre_mix.shape == (num_tokens, 4) and pre_mix.stride(1) == 1
+    assert kv.shape == (num_tokens, 5 * dim) and kv.stride(1) == 1
+    assert q_weight.shape == (4, dim) and q_weight.stride(1) == 1
+    assert k_weight.shape == (4, dim) and k_weight.stride(1) == 1
+    assert norm_weight.shape == (dim,) and norm_weight.stride(0) == 1
+    assert residual_out.shape == (num_tokens, 4, dim)
+    assert layer_out.shape == (num_tokens, dim) and layer_out.stride(1) == 1
+    if num_tokens == 0:
+        return
+    write_aux = aux_out is not None
+    if write_aux:
+        assert aux_out is not None
+        assert aux_out.shape == (num_tokens, dim) and aux_out.stride(1) == 1
+    block_d = min(1024, triton.next_power_of_2(dim))
+    mask_tensor = token_mask if token_mask is not None else x
+    aux_tensor = aux_out if write_aux and aux_out is not None else layer_out
+    _fused_mhc_post_engram_collapse_norm_kernel[(num_tokens,)](
+        x,
+        residual_in,
+        post_mix,
+        comb_mix,
+        pre_mix,
+        kv,
+        q_weight,
+        k_weight,
+        norm_weight,
+        mask_tensor,
+        residual_out,
+        layer_out,
+        aux_tensor,
+        num_tokens,
+        x.stride(0),
+        residual_in.stride(0),
+        residual_in.stride(1),
+        post_mix.stride(0),
+        comb_mix.stride(0),
+        comb_mix.stride(1),
+        pre_mix.stride(0),
+        kv.stride(0),
+        q_weight.stride(0),
+        k_weight.stride(0),
+        token_mask.stride(0) if token_mask is not None else 0,
+        residual_out.stride(0),
+        residual_out.stride(1),
+        layer_out.stride(0),
+        aux_tensor.stride(0),
+        engram_eps,
+        clamp_value,
+        norm_eps,
+        DIM=dim,
+        BLOCK_D=block_d,
+        EVEN_D=(dim % block_d) == 0,
+        HAS_MASK=token_mask is not None,
+        WRITE_AUX=write_aux,
+        num_warps=4,
+    )
+
+
 @triton.jit(do_not_specialize=["num_kv_tokens"])
 def _fused_engram_post_wkv_kernel(
     hidden_states,
@@ -2659,17 +3222,49 @@ class Engram(nn.Module):
         if not emb.is_contiguous():
             emb = emb.contiguous()
 
-        head = (num_kv_tokens // 16) * 16
-        kv = torch.empty(
-            (num_kv_tokens, int(self.wkv.output_size_per_partition)),
+        if _opt13b_hybrid_wkv_enabled():
+            head_target = _opt13b_wkv_head_rows()
+            if num_kv_tokens >= head_target + 1024:
+                head = head_target
+            else:
+                head = (num_kv_tokens // 16) * 16
+        else:
+            head = (num_kv_tokens // 16) * 16
+        kv_head = torch.empty(
+            (head, int(self.wkv.output_size_per_partition)),
             dtype=emb.dtype,
             device=emb.device,
         )
-        ok = apply_cublas_mxfp8_packed_linear_out(self.wkv, emb[:head], kv[:head])
+        ok = apply_cublas_mxfp8_packed_linear_out(self.wkv, emb[:head], kv_head)
         if not ok:
             return None
+        if head < num_kv_tokens:
+            logger.info_once(
+                "Engram hybrid wkv overlap active (cuBLASLt head=%d + b12x tail=%d)",
+                head,
+                num_kv_tokens - head,
+            )
+            return (kv_head, emb[head:])
         logger.info_once("Engram wkv cuBLASLt overlap with deferred C(last) active")
-        return (kv, emb[head:] if head < num_kv_tokens else None)
+        return (kv_head, None)
+
+    def can_use_fused_mhc_post_pre(self) -> bool:
+        return (
+            type(self) is Engram
+            and self._batch is None
+            and self.kv_shards == 1
+            and self._gather_columns is None
+            and not self.use_sequence_parallel
+            and self.embed_tokens.tp_size == 1
+            and self.embed_tokens.dp_size == 1
+            and self.hc_mult == 4
+        )
+
+    def compute_wkv_unsharded(self, hash_ids: torch.Tensor) -> torch.Tensor:
+        num_kv_tokens = int(hash_ids.shape[0])
+        if self.wkv_row is not None and num_kv_tokens <= ROW_PARALLEL_WKV_MAX_ROWS:
+            return self.wkv_row(self._ready_rows(num_kv_tokens).flatten(1))
+        return self.wkv(self.embed(hash_ids).flatten(-2))
 
     def finish_from_precomputed_wkv(
         self,
@@ -2678,14 +3273,35 @@ class Engram(nn.Module):
         emb_tail: torch.Tensor | None,
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        num_kv_tokens = int(kv.shape[0])
-        if emb_tail is not None:
-            head = num_kv_tokens - int(emb_tail.shape[0])
-            kv[head:].copy_(self.wkv(emb_tail))
+        head = int(kv.shape[0])
+        tail = int(emb_tail.shape[0]) if emb_tail is not None else 0
+        num_kv_tokens = head + tail
+        assert hidden_states.shape[0] == num_kv_tokens
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
-        return self._post_wkv(
-            hidden_states, kv, token_mask, num_kv_tokens, sharded=False
+        if emb_tail is None:
+            return self._post_wkv(
+                hidden_states, kv, token_mask, num_kv_tokens, sharded=False
+            )
+        output = torch.empty_like(hidden_states)
+        self._post_wkv_into(
+            hidden_states[:head],
+            kv,
+            token_mask[:head] if token_mask is not None else None,
+            head,
+            output[:head],
         )
+        del kv
+        kv_tail = self.wkv(emb_tail)
+        del emb_tail
+        self._post_wkv_into(
+            hidden_states[head:],
+            kv_tail,
+            token_mask[head:] if token_mask is not None else None,
+            tail,
+            output[head:],
+        )
+        del kv_tail
+        return output
 
     def forward(
         self,
@@ -2743,8 +3359,23 @@ class Engram(nn.Module):
         assert hc_mult == self.hc_mult and dim == self.dim
         assert kv.ndim == 2 and kv.shape[1] == (hc_mult + 1) * dim
         output = torch.empty_like(hidden_states)
+        self._post_wkv_into(hidden_states, kv, token_mask, num_kv_tokens, output)
+        return output
+
+    def _post_wkv_into(
+        self,
+        hidden_states: torch.Tensor,
+        kv: torch.Tensor,
+        token_mask: torch.Tensor | None,
+        num_kv_tokens: int,
+        output: torch.Tensor,
+    ) -> None:
+        num_tokens, hc_mult, dim = hidden_states.shape
+        assert hc_mult == self.hc_mult and dim == self.dim
+        assert kv.ndim == 2 and kv.shape[1] == (hc_mult + 1) * dim
+        assert output.shape == hidden_states.shape
         if num_tokens == 0:
-            return output
+            return
 
         block_size = triton.next_power_of_2(dim)
         num_warps = 8 if block_size >= 2048 else 4
@@ -2778,7 +3409,6 @@ class Engram(nn.Module):
             HAS_MASK=token_mask is not None,
             num_warps=num_warps,
         )
-        return output
 
     def _post_wkv_sharded(
         self,

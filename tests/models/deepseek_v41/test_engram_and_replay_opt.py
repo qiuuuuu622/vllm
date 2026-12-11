@@ -518,26 +518,57 @@ def test_engram_try_precompute_wkv_cublas_and_finish_from_precomputed_wkv(
     assert torch.equal(post_calls[-1]["kv"], expected_32)
 
     # 3. Unaligned path (37 rows -> head=32 via cuBLASLt, tail=5 via self.wkv).
+    #    Opt13B splits `_post_wkv_into` across head then tail, freeing kv_head
+    #    before running `self.wkv(emb_tail)`.
     cublas_calls.clear()
+    split_events: list[tuple[str, int]] = []
+    split_kvs: list[torch.Tensor] = []
+    split_masks: list[torch.Tensor | None] = []
+
+    def _fake_post_wkv_into(
+        hidden_states: torch.Tensor,
+        kv: torch.Tensor,
+        token_mask: torch.Tensor | None,
+        num_kv_tokens: int,
+        output: torch.Tensor,
+    ) -> None:
+        split_events.append(("post_wkv_into", num_kv_tokens))
+        split_kvs.append(kv.clone())
+        split_masks.append(token_mask)
+        output.copy_(hidden_states + kv[:, :dim].unsqueeze(1))
+
+    def _fake_wkv_forward_tracked(x: torch.Tensor) -> torch.Tensor:
+        split_events.append(("wkv_tail", int(x.shape[0])))
+        return _fake_wkv_forward(x)
+
+    monkeypatch.setattr(eng, "_post_wkv_into", _fake_post_wkv_into)
+    monkeypatch.setattr(eng.wkv, "forward", _fake_wkv_forward_tracked)
+
     hash_37 = _FakeCudaTensor(torch.zeros((37, 2), dtype=torch.int64))
     pre_37 = eng.try_precompute_wkv_cublas(hash_37)
     assert pre_37 is not None
     kv_37, tail_37 = pre_37
     assert cublas_calls == [(32, out_width)]
+    assert kv_37.shape == (32, out_width)
     assert tail_37 is not None and tail_37.shape == (5, 16)
 
     hidden_37 = torch.zeros((37, hc_mult, dim), dtype=torch.bfloat16)
-    mask_37 = torch.ones((37,), dtype=torch.bool)
-    eng.finish_from_precomputed_wkv(hidden_37, kv_37, tail_37, mask_37)
+    mask_37 = torch.arange(37) % 2 == 0
+    out_37 = eng.finish_from_precomputed_wkv(hidden_37, kv_37, tail_37, mask_37)
     assert wkv_tail_calls == [5]
-    assert post_calls[-1]["num_kv_tokens"] == 37
-    assert post_calls[-1]["sharded"] is False
-    assert post_calls[-1]["token_mask"] is mask_37
+    assert split_events == [
+        ("post_wkv_into", 32),
+        ("wkv_tail", 5),
+        ("post_wkv_into", 5),
+    ]
+    assert split_masks[0] is not None and torch.equal(split_masks[0], mask_37[:32])
+    assert split_masks[1] is not None and torch.equal(split_masks[1], mask_37[32:])
     expected_37 = (
         torch.arange(1, 38, dtype=torch.bfloat16).view(37, 1).expand(37, out_width)
         * 2.0
     )
-    assert torch.equal(post_calls[-1]["kv"], expected_37)
+    assert torch.equal(torch.cat(split_kvs, dim=0), expected_37)
+    assert torch.equal(out_37, expected_37[:, :dim].unsqueeze(1).expand_as(hidden_37))
 
 
 def test_nvidia_model_engram_defer_last_combine_and_overlap_ordering(

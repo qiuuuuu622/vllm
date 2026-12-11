@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
@@ -187,12 +188,14 @@ from .ops.mhc import (
     ampere_mhc_max_tokens,
     ampere_projection_splits,
     boundary_all_reduce,
+    can_use_engram_fused_mhc,
     defers_every_moe_finalize,
     hc_expand,
     init_ampere_all_reduce,
     init_mhc_all_reduce,
     mhc_all_reduce_max_tokens,
     mhc_boundary_weight,
+    mhc_engram_fused_post_pre,
     mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
     mhc_shifted_post_pre,
@@ -217,6 +220,15 @@ if typing.TYPE_CHECKING:
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
+
+
+def _opt13_flag(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 class DeepseekV4MoE(DeepseekV4MoEBase):
@@ -1420,37 +1432,102 @@ class DeepseekV4DecoderLayer(nn.Module):
                 flush_pending_chunk_combine()
             if self.fuse_mhc_all_reduce:
                 x = boundary_all_reduce(x)
-            previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
-            if capture_previous_aux:
-                previous_aux = previous_post.mean(dim=1)
-            if precomputed_engram is not None:
-                kv_pre, emb_tail = precomputed_engram
-                precomputed_engram = None
-                residual = self.engram.finish_from_precomputed_wkv(
-                    previous_post, kv_pre, emb_tail, engram_mask
-                )
-                del kv_pre, emb_tail
-            else:
-                residual = self.engram(
-                    previous_post,
-                    layer_hash_ids,
-                    engram_mask,
-                )
-            del previous_post
-            post_mix, res_mix, x, attn_pre = mhc_pre(
-                residual,
-                self.hc_attn_fn,
-                self.hc_attn_scale,
-                self.hc_attn_base,
-                self.rms_norm_eps,
-                self.hc_eps,
-                self.hc_eps,
-                self.hc_post_alpha,
-                self.hc_sinkhorn_iters,
-                pre_mix=pre_mix,
-                norm_weight=self.attn_norm.weight,
-                norm_eps=self.attn_norm.variance_epsilon,
+            use_opt13a = (
+                _opt13_flag("VLLM_OPT13A_ENGRAM_FUSED_MHC")
+                and mhc_stream is None
+                and not self.fuse_mhc_all_reduce
+                and not self.use_sequence_parallel
+                and not self.token_parallel_step
+                and not self.token_parallel
+                and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing()
+                and hasattr(self.engram, "can_use_fused_mhc_post_pre")
+                and self.engram.can_use_fused_mhc_post_pre()
+                and can_use_engram_fused_mhc(residual, self.attn_norm.weight, pre_mix)
             )
+            if use_opt13a:
+                assert (
+                    pre_mix is not None and post_mix is not None and res_mix is not None
+                )
+                compute_tail_fn: Callable[[], torch.Tensor] | None
+                if precomputed_engram is not None:
+                    kv_head, emb_tail = precomputed_engram
+                    precomputed_engram = None
+                    kv_head_box: list[torch.Tensor] = [kv_head]
+                    del kv_head
+                    tail_box: list[torch.Tensor] = (
+                        [emb_tail] if emb_tail is not None else []
+                    )
+                    del emb_tail
+
+                    def _compute_tail_kv() -> torch.Tensor:
+                        assert self.engram is not None
+                        tail_in = tail_box.pop()
+                        return self.engram.wkv(tail_in)
+
+                    compute_tail_fn = _compute_tail_kv if tail_box else None
+                else:
+                    kv_head_box = [self.engram.compute_wkv_unsharded(layer_hash_ids)]
+                    compute_tail_fn = None
+                residual, post_mix, res_mix, x, attn_pre, aux = (
+                    mhc_engram_fused_post_pre(
+                        x,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        self.rms_norm_eps,
+                        self.hc_eps,
+                        self.hc_eps,
+                        self.hc_post_alpha,
+                        self.hc_sinkhorn_iters,
+                        pre_mix,
+                        self.attn_norm.weight,
+                        self.attn_norm.variance_epsilon,
+                        self.engram,
+                        kv_head_box,
+                        compute_tail_fn,
+                        token_mask=engram_mask,
+                        capture_aux=capture_previous_aux,
+                    )
+                )
+                del kv_head_box
+                if capture_previous_aux:
+                    previous_aux = aux
+            else:
+                previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
+                if capture_previous_aux:
+                    previous_aux = previous_post.mean(dim=1)
+                if precomputed_engram is not None:
+                    kv_pre, emb_tail = precomputed_engram
+                    precomputed_engram = None
+                    residual = self.engram.finish_from_precomputed_wkv(
+                        previous_post, kv_pre, emb_tail, engram_mask
+                    )
+                    del kv_pre, emb_tail
+                else:
+                    residual = self.engram(
+                        previous_post,
+                        layer_hash_ids,
+                        engram_mask,
+                    )
+                del previous_post
+                post_mix, res_mix, x, attn_pre = mhc_pre(
+                    residual,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    pre_mix=pre_mix,
+                    norm_weight=self.attn_norm.weight,
+                    norm_eps=self.attn_norm.variance_epsilon,
+                )
         else:
             # The collapse already reads the post-mapped streams, so the mean
             # aux consumers want comes out of the same kernel.
@@ -1616,6 +1693,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_eps=self.attn_norm.variance_epsilon,
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
+            skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
         )
         self.attn.forward_kv(positions, x, group)
 
@@ -1661,6 +1739,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             stream=mhc_stream,
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
+            skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
         )
         if group is None and self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
@@ -1700,10 +1779,22 @@ def _publish_encoder_boundary_caches(
     use_sequence_parallel: bool,
     mhc_stream: torch.cuda.Stream | None,
     use_pcp: bool = False,
+    row_slice: tuple[int, int] | None = None,
 ) -> None:
     """Publish L20 global KV + boundary cache inside a single eager graph break
     so PIECEWISE prefill graphs read live per-step slot/export metadata."""
-    attn.write_global_cache(positions, x, group=group, full_positions=full_positions)
+    if row_slice is not None:
+        attn.write_global_cache(
+            positions,
+            x,
+            group=group,
+            full_positions=full_positions,
+            row_slice=row_slice,
+        )
+    else:
+        attn.write_global_cache(
+            positions, x, group=group, full_positions=full_positions
+        )
     if mhc_stream is not None:
         torch.cuda.current_stream().wait_stream(mhc_stream)
     if boundary_cache is not None:
@@ -1716,6 +1807,7 @@ def _publish_encoder_boundary_caches(
             full_positions,
             use_sequence_parallel,
             use_pcp=use_pcp,
+            row_slice=row_slice,
         )
 
 
@@ -1729,6 +1821,7 @@ def _write_boundary_cache(
     full_positions: torch.Tensor | None,
     use_sequence_parallel: bool,
     use_pcp: bool = False,
+    row_slice: tuple[int, int] | None = None,
 ) -> None:
     """Persist `(residual_20, pre_mix_19)` into `boundary_cache` on P."""
     if not is_forward_context_available():
@@ -1742,6 +1835,7 @@ def _write_boundary_cache(
     if not isinstance(meta, DeepseekV4BoundaryCacheMetadata):
         return
     if group is not None:
+        assert row_slice is None
         if meta.token_parallel_export is not None:
             export_rows, import_slots = meta.token_parallel_export
             boundary_cache.store_token_parallel(
@@ -1758,11 +1852,13 @@ def _write_boundary_cache(
                 full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
             )
     elif use_pcp:
+        assert row_slice is None
         full_res, full_pm = all_gather_coalesced_rows(
             get_pcp_group(), (residual, pre_mix)
         )
         boundary_cache.store(full_res, full_pm, meta.slot_mapping)
     elif use_sequence_parallel:
+        assert row_slice is None
         full_tokens = positions.shape[0]
         full_res, full_pm = all_gather_coalesced_rows(
             get_tp_group(), (residual, pre_mix)
@@ -1771,7 +1867,12 @@ def _write_boundary_cache(
             full_res[:full_tokens], full_pm[:full_tokens], meta.slot_mapping
         )
     else:
-        boundary_cache.store(residual, pre_mix, meta.slot_mapping)
+        slot_mapping = meta.slot_mapping
+        if row_slice is not None:
+            s0 = min(row_slice[0], slot_mapping.numel())
+            s1 = min(row_slice[1], slot_mapping.numel())
+            slot_mapping = slot_mapping[s0:s1]
+        boundary_cache.store(residual, pre_mix, slot_mapping)
 
 
 _ENCODER_ONLY_BOUNDARY_KEEP_PREFIXES = (
@@ -1921,6 +2022,23 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             or not torch.cuda.is_current_stream_capturing()
         ):
             mhc_stream = None
+        pending_mhc_tail: list[tuple[int, Callable[[], None]]] = []
+        allow_wgc_overlap = (
+            _opt13_flag("VLLM_OPT13D_OVERLAP_WGC")
+            and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE > 0
+            and group is None
+            and not self.use_pcp
+            and not self.use_sequence_parallel
+            and mhc_stream is None
+            and not self.fuse_mhc_all_reduce
+            and not in_piecewise_cudagraph()
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and isinstance(self.attn, DeepseekV4GlobalCacheWriter)
+            and self.attn.compress_ratio == 1
+            and self.attn.compressor.state_cache is None
+            and self.attn.compressor.akr is None
+        )
         residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -1941,22 +2059,69 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             stream=mhc_stream,
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
+            defer_tail_out=pending_mhc_tail if allow_wgc_overlap else None,
+            skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
         )
         if group is None and self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        _publish_encoder_boundary_caches(
-            self.attn,
-            self.boundary_cache,
-            positions,
-            x,
-            residual,
-            pre_mix,
-            group,
-            full_positions,
-            self.use_sequence_parallel,
-            mhc_stream,
-            use_pcp=self.use_pcp,
+        mhc_tail = pending_mhc_tail[0] if pending_mhc_tail else None
+        total_rows = int(positions.shape[0])
+        can_split_publish = (
+            mhc_tail is not None
+            and 0 < mhc_tail[0] < total_rows
+            and is_forward_context_available()
+            and isinstance(get_forward_context().attn_metadata, dict)
         )
+        if can_split_publish:
+            assert mhc_tail is not None
+            ready_rows, finish_tail = mhc_tail
+            try:
+                _publish_encoder_boundary_caches(
+                    self.attn,
+                    self.boundary_cache,
+                    positions[:ready_rows],
+                    x[:ready_rows],
+                    residual[:ready_rows],
+                    pre_mix[:ready_rows],
+                    None,
+                    None,
+                    False,
+                    None,
+                    use_pcp=False,
+                    row_slice=(0, ready_rows),
+                )
+            finally:
+                finish_tail()
+            _publish_encoder_boundary_caches(
+                self.attn,
+                self.boundary_cache,
+                positions[ready_rows:],
+                x[ready_rows:],
+                residual[ready_rows:],
+                pre_mix[ready_rows:],
+                None,
+                None,
+                False,
+                None,
+                use_pcp=False,
+                row_slice=(ready_rows, total_rows),
+            )
+        else:
+            if mhc_tail is not None:
+                mhc_tail[1]()
+            _publish_encoder_boundary_caches(
+                self.attn,
+                self.boundary_cache,
+                positions,
+                x,
+                residual,
+                pre_mix,
+                group,
+                full_positions,
+                self.use_sequence_parallel,
+                mhc_stream,
+                use_pcp=self.use_pcp,
+            )
         if group is not None:
             full_tokens = (
                 full_positions.shape[0]
@@ -2816,6 +2981,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         engram_mask: torch.Tensor | None = None
         deferred_engram_prep: dict[int, list[typing.Any]] | None = None
         gathered_engram_hashes: torch.Tensor | None = None
+        in_flight_engram_lids: set[int] | None = None
         if (
             self.engram_hash is not None
             and input_ids is not None
@@ -2901,6 +3067,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 engram.prepare_embeddings(
                                     gathered_hashes[:, engram.layer_hash_index]
                                 )
+                                if (
+                                    getattr(engram, "_prefetch_stream", None)
+                                    is not None
+                                    and lid < engram_layer_end
+                                ):
+                                    if in_flight_engram_lids is None:
+                                        in_flight_engram_lids = set()
+                                    in_flight_engram_lids.add(lid)
 
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel:
@@ -2961,6 +3135,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_mask,
             deferred_engram_prep=deferred_engram_prep,
             gathered_engram_hashes=gathered_engram_hashes,
+            in_flight_engram_lids=in_flight_engram_lids,
         )
         if self.encoder_only_prefill:
             layer = self.layers[layer_end]
@@ -3111,6 +3286,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         engram_mask: torch.Tensor | None = None,
         deferred_engram_prep: dict[int, list[typing.Any]] | None = None,
         gathered_engram_hashes: torch.Tensor | None = None,
+        in_flight_engram_lids: set[int] | None = None,
     ) -> tuple[
         torch.Tensor | MoEOutput, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     ]:
@@ -3127,6 +3303,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         engram.prepare_embeddings(
                             gathered_engram_hashes[:, engram.layer_hash_index]
                         )
+                        if getattr(engram, "_prefetch_stream", None) is not None:
+                            if in_flight_engram_lids is None:
+                                in_flight_engram_lids = set()
+                            in_flight_engram_lids.add(idx + 1)
+            if in_flight_engram_lids is not None:
+                in_flight_engram_lids.discard(idx)
+            if not torch.compiler.is_compiling():
+                layer_attn = getattr(self.layers[idx], "attn", None)
+                if layer_attn is not None:
+                    layer_attn._opt13c_engram_in_flight = bool(in_flight_engram_lids)
             hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
                 self.layers[idx](
                     hidden_states,

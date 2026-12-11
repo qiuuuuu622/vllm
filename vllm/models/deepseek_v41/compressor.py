@@ -430,6 +430,7 @@ class DeepseekCompressor(nn.Module):
         rotary_emb: RotaryEmbedding | None = None,
         group: GroupCoordinator | None = None,
         prev_rows: torch.Tensor | None = None,
+        slot_slice: tuple[int, int] | None = None,
     ) -> torch.Tensor | None:
         """Save states and return the BF16 latent for cache insertion and indexing.
 
@@ -458,7 +459,12 @@ class DeepseekCompressor(nn.Module):
             prev_rows = None
             state_cache = query_start_loc = token_to_req_indices = None
             slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if pcp_size > 1:
+            if slot_slice is not None:
+                assert pcp_size == 1
+                s0 = min(slot_slice[0], slot_mapping.numel())
+                s1 = min(slot_slice[1], slot_mapping.numel())
+                slot_mapping = slot_mapping[s0:s1]
+            elif pcp_size > 1:
                 start = pcp_rank * kv_score.shape[0]
                 slot_mapping = slot_mapping[start : start + kv_score.shape[0]]
         else:
@@ -481,6 +487,10 @@ class DeepseekCompressor(nn.Module):
         if rotary_emb is not None and pcp_size == 1:
             main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
             main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+            if slot_slice is not None:
+                s0 = min(slot_slice[0], main_slots.numel())
+                s1 = min(slot_slice[1], main_slots.numel())
+                main_slots = main_slots[s0:s1]
             if main_cache.dtype == torch.uint8 and main_cache.shape[-1] in (584, 528):
                 kv_cache, kv_slot_mapping = main_cache, main_slots
                 cos_sin_cache = rotary_emb.cos_sin_cache
@@ -513,7 +523,7 @@ class DeepseekCompressor(nn.Module):
             assert state_cache is not None and ring_write_slots is not None
             save_ring_rows(prev_rows, ring_write_slots, state_cache)
         if rotary_emb is not None and kv_cache is None:
-            self.insert_cache(latent, positions, rotary_emb)
+            self.insert_cache(latent, positions, rotary_emb, slot_slice=slot_slice)
         return latent
 
     def insert_cache(
@@ -521,6 +531,8 @@ class DeepseekCompressor(nn.Module):
         latent: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb,
+        *,
+        slot_slice: tuple[int, int] | None = None,
     ) -> None:
         """Publish compressed main-cache rows after the latent becomes ready."""
         if latent is None:
@@ -528,6 +540,11 @@ class DeepseekCompressor(nn.Module):
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
         k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        slot_mapping = k_cache_metadata.slot_mapping
+        if slot_slice is not None:
+            s0 = min(slot_slice[0], slot_mapping.numel())
+            s1 = min(slot_slice[1], slot_mapping.numel())
+            slot_mapping = slot_mapping[s0:s1]
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
         # Plain-row per-tensor fp8 caches (FlashInfer) carry the layer's scale;
@@ -543,7 +560,7 @@ class DeepseekCompressor(nn.Module):
             positions,
             rotary_emb.cos_sin_cache,
             kv_cache,
-            k_cache_metadata.slot_mapping,
+            slot_mapping,
             self.compress_ratio,
             fp8_scale=fp8_scale,
             footer_scales=self.footer_scales,
