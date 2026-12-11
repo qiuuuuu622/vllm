@@ -169,10 +169,9 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_global_scale", global_scale)
 
         if self.dynamic_a4:
+            min_m = self.dynamic_a4_min_tokens
             layer.b12x_nvfp4_dynamic_a4 = True  # type: ignore[assignment]
-            layer.b12x_nvfp4_dynamic_a4_min_tokens = (  # type: ignore[assignment]
-                self.dynamic_a4_min_tokens
-            )
+            layer.b12x_nvfp4_dynamic_a4_min_tokens = min_m  # type: ignore[assignment]
 
         self.kernel.process_weights_after_loading(layer)
         self.release_requantization_source_weights(layer)
