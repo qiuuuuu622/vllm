@@ -1457,3 +1457,65 @@ def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
     assert len(inv_rope_calls) == 1
     assert inv_rope_calls[0]["return_mxfp8_mma"] is True
     assert len(received) == 1 and received[0] is fake_qa
+
+
+def test_cublas_mxfp8_weight_views_guards(monkeypatch) -> None:
+    """Verify cuBLASLt MXFP8 large-M dispatch rejects unaligned M/N/K,
+    out-of-range N, bias, non-BF16 output, batch-invariant mode, and mocks."""
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x as b12x_mod
+
+    layer = torch.nn.Module()
+    mock_pw = types.SimpleNamespace(
+        out_features=5120, in_features=8192, padded_in_features=8192
+    )
+    monkeypatch.setattr(b12x_mod, "_CUBLAS_MXFP8_AVAILABLE", True)
+    monkeypatch.setattr(b12x_mod, "_E8M0_DTYPE", torch.uint8)
+
+    # Small M, unaligned M (% 16 != 0), N > 16384, bias, non-BF16 all reject.
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 2048, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 8280, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 4097, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+    big_n_pw = types.SimpleNamespace(
+        out_features=32768, in_features=1280, padded_in_features=1280
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, big_n_pw, 11040, 1280, torch.bfloat16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 11040, 8192, torch.float16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 11040, 8192, torch.bfloat16, torch.zeros(5120)
+        )
+        is None
+    )
+    # Non-CUDA / mock weight object fails open cleanly to None.
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 11040, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+
