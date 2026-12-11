@@ -598,10 +598,15 @@ def test_cake_prefill_safe_fallback_to_sparse(
         prefill_global_topk={},
     )
     calls: list[dict[str, Any]] = []
+
+    def _fake_decode(**kw: Any) -> torch.Tensor:
+        calls.append(kw)
+        return kw["out"]
+
     monkeypatch.setattr(
         fi_sparse_mod,
         "flashinfer_trtllm_batch_decode_sparse_mla_dsv4",
-        lambda **kw: calls.append(kw) or kw["out"],
+        _fake_decode,
     )
 
     attn._forward_prefill(
