@@ -3094,6 +3094,96 @@ def test_online_nvfp4_target_lm_head_deepseek_v41_and_draft_sharing(
     assert captured_head_kwargs["prefix"] == "language_model.lm_head"
 
 
+def test_online_nvfp4_dynamic_a4_scoped_to_draft_lm_head_only(
+    default_vllm_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dynamic NVFP4 W4A4 opt-in applies only to draft `lm_head` paths
+    (`online/lm_head.py`), leaving target `lm_head` and general online NVFP4
+    layers on pure W4A16 (`dynamic_a4=False`)."""
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        is_lm_head_quantized_as,
+        lm_head_quant_method,
+        quantized_lm_head_copy,
+    )
+
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, head_dtype=torch.bfloat16
+    )
+
+    # Draft lm_head quant method opts into dynamic_a4=True (min_tokens=32) for nvfp4.
+    draft_nvfp4 = lm_head_quant_method("nvfp4")
+    assert isinstance(draft_nvfp4, Nvfp4WeightOnlyOnlineLinearMethod)
+    assert draft_nvfp4.dynamic_a4 is True
+    assert draft_nvfp4.dynamic_a4_min_tokens == 32
+    assert isinstance(lm_head_quant_method("fp8"), Fp8PtpcOnlineLinearMethod)
+
+    # Default / general online NVFP4 linear and target lm_head stay dynamic_a4=False.
+    default_method = Nvfp4WeightOnlyOnlineLinearMethod()
+    assert default_method.dynamic_a4 is False
+
+    target_cfg = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"re:.*lm_head$": "nvfp4_weight_only"})
+    )
+    target_method = target_cfg.get_quant_method(_TestLMHead(), "lm_head")
+    assert isinstance(target_method, Nvfp4WeightOnlyOnlineLinearMethod)
+    assert target_method.dynamic_a4 is False
+
+    # Verify flag propagation through process_weights_after_loading on CPU.
+    seen_flags: list[tuple[bool, int | None]] = []
+
+    class _FakeNvfp4Kernel:
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            seen_flags.append(
+                (
+                    bool(getattr(layer, "b12x_nvfp4_dynamic_a4", False)),
+                    getattr(layer, "b12x_nvfp4_dynamic_a4_min_tokens", None),
+                )
+            )
+
+    monkeypatch.setattr(online_nvfp4, "cutlass_fp4_supported", lambda: False)
+    monkeypatch.setattr(
+        online_nvfp4,
+        "init_nvfp4_linear_kernel",
+        lambda **_kwargs: _FakeNvfp4Kernel(),
+    )
+
+    # Unquantized target lm_head -> quantized_lm_head_copy creates draft head with
+    # dynamic_a4=True while leaving the target lm_head completely untouched.
+    target_head = ParallelLMHead(
+        64, 128, params_dtype=torch.bfloat16, disable_tp=True, prefix="lm_head"
+    )
+    target_head.weight.data.copy_(torch.randn((64, 128), dtype=torch.bfloat16) * 0.05)
+
+    draft_head = quantized_lm_head_copy(target_head, "nvfp4")
+    assert isinstance(draft_head.quant_method, Nvfp4WeightOnlyOnlineLinearMethod)
+    assert draft_head.quant_method.dynamic_a4 is True
+    assert draft_head.quant_method.dynamic_a4_min_tokens == 32
+    assert is_lm_head_quantized_as(draft_head, "nvfp4")
+    assert seen_flags[-1] == (True, 32)
+    assert isinstance(target_head.quant_method, UnquantizedEmbeddingMethod)
+    assert target_head.weight.dtype == torch.bfloat16
+    assert not hasattr(target_head, "b12x_nvfp4_dynamic_a4")
+
+    # Target lm_head quantized via targets={"re:.*lm_head$": "nvfp4_weight_only"}
+    # does NOT enable dynamic_a4.
+    target_quant_head = ParallelLMHead(
+        64,
+        128,
+        params_dtype=torch.bfloat16,
+        disable_tp=True,
+        quant_config=target_cfg,
+        prefix="lm_head",
+    )
+    target_quant_head.weight = torch.nn.Parameter(
+        target_head.weight.data.clone(), requires_grad=False
+    )
+    assert isinstance(target_quant_head.quant_method, Nvfp4WeightOnlyOnlineLinearMethod)
+    assert target_quant_head.quant_method.dynamic_a4 is False
+    target_quant_head.quant_method.process_weights_after_loading(target_quant_head)
+    assert seen_flags[-1] == (False, None)
+    assert not hasattr(target_quant_head, "b12x_nvfp4_dynamic_a4")
+
+
 def test_online_ptpc_activation_override(default_vllm_config) -> None:
     """PTPC accepts `activation: null` (weight-only) and nothing but per-token."""
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
