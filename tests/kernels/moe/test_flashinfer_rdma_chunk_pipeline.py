@@ -2950,3 +2950,215 @@ def test_sm12x_prefill_mhc_defer_tail_out_overlaps_caller_work():
     torch.testing.assert_close(res_out, residual + x.unsqueeze(1))
     torch.testing.assert_close(layer_out, x * 2.0)
     torch.testing.assert_close(aux_out, x)
+
+
+def test_chunk_pipeline_green_ctx_split_first_last_w2_full_sm():
+    """Under GreenCtx 2-slot chunk pipeline, chunks 0 and N-1 split w13 onto
+    156-SM moe_stream and w2 onto full-188-SM compute_stream, with mandatory
+    event barriers (D(1) before w2(0), ev_moe[0] before w13(1), C(N-2) before
+    w2(N-1))."""
+    chunk_cap = 4
+    num_chunks = 4
+    num_tokens = chunk_cap * num_chunks
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+    top_k = 2
+
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [
+            torch.arange(num_tokens, dtype=torch.int32) % num_experts,
+            (torch.arange(num_tokens, dtype=torch.int32) + 1) % num_experts,
+        ],
+        dim=-1,
+    )
+    topk_weights = torch.full((num_tokens, top_k), 0.5, dtype=torch.float32)
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden=hidden,
+        inter=inter,
+        max_num_tokens=num_tokens,
+    )
+
+    event_log: list[tuple[str, str, str]] = []
+    active_stream = ["compute"]
+
+    class _FakeEvent:
+        def __init__(self, name: str):
+            self.name = name
+
+        def record(self, stream: Any) -> None:
+            event_log.append(("record", stream.name, self.name))
+
+        def wait(self) -> None:
+            event_log.append(("wait_fn", "compute", self.name))
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_event(self, ev: _FakeEvent) -> None:
+            event_log.append(("wait", self.name, ev.name))
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(s: _FakeStream):
+        prev = active_stream[0]
+        active_stream[0] = s.name
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    comp_s = _FakeStream("compute")
+    comm_s = _FakeStream("comm")
+    moe_s = _FakeStream("moe")
+
+    class _SplitExperts(_TrackingBatchedExperts):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            self.split_calls: list[tuple[str, str, int | None]] = []
+
+        def apply_w13_and_prepare_w2(
+            self,
+            *,
+            hidden_states: torch.Tensor,
+            w1: torch.Tensor,
+            topk_ids: torch.Tensor,
+            activation: MoEActivation,
+            a1q_scale: torch.Tensor | None,
+            workspace13: torch.Tensor,
+            workspace2: torch.Tensor,
+            expert_tokens_meta: mk.ExpertTokensMetadata | None,
+            apply_router_weight_on_input: bool,
+            num_sms: int | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int, int]:
+            self.split_calls.append(("w13", active_stream[0], num_sms))
+            return hidden_states, a1q_scale, None, hidden_states.shape[0], hidden
+
+        def apply_w2(
+            self,
+            *,
+            output: torch.Tensor,
+            w2_inputs: torch.Tensor,
+            w2: torch.Tensor,
+            w2_input_scale: torch.Tensor | None,
+            w2_input_scale_2: torch.Tensor | None,
+            valid_shape_m: int,
+            hidden_dim: int,
+            expert_tokens_meta: mk.ExpertTokensMetadata | None,
+            num_sms: int | None = None,
+        ) -> None:
+            self.split_calls.append(("w2", active_stream[0], num_sms))
+            output.copy_(w2_inputs)
+
+        def apply_with_num_sms(
+            self,
+            output: torch.Tensor,
+            hidden_states: torch.Tensor,
+            w1: torch.Tensor,
+            w2: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            activation: MoEActivation,
+            global_num_experts: int,
+            expert_map: torch.Tensor | None,
+            a1q_scale: torch.Tensor | None,
+            a2_scale: torch.Tensor | None,
+            workspace13: torch.Tensor,
+            workspace2: torch.Tensor,
+            expert_tokens_meta: mk.ExpertTokensMetadata | None,
+            apply_router_weight_on_input: bool,
+            *,
+            num_sms: int | None = None,
+            w2_num_sms: int | None = None,
+        ) -> None:
+            self.split_calls.append(("fused", active_stream[0], num_sms))
+            output.copy_(hidden_states)
+
+    bufs = tuple(
+        _SimRdmaMoeAlltoAll(
+            capacity=chunk_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            slot_name=f"s{i}",
+            active_stream_getter=lambda: active_stream[0],
+        )
+        for i in range(2)
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+        pipeline_comm_stream=comm_s,  # type: ignore[arg-type]
+        pipeline_moe_stream=moe_s,  # type: ignore[arg-type]
+        pipeline_moe_green_sms=156,
+    )
+    pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
+    pf._ev_moe_entry = _FakeEvent("ev_moe_entry")  # type: ignore[assignment]
+    pf._ev_w13_first = _FakeEvent("ev_w13_first")  # type: ignore[assignment]
+    pf._ev_w13_last = _FakeEvent("ev_w13_last")  # type: ignore[assignment]
+    pf._ev_rest_quant_done = _FakeEvent("ev_rest_q")  # type: ignore[assignment]
+    ev_d: list[Any] = [_FakeEvent(f"ev_d{i}") for i in range(num_chunks)]
+    ev_moe: list[Any] = [_FakeEvent(f"ev_moe{i}") for i in range(num_chunks)]
+    ev_c: list[Any] = [_FakeEvent(f"ev_c{i}") for i in range(num_chunks)]
+    pf._ev_chunk_d = ev_d
+    pf._ev_chunk_moe = ev_moe
+    pf._ev_chunk_c = ev_c
+
+    experts = _SplitExperts(
+        moe_cfg,
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        chunk_cap,
+        1,
+        active_stream_getter=lambda: active_stream[0],
+    )
+    out = torch.empty_like(a1)
+    with (
+        mock.patch.object(pf, "_use_pipeline_cuda_streams", return_value=True),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma."
+            "current_stream",
+            return_value=comp_s,
+        ),
+        mock.patch("torch.cuda.stream", side_effect=_fake_stream_ctx),
+    ):
+        pf.run_chunk_pipeline(
+            output=out,
+            a1=a1,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+            chunk_cap=chunk_cap,
+            num_chunks=num_chunks,
+            defer_last_combine=False,
+        )
+
+    assert experts.split_calls == [
+        ("w13", "moe", 156),
+        ("w2", "compute", None),
+        ("fused", "moe", 156),
+        ("fused", "moe", 156),
+        ("w13", "moe", 156),
+        ("w2", "compute", None),
+    ]
+    # c == 0 waits ev_w13_first & ev_d1 on compute_stream before full-SM w2(0).
+    assert ("wait", "compute", "ev_w13_first") in event_log
+    assert ("wait", "compute", "ev_d1") in event_log
+    assert ("record", "compute", "ev_moe0") in event_log
+    # c == 1 waits ev_moe0 on moe_stream to prevent workspace2 hazard.
+    assert ("wait", "moe", "ev_moe0") in event_log
+    # c == 3 waits ev_w13_last & ev_c2 on compute_stream before full-SM w2(3).
+    assert ("wait", "compute", "ev_w13_last") in event_log
+    assert ("wait", "compute", "ev_c2") in event_log
+    assert ("record", "compute", "ev_moe3") in event_log
