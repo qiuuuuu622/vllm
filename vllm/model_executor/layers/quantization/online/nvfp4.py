@@ -115,6 +115,16 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
     supports_lm_head = True
     activation_quant_key: QuantKey | None = None
 
+    def __init__(
+        self,
+        *,
+        dynamic_a4: bool = False,
+        dynamic_a4_min_tokens: int = 32,
+    ) -> None:
+        super().__init__()
+        self.dynamic_a4 = dynamic_a4
+        self.dynamic_a4_min_tokens = dynamic_a4_min_tokens
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -157,6 +167,10 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight", packed)
         replace_parameter(layer, "weight_scale", scales)
         replace_parameter(layer, "weight_global_scale", global_scale)
+
+        if self.dynamic_a4:
+            layer.b12x_nvfp4_dynamic_a4 = True
+            layer.b12x_nvfp4_dynamic_a4_min_tokens = self.dynamic_a4_min_tokens
 
         self.kernel.process_weights_after_loading(layer)
         self.release_requantization_source_weights(layer)

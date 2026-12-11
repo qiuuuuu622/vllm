@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from vllm._custom_ops import scaled_fp4_quant
@@ -144,8 +146,26 @@ class B12xNvFp4LinearKernel(NvFp4LinearKernel):
         )
 
 
+_NVFP4_GLOBAL_SCALE_MAX = 6.0 * 448.0
+_NVFP4_GLOBAL_SCALE_MIN = 1e-12
+_DEFAULT_DYNAMIC_A4_MIN_TOKENS = 32
+
+
+def _compute_dynamic_nvfp4_act_scale_inv(x_2d: torch.Tensor) -> torch.Tensor:
+    """Compute dynamic NVFP4 inverse activation global scale `(6*448)/amax`.
+
+    Zero CPU sync and CUDA-Graph / `torch.compile` safe. Returns a contiguous
+    1-element FP32 tensor on `x_2d.device` matching b12x
+    `activation_global_scale` semantics.
+    """
+    act_global_scale = (x_2d.abs().amax().float() / _NVFP4_GLOBAL_SCALE_MAX).clamp(
+        min=_NVFP4_GLOBAL_SCALE_MIN
+    )
+    return (1.0 / act_global_scale).reshape((1,))
+
+
 class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
-    """BF16 x NVFP4 GEMM without activation quantization."""
+    """BF16 x NVFP4 GEMM, with opt-in dynamic W4A4 fast path for large batches."""
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
@@ -173,24 +193,55 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         layer.b12x_nvfp4_packed_weight = reuse_packed_weight_storage(
             getattr(layer, "b12x_nvfp4_packed_weight", None), packed
         )
-        query_fields = dict(
-            recipe="nvfp4",
-            in_features=packed.in_features,
-            padded_in_features=packed.padded_in_features,
-            out_features=packed.out_features,
-            activation_mode="a16",
-            global_scale_kind=packed.global_scale_kind,
+        use_dynamic_a4 = (
+            bool(getattr(layer, "b12x_nvfp4_dynamic_a4", False))
+            and packed.padded_in_features % 128 == 0
+            and packed.out_features % 8 == 0
         )
+        min_a4_tokens = int(
+            getattr(
+                layer,
+                "b12x_nvfp4_dynamic_a4_min_tokens",
+                _DEFAULT_DYNAMIC_A4_MIN_TOKENS,
+            )
+        )
+        a16_max_tokens = max(0, min_a4_tokens - 1) if use_dynamic_a4 else 0
+        query_fields: dict[str, Any] = {
+            "recipe": "nvfp4",
+            "in_features": packed.in_features,
+            "padded_in_features": packed.padded_in_features,
+            "out_features": packed.out_features,
+            "activation_mode": "quantized" if use_dynamic_a4 else "a16",
+            "global_scale_kind": packed.global_scale_kind,
+        }
+        plan_kwargs: dict[str, int] = {}
+        if use_dynamic_a4:
+            query_fields["activation_scale_available"] = True
+            plan_kwargs["a16_max_tokens"] = a16_max_tokens
         # A weight reload keeps the prepared plan when the shapes are unchanged.
         planned = getattr(layer, "b12x_nvfp4_plan_query", None)
-        if planned is None or any(
-            getattr(planned, name) != value for name, value in query_fields.items()
+        planned_a16_max = getattr(layer, "b12x_nvfp4_a16_max_tokens", None)
+        if (
+            planned is None
+            or planned_a16_max != a16_max_tokens
+            or any(
+                getattr(planned, name, None) != value
+                for name, value in query_fields.items()
+            )
         ):
             query, plan = plan_b12x_blockscaled(
-                blockscaled, get_current_vllm_config(), query_fields
+                blockscaled, get_current_vllm_config(), query_fields, **plan_kwargs
             )
             layer.b12x_nvfp4_plan = plan
             layer.b12x_nvfp4_plan_query = query
+            layer.b12x_nvfp4_a16_max_tokens = a16_max_tokens
+        if use_dynamic_a4:
+            dummy = getattr(layer, "b12x_nvfp4_dummy_act_scale", None)
+            if dummy is None or dummy.device != layer.weight.device:
+                layer.b12x_nvfp4_dummy_act_scale = torch.ones(
+                    (1,), dtype=torch.float32, device=layer.weight.device
+                )
+        layer.b12x_nvfp4_use_dynamic_a4 = use_dynamic_a4
 
     def get_b12x_warmup_unit(
         self,
@@ -199,9 +250,25 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
         plan = layer.b12x_nvfp4_plan
+        use_dynamic_a4 = bool(getattr(layer, "b12x_nvfp4_use_dynamic_a4", False))
+        plan_query = getattr(layer, "b12x_nvfp4_plan_query", None)
+        capacity = int(plan_query.num_tokens) if plan_query is not None else None
 
         def compile() -> None:
-            for tokens in sorted(set(token_counts) | set(plan.token_counts)):
+            warmup_counts = set(token_counts) | set(plan.token_counts)
+            if capacity is not None:
+                warmup_counts = {t for t in warmup_counts if t <= capacity}
+            if use_dynamic_a4:
+                # Warm both A16 (<= a16_max_tokens) and quantized (> a16_max_tokens)
+                # regimes before CUDA Graph capture so zero runtime JIT occurs.
+                a16_max = int(getattr(layer, "b12x_nvfp4_a16_max_tokens", 0))
+                if a16_max > 0 and (capacity is None or a16_max <= capacity):
+                    warmup_counts.add(a16_max)
+                if capacity is None or a16_max + 1 <= capacity:
+                    warmup_counts.add(a16_max + 1)
+                if capacity is not None:
+                    warmup_counts.add(capacity)
+            for tokens in sorted(warmup_counts):
                 source = torch.zeros(
                     (tokens, layer.weight.shape[1] * 2),
                     dtype=output_dtype,
@@ -210,7 +277,7 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 self.apply_weights(layer, source)
 
         return B12xWarmupUnit(
-            name="NVFP4 W4A16",
+            name="NVFP4 W4A4/W4A16" if use_dynamic_a4 else "NVFP4 W4A16",
             # Every layer owns a plan that must be prepared before capture.
             key=(type(self), plan.handle, output_dtype),
             compile=compile,
@@ -240,12 +307,27 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 "not supported on this backend: keep them unquantized or use "
                 "another --linear-backend."
             )
-        output = blockscaled.mm(
-            x_2d,
-            layer.b12x_nvfp4_packed_weight,
-            plan=layer.b12x_nvfp4_plan,
-            required_mode="a16",
-        )
+        if getattr(layer, "b12x_nvfp4_use_dynamic_a4", False):
+            a16_max = int(getattr(layer, "b12x_nvfp4_a16_max_tokens", 0))
+            if not torch.compiler.is_compiling() and x_2d.shape[0] <= a16_max:
+                # A16 regime ignores activation_global_scale; avoid an extra amax
+                # reduction on small batches (and guard M == 0).
+                act_scale_inv = layer.b12x_nvfp4_dummy_act_scale
+            else:
+                act_scale_inv = _compute_dynamic_nvfp4_act_scale_inv(x_2d)
+            output = blockscaled.mm(
+                x_2d,
+                layer.b12x_nvfp4_packed_weight,
+                plan=layer.b12x_nvfp4_plan,
+                activation_global_scale=act_scale_inv,
+            )
+        else:
+            output = blockscaled.mm(
+                x_2d,
+                layer.b12x_nvfp4_packed_weight,
+                plan=layer.b12x_nvfp4_plan,
+                required_mode="a16",
+            )
         if bias is not None:
             output = output + bias
         return output.view(*x.shape[:-1], layer.weight.shape[0])

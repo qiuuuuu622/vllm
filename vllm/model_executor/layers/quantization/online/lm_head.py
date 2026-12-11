@@ -262,11 +262,20 @@ _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
 }
 
 
+def _make_lm_head_quant_method(quantization: str) -> OnlineLinearBase:
+    method_cls = _LM_HEAD_METHODS[quantization]
+    if method_cls is Nvfp4WeightOnlyOnlineLinearMethod:
+        return Nvfp4WeightOnlyOnlineLinearMethod(
+            dynamic_a4=True, dynamic_a4_min_tokens=32
+        )
+    return method_cls()
+
+
 def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
     """The online method of a `quantization` lm_head, for a drafter that builds
     its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
     sharing the target's."""
-    return _LM_HEAD_METHODS[quantization]()
+    return _make_lm_head_quant_method(quantization)
 
 
 def is_lm_head_quantized_as(
@@ -312,7 +321,7 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
+            quant_method=_make_lm_head_quant_method(quantization),
         )
     # Never loaded: a new param sharing the source storage, never a copy of it.
     head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)

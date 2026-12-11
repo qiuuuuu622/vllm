@@ -1081,6 +1081,221 @@ def test_b12x_nvfp4_w4a16_compiles_with_dynamic_token_count(monkeypatch, unbacke
         kernel.apply_weights(layer, torch.zeros(65, 128, dtype=torch.bfloat16))
 
 
+def test_b12x_nvfp4_dynamic_a4_routing_plan_warmup_and_no_host_sync(
+    monkeypatch, default_vllm_config
+) -> None:
+    """Opt-in dynamic NVFP4 W4A4 routes M <= 31 to W4A16 and M >= 32 to W4A4."""
+    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
+
+    default_vllm_config.scheduler_config.max_num_batched_tokens = 256
+    default_vllm_config.scheduler_config.max_num_scheduled_tokens = None
+    default_vllm_config.compilation_config.cudagraph_capture_sizes = [1, 32, 64]
+
+    planned_calls: list[tuple[types.SimpleNamespace, tuple[int, ...], int | None]] = []
+    mm_calls: list[tuple[int, torch.Tensor | None, bool, str | None]] = []
+    packed_weight = types.SimpleNamespace(
+        in_features=128,
+        padded_in_features=128,
+        out_features=48,
+        global_scale_kind="multiplier",
+    )
+
+    def pack_weight(weight, scale, *, recipe, global_scale):
+        assert recipe == "nvfp4"
+        return packed_weight
+
+    def plan_regimes(query, *, exact_m, a16_max_tokens=None):
+        planned_calls.append((query, exact_m, a16_max_tokens))
+        return types.SimpleNamespace(handle=len(planned_calls), token_counts=exact_m)
+
+    def mm(
+        source,
+        weight,
+        *,
+        plan,
+        activation_global_scale=None,
+        required_mode=None,
+    ):
+        assert weight is packed_weight
+        assert source.dtype == torch.bfloat16
+        assert source.is_contiguous()
+        is_dummy = activation_global_scale is getattr(
+            layer, "b12x_nvfp4_dummy_act_scale", None
+        )
+        mm_calls.append(
+            (source.shape[0], activation_global_scale, is_dummy, required_mode)
+        )
+        return torch.full((source.shape[0], 48), 2.0, dtype=source.dtype)
+
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_blockscaled",
+        lambda: types.SimpleNamespace(
+            pack_weight=pack_weight,
+            mm=mm,
+            plan_regimes=plan_regimes,
+            BlockscaledQuery=types.SimpleNamespace,
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_intrinsics",
+        lambda: types.SimpleNamespace(swizzle_block_scale=lambda scale: scale),
+    )
+
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.empty((48, 64), dtype=torch.uint8), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.empty((48, 8), dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.weight_global_scale = torch.tensor([0.125])
+    layer.b12x_nvfp4_dynamic_a4 = True
+    layer.b12x_nvfp4_dynamic_a4_min_tokens = 32
+
+    kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
+    kernel.process_weights_after_loading(layer)
+
+    assert layer.b12x_nvfp4_use_dynamic_a4 is True
+    assert layer.b12x_nvfp4_a16_max_tokens == 31
+    assert len(planned_calls) == 1
+    query, _exact_m, a16_max = planned_calls[0]
+    assert query.activation_mode == "quantized"
+    assert query.activation_scale_available is True
+    assert a16_max == 31
+
+    # Unchanged reload reuses the prepared dual-regime plan.
+    kernel.process_weights_after_loading(layer)
+    assert len(planned_calls) == 1
+
+    # Warmup explicitly covers both A16 (<= 31) and W4A4 (>= 32, capacity) regimes.
+    unit = kernel.get_b12x_warmup_unit(layer, (1, 16), torch.bfloat16)
+    assert unit.name == "NVFP4 W4A4/W4A16"
+    unit.compile()
+    warmed_rows = {rows for rows, _, _, _ in mm_calls}
+    assert {1, 16, 31, 32, 64, 256}.issubset(warmed_rows)
+    mm_calls.clear()
+
+    # Forbid host synchronization via Tensor.item()/tolist() during apply_weights.
+    def _forbid_host_sync(*_args, **_kwargs):
+        pytest.fail("dynamic NVFP4 scale computation must not trigger host sync")
+
+    x_m0 = torch.empty((0, 128), dtype=torch.bfloat16)
+    x_m1 = torch.full((1, 128), 3.0, dtype=torch.bfloat16)
+    x_m31 = torch.full((31, 128), 3.0, dtype=torch.bfloat16)
+    x_m32 = torch.full((32, 128), 4.0, dtype=torch.bfloat16)
+    x_m64_rescaled = x_m32.repeat(2, 1) * 2.5
+    x_m32_zeros = torch.zeros((32, 128), dtype=torch.bfloat16)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "item", _forbid_host_sync)
+        m.setattr(torch.Tensor, "tolist", _forbid_host_sync)
+        for tensor in (x_m0, x_m1, x_m31, x_m32, x_m64_rescaled, x_m32_zeros):
+            out = kernel.apply_weights(layer, tensor)
+            assert out.shape == (tensor.shape[0], 48)
+
+    # M <= 31 (including M == 0) skips amax reduction and reuses dummy scale.
+    for rows, scale, is_dummy, req_mode in mm_calls[:3]:
+        assert rows <= 31
+        assert is_dummy is True
+        assert req_mode is None
+        assert scale is not None and scale.shape == (1,)
+
+    # M >= 32 dynamically computes device-side inverse scale (6 * 448) / amax.
+    rows32, scale32, is_dummy32, req_mode32 = mm_calls[3]
+    assert rows32 == 32 and not is_dummy32 and req_mode32 is None
+    assert scale32 is not None
+    assert scale32.shape == (1,) and scale32.dtype == torch.float32
+    assert scale32.is_contiguous() and scale32.device == x_m32.device
+    expected32 = torch.tensor([(6.0 * 448.0) / 4.0], dtype=torch.float32)
+    torch.testing.assert_close(scale32, expected32)
+
+    # 2.5x activation rescaling dynamically tracks 1 / 2.5 scale factor.
+    rows64, scale64, is_dummy64, req_mode64 = mm_calls[4]
+    assert rows64 == 64 and not is_dummy64 and req_mode64 is None
+    assert scale64 is not None
+    torch.testing.assert_close(scale64, expected32 / 2.5)
+
+    # All-zero batch clamps cleanly without NaN or Inf.
+    rows0z, scale0z, is_dummy0z, req_mode0z = mm_calls[5]
+    assert rows0z == 32 and not is_dummy0z and req_mode0z is None
+    assert scale0z is not None and torch.isfinite(scale0z).all()
+    torch.testing.assert_close(scale0z, torch.tensor([1e12], dtype=torch.float32))
+
+    # Misaligned K (padded_in_features % 128 != 0) falls back to pure W4A16.
+    packed_weight = types.SimpleNamespace(
+        in_features=64,
+        padded_in_features=64,
+        out_features=48,
+        global_scale_kind="multiplier",
+    )
+    unaligned_layer = torch.nn.Module()
+    unaligned_layer.weight = torch.nn.Parameter(
+        torch.empty((48, 32), dtype=torch.uint8), requires_grad=False
+    )
+    unaligned_layer.weight_scale = torch.nn.Parameter(
+        torch.empty((48, 4), dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    unaligned_layer.weight_global_scale = torch.tensor([0.125])
+    unaligned_layer.b12x_nvfp4_dynamic_a4 = True
+    kernel.process_weights_after_loading(unaligned_layer)
+    assert unaligned_layer.b12x_nvfp4_use_dynamic_a4 is False
+    fallback_query, _, fallback_a16_max = planned_calls[-1]
+    assert fallback_query.activation_mode == "a16"
+    assert fallback_a16_max is None
+
+
+@pytest.mark.parametrize("unbacked", [False, True])
+def test_b12x_nvfp4_dynamic_a4_compiles_and_rescales_without_shape_branch(
+    monkeypatch, unbacked: bool
+) -> None:
+    """Dynamic-A4 apply_weights traces fullgraph with device-side rescaling."""
+    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
+
+    weight = torch.randn(48, 128, dtype=torch.bfloat16)
+    api = types.SimpleNamespace(
+        mm=lambda source, packed, *, plan, activation_global_scale: (
+            source @ packed.T + activation_global_scale.to(source.dtype)
+        )
+    )
+    monkeypatch.setattr(b12x_mod, "_import_b12x_blockscaled", lambda: api)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.empty((48, 64), dtype=torch.uint8), requires_grad=False
+    )
+    layer.b12x_nvfp4_packed_weight = weight
+    layer.b12x_nvfp4_plan = object()
+    layer.b12x_nvfp4_plan_query = types.SimpleNamespace(num_tokens=64)
+    layer.b12x_nvfp4_use_dynamic_a4 = True
+    layer.b12x_nvfp4_a16_max_tokens = 31
+    layer.b12x_nvfp4_dummy_act_scale = torch.ones((1,), dtype=torch.float32)
+    kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
+
+    compiled = torch.compile(
+        lambda x: kernel.apply_weights(layer, x),
+        fullgraph=True,
+        dynamic=False,
+        backend="eager",
+        options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+    )
+    x = torch.randn(48, 128, dtype=torch.bfloat16)
+    if unbacked:
+        torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=x.size(0))
+    else:
+        torch._dynamo.mark_dynamic(x, 0)
+
+    expected_scale = b12x_mod._compute_dynamic_nvfp4_act_scale_inv(x)
+    torch.testing.assert_close(
+        compiled(x), x @ weight.T + expected_scale.to(torch.bfloat16)
+    )
+    x_scaled = x * 2.5
+    expected_scaled = b12x_mod._compute_dynamic_nvfp4_act_scale_inv(x_scaled)
+    torch.testing.assert_close(
+        compiled(x_scaled), x_scaled @ weight.T + expected_scaled.to(torch.bfloat16)
+    )
+
+
 def _nvfp4_w4a16_layer(n, k):
     """A random NVFP4 W4A16 layer and its decoded fp32 weight."""
     torch.manual_seed(17)
