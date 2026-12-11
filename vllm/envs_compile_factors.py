@@ -73,8 +73,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "RDMA MoE pipeline.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX": "Full-duplex chunked RDMA "
     "MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX": "Hardware Green Context SM "
+    "split of the chunked RDMA MoE pipeline.",
     "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": "Defers the last chunk's combine "
     "in the chunked RDMA MoE pipeline.",
+    "VLLM_DSV41_OVERLAP_QKV_COMBINE": "Overlaps next-layer mHC and QKV head "
+    "projections with the deferred last chunk RDMA combine.",
     "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM": "Runs RDMA MoE communication on a "
     "DBO side stream.",
     "VLLM_DBO_GREEN_CTX": "Green-context communication streams under DBO: "
