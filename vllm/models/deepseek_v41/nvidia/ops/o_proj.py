@@ -93,7 +93,7 @@ def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
     """Whether multi-group b12x MXFP8 `wo_a` can hand pre-swizzled MXFP8
     activations directly to `wo_b`, skipping BF16 transpose copy and `wo_b`'s
     separate MXFP8 row-quantization launch."""
-    _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS = max(SM12X_DECODE_GEMV.max_rows, 64)
+    _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS = max(SM12X_DECODE_GEMV.max_rows, 32)
     if num_tokens <= _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS:
         return False
     if getattr(layer, "gemm_rs", None) is not None:

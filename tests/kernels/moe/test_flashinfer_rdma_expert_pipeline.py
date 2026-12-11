@@ -2459,3 +2459,235 @@ def test_expert_pipeline_2wave_humming_sm_budgeting(monkeypatch):
         assert out_gc.shape == a1.shape
         assert experts.recorded_num_sms == [164, 164]
         assert pf_gc.buffers[1].combine_calls[0]["return_recv_hook"] is True
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "prequant_flag", "expect_quantized"),
+    [
+        (36, True, True),
+        (32, True, False),
+        (36, False, False),
+    ],
+)
+def test_expert_pipeline_mxfp8_shared_expert_reuse(
+    num_tokens: int,
+    prequant_flag: bool,
+    expect_quantized: bool,
+) -> None:
+    """`run_expert_pipeline` must pass QuantizedActivation(kMxfp8Dynamic) to
+    prequantized shared_experts when M > 32, and keep BF16 when M <= 32 or
+    when `gate_up_proj.prequantized_input` is False."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        _SHARED_EXPERT_PREQUANT_MIN_ROWS,
+        _quantize_mxfp8_packed,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
+    assert _SHARED_EXPERT_PREQUANT_MIN_ROWS == 32
+    torch.manual_seed(42)
+    hidden = 4096
+    num_experts = 4
+    capacity = 64
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.25
+    ref_codes, ref_scales = _quantize_mxfp8_packed(a1)
+    layout = SimpleNamespace(data_bytes=hidden, scale_bytes=hidden // 32)
+
+    class _RawWaveSimBuf(_SimRdmaMoeAlltoAll):
+        def __init__(self, *, capacity: int, hidden: int, num_experts: int) -> None:
+            super().__init__(capacity=capacity, hidden=hidden, num_experts=num_experts)
+            self.dispatch_dtype = "raw"
+            self.dispatch_layout: Any = layout
+
+        def dispatch(  # type: ignore[override]
+            self,
+            x: torch.Tensor,
+            topk_idx: torch.Tensor,
+            *,
+            x_scales: torch.Tensor | None = None,
+            input_dtype: str = "bf16",
+            output_dtype: str = "wire",
+            nvfp4_global_scale: float = 256.0,
+            topk_weights: torch.Tensor | None = None,
+            out: tuple[torch.Tensor, ...] | None = None,
+            return_recv_hook: bool = False,
+        ) -> _SimDispatchResult:
+            assert input_dtype == "raw" and x_scales is not None
+            assert out is not None and len(out) == 5
+            data, scales, counts, _, _ = out
+            counts.zero_()
+            token_slots: list[tuple[int, int, int, int]] = []
+            for t in range(x.shape[0]):
+                for k in range(topk_idx.shape[1]):
+                    e = int(topk_idx[t, k].item())
+                    if e < 0:
+                        continue
+                    slot = int(counts[e].item())
+                    data[e, slot] = x[t]
+                    scales[e, slot] = x_scales[t]
+                    counts[e] = slot + 1
+                    token_slots.append((t, k, e, slot))
+            handle = dict(
+                owner=self,
+                num_tokens=x.shape[0],
+                token_slots=token_slots,
+                topk_idx=topk_idx.clone(),
+                topk_weights=None if topk_weights is None else topk_weights.clone(),
+            )
+            return _SimDispatchResult(data, scales, counts, handle, None)
+
+    class _NoopSliceExperts(_LinearSliceableBatchedExperts):
+        @staticmethod
+        def _run_experts(
+            output: torch.Tensor,
+            hidden_states: torch.Tensor,
+            w1_slice: torch.Tensor,
+            w2_slice: torch.Tensor,
+            counts: torch.Tensor,
+        ) -> None:
+            output.zero_()
+
+    seen_shared_inputs: list[Any] = []
+
+    class _FakeSharedExperts:
+        def __init__(self) -> None:
+            self._layer = SimpleNamespace(
+                gate_up_proj=SimpleNamespace(prequantized_input=prequant_flag)
+            )
+            self._out: torch.Tensor | None = None
+
+        def __call__(self, x: Any, order: SharedExpertsOrder) -> None:
+            assert order == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+            seen_shared_inputs.append(x)
+            self._out = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16)
+
+        def pop_ready_output(self) -> torch.Tensor | None:
+            out = self._out
+            self._out = None
+            return out
+
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(
+            _RawWaveSimBuf(
+                capacity=capacity, hidden=hidden, num_experts=num_experts // 2
+            ),
+            _RawWaveSimBuf(
+                capacity=capacity, hidden=hidden, num_experts=num_experts // 2
+            ),
+        ),
+        max_tokens_per_rank=capacity,
+        num_dispatchers=1,
+        expert_pipeline=True,
+    )
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=2,
+        hidden_dim=hidden,
+        intermediate_size=32,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=capacity,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+    w1 = torch.zeros((num_experts, 64, hidden), dtype=torch.bfloat16)
+    w2 = torch.zeros((num_experts, hidden, 32), dtype=torch.bfloat16)
+    topk_ids = torch.zeros((num_tokens, 2), dtype=torch.int32)
+    topk_ids[:, 1] = 2
+    topk_weights = torch.full((num_tokens, 2), 0.5, dtype=torch.float32)
+
+    pf.run_expert_pipeline(
+        output=torch.empty_like(a1),
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=_NoopSliceExperts(
+            moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, capacity, 1
+        ),
+        shared_experts=_FakeSharedExperts(),  # type: ignore[arg-type]
+        shared_experts_input=a1,
+    )
+
+    assert len(seen_shared_inputs) == 1
+    se_in = seen_shared_inputs[0]
+    if expect_quantized:
+        assert isinstance(se_in, QuantizedActivation)
+        assert se_in.quant_key == kMxfp8Dynamic
+        assert torch.equal(se_in.data.view(torch.uint8), ref_codes.view(torch.uint8))
+        assert torch.equal(se_in.scale, ref_scales.view(torch.uint8))
+    else:
+        assert se_in is a1
+
+
+@pytest.mark.parametrize(
+    ("chunk_pipe", "expert_pipe", "expect_prequant"),
+    [
+        (False, True, True),
+        (True, False, True),
+        (False, False, False),
+    ],
+)
+def test_dsv41_moe_take_mxfp8_rows_enables_prequant_for_expert_pipeline(
+    chunk_pipe: bool,
+    expert_pipe: bool,
+    expect_prequant: bool,
+) -> None:
+    """`DeepseekV4MoE.take_mxfp8_rows` must enable `gate_up.prequantized_input`
+    when `prepare_finalize` supports either chunk or expert RDMA pipeline with
+    `kMxfp8Dynamic` routed inputs."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+    from vllm.models.deepseek_v41.nvidia.model import DeepseekV4MoE
+
+    gate_up = SimpleNamespace(
+        quant_method=SimpleNamespace(kernel=object.__new__(B12xMxfp8LinearKernel)),
+        prequantized_input=False,
+    )
+    moe_kernel = SimpleNamespace(
+        prepare_finalize=SimpleNamespace(
+            supports_chunk_pipeline=lambda: chunk_pipe,
+            supports_expert_pipeline=lambda: expert_pipe,
+        ),
+        fused_experts=SimpleNamespace(input_quant_key=lambda: kMxfp8Dynamic),
+    )
+    fake_moe = SimpleNamespace(
+        shared_experts=SimpleNamespace(gate_up_proj=gate_up),
+        experts=SimpleNamespace(
+            routed_input_quant_key=None,
+            routed_experts=SimpleNamespace(
+                quant_method=SimpleNamespace(moe_kernel=moe_kernel)
+            ),
+        ),
+        token_parallel_row_codec="bf16",
+        _nvfp4_a1_gscale=lambda: None,
+    )
+    DeepseekV4MoE.take_mxfp8_rows(fake_moe)  # type: ignore[arg-type]
+    assert gate_up.prequantized_input is expect_prequant
