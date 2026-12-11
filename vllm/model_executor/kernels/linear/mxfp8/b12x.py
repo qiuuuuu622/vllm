@@ -9,11 +9,13 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
+    swizzle_mxfp8_scale,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
@@ -193,6 +195,225 @@ def _make_padded_k_weight(packed_weight: Any) -> Any | None:
     return None
 
 
+_CUBLAS_MXFP8_MIN_M = 4096
+_CUBLAS_MXFP8_MIN_N = 128
+_CUBLAS_MXFP8_MAX_N = 16384
+
+_F_SCALED_MM: Any = getattr(torch.nn.functional, "scaled_mm", None)
+_SCALING_TYPE: Any = getattr(torch.nn.functional, "ScalingType", None)
+_SWIZZLE_TYPE: Any = getattr(torch.nn.functional, "SwizzleType", None)
+_E8M0_DTYPE: torch.dtype | None = getattr(torch, "float8_e8m0fnu", None)
+_CUBLAS_MXFP8_AVAILABLE = (
+    _F_SCALED_MM is not None
+    and _SCALING_TYPE is not None
+    and _SWIZZLE_TYPE is not None
+    and _E8M0_DTYPE is not None
+    and hasattr(_SCALING_TYPE, "BlockWise1x32")
+    and hasattr(_SWIZZLE_TYPE, "SWIZZLE_32_4_4")
+)
+
+_B12X_QUANT_PROBED = False
+_B12X_EMPTY_ROWS_FN: Any = None
+_B12X_QUANT_ROWS_FN: Any = None
+
+
+def _get_b12x_row_quantizers() -> tuple[Any, Any]:
+    global _B12X_QUANT_PROBED, _B12X_EMPTY_ROWS_FN, _B12X_QUANT_ROWS_FN
+    if not _B12X_QUANT_PROBED:
+        _B12X_QUANT_PROBED = True
+        try:
+            from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+            from b12x.gemm._shared.wo_mxfp8 import empty_mxfp8_rows_for_dense_gemm
+
+            _B12X_EMPTY_ROWS_FN = empty_mxfp8_rows_for_dense_gemm
+            _B12X_QUANT_ROWS_FN = quantize_mxfp8_rows_cute
+        except Exception:
+            _B12X_EMPTY_ROWS_FN = None
+            _B12X_QUANT_ROWS_FN = None
+    return _B12X_EMPTY_ROWS_FN, _B12X_QUANT_ROWS_FN
+
+
+def _get_cublas_mxfp8_weight_views(
+    layer: torch.nn.Module,
+    packed_weight: Any,
+    m: int,
+    k: int,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if (
+        not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or torch.compiler.is_compiling()
+        or bias is not None
+        or out_dtype != torch.bfloat16
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return None
+    if m < _CUBLAS_MXFP8_MIN_M or (m % 16) != 0 or (k % 128) != 0:
+        return None
+    n = getattr(packed_weight, "out_features", None)
+    in_features = getattr(packed_weight, "in_features", None)
+    padded_in_features = getattr(packed_weight, "padded_in_features", None)
+    if (
+        not isinstance(n, int)
+        or n < _CUBLAS_MXFP8_MIN_N
+        or n > _CUBLAS_MXFP8_MAX_N
+        or (n % 16) != 0
+        or in_features != k
+        or padded_in_features != k
+    ):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    pw_id = id(packed_weight)
+    cached = getattr(layer, "_cublas_mxfp8_weight_cache", None)
+    if cached is not None and cached[0] == pw_id:
+        return cached[1], cached[2]
+
+    weight_obj = getattr(packed_weight, "weight", None)
+    if weight_obj is None:
+        return None
+    w_val = getattr(weight_obj, "values", None)
+    scale_mma = getattr(weight_obj, "scale_mma", None)
+    if not isinstance(w_val, torch.Tensor) or not isinstance(scale_mma, torch.Tensor):
+        return None
+    if (
+        not w_val.is_cuda
+        or w_val.ndim != 2
+        or w_val.shape != (n, k)
+        or w_val.dtype != MXFP8_VALUE_DTYPE
+        or not w_val.is_contiguous()
+        or (w_val.data_ptr() % 16) != 0
+    ):
+        return None
+    expected_smma_shape = (32, 4, (n + 127) // 128, 4, k // 128, 1)
+    if (
+        not scale_mma.is_cuda
+        or scale_mma.ndim != 6
+        or scale_mma.shape != expected_smma_shape
+    ):
+        return None
+    perm = scale_mma.permute(5, 2, 4, 0, 1, 3)
+    if not perm.is_contiguous():
+        return None
+    w_sf = perm.view(-1).view(_E8M0_DTYPE)
+    layer._cublas_mxfp8_weight_cache = (pw_id, w_val, w_sf)
+    return w_val, w_sf
+
+
+def _try_cublas_mxfp8_packed(
+    layer: torch.nn.Module,
+    input_2d: torch.Tensor,
+    packed_weight: Any,
+    bias: torch.Tensor | None,
+) -> torch.Tensor | None:
+    if (
+        _E8M0_DTYPE is None
+        or not input_2d.is_cuda
+        or input_2d.dtype != torch.bfloat16
+        or not input_2d.is_contiguous()
+        or (input_2d.data_ptr() % 16) != 0
+    ):
+        return None
+    m, k = int(input_2d.shape[0]), int(input_2d.shape[1])
+    w_views = _get_cublas_mxfp8_weight_views(
+        layer, packed_weight, m, k, input_2d.dtype, bias
+    )
+    if w_views is None:
+        return None
+    empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+    if empty_rows_fn is None or quant_rows_fn is None:
+        return None
+
+    rows = empty_rows_fn(m, k, device=input_2d.device)
+    quant_rows_fn(
+        input_2d, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
+    )
+    a_val = rows.values
+    if a_val.ndim == 3 and a_val.shape[2] == 1:
+        a_val = a_val.squeeze(-1)
+    if (
+        a_val.ndim != 2
+        or a_val.shape != (m, k)
+        or not a_val.is_contiguous()
+        or (a_val.data_ptr() % 16) != 0
+    ):
+        return None
+    expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
+    if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
+        return None
+    a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
+    if not a_perm.is_contiguous():
+        return None
+    a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
+    w_val, w_sf = w_views
+    return _F_SCALED_MM(
+        a_val,
+        w_val.t(),
+        scale_a=a_sf,
+        scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+        scale_b=w_sf,
+        scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+        swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        output_dtype=torch.bfloat16,
+    )
+
+
+def _try_cublas_mxfp8_prequantized(
+    layer: torch.nn.Module,
+    x: QuantizedActivation,
+    bias: torch.Tensor | None,
+) -> torch.Tensor | None:
+    a_val = x.data
+    if (
+        _E8M0_DTYPE is None
+        or not a_val.is_cuda
+        or a_val.dtype != MXFP8_VALUE_DTYPE
+        or not a_val.is_contiguous()
+        or (a_val.data_ptr() % 16) != 0
+    ):
+        return None
+    m, k = int(a_val.shape[0]), int(a_val.shape[1])
+    packed_weight = layer.b12x_mxfp8_packed_weight
+    w_views = _get_cublas_mxfp8_weight_views(
+        layer, packed_weight, m, k, x.orig_dtype, bias
+    )
+    if w_views is None:
+        return None
+
+    scale = x.scale
+    if not isinstance(scale, torch.Tensor) or not scale.is_cuda:
+        return None
+    m_tiles = (m + 127) // 128
+    k_tiles = k // 128
+    if (
+        scale.ndim == 5
+        and scale.shape == (m_tiles, k_tiles, 32, 4, 4)
+        and scale.is_contiguous()
+    ):
+        a_sf = scale.view(-1).view(_E8M0_DTYPE)
+    elif scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE):
+        a_sf = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(_E8M0_DTYPE)
+    else:
+        return None
+
+    w_val, w_sf = w_views
+    return _F_SCALED_MM(
+        a_val,
+        w_val.t(),
+        scale_a=a_sf,
+        scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+        scale_b=w_sf,
+        scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+        swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        output_dtype=x.orig_dtype,
+    )
+
+
 def _apply_b12x_mxfp8_packed_linear(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -207,6 +428,10 @@ def _apply_b12x_mxfp8_packed_linear(
     ):
         packed_weight = padded_k_weight
     output_shape = [*x.shape[:-1], int(packed_weight.out_features)]
+
+    cublas_out = _try_cublas_mxfp8_packed(layer, input_2d, packed_weight, bias)
+    if cublas_out is not None:
+        return cublas_out.view(*output_shape)
 
     mxfp8 = _import_b12x_mxfp8()
     assert mxfp8 is not None
@@ -225,6 +450,9 @@ def _apply_b12x_mxfp8_prequantized_linear(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     assert x.quant_key == kMxfp8Dynamic and x.data.ndim == 2
+    cublas_out = _try_cublas_mxfp8_prequantized(layer, x, bias)
+    if cublas_out is not None:
+        return cublas_out
     mxfp8 = _import_b12x_mxfp8()
     assert mxfp8 is not None
     return mxfp8.mm(
