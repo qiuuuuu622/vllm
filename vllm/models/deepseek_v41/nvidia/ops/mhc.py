@@ -166,10 +166,12 @@ def ampere_projection_splits() -> tuple[int, ...]:
 # Minimum token count where SM12x fused CuTe DSL `PostCollapse` + DeepGEMM +
 # `StatsFinish` beats TileLang on RTX PRO 6000 (measured: TileLang leads at
 # M=512; fused CuTe DSL wins -4%..-12% at M=1024..2048 and -35% at M=4096 when
-# chunked to stay L2-resident).
+# chunked to stay L2-resident). 1408 rows (11x128) launches 176 CTAs (1 full
+# wave on 188 SMs vs 128 CTAs at 1024 or 2-wave spill at 1536), stays within
+# L2, and evenly divides 2816-row MoE pipeline chunks.
 SM12X_PREFILL_MHC_MIN_TOKENS = 1024
 SM12X_PREFILL_MHC_CHUNK_THRESHOLD = 2048
-SM12X_PREFILL_MHC_CHUNK_ROWS = 1024
+SM12X_PREFILL_MHC_CHUNK_ROWS = 1408
 
 
 def _sm12x_prefill_mhc(
