@@ -10,6 +10,7 @@ import pytest
 
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     _fit_sm120_indexed_tma_b_config,
+    _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config,
     _refine_sm120_grouped_masked_w4a16_tuning_config,
     _refine_sm120_indexed_w4a16_tuning_config,
     _refine_sm120_w4a16_tuning_config,
@@ -715,3 +716,127 @@ def test_sm120_indexed_refinement_skips_other_configs(
         )
 
     assert refined is raw
+
+
+def test_sm120_grouped_masked_mxfp8_mxfp4_large_m_s6_sk0(monkeypatch) -> None:
+    """SM120 GROUPED_MASKED MXFP8xMXFP4 promotes valid_shape_m > 8192 to
+    num_stages=6 and use_stream_k=False while leaving <=8192 (Decode) intact."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        lambda *args, **kwargs: 98_000,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.TuningConfig",
+        lambda **kw: SimpleNamespace(**kw),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.get_register_budget_error",
+        lambda *_args: None,
+        raising=False,
+    )
+
+    lc = SimpleNamespace(
+        num_experts=100,
+        shape_n=4608,
+        shape_k=5120,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=1_000_000_000,
+    )
+    small_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (48, 256, 64),
+        "warp_shape": (48, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+    }
+    large_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (64, 256, 64),
+        "warp_shape": (64, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+        "use_tma": True,
+    }
+    raw: list[list] = [
+        [0, 4096, small_cfg],
+        [4096, 1 << 30, large_cfg],
+    ]
+    raw_snapshot = [(lo, hi, dict(cfg)) for lo, hi, cfg in raw]
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined = _refine_sm120_w4a16_tuning_config(
+            lc,
+            raw,
+            gemm_type=_FakeGemmType.GROUPED_MASKED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            l2_cache_size=134_217_728,
+        )
+
+    assert [(lo, hi, dict(cfg)) for lo, hi, cfg in raw] == raw_snapshot
+    _assert_contiguous(refined)
+    # Decode range (<=8192) is untouched.
+    assert _lookup(refined, 2048)["num_stages"] == 4
+    assert _lookup(refined, 2048)["use_stream_k"] is True
+    assert _lookup(refined, 8192)["num_stages"] == 4
+    assert _lookup(refined, 8192)["use_stream_k"] is True
+    # Large-M prefill (>8192) splits and promotes to num_stages=6, stream_k=False.
+    assert _lookup(refined, 17600)["num_stages"] == 6
+    assert _lookup(refined, 17600)["use_stream_k"] is False
+
+    # SMEM overflow falls back to original num_stages=4 while keeping stream_k=False.
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        lambda *args, **kwargs: 120_000,
+        raising=False,
+    )
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        fallback = _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+            lc,
+            raw,
+            gemm_type=_FakeGemmType.GROUPED_MASKED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+        )
+    assert _lookup(fallback, 17600)["num_stages"] == 4
+    assert _lookup(fallback, 17600)["use_stream_k"] is False

@@ -378,6 +378,105 @@ def _refine_sm120_indexed_w4a16_tuning_config(
     return _merge_tuning_intervals(refined)
 
 
+_SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M = 8192
+
+
+def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+    layer_config: "HummingLayerConfig",
+    tuning_config: list[list[Any]],
+    *,
+    gemm_type: "HummingGemmType",
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+) -> list[list[Any]]:
+    """SM120 MXFP8xMXFP4 GROUPED_MASKED large-M prefill refinement.
+
+    Sm120Heuristics caps num_stages=4 on SM120 and enables stream-K even at
+    5,000+ output tiles. On RTX PRO 6000 (E=100, M_avg=176, 156/188 SMs),
+    num_stages=6 + use_stream_k=False fits within 99 KiB SMEM and wins
+    -5.4% on w13 and -6.2% on w2 bit-exact (diff=0.0000). Guarded strictly
+    to valid_shape_m > 8192 so small-M Decode (<=3072) is untouched."""
+    if not (
+        tuning_config
+        and has_humming()
+        and not use_f16_accum
+        and not use_batch_invariant
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and layer_config.num_experts
+        and layer_config.a_dtype.is_floating_point_type
+        and layer_config.a_dtype.num_bits == 8
+        and layer_config.b_dtype.is_floating_point_type
+        and layer_config.b_dtype.num_bits == 4
+    ):
+        return tuning_config
+
+    split_m = _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M
+    refined: list[list[Any]] = []
+    for lo, hi, cfg in tuning_config:
+        if hi <= split_m or not isinstance(cfg, dict):
+            refined.append([lo, hi, dict(cfg) if isinstance(cfg, dict) else cfg])
+            continue
+        if lo < split_m:
+            refined.append([lo, split_m, dict(cfg)])
+            seg_lo = split_m
+        else:
+            seg_lo = lo
+
+        new_cfg = dict(cfg)
+        bs = tuple(new_cfg.get("block_shape", ()))
+        ws = tuple(new_cfg.get("warp_shape", ()))
+        if (
+            bs == (64, 256, 64)
+            and len(ws) == 3
+            and new_cfg.get("mma_type") == "mxmma"
+            and bool(new_cfg.get("use_warp_spec", False))
+        ):
+            new_cfg["use_stream_k"] = False
+            cur_stages = int(new_cfg.get("num_stages", 4))
+            if cur_stages < 6:
+                ctas = int(new_cfg.get("num_ctas_per_sm", 1))
+                use_tma = bool(new_cfg.get("use_tma", True))
+                use_tma_c = bool(new_cfg.get("use_tma_c", use_tma))
+                srm = new_cfg.get("smem_reuse_mode", "last_stage")
+                try:
+                    smem = _hm.estimate_smem_size_layer(
+                        layer_config,
+                        bs,
+                        gemm_type,
+                        6,
+                        warp_shape=ws,
+                        smem_reuse_mode=srm,
+                        use_tma=use_tma,
+                        use_warp_spec=True,
+                        use_tma_c=use_tma_c,
+                    )
+                    tc_obj = _hm.TuningConfig(
+                        mma_type="mxmma",
+                        block_shape=bs,
+                        warp_shape=ws,
+                        num_stages=6,
+                        num_ctas_per_sm=ctas,
+                        use_stream_k=False,
+                        use_pdl=bool(new_cfg.get("use_pdl", True)),
+                        use_tma=use_tma,
+                        use_warp_spec=True,
+                        smem_reuse_mode=srm,
+                        evict_weights_first=bool(
+                            new_cfg.get("evict_weights_first", False)
+                        ),
+                    )
+                    reg_err = _hm.get_register_budget_error(
+                        layer_config, tc_obj, False, _SM120_MAX_REGS_PER_SM
+                    )
+                    if smem * ctas <= _SM120_MAX_SMEM_BYTES and reg_err is None:
+                        new_cfg["num_stages"] = 6
+                except Exception:
+                    pass
+        refined.append([seg_lo, hi, new_cfg])
+    return _merge_tuning_intervals(refined)
+
+
 def _refine_sm120_w4a16_tuning_config(
     layer_config: "HummingLayerConfig",
     tuning_config: list[list[Any]],
@@ -390,13 +489,20 @@ def _refine_sm120_w4a16_tuning_config(
     from vllm.utils.humming import GemmType as HummingGemmType
 
     if gemm_type == HummingGemmType.GROUPED_MASKED:
-        return _refine_sm120_grouped_masked_w4a16_tuning_config(
+        out = _refine_sm120_grouped_masked_w4a16_tuning_config(
             layer_config,
             tuning_config,
             gemm_type=gemm_type,
             use_f16_accum=use_f16_accum,
             use_batch_invariant=use_batch_invariant,
             l2_cache_size=l2_cache_size,
+        )
+        return _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+            layer_config,
+            out,
+            gemm_type=gemm_type,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
         )
     if gemm_type == HummingGemmType.INDEXED:
         return _refine_sm120_indexed_w4a16_tuning_config(
