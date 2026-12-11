@@ -428,13 +428,14 @@ def _sm12x_prefill_shifted_post_pre(
         except Exception:
             wait_pending_chunk_combine(pending)
             raise
-        _tail_state: list[Any] = [pending, _run_range]
+        _tail_state: list[tuple[PendingChunkCombine, Callable[[int, int], None]]] = [
+            (pending, _run_range)
+        ]
 
         def _finish_tail() -> None:
             if not _tail_state:
                 return
-            pend, run_fn = _tail_state
-            _tail_state.clear()
+            pend, run_fn = _tail_state.pop()
             wait_pending_chunk_combine(pend)
             run_fn(ready_rows, num_tokens)
 
