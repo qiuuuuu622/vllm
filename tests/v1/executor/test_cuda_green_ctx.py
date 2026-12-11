@@ -22,6 +22,7 @@ from vllm.utils.cuda_green_ctx import (
     CommComputeGreenCtx,
     align_comm_green_ctx_sms,
     get_comm_compute_green_ctx,
+    get_or_create_compute_aux_stream,
     get_sm_count_constraint,
     maybe_create_comm_compute_green_ctx,
     min_comm_sms_for_rdma_legacy,
@@ -2186,3 +2187,75 @@ def test_maybe_make_prepare_finalize_shares_dbo_dispatch_out_across_20_layers(
     assert alloc_calls == 10
     mgr.destroy()
     assert mgr.get_pipeline_dispatch_out_cache() == {}
+
+
+def test_get_or_create_compute_aux_stream_caches_and_fails_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert get_or_create_compute_aux_stream(0) is None
+
+    comm_s = SimpleNamespace(cuda_stream=1001)
+    comp_s = SimpleNamespace(cuda_stream=2002)
+    gc_mod._COMM_COMPUTE_GREEN_CTXS[0] = CommComputeGreenCtx(
+        device_index=0,
+        comm_stream=comm_s,  # type: ignore[arg-type]
+        compute_stream=comp_s,  # type: ignore[arg-type]
+        comm_sms=32,
+        compute_sms=156,
+        total_sms=188,
+        backend="driver",
+    )
+
+    calls: list[tuple[str, Any]] = []
+    fake_driver = types.ModuleType("cuda.bindings.driver")
+    fake_driver.CUstream_flags = SimpleNamespace(  # type: ignore[attr-defined]
+        CU_STREAM_NON_BLOCKING=1
+    )
+
+    def _get_gctx(stream_handle: int):
+        calls.append(("get_gctx", stream_handle))
+        return (0, 9999)
+
+    def _create_stream(gctx_h: int, flags: int, prio: int):
+        calls.append(("create", (gctx_h, flags, prio)))
+        return (0, 7777)
+
+    fake_driver.cuStreamGetGreenCtx = _get_gctx  # type: ignore[attr-defined]
+    fake_driver.cuGreenCtxStreamCreate = _create_stream  # type: ignore[attr-defined]
+    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_bindings.driver = fake_driver  # type: ignore[attr-defined]
+    fake_cuda_pkg = types.ModuleType("cuda")
+    fake_cuda_pkg.bindings = fake_bindings  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda_pkg)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
+
+    created_external: list[tuple[int, Any]] = []
+
+    def _fake_external(ptr: int, device: Any = None) -> Any:
+        s = SimpleNamespace(cuda_stream=ptr, device=device)
+        created_external.append((ptr, device))
+        return s
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _fake_external)
+
+    aux1 = get_or_create_compute_aux_stream(0)
+    aux2 = get_or_create_compute_aux_stream(torch.device("cuda", 0))
+    assert aux1 is not None and aux1 is aux2
+    assert calls == [("get_gctx", 2002), ("create", (9999, 1, 0))]
+    assert created_external == [(7777, torch.device("cuda", 0))]
+
+    # Reset clears the aux cache and driver error fails open to None.
+    reset_comm_compute_green_ctx_cache()
+    assert get_or_create_compute_aux_stream(0) is None
+    gc_mod._COMM_COMPUTE_GREEN_CTXS[0] = CommComputeGreenCtx(
+        device_index=0,
+        comm_stream=comm_s,  # type: ignore[arg-type]
+        compute_stream=comp_s,  # type: ignore[arg-type]
+        comm_sms=32,
+        compute_sms=156,
+        total_sms=188,
+        backend="driver",
+    )
+    fake_driver.cuStreamGetGreenCtx = lambda _s: (1, 0)  # type: ignore[attr-defined]
+    assert get_or_create_compute_aux_stream(0) is None

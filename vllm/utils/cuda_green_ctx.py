@@ -60,6 +60,7 @@ class CommComputeGreenCtx:
 
 
 _COMM_COMPUTE_GREEN_CTXS: dict[int, CommComputeGreenCtx] = {}
+_COMPUTE_AUX_STREAMS: dict[int, tuple[torch.cuda.Stream, Any]] = {}
 
 
 def get_sm_count_constraint(major: int, minor: int) -> tuple[int, int]:
@@ -580,6 +581,62 @@ def get_comm_compute_green_ctx(
     return _COMM_COMPUTE_GREEN_CTXS.get(device_index)
 
 
+def get_or_create_compute_aux_stream(
+    device: torch.device | int | None = None,
+) -> torch.cuda.Stream | None:
+    """Return a cached non-blocking auxiliary stream inside the compute
+    Green Context (disjoint from comm SMs, concurrent with compute_stream).
+    Fails open to ``None`` when no Green Context is active."""
+    ctx = get_comm_compute_green_ctx(device)
+    if ctx is None:
+        return None
+    cached = _COMPUTE_AUX_STREAMS.get(ctx.device_index)
+    if cached is not None:
+        return cached[0]
+    try:
+        import cuda.bindings.driver as driver
+
+        gctx_h = _check_driver_result(
+            driver.cuStreamGetGreenCtx(int(ctx.compute_stream.cuda_stream)),
+            "cuStreamGetGreenCtx",
+        )
+        if not gctx_h:
+            return None
+        raw_stream = _check_driver_result(
+            driver.cuGreenCtxStreamCreate(
+                gctx_h,
+                driver.CUstream_flags.CU_STREAM_NON_BLOCKING,
+                0,
+            ),
+            "cuGreenCtxStreamCreate(compute_aux)",
+        )
+        aux_stream = cast(
+            torch.cuda.Stream,
+            torch.cuda.ExternalStream(
+                int(raw_stream),
+                device=torch.device("cuda", ctx.device_index),
+            ),
+        )
+        _COMPUTE_AUX_STREAMS[ctx.device_index] = (aux_stream, raw_stream)
+        logger.info_once(
+            "CUDA Green Context compute aux stream active on cuda:%d "
+            "(%d compute SMs, isolated from %d comm SMs).",
+            ctx.device_index,
+            ctx.compute_sms,
+            ctx.comm_sms,
+        )
+        return aux_stream
+    except Exception as exc:  # noqa: BLE001 - optional driver path
+        logger.warning_once(
+            "Failed to create compute Green Context aux stream on cuda:%d "
+            "(%s); falling back to standard prefetch stream.",
+            ctx.device_index,
+            exc,
+        )
+        return None
+
+
 def reset_comm_compute_green_ctx_cache() -> None:
     """Clear cached Green Contexts (for unit tests)."""
     _COMM_COMPUTE_GREEN_CTXS.clear()
+    _COMPUTE_AUX_STREAMS.clear()

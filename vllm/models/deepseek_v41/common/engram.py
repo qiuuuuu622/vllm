@@ -126,6 +126,14 @@ def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | N
     ):
         # Measured on GB200.
         return 36864, 4096
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(
+        120, device.index or 0
+    ):
+        # Measured on RTX PRO 6000 SM120 with a 94 GiB /dev/shm THP table:
+        # sorting cuts lookup 11.6 -> 6.7 ms (-42%) and reduces concurrent
+        # b12x persistent GEMM drag +11.3 -> +1.7 ms at cap=8; Decode
+        # (<=12288 rows) stays unsorted.
+        return 32768, None
     if current_platform.is_rocm():
         # Measured on MI355X with a 94 GiB table: unsorted lookups from 49K rows
         # take 4x longer than sorted ones; never inline.
@@ -152,11 +160,19 @@ def _engram_lookup_launch_config(
     """
     half_sms = max(1, num_sms // 2)
     if background and cpu_offload:
-        cap = (
-            envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
-            if prefetch_max_ctas is None
-            else prefetch_max_ctas
-        )
+        if prefetch_max_ctas is not None:
+            cap = prefetch_max_ctas
+        elif (
+            "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        ):
+            # Measured on RTX PRO 6000 SM120 with sorted 94 GiB /dev/shm lookup:
+            # cap=8 cuts 4x b12x persistent GEMM drag +4.08 -> +1.69 ms (vs
+            # +11.33 ms unsorted cap=16) and Cake Attention drag to +0.53 ms.
+            cap = 8
+        else:
+            cap = envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
         if cap > 0:
             max_grid = min(half_sms, cap)
             block_r = 16
@@ -2509,6 +2525,14 @@ class Engram(nn.Module):
             self.embed_tokens.lookup(hash_ids, rows)
         else:
             stream = self._prefetch_stream
+            if not torch.cuda.is_current_stream_capturing():
+                from vllm.utils.cuda_green_ctx import (
+                    get_or_create_compute_aux_stream,
+                )
+
+                aux_stream = get_or_create_compute_aux_stream(hash_ids.device)
+                if aux_stream is not None:
+                    stream = aux_stream
             assert stream is not None
             stream.wait_stream(current)
             # Keep temporary hash storage alive until lookup finishes reading it.
