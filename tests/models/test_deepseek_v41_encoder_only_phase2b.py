@@ -5138,3 +5138,60 @@ def test_scheduler_metadata_only_feature_fails_closed_with_retryable_error():
     assert err.code == "missing_encoder_input"
     assert err.retryable is True
     assert "uuid:img-decode-1" in err.message
+
+
+def test_boundary_cache_store_sparse_slots_and_tp1_padding():
+    """Verify `DeepseekV4BoundaryCache.store` handles TP=1 (`block_size=1`,
+    `pad_bytes=496 > 256`), sparse valid tail slots, null-block slots (< block_size),
+    and `PAD_SLOT_ID` (-1) cleanly on both CPU and CUDA (Triton fast path)."""
+    from vllm.models.deepseek_v41.boundary_cache import DeepseekV4BoundaryCache
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        for tp_size, tp_rank in ((1, 0), (4, 2)):
+            bc = DeepseekV4BoundaryCache(
+                hidden_size=5120,
+                hc_mult=4,
+                window_size=128,
+                model_dtype=torch.bfloat16,
+                prefix=f"test_store_{dev.type}_{tp_size}_{tp_rank}",
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                max_block_size=32,
+                register_context=False,
+            )
+            num_blocks = 64
+            kv = torch.full(
+                (num_blocks, bc.local_shards, bc.block_size, bc.row_bytes),
+                0xAB,
+                dtype=torch.uint8,
+                device=dev,
+            )
+            kv[0].zero_()
+            bc.bind_kv_cache(kv)
+
+            num_tokens = 32
+            res = torch.randn(num_tokens, 4, 5120, dtype=torch.bfloat16, device=dev)
+            pm = torch.randn(num_tokens, 4, dtype=torch.float32, device=dev)
+            slots = torch.full((num_tokens,), -1, dtype=torch.int64, device=dev)
+            slots[2] = 0
+            valid_slots = torch.arange(
+                bc.block_size, bc.block_size + 6, dtype=torch.int64, device=dev
+            )
+            slots[-6:] = valid_slots
+
+            bc.store(res, pm, slots)
+            assert int(kv[0].sum().item()) == 0
+            loaded_res, loaded_pm = bc.load_full(
+                valid_slots,
+                all_gather_fn=(
+                    (lambda t, dim: t) if tp_size > 1 else None
+                ),
+            )
+            expected_res = res[-6:, :, bc.hidden_start : bc.hidden_end]
+            assert torch.equal(loaded_res, expected_res)
+            assert torch.equal(loaded_pm, pm[-6:])
+

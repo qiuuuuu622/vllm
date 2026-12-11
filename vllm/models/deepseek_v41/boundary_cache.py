@@ -44,6 +44,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.deepseek_v41.common.ops.packed_all_gather import (
     all_gather_coalesced_rows,
 )
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
@@ -69,6 +70,83 @@ _BOUNDARY_PAGE_TARGET_BYTES = 57_344
 _BOUNDARY_PAGE_ALIGNMENT = 512
 _BOUNDARY_ROW_ALIGNMENT = 16
 _BOUNDARY_CANONICAL_SHARDS = 8
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_kb",
+        "stride_kh",
+        "stride_kn",
+        "stride_rt",
+        "stride_rh",
+        "stride_pt",
+        "stride_sm",
+    ]
+)
+def _store_boundary_cache_kernel(
+    kv_ptr,
+    res_ptr,
+    pm_ptr,
+    slot_ptr,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_rt,
+    stride_rh,
+    stride_pt,
+    stride_sm,
+    block_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    shard_hidden_bytes: tl.constexpr,
+    shard_residual_bytes: tl.constexpr,
+    pre_mix_offset: tl.constexpr,
+    pre_mix_bytes: tl.constexpr,
+    row_bytes: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    shard = tl.program_id(1).to(tl.int64)
+
+    slot = tl.load(slot_ptr + tok * stride_sm).to(tl.int64)
+    if slot < block_size:
+        return
+
+    block_idx = slot // block_size
+    block_off = slot % block_size
+    base_kv = block_idx * stride_kb + shard * stride_kh + block_off * stride_kn
+    res_tok_base = tok * stride_rt + shard * shard_hidden_bytes
+
+    for hc in tl.static_range(0, hc_mult):
+        src_hc = res_tok_base + hc * stride_rh
+        dst_hc = base_kv + hc * shard_hidden_bytes
+        for off in range(0, shard_hidden_bytes, BLOCK_BYTES):
+            offs = off + tl.arange(0, BLOCK_BYTES)
+            mask = offs < shard_hidden_bytes
+            vals = tl.load(res_ptr + src_hc + offs.to(tl.int64), mask=mask)
+            tl.store(kv_ptr + dst_hc + offs.to(tl.int64), vals, mask=mask)
+
+    zeros = tl.zeros((BLOCK_BYTES,), dtype=tl.uint8)
+    for off in range(shard_residual_bytes, pre_mix_offset, BLOCK_BYTES):
+        offs = off + tl.arange(0, BLOCK_BYTES)
+        mask = offs < pre_mix_offset
+        tl.store(kv_ptr + base_kv + offs.to(tl.int64), zeros, mask=mask)
+
+    pm_base = tok * stride_pt
+    for off in range(0, pre_mix_bytes, BLOCK_BYTES):
+        offs = off + tl.arange(0, BLOCK_BYTES)
+        mask = offs < pre_mix_bytes
+        pvals = tl.load(pm_ptr + pm_base + offs.to(tl.int64), mask=mask)
+        tl.store(
+            kv_ptr + base_kv + pre_mix_offset + offs.to(tl.int64),
+            pvals,
+            mask=mask,
+        )
+
+    pad_start = pre_mix_offset + pre_mix_bytes
+    for off in range(pad_start, row_bytes, BLOCK_BYTES):
+        offs = off + tl.arange(0, BLOCK_BYTES)
+        mask = offs < row_bytes
+        tl.store(kv_ptr + base_kv + offs.to(tl.int64), zeros, mask=mask)
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,6 +531,59 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
         num_tokens = min(residual.shape[0], pre_mix.shape[0], slot_mapping.shape[0])
         if num_tokens == 0:
             return
+        if (
+            HAS_TRITON
+            and self.kv_cache.is_cuda
+            and residual.is_cuda
+            and pre_mix.is_cuda
+            and slot_mapping.is_cuda
+            and self.kv_cache.device
+            == residual.device
+            == pre_mix.device
+            == slot_mapping.device
+            and self.kv_cache.ndim == 4
+            and self.kv_cache.dtype == torch.uint8
+            and self.kv_cache.stride(3) == 1
+            and residual.ndim == 3
+            and residual.dtype == self.model_dtype
+            and residual.stride(2) == 1
+            and pre_mix.ndim == 2
+            and pre_mix.dtype == torch.float32
+            and pre_mix.stride(1) == 1
+            and slot_mapping.ndim == 1
+            and slot_mapping.dtype in (torch.int32, torch.int64)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            res_local = residual[:num_tokens, :, self.hidden_start : self.hidden_end]
+            res_u8 = res_local.view(torch.uint8)
+            pm_u8 = pre_mix[:num_tokens].view(torch.uint8)
+            slots_1d = slot_mapping[:num_tokens]
+            shard_hidden_bytes = self.shard_hidden_size * get_dtype_size(
+                self.model_dtype
+            )
+            _store_boundary_cache_kernel[(num_tokens, self.local_shards)](
+                self.kv_cache,
+                res_u8,
+                pm_u8,
+                slots_1d,
+                self.kv_cache.stride(0),
+                self.kv_cache.stride(1),
+                self.kv_cache.stride(2),
+                res_u8.stride(0),
+                res_u8.stride(1),
+                pm_u8.stride(0),
+                slots_1d.stride(0),
+                block_size=self.block_size,
+                hc_mult=self.hc_mult,
+                shard_hidden_bytes=shard_hidden_bytes,
+                shard_residual_bytes=self.shard_residual_bytes,
+                pre_mix_offset=self.pre_mix_offset,
+                pre_mix_bytes=self.pre_mix_bytes,
+                row_bytes=self.row_bytes,
+                BLOCK_BYTES=256,
+            )
+            return
+
         slots = slot_mapping[:num_tokens].to(torch.int64)
         valid = slots >= self.block_size
         safe_slots = torch.where(valid, slots, slots.new_zeros(()))
