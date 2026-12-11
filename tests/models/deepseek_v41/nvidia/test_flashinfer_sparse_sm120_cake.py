@@ -424,17 +424,21 @@ def test_cake_decode_safe_fallback_to_sparse_footer(
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("swa_only", "expected_format"),
-    [(False, "fp8_dsv41_fp4_ca"), (True, "fp8_dsv41")],
+    ("swa_only", "expected_backend", "expected_format"),
+    [
+        (False, "cake", "fp8_dsv41_fp4_ca"),
+        (True, "sparse", "fp8_dsv41"),
+    ],
 )
-def test_footer_prefill_uses_sparse_backend_and_logical_indices(
+def test_footer_prefill_backend_routing_and_logical_indices(
     swa_only: bool,
+    expected_backend: str,
     expected_format: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Prefill in footer mode routes through backend='sparse' with footer
-    kv_cache_format ('fp8_dsv41_fp4_ca' for dual, 'fp8_dsv41' for SWA-only)
-    and logical slot indices (row_span=None)."""
+    """Prefill in footer mode routes dual-cache compressed layers through
+    backend='cake' (fp8_dsv41_fp4_ca), keeps SWA-only layers on
+    backend='sparse' (fp8_dsv41), and uses logical slot indices (row_span=None)."""
     num_tokens = 16
     attn, swa_kv, compressed_kv = _make_sm120_footer_attn(
         swa_only=swa_only,
@@ -506,10 +510,112 @@ def test_footer_prefill_uses_sparse_backend_and_logical_indices(
     )
 
     assert len(calls) == 1
-    assert calls[0]["backend"] == "sparse"
+    assert calls[0]["backend"] == expected_backend
     assert calls[0]["kv_cache_format"] == expected_format
     if not swa_only:
         assert recorded_row_spans == [None]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("reason", "attn_kwargs", "swa_width", "extra_width", "non_contiguous"),
+    [
+        ("extra_exceeds_512", {"swa_only": False}, 128, 516, False),
+        ("extra_unaligned", {"swa_only": False}, 128, 30, False),
+        ("swa_exceeds_128", {"swa_only": False}, 132, 32, False),
+        ("non_contiguous_indices", {"swa_only": False}, 128, 32, True),
+        (
+            "cake_disabled",
+            {"swa_only": False, "use_cake_decode": False},
+            128,
+            32,
+            False,
+        ),
+        (
+            "fp8_compressed_528b",
+            {"swa_only": False, "compressed_row_bytes": 528},
+            128,
+            32,
+            False,
+        ),
+    ],
+)
+def test_cake_prefill_safe_fallback_to_sparse(
+    reason: str,
+    attn_kwargs: dict[str, Any],
+    swa_width: int,
+    extra_width: int,
+    non_contiguous: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsupported prefill index widths, non-contiguous slices, or ineligible
+    cache formats safely fall back to backend='sparse'."""
+    del reason
+    num_tokens = 16
+    attn, swa_kv, compressed_kv = _make_sm120_footer_attn(
+        padded_heads=64, **attn_kwargs
+    )
+    workspace = torch.zeros(1024, dtype=torch.uint8)
+    monkeypatch.setattr(
+        DeepseekV4FlashInferSM120Attention,
+        "_get_workspace",
+        staticmethod(lambda _device: workspace),
+    )
+
+    q = torch.randn((num_tokens, 64, 512), dtype=torch.bfloat16)
+    output = torch.empty_like(q)
+    swa_indices = torch.zeros((num_tokens, swa_width), dtype=torch.int32)
+    if non_contiguous:
+        swa_indices = torch.zeros((num_tokens, swa_width * 2), dtype=torch.int32)[
+            :, ::2
+        ]
+    swa_metadata = types.SimpleNamespace(
+        num_decodes=0,
+        num_prefills=1,
+        num_decode_tokens=0,
+        num_prefill_tokens=num_tokens,
+        query_start_loc_cpu=torch.tensor([0, num_tokens], dtype=torch.int32),
+        prefill_swa_indices=swa_indices,
+        prefill_swa_lens=torch.full((num_tokens,), swa_width, dtype=torch.int32),
+        is_valid_token=torch.ones(num_tokens, dtype=torch.bool),
+        token_to_req_indices=torch.zeros(num_tokens, dtype=torch.int32),
+    )
+
+    def _fake_global_topk(*args: Any, row_span: int | None = None) -> tuple:
+        del args, row_span
+        return (
+            torch.zeros((num_tokens, extra_width), dtype=torch.int32),
+            torch.full((num_tokens,), extra_width, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(
+        fi_sparse_mod, "compute_global_topk_indices_and_lens", _fake_global_topk
+    )
+    attn_metadata = types.SimpleNamespace(
+        block_table=torch.zeros((1, 4), dtype=torch.int32),
+        block_size=64,
+        prefill_global_topk={},
+    )
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        fi_sparse_mod,
+        "flashinfer_trtllm_batch_decode_sparse_mla_dsv4",
+        lambda **kw: calls.append(kw) or kw["out"],
+    )
+
+    attn._forward_prefill(
+        q=q,
+        compressed_k_cache=compressed_kv,
+        swa_k_cache=swa_kv,
+        output=output,
+        attn_metadata=attn_metadata,  # type: ignore[arg-type]
+        swa_metadata=swa_metadata,  # type: ignore[arg-type]
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["backend"] == "sparse"
+    assert calls[0]["kv_cache_format"] == attn._kv_cache_format
 
 
 @pytest.mark.cpu_test
