@@ -2602,6 +2602,91 @@ class Engram(nn.Module):
         rows = tensor_model_parallel_all_gather(rows, dim=1)
         return rows[:, : self.embed_tokens.n_hash_cols]
 
+    def try_precompute_wkv_cublas(
+        self,
+        hash_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Precompute `wkv` via non-persistent cuBLASLt so it overlaps cleanly
+        with a pending deferred final-chunk RDMA combine (`C(last)`)."""
+        if (
+            type(self) is not Engram
+            or self._batch is not None
+            or self.kv_shards != 1
+            or self._gather_columns is not None
+            or self.use_sequence_parallel
+            or self.embed_tokens.tp_size != 1
+            or self.embed_tokens.dp_size != 1
+        ):
+            return None
+        num_kv_tokens = int(hash_ids.shape[0])
+        if num_kv_tokens < 16 or (
+            self.wkv_row is not None and num_kv_tokens <= ROW_PARALLEL_WKV_MAX_ROWS
+        ):
+            return None
+        if (
+            type(self.wkv) is not ColumnParallelLinear
+            or getattr(self.wkv, "requires_unquantized_input", False)
+            or getattr(self.wkv, "bias", None) is not None
+            or getattr(self.wkv, "gather_output", False)
+            or getattr(self.wkv, "return_bias", True)
+            or int(self.wkv.output_size_per_partition) != (self.hc_mult + 1) * self.dim
+            or envs.VLLM_BATCH_INVARIANT
+            or torch.compiler.is_compiling()
+            or not hash_ids.is_cuda
+        ):
+            return None
+        try:
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                B12xMxfp8LinearKernel,
+                apply_cublas_mxfp8_packed_linear_out,
+            )
+        except ImportError:
+            return None
+        qm = getattr(self.wkv, "quant_method", None)
+        kernel = getattr(qm, "kernel", None)
+        if kernel is None:
+            kernel = getattr(getattr(qm, "scheme", None), "kernel", None)
+        if type(kernel) is not B12xMxfp8LinearKernel:
+            return None
+        if getattr(self.wkv, "b12x_mxfp8_packed_weight", None) is None:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+
+        emb = self.embed(hash_ids).flatten(-2)
+        if emb.dtype != torch.bfloat16:
+            return None
+        if not emb.is_contiguous():
+            emb = emb.contiguous()
+
+        head = (num_kv_tokens // 16) * 16
+        kv = torch.empty(
+            (num_kv_tokens, int(self.wkv.output_size_per_partition)),
+            dtype=emb.dtype,
+            device=emb.device,
+        )
+        ok = apply_cublas_mxfp8_packed_linear_out(self.wkv, emb[:head], kv[:head])
+        if not ok:
+            return None
+        logger.info_once("Engram wkv cuBLASLt overlap with deferred C(last) active")
+        return (kv, emb[head:] if head < num_kv_tokens else None)
+
+    def finish_from_precomputed_wkv(
+        self,
+        hidden_states: torch.Tensor,
+        kv: torch.Tensor,
+        emb_tail: torch.Tensor | None,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        num_kv_tokens = int(kv.shape[0])
+        if emb_tail is not None:
+            head = num_kv_tokens - int(emb_tail.shape[0])
+            kv[head:].copy_(self.wkv(emb_tail))
+        assert token_mask is None or token_mask.shape == (num_kv_tokens,)
+        return self._post_wkv(
+            hidden_states, kv, token_mask, num_kv_tokens, sharded=False
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,

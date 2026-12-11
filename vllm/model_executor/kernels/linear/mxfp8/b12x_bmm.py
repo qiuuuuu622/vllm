@@ -13,6 +13,7 @@ from typing import Any, Literal, overload
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
     mxfp8_quantize,
@@ -35,11 +36,22 @@ from vllm.utils.b12x import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import current_stream
+from vllm.v1.worker.ubatching import dbo_enabled
 
-from .b12x import B12xMxfp8LinearKernel
+from .b12x import (
+    _ATEN_SCALED_MM_V2_OUT,
+    _CUBLAS_MXFP8_AVAILABLE,
+    _E8M0_DTYPE,
+    _SCALING_TYPE,
+    _SWIZZLE_TYPE,
+    B12xMxfp8LinearKernel,
+    _get_b12x_row_quantizers,
+)
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _GROUPED_DENSE_ALIGN = 128
+_CUBLAS_BMM_MIN_M = 4096
+_CUBLAS_BMM_AUX_STREAMS: dict[int, torch.cuda.Stream] = {}
 _GROUPED_PLAN_CACHE: dict[tuple[object, ...], Any] = {}
 _INIT_SCALES_KWARG_SUPPORT: weakref.WeakKeyDictionary[Any, bool] = (
     weakref.WeakKeyDictionary()
@@ -309,6 +321,229 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
     )
 
 
+def _try_cublas_grouped_dense_gemm(
+    x_q: Any,
+    packed: PackedGroupedMxfp8Weight,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    return_mxfp8_mma: bool = False,
+) -> torch.Tensor | QuantizedActivation | None:
+    """Large-M zero-copy 2-stream cuBLASLt fast path for grouped MXFP8 BMM.
+
+    Runs even groups on `cur_stream` and odd groups on a per-device cached aux
+    stream using `aten._scaled_mm_v2.out` directly into `[T, G, N]` (or
+    `[T, G*N]` when `return_mxfp8_mma=True`, followed by CuTe row quantization).
+    Returns `None` if any Gate-1 guard fails so callers fall back to `b12x.mm`.
+    """
+    # 1. Cheap non-CUDA guards first so CPU tests short-circuit cleanly.
+    if (
+        not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or _ATEN_SCALED_MM_V2_OUT is None
+    ):
+        return None
+    if tokens < _CUBLAS_BMM_MIN_M or (tokens % 16) != 0:
+        return None
+    g_count = packed.num_groups
+    k_dim = packed.in_features
+    n_dim = packed.out_features
+    if g_count < 2 or (k_dim % 128) != 0 or (n_dim % 128) != 0:
+        return None
+    if (
+        out_dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+        or dbo_enabled()
+    ):
+        return None
+
+    # 2. Validate activation & packed weight tensor layouts and devices.
+    x_val = getattr(x_q, "values", None)
+    x_smma = getattr(x_q, "scale_mma", None)
+    w_val = packed.values
+    w_smma = packed.scale_mma
+    if (
+        not isinstance(x_val, torch.Tensor)
+        or not isinstance(x_smma, torch.Tensor)
+        or not isinstance(w_val, torch.Tensor)
+        or not isinstance(w_smma, torch.Tensor)
+    ):
+        return None
+    if (
+        not x_val.is_cuda
+        or not x_smma.is_cuda
+        or not w_val.is_cuda
+        or not w_smma.is_cuda
+    ):
+        return None
+    device = x_val.device
+    if x_smma.device != device or w_val.device != device or w_smma.device != device:
+        return None
+    if (
+        x_val.dtype != MXFP8_VALUE_DTYPE
+        or w_val.dtype != MXFP8_VALUE_DTYPE
+        or x_val.ndim != 3
+        or x_val.shape != (tokens, k_dim, g_count)
+        or x_val.stride() != (k_dim, 1, tokens * k_dim)
+        or (x_val.data_ptr() % 16) != 0
+        or w_val.ndim != 3
+        or w_val.shape != (n_dim, k_dim, g_count)
+        or w_val.stride() != (k_dim, 1, n_dim * k_dim)
+        or (w_val.data_ptr() % 16) != 0
+    ):
+        return None
+
+    # 3. Validate 6D MMA scale layouts and zero-copy contiguous views.
+    m_tiles = (tokens + 127) // 128
+    n_tiles = (n_dim + 127) // 128
+    k_tiles = k_dim // 128
+    if (
+        x_smma.ndim != 6
+        or x_smma.shape != (32, 4, m_tiles, 4, k_tiles, g_count)
+        or x_smma.element_size() != 1
+        or w_smma.ndim != 6
+        or w_smma.shape != (32, 4, n_tiles, 4, k_tiles, g_count)
+        or w_smma.element_size() != 1
+    ):
+        return None
+    a_sf_all = x_smma.permute(5, 2, 4, 0, 1, 3)
+    b_sf_all = w_smma.permute(5, 2, 4, 0, 1, 3)
+    if not a_sf_all.is_contiguous() or not b_sf_all.is_contiguous():
+        return None
+
+    # 4. Stream capture & caller stream identity guard.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    cur_stream = torch.cuda.current_stream(device)
+    if stream is not None:
+        if isinstance(stream, int) and not isinstance(stream, bool):
+            if stream != cur_stream.cuda_stream:
+                return None
+        elif isinstance(stream, torch.cuda.Stream):
+            if stream.cuda_stream != cur_stream.cuda_stream:
+                return None
+        else:
+            return None
+
+    # 5. Resolve row quantizer before launching any GEMM when returning MMA.
+    empty_rows_fn: Any = None
+    quant_rows_fn: Any = None
+    if return_mxfp8_mma:
+        empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+        if empty_rows_fn is None or quant_rows_fn is None:
+            return None
+
+    total_k = g_count * n_dim
+    if return_mxfp8_mma:
+        out_buf = torch.empty((tokens, total_k), dtype=out_dtype, device=device)
+    else:
+        out_buf = torch.empty((tokens, g_count, n_dim), dtype=out_dtype, device=device)
+    if (out_buf.data_ptr() % 16) != 0:
+        return None
+
+    dev_idx = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    aux_stream = _CUBLAS_BMM_AUX_STREAMS.get(dev_idx)
+    if aux_stream is None:
+        aux_stream = torch.cuda.Stream(device=device)
+        _CUBLAS_BMM_AUX_STREAMS[dev_idx] = aux_stream
+
+    # Do NOT call `.record_stream(aux_stream)` on x_val/x_smma/w_val/w_smma/out_buf:
+    # all five tensors stay strongly referenced in this frame until AFTER the
+    # `finally: cur_stream.wait_stream(aux_stream)` hardware join, and all
+    # temporaries belong to `cur_stream`'s allocator pool so subsequent reuse on
+    # `cur_stream` is strictly ordered after `aux_stream` completes. Calling
+    # `record_stream` would pin ~555 MB/layer in deferred-free limbo across
+    # in-flight layers and trigger severe `expandable_segments` OOM retries.
+    aux_stream.wait_stream(cur_stream)
+
+    scaling_type = [_SCALING_TYPE.BlockWise1x32.value]
+    swizzle_type = [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value]
+    try:
+        for g in range(g_count):
+            out_slice = (
+                out_buf[:, g * n_dim : (g + 1) * n_dim]
+                if return_mxfp8_mma
+                else out_buf[:, g, :]
+            )
+            a_mat = x_val[:, :, g]
+            b_mat = w_val[:, :, g].t()
+            a_sf = a_sf_all[g].view(-1).view(_E8M0_DTYPE)
+            b_sf = b_sf_all[g].view(-1).view(_E8M0_DTYPE)
+            if (g & 1) == 0:
+                _ATEN_SCALED_MM_V2_OUT(
+                    a_mat,
+                    b_mat,
+                    [a_sf],
+                    scaling_type,
+                    swizzle_type,
+                    [b_sf],
+                    scaling_type,
+                    swizzle_type,
+                    None,
+                    torch.bfloat16,
+                    [],
+                    False,
+                    out=out_slice,
+                )
+            else:
+                with torch.cuda.stream(aux_stream):
+                    _ATEN_SCALED_MM_V2_OUT(
+                        a_mat,
+                        b_mat,
+                        [a_sf],
+                        scaling_type,
+                        swizzle_type,
+                        [b_sf],
+                        scaling_type,
+                        swizzle_type,
+                        None,
+                        torch.bfloat16,
+                        [],
+                        False,
+                        out=out_slice,
+                    )
+    finally:
+        cur_stream.wait_stream(aux_stream)
+
+    if not return_mxfp8_mma:
+        return out_buf
+
+    rows = empty_rows_fn(tokens, total_k, device=device)
+    quant_rows_fn(
+        out_buf, rows.values, rows.scale_rows, rows.scale_mma, expected_m=tokens
+    )
+    codes = rows.values
+    if codes.ndim == 3 and codes.shape[2] == 1:
+        codes = codes.squeeze(-1)
+    scale_5d = rows.scale_mma.permute(5, 2, 4, 0, 1, 3).squeeze(0).view(_E8M0_DTYPE)
+    if (
+        codes.ndim != 2
+        or codes.shape != (tokens, total_k)
+        or not codes.is_contiguous()
+        or scale_5d.ndim != 5
+        or scale_5d.shape != (m_tiles, total_k // 128, 32, 4, 4)
+        or not scale_5d.is_contiguous()
+    ):
+        return quantize_grouped_mxfp8_to_mma(
+            out_buf.view(tokens, g_count, n_dim).transpose(1, 2)
+        )
+    return QuantizedActivation(
+        data=codes,
+        scale=scale_5d,
+        orig_dtype=out_dtype,
+        orig_shape=torch.Size((tokens, total_k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
 @overload
 def _run_grouped_dense_gemm(
     x_q: Any,
@@ -342,6 +577,16 @@ def _run_grouped_dense_gemm(
     stream: Any = None,
     return_mxfp8_mma: bool = False,
 ) -> torch.Tensor | QuantizedActivation:
+    cublas_out = _try_cublas_grouped_dense_gemm(
+        x_q,
+        packed,
+        tokens=tokens,
+        out_dtype=out_dtype,
+        stream=stream,
+        return_mxfp8_mma=return_mxfp8_mma,
+    )
+    if cublas_out is not None:
+        return cublas_out
     gemm = get_b12x_gemm()
     assert gemm is not None
     plan = _get_grouped_dense_plan(

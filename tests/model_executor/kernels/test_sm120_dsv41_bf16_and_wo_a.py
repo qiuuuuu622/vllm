@@ -652,3 +652,356 @@ def test_sm120_bf16_prefill_gemm_and_gate_compressor_routing(
     assert gate_bias is None
     assert gate_out.dtype == torch.float32 and gate_out.shape == (300, 512)
     assert len(mm_calls) == prev + 1
+
+
+def test_try_cublas_grouped_dense_gemm_guards_and_mock_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_try_cublas_grouped_dense_gemm` Gate-1 guards and 2-stream
+    cuBLASLt mock paths for both `return_mxfp8_mma=False` and `True`."""
+    import contextlib
+
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, base: torch.Tensor) -> _FakeCudaTensor:
+            return torch.Tensor._make_subclass(cls, base)
+
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    def _make_inputs(
+        *,
+        tokens: int = 4096,
+        groups: int = 4,
+        k_dim: int = 128,
+        n_dim: int = 128,
+        fake_cuda: bool = True,
+    ):
+        m_tiles = (tokens + 127) // 128
+        n_tiles = (n_dim + 127) // 128
+        k_tiles = k_dim // 128
+        x_val = torch.zeros((groups, tokens, k_dim), dtype=torch.float8_e4m3fn).permute(
+            1, 2, 0
+        )
+        x_smma = torch.full(
+            (groups, m_tiles, k_tiles, 32, 4, 4), 127, dtype=torch.uint8
+        ).permute(3, 4, 1, 5, 2, 0)
+        w_val = torch.zeros((groups, n_dim, k_dim), dtype=torch.float8_e4m3fn).permute(
+            1, 2, 0
+        )
+        w_smma = torch.full(
+            (groups, n_tiles, k_tiles, 32, 4, 4), 127, dtype=torch.uint8
+        ).permute(3, 4, 1, 5, 2, 0)
+        if fake_cuda:
+            x_val = _FakeCudaTensor(x_val)
+            x_smma = _FakeCudaTensor(x_smma)
+            w_val = _FakeCudaTensor(w_val)
+            w_smma = _FakeCudaTensor(w_smma)
+        x_q = SimpleNamespace(values=x_val, scale_mma=x_smma)
+        packed = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+            values=w_val,
+            scale_mma=w_smma,
+            num_groups=groups,
+            out_features=n_dim,
+            in_features=k_dim,
+        )
+        return x_q, packed
+
+    class _FakeStream:
+        def __init__(self, device=None, *, stream_id: int = 202) -> None:
+            self.device = device
+            self.cuda_stream = stream_id
+            self.waited: list[int] = []
+
+        def wait_stream(self, other: _FakeStream) -> None:
+            self.waited.append(other.cuda_stream)
+
+    cur_stream = _FakeStream(stream_id=101)
+    active_stream = [cur_stream]
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(s: _FakeStream):
+        prev = active_stream[0]
+        active_stream[0] = s
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    mm_calls: list[dict[str, object]] = []
+    fail_on_call: list[int | None] = [None]
+
+    def _fake_scaled_mm_v2_out(
+        a_mat,
+        b_mat,
+        a_sf,
+        a_scale_type,
+        a_swizzle,
+        b_sf,
+        b_scale_type,
+        b_swizzle,
+        bias,
+        out_dtype,
+        extra,
+        use_fast_accum,
+        *,
+        out,
+    ):
+        call_idx = len(mm_calls)
+        if fail_on_call[0] is not None and call_idx == fail_on_call[0]:
+            raise RuntimeError("injected cuBLASLt error")
+        mm_calls.append(
+            {
+                "stream_id": active_stream[0].cuda_stream,
+                "a_shape": tuple(a_mat.shape),
+                "b_shape": tuple(b_mat.shape),
+                "out_shape": tuple(out.shape),
+                "out_dtype": out_dtype,
+                "bias": bias,
+                "use_fast_accum": use_fast_accum,
+                "a_sf_len": len(a_sf),
+                "b_sf_len": len(b_sf),
+                "a_scale_type": a_scale_type,
+                "a_swizzle": a_swizzle,
+                "b_scale_type": b_scale_type,
+                "b_swizzle": b_swizzle,
+                "extra": extra,
+            }
+        )
+        out.fill_(float(call_idx + 1))
+
+    fake_scaling = SimpleNamespace(BlockWise1x32=SimpleNamespace(value=1))
+    fake_swizzle = SimpleNamespace(SWIZZLE_32_4_4=SimpleNamespace(value=2))
+
+    monkeypatch.setattr(b12x_bmm_mod, "_CUBLAS_MXFP8_AVAILABLE", True)
+    monkeypatch.setattr(b12x_bmm_mod, "_E8M0_DTYPE", torch.uint8)
+    monkeypatch.setattr(b12x_bmm_mod, "_SCALING_TYPE", fake_scaling)
+    monkeypatch.setattr(b12x_bmm_mod, "_SWIZZLE_TYPE", fake_swizzle)
+    monkeypatch.setattr(b12x_bmm_mod, "_ATEN_SCALED_MM_V2_OUT", _fake_scaled_mm_v2_out)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(b12x_bmm_mod, "dbo_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: cur_stream)
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(b12x_bmm_mod, "_CUBLAS_BMM_AUX_STREAMS", {})
+
+    # 1. Non-CUDA CPU tensors short-circuit cleanly.
+    x_cpu, p_cpu = _make_inputs(fake_cuda=False)
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_cpu, p_cpu, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+
+    # 2. tokens < 4096, unaligned M/K/N, G < 2, non-BF16 all reject.
+    x_ok, p_ok = _make_inputs(tokens=4096, groups=4, k_dim=128, n_dim=128)
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=2048, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4097, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    bad_k = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+        values=p_ok.values,
+        scale_mma=p_ok.scale_mma,
+        num_groups=4,
+        out_features=128,
+        in_features=192,
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, bad_k, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    bad_n = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+        values=p_ok.values,
+        scale_mma=p_ok.scale_mma,
+        num_groups=4,
+        out_features=192,
+        in_features=128,
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, bad_n, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    bad_g = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+        values=p_ok.values,
+        scale_mma=p_ok.scale_mma,
+        num_groups=1,
+        out_features=128,
+        in_features=128,
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, bad_g, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.float16
+        )
+        is None
+    )
+
+    # 3. VLLM_BATCH_INVARIANT and dbo_enabled guards reject.
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(b12x_bmm_mod, "dbo_enabled", lambda: True)
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    monkeypatch.setattr(b12x_bmm_mod, "dbo_enabled", lambda: False)
+
+    # 4. Non-current stream, mock/unknown stream, bool stream, and capture reject.
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16, stream=999
+        )
+        is None
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok,
+            p_ok,
+            tokens=4096,
+            out_dtype=torch.bfloat16,
+            stream=_FakeStream(stream_id=999),
+        )
+        is None
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16, stream=object()
+        )
+        is None
+    )
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16, stream=True
+        )
+        is None
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert mm_calls == []
+
+    # 5. return_mxfp8_mma=False mock path: even groups on cur_stream, odd on aux.
+    out = b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+        x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16, stream=cur_stream
+    )
+    assert isinstance(out, torch.Tensor)
+    assert out.shape == (4096, 4, 128) and out.dtype == torch.bfloat16
+    assert [c["stream_id"] for c in mm_calls] == [101, 202, 101, 202]
+    aux_stream = b12x_bmm_mod._CUBLAS_BMM_AUX_STREAMS[0]
+    assert isinstance(aux_stream, _FakeStream)
+    assert aux_stream.waited == [101]
+    assert cur_stream.waited == [202]
+    for g in range(4):
+        assert torch.all(out[:, g, :] == float(g + 1))
+
+    # 6. finally: cur_stream.wait_stream(aux_stream) still runs on exception.
+    mm_calls.clear()
+    cur_stream.waited.clear()
+    fail_on_call[0] = 2
+    with pytest.raises(RuntimeError, match="injected cuBLASLt error"):
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok, p_ok, tokens=4096, out_dtype=torch.bfloat16, stream=101
+        )
+    assert cur_stream.waited == [202]
+    fail_on_call[0] = None
+
+    # 7. return_mxfp8_mma=True rejects cleanly if row quantizers unavailable.
+    mm_calls.clear()
+    monkeypatch.setattr(b12x_bmm_mod, "_get_b12x_row_quantizers", lambda: (None, None))
+    assert (
+        b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+            x_ok,
+            p_ok,
+            tokens=4096,
+            out_dtype=torch.bfloat16,
+            return_mxfp8_mma=True,
+        )
+        is None
+    )
+    assert mm_calls == []
+
+    # 8. return_mxfp8_mma=True mock path produces QuantizedActivation and
+    #    _run_grouped_dense_gemm bypasses b12x.gemm.mm when cuBLASLt hits.
+    quant_seen: list[torch.Tensor] = []
+
+    def _fake_empty_rows(m: int, k: int, *, device):
+        return SimpleNamespace(
+            values=torch.empty((m, k, 1), dtype=torch.float8_e4m3fn, device=device),
+            scale_rows=torch.empty((m, k // 32), dtype=torch.uint8, device=device),
+            scale_mma=torch.full(
+                (32, 4, (m + 127) // 128, 4, k // 128, 1),
+                127,
+                dtype=torch.uint8,
+                device=device,
+            ),
+        )
+
+    def _fake_quant_rows(src, values, scale_rows, scale_mma, *, expected_m: int):
+        del scale_rows, scale_mma
+        assert expected_m == 4096
+        quant_seen.append(src.clone())
+        values[:, :, 0].copy_(src.to(torch.float8_e4m3fn))
+
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "_get_b12x_row_quantizers",
+        lambda: (_fake_empty_rows, _fake_quant_rows),
+    )
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "get_b12x_gemm",
+        lambda: pytest.fail("b12x.gemm should not be called on cuBLASLt fast path"),
+    )
+    qa = b12x_bmm_mod._run_grouped_dense_gemm(
+        x_ok,
+        p_ok,
+        tokens=4096,
+        out_dtype=torch.bfloat16,
+        return_mxfp8_mma=True,
+    )
+    assert isinstance(qa, QuantizedActivation)
+    assert qa.data.shape == (4096, 512) and qa.data.is_contiguous()
+    assert qa.scale.shape == (32, 4, 32, 4, 4) and qa.scale.is_contiguous()
+    assert qa.orig_dtype == torch.bfloat16
+    assert qa.orig_shape == torch.Size((4096, 512))
+    assert qa.quant_key == kMxfp8Dynamic
+    assert len(quant_seen) == 1
+    for g in range(4):
+        assert torch.all(quant_seen[0][:, g * 128 : (g + 1) * 128] == float(g + 1))

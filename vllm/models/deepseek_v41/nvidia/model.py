@@ -58,6 +58,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     flush_pending_chunk_combine,
+    has_pending_chunk_combine,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
@@ -1395,17 +1396,42 @@ class DeepseekV4DecoderLayer(nn.Module):
             # the post out of the pre-norm GEMM's fused prologue. The layer
             # before an engram layer finalizes its own MoE.
             assert isinstance(x, torch.Tensor)
-            flush_pending_chunk_combine()
+            precomputed_engram: tuple[torch.Tensor, torch.Tensor | None] | None = None
+            layer_hash_ids = engram_hashes[:, self.engram.layer_hash_index]
+            try:
+                if (
+                    has_pending_chunk_combine()
+                    and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
+                    and mhc_stream is None
+                    and not self.fuse_mhc_all_reduce
+                    and not self.use_sequence_parallel
+                    and not self.token_parallel_step
+                    and not self.token_parallel
+                    and hasattr(self.engram, "try_precompute_wkv_cublas")
+                ):
+                    precomputed_engram = self.engram.try_precompute_wkv_cublas(
+                        layer_hash_ids
+                    )
+            finally:
+                flush_pending_chunk_combine()
             if self.fuse_mhc_all_reduce:
                 x = boundary_all_reduce(x)
             previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
             if capture_previous_aux:
                 previous_aux = previous_post.mean(dim=1)
-            residual = self.engram(
-                previous_post,
-                engram_hashes[:, self.engram.layer_hash_index],
-                engram_mask,
-            )
+            if precomputed_engram is not None:
+                kv_pre, emb_tail = precomputed_engram
+                precomputed_engram = None
+                residual = self.engram.finish_from_precomputed_wkv(
+                    previous_post, kv_pre, emb_tail, engram_mask
+                )
+                del kv_pre, emb_tail
+            else:
+                residual = self.engram(
+                    previous_post,
+                    layer_hash_ids,
+                    engram_mask,
+                )
             del previous_post
             post_mix, res_mix, x, attn_pre = mhc_pre(
                 residual,
@@ -1987,6 +2013,33 @@ def defer_moe_finalize(
             layer.ffn.defer_finalize(finalize_in_layer=True)
 
 
+def defer_last_chunk_combine(
+    layers: Sequence[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
+    finalize_boundary_layer: DeepseekV4DecoderLayer | None,
+) -> None:
+    """Allow cross-chunk RDMA MoE layers to defer final-chunk combine `C(last)`
+    to the successor layer's chunked prefill mHC (or Engram cuBLASLt `wkv`
+    overlap when `VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2`)."""
+    for layer, successor in zip(layers, [*layers[1:], None]):
+        successor_engram = getattr(successor, "engram", None)
+        if (
+            isinstance(layer, DeepseekV4DecoderLayer)
+            and layer.ffn is not None
+            and not layer.token_parallel
+            and successor is not None
+            and (
+                successor_engram is None
+                or (
+                    envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
+                    and hasattr(successor_engram, "try_precompute_wkv_cublas")
+                )
+            )
+            and successor is not finalize_boundary_layer
+            and isinstance(layer.ffn.experts, MoERunner)
+        ):
+            layer.ffn.experts._defer_last_combine_to_next_mhc = True
+
+
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -2451,17 +2504,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 and not self.use_sequence_parallel
                 and not self.fuse_mhc_all_reduce
             ):
-                for layer, successor in zip(local_layers, [*local_layers[1:], None]):
-                    if (
-                        isinstance(layer, DeepseekV4DecoderLayer)
-                        and layer.ffn is not None
-                        and not layer.token_parallel
-                        and successor is not None
-                        and getattr(successor, "engram", None) is None
-                        and successor is not finalize_boundary_layer
-                        and isinstance(layer.ffn.experts, MoERunner)
-                    ):
-                        layer.ffn.experts._defer_last_combine_to_next_mhc = True
+                defer_last_chunk_combine(local_layers, finalize_boundary_layer)
         if self.token_parallel_end not in (0, self.decoder_replay_start):
             raise NotImplementedError(
                 "DeepSeek-V4.1 token-parallel layers gather every row back "

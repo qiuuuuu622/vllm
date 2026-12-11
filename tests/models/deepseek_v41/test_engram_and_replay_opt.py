@@ -350,3 +350,335 @@ def test_run_layers_fires_deferred_engram_prep_before_layer(
         gathered_engram_hashes=gathered,
     )
     assert events == ["layer_0", "layer_1", "prep_1_2", "layer_2", "layer_3"]
+
+
+def test_engram_try_precompute_wkv_cublas_and_finish_from_precomputed_wkv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `Engram.try_precompute_wkv_cublas` guard checks and
+    `finish_from_precomputed_wkv` aligned/tail precomputed paths."""
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x as b12x_mod
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, base: torch.Tensor) -> _FakeCudaTensor:
+            return torch.Tensor._make_subclass(cls, base)
+
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    dim, hc_mult = 16, 4
+    out_width = (hc_mult + 1) * dim
+
+    def _make_engram(*, cls=engram_mod.Engram):
+        eng = object.__new__(cls)
+        torch.nn.Module.__init__(eng)
+        eng.dim = dim
+        eng.hc_mult = hc_mult
+        eng._batch = None
+        eng.kv_shards = 1
+        eng._gather_columns = None
+        eng.use_sequence_parallel = False
+        eng.wkv_row = None
+        eng.embed_tokens = SimpleNamespace(tp_size=1, dp_size=1)
+
+        wkv = object.__new__(engram_mod.ColumnParallelLinear)
+        torch.nn.Module.__init__(wkv)
+        wkv.requires_unquantized_input = False
+        wkv.bias = None
+        wkv.gather_output = False
+        wkv.return_bias = False
+        wkv.output_size_per_partition = out_width
+        wkv.quant_method = SimpleNamespace(
+            kernel=object.__new__(b12x_mod.B12xMxfp8LinearKernel)
+        )
+        wkv.b12x_mxfp8_packed_weight = object()
+        eng.wkv = wkv
+        return eng
+
+    eng = _make_engram()
+    cublas_calls: list[tuple[int, int]] = []
+    cublas_result = [True]
+
+    def _fake_cublas_out(layer, x: torch.Tensor, out: torch.Tensor) -> bool:
+        assert layer is eng.wkv
+        cublas_calls.append((int(x.shape[0]), int(out.shape[1])))
+        if not cublas_result[0]:
+            return False
+        out.copy_(x[:, :1].expand_as(out) * 2.0)
+        return True
+
+    monkeypatch.setattr(
+        b12x_mod, "apply_cublas_mxfp8_packed_linear_out", _fake_cublas_out
+    )
+    monkeypatch.setattr(engram_mod.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def _fake_embed(hash_ids: torch.Tensor) -> torch.Tensor:
+        rows = int(hash_ids.shape[0])
+        vals = torch.arange(1, rows + 1, dtype=torch.bfloat16).view(rows, 1, 1)
+        return vals.expand(rows, 2, 8).contiguous()
+
+    monkeypatch.setattr(eng, "embed", _fake_embed)
+
+    # 1. Guard rejections.
+    hash_cpu = torch.zeros((32, 2), dtype=torch.int64)
+    assert eng.try_precompute_wkv_cublas(hash_cpu) is None
+
+    hash_small = _FakeCudaTensor(torch.zeros((15, 2), dtype=torch.int64))
+    assert eng.try_precompute_wkv_cublas(hash_small) is None
+
+    hash_32 = _FakeCudaTensor(torch.zeros((32, 2), dtype=torch.int64))
+
+    class _EngramSub(engram_mod.Engram):
+        pass
+
+    assert _make_engram(cls=_EngramSub).try_precompute_wkv_cublas(hash_32) is None
+
+    eng._batch = object()
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    eng._batch = None
+
+    eng.kv_shards = 2
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    eng.kv_shards = 1
+
+    eng.use_sequence_parallel = True
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    eng.use_sequence_parallel = False
+
+    eng.embed_tokens = SimpleNamespace(tp_size=2, dp_size=1)
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    eng.embed_tokens = SimpleNamespace(tp_size=1, dp_size=1)
+
+    eng.wkv_row = object()
+    monkeypatch.setattr(engram_mod, "ROW_PARALLEL_WKV_MAX_ROWS", 32)
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    eng.wkv_row = None
+
+    monkeypatch.setattr(engram_mod.envs, "VLLM_BATCH_INVARIANT", True)
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    monkeypatch.setattr(engram_mod.envs, "VLLM_BATCH_INVARIANT", False)
+
+    eng.wkv.b12x_mxfp8_packed_weight = None
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    eng.wkv.b12x_mxfp8_packed_weight = object()
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    cublas_result[0] = False
+    assert eng.try_precompute_wkv_cublas(hash_32) is None
+    cublas_result[0] = True
+    assert len(cublas_calls) == 1
+
+    # 2. Aligned path (32 rows -> emb_tail is None, wkv forward never called).
+    cublas_calls.clear()
+    post_calls: list[dict[str, object]] = []
+
+    def _fake_post_wkv(hidden_states, kv, token_mask, num_kv_tokens, *, sharded):
+        post_calls.append(
+            {
+                "kv": kv.clone(),
+                "num_kv_tokens": num_kv_tokens,
+                "sharded": sharded,
+                "token_mask": token_mask,
+            }
+        )
+        return hidden_states
+
+    wkv_tail_calls: list[int] = []
+
+    def _fake_wkv_forward(x: torch.Tensor) -> torch.Tensor:
+        wkv_tail_calls.append(int(x.shape[0]))
+        return x[:, :1].expand(x.shape[0], out_width) * 2.0
+
+    monkeypatch.setattr(eng, "_post_wkv", _fake_post_wkv)
+    monkeypatch.setattr(eng.wkv, "forward", _fake_wkv_forward)
+
+    pre = eng.try_precompute_wkv_cublas(hash_32)
+    assert pre is not None
+    kv_32, tail_32 = pre
+    assert tail_32 is None
+    assert kv_32.shape == (32, out_width)
+    assert cublas_calls == [(32, out_width)]
+
+    hidden_32 = torch.zeros((32, hc_mult, dim), dtype=torch.bfloat16)
+    out_32 = eng.finish_from_precomputed_wkv(hidden_32, kv_32, tail_32, None)
+    assert out_32 is hidden_32
+    assert wkv_tail_calls == []
+    assert post_calls[-1]["num_kv_tokens"] == 32
+    assert post_calls[-1]["sharded"] is False
+    expected_32 = (
+        torch.arange(1, 33, dtype=torch.bfloat16).view(32, 1).expand(32, out_width)
+        * 2.0
+    )
+    assert torch.equal(post_calls[-1]["kv"], expected_32)
+
+    # 3. Unaligned path (37 rows -> head=32 via cuBLASLt, tail=5 via self.wkv).
+    cublas_calls.clear()
+    hash_37 = _FakeCudaTensor(torch.zeros((37, 2), dtype=torch.int64))
+    pre_37 = eng.try_precompute_wkv_cublas(hash_37)
+    assert pre_37 is not None
+    kv_37, tail_37 = pre_37
+    assert cublas_calls == [(32, out_width)]
+    assert tail_37 is not None and tail_37.shape == (5, 16)
+
+    hidden_37 = torch.zeros((37, hc_mult, dim), dtype=torch.bfloat16)
+    mask_37 = torch.ones((37,), dtype=torch.bool)
+    eng.finish_from_precomputed_wkv(hidden_37, kv_37, tail_37, mask_37)
+    assert wkv_tail_calls == [5]
+    assert post_calls[-1]["num_kv_tokens"] == 37
+    assert post_calls[-1]["sharded"] is False
+    assert post_calls[-1]["token_mask"] is mask_37
+    expected_37 = (
+        torch.arange(1, 38, dtype=torch.bfloat16).view(37, 1).expand(37, out_width)
+        * 2.0
+    )
+    assert torch.equal(post_calls[-1]["kv"], expected_37)
+
+
+def test_nvidia_model_engram_defer_last_combine_and_overlap_ordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `defer_last_chunk_combine` enables deferral before Engram layers
+    only when `VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2`, and `DeepseekV4DecoderLayer`
+    overlaps `try_precompute_wkv_cublas` before `flush_pending_chunk_combine`."""
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    def _make_layer(*, engram=None, token_parallel: bool = False):
+        layer = object.__new__(dsv41_model.DeepseekV4DecoderLayer)
+        torch.nn.Module.__init__(layer)
+        runner = object.__new__(MoERunner)
+        runner._defer_last_combine_to_next_mhc = False
+        layer.ffn = SimpleNamespace(experts=runner)
+        layer.token_parallel = token_parallel
+        layer.token_parallel_step = token_parallel
+        layer.engram = engram
+        return layer
+
+    overlap_engram = SimpleNamespace(try_precompute_wkv_cublas=lambda _h: None)
+    plain_engram = SimpleNamespace()
+
+    # 1. Under VLLM_DSV41_OVERLAP_QKV_COMBINE=1, layer before Engram stays False.
+    l0 = _make_layer()
+    l1_engram = _make_layer(engram=overlap_engram)
+    l2_plain = _make_layer()
+    l3_no_overlap_engram = _make_layer(engram=plain_engram)
+    l4_boundary = _make_layer()
+    layers = [l0, l1_engram, l2_plain, l3_no_overlap_engram, l4_boundary]
+
+    monkeypatch.setattr(dsv41_model.envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 1)
+    dsv41_model.defer_last_chunk_combine(layers, l4_boundary)
+    assert l0.ffn.experts._defer_last_combine_to_next_mhc is False
+    assert l1_engram.ffn.experts._defer_last_combine_to_next_mhc is True
+    assert l2_plain.ffn.experts._defer_last_combine_to_next_mhc is False
+    assert l3_no_overlap_engram.ffn.experts._defer_last_combine_to_next_mhc is False
+    assert l4_boundary.ffn.experts._defer_last_combine_to_next_mhc is False
+
+    # 2. Under VLLM_DSV41_OVERLAP_QKV_COMBINE=2, layer before overlap-capable
+    #    Engram enables deferral, while plain Engram & boundary stay False.
+    for lyr in layers:
+        lyr.ffn.experts._defer_last_combine_to_next_mhc = False
+    monkeypatch.setattr(dsv41_model.envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 2)
+    dsv41_model.defer_last_chunk_combine(layers, l4_boundary)
+    assert l0.ffn.experts._defer_last_combine_to_next_mhc is True
+    assert l1_engram.ffn.experts._defer_last_combine_to_next_mhc is True
+    assert l2_plain.ffn.experts._defer_last_combine_to_next_mhc is False
+    assert l3_no_overlap_engram.ffn.experts._defer_last_combine_to_next_mhc is False
+    assert l4_boundary.ffn.experts._defer_last_combine_to_next_mhc is False
+
+    # 3. Verify DeepseekV4DecoderLayer.forward executes try_precompute_wkv_cublas
+    #    before flush_pending_chunk_combine, and flushes even on exception.
+    class _StopAfterEngram(Exception):
+        pass
+
+    events: list[str] = []
+    raise_in_precompute = [False]
+
+    class _MockEngram:
+        layer_hash_index = 0
+
+        def try_precompute_wkv_cublas(self, hash_ids: torch.Tensor):
+            events.append(f"precompute:{hash_ids.shape[0]}")
+            if raise_in_precompute[0]:
+                raise RuntimeError("boom")
+            return (torch.ones((hash_ids.shape[0], 8)), None)
+
+        def finish_from_precomputed_wkv(
+            self, hidden_states, kv_pre, emb_tail, token_mask
+        ):
+            del kv_pre, emb_tail, token_mask
+            events.append("finish_precomputed")
+            return hidden_states
+
+        def __call__(self, hidden_states, hash_ids, token_mask):
+            del hash_ids, token_mask
+            events.append("engram_forward")
+            return hidden_states
+
+    layer = _make_layer(engram=_MockEngram())
+    layer.weight_prefetch = None
+    layer.ampere_mhc = False
+    layer.mhc_overlap_max_tokens = 0
+    layer.mhc_stream = None
+    layer.fuse_mhc_all_reduce = False
+    layer.use_sequence_parallel = False
+    layer.hc_attn_fn = None
+    layer.hc_attn_scale = None
+    layer.hc_attn_base = None
+    layer.rms_norm_eps = 1e-6
+    layer.hc_eps = 1e-6
+    layer.hc_post_alpha = 2.0
+    layer.hc_sinkhorn_iters = 1
+    layer.attn_norm = SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-6)
+
+    monkeypatch.setattr(dsv41_model, "has_pending_chunk_combine", lambda: True)
+    monkeypatch.setattr(
+        dsv41_model,
+        "flush_pending_chunk_combine",
+        lambda: events.append("flush"),
+    )
+    monkeypatch.setattr(
+        dsv41_model,
+        "mhc_post_tilelang",
+        lambda x, residual, post_mix, res_mix: (
+            events.append("mhc_post"),
+            residual,
+        )[1],
+    )
+
+    def _stop_mhc_pre(*args, **kwargs):
+        del args, kwargs
+        raise _StopAfterEngram()
+
+    monkeypatch.setattr(dsv41_model, "mhc_pre_delayed_tilelang", _stop_mhc_pre)
+
+    x = torch.zeros((4, 4))
+    res = torch.zeros((4, 2, 4))
+    pm = torch.zeros((4, 2))
+    rm = torch.zeros((4, 2, 2))
+    hashes = torch.zeros((4, 1, 2), dtype=torch.int64)
+
+    # Overlap enabled (OVERLAP_QKV_COMBINE=2).
+    monkeypatch.setattr(dsv41_model.envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 2)
+    with pytest.raises(_StopAfterEngram):
+        layer.forward(torch.arange(4), x, None, pm, pm, rm, res, engram_hashes=hashes)
+    assert events == ["precompute:4", "flush", "mhc_post", "finish_precomputed"]
+
+    # Overlap disabled (OVERLAP_QKV_COMBINE=1) falls back to regular engram().
+    events.clear()
+    monkeypatch.setattr(dsv41_model.envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 1)
+    with pytest.raises(_StopAfterEngram):
+        layer.forward(torch.arange(4), x, None, pm, pm, rm, res, engram_hashes=hashes)
+    assert events == ["flush", "mhc_post", "engram_forward"]
+
+    # Exception in try_precompute_wkv_cublas still flushes pending RDMA combine.
+    events.clear()
+    raise_in_precompute[0] = True
+    monkeypatch.setattr(dsv41_model.envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 2)
+    with pytest.raises(RuntimeError, match="boom"):
+        layer.forward(torch.arange(4), x, None, pm, pm, rm, res, engram_hashes=hashes)
+    assert events == ["precompute:4", "flush"]
