@@ -289,13 +289,25 @@ def _compute_local_logits_stats_kernel(
             value,
         )
     else:
-        # Get local target max and summed exponentials.
+        # Get local target max, argmax (for empty-residual fallback), and
+        # summed exponentials.
         target_logits = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
             mask=target_mask,
             other=float("-inf"),
         ).to(tl.float32)
-        target_max, target_sumexp = _compute_max_and_sumexp(target_logits)
+        target_max, target_idx = tl.max(target_logits, axis=0, return_indices=True)
+        target_sumexp = tl.where(
+            target_max > float("-inf"),
+            tl.sum(tl.exp(target_logits - target_max)),
+            0.0,
+        )
+        tl.store(
+            target_local_argmax_ptr
+            + logit_idx * target_local_argmax_stride
+            + block_idx,
+            block_idx * BLOCK_SIZE + target_idx,
+        )
         tl.store(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             target_max,
@@ -899,6 +911,7 @@ def _resample_kernel(
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    SYNTHETIC_MODE: tl.constexpr,
     USE_FP64: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     CONTEXT_WIDTH: tl.constexpr,
@@ -974,9 +987,10 @@ def _resample_kernel(
             & (temp != 0.0)
         )
 
-    if is_bonus or not is_valid_rejected_draft:
-        # Bonus token (no rejections) or -1 placeholder token. In either case,
-        # directly use the target logits.
+    if is_bonus or not is_valid_rejected_draft or SYNTHETIC_MODE:
+        # Bonus token (no rejections), -1 placeholder token, or synthetic
+        # rejection (whose accept/reject decision does not depend on p/q).
+        # Directly use the target logits without subtracting the draft.
         residual_logits = target_logits
     elif HAS_DRAFT_LOGITS:
         # draft_logits is stored pre-temperature, so apply scale first.
@@ -1104,6 +1118,13 @@ def _insert_resampled_kernel(
     resampled_local_max_ptr,
     resampled_local_max_stride,
     resample_num_blocks,
+    # [num_logits, vocab_num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_logits, vocab_num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    vocab_num_blocks,
     # [num_reqs + 1]
     cu_num_logits_ptr,
     # [num_reqs]
@@ -1111,13 +1132,14 @@ def _insert_resampled_kernel(
     # [max_num_reqs]
     temp_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
 ):
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
-    start_idx = tl.load(cu_num_logits_ptr + req_idx)
-    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
-    resample_token_idx = start_idx + num_sampled
-    req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    resample_token_idx = start_idx + num_sampled.to(tl.int64)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
 
     # Increment the number of sampled tokens.
     tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
@@ -1145,12 +1167,29 @@ def _insert_resampled_kernel(
         float("-inf"),
         resampled_local_max,
     )
-    resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
-    resampled = tl.load(
-        resampled_local_argmax_ptr
-        + req_idx * resampled_local_argmax_stride
-        + resampled_max_block_idx,
-    )
+    # If every residual logit became -inf (e.g. single-token target support
+    # matching the rejected draft, or p_tau * p(x) <= q(x) everywhere from
+    # block-verification scaling / FP32 LSE rounding), argmax over an all--inf
+    # array returns block 0 / token 0 (often BOS). Fall back to the target
+    # argmax for non-bonus rows (bonus rows already resampled from
+    # target_logits).
+    if not is_bonus and tl.max(resampled_local_max, axis=0) == float("-inf"):
+        resampled = _compute_global_target_argmax(
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            resample_token_idx,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS,
+        )
+    else:
+        resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
+        resampled = tl.load(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + resampled_max_block_idx,
+        ).to(tl.int64)
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         resampled,
@@ -1260,8 +1299,8 @@ def rejection_sample(
         )
 
     # Compute the per-vocab-block logits stats, such as target argmax
-    # (for greedy requests), and target max + softmax exponential
-    # (for non-greedy requests).
+    # (for greedy requests and empty-residual fallback), and target max +
+    # softmax exponential (for non-greedy requests).
     VOCAB_BLOCK_SIZE = 8192
     vocab_num_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
     padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
@@ -1489,6 +1528,7 @@ def rejection_sample(
         vocab_size,
         BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        SYNTHETIC_MODE=synthetic_conditional_rates is not None,
         USE_FP64=use_fp64,
         USE_BLOCK_VERIFICATION=use_block_verification,
         CONTEXT_WIDTH=context_width,
@@ -1508,10 +1548,16 @@ def rejection_sample(
         resampled_local_max,
         resampled_local_max.stride(0),
         resample_num_blocks,
+        target_local_argmax,
+        target_local_argmax.stride(0),
+        target_local_max,
+        target_local_max.stride(0),
+        vocab_num_blocks,
         cu_num_logits,
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         # The kernel reads and updates num_sampled in place. Multiple warps can
         # observe the increment before loading the original resampling index.
         num_warps=1,
