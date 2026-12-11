@@ -193,8 +193,8 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         layer.b12x_nvfp4_packed_weight = reuse_packed_weight_storage(
             getattr(layer, "b12x_nvfp4_packed_weight", None), packed
         )
-        use_dynamic_a4 = (
-            bool(getattr(layer, "b12x_nvfp4_dynamic_a4", False))
+        use_dynamic_a4 = bool(
+            getattr(layer, "b12x_nvfp4_dynamic_a4", False)
             and packed.padded_in_features % 128 == 0
             and packed.out_features % 8 == 0
         )
@@ -234,14 +234,16 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             )
             layer.b12x_nvfp4_plan = plan
             layer.b12x_nvfp4_plan_query = query
-            layer.b12x_nvfp4_a16_max_tokens = a16_max_tokens
+            layer.b12x_nvfp4_a16_max_tokens = a16_max_tokens  # type: ignore[assignment]
         if use_dynamic_a4:
+            weight = layer.weight
+            assert isinstance(weight, torch.Tensor)
             dummy = getattr(layer, "b12x_nvfp4_dummy_act_scale", None)
-            if dummy is None or dummy.device != layer.weight.device:
+            if dummy is None or dummy.device != weight.device:
                 layer.b12x_nvfp4_dummy_act_scale = torch.ones(
-                    (1,), dtype=torch.float32, device=layer.weight.device
+                    (1,), dtype=torch.float32, device=weight.device
                 )
-        layer.b12x_nvfp4_use_dynamic_a4 = use_dynamic_a4
+        layer.b12x_nvfp4_use_dynamic_a4 = use_dynamic_a4  # type: ignore[assignment]
 
     def get_b12x_warmup_unit(
         self,
