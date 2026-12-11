@@ -206,6 +206,9 @@ def fused_q_kv_rmsnorm(
     q_weight: torch.Tensor,
     kv_weight: torch.Tensor,
     eps: float,
+    *,
+    qr_out: torch.Tensor | None = None,
+    kv_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert qr.ndim == 2 and kv.ndim == 2
     assert qr.shape[0] == kv.shape[0], (
@@ -214,8 +217,16 @@ def fused_q_kv_rmsnorm(
     assert qr.stride(-1) == 1 and kv.stride(-1) == 1
     assert q_weight.is_contiguous() and kv_weight.is_contiguous()
 
-    qr_out = torch.empty(qr.shape, dtype=qr.dtype, device=qr.device)
-    kv_out = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+    if qr_out is None:
+        qr_out = torch.empty(qr.shape, dtype=qr.dtype, device=qr.device)
+    else:
+        assert qr_out.shape == qr.shape and qr_out.dtype == qr.dtype
+        assert qr_out.is_contiguous()
+    if kv_out is None:
+        kv_out = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+    else:
+        assert kv_out.shape == kv.shape and kv_out.dtype == kv.dtype
+        assert kv_out.is_contiguous()
     if qr.shape[0] > 0:
         _FUSED_Q_KV_RMSNORM_KERNEL(
             qr,

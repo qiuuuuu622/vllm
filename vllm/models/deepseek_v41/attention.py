@@ -888,43 +888,129 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         llama_4_scaling: torch.Tensor | None = None,
         pending_mhc_tail: tuple[int, Callable[[], None]] | None = None,
     ) -> torch.Tensor:
-        # The eager attention region writes into a caller-owned buffer
-        # (breakable_cudagraph needs in-place outputs); its shape and how it is
-        # projected afterwards follow the interface contract above.
-        attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
-
         # Keep the attention input preparation in the captured graph. Only the
         # sparse indexer and MLA attention run in the eager break below; a
         # token-parallel step's whole preparation reads the shard's metadata,
         # so it joins them there.
+        q_box: list[torch.Tensor] | None = None
+        qr: torch.Tensor | QuantizedActivation
         if (
             pending_mhc_tail is not None
             and 0 < pending_mhc_tail[0] < hidden_states.shape[0]
         ):
             ready_rows, finish_tail = pending_mhc_tail
+            total_rows = int(hidden_states.shape[0])
+            tail_rows = total_rows - ready_rows
+            use_prealloc_norm = (
+                not (self.q_lora_rank % 32 == 0 and self._can_fuse_query_quant)
+                and type(self)._split_qkv_and_norm
+                is DeepseekV4Attention._split_qkv_and_norm
+            )
+            use_split_wq_b = self._can_overlap_split_wq_b_out(
+                ready_rows, tail_rows, hidden_states.dtype
+            )
+            qr_buf: torch.Tensor | None = None
+            kv_buf: torch.Tensor | None = None
+            q_buf: torch.Tensor | None = None
+            if use_prealloc_norm:
+                qr_buf = torch.empty(
+                    (total_rows, self.q_lora_rank),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                kv_buf = torch.empty(
+                    (total_rows, self.head_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            if use_split_wq_b:
+                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    apply_cublas_mxfp8_packed_linear_out,
+                )
+
+                q_buf = torch.empty(
+                    (total_rows, int(self.wq_b.output_size_per_partition)),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
             try:
                 qr_kv_h, kv_score_h, idx_w_h = self._run_parallel_input_projections(
                     hidden_states[:ready_rows]
                 )
-                qr_h, qr_scale_h, kv_h = self._split_qkv_and_norm(qr_kv_h)
+                if qr_buf is not None and kv_buf is not None:
+                    qr_raw_h, kv_raw_h = qr_kv_h.split(
+                        [self.q_lora_rank, self.head_dim], dim=-1
+                    )
+                    qr_h_t, kv_h = fused_q_kv_rmsnorm(
+                        qr_raw_h,
+                        kv_raw_h,
+                        self.q_norm.weight.data,
+                        self.kv_norm.weight.data,
+                        self.eps,
+                        qr_out=qr_buf[:ready_rows],
+                        kv_out=kv_buf[:ready_rows],
+                    )
+                    qr_h: torch.Tensor | QuantizedActivation = qr_h_t
+                    qr_scale_h: torch.Tensor | None = None
+                else:
+                    qr_h, qr_scale_h, kv_h = self._split_qkv_and_norm(qr_kv_h)
+                if q_buf is not None:
+                    if not (
+                        isinstance(qr_h, torch.Tensor)
+                        and qr_scale_h is None
+                        and apply_cublas_mxfp8_packed_linear_out(
+                            self.wq_b, qr_h, q_buf[:ready_rows]
+                        )
+                    ):
+                        q_buf = None
             finally:
                 finish_tail()
             qr_kv_t, kv_score_t, idx_w_t = self._run_parallel_input_projections(
                 hidden_states[ready_rows:]
             )
-            qr_t, qr_scale_t, kv_t = self._split_qkv_and_norm(qr_kv_t)
-            if isinstance(qr_h, torch.Tensor) and isinstance(qr_t, torch.Tensor):
-                qr: torch.Tensor | QuantizedActivation = torch.cat((qr_h, qr_t), dim=0)
-                qr_scale = (
-                    None
-                    if qr_scale_h is None or qr_scale_t is None
-                    else torch.cat((qr_scale_h, qr_scale_t), dim=0)
+            if qr_buf is not None and kv_buf is not None:
+                qr_raw_t, kv_raw_t = qr_kv_t.split(
+                    [self.q_lora_rank, self.head_dim], dim=-1
                 )
-                kv = torch.cat((kv_h, kv_t), dim=0)
+                qr_t_t, _ = fused_q_kv_rmsnorm(
+                    qr_raw_t,
+                    kv_raw_t,
+                    self.q_norm.weight.data,
+                    self.kv_norm.weight.data,
+                    self.eps,
+                    qr_out=qr_buf[ready_rows:],
+                    kv_out=kv_buf[ready_rows:],
+                )
+                qr_t: torch.Tensor | QuantizedActivation = qr_t_t
+                qr_scale_t: torch.Tensor | None = None
+                qr = qr_buf
+                kv = kv_buf
+                qr_scale = None
             else:
-                qr, qr_scale, kv = self._split_qkv_and_norm(
-                    torch.cat((qr_kv_h, qr_kv_t), dim=0)
-                )
+                qr_t, qr_scale_t, kv_t = self._split_qkv_and_norm(qr_kv_t)
+                if isinstance(qr_h, torch.Tensor) and isinstance(qr_t, torch.Tensor):
+                    qr = torch.cat((qr_h, qr_t), dim=0)
+                    qr_scale = (
+                        None
+                        if qr_scale_h is None or qr_scale_t is None
+                        else torch.cat((qr_scale_h, qr_scale_t), dim=0)
+                    )
+                    kv = torch.cat((kv_h, kv_t), dim=0)
+                else:
+                    qr, qr_scale, kv = self._split_qkv_and_norm(
+                        torch.cat((qr_kv_h, qr_kv_t), dim=0)
+                    )
+            if q_buf is not None:
+                if not (
+                    isinstance(qr_t, torch.Tensor)
+                    and qr_scale_t is None
+                    and apply_cublas_mxfp8_packed_linear_out(
+                        self.wq_b, qr_t, q_buf[ready_rows:]
+                    )
+                ):
+                    q_buf[ready_rows:].copy_(self._wq_b_proj(qr_t, qr_scale_t))
+                q_box = [q_buf]
+                del q_buf
             kv_score = (
                 None
                 if kv_score_h is None or kv_score_t is None
@@ -943,6 +1029,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
+        # The eager attention region writes into a caller-owned buffer
+        # (breakable_cudagraph needs in-place outputs); its shape and how it is
+        # projected afterwards follow the interface contract above.
+        attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
+
         prepare_and_attn = (
             self._prepare_and_attn_in_graph_break
             if self.token_parallel and self.use_pcp
@@ -957,6 +1048,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             indexer_weights,
             positions,
             attn_out,
+            precomputed_q=q_box,
         )
         return self._o_proj(attn_out, positions)
 
@@ -1147,6 +1239,45 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         return qr, None, kv
 
+    def _can_overlap_split_wq_b_out(
+        self,
+        ready_rows: int,
+        tail_rows: int,
+        dtype: torch.dtype,
+    ) -> bool:
+        if (
+            envs.VLLM_DSV41_OVERLAP_QKV_COMBINE < 2
+            or envs.VLLM_BATCH_INVARIANT
+            or torch.compiler.is_compiling()
+            or dtype != torch.bfloat16
+            or ready_rows < 16
+            or (ready_rows % 16) != 0
+            or tail_rows < 16
+            or (tail_rows % 16) != 0
+            or type(self.wq_b) is not ColumnParallelLinear
+            or getattr(self.wq_b, "requires_unquantized_input", False)
+            or getattr(self.wq_b, "bias", None) is not None
+            or getattr(self.wq_b, "gather_output", False)
+            or getattr(self.wq_b, "return_bias", True)
+            or type(self)._wq_b_proj is not DeepseekV4Attention._wq_b_proj
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            B12xMxfp8LinearKernel,
+        )
+
+        method = getattr(self.wq_b, "scheme", None) or getattr(
+            self.wq_b, "quant_method", None
+        )
+        kernel = getattr(method, "kernel", None)
+        if type(kernel) is not B12xMxfp8LinearKernel:
+            return False
+        if getattr(self.wq_b, "b12x_mxfp8_packed_weight", None) is None:
+            return False
+        if (int(self.wq_b.output_size_per_partition) % 16) != 0:
+            return False
+        return not torch.cuda.is_current_stream_capturing()
+
     def _prepare_and_attn(
         self,
         hidden_states: torch.Tensor,
@@ -1157,6 +1288,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         indexer_weights: torch.Tensor,
         positions: torch.Tensor,
         attn_out: "torch.Tensor | QuantizedActivation",
+        precomputed_q: list[torch.Tensor] | None = None,
     ) -> None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -1171,11 +1303,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         compressor = self.compressor
         aux_streams = self.aux_stream_list
 
+        def _consume_q() -> torch.Tensor:
+            if precomputed_q:
+                return precomputed_q.pop()
+            return self._wq_b_proj(qr, qr_scale)
+
         def project_query_and_cache_kv() -> torch.Tensor:
             window_kv = None
             export_rows = self._token_parallel_export_rows(attn_metadata)
             if export_rows is None:
-                q = self._wq_b_proj(qr, qr_scale)
+                q = _consume_q()
+            elif precomputed_q:
+                q = precomputed_q.pop()
+                window_kv = self._gather_window_rows(kv, export_rows)
             else:
                 # The other ranks' window rows gather on aux stream 0 under
                 # wq_b; the insert joins them before the next PCP collective.
@@ -1211,7 +1351,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
 
         if handoff_cp_gather:
-            q = self._wq_b_proj(qr, qr_scale)
+            q = _consume_q()
             window_kv = None
             cache_kv = None
             export_rows = self._token_parallel_export_rows(attn_metadata)
@@ -1331,16 +1471,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     )
                     assert swa_metadata.cache_positions is not None
                     latent_to_gather = latent.contiguous()
-                    q, cache_latent = maybe_execute_in_parallel(
-                        lambda: self._wq_b_proj(qr, qr_scale),
-                        lambda: cp_group.all_gather(latent_to_gather, dim=0),
-                        self.ln_events[2],
-                        self.ln_events[3],
-                        aux_streams[0] if aux_streams is not None else None,
-                    )
+                    if precomputed_q:
+                        q = precomputed_q.pop()
+                        cache_latent = cp_group.all_gather(latent_to_gather, dim=0)
+                    else:
+                        q, cache_latent = maybe_execute_in_parallel(
+                            lambda: self._wq_b_proj(qr, qr_scale),
+                            lambda: cp_group.all_gather(latent_to_gather, dim=0),
+                            self.ln_events[2],
+                            self.ln_events[3],
+                            aux_streams[0] if aux_streams is not None else None,
+                        )
                     cache_positions = swa_metadata.cache_positions
                 else:
-                    q = self._wq_b_proj(qr, qr_scale)
+                    q = _consume_q()
                 q = q.view(-1, self.n_local_heads, self.head_dim)
                 q = self._fused_qnorm_rope_kv_insert(
                     q,
@@ -1366,15 +1510,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                         else kv
                     )
                     latent_tensor = latent
-                    q, (gathered_kv, cache_latent) = maybe_execute_in_parallel(
-                        lambda: self._wq_b_proj(qr, qr_scale),
-                        lambda: all_gather_coalesced_rows(
+                    if precomputed_q:
+                        q = precomputed_q.pop()
+                        gathered_kv, cache_latent = all_gather_coalesced_rows(
                             cp_group, (kv_to_gather, latent_tensor)
-                        ),
-                        self.ln_events[2],
-                        self.ln_events[3],
-                        aux_streams[0] if aux_streams is not None else None,
-                    )
+                        )
+                    else:
+                        q, (gathered_kv, cache_latent) = maybe_execute_in_parallel(
+                            lambda: self._wq_b_proj(qr, qr_scale),
+                            lambda: all_gather_coalesced_rows(
+                                cp_group, (kv_to_gather, latent_tensor)
+                            ),
+                            self.ln_events[2],
+                            self.ln_events[3],
+                            aux_streams[0] if aux_streams is not None else None,
+                        )
                     q = q.view(-1, self.n_local_heads, self.head_dim)
                     q = self._fused_qnorm_rope_kv_insert(
                         q,
@@ -1451,8 +1601,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
 
     @eager_break_during_capture
-    def _prepare_and_attn_in_graph_break(self, *args: Any) -> None:
-        self._prepare_and_attn(*args)
+    def _prepare_and_attn_in_graph_break(self, *args: Any, **kwargs: Any) -> None:
+        self._prepare_and_attn(*args, **kwargs)
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Override point: the ROCm layer preshuffles this weight in place, so
