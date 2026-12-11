@@ -475,6 +475,47 @@ def has_flashinfer_moe_ep_nccl() -> bool:
 
 
 @functools.cache
+def has_flashinfer_moe_ep_nosync() -> bool:
+    """Return whether FlashInfer `moe_ep` exposes the SM120 MXFP4 x MXFP8
+    nosync MegaMoE kernel as a plain MegaMoE backend."""
+    if not has_flashinfer():
+        return False
+    mod = _get_submodule("flashinfer.moe_ep")
+    return mod is not None and all(
+        hasattr(mod, name)
+        for name in (
+            "BootstrapConfig",
+            "FleetParams",
+            "MegaConfig",
+            "MoEEpMegaLayer",
+            "MoEEpTensors",
+            "PrequantizedMoEWeights",
+            "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig",
+            "preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights",
+        )
+    )
+
+
+@functools.cache
+def has_flashinfer_moe_ep_nosync_activation() -> bool:
+    """Return whether FlashInfer's SM120 nosync MegaMoE config supports
+    selecting the activation format (`activation="mxfp8"|"mxfp4"`)."""
+    if not has_flashinfer_moe_ep_nosync():
+        return False
+    mod = _get_submodule("flashinfer.moe_ep")
+    cfg_cls = getattr(mod, "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig", None)
+    if cfg_cls is None:
+        return False
+    try:
+        params = inspect.signature(cfg_cls).parameters
+    except (TypeError, ValueError):
+        return False
+    return "activation" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+@functools.cache
 def has_flashinfer_sm120_dsa_indexer() -> bool:
     """Return whether FlashInfer exposes the SM120 fused DSA indexer backend."""
     if not (
@@ -1672,6 +1713,8 @@ __all__ = [
     "has_flashinfer_nvlink_two_sided",
     "has_flashinfer_nvlink_one_sided",
     "has_flashinfer_moe_ep_nccl",
+    "has_flashinfer_moe_ep_nosync",
+    "has_flashinfer_moe_ep_nosync_activation",
     "has_flashinfer_rdma_moe_alltoall",
     "has_flashinfer_sm120_dsa_indexer",
     "has_flashinfer_sparse_mla_glm_packed_sm120",

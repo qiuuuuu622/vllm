@@ -2,36 +2,36 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """amd_kernels on the Kimi-K3.1 DSA decode path (TP8 / DCP8, MXFP4 indexer).
 
-Six kernels, each behind its own switch (``VLLM_KIMI_AKR_<NAME>=0`` turns one off, on
-top of the route in ``akr_config``), each called through its shape-agnostic entry
-(``attention/mla_decode_common``, ``indexer/mxfp4_indexer_common``,
-``collectives/topk_gather_merge_common``) and falling back to the stock op sequence
-when the entry's ``*_unsupported_reason`` (or a vLLM-side precondition) rejects it:
+Six kernels, each behind its own switch (`VLLM_KIMI_AKR_<NAME>=0` turns one off, on
+top of the route in `akr_config`), each called through its shape-agnostic entry
+(`attention/mla_decode_common`, `indexer/mxfp4_indexer_common`,
+`collectives/topk_gather_merge_common`) and falling back to the stock op sequence
+when the entry's `*_unsupported_reason` (or a vLLM-side precondition) rejects it:
 
 ==============  ==========  ===================================================
 switch          route       replaces
 ==============  ==========  ===================================================
 PROLOGUE        attention   q_a/kv_a norms + KV insert (+ wk/wv GEMMs, key LN,
                             key store, weights) and the indexer query prep
-SCORE_TOPK      indexer     ``score_paged`` + the top-2048 select
-GATHER_MERGE    collectives DCP score all-gather + ``merge_dcp_scores``
+SCORE_TOPK      indexer     `score_paged` + the top-2048 select
+GATHER_MERGE    collectives DCP score all-gather + `merge_dcp_scores`
 QGATHER         attention   q_b + W_UK + cat + DCP query all-gather
-SPARSE_MLA      attention   Triton ``sparse_mla_fwd`` (DCP decode); not at the
+SPARSE_MLA      attention   Triton `sparse_mla_fwd` (DCP decode); not at the
                             rows where the FlyDSL 96-head kernel is faster
 COMBINE         attention   DCP LSE combine + W_UV + reduce-scatter (+ gate)
 ==============  ==========  ===================================================
 
 The cross-rank kernels (GATHER_MERGE, QGATHER, COMBINE) spin on their peers: they
 need every workgroup resident on every rank, so the two aux-stream-capable ones
-(QGATHER on main, GATHER_MERGE on aux) are ordered by an event (see ``dsa.py``)
+(QGATHER on main, GATHER_MERGE on aux) are ordered by an event (see `dsa.py`)
 and never overlap each other or the COMBINE.
 """
 
 import os
-import re
 import sys
 from typing import Any
 
+import regex as re
 import torch
 
 from vllm.logger import init_logger
@@ -98,7 +98,7 @@ def _meta(*shape, dtype) -> torch.Tensor:
 def _decode_shape() -> tuple[int, int] | None:
     """(rows, query rows a request) of the server's largest decode batch: `max_num_seqs`
     requests of `max_decode_query_len` (1 + k) rows, the builders' decode / prefill
-    split; rows capped at ``Q_BUFFER_ROWS``. The decode-only kernels (score + top-k,
+    split; rows capped at `Q_BUFFER_ROWS`. The decode-only kernels (score + top-k,
     query gather, combine) never see more rows, so their buffers are sized by it
     (clamped to the live amd_kernels caps; the entries' reasons guard the bound). None
     outside a server config."""
@@ -120,7 +120,7 @@ def _combine_max_tokens(
     world: int,
     reason: str | None = None,
 ) -> int | None:
-    """Live ``MAX_TOKENS`` ceiling of the installed combine communicator."""
+    """Live `MAX_TOKENS` ceiling of the installed combine communicator."""
     combine_mod = getattr(mla, "combine", None)
     key = (heads, v_head, kv_lora, world)
     pkg = None
@@ -146,7 +146,7 @@ def _combine_max_tokens(
 
 
 def _qgather_max_rows() -> int | None:
-    """Live ``MAX_ROWS`` ceiling of the installed query-gather communicator."""
+    """Live `MAX_ROWS` ceiling of the installed query-gather communicator."""
     comm = _comms.qgather
     if comm is None:
         return None
@@ -159,7 +159,7 @@ def _qgather_max_rows() -> int | None:
 
 
 def _score_topk_max_rows(cache: torch.Tensor, out_indices: torch.Tensor) -> int | None:
-    """Live ``MAX_ROWS`` ceiling of the installed score+top-k scratch."""
+    """Live `MAX_ROWS` ceiling of the installed score+top-k scratch."""
     try:
         from amd_kernels.indexer.mxfp4_indexer_common import paged
     except ImportError:
@@ -323,8 +323,8 @@ def combine_comm():
 
 def prewarm(kernel_of, *args, **kwargs) -> None:
     """Compile every variant of the entry `kernel_of(*args, **kwargs)` routes these
-    arguments to (an entry's ``*_kernel``), for the mode of this call, without
-    launching anything (``amd_kernels.warm_up``)."""
+    arguments to (an entry's `*_kernel`), for the mode of this call, without
+    launching anything (`amd_kernels.warm_up`)."""
     from amd_kernels import warm_up
 
     spec = kernel_of(*args, **kwargs).entry
@@ -342,7 +342,7 @@ def score_topk_supported(
     batch: int, width: int, cache: torch.Tensor, out_indices: torch.Tensor
 ) -> bool:
     """One-launch score + select for a whole decode batch, where it beats the
-    scorer + top-k pair (``paged_score_topk_prefer``); `score_topk` then checks
+    scorer + top-k pair (`paged_score_topk_prefer`); `score_topk` then checks
     the call itself."""
     if not on("SCORE_TOPK") or batch < 1:
         return False
@@ -476,8 +476,8 @@ def gather_merge(
     page_size: int,
     block_stride_rows: int,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """``(slots, indptr)`` as ``merge_dcp_scores`` returns them, from this rank's
-    local top-k ``scores`` / ``local_idx``; None when the call is not the
+    """`(slots, indptr)` as `merge_dcp_scores` returns them, from this rank's
+    local top-k `scores` / `local_idx`; None when the call is not the
     kernel's (the stock all-gather + merge run)."""
     gm = _comms.gather_merge
     if gm is None or not on("GATHER_MERGE"):
@@ -519,7 +519,7 @@ def _flydsl_sparse_wins(q) -> bool:
 
 
 def sparse_mla_decode(q, kv_rows, indptr, slots, scale, out_dtype):
-    """``(out, lse)`` of the DCP sparse MLA decode kernel, or None when the case
+    """`(out, lse)` of the DCP sparse MLA decode kernel, or None when the case
     is not the kernel's (stock Triton runs)."""
     if not on("SPARSE_MLA"):
         return None
@@ -626,7 +626,7 @@ def qgather_static_ok(w) -> bool:
 
 
 def build_weights(w) -> LayerWeights:
-    """After weight loading (end of ``MLAAttention.process_weights_after_loading``):
+    """After the layer's MLA weights are built (`AkrProjection.after_weights`):
     the extended qkv_a weight (wk_index / wv_index rows appended; their own weights
     become views of it), the packed q_b and replicated W_UK, the transposed W_UV."""
     from amd_kernels.attention import mla_decode_common as mla
@@ -914,7 +914,7 @@ def prologue_runtime_ok(
 
 
 def prologue_a(w, qkv, kv_cache, kv_slots, ind_cache, ind_slots):
-    """K_A: ``(q_c, kv_c_normed, index weights)`` and the KV + indexer key inserts."""
+    """K_A: `(q_c, kv_c_normed, index weights)` and the KV + indexer key inserts."""
     from amd_kernels.attention.mla_decode_common import qkv_a_norm_kv_insert
 
     m = qkv.shape[0]
@@ -997,7 +997,7 @@ def ensure_q_buffer(w) -> torch.Tensor:
 
 
 def qgather_runtime_ok(w, rows: int) -> bool:
-    """Per step (decided at capture, on a stand-in of ``q_c``)."""
+    """Per step (decided at capture, on a stand-in of `q_c`)."""
     lw = w.akr_w
     comm = qgather_comm()
     if (
@@ -1037,12 +1037,12 @@ def qgather(w, q_c: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def combine(layer, attn_out, lse, out3d, seq_lens, query_start_loc) -> bool:
+def combine(w_uv_t, st, attn_out, lse, out3d, seq_lens, query_start_loc) -> bool:
     """Write this rank's combined, up-projected heads into `out3d` ([rows, local heads,
-    v_head]); with a pending DSA aux-stream gate also multiply by sigmoid(gate). False
-    when the case is not the kernel's (the stock combine runs)."""
+    v_head]) with `w_uv_t` (`LayerWeights.w_uv_t`); with a pending DSA aux-stream gate
+    in the multi-stream state `st` also multiply by sigmoid(gate). False when the case
+    is not the kernel's (the stock combine runs)."""
     comm = combine_comm()
-    w_uv_t = getattr(layer, "akr_w_uv_t", None)
     if comm is None or w_uv_t is None or not on("COMBINE") or seq_lens is None:
         return False
     from amd_kernels.attention.mla_decode_common import (
@@ -1053,7 +1053,6 @@ def combine(layer, attn_out, lse, out3d, seq_lens, query_start_loc) -> bool:
     rows = attn_out.shape[0]
     args = (comm, attn_out, lse, w_uv_t, out3d, seq_lens, query_start_loc)
     gate = None
-    st = getattr(layer, "_akr_ms_state", None)
     if st is not None and st.gate is not None and st.gate.shape[0] >= rows:
         gate = st.gate[:rows]
         if lse_combine_vup_unsupported_reason(*args, gate) is not None:

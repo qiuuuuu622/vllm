@@ -459,9 +459,8 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
 
     Enabled by `additional_config={"dspark_fused_markov": true}`, by
     `decode_backend="latency_specialized"`, and by default on SM80, SM90 and
-    SM120 unless explicitly disabled. Supports both full-vocabulary drafting
-    and `--enable-vocab-sharded-sampling` (fusing `markov_w2` GEMV/GEMM per
-    shard with adaptive verification when a confidence head is present).
+    SM120 unless explicitly disabled. With adaptive verification it needs a
+    confidence head.
     """
     spec_config = vllm_config.speculative_config
     assert spec_config is not None
@@ -469,7 +468,6 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
     extra = vllm_config.additional_config
     if not isinstance(extra, dict):
         extra = {}
-    vocab_sharded = bool(parallel_config.enable_vocab_sharded_sampling)
     return bool(
         (
             decode_backend(vllm_config) == "latency_specialized"
@@ -477,12 +475,12 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
                 "dspark_fused_markov", is_ampere() or is_hopper() or _is_sm120()
             )
         )
-        and (vocab_sharded or spec_config.draft_sample_method == "probabilistic")
+        and spec_config.draft_sample_method == "probabilistic"
         # Adaptive verification reads the confidence head (the sampler feeds
         # it every step's Markov embedding); without the head it fits an
         # estimator on draft logits this sampler does not return.
         and (not spec_config.enable_adaptive_verification or has_confidence_head)
-        and (vocab_sharded or not vllm_config.model_config.use_fp64_gumbel)
+        and not vllm_config.model_config.use_fp64_gumbel
         and getattr(vllm_config, "watermark_config", None) is None
         and not parallel_config.enable_batch_sharded_sampling
     )
@@ -549,7 +547,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 self.config.dspark_markov_rank,
                 self.draft_model_config.dtype,
                 spec_config.num_speculative_tokens,
-                use_fp64=vllm_config.model_config.use_fp64_gumbel,
             )
             # The sharded chain's settings, for build_specialized_decode.
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
@@ -577,10 +574,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         self.specialized_decode = target.for_draft(self.model)
         self.logits_processor = SpecializedDecodeLogitsProcessor(self.config.vocab_size)
         fused = getattr(self, "sample_sequential", None)
-        if (
-            isinstance(fused, FusedMarkovSampler)
-            and not self.vllm_config.parallel_config.enable_vocab_sharded_sampling
-        ):
+        if isinstance(fused, FusedMarkovSampler):
             from .specialized_decode.sampling.sharded_markov import (
                 build_sharded_markov_sampling,
             )

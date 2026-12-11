@@ -28,6 +28,9 @@ import torch.nn as nn
 
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config.kv_transfer import (
+    dsv41_boundary_subgraph_capture_sizes as boundary_subgraph_capture_sizes,
+)
 from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
@@ -46,76 +49,30 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.ubatching import dbo_wait_comm_stream
 
-# Tight buckets preserve fast PCIe IPC AllReduce across small and mixed
-# decode+replay steps on PRO 6000 (stride 16 on 64..256, stride 32 on
-# 256..384) while avoiding over-padding around 160 / 192 / 256 / 288 rows.
-_SMALL_SUBGRAPH_SIZES: tuple[int, ...] = (
-    1,
-    2,
-    4,
-    8,
-    12,
-    16,
-    24,
-    32,
-    48,
-    64,
-    80,
-    96,
-    112,
-    128,
-    144,
-    160,
-    176,
-    192,
-    208,
-    224,
-    240,
-    256,
-    288,
-    320,
-    352,
-    384,
-    512,
-)
-
-
-def boundary_subgraph_capture_sizes(max_tokens: int, *, window: int = 128) -> list[int]:
-    """Compute sorted PIECEWISE capture sizes up to `max_tokens`."""
-    assert max_tokens >= 1
-    sizes = [s for s in _SMALL_SUBGRAPH_SIZES if s <= max_tokens]
-    step = max(window, 128)
-    s = 512 + step
-    while s < max_tokens:
-        sizes.append(s)
-        s += max(step, 1 << max(s.bit_length() - 3, 0))
-    if not sizes or sizes[-1] != max_tokens:
-        sizes.append(max_tokens)
-    return sorted(set(sizes))
+__all__ = [
+    "BoundarySubgraphCudaGraphManager",
+    "boundary_decode_request_sizes",
+    "boundary_subgraph_capture_sizes",
+]
 
 
 def boundary_decode_request_sizes(
     vllm_config: VllmConfig,
     capture_sizes: Sequence[int],
 ) -> list[int]:
-    """Compute compact decode request-count capture sizes for FULL boundary
-    subgraphs, bounded by both `capture_sizes` and the configured decode
-    request-size cap."""
-    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    """Compute decode request-count capture sizes for FULL boundary subgraphs.
+
+    Preserves `compilation_config.decode_cudagraph_capture_request_sizes` when
+    configured (bounded by `max_num_seqs` and `max(capture_sizes)`), falling
+    back to the `capture_sizes` grid only when unset.
+    """
+    max_reqs = min(vllm_config.scheduler_config.max_num_seqs, max(capture_sizes))
     cfg_sizes = vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
     if cfg_sizes is not None:
-        cfg_valid = sorted({s for s in cfg_sizes if 1 <= s <= max_num_seqs})
-        if not cfg_valid:
-            return []
-        max_reqs = min(max_num_seqs, cfg_valid[-1], max(capture_sizes))
-    else:
-        cfg_valid = None
-        max_reqs = min(max_num_seqs, max(capture_sizes))
+        return sorted({s for s in cfg_sizes if 1 <= s <= max_reqs})
     compact = [s for s in sorted(set(capture_sizes)) if s <= max_reqs]
     if not compact or compact[-1] != max_reqs:
         compact.append(max_reqs)
-    if cfg_valid is not None and len(cfg_valid) <= len(compact):
-        return [s for s in cfg_valid if s <= max_reqs]
     return compact
 
 
@@ -155,14 +112,9 @@ class BoundarySubgraphCudaGraphManager(CudaGraphManager):
         has_full = cudagraph_mode.has_full_cudagraphs()
         resolved_decode_req_sizes: list[int] | None = None
         if has_full:
+            max_req_cap = min(scheduler.max_num_seqs, max(sizes))
             resolved_decode_req_sizes = (
-                sorted(
-                    {
-                        s
-                        for s in decode_request_sizes
-                        if 1 <= s <= scheduler.max_num_seqs
-                    }
-                )
+                sorted({s for s in decode_request_sizes if 1 <= s <= max_req_cap})
                 if decode_request_sizes is not None
                 else boundary_decode_request_sizes(vllm_config, sizes)
             )

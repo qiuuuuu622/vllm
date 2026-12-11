@@ -1313,6 +1313,9 @@ def test_quantize_grouped_mxfp8_to_mma_bit_exact_f8_128x4_layout(tokens: int) ->
     from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
         quantize_grouped_mxfp8_to_mma,
     )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        mxfp8_quantize_reference,
+    )
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kMxfp8Dynamic,
     )
@@ -1347,16 +1350,10 @@ def test_quantize_grouped_mxfp8_to_mma_bit_exact_f8_128x4_layout(tokens: int) ->
     # Reference: transpose -> contiguous -> MXFP8 quant -> b12x F8_128x4 swizzle
     ref_flat = out_mng.transpose(1, 2).contiguous().view(tokens, total_k)
     sf_k = total_k // 32
-    val = ref_flat.float().view(tokens, sf_k, 32)
-    amax = val.abs().amax(dim=-1)
-    raw = torch.clamp(amax / 448.0, min=1e-30)
-    bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-    ref_codes = (
-        (val * (1.0 / bits.view(torch.float32))[:, :, None])
-        .view(tokens, total_k)
-        .to(torch.float8_e4m3fn)
+    ref_codes, ref_compact_u8 = mxfp8_quantize_reference(
+        ref_flat.float().view(tokens, sf_k, 32)
     )
-    ref_compact_u8 = (bits >> 23).to(torch.uint8)
+    ref_codes = ref_codes.view(tokens, total_k)
 
     padded_u8 = torch.full((1, m_tiles * 128, sf_k), 127, dtype=torch.uint8)
     padded_u8[0, :tokens, :] = ref_compact_u8
@@ -1460,3 +1457,65 @@ def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
     assert len(inv_rope_calls) == 1
     assert inv_rope_calls[0]["return_mxfp8_mma"] is True
     assert len(received) == 1 and received[0] is fake_qa
+
+
+def test_cublas_mxfp8_weight_views_guards(monkeypatch) -> None:
+    """Verify cuBLASLt MXFP8 large-M dispatch rejects unaligned M/N/K,
+    out-of-range N, bias, non-BF16 output, batch-invariant mode, and mocks."""
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x as b12x_mod
+
+    layer = torch.nn.Module()
+    mock_pw = types.SimpleNamespace(
+        out_features=5120, in_features=8192, padded_in_features=8192
+    )
+    monkeypatch.setattr(b12x_mod, "_CUBLAS_MXFP8_AVAILABLE", True)
+    monkeypatch.setattr(b12x_mod, "_E8M0_DTYPE", torch.uint8)
+
+    # Small M, unaligned M (% 16 != 0), N > 16384, bias, non-BF16 all reject.
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 2048, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 8280, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 4097, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+    big_n_pw = types.SimpleNamespace(
+        out_features=32768, in_features=1280, padded_in_features=1280
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, big_n_pw, 11040, 1280, torch.bfloat16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 11040, 8192, torch.float16, None
+        )
+        is None
+    )
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 11040, 8192, torch.bfloat16, torch.zeros(5120)
+        )
+        is None
+    )
+    # Non-CUDA / mock weight object fails open cleanly to None.
+    assert (
+        b12x_mod._get_cublas_mxfp8_weight_views(
+            layer, mock_pw, 11040, 8192, torch.bfloat16, None
+        )
+        is None
+    )
+

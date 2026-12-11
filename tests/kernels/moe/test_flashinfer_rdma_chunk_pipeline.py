@@ -961,13 +961,16 @@ def test_chunk_pipeline_cuda_stream_and_event_ordering(monkeypatch, num_chunks: 
         slot_name="slot1",
         active_stream_getter=lambda: active_stream[0],
     )
-    pf = FlashInferRdmaPrepareAndFinalize(
-        buffers=(buf0, buf1),
-        max_tokens_per_rank=chunk_cap,
-        num_dispatchers=1,
-        chunk_pipeline=True,
-        pipeline_comm_stream=comm_stream,  # type: ignore[arg-type]
-    )
+    # On a CUDA host the constructor creates the pipeline events; fake them
+    # there too, so they record on the fake streams.
+    with mock.patch("torch.cuda.Event", _FakeEvent):
+        pf = FlashInferRdmaPrepareAndFinalize(
+            buffers=(buf0, buf1),
+            max_tokens_per_rank=chunk_cap,
+            num_dispatchers=1,
+            chunk_pipeline=True,
+            pipeline_comm_stream=comm_stream,  # type: ignore[arg-type]
+        )
     experts = _TrackingBatchedExperts(
         moe_cfg,
         FUSED_MOE_UNQUANTIZED_CONFIG,

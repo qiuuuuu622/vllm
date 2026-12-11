@@ -11,7 +11,7 @@ from typing import Any, NamedTuple
 
 import vllm.envs as envs
 from vllm.config import KVEventsConfig, VllmConfig
-from vllm.config.kv_transfer import Dsv41ReplayBudget
+from vllm.config.kv_transfer import Dsv41ReplayBudget, resolve_dsv41_replay_budget
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -122,6 +122,7 @@ class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
     dynamic_spec_controller: DynamicSpeculationController | None = None
     is_dsv41_encoder_only_prefill: bool = False
+    is_dsv41_cache_only_prefill: bool = False
     itl_prefill_budget: PrefillItlBudgetController | None = None
 
     def __init__(
@@ -159,6 +160,10 @@ class Scheduler(SchedulerInterface):
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_dsv41_encoder_only_prefill = (
             getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        )
+        self.is_dsv41_cache_only_prefill = (
+            self.is_dsv41_encoder_only_prefill
+            or getattr(vllm_config, "is_dsv41_cache_only_prefill", False) is True
         )
 
         # include_finished_set controls whether a separate set of finished
@@ -414,10 +419,8 @@ class Scheduler(SchedulerInterface):
             if has_encoder_boundary_transfer
             else ()
         )
-        self.replay_budget: Dsv41ReplayBudget | None = (
-            vllm_config.kv_transfer_config.get_dsv41_replay_budget()
-            if vllm_config.kv_transfer_config is not None
-            else None
+        self.replay_budget: Dsv41ReplayBudget | None = resolve_dsv41_replay_budget(
+            vllm_config
         )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
@@ -1030,6 +1033,7 @@ class Scheduler(SchedulerInterface):
 
         prefill_limits: dict[str, int] = {}
         reserved_waiting = False
+        reserved_async_loads = False
         plan_prefills = (
             self.scheduler_config.residual_sjf_preempt_prefills
             and not defer_prefills
@@ -1041,14 +1045,11 @@ class Scheduler(SchedulerInterface):
             self.running.sort(key=lambda r: r.is_prefill_chunk)
 
         # First, schedule the RUNNING requests.
-        replay_token_budget: int | None = None
-        if self.replay_budget is not None:
-            if self.replay_budget.target_total_tokens is not None:
-                replay_token_budget = self.replay_budget.step_budget(
-                    self._planned_running_decode_tokens()
-                )
-            elif any(not req.is_prefill_chunk for req in self.running):
-                replay_token_budget = self.replay_budget.max_tokens_per_step
+        replay_token_budget: int | None = (
+            self._step_replay_token_budget(self._planned_running_decode_tokens())
+            if self.replay_budget is not None
+            else None
+        )
         scheduled_decode_tokens = 0
         scheduled_running_replay_tokens = 0
         req_index = 0
@@ -1064,15 +1065,17 @@ class Scheduler(SchedulerInterface):
                     if preempted_reqs or self._prefill_plan_retry_running
                     else self._waiting_prefill_candidates()
                 )
-                prefill_limits, reserved_waiting = self._plan_prefill_limits(
-                    candidates,
-                    token_budget,
-                    input_budget,
-                    long_prefill_token_threshold,
-                    self.max_num_active_reqs
-                    - len(self.running)
-                    - self.num_waiting_for_streaming_input,
-                    draft_slots,
+                prefill_limits, reserved_waiting, reserved_async_loads = (
+                    self._plan_prefill_limits(
+                        candidates,
+                        token_budget,
+                        input_budget,
+                        long_prefill_token_threshold,
+                        self.max_num_active_reqs
+                        - len(self.running)
+                        - self.num_waiting_for_streaming_input,
+                        draft_slots,
+                    )
                 )
 
             if self._needs_no_more_steps(request):
@@ -1108,7 +1111,9 @@ class Scheduler(SchedulerInterface):
             running_ec_start = (
                 request.num_computed_tokens - request.num_output_placeholders
             )
-            if not self.is_dsv41_encoder_only_prefill:
+            if not (
+                self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill
+            ):
                 running_ec_start = max(running_ec_start, request.boundary_replay_end)
             if self._ec_transfer_pending(request, running_ec_start):
                 req_index += 1
@@ -1147,7 +1152,10 @@ class Scheduler(SchedulerInterface):
             # handoffs do not mix boundary-skipped tokens with uncached suffix
             # tokens that still require L0..19 + multimodal embeddings.
             if (
-                not self.is_dsv41_encoder_only_prefill
+                not (
+                    self.is_dsv41_cache_only_prefill
+                    or self.is_dsv41_encoder_only_prefill
+                )
                 and self.scheduler_config.enable_chunked_prefill
                 and request.boundary_replay_end > request.num_computed_tokens
             ):
@@ -1175,7 +1183,10 @@ class Scheduler(SchedulerInterface):
                 running_boundary_replay_end = (
                     request.boundary_replay_end
                     if (
-                        not self.is_dsv41_encoder_only_prefill
+                        not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         and request.boundary_replay_end > 0
                         and request.num_computed_tokens + num_new_tokens
                         <= request.boundary_replay_end
@@ -1403,11 +1414,8 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
-        if (
-            self.replay_budget is not None
-            and self.replay_budget.target_total_tokens is not None
-        ):
-            exact_budget = self.replay_budget.step_budget(scheduled_decode_tokens)
+        if self.replay_budget is not None:
+            exact_budget = self._step_replay_token_budget(scheduled_decode_tokens)
             replay_token_budget = (
                 max(0, exact_budget - scheduled_running_replay_tokens)
                 if exact_budget is not None
@@ -1426,15 +1434,17 @@ class Scheduler(SchedulerInterface):
                 plan_prefills = False
                 candidates = self._waiting_prefill_candidates()
                 if candidates:
-                    prefill_limits, reserved_waiting = self._plan_prefill_limits(
-                        candidates,
-                        token_budget,
-                        input_budget,
-                        long_prefill_token_threshold,
-                        self.max_num_active_reqs
-                        - len(self.running)
-                        - self.num_waiting_for_streaming_input,
-                        draft_slots,
+                    prefill_limits, reserved_waiting, reserved_async_loads = (
+                        self._plan_prefill_limits(
+                            candidates,
+                            token_budget,
+                            input_budget,
+                            long_prefill_token_threshold,
+                            self.max_num_active_reqs
+                            - len(self.running)
+                            - self.num_waiting_for_streaming_input,
+                            draft_slots,
+                        )
                     )
 
             if self.cache_aware_window and not defer_prefills:
@@ -1490,6 +1500,14 @@ class Scheduler(SchedulerInterface):
                     # No running slot or token budget left: start async KV loads
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
+                elif (
+                    reserved_async_loads
+                    and num_running < self.max_num_active_reqs
+                    and self._pause_state == PauseState.UNPAUSED
+                ):
+                    # Waiting requests with external CPU hits start async H2D
+                    # loads in parallel with full running prefills (0 compute).
+                    request_queue = self.waiting
                 else:
                     break
                 if not request_queue or (
@@ -1502,6 +1520,15 @@ class Scheduler(SchedulerInterface):
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    not loads_only
+                    and prefill_limits.get(request_id) == 0
+                ):
+                    # Deferred for this step by dual-lane residual_sjf so fresh
+                    # express turns behind an unserved aged request can admit.
                     skip_request(request_queue)
                     continue
 
@@ -1761,7 +1788,11 @@ class Scheduler(SchedulerInterface):
                         )
                     ec_computed_tokens = (
                         num_computed_tokens
-                        if boundary_loaded and not self.is_dsv41_encoder_only_prefill
+                        if boundary_loaded
+                        and not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         else effective_computed_tokens
                     )
                     if self._ec_transfer_pending(request, ec_computed_tokens):
@@ -1790,7 +1821,10 @@ class Scheduler(SchedulerInterface):
                     effective_computed_tokens = num_computed_tokens
                     ec_computed_tokens = (
                         max(effective_computed_tokens, request.boundary_replay_end)
-                        if not self.is_dsv41_encoder_only_prefill
+                        if not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         else effective_computed_tokens
                     )
 
@@ -1952,7 +1986,10 @@ class Scheduler(SchedulerInterface):
                         else request.boundary_replay_end
                     )
                     if (
-                        not self.is_dsv41_encoder_only_prefill
+                        not (
+                            self.is_dsv41_cache_only_prefill
+                            or self.is_dsv41_encoder_only_prefill
+                        )
                         and self.scheduler_config.enable_chunked_prefill
                         and not pad_spec_decode
                         and effective_boundary_replay_end > num_computed_tokens
@@ -1990,7 +2027,10 @@ class Scheduler(SchedulerInterface):
                         waiting_boundary_replay_end = (
                             effective_boundary_replay_end
                             if (
-                                not self.is_dsv41_encoder_only_prefill
+                                not (
+                                    self.is_dsv41_cache_only_prefill
+                                    or self.is_dsv41_encoder_only_prefill
+                                )
                                 and not pad_spec_decode
                                 and effective_boundary_replay_end > 0
                                 and num_computed_tokens + num_new_tokens
@@ -2764,6 +2804,41 @@ class Scheduler(SchedulerInterface):
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
         """Fail a request whose item would be encoded here with no input.
 
+        A metadata-only item (the consumer side of EPD) can only be served from
+        the EC connector or from transferred KV. When neither covers it, such as
+        an EC miss or a KV consumer recomputing a failed load, scheduling a
+        local encode would hand the model no pixels and kill the engine core.
+        """
+        mm_config = self.vllm_config.model_config.multimodal_config
+        if (
+            mm_config is None
+            or not mm_config.allow_missing_mm_embeddings
+            or self.is_encoder_decoder
+        ):
+            return False
+        if self._ec_metadata_resolver is None:
+            self._ec_metadata_resolver = PlaceholderMetadataResolver(
+                self.vllm_config.model_config
+            )
+        feature = request.mm_features[input_id]
+        if self._ec_metadata_resolver.has_encoder_input(feature):
+            return False
+        logger.warning(
+            "Request %s input %d (identifier %r) has only placeholder metadata "
+            "and neither the EC connector nor transferred KV covers it; failing "
+            "the request instead of encoding it with no input.",
+            request.request_id,
+            input_id,
+            feature.identifier,
+        )
+        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        return True
+
+    def _fail_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
+        """`_reject_on_missing_encoder_input` for EPD and P/D consumers: a
+        metadata-only item never has input here, and the failure is reported
+        as a retryable `RequestError`.
+
         A metadata-only item (the consumer side of EPD or P/D) can only be
         served from the EC connector or from transferred KV/boundary cache.
         When neither covers it, such as an EC miss or a KV consumer recomputing
@@ -2904,7 +2979,11 @@ class Scheduler(SchedulerInterface):
         # the transferred boundary cache (`h_20`) and never need ViT embeddings.
         effective_boundary_end = (
             0
-            if self.is_dsv41_encoder_only_prefill or self.is_encoder_decoder
+            if (
+                self.is_dsv41_cache_only_prefill
+                or self.is_dsv41_encoder_only_prefill
+                or self.is_encoder_decoder
+            )
             else (
                 request.boundary_replay_end
                 if boundary_replay_end is None
@@ -3099,7 +3178,7 @@ class Scheduler(SchedulerInterface):
                 num_embeds_to_schedule += num_encoder_embeds
                 continue
 
-            if self._reject_on_missing_encoder_input(request, i):
+            if self._fail_on_missing_encoder_input(request, i):
                 return [], 0, encoder_compute_budget, [], []
 
             num_embeds_to_schedule += num_encoder_embeds
@@ -3341,7 +3420,7 @@ class Scheduler(SchedulerInterface):
                 itl_generated_tokens += len(generated_token_ids)
 
             # Check for stop and update request status.
-            if self.is_dsv41_encoder_only_prefill:
+            if self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill:
                 assert not new_token_ids
                 if (
                     not output_is_stale
@@ -3767,6 +3846,24 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.residual_sjf_max_wait_ms / 1000,
         )
 
+    def _will_start_async_kv_load(self, request: Request) -> bool:
+        """Read-only check whether admitting `request` starts an async KV load
+        (consuming 0 compute tokens on this step)."""
+        if (
+            self.connector is None
+            or request.status == RequestStatus.RUNNING
+            or request.num_computed_tokens > 0
+            or request.boundary_replay_end > 0
+            or request.skip_reading_external_kv
+            or self._holds_kv_blocks(request)
+        ):
+            return False
+        local_hit = self.kv_cache_manager.get_num_cached_tokens(request)
+        partial_tail = local_hit % self.block_size
+        block_aligned_local = local_hit - partial_tail
+        ext_hit = self.connector.peek_num_cached_tokens(request, block_aligned_local)
+        return ext_hit > partial_tail
+
     def _plan_prefill_limits(
         self,
         candidates: Iterable[Request],
@@ -3775,7 +3872,7 @@ class Scheduler(SchedulerInterface):
         chunk_limit: int,
         free_slots: int,
         draft_slots: int,
-    ) -> tuple[dict[str, int], bool]:
+    ) -> tuple[dict[str, int], bool, bool]:
         return get_prefill_token_limits(
             self.running,
             candidates,
@@ -3787,6 +3884,7 @@ class Scheduler(SchedulerInterface):
             free_slots,
             draft_slots,
             self.scheduler_config.residual_sjf_aged_budget_fraction,
+            is_async_load_fn=self._will_start_async_kv_load,
         )
 
     def _waiting_prefill_candidates(self) -> Iterable[Request]:
@@ -4401,7 +4499,7 @@ class Scheduler(SchedulerInterface):
         return len(self.requests) > (num_running + num_waiting)
 
     def _needs_no_more_steps(self, request: Request) -> bool:
-        if self.is_dsv41_encoder_only_prefill:
+        if self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill:
             return request.num_computed_tokens >= request.num_prompt_tokens
         return (
             request.num_output_placeholders > 0
@@ -4421,6 +4519,18 @@ class Scheduler(SchedulerInterface):
             and not self._needs_no_more_steps(r)
             for r in self.running
         )
+
+    def _step_replay_token_budget(self, decode_tokens: int) -> int | None:
+        if self.replay_budget is None:
+            return None
+        if (
+            decode_tokens == 0
+            and self.replay_budget.target_total_tokens is None
+            and self.replay_budget.max_tokens_per_step is not None
+            and any(not req.is_prefill_chunk for req in self.running)
+        ):
+            decode_tokens = 1
+        return self.replay_budget.step_budget(decode_tokens)
 
     def _planned_running_decode_tokens(self) -> int:
         """Estimate decode tokens eligible to schedule from `self.running`."""
@@ -4912,21 +5022,12 @@ class Scheduler(SchedulerInterface):
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
         it should be skipped for this step."""
-        struct_output_req = request.structured_output_request
-        if self._blocked_on_input(request):
-            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                logger.debug(
-                    "%s is still in WAITING_FOR_REMOTE_KVS state.", request.request_id
-                )
-            elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                assert not request.streaming_queue
-            elif struct_output_req and isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
-                    code="validation_error",
-                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
-                )
-            return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            # Check whether async loading requests are finished.
+            request_id = request.request_id
+            if request_id not in self.finished_recving_kv_req_ids:
+                logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
+                return False
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)
             self._reserve_parked(request)
@@ -4937,8 +5038,24 @@ class Scheduler(SchedulerInterface):
             self._refresh_queued_workload(request)
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            # Check whether grammar compilation has finished.
+            struct_output_req = request.structured_output_request
+            if not struct_output_req or struct_output_req.grammar is None:
+                return False
+            if isinstance(struct_output_req.grammar, Exception):
+                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                    code="validation_error",
+                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
+                )
+                return False
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING
+
+        elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            # Streaming input request waiting for more input.
+            assert not request.streaming_queue
+            return False
+
         return True
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):

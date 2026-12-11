@@ -44,6 +44,19 @@ def test_b12x_plan_capacity_covers_scheduler_and_capture_sizes(
     assert b12x_plan_capacity(config) == expected
 
 
+def test_b12x_plan_capacity_includes_decoder_replay_capture_sizes() -> None:
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=2048, max_num_scheduled_tokens=None
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 8, 64],
+            decoder_replay_cudagraph_capture_sizes=[128, 384],
+        ),
+    )
+    assert b12x_plan_capacity(config) == (2048, (1, 8, 64, 128, 384))
+
+
 def test_b12x_warmup_token_counts_cover_serving_regimes() -> None:
     # Graph sizes exactly, eager rows by power-of-two plan capacity.
     assert b12x_warmup_token_counts(
@@ -339,6 +352,20 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
     ]
     assert synchronized == [True]
 
+    # Inner CUDA graph capture sizes (e.g. DecoderReplayCudaGraphManager) are
+    # merged into b12x warmup token counts when present on model_state.
+    calls.clear()
+    worker.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(inner_cudagraph_capture_sizes=lambda: (24, 384))
+    )
+    b12x_warmup(worker, [1, 2])
+    expected_counts = (1, 2, 4, 8, 16, 24, 32, 384)
+    assert calls == [
+        ("first", expected_counts, torch.bfloat16),
+        ("second", expected_counts, torch.bfloat16),
+        ("draft", expected_counts, torch.bfloat16),
+    ]
+
 
 def test_b12x_plan_capacity_includes_replay_and_boundary_subgraph_sizes() -> None:
     d_config = SimpleNamespace(
@@ -366,6 +393,39 @@ def test_b12x_plan_capacity_includes_replay_and_boundary_subgraph_sizes() -> Non
     assert capacity == 1024
     for expected in (1, 2, 4, 8, 16, 32, 64, 128, 160, 192, 288, 512):
         assert expected in exact_m
+
+    # Replay target_total_tokens=768 expands boundary decoder sizes past 736
+    # (`96*5 + 2*128`) so b12x load-time regime planning covers 768 as well.
+    from vllm.config.kv_transfer import Dsv41ReplayBudget
+
+    d_768_config = SimpleNamespace(
+        uses_dsv41_encoder_only_handoff=True,
+        is_dsv41_encoder_only_prefill=False,
+        num_scheduled_spec_tokens=4,
+        model_config=SimpleNamespace(
+            enforce_eager=False,
+            hf_text_config=SimpleNamespace(sliding_window=128),
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=96,
+            max_num_batched_tokens=1024,
+            max_num_scheduled_tokens=None,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32],
+            decoder_replay_cudagraph_capture_sizes=None,
+        ),
+        kv_transfer_config=SimpleNamespace(
+            get_dsv41_replay_budget=lambda: Dsv41ReplayBudget(
+                target_total_tokens=768,
+                min_tokens_per_step=128,
+            ),
+            get_dsv41_boundary_decoder_cudagraph_sizes=lambda: None,
+        ),
+    )
+    cap_768, exact_m_768 = b12x_plan_capacity(cast(Any, d_768_config))
+    assert cap_768 == 1024
+    assert 768 in exact_m_768
 
     # Producer does not capture boundary-skip subgraphs.
     p_config = SimpleNamespace(

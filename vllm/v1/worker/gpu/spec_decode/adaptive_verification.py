@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+import math
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -11,7 +12,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -31,6 +32,13 @@ _PROFILE_REPLAYS = 5
 # outweighs the saving (RTX PRO 6000 DeepSeek-V4.1, one request: trimming
 # saved 0.6% of the step and lost 6% of the accepted tokens).
 MIN_TRIM_SAVING = 0.05
+# A trim must also clear the profile's own noise: TRIM_SIGMA_K standard
+# deviations of the two costs it compares, measured across every replay on
+# every DP rank. One profile prices both sides once, so a saving that sits
+# within this margin of MIN_TRIM_SAVING flips from start to start (RTX PRO 6000
+# DeepSeek-V4.1 DP16: one request's 2-draft trim modeled at 4.8% and 5.1% on two
+# starts of the same tree, ~0.15 ms of noise on a ~13 ms step).
+TRIM_SIGMA_K = 2.0
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -216,6 +224,77 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+CostCurve = list[tuple[int, float]]
+CostPoints = dict[int, list[float]]
+"""Every replay's cost at each profiled size."""
+
+
+def cost_points(pairs: Iterable[tuple[int, float]]) -> CostPoints:
+    points: defaultdict[int, list[float]] = defaultdict(list)
+    for key, value in pairs:
+        points[key].append(value)
+    return dict(points)
+
+
+def merge_rank_cost_points(
+    per_rank: Sequence[CostPoints],
+) -> tuple[CostCurve, CostCurve, float]:
+    """Merge one profiled cost curve across DP ranks.
+
+    Under DP the ranks run every step together (EP all-to-all and DP padding),
+    so a step costs what it costs on its slowest rank: each point takes the
+    largest per-rank median. Its dispersion is the standard deviation of every
+    replay on every rank. Also returns the largest relative spread between the
+    per-rank medians at any point, for the startup log.
+    """
+    medians: defaultdict[int, list[float]] = defaultdict(list)
+    samples: defaultdict[int, list[float]] = defaultdict(list)
+    for points in per_rank:
+        for key, values in points.items():
+            medians[key].append(float(np.median(values)))
+            samples[key].extend(values)
+    keys = sorted(medians)
+    costs = [(key, max(medians[key])) for key in keys]
+    sigmas = [
+        (key, float(np.std(samples[key], ddof=1)) if len(samples[key]) > 1 else 0.0)
+        for key in keys
+    ]
+    spread = max(
+        (
+            (max(values) - min(values)) / min(values)
+            for values in medians.values()
+            if min(values) > 0
+        ),
+        default=0.0,
+    )
+    return costs, sigmas, spread
+
+
+def build_sigma_table(curve: CostCurve, limit: int) -> np.ndarray:
+    """Per size, the dispersion of the profiled point the cost table prices it
+    at (the next profiled size; the last one beyond it)."""
+    if not curve:
+        return np.zeros(limit + 1)
+    xs, ys = np.asarray(curve, dtype=np.float64).T
+    idx = np.searchsorted(xs, np.arange(limit + 1), side="left")
+    return ys[np.minimum(idx, len(xs) - 1)]
+
+
+def _padded_slice(table: np.ndarray, start: int, stop: int) -> np.ndarray:
+    """table[start:stop], zero-filled where the table is shorter."""
+    out = np.zeros(stop - start)
+    part = table[start:stop]
+    out[: len(part)] = part
+    return out
+
+
+def _initialized_dp_group() -> GroupCoordinator | None:
+    try:
+        return get_dp_group()
+    except AssertionError:
+        return None
+
+
 class AdmittedDraftCounts:
     """Per-request admitted draft counts, in flight to the host."""
 
@@ -230,6 +309,11 @@ class AdmittedDraftCounts:
 
 
 class AdaptiveVerificationManager:
+    # Per-size dispersion of the profiled costs, aligned with the cost tables;
+    # empty until profiled, which prices every trim with no noise margin.
+    verify_sigma: np.ndarray = np.zeros(0)
+    uniform_verify_sigma: np.ndarray = np.zeros(0)
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -352,43 +436,123 @@ class AdaptiveVerificationManager:
                 }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
-        def median_curve(
-            points: Iterable[tuple[int, float]],
-        ) -> list[tuple[int, float]]:
-            grouped: defaultdict[int, list[float]] = defaultdict(list)
-            for key, value in points:
-                grouped[key].append(value)
-            return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
-
         # Draft curve: eager-target steps inflate drafter timings (the CPU is
         # still launching kernels, opening gaps between the drafter's events),
         # and request counts — unlike token counts — collide across execution
         # modes, so only graph-replay samples may price the draft curve.
-        draft_curve = median_curve(
+        draft_points = cost_points(
             (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
         )
-        verify_curve = median_curve(
+        verify_points = cost_points(
             (s.num_target_tokens, s.forward_ms)
             for s in samples
             if s.uniform_token_count is None
         )
         # A batch that verifies every draft replays its uniform decode graph.
         query_len = self.num_speculative_steps + self.num_bonus_tokens
-        uniform_curve = median_curve(
+        uniform_points = cost_points(
             (s.num_reqs, s.forward_ms)
             for s in samples
             if s.uniform_token_count == query_len
         )
-        self.set_cost_curves(draft_curve, verify_curve, uniform_curve)
+        local = (draft_points, verify_points, uniform_points)
+        # Each DP rank profiles its own steps, but under DP the step cost is set
+        # by the synchronized global step, and ranks that price budgets with
+        # different tables trim differently from start to start. Every DP rank
+        # uses the same table.
+        per_rank: list = [local]
+        dp_group = _initialized_dp_group()
+        if dp_group is not None and dp_group.world_size > 1:
+            per_rank = [None] * dp_group.world_size
+            torch.distributed.all_gather_object(
+                per_rank, local, group=dp_group.cpu_group
+            )
+        draft, verify, uniform = (
+            merge_rank_cost_points([rank[i] for rank in per_rank]) for i in range(3)
+        )
+        self.set_cost_curves(
+            draft[0],
+            verify[0],
+            uniform[0],
+            sigma_curves=(draft[1], verify[1], uniform[1]),
+        )
+        if (dp_group is None or dp_group.rank_in_group == 0) and (
+            get_tp_group().rank_in_group == 0
+        ):
+            self._log_cost_model(
+                len(per_rank),
+                max(draft[2], verify[2], uniform[2]),
+                (draft[0], verify[0], uniform[0]),
+                (draft[1], verify[1], uniform[1]),
+            )
+
+    def _log_cost_model(
+        self,
+        num_ranks: int,
+        spread: float,
+        curves: tuple[CostCurve, CostCurve, CostCurve],
+        sigmas: tuple[CostCurve, CostCurve, CostCurve],
+    ) -> None:
+        """Log the merged cost curves once per start, and per profiled request
+        count the best trim's modeled saving against the saving it must clear
+        (MIN_TRIM_SAVING plus the noise margin), so restarts can be audited."""
+        assert self.cost_tables is not None
+        draft_cost, verify_cost = self.cost_tables
+        query_len = self.num_speculative_steps + self.num_bonus_tokens
+        classes = []
+        for num_reqs, _ in curves[2]:
+            full_tokens = num_reqs * query_len
+            if (
+                self.uniform_verify_cost is None
+                or num_reqs >= len(self.uniform_verify_cost)
+                or full_tokens >= len(verify_cost)
+            ):
+                continue
+            full = draft_cost[num_reqs] + self.uniform_verify_cost[num_reqs]
+            full_sigma = _padded_slice(
+                self.uniform_verify_sigma, num_reqs, num_reqs + 1
+            )[0]
+            costs = draft_cost[num_reqs] + verify_cost[num_reqs:full_tokens]
+            margins = TRIM_SIGMA_K * np.hypot(
+                _padded_slice(self.verify_sigma, num_reqs, full_tokens), full_sigma
+            )
+            savings = 1 - costs / full
+            required = MIN_TRIM_SAVING + margins / full
+            best = int(np.argmax(savings - required))
+            classes.append(
+                f"{num_reqs} req: full {full:.3f}±{full_sigma:.3f} ms, "
+                f"trim to {num_reqs + best} tok saves {100 * savings[best]:.1f}% "
+                f"(needs {100 * required[best]:.1f}%)"
+            )
+        logger.info(
+            "DSpark adaptive verification cost curves (ms, per point the largest of "
+            "%d DP rank(s)' %d-replay medians, rank spread up to %.1f%%; ± is the "
+            "std of every replay): draft by requests %s, verify by tokens %s, "
+            "uniform decode by requests %s. Trims need MIN_TRIM_SAVING %.0f%% + "
+            "%.1f std: %s",
+            num_ranks,
+            _PROFILE_REPLAYS,
+            100 * spread,
+            *(
+                [(k, round(v, 3), round(e, 3)) for (k, v), (_, e) in zip(c, sd)]
+                for c, sd in zip(curves, sigmas)
+            ),
+            100 * MIN_TRIM_SAVING,
+            TRIM_SIGMA_K,
+            "; ".join(classes),
+        )
 
     def set_cost_curves(
         self,
         draft_curve: list[tuple[int, float]],
         verify_curve: list[tuple[int, float]],
         uniform_curve: list[tuple[int, float]] | None = None,
+        sigma_curves: tuple[CostCurve, CostCurve, CostCurve] | None = None,
     ) -> None:
-        draft_curve, verify_curve, uniform_curve = get_tp_group().broadcast_object(
-            (draft_curve, verify_curve, uniform_curve), src=0
+        draft_curve, verify_curve, uniform_curve, sigma_curves = (
+            get_tp_group().broadcast_object(
+                (draft_curve, verify_curve, uniform_curve, sigma_curves), src=0
+            )
         )
         if not draft_curve or not verify_curve:
             raise RuntimeError(
@@ -402,6 +566,13 @@ class AdaptiveVerificationManager:
             self.req_states.max_num_reqs,
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
+        )
+        _, verify_sigma, uniform_sigma = sigma_curves or ([], [], [])
+        self.verify_sigma = build_sigma_table(
+            verify_sigma, self.req_states.max_num_batched_tokens
+        )
+        self.uniform_verify_sigma = build_sigma_table(
+            uniform_sigma, self.req_states.max_num_reqs
         )
         self.uniform_verify_cost = None
         if uniform_curve:
@@ -500,6 +671,12 @@ class AdaptiveVerificationManager:
                 + 1
             ]
         )
+        sigmas = _padded_slice(
+            self.verify_sigma,
+            num_non_draft_tokens_total,
+            num_non_draft_tokens_total + max_draft_budget + 1,
+        )
+        full_sigma = sigmas[-1]
         if (
             self.uniform_verify_cost is not None
             and num_non_draft_tokens_total == num_reqs
@@ -509,6 +686,9 @@ class AdaptiveVerificationManager:
         ):
             # Every draft verified: the batch replays its uniform decode graph.
             costs[-1] = draft_cost_ms[num_reqs] + self.uniform_verify_cost[num_reqs]
+            full_sigma = _padded_slice(
+                self.uniform_verify_sigma, num_reqs, num_reqs + 1
+            )[0]
         num_drafts_per_req = {
             req_id: int(num_drafts)
             for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
@@ -518,7 +698,8 @@ class AdaptiveVerificationManager:
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
-        if costs[draft_budget] > (1 - MIN_TRIM_SAVING) * costs[-1]:
+        margin_ms = TRIM_SIGMA_K * math.hypot(sigmas[draft_budget], full_sigma)
+        if costs[draft_budget] > (1 - MIN_TRIM_SAVING) * costs[-1] - margin_ms:
             draft_budget = max_draft_budget
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)

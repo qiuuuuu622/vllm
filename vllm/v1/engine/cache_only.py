@@ -13,13 +13,12 @@ def validate_dsv41_cache_only_request(
     sampling_params: SamplingParams | None,
     pooling_params: PoolingParams | None,
     has_mm_features: bool = False,
+    mode_name: str = "dsv41_encoder_only_prefill",
 ) -> None:
     """Reject unsupported P requests before they reach the EngineCore loop."""
     del has_mm_features
     if pooling_params is not None or sampling_params is None:
-        raise VLLMValidationError(
-            "dsv41_encoder_only_prefill supports generative requests only."
-        )
+        raise VLLMValidationError(f"{mode_name} supports generative requests only.")
     extra_args = sampling_params.extra_args
     params: Any = (
         extra_args.get("kv_transfer_params") if isinstance(extra_args, dict) else None
@@ -35,7 +34,7 @@ def validate_dsv41_cache_only_request(
         or params.get("cache_only") is False
     ):
         raise VLLMValidationError(
-            "A dsv41_encoder_only_prefill producer requires a cache-only "
+            f"A {mode_name} producer requires a cache-only "
             "remote decode request on NixlConnector."
         )
     if (
@@ -43,6 +42,6 @@ def validate_dsv41_cache_only_request(
         or getattr(sampling_params, "prompt_logprob_token_ids", None) is not None
     ):
         raise VLLMValidationError(
-            "dsv41_encoder_only_prefill does not support prompt logprobs; use "
+            f"{mode_name} does not support prompt logprobs; use "
             "the conventional P/D path."
         )

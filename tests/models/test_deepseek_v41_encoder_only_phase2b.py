@@ -1363,30 +1363,63 @@ def test_nixl_compat_hash_tp_guard_and_recordable_metadata_graphs(monkeypatch):
     worker._dcp_replicated_groups = set()
     worker._TRANSFER_MODE = "pull"
 
+    # Divisible P_TP > D_TP (e.g. P(TP=8)->D(TP=4), P(TP=4)->D(TP=1)) passes
+    # handshake; non-divisible TP and DCP > 1 fail closed.
+    worker._groups_match = lambda _eid: True
+    worker._decoupled_ssm_num_blocks = None
+    worker.use_host_buffer = False
+    worker.kv_cache_layout = "HND"
+    worker._layer_specs = {}
+    worker.backend_name = "FLASHINFER_MLA_SPARSE_DSV41"
+    worker.dst_num_blocks = {}
+    worker.num_regions = 1
+    worker.vllm_config = SimpleNamespace(
+        uses_dsv41_encoder_only_handoff=True,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+    )
+
     def _make_agent_meta(
         engine_id: str, local_tp: int, remote_tp: int, dcp: int
     ) -> Any:
+        worker.dst_num_blocks[engine_id] = 16
         worker.transfer_topo = SimpleNamespace(
             tp_size=local_tp,
             tp_ratio=lambda r_tp: (
                 local_tp // r_tp if local_tp >= r_tp else -(r_tp // local_tp)
             ),
+            block_size_ratio=lambda _bs: 1,
             get_engine_info=lambda _eid: SimpleNamespace(
                 remote_tp_size=remote_tp, remote_dcp_size=dcp
             ),
         )
         return SimpleNamespace(
-            engine_id=engine_id, block_size=64, physical_blocks_per_group=[1]
+            engine_id=engine_id,
+            block_size=64,
+            physical_blocks_per_group=[1],
+            ssm_num_blocks=None,
+            kv_cache_layout="HND",
+            attn_backend_name="FLASHINFER_MLA_SPARSE_DSV41",
+            num_blocks=16,
+            kv_caches_base_addr=[0],
+            region_num_blocks=None,
+            block_strides=[64],
+            region_group_ids=None,
+            region_mem_types=None,
         )
 
-    with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
-        validate_remote_agent_handshake(
-            worker,
-            _make_agent_meta("p_tp8_to_d_tp4", 4, 8, 1),
-            remote_tp_size=8,
-            remote_dcp_size=1,
-        )
-    with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
+    validate_remote_agent_handshake(
+        worker,
+        _make_agent_meta("p_tp8_to_d_tp4", 4, 8, 1),
+        remote_tp_size=8,
+        remote_dcp_size=1,
+    )
+    validate_remote_agent_handshake(
+        worker,
+        _make_agent_meta("p_tp4_to_d_tp1", 1, 4, 1),
+        remote_tp_size=4,
+        remote_dcp_size=1,
+    )
+    with pytest.raises(NotImplementedError, match="divisible local and remote TP"):
         validate_remote_agent_handshake(
             worker,
             _make_agent_meta("p_tp4_to_d_tp6", 6, 4, 1),
@@ -1974,12 +2007,17 @@ def test_nixl_encoder_only_hetero_tp4_to_tp8_packed_blhnc_descriptors(monkeypatc
         ]
     )
 
-    # 3. P_TP=8 -> D_TP=4 fails closed with NotImplementedError
+    # 3. Divisible P_TP=8 -> D_TP=4 succeeds (D rank 0 pulls replicated MLA/comp
+    # from P rank 0 and boundary_cache shards from P ranks 0 & 1).
     d4_worker, _, _ = _build_worker(engine_id="d-tp4", tp_size=4, tp_rank=0)
-    with pytest.raises(NotImplementedError, match="local TP >= remote TP"):
-        d4_worker.add_remote_agent(
-            deepcopy(p8_meta), remote_tp_rank=0, remote_tp_size=8, remote_dcp_size=1
-        )
+    d4_worker.add_remote_agent(
+        deepcopy(p8_meta), remote_tp_rank=0, remote_tp_size=8, remote_dcp_size=1
+    )
+    d4_worker.add_remote_agent(
+        deepcopy(p8_meta), remote_tp_rank=1, remote_tp_size=8, remote_dcp_size=1
+    )
+    assert d4_worker.source_ranks["p-tp8"][0] == (0,)
+    assert d4_worker.source_ranks["p-tp8"][-1] == (0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -3362,15 +3400,58 @@ def test_boundary_encoder_full_cudagraph_mode_buckets_replay_and_isolation(monke
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
 
-    # 1. `boundary_decode_request_sizes` honors cap and explicit empty list
-    cfg_cap = _make_full_boundary_cg_vllm_config(
-        max_num_seqs=128,
+    # 1. `boundary_decode_request_sizes` preserves configured D-side request
+    #    buckets (capped by max_num_seqs / max(capture_sizes)), honors explicit
+    #    empty list, and falls back to capture_sizes only when unset.
+    tuned_22 = [
+        1,
+        2,
+        4,
+        8,
+        12,
+        15,
+        19,
+        22,
+        25,
+        28,
+        31,
+        35,
+        39,
+        44,
+        49,
+        54,
+        59,
+        64,
+        70,
+        78,
+        86,
+        96,
+    ]
+    cfg_tuned = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=96,
         max_num_batched_tokens=768,
-        decode_req_sizes=list(range(1, 65)),
+        decode_req_sizes=[*tuned_22, 128],
     )
     enc_sizes = boundary_subgraph_capture_sizes(768, window=128)
-    req_sizes = boundary_decode_request_sizes(cfg_cap, enc_sizes)
-    assert req_sizes == [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+    assert boundary_decode_request_sizes(cfg_tuned, enc_sizes) == tuned_22
+
+    cfg_none = _make_full_boundary_cg_vllm_config(
+        max_num_seqs=64,
+        max_num_batched_tokens=768,
+        decode_req_sizes=None,
+    )
+    assert boundary_decode_request_sizes(cfg_none, enc_sizes) == [
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        64,
+    ]
 
     cfg_empty = _make_full_boundary_cg_vllm_config(
         max_num_seqs=16, max_num_batched_tokens=64, decode_req_sizes=[]
@@ -5051,9 +5132,66 @@ def test_scheduler_metadata_only_feature_fails_closed_with_retryable_error():
         ),
     )
 
-    assert scheduler._reject_on_missing_encoder_input(req, 0) is True
+    assert scheduler._fail_on_missing_encoder_input(req, 0) is True
     assert "req-meta-fail" in scheduler.encoder_cache_mismatch_reqs
     err = scheduler._encoder_input_error_reqs["req-meta-fail"]
     assert err.code == "missing_encoder_input"
     assert err.retryable is True
     assert "uuid:img-decode-1" in err.message
+
+
+def test_boundary_cache_store_sparse_slots_and_tp1_padding():
+    """Verify `DeepseekV4BoundaryCache.store` handles TP=1 (`block_size=1`,
+    `pad_bytes=496 > 256`), sparse valid tail slots, null-block slots (< block_size),
+    and `PAD_SLOT_ID` (-1) cleanly on both CPU and CUDA (Triton fast path)."""
+    from vllm.models.deepseek_v41.boundary_cache import DeepseekV4BoundaryCache
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        for tp_size, tp_rank in ((1, 0), (4, 2)):
+            bc = DeepseekV4BoundaryCache(
+                hidden_size=5120,
+                hc_mult=4,
+                window_size=128,
+                model_dtype=torch.bfloat16,
+                prefix=f"test_store_{dev.type}_{tp_size}_{tp_rank}",
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                max_block_size=32,
+                register_context=False,
+            )
+            num_blocks = 64
+            kv = torch.full(
+                (num_blocks, bc.local_shards, bc.block_size, bc.row_bytes),
+                0xAB,
+                dtype=torch.uint8,
+                device=dev,
+            )
+            kv[0].zero_()
+            bc.bind_kv_cache(kv)
+
+            num_tokens = 32
+            res = torch.randn(num_tokens, 4, 5120, dtype=torch.bfloat16, device=dev)
+            pm = torch.randn(num_tokens, 4, dtype=torch.float32, device=dev)
+            slots = torch.full((num_tokens,), -1, dtype=torch.int64, device=dev)
+            slots[2] = 0
+            valid_slots = torch.arange(
+                bc.block_size, bc.block_size + 6, dtype=torch.int64, device=dev
+            )
+            slots[-6:] = valid_slots
+
+            bc.store(res, pm, slots)
+            assert int(kv[0].sum().item()) == 0
+            loaded_res, loaded_pm = bc.load_full(
+                valid_slots,
+                all_gather_fn=(
+                    (lambda t, dim: t) if tp_size > 1 else None
+                ),
+            )
+            expected_res = res[-6:, :, bc.hidden_start : bc.hidden_end]
+            assert torch.equal(loaded_res, expected_res)
+            assert torch.equal(loaded_pm, pm[-6:])
+

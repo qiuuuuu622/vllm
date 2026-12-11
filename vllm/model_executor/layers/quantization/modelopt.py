@@ -61,12 +61,14 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     select_mxfp8_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    PRE_PROCESSED_NVFP4_MOE_BACKENDS,
     NvFp4MoeBackend,
     convert_to_nvfp4_moe_kernel_format,
     is_global_sf_supported_for_nvfp4_backend,
     make_nvfp4_moe_kernel,
     make_nvfp4_moe_quant_config,
     nvfp4_backend_supports_csf_scales,
+    prepare_pre_processed_humming_nvfp4_moe_layer,
     select_nvfp4_moe_backend,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -984,6 +986,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             weight_key=kNvfp4Static,
             activation_key=activation_key,
         )
+        self.supports_pre_processed_weights = (
+            self.nvfp4_backend in PRE_PROCESSED_NVFP4_MOE_BACKENDS
+        )
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
@@ -1147,6 +1152,12 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
         if is_weights_pre_processed():
+            if self.nvfp4_backend == NvFp4MoeBackend.HUMMING:
+                prepare_pre_processed_humming_nvfp4_moe_layer(
+                    layer, self.use_a16, self.per_token_activation
+                )
+                self._build_moe_kernel(layer)
+                return
             if self.nvfp4_backend not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
                 NvFp4MoeBackend.VLLM_CUTLASS,
@@ -1174,11 +1185,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             )
         ):
             can_fold = (
-                self.nvfp4_backend
-                in (
-                    NvFp4MoeBackend.MARLIN,
-                    NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
-                )
+                self.nvfp4_backend == NvFp4MoeBackend.MARLIN
                 and layer.activation
                 in (MoEActivation.SILU, MoEActivation.GELU, MoEActivation.GELU_TANH)
                 and getattr(layer, "swiglu_alpha", None) in (None, 1.0)
@@ -1189,16 +1196,6 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 ratio = fold_w13_global_scale_into_w2(
                     layer.w13_weight_scale_2.data, layer.w2_weight_scale_2.data
                 )
-                if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE:
-                    # The up half comes out scaled by 1 / ratio before FC2
-                    # requantization, so scale w2_input_scale by 1 / ratio to
-                    # keep the intermediate quantization range aligned and avoid
-                    # E4M3 overflow when ratio < 1.
-                    w2_in = layer.w2_input_scale.data
-                    safe_ratio = torch.where(
-                        ratio > 0, ratio, torch.ones_like(ratio)
-                    ).to(w2_in.dtype)
-                    w2_in.div_(safe_ratio)
                 logger.info_once(
                     "NVFP4 MoE: w1/w3 global scales differ (gs_up/gs_gate "
                     "%.4g..%.4g); folded the ratio into the w2 global scale "

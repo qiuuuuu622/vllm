@@ -124,6 +124,19 @@ def _unregister(mapping: mmap.mmap, pointer: int) -> None:
         logger.warning("Engram pool cudaHostUnregister failed: %s", result)
 
 
+# Not in Python's mmap module yet (Linux 6.1+).
+MADV_COLLAPSE = 25
+
+
+def _huge_page_bytes() -> int:
+    """The size of a transparent huge page: 2 MB, or 512 MB on 64 KB pages."""
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") as f:
+            return int(f.read())
+    except OSError:
+        return mmap.PAGESIZE
+
+
 class SharedHost:
     """Pinned, GPU-mapped host bytes near the current GPU, in a file that RDMA
     proxy processes map too: a memfd, or, with `thp_dir`, an unlinked file on

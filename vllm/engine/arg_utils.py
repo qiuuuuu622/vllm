@@ -37,6 +37,7 @@ from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
+    CommConfig,
     CompilationConfig,
     ConfigType,
     DeviceConfig,
@@ -546,9 +547,6 @@ class EngineArgs:
     enable_batch_sharded_sampling: bool | None = (
         ParallelConfig.enable_batch_sharded_sampling
     )
-    enable_vocab_sharded_sampling: bool | None = (
-        ParallelConfig.enable_vocab_sharded_sampling
-    )
     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
     moe_backend: MoEBackend = KernelConfig.moe_backend
     linear_backend: LinearBackend = KernelConfig.linear_backend
@@ -784,6 +782,7 @@ class EngineArgs:
     engram_config: EngramConfig | None = VllmConfig.engram_config
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
+    comm_config: CommConfig = get_field(VllmConfig, "comm_config")
     enable_flashinfer_autotune: bool = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
@@ -917,6 +916,8 @@ class EngineArgs:
             self.mamba_config = MambaConfig(**self.mamba_config)
         if isinstance(self.kernel_config, dict):
             self.kernel_config = KernelConfig(**self.kernel_config)
+        if isinstance(self.comm_config, dict):
+            self.comm_config = CommConfig(**self.comm_config)
         if isinstance(self.ec_manager_config, dict):
             self.ec_manager_config = EncoderCacheManagerConfig(**self.ec_manager_config)
         if isinstance(self.eplb_config, dict):
@@ -1343,10 +1344,6 @@ class EngineArgs:
         parallel_group.add_argument(
             "--enable-batch-sharded-sampling",
             **parallel_kwargs["enable_batch_sharded_sampling"],
-        )
-        parallel_group.add_argument(
-            "--enable-vocab-sharded-sampling",
-            **parallel_kwargs["enable_vocab_sharded_sampling"],
         )
         parallel_group.add_argument(
             "--enable-ep-weight-filter",
@@ -2006,6 +2003,7 @@ class EngineArgs:
         vllm_group.add_argument("--engram-config", **vllm_kwargs["engram_config"])
         vllm_group.add_argument("--reasoning-config", **vllm_kwargs["reasoning_config"])
         vllm_group.add_argument("--kernel-config", **vllm_kwargs["kernel_config"])
+        vllm_group.add_argument("--comm-config", **vllm_kwargs["comm_config"])
         vllm_group.add_argument(
             "--additional-config", **vllm_kwargs["additional_config"]
         )
@@ -2704,7 +2702,6 @@ class EngineArgs:
             enable_hc_sp=self.enable_hc_sp,
             enable_expert_parallel=self.enable_expert_parallel,
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
-            enable_vocab_sharded_sampling=self.enable_vocab_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
             enable_elastic_ep=self.enable_elastic_ep,
@@ -3042,6 +3039,7 @@ class EngineArgs:
             engram_config=self.engram_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
+            comm_config=self.comm_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
             watermark_config=watermark_config,

@@ -743,11 +743,7 @@ class Glm5NextDecoderLayer(nn.Module):
                             write_bf16=False,
                             include_pre_gemm_splits=include_pre_gemm_splits,
                         )
-                    if (
-                        self._mlp_is_moe
-                        and self.mlp.shared_experts is not None
-                        and not self.mlp.use_mega_moe
-                    ):
+                    if self._mlp_is_moe and self.mlp.shared_experts is not None:
                         _MHC_PRE_BIG_FUSE_FP8_TILELANG_KERNEL.register_warmup(
                             vllm_config,
                             hidden_size=self.hidden_size,
@@ -976,7 +972,6 @@ class Glm5NextDecoderLayer(nn.Module):
         fuse_ffn_fp8 = self._can_fuse_mhc_fp8(residual.shape[0]) and (
             (
                 self.mlp.shared_experts is not None
-                and not self.mlp.use_mega_moe
                 and takes_fp8_token_rows(self.mlp.shared_experts.gate_up_proj)
             )
             if self._mlp_is_moe

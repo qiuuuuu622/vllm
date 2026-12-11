@@ -29,9 +29,6 @@ from vllm.model_executor.kernels.attention.dsa.sparse_decode_sm120 import (
 from vllm.model_executor.layers.indexer_topk import (
     get_indexer_topk,
 )
-from vllm.model_executor.layers.sparse_indexer.batch import (
-    _is_hisparse_enabled,
-)
 from vllm.model_executor.layers.sparse_indexer.dcp_aggregate import (
     DcpTopkAggregator,
 )
@@ -150,6 +147,16 @@ class DecodeIndexerMergeState:
     ordered_dcp: bool
 
 
+def _pack_seq_bytes(x: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """`pack_seq_triton` over `x`'s raw bytes, padded with zero bytes and
+    returned in `x`'s dtype and trailing shape. The uint8 kernel is the one the
+    MXFP4 cache warms, and integer scales such as int32-packed UE8M0 have no
+    float pad."""
+    rows = x.reshape(x.shape[0], -1).contiguous().view(torch.uint8)
+    packed = pack_seq_triton(rows, lengths, pad_value=0)
+    return packed.view(x.dtype).view(*packed.shape[:2], *x.shape[1:])
+
+
 def run_decode_indexer_local(
     attn_metadata_narrowed: DeepseekV32IndexerMetadata,
     kv_cache: torch.Tensor,
@@ -193,9 +200,7 @@ def run_decode_indexer_local(
             padded_q_quant_decode_tokens = pack_seq_triton(
                 q_quant[:num_decode_tokens], decode_lens, pad_value=0
             )
-            padded_q_scale = pack_seq_triton(
-                q_scale[:num_decode_tokens], decode_lens, pad_value=0
-            )
+            padded_q_scale = _pack_seq_bytes(q_scale[:num_decode_tokens], decode_lens)
         else:
             padded_q_quant_decode_tokens = pack_seq_triton(
                 q_quant[:num_decode_tokens], decode_lens
@@ -506,7 +511,6 @@ def finish_decode_indexer_local(
     dcp_world_size: int,
     cp_kv_cache_interleave_size: int,
     dcp_direct_topk_max_rows: int = 0,
-    use_pcp: bool = False,
 ) -> None:
     """Complete the deferred DCP top-k merge and padded-row unpack on main stream."""
     if state is None:
@@ -523,7 +527,6 @@ def finish_decode_indexer_local(
         logits_dtype=state.logits_dtype,
         num_positions=state.max_model_len,
         ordered=state.ordered_dcp,
-        owner_filtered=not use_pcp and not _is_hisparse_enabled(),
     )
     _unpack_decode_rows(
         state.topk_indices_buffer,

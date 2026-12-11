@@ -88,6 +88,11 @@ from vllm.utils.host_memory import (
     pin_tensor,
     unpin_tensor,
 )
+from vllm.utils.huge_page_mapping import (
+    collapse_slice,
+    huge_page_mapped_bytes,
+    map_huge_page_aligned,
+)
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
@@ -121,6 +126,14 @@ def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | N
     ):
         # Measured on GB200.
         return 36864, 4096
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(
+        120, device.index or 0
+    ):
+        # Measured on RTX PRO 6000 SM120 with a 94 GiB /dev/shm THP table:
+        # sorting cuts lookup 11.6 -> 6.7 ms (-42%) and reduces concurrent
+        # b12x persistent GEMM drag +11.3 -> +1.7 ms at cap=8; Decode
+        # (<=12288 rows) stays unsorted.
+        return 32768, None
     if current_platform.is_rocm():
         # Measured on MI355X with a 94 GiB table: unsorted lookups from 49K rows
         # take 4x longer than sorted ones; never inline.
@@ -147,11 +160,19 @@ def _engram_lookup_launch_config(
     """
     half_sms = max(1, num_sms // 2)
     if background and cpu_offload:
-        cap = (
-            envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
-            if prefetch_max_ctas is None
-            else prefetch_max_ctas
-        )
+        if prefetch_max_ctas is not None:
+            cap = prefetch_max_ctas
+        elif (
+            "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        ):
+            # Measured on RTX PRO 6000 SM120 with sorted 94 GiB /dev/shm lookup:
+            # cap=8 cuts 4x b12x persistent GEMM drag +4.08 -> +1.69 ms (vs
+            # +11.33 ms unsorted cap=16) and Cake Attention drag to +0.53 ms.
+            cap = 8
+        else:
+            cap = envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
         if cap > 0:
             max_grid = min(half_sms, cap)
             block_r = 16
@@ -1062,6 +1083,20 @@ def _allow_any_numa_node(address: int, num_bytes: int) -> None:
         )
 
 
+def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
+    """Report the share of a pinned /dev/shm table that huge pages back."""
+    coverage = huge_page_mapped_bytes(mapping) / num_bytes
+    args = (100 * coverage, num_bytes / 2**30)
+    if coverage >= 0.9:
+        logger.info("Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB", *args)
+    else:
+        logger.warning(
+            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB; the rest "
+            "uses base pages (MADV_COLLAPSE needs Linux 6.1+ and free huge pages)",
+            *args,
+        )
+
+
 class DPSharedEngramStorage:
     """Host weights shared by a node-local DP group with one writer: host-NUMA
     cuMem where FABRIC handles work, opt-in HIP VMM host memory on ROCm, else a
@@ -1097,7 +1132,14 @@ class DPSharedEngramStorage:
             views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
-        host, gpu = views or self.share_shm_table(num_bytes, group, use_thp=use_thp)
+        # Weight cache daemons serve a /dev/shm table to engines by this file.
+        self.backing_file: BinaryIO | None = None
+        if views is None:
+            host, gpu, self.backing_file = self.share_shm_file(
+                num_bytes, group, use_thp=use_thp
+            )
+        else:
+            host, gpu = views
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
 
@@ -1133,20 +1175,11 @@ class DPSharedEngramStorage:
             file: BinaryIO | None = None
             try:
                 file = stack.enter_context(open(path, "r+b"))
-                mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
-                if (
-                    use_thp
-                    and sys.platform == "linux"
-                    and hasattr(mmap, "MADV_HUGEPAGE")
-                ):
-                    try:
-                        mapping.madvise(mmap.MADV_HUGEPAGE)
-                    except OSError as exc:
-                        logger.warning_once(
-                            "Engram shared-memory MADV_HUGEPAGE failed (%s); "
-                            "continuing with default /dev/shm page size.",
-                            exc,
-                        )
+                # Aligned, so huge pages back the table even with shmem THP off.
+                mapping = map_huge_page_aligned(file.fileno(), num_bytes)
+                if use_thp:
+                    # The collapse ends before any rank pins pages below.
+                    collapse_slice(mapping, group.rank_in_group, group.world_size)
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -1188,12 +1221,14 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
+            if use_thp and group.rank_in_group == 0:
+                _log_shared_huge_pages(mapping, num_bytes)
             gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
             stack.pop_all()
             return tensor, gpu_view, file
 
     @staticmethod
-    def share_shm_table(
+    def share_shm_table(  # unref: ignore[unused-method]
         num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map and register one /dev/shm file across a node-local DP group.
@@ -1208,7 +1243,7 @@ class DPSharedEngramStorage:
         return host, gpu
 
     @staticmethod
-    def _unregister(mapping: mmap.mmap, pointer: int) -> None:
+    def _unregister(mapping: object, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
         result = torch.cuda.cudart().cudaHostUnregister(pointer)
@@ -1439,6 +1474,11 @@ class ParallelEngramEmbedding(nn.Module):
                     "engram_vocab_start": row_start,
                 },
             )
+        shared = self._shared_memory
+        if shared is not None and shared.backing_file is not None:
+            # The weight's storage is the whole table, which weight cache
+            # daemons then serve by file instead of copying it per rank.
+            set_weight_attrs(self.weight, {"shared_host_file": shared.backing_file})
         if cpu_offload and not self.weight.is_meta:
             # Constant dummy values avoid randomizing huge CPU lookup tables.
             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
@@ -2485,6 +2525,14 @@ class Engram(nn.Module):
             self.embed_tokens.lookup(hash_ids, rows)
         else:
             stream = self._prefetch_stream
+            if not torch.cuda.is_current_stream_capturing():
+                from vllm.utils.cuda_green_ctx import (
+                    get_or_create_compute_aux_stream,
+                )
+
+                aux_stream = get_or_create_compute_aux_stream(hash_ids.device)
+                if aux_stream is not None:
+                    stream = aux_stream
             assert stream is not None
             stream.wait_stream(current)
             # Keep temporary hash storage alive until lookup finishes reading it.

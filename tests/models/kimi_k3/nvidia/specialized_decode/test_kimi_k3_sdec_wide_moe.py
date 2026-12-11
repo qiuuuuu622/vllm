@@ -37,6 +37,7 @@ TP, HIDDEN = 8, 7168
 ROWS = (80, 320, 352)
 # Listed vs grouped spec engine (bit-exact), over consecutive calls (list parities).
 LISTED_ROWS = (80, 200)
+PADDED_ROWS = ((72, 51), (96, 75), (144, 99))
 
 
 def make_config(model_dir, max_tokens):
@@ -191,10 +192,10 @@ def check(config, device):
         far = ((a - b).abs() > 3e-2 + 3e-2 * b.abs()).float().mean().item()
         assert far < 1e-4, (rows, far)
         del graph
-    check_listed(module, weights, device, beta, linear_beta)
+    check_listed(config, module, weights, device, beta, linear_beta)
 
 
-def check_listed(module, weights, device, beta, linear_beta):
+def check_listed(config, module, weights, device, beta, linear_beta):
     """The spec engine's fronts over several consecutive calls (both routing-list
     parities and the count clearing): "listed" (`WideRoute` appends the routing
     lists and writes the plan; the experts build their windows from them) is
@@ -213,7 +214,8 @@ def check_listed(module, weights, device, beta, linear_beta):
         for kind in ("sharded", "listed", "grouped"):
             wide.ROUTING = f"65-1024:{kind}"
             experts = PersistentExperts(*weights, beta=beta, linear_beta=linear_beta)
-            state = wide.WideScratch(TP, device, LISTED_ROWS)
+            batches = (*LISTED_ROWS, *(rows for rows, _ in PADDED_ROWS))
+            state = wide.WideScratch(TP, device, batches)
             layers[kind] = wide.WideMoE(module, experts, state, beta, linear_beta)
             name = "spec" if kind == "grouped" else kind
             assert all(layers[kind].plans[b][0] == name for b in LISTED_ROWS)
@@ -232,6 +234,60 @@ def check_listed(module, weights, device, beta, linear_beta):
         assert err < 5e-3, (call, rows, err)
     if torch.distributed.get_rank() == 0:
         print(f"listed == grouped (bit-exact), sharded rel err {err:.2e}, 5 calls")
+    check_padding(config, layers, device)
+
+
+def check_padding(config, layers, device):
+    """Graph replay changes active rows without queuing padding or reading stale
+    expert outputs; every sharded mailbox and both list parities remain reusable."""
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.forward_context import set_forward_context
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe.experts import (
+        LIST_EXPERTS,
+    )
+
+    for rows, active in PADDED_ROWS:
+        g = torch.Generator(device=device).manual_seed(3000 + rows)
+        inputs = [
+            torch.randn(rows, HIDDEN, generator=g, device=device).bfloat16()
+            for _ in range(2)
+        ]
+        for kind in ("sharded", "listed"):
+            layer = layers[kind]
+            references = [layer.run(sample).clone() for sample in inputs]
+            x = inputs[0].clone()
+            padding = torch.ones(rows, dtype=torch.bool, device=device)
+            graph = torch.cuda.CUDAGraph()
+            # The runner captures with every dummy row masked, then updates this
+            # same device buffer before each replay (including non-prefix masks).
+            with (
+                graph_capture(device) as ctx,
+                set_forward_context(None, config, is_padding=padding),
+            ):
+                with torch.cuda.stream(ctx.stream):
+                    layer.run(x)
+                torch.accelerator.synchronize()
+                with torch.cuda.graph(graph, stream=ctx.stream):
+                    output = layer.run(x)
+            for call, count in enumerate((rows, active, 0, 1, active, rows)):
+                x.copy_(inputs[call % 2])
+                padding.fill_(True)
+                indices = torch.arange(rows, device=device).roll(call * 7)
+                padding[indices[:count]] = False
+                layer.state.expanded.fill_(float("nan"))
+                graph.replay()
+                torch.accelerator.synchronize()
+                assert torch.isfinite(output).all(), (kind, rows, count)
+                assert torch.equal(output[~padding], references[call % 2][~padding]), (
+                    kind,
+                    rows,
+                    count,
+                )
+                latent = layer.state.latent[:rows]
+                assert torch.count_nonzero(latent[padding]) == 0, (kind, rows, count)
+                counts = layer.state.experts["lists"][: 2 * LIST_EXPERTS]
+                assert int(counts.sum()) == count * 16, (kind, rows, count)
+            del graph
 
 
 def run_worker(rank, world, local_rank, init_method):

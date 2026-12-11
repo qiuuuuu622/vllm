@@ -12,7 +12,7 @@ import torch.nn as nn
 
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kv_transfer import resolve_dsv41_boundary_subgraph_plan
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_pcp_group,
@@ -41,7 +41,6 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.boundary_skip_cudagraph import (
     BoundarySubgraphCudaGraphManager,
     boundary_decode_request_sizes,
-    boundary_subgraph_capture_sizes,
 )
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
@@ -76,6 +75,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.gpu.tail_window import tail_window_mask
 from vllm.v1.worker.ubatch_utils import UBatchSlice, get_num_ubatches
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -679,20 +679,14 @@ def token_parallel_window_rows(
     row's request, feed the window of that share's first queries. The rows are
     local to the share, in order.
     """
-    need = np.zeros(tp_size * shard + 1, dtype=np.int32)
+    rows = tail_window_mask(query_start_loc, tp_size * shard, window)
     starts, ends = query_start_loc[:-1], query_start_loc[1:]
-    np.add.at(need, np.maximum(starts, ends - window), 1)
-    np.add.at(need, ends, -1)
     for rank in range(1, tp_size):
         first = rank * shard
         if first >= num_tokens:
             break
         req = int(np.searchsorted(ends, first, side="right"))
-        lo = max(int(starts[req]), first - window)
-        if lo < first:
-            need[lo] += 1
-            need[first] -= 1
-    rows = np.cumsum(need[:-1]) > 0
+        rows[max(int(starts[req]), first - window) : first] = True
     return [np.flatnonzero(rows[r * shard : (r + 1) * shard]) for r in range(tp_size)]
 
 
@@ -864,13 +858,9 @@ class DeepseekV41ModelState(DefaultModelState):
             hf_config = vllm_config.model_config.hf_config
             act_dtype = vllm_config.model_config.dtype
             assert isinstance(act_dtype, torch.dtype)
-            native_moe = (
-                vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
-            )
-            ids_dtype = torch.int64 if native_moe else torch.int32
             hc_mult, hidden_size = hf_config.hc_mult, hf_config.hidden_size
             enc_specs: list[tuple[tuple[int, ...], torch.dtype, int | float | bool]] = [
-                ((), ids_dtype, 0),
+                ((), torch.int32, 0),
                 ((), torch.int64, 0),
             ]
             engram_hash = getattr(model, "engram_hash", None)
@@ -888,33 +878,14 @@ class DeepseekV41ModelState(DefaultModelState):
             dec_specs: list[tuple[tuple[int, ...], torch.dtype, int | float | bool]] = [
                 ((hc_mult, hidden_size), act_dtype, 0),
                 ((), torch.int64, 0),
-                ((), ids_dtype, 0),
+                ((), torch.int32, 0),
                 ((hc_mult,), torch.float32, 0),
             ]
-            boundary_window = self._boundary_cache.window_size
-            max_decode_tokens = min(
-                vllm_config.scheduler_config.max_num_seqs
-                * (1 + vllm_config.num_scheduled_spec_tokens),
-                self.max_num_tokens,
+            boundary_plan = resolve_dsv41_boundary_subgraph_plan(
+                vllm_config, window=self._boundary_cache.window_size
             )
-            max_decoder_tokens = min(
-                max_decode_tokens + 2 * boundary_window, self.max_num_tokens
-            )
-            encoder_sizes = boundary_subgraph_capture_sizes(
-                max_decode_tokens, window=boundary_window
-            )
-            custom_decoder_sizes = (
-                vllm_config.kv_transfer_config.get_dsv41_boundary_decoder_cudagraph_sizes()
-                if vllm_config.kv_transfer_config is not None
-                else None
-            )
-            decoder_sizes = (
-                list(custom_decoder_sizes)
-                if custom_decoder_sizes is not None
-                else boundary_subgraph_capture_sizes(
-                    max_decoder_tokens, window=boundary_window
-                )
-            )
+            encoder_sizes = list(boundary_plan.encoder_sizes)
+            decoder_sizes = list(boundary_plan.decoder_sizes)
             decode_query_len = (
                 vllm_config.num_scheduled_spec_tokens
                 + self.num_new_sampled_tokens_per_step

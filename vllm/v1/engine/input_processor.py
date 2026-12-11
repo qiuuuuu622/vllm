@@ -593,9 +593,18 @@ class InputProcessor:
                     )
                 )
 
-        if getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False) is True:
+        if (
+            getattr(self.vllm_config, "is_dsv41_cache_only_prefill", False) is True
+            or getattr(self.vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        ):
+            mode_name = (
+                "dsv41_exact_yoco_handoff"
+                if getattr(self.vllm_config, "is_dsv41_exact_yoco_prefill", False)
+                is True
+                else "dsv41_encoder_only_prefill"
+            )
             validate_dsv41_cache_only_request(
-                sampling_params, pooling_params, bool(mm_features)
+                sampling_params, pooling_params, bool(mm_features), mode_name=mode_name
             )
 
         return EngineCoreRequest(

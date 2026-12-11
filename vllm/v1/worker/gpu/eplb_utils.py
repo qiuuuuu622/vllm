@@ -159,10 +159,16 @@ class EPLBController:
             draft_model_config.model,
         )
         assert self.state is not None
+        draft_initial_placement = (
+            draft_vllm_config.parallel_config.eplb_config.initial_placement
+            if draft_vllm_config is not None
+            else None
+        )
         self.state.add_model(
             draft_moe_model,
             draft_model_config,
             model_name=eplb_draft_model_name(draft_model_config),
+            require_initial_placement=draft_initial_placement is not None,
         )
         speculator.set_eplb_state(self.state)
         self._has_registered_models = True

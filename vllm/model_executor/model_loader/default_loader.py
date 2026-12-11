@@ -475,7 +475,7 @@ class DefaultModelLoader(BaseModelLoader):
         """
         from vllm.config import get_current_vllm_config
 
-        vllm_config = get_current_vllm_config()
+        vllm_config = self._vllm_config or get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
         if not (
@@ -510,6 +510,16 @@ class DefaultModelLoader(BaseModelLoader):
         # From the config alone, so that every rank agrees on it: the layout
         # check below can differ across pipeline stages.
         self.ep_filter_enabled = ep_size > 1 and not parallel_config.enable_elastic_ep
+        if self.ep_filter_enabled:
+            # Sized from the experts the model allocated, not the HF config.
+            from vllm.model_executor.model_loader.ep_weight_filter_layout import (
+                allocated_local_expert_ids,
+            )
+
+            self.local_expert_ids = allocated_local_expert_ids(
+                model, parallel_config, num_experts, ep_size, ep_rank
+            )
+            return
 
         if parallel_config.enable_eplb:
             # Redundant slots replicate experts from other ranks' shards, so

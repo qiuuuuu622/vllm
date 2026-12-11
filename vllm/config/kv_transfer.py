@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from vllm.config.utils import CompileFactors, config
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 KVProducer = Literal["kv_producer", "kv_both"]
 KVConsumer = Literal["kv_consumer", "kv_both"]
@@ -15,14 +18,70 @@ KVRole = Literal[KVProducer, KVConsumer]
 
 _NIXL_PULL_CONNECTORS = ("NixlConnector", "NixlPullConnector")
 
+# Tight buckets preserve fast PCIe IPC AllReduce across small and mixed
+# decode+replay steps on PRO 6000 (stride 16 on 64..256, stride 32 on
+# 256..384) while avoiding over-padding around 160 / 192 / 256 / 288 rows.
+_DSV41_SMALL_BOUNDARY_SUBGRAPH_SIZES: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    176,
+    192,
+    208,
+    224,
+    240,
+    256,
+    288,
+    320,
+    352,
+    384,
+    512,
+)
+
+
+def dsv41_boundary_subgraph_capture_sizes(
+    max_tokens: int,
+    *,
+    window: int = 128,
+    extra_sizes: Iterable[int] = (),
+) -> list[int]:
+    """Compute sorted PIECEWISE capture sizes up to `max_tokens`."""
+    assert max_tokens >= 1
+    sizes = [s for s in _DSV41_SMALL_BOUNDARY_SUBGRAPH_SIZES if s <= max_tokens]
+    step = max(window, 128)
+    s = 512 + step
+    while s < max_tokens:
+        sizes.append(s)
+        s += max(step, 1 << max(s.bit_length() - 3, 0))
+    if not sizes or sizes[-1] != max_tokens:
+        sizes.append(max_tokens)
+    for extra in extra_sizes:
+        if 1 <= extra <= max_tokens:
+            sizes.append(extra)
+    return sorted(set(sizes))
+
 
 @dataclass(frozen=True)
 class Dsv41ReplayBudget:
-    """Per-step replay token budget when co-running with Decode requests."""
+    """Per-step replay token budget for DeepSeek-V4.1 boundary/SWA replay."""
 
     max_tokens_per_step: int | None = None
     target_total_tokens: int | None = None
     min_tokens_per_step: int | None = None
+    max_step_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.min_tokens_per_step is not None and self.target_total_tokens is None:
@@ -40,20 +99,216 @@ class Dsv41ReplayBudget:
                 f"({self.min_tokens_per_step}) must not exceed "
                 f"dsv41_max_replay_tokens_per_step ({self.max_tokens_per_step})."
             )
+        if (
+            self.min_tokens_per_step is not None
+            and self.target_total_tokens is not None
+            and self.min_tokens_per_step > self.target_total_tokens
+        ):
+            raise ValueError(
+                "dsv41_min_replay_tokens_per_step "
+                f"({self.min_tokens_per_step}) must not exceed "
+                f"dsv41_replay_target_total_tokens ({self.target_total_tokens})."
+            )
+        if self.max_step_tokens is not None and self.max_step_tokens < 1:
+            raise ValueError(
+                f"max_step_tokens must be a positive integer, got "
+                f"{self.max_step_tokens!r}."
+            )
+        if (
+            self.target_total_tokens is not None
+            and self.max_tokens_per_step is not None
+            and self.max_tokens_per_step >= max(1, self.target_total_tokens - 1)
+        ):
+            logger.warning(
+                "dsv41_max_replay_tokens_per_step (%d) has no effect when "
+                "dsv41_replay_target_total_tokens (%d) is set because "
+                "target - num_decode_tokens <= %d for all co-running steps; "
+                "ignoring redundant max cap.",
+                self.max_tokens_per_step,
+                self.target_total_tokens,
+                max(0, self.target_total_tokens - 1),
+            )
+            object.__setattr__(self, "max_tokens_per_step", None)
+        if (
+            self.max_step_tokens is not None
+            and self.target_total_tokens is not None
+            and self.target_total_tokens > self.max_step_tokens
+        ):
+            raise ValueError(
+                "dsv41_replay_target_total_tokens "
+                f"({self.target_total_tokens}) exceeds boundary decoder "
+                f"CUDA graph max capture size ({self.max_step_tokens})."
+            )
 
     def step_budget(self, num_decode_tokens: int) -> int | None:
         """Compute the step's replay token cap given `num_decode_tokens`
-        co-running Decode tokens; returns None when idle (`num_decode_tokens <= 0`)."""
+        co-running Decode tokens.
+
+        When idle (`num_decode_tokens <= 0`), returns `max_step_tokens` (if
+        set, keeping pure-replay bursts inside the boundary decoder CUDA graph)
+        or None when unbounded.
+        """
         if num_decode_tokens <= 0:
-            return None
+            return self.max_step_tokens
         budget = self.max_tokens_per_step
+        floor = self.min_tokens_per_step if self.min_tokens_per_step is not None else 1
         if self.target_total_tokens is not None:
-            floor = (
-                self.min_tokens_per_step if self.min_tokens_per_step is not None else 1
-            )
             adaptive = max(floor, self.target_total_tokens - num_decode_tokens)
             budget = adaptive if budget is None else min(budget, adaptive)
+        if self.max_step_tokens is not None:
+            graph_cap = max(floor, self.max_step_tokens - num_decode_tokens)
+            budget = graph_cap if budget is None else min(budget, graph_cap)
         return budget
+
+    def max_total_tokens(self, max_decode_tokens: int) -> int | None:
+        """Maximum total tokens (`num_decode_tokens + replay_tokens`) reachable
+        under this budget for `0 <= num_decode_tokens <= max_decode_tokens`."""
+        assert max_decode_tokens >= 0
+        candidates: list[int] = []
+        if max_decode_tokens > 0:
+            # `D + step_budget(D)` is monotonically non-decreasing for D >= 1,
+            # so its maximum over [1, max_decode_tokens] is at `max_decode_tokens`.
+            at_max_decode = self.step_budget(max_decode_tokens)
+            if at_max_decode is not None:
+                candidates.append(max_decode_tokens + at_max_decode)
+        idle = self.step_budget(0)
+        if idle is not None:
+            candidates.append(idle)
+        return max(candidates) if candidates else None
+
+
+@dataclass(frozen=True)
+class Dsv41BoundarySubgraphPlan:
+    """Single source of truth for DeepSeek-V4.1 Decode boundary-skip subgraph
+    CUDA graph capture sizes (`L0..19` encoder & `L20..39` decoder) and their
+    aligned scheduler replay budget."""
+
+    max_decode_tokens: int
+    max_decoder_tokens: int
+    encoder_sizes: tuple[int, ...]
+    decoder_sizes: tuple[int, ...]
+    replay_budget: Dsv41ReplayBudget | None
+
+
+def resolve_dsv41_boundary_subgraph_plan(
+    vllm_config: Any,
+    *,
+    window: int | None = None,
+) -> Dsv41BoundarySubgraphPlan:
+    """Derive boundary-skip encoder/decoder CUDA graph capture sizes and the
+    scheduler replay budget from one canonical source of truth."""
+    scheduler = vllm_config.scheduler_config
+    max_num_seqs = int(scheduler.max_num_seqs)
+    max_num_tokens = int(scheduler.max_num_batched_tokens)
+    if window is None:
+        model_config = getattr(vllm_config, "model_config", None)
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+        window = int(
+            getattr(hf_text_config, "sliding_window", None)
+            or getattr(hf_config, "sliding_window", None)
+            or 128
+        )
+    num_spec = int(getattr(vllm_config, "num_scheduled_spec_tokens", 0) or 0)
+    max_decode_tokens = min(max_num_seqs * (1 + num_spec), max_num_tokens)
+    encoder_sizes = tuple(
+        dsv41_boundary_subgraph_capture_sizes(max_decode_tokens, window=window)
+    )
+
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    get_budget = getattr(kv_cfg, "get_dsv41_replay_budget", None)
+    raw_budget: Dsv41ReplayBudget | None = (
+        get_budget() if callable(get_budget) else None
+    )
+    get_custom_decoder = getattr(
+        kv_cfg, "get_dsv41_boundary_decoder_cudagraph_sizes", None
+    )
+    custom_decoder_sizes: tuple[int, ...] | None = (
+        get_custom_decoder() if callable(get_custom_decoder) else None
+    )
+
+    if custom_decoder_sizes is not None:
+        decoder_sizes = tuple(sorted(set(custom_decoder_sizes)))
+        max_decoder_tokens = decoder_sizes[-1]
+        if raw_budget is not None:
+            aligned_budget = Dsv41ReplayBudget(
+                max_tokens_per_step=raw_budget.max_tokens_per_step,
+                target_total_tokens=raw_budget.target_total_tokens,
+                min_tokens_per_step=raw_budget.min_tokens_per_step,
+                max_step_tokens=max_decoder_tokens,
+            )
+        else:
+            aligned_budget = Dsv41ReplayBudget(max_step_tokens=max_decoder_tokens)
+    else:
+        required_decoder_tokens = max_decode_tokens + 2 * window
+        if raw_budget is not None:
+            budget_peak = raw_budget.max_total_tokens(max_decode_tokens)
+            if budget_peak is not None:
+                required_decoder_tokens = max(required_decoder_tokens, budget_peak)
+            if raw_budget.target_total_tokens is not None:
+                required_decoder_tokens = max(
+                    required_decoder_tokens, raw_budget.target_total_tokens
+                )
+        max_decoder_tokens = min(required_decoder_tokens, max_num_tokens)
+        extra_sizes: tuple[int, ...] = ()
+        if raw_budget is not None:
+            target = raw_budget.target_total_tokens
+            min_tok = raw_budget.min_tokens_per_step
+            max_tok = raw_budget.max_tokens_per_step
+            if target is not None and target > max_decoder_tokens:
+                logger.warning(
+                    "Clamping dsv41_replay_target_total_tokens (%d) to "
+                    "max_num_batched_tokens (%d).",
+                    target,
+                    max_decoder_tokens,
+                )
+                target = max_decoder_tokens
+                if min_tok is not None:
+                    min_tok = min(min_tok, target)
+            if target is not None:
+                extra_sizes = (target,)
+            aligned_budget = Dsv41ReplayBudget(
+                max_tokens_per_step=max_tok,
+                target_total_tokens=target,
+                min_tokens_per_step=min_tok,
+                max_step_tokens=max_decoder_tokens,
+            )
+        else:
+            aligned_budget = Dsv41ReplayBudget(max_step_tokens=max_decoder_tokens)
+        decoder_sizes = tuple(
+            dsv41_boundary_subgraph_capture_sizes(
+                max_decoder_tokens, window=window, extra_sizes=extra_sizes
+            )
+        )
+
+    return Dsv41BoundarySubgraphPlan(
+        max_decode_tokens=max_decode_tokens,
+        max_decoder_tokens=max_decoder_tokens,
+        encoder_sizes=encoder_sizes,
+        decoder_sizes=decoder_sizes,
+        replay_budget=aligned_budget,
+    )
+
+
+def resolve_dsv41_replay_budget(vllm_config: Any) -> Dsv41ReplayBudget | None:
+    """Resolve the scheduler's replay token budget, aligned with boundary
+    decoder CUDA graph capture sizes whenever boundary graphs are enabled."""
+    if (
+        getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True
+        and getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is not True
+    ):
+        model_config = getattr(vllm_config, "model_config", None)
+        comp_cfg = getattr(vllm_config, "compilation_config", None)
+        cg_mode = getattr(comp_cfg, "cudagraph_mode", None)
+        cg_disabled = (
+            bool(getattr(model_config, "enforce_eager", False))
+            or (cg_mode is not None and not cg_mode)
+            or getattr(comp_cfg, "use_breakable_cudagraph", None) is False
+        )
+        if not cg_disabled:
+            return resolve_dsv41_boundary_subgraph_plan(vllm_config).replay_budget
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    return kv_cfg.get_dsv41_replay_budget() if kv_cfg is not None else None
 
 
 def dsv41_encoder_only_boundary_layer(hf_config: Any) -> int:
@@ -185,16 +440,34 @@ class KVTransferConfig:
 
     dsv41_encoder_only_prefill: bool = False
     """DeepSeek-V4.1 encoder-only P/D handoff on NixlConnector (or
-    MultiConnector pairing NixlConnector with MooncakeStoreConnector).
+    MultiConnector pairing NixlConnector with MooncakeStoreConnector or
+    SimpleCPUOffloadConnector).
 
     Both P and D instances must enable this option. The producer omits
     decoder-only replay weights past L20's global-cache producer and completes
     cache-only requests without sampling. The consumer transfers only the
-    model's global Main-KV/Indexer-K state and reconstructs local SWA/draft
-    state.
+    model's global Main-KV/Indexer-K state, encoder SWA/compressor rings, and
+    L20 boundary activation cache (`h_20`), and replays L20..39 locally.
     """
 
-    def dsv41_encoder_only_nixl_role(self) -> str | None:
+    dsv41_exact_yoco_handoff: bool = False
+    """DeepSeek-V4.1 YOCO exact trailing-128 SWA P/D handoff on NixlConnector
+    (or MultiConnector pairing NixlConnector with MooncakeStoreConnector or
+    SimpleCPUOffloadConnector).
+
+    Both P and D instances must enable this option (mutually exclusive with
+    `dsv41_encoder_only_prefill`). The producer runs L0..19 on all prompt
+    tokens and L20..39 ONLY on each request's trailing `<= sliding_window`
+    (128) tokens via `DecoderReplayLayers`, omits `lm_head`, and completes
+    cache-only requests without sampling. NIXL transfers Global Main-KV and
+    Indexer-K, complete L0..39 SWA KV, L2/L8/L14 compressor rings, and
+    (when enabled via `prefill_context_kv_only`) DSpark context SWA KV — all
+    TP-replicated (`max_tp_shards=1`), eliminating the `h_20` boundary cache,
+    eliminating Decode's 128-token replay pass, and decoupling P parallelism
+    from Decode (e.g. `P(TP4)` or `P(EP4, DP2xCP2, TP1)` -> `D(DP8, EP8, TP1)`).
+    """
+
+    def dsv41_handoff_nixl_role(self) -> str | None:
         """Resolve the NIXL role for direct NixlConnector or MultiConnector."""
         if self.kv_connector in _NIXL_PULL_CONNECTORS:
             return self.kv_role
@@ -208,18 +481,33 @@ class KVTransferConfig:
                 return nixl_children[0].get("kv_role")
         return None
 
+    def dsv41_encoder_only_nixl_role(self) -> str | None:
+        """Resolve the NIXL role for direct NixlConnector or MultiConnector."""
+        return self.dsv41_handoff_nixl_role()
+
     def compile_factors(self) -> CompileFactors:
         """Return fields that affect the compiled computation graph."""
         if self.dsv41_encoder_only_prefill:
             return {
                 "dsv41_encoder_only_prefill": True,
-                "kv_role": self.dsv41_encoder_only_nixl_role() or self.kv_role,
+                "kv_role": self.dsv41_handoff_nixl_role() or self.kv_role,
+            }
+        if self.dsv41_exact_yoco_handoff:
+            return {
+                "dsv41_exact_yoco_handoff": True,
+                "kv_role": self.dsv41_handoff_nixl_role() or self.kv_role,
             }
         return {}
 
     def __post_init__(self) -> None:
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
+
+        if self.dsv41_encoder_only_prefill and self.dsv41_exact_yoco_handoff:
+            raise ValueError(
+                "dsv41_encoder_only_prefill and dsv41_exact_yoco_handoff are "
+                "mutually exclusive; enable at most one."
+            )
 
         if self.kv_role is not None and self.kv_role not in get_args(KVRole):
             raise ValueError(
@@ -308,6 +596,21 @@ class KVTransferConfig:
             target_total_tokens=target_total,
             min_tokens_per_step=min_tokens,
         )
+
+    def get_dsv41_boundary_block_size(self) -> int | None:
+        """Optional max block size cap for `DeepseekV4BoundaryCache` (`h_20`),
+        e.g. `{"dsv41_boundary_block_size": 1}` so heterogeneous `P(TP=4)` and
+        `D(TP=1)` agree on `(block_size=1, shard_row_bytes=5632)` with zero
+        KV pool `bytes_per_block` inflation."""
+        value = self._get_positive_int_extra_config("dsv41_boundary_block_size")
+        if value is None:
+            return None
+        if value > 32 or (value & (value - 1)) != 0:
+            raise ValueError(
+                "dsv41_boundary_block_size must be a power of two in [1, 32], "
+                f"got {value!r}."
+            )
+        return value
 
     def get_dsv41_boundary_decoder_cudagraph_sizes(self) -> tuple[int, ...] | None:
         """Optional explicit PIECEWISE CUDA graph capture sizes for the

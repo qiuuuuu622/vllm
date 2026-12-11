@@ -24,9 +24,7 @@ def test_dcp_query_token_wire_bytes_and_gather_threshold() -> None:
         query_dtype: torch.dtype = torch.bfloat16,
         output_dtype: torch.dtype = torch.bfloat16,
         v_head_dim: int | None = 256,
-        has_v_up_proj: bool = True,
-        has_v_first_int8: bool = True,
-        v_first_int8_max_tokens: int = 512,
+        use_a2a: bool = False,
         dcp_q_replicate: bool = False,
         dma_rs_codec: str = "",
         dma_min_bytes: int = 8 << 20,
@@ -50,14 +48,10 @@ def test_dcp_query_token_wire_bytes_and_gather_threshold() -> None:
         mgr.v_head_dim = v_head_dim
         mgr.query_dtype = query_dtype
         mgr.output_dtype = output_dtype
-        mgr.use_a2a = False
+        mgr.use_a2a = use_a2a
         mgr.dcp_q_replicate = dcp_q_replicate
-        mgr.v_up_proj_combine = object() if has_v_up_proj else None  # type: ignore[assignment]
-        mgr.v_first_int8_rs = (  # type: ignore[assignment]
-            SimpleNamespace(max_tokens=v_first_int8_max_tokens)
-            if has_v_first_int8
-            else None
-        )
+        # Only the All-to-All combine up-projects before the collective.
+        mgr.v_up_proj_combine = object() if use_a2a else None  # type: ignore[assignment]
         mgr.policy = DCPCombinePolicy(
             group=group,
             total_heads=num_heads * world_size,
@@ -66,45 +60,35 @@ def test_dcp_query_token_wire_bytes_and_gather_threshold() -> None:
             query_head_dim=576,
             output_dtype=output_dtype,
             query_dtype=query_dtype,
-            use_a2a=False,
-            has_v_first_int8=has_v_first_int8,
-            v_first_int8_max_tokens=v_first_int8_max_tokens,
         )
         return mgr
 
-    # SM120 GLM-5.3 with max_num_seqs=128: BF16 Q + INT8 v_first (<=128)
-    # vs full latent combine cost (>128, where int8 workspace is bypassed).
-    sm120_mgr = _make_manager(v_first_int8_max_tokens=128)
-    assert sm120_mgr.query_token_wire_bytes(128) == 64 * (576 * 2 + 256 + 4 + 4)
-    assert sm120_mgr.query_token_wire_bytes(256) == 64 * (576 * 2 + 512 * 2 + 4)
-    assert sm120_mgr.query_token_wire_bytes(512) == 64 * (576 * 2 + 512 * 2 + 4)
-
-    # Without v_up_proj_combine: falls back to full latent BF16 RS.
-    latent_mgr = _make_manager(has_v_up_proj=False)
+    # ag_rs: BF16 query all-gather + BF16 latent reduce-scatter + FP32 LSE.
+    latent_mgr = _make_manager()
     assert latent_mgr.query_token_wire_bytes(128) == 64 * (576 * 2 + 512 * 2 + 4)
 
-    # FP8 query backend + INT8 v_first.
-    fp8_q_mgr = _make_manager(
-        query_dtype=torch.float8_e4m3fn, v_first_int8_max_tokens=128
-    )
-    assert fp8_q_mgr.query_token_wire_bytes(128) == 64 * (576 * 1 + 256 + 4 + 4)
-    assert fp8_q_mgr.query_token_wire_bytes(256) == 64 * (576 * 1 + 512 * 2 + 4)
+    # a2a moves V instead of L per head once v_first wins (>= 16 tokens here).
+    a2a_mgr = _make_manager(use_a2a=True)
+    assert a2a_mgr.query_token_wire_bytes(8) == 64 * (576 * 2 + 512 * 2 + 4)
+    assert a2a_mgr.query_token_wire_bytes(128) == 64 * (576 * 2 + 256 * 2 + 4)
+
+    # FP8 query backend.
+    fp8_q_mgr = _make_manager(query_dtype=torch.float8_e4m3fn)
+    assert fp8_q_mgr.query_token_wire_bytes(128) == 64 * (576 * 1 + 512 * 2 + 4)
 
     # Replicated query skips query AG bytes; DMA INT8 RS halves large output RS.
-    qrep_mgr = _make_manager(dcp_q_replicate=True, v_first_int8_max_tokens=128)
-    assert qrep_mgr.query_token_wire_bytes(128) == 64 * (256 + 4 + 4)
-    dma_i8_mgr = _make_manager(
-        dma_rs_codec="i8_ring", dma_min_bytes=1 << 20, v_first_int8_max_tokens=128
-    )
+    qrep_mgr = _make_manager(dcp_q_replicate=True)
+    assert qrep_mgr.query_token_wire_bytes(128) == 64 * (512 * 2 + 4)
+    dma_i8_mgr = _make_manager(dma_rs_codec="i8_ring", dma_min_bytes=1 << 20)
     assert dma_i8_mgr.query_token_wire_bytes(1024) == 64 * (576 * 2 + 512 + 16 + 4)
 
     # DCP world_size < TP world_size scales by DCP heads, not TP heads.
-    dcp4_mgr = _make_manager(num_heads=8, world_size=4, v_first_int8_max_tokens=128)
-    assert dcp4_mgr.query_token_wire_bytes(128) == 32 * (576 * 2 + 256 + 4 + 4)
+    dcp4_mgr = _make_manager(num_heads=8, world_size=4)
+    assert dcp4_mgr.query_token_wire_bytes(128) == 32 * (576 * 2 + 512 * 2 + 4)
 
-    # End-to-end threshold check on 32K/64K NVFP4 (416 B/row):
-    # - 32K+128 (~13.7 MB gather): B=128 uses INT8 v_first (~11.6 MB) -> skips gather.
-    # - 64K+256 (~27.4 MB gather): B=256 exceeds max_tokens=128 (~35.7 MB) -> gathers.
+    # End-to-end threshold check on 32K/64K NVFP4 (416 B/row), 139520 B/query:
+    # - 32K (~13.6 MB gather): B=64 (~8.9 MB) skips, B=128 (~17.9 MB) gathers.
+    # - 64K (~27.3 MB gather): B=128 skips, B=256 (~35.7 MB) gathers.
     builder = object.__new__(SparseMLACommonMetadataBuilder)
     builder.device = torch.device("cpu")
     builder.dcp_world_size = 8
@@ -112,7 +96,7 @@ def test_dcp_query_token_wire_bytes_and_gather_threshold() -> None:
     builder.dcp_gather_shard_rows = 16384
     builder._dcp_gather_row_bytes = 416
     builder._dcp_query_token_bytes = 139520
-    builder.dcp_manager = sm120_mgr
+    builder.dcp_manager = latent_mgr
     builder.kv_cache_spec = SimpleNamespace(block_size=256)  # type: ignore[assignment]
 
     def _meta(ctx_len: int, num_tokens: int) -> SimpleNamespace:
@@ -123,7 +107,8 @@ def test_dcp_query_token_wire_bytes_and_gather_threshold() -> None:
             block_table_tensor=torch.arange(64, dtype=torch.int32).unsqueeze(0),
         )
 
-    assert builder._build_dcp_prefill_gather(_meta(32768, 128)) is None  # type: ignore[arg-type]
+    assert builder._build_dcp_prefill_gather(_meta(32768, 64)) is None  # type: ignore[arg-type]
+    assert builder._build_dcp_prefill_gather(_meta(32768, 128)) is not None  # type: ignore[arg-type]
     assert builder._build_dcp_prefill_gather(_meta(65536, 128)) is None  # type: ignore[arg-type]
     assert builder._build_dcp_prefill_gather(_meta(65536, 256)) is not None  # type: ignore[arg-type]
     assert builder._build_dcp_prefill_gather(_meta(65536, 512)) is not None  # type: ignore[arg-type]

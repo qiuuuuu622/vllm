@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     assign_draft_token_budget,
     maybe_create_adaptive_verification_manager,
+    merge_rank_cost_points,
     resolve_adaptive_cudagraph_mode,
 )
 
@@ -48,7 +49,9 @@ def make_manager(
 def single_rank_tp_group(monkeypatch):
     """In-process tests have no TP group: its broadcasts return their input."""
     group = SimpleNamespace(
-        broadcast_object=lambda obj, src=0: obj, broadcast=lambda t, src=0: t
+        broadcast_object=lambda obj, src=0: obj,
+        broadcast=lambda t, src=0: t,
+        rank_in_group=0,
     )
     monkeypatch.setattr(adaptive_module, "get_tp_group", lambda: group)
 
@@ -408,7 +411,7 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     monkeypatch.setattr(
         manager,
         "set_cost_curves",
-        lambda draft, verify, uniform: curves.update(
+        lambda draft, verify, uniform, sigma_curves=None: curves.update(
             draft=draft, verify=verify, uniform=uniform
         ),
     )
@@ -442,6 +445,121 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     assert curves["draft"] == [(1, 1.0), (4, 1.0), (128, 1.0)]
     # Uniform decode graphs: 1 and 4 requests of 8 tokens, keyed by requests.
     assert curves["uniform"] == [(1, 4.0), (4, 16.0)]
+
+
+def test_merge_rank_cost_points_prices_the_slowest_rank_with_pooled_noise():
+    costs, sigmas, spread = merge_rank_cost_points(
+        [{1: [10.0, 10.2, 9.8], 4: [10.5]}, {1: [10.4, 10.4, 10.4], 8: [11.0]}]
+    )
+    assert costs == [(1, 10.4), (4, 10.5), (8, 11.0)]
+    # Every replay on every rank: 9.8, 10.0, 10.2 and three times 10.4.
+    pooled = np.std([10.0, 10.2, 9.8, 10.4, 10.4, 10.4], ddof=1)
+    assert sigmas == [(1, pytest.approx(pooled)), (4, 0.0), (8, 0.0)]
+    assert spread == pytest.approx(0.04)
+
+
+def test_trim_must_clear_the_profile_noise():
+    # Two non-draft tokens plus up to four drafts: verifying the two confident
+    # drafts costs 9.4 ms, all four 10 ms. Dropping the low-confidence pair saves
+    # 6% of the step, above MIN_TRIM_SAVING; with noisy profiles it no longer
+    # clears the margin.
+    costs = np.array([10.0, 10.0, 9.4, 9.4, 9.4, 10.0, 10.0])
+    confidences = np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32)
+
+    def budget(sigma_ms: float) -> int:
+        manager = make_manager(confidences, costs)
+        manager.verify_sigma = np.full(len(costs), sigma_ms)
+        manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+        assert manager._batch_budget is not None
+        return manager._batch_budget[2]
+
+    assert budget(0.0) == 2
+    # 2 std of two 0.1 ms costs is 0.28 ms, about 3% of the step: verify all.
+    assert budget(0.1) == 4
+
+
+def profiling_manager(
+    cost_scale: float,
+) -> tuple[AdaptiveVerificationManager, list[StepTimingSample], dict]:
+    """A manager whose profiled steps cost `cost_scale` ms per token, and the
+    curves and dispersions it hands to set_cost_curves."""
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.req_states = SimpleNamespace(max_num_batched_tokens=64, max_num_reqs=8)
+    manager.num_speculative_steps = 5
+    manager.num_bonus_tokens = 1
+    curves: dict = {}
+
+    def capture(draft, verify, uniform=None, sigma_curves=None) -> None:
+        curves.update(draft=draft, verify=verify, uniform=uniform, sigma=sigma_curves)
+
+    setattr(manager, "set_cost_curves", capture)  # noqa: B010  # Instance override.
+    setattr(manager, "_log_cost_model", lambda *args: None)  # noqa: B010
+    timings = [
+        StepTimingSample(
+            forward_ms=cost_scale * batch["num_tokens"] * (1 + 0.01 * replay),
+            drafter_ms=cost_scale,
+            num_target_tokens=batch["num_tokens"],
+            num_reqs=max(1, batch["num_tokens"] // 6),
+            full_cudagraph=True,
+            uniform_token_count=6 if batch.get("uniform_decode") else None,
+        )
+        for replay, batch in enumerate(manager.batches_to_profile([4, 8], [1]))
+    ]
+    return manager, timings, curves
+
+
+def dp_cost_curve_worker(rank: int, world_size: int, store: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    parallel_state._DP = parallel_state.GroupCoordinator(
+        group_ranks=[list(range(world_size))],
+        local_rank=0,
+        torch_distributed_backend="gloo",
+        use_device_communicator=False,
+        use_message_queue_broadcaster=False,
+        group_name="dp",
+    )
+    tp_group = SimpleNamespace(broadcast_object=lambda obj, src=0: obj, rank_in_group=0)
+    setattr(adaptive_module, "get_tp_group", lambda: tp_group)  # noqa: B010
+
+    # The last rank profiles slowest, as a straggler does under EP.
+    manager, timings, curves = profiling_manager(cost_scale=1.0 + rank / 10)
+    manager.set_initial_cost_curves(timings)
+    gathered: list = [None] * world_size
+    dist.all_gather_object(gathered, curves)
+
+    parallel_state._DP.destroy()
+    parallel_state._DP = None
+    dist.destroy_process_group()
+    assert all(c == gathered[0] for c in gathered), gathered
+    # Per point, the slowest rank's median replay.
+    _, slowest_timings, _ = profiling_manager(cost_scale=1.0 + (world_size - 1) / 10)
+    verify: dict[int, list[float]] = {}
+    for t in slowest_timings:
+        if t.uniform_token_count is None:
+            verify.setdefault(t.num_target_tokens, []).append(t.forward_ms)
+    assert gathered[0]["verify"] == [
+        (k, float(np.median(v))) for k, v in verify.items()
+    ]
+    # Dispersions pool every replay of every rank, so they cover the rank spread.
+    sigma = dict(gathered[0]["sigma"][1])
+    assert all(sigma[k] > 0 for k in verify)
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_dp_ranks_share_one_cost_table(world_size, tmp_path):
+    """DP ranks step together, so all of them must price draft budgets with the
+    same table, taken from the slowest rank, however their own profiles vary."""
+    mp.spawn(
+        dp_cost_curve_worker,
+        args=(world_size, str(tmp_path / "store")),
+        nprocs=world_size,
+    )
 
 
 def test_compact_batch_preserves_totals_and_bounds():

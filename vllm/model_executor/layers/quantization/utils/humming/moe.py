@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configure, prepare weights for, and assemble Humming MoE kernels."""
 
+import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -615,6 +616,25 @@ def _resolve_moe_schemas_and_sublayers(
     return weight_schema, input_schema, sublayer_configs, allow_input_schema_fallback
 
 
+def _converted_weight_schema(
+    layer: "RoutedExperts", sublayer_name: str, schema: Any, num_experts: int
+) -> Any:
+    """`schema` as converting the sublayer's weights resolved it.
+
+    Stacked shards with different global scales (e.g. ModelOpt NVFP4 gate and
+    up) convert to a per-channel secondary scale instead of the schema's
+    per-tensor one; the size of the loaded secondary scale tells them apart.
+    """
+    scale_2 = get_live_param(layer, f"{sublayer_name}_weight_scale_2")
+    if scale_2 is None or scale_2.numel() == num_experts:
+        return schema
+    from vllm.utils.humming import WeightScale2Type
+
+    if schema.weight_scale_2_type != WeightScale2Type.TENSOR:
+        return schema
+    return dataclasses.replace(schema, weight_scale_2_type=WeightScale2Type.CHANNEL)
+
+
 def prepare_humming_moe_configs_for_pre_processed(
     layer: "RoutedExperts",
     quant_config: dict | None = None,
@@ -648,8 +668,11 @@ def prepare_humming_moe_configs_for_pre_processed(
     humming_configs: dict[str, LayerConfig] = {}
 
     for sublayer_name, configs in sublayer_configs.items():
-        final_weight_schema = force_weight_schema or weight_schema.to_humming_schema(
-            param_dtype
+        final_weight_schema = force_weight_schema or _converted_weight_schema(
+            layer,
+            sublayer_name,
+            weight_schema.to_humming_schema(param_dtype),
+            num_experts,
         )
         final_input_schema = humming_schema.check_and_fallback_input_schema(
             weight_schema=final_weight_schema,

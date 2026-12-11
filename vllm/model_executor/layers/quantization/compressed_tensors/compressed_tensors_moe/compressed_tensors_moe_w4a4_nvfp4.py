@@ -56,7 +56,6 @@ _EPLB_SUPPORTED_NVFP4_BACKENDS = frozenset(
         NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
     }
 )
 

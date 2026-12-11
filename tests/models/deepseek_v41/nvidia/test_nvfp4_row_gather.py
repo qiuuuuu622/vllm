@@ -26,6 +26,9 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    mxfp8_quantize_reference,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
@@ -33,7 +36,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
-from vllm.models.deepseek_v41.nvidia.ops import nvfp4_row_gather
+from vllm.models.deepseek_v41.nvidia.ops import nvfp4_row_gather, token_rows
 from vllm.models.deepseek_v41.nvidia.ops.mxfp8_row_gather import (
     row_bytes as mxfp8_row_bytes,
 )
@@ -45,11 +48,8 @@ EXPERTS = 384
 
 
 def _mxfp8_quantize_cpu(x_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    groups = x_f32.reshape(x_f32.shape[0], -1, 32)
-    raw = torch.clamp_min(groups.abs().amax(-1) / 448.0, 1e-30)
-    bits = (raw.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-    codes = (groups / bits.view(torch.float32)[..., None]).to(torch.float8_e4m3fn)
-    return codes.reshape(x_f32.shape[0], -1), (bits >> 23).to(torch.uint8)
+    codes, exponents = mxfp8_quantize_reference(x_f32.reshape(x_f32.shape[0], -1, 32))
+    return codes.reshape(x_f32.shape[0], -1), exponents
 
 
 def test_row_bytes_alignment_and_compression_ratio() -> None:
@@ -916,8 +916,10 @@ def test_unpack_rows_cuda_launch_contract_and_triton_equivalence(
         "fn",
         nvfp4_row_gather._unpack_rows_kernel,
     )
-    raw_decode = getattr(
-        nvfp4_row_gather._decode_e2m1, "fn", nvfp4_row_gather._decode_e2m1
+    # The Triton helpers the kernel calls, by the namespace it calls them in.
+    helpers = (
+        (nvfp4_row_gather, ("_e2m1_inline", "mxfp8_scale", "mxfp8_encode")),
+        (token_rows, ("load_routing",)),
     )
     # `SHARED_MODE=1` (mxfp8) calls `tl.max`, which only executes in CPU
     # interpreter mode when `TRITON_INTERPRET=1` was set before importing triton.
@@ -932,11 +934,13 @@ def test_unpack_rows_cuda_launch_contract_and_triton_equivalence(
     interp_kernel = triton_interp.InterpretedFunction(raw_fn) if can_interpret else None
     if can_interpret:
         monkeypatch.setattr(nvfp4_row_gather, "tl", triton_lang)
-        monkeypatch.setattr(
-            nvfp4_row_gather,
-            "_decode_e2m1",
-            triton_interp.InterpretedFunction(raw_decode),
-        )
+        for namespace, names in helpers:
+            for name in names:
+                helper = getattr(namespace, name)
+                raw_helper = getattr(helper, "fn", helper)
+                monkeypatch.setattr(
+                    namespace, name, triton_interp.InterpretedFunction(raw_helper)
+                )
 
     class _ProxyUnpackKernel:
         def __getitem__(self, grid: tuple[int, ...]):
