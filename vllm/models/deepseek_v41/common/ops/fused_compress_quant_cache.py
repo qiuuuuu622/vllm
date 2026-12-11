@@ -864,11 +864,43 @@ def fused_qrope_kv_mxfp8_footer_insert(
     slot_mapping = slot_mapping.contiguous()
     num_tokens_full, num_heads_q, _ = q.shape
     num_tokens_insert = slot_mapping.numel()
+    launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
+
+    # Fast in-place path when no head padding is needed (matches the plain-row
+    # bf16 in-place Q contract in DeepSeek-V4.1 attention): only reads/writes
+    # the 64 rotated tail dims instead of copying the untouched 448 NoPE dims
+    # (87.5% less Q memory traffic, bit-exact with the out-of-place kernel).
+    if q_head_padded == num_heads_q:
+        if num_tokens_full == 0:
+            return q
+        heads_per_cta = 8 if num_heads_q >= 8 else num_heads_q
+        num_h_blks = (num_heads_q + heads_per_cta - 1) // heads_per_cta
+        _fused_qrope64_inplace_kv_mxfp8_footer_insert_kernel[
+            (num_tokens_full, num_h_blks + 1)
+        ](
+            q,
+            kv,
+            swa_kv_cache,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            num_tokens_full,
+            num_tokens_insert,
+            cos_sin_cache.stride(0),
+            swa_kv_cache.stride(0),
+            NUM_HEADS_Q=num_heads_q,
+            CACHE_BLOCK=swa_kv_cache.shape[1],
+            SANITIZE_CACHE_NANS=_ON_GFX950,
+            HEADS_PER_CTA=heads_per_cta,
+            num_warps=4,
+            **launch_kwargs,
+        )
+        return q
+
     q_out = q.new_empty((num_tokens_full, q_head_padded, 512))
     if num_tokens_full == 0:
         return q_out
 
-    launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
     _fused_qrope_kv_mxfp8_footer_insert_kernel[(num_tokens_full, q_head_padded + 1)](
         q,
         q_out,
@@ -889,6 +921,79 @@ def fused_qrope_kv_mxfp8_footer_insert(
         **launch_kwargs,
     )
     return q_out
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens_full",
+        "num_tokens_insert",
+        "cos_stride",
+        "cache_stride",
+    ]
+)
+def _fused_qrope64_inplace_kv_mxfp8_footer_insert_kernel(
+    q_io,
+    kv_in,
+    cache,
+    slot_mapping,
+    positions,
+    cos_sin,
+    num_tokens_full,
+    num_tokens_insert,
+    cos_stride,
+    cache_stride,
+    NUM_HEADS_Q: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
+    SANITIZE_CACHE_NANS: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
+):
+    token_idx = tl.program_id(0).to(tl.int64)
+    blk_idx = tl.program_id(1).to(tl.int64)
+    if token_idx >= num_tokens_full:
+        return
+    num_h_blks = (NUM_HEADS_Q + HEADS_PER_CTA - 1) // HEADS_PER_CTA
+
+    if blk_idx == num_h_blks:
+        if token_idx >= num_tokens_insert:
+            return
+        slot = tl.load(slot_mapping + token_idx)
+        if slot < 0:
+            return
+        position = tl.load(positions + token_idx)
+        d = tl.arange(0, 512)
+        normed = tl.load(kv_in + token_idx * 512 + d).to(tl.float32)
+        _store_v41_mxfp8_record(
+            normed,
+            position,
+            slot,
+            cos_sin,
+            cache,
+            cos_stride,
+            cache_stride,
+            CACHE_BLOCK,
+            1,  # COMPRESS_RATIO
+            SANITIZE_CACHE_NANS,
+            True,  # FOOTER_SCALES
+        )
+        return
+
+    position = tl.load(positions + token_idx)
+    pair = tl.arange(0, 32)
+    cs = cos_sin + position * cos_stride
+    c = tl.load(cs + pair).to(tl.float32)
+    s = tl.load(cs + 32 + pair).to(tl.float32)
+    h_base = blk_idx * HEADS_PER_CTA
+    rope_d = 448 + tl.arange(0, 64)
+    for hi in tl.static_range(HEADS_PER_CTA):
+        h = h_base + hi
+        if h < NUM_HEADS_Q:
+            ptr = q_io + (token_idx * NUM_HEADS_Q + h) * 512 + rope_d
+            q_tail = tl.load(ptr).to(tl.float32)
+            even, odd = tl.split(tl.reshape(q_tail, (32, 2)))
+            rot_even = even * c - odd * s
+            rot_odd = odd * c + even * s
+            rotated = tl.interleave(rot_even, rot_odd).to(tl.bfloat16)
+            tl.store(ptr, rotated)
 
 
 @triton.jit(
