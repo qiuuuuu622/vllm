@@ -30,9 +30,6 @@ from vllm.v1.attention.ops.dcp_combine_policy import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-        B12xMxfp8BmmWeight,
-    )
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
@@ -83,13 +80,13 @@ def _probe_tokens_for(max_tokens: int) -> tuple[int, ...]:
 
 def _local_bmm_into(
     latent: torch.Tensor,
-    w_local: torch.Tensor | B12xMxfp8BmmWeight,
+    w_local: torch.Tensor,
     out: torch.Tensor,
     b: int,
     h_local: int,
     dim_v: int,
 ) -> None:
-    from vllm.model_executor.layers.attention.b12x_mla_bmm import mla_bmm
+    from vllm.model_executor.layers.attention.mla_projection import mla_bmm
 
     mla_bmm(
         latent.transpose(0, 1),
@@ -116,14 +113,10 @@ def _benchmark_dcp_curves(
     manager: Any,
     probe_tokens: tuple[int, ...],
     *,
-    sample_w_uv_dcp: torch.Tensor | B12xMxfp8BmmWeight | None,
+    sample_w_uv_dcp: torch.Tensor | None,
     timer: TimerFn,
 ) -> tuple[dict[str, Any], dict[str, dict[int, dict[str, Any]]], bool]:
-    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-        B12xMxfp8BmmWeight,
-        mla_bmm,
-        slice_mla_bmm_weight,
-    )
+    from vllm.model_executor.layers.attention.mla_projection import mla_bmm
     from vllm.v1.attention.ops.dcp import dcp_a2a_lse_reduce
 
     policy: DCPCombinePolicy = manager.policy
@@ -140,17 +133,14 @@ def _benchmark_dcp_curves(
         sample_w_uv_dcp is not None
         and tuple(sample_w_uv_dcp.shape) == (total_h, dim_l, dim_v)
         and sample_w_uv_dcp.device == dev
-        and (
-            isinstance(sample_w_uv_dcp, B12xMxfp8BmmWeight)
-            or sample_w_uv_dcp.dtype == policy.output_dtype
-        )
+        and sample_w_uv_dcp.dtype == policy.output_dtype
     )
-    w_uv: torch.Tensor | B12xMxfp8BmmWeight = (
+    w_uv: torch.Tensor = (
         sample_w_uv_dcp
         if reuse_w and sample_w_uv_dcp is not None
         else torch.zeros((total_h, dim_l, dim_v), dtype=policy.output_dtype, device=dev)
     )
-    w_local = slice_mla_bmm_weight(w_uv, rank * h_local, (rank + 1) * h_local)
+    w_local = w_uv[rank * h_local : (rank + 1) * h_local]
     out_buf = torch.empty(
         (max_b, h_local * dim_v), dtype=policy.output_dtype, device=dev
     )
@@ -229,14 +219,10 @@ def calibrate_dcp_combine_policy(
     *,
     capture_sizes: Sequence[int] | None = None,
     cache_dir: Path | None = None,
-    sample_w_uv_dcp: torch.Tensor | B12xMxfp8BmmWeight | None = None,
+    sample_w_uv_dcp: torch.Tensor | None = None,
     timer: TimerFn = time_cuda_op,
 ) -> DCPCombinePolicy:
     """Calibrate (or load cached) `DCPCombinePolicy` for `manager`'s geometry."""
-    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-        B12xMxfp8BmmWeight,
-    )
-
     policy: DCPCombinePolicy = manager.policy
     group = manager.group
     world_size = group.world_size
@@ -271,11 +257,6 @@ def calibrate_dcp_combine_policy(
         "total_heads": policy.total_heads,
         "head_dim_l": policy.head_dim_l,
         "v_head_dim": policy.v_head_dim,
-        **(
-            {"kv_b_proj_mxfp8": True}
-            if isinstance(sample_w_uv_dcp, B12xMxfp8BmmWeight)
-            else {}
-        ),
         "query_head_dim": policy.query_head_dim,
         "output_dtype": str(policy.output_dtype),
         "query_dtype": str(policy.query_dtype),
@@ -358,9 +339,6 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
 
     if not current_platform.is_cuda() or not torch.cuda.is_available():
         return
-    from vllm.model_executor.layers.attention.b12x_mla_bmm import (
-        B12xMxfp8BmmWeight,
-    )
     from vllm.v1.attention.ops.dcp import MLADCPManager
 
     runner = worker.model_runner
@@ -374,7 +352,7 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
     )
     grouped: dict[
         tuple[Any, ...],
-        tuple[list[MLADCPManager], torch.Tensor | B12xMxfp8BmmWeight | None],
+        tuple[list[MLADCPManager], torch.Tensor | None],
     ] = {}
     for model in models:
         for module in model.modules():
@@ -387,9 +365,7 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
                 or mgr.device.type != "cuda"
             ):
                 continue
-            w_uv_dcp = getattr(module, "W_UV_dcp_mxfp8", None) or getattr(
-                module, "W_UV_dcp", None
-            )
+            w_uv_dcp = getattr(module, "W_UV_dcp", None)
             geom = (
                 id(mgr.group),
                 str(mgr.device),
@@ -404,7 +380,6 @@ def warmup_dcp_combine_policy(worker: Worker) -> None:
                 mgr.dcp_q_replicate,
                 mgr.is_lse_base_on_e,
                 mgr.direct_query_gather_max_tokens,
-                isinstance(w_uv_dcp, B12xMxfp8BmmWeight),
             )
             if geom not in grouped:
                 grouped[geom] = ([mgr], w_uv_dcp)

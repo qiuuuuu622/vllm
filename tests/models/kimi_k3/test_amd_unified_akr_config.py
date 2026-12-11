@@ -132,7 +132,7 @@ def test_rocm_sparse_mla_skips_dcp_overlap_when_dsa_multistream_pending() -> Non
 
     assert issubclass(ROCMAiterMLASparseImpl, CudagraphPreCapturePlanner)
     fake_impl = SimpleNamespace(
-        _dsa_ms_state=SimpleNamespace(pending=(object(), object(), 16)),
+        dsa_ms_state=SimpleNamespace(pending=(object(), object(), 16)),
         use_hisparse=False,
         dcp_world_size=8,
         topk_indices_buffer=torch.zeros(32, 16, dtype=torch.int32),
