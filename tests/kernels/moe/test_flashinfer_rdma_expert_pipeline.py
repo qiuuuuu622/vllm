@@ -2407,3 +2407,55 @@ def test_expert_pipeline_2wave_humming_sm_budgeting(monkeypatch):
             fused_experts=legacy_experts,  # type: ignore[arg-type]
         )
         assert out_legacy.shape == a1.shape
+
+        # Hardware GreenCtx mode: MoE0/MoE1 run on moe_stream with
+        # pipeline_moe_green_sms, C1 runs on full-SM pipeline_last_combine_stream,
+        # and split_c1 stays active even when comm_stream_1 aliases comm_stream_0.
+        experts.recorded_num_sms.clear()
+        monkeypatch.delenv("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS", raising=False)
+        comm0 = _NoopStream()
+        moe_s = _NoopStream()
+        c1_s = _NoopStream()
+        pf_gc = FlashInferRdmaPrepareAndFinalize(
+            buffers=(
+                _SimRdmaMoeAlltoAll(
+                    capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+                ),
+                _SimRdmaMoeAlltoAll(
+                    capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+                ),
+            ),
+            max_tokens_per_rank=num_tokens,
+            num_dispatchers=1,
+            expert_pipeline=True,
+            pipeline_comm_stream=comm0,  # type: ignore[arg-type]
+            pipeline_comm_stream_wave1=comm0,  # type: ignore[arg-type]
+            pipeline_moe_stream=moe_s,  # type: ignore[arg-type]
+            pipeline_moe_green_sms=164,
+            pipeline_last_combine_stream=c1_s,  # type: ignore[arg-type]
+        )
+        pf_gc._ev_prep_done = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_moe_entry = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_d0_done = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_d1_done = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_moe0_done = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_moe1_done = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_c0_done = _NoopEvent()  # type: ignore[assignment]
+        pf_gc._ev_c1_done = _NoopEvent()  # type: ignore[assignment]
+
+        out_gc = pf_gc.run_expert_pipeline(
+            output=torch.empty_like(a1),
+            a1=a1_cuda_like,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+        )
+        assert out_gc.shape == a1.shape
+        assert experts.recorded_num_sms == [164, 164]
+        assert pf_gc.buffers[1].combine_calls[0]["return_recv_hook"] is True

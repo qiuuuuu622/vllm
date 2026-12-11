@@ -2259,3 +2259,79 @@ def test_get_or_create_compute_aux_stream_caches_and_fails_open(
     )
     fake_driver.cuStreamGetGreenCtx = lambda _s: (1, 0)  # type: ignore[attr-defined]
     assert get_or_create_compute_aux_stream(0) is None
+
+
+def test_get_or_create_comm_green_streams_creates_and_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `get_or_create_comm_green_streams` creates priority=-1 streams in
+    the active comm Green Context (even when FlashInfer created the base stream
+    at priority 0) and caches them per `(device, slot, priority)`."""
+    from vllm.utils.cuda_green_ctx import get_or_create_comm_green_streams
+
+    assert get_or_create_comm_green_streams(device=0, count=2, priority=-1) is None
+
+    base_comm = SimpleNamespace(cuda_stream=1001)
+    base_comp = SimpleNamespace(cuda_stream=1002)
+    gc_mod._COMM_COMPUTE_GREEN_CTXS[0] = CommComputeGreenCtx(
+        device_index=0,
+        comm_stream=base_comm,  # type: ignore[arg-type]
+        compute_stream=base_comp,  # type: ignore[arg-type]
+        comm_sms=24,
+        compute_sms=164,
+        total_sms=188,
+        backend="flashinfer",
+    )
+
+    created: list[tuple[int, int]] = []
+    next_raw = [5000]
+
+    class _FakeFlags:
+        CU_STREAM_NON_BLOCKING = 1
+
+    class _FakeDriver:
+        CUstream_flags = _FakeFlags
+
+        @staticmethod
+        def cuStreamGetGreenCtx(raw: int) -> tuple[int, int]:
+            assert raw == 1001
+            return (0, 9999)
+
+        @staticmethod
+        def cuStreamGetPriority(raw: int) -> tuple[int, int]:
+            assert raw == 1001
+            return (0, 0)
+
+        @staticmethod
+        def cuGreenCtxStreamCreate(
+            gctx: int, flags: int, priority: int
+        ) -> tuple[int, int]:
+            assert gctx == 9999 and flags == 1
+            created.append((gctx, priority))
+            val = next_raw[0]
+            next_raw[0] += 1
+            return (0, val)
+
+    fake_cuda = types.ModuleType("cuda")
+    fake_bindings = types.ModuleType("cuda.bindings")
+    fake_cuda.bindings = fake_bindings  # type: ignore[attr-defined]
+    fake_bindings.driver = _FakeDriver  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", _FakeDriver)
+    monkeypatch.setattr(
+        torch.cuda,
+        "ExternalStream",
+        lambda ptr, device=None: SimpleNamespace(cuda_stream=ptr, device=device),
+    )
+
+    streams_1 = get_or_create_comm_green_streams(device=0, count=2, priority=-1)
+    assert streams_1 is not None and len(streams_1) == 2
+    assert streams_1[0].cuda_stream == 5000
+    assert streams_1[1].cuda_stream == 5001
+    assert created == [(9999, -1), (9999, -1)]
+
+    # Second call returns cached streams without calling cuGreenCtxStreamCreate.
+    streams_2 = get_or_create_comm_green_streams(device=0, count=2, priority=-1)
+    assert streams_2 == streams_1
+    assert len(created) == 2

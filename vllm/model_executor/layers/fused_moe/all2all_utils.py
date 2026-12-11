@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,10 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
+from vllm.utils.cuda_green_ctx import (
+    get_or_create_comm_green_streams,
+    maybe_create_comm_compute_green_ctx,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -638,6 +643,20 @@ def maybe_make_prepare_finalize(
             wave_experts = moe.num_experts // 2
             full_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
             overlap_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS
+            ep_green_req = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX
+            ep_green_ctx = (
+                maybe_create_comm_compute_green_ctx(
+                    comm_sms=ep_green_req,
+                    force_enable=True,
+                )
+                if ep_green_req > 0
+                else None
+            )
+            if ep_green_ctx is not None:
+                if "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS" in os.environ:
+                    overlap_sms = min(overlap_sms, ep_green_ctx.comm_sms)
+                else:
+                    overlap_sms = ep_green_ctx.comm_sms
             wave_args = {**base_args, "num_experts": wave_experts}
             # D0 overlaps shared_experts on compute_stream (and rank-packet
             # dispatch launches up to 4 CTAs/SM), so keep D0 at overlap_sms to
@@ -664,7 +683,23 @@ def maybe_make_prepare_finalize(
                 ),
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
-            if callable(get_stream):
+            if ep_green_ctx is not None:
+                comm_streams = get_or_create_comm_green_streams(count=2, priority=-1)
+                if comm_streams is not None and len(comm_streams) == 2:
+                    pipeline_comm_stream, pipeline_comm_stream_wave1 = comm_streams
+                else:
+                    pipeline_comm_stream = ep_green_ctx.comm_stream
+                    pipeline_comm_stream_wave1 = ep_green_ctx.comm_stream
+                pipeline_moe_stream = ep_green_ctx.compute_stream
+                pipeline_moe_green_sms = ep_green_ctx.compute_sms
+                if callable(get_stream):
+                    try:
+                        pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
+                    except TypeError:
+                        pipeline_last_combine_stream = torch.cuda.Stream(priority=-1)
+                else:
+                    pipeline_last_combine_stream = torch.cuda.Stream(priority=-1)
+            elif callable(get_stream):
                 try:
                     pipeline_comm_stream = get_stream(priority=-1, slot=0)
                     pipeline_comm_stream_wave1 = get_stream(priority=-1, slot=1)
@@ -678,13 +713,19 @@ def maybe_make_prepare_finalize(
             logger.info_once(
                 "Enabled FlashInfer RDMA 2-wave expert pipeline "
                 "(E_wave=%d, E_local_wave=%d, buf0 D=%d/C=%d SMs, "
-                "buf1 D=%d/C=%d SMs, dual high-priority comm streams).",
+                "buf1 D=%d/C=%d SMs, %s).",
                 wave_experts,
                 moe.num_local_experts // 2,
                 overlap_sms,
                 overlap_sms,
                 overlap_sms,
                 full_sms,
+                (
+                    f"hardware GreenCtx comm={ep_green_ctx.comm_sms}/"
+                    f"compute={ep_green_ctx.compute_sms} SMs + full-SM C1"
+                    if ep_green_ctx is not None
+                    else "dual high-priority comm streams"
+                ),
             )
         elif use_chunk_pipeline:
             chunk_comm_sms = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS

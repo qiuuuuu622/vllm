@@ -1382,7 +1382,7 @@ def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
         kMxfp8Dynamic,
     )
 
-    num_tokens = 64
+    num_tokens = 128
     num_groups = 4
     heads_per_group = 2
     nope_dim = 64
@@ -1457,6 +1457,9 @@ def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
     assert len(inv_rope_calls) == 1
     assert inv_rope_calls[0]["return_mxfp8_mma"] is True
     assert len(received) == 1 and received[0] is fake_qa
+    # M <= 64 stays unfused so small-batch DSpark draft hits b12x BF16 split_k.
+    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 64) is False
+    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 65) is True
 
 
 def test_cublas_mxfp8_weight_views_guards(monkeypatch) -> None:
@@ -1518,4 +1521,3 @@ def test_cublas_mxfp8_weight_views_guards(monkeypatch) -> None:
         )
         is None
     )
-

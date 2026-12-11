@@ -716,7 +716,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_moe_stream = pipeline_moe_stream
         self._pipeline_moe_green_sms = pipeline_moe_green_sms
         self._pipeline_last_combine_stream = pipeline_last_combine_stream
-        self._ev_moe_entry: torch.cuda.Event | None = None
         self._chunk_pipeline_comm_sms = chunk_pipeline_comm_sms
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
@@ -737,6 +736,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._combine_accumulate_supported_cache: dict[type, bool] = {}
         self._expert_slice_num_sms_supported_cache: dict[type, bool] = {}
         self._ev_prep_done: torch.cuda.Event | None = None
+        self._ev_moe_entry: torch.cuda.Event | None = None
         self._ev_rest_quant_done: torch.cuda.Event | None = None
         self._ev_d0_done: torch.cuda.Event | None = None
         self._ev_d1_done: torch.cuda.Event | None = None
@@ -761,6 +761,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             ):
                 self._pipeline_combine_stream = torch.cuda.Stream(priority=-1)
             self._ev_prep_done = torch.cuda.Event(enable_timing=False)
+            self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
             if expert_pipeline:
                 if self._pipeline_comm_stream_wave1 is None:
                     self._pipeline_comm_stream_wave1 = torch.cuda.Stream(priority=-1)
@@ -1539,10 +1540,25 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if use_cuda_streams
             else None
         )
+        moe_stream = (
+            self._pipeline_moe_stream
+            if use_cuda_streams and self._pipeline_moe_stream is not None
+            else compute_stream
+        )
+        use_moe_green_stream = (
+            use_cuda_streams
+            and moe_stream is not None
+            and moe_stream is not compute_stream
+        )
+        c1_stream = (
+            self._pipeline_last_combine_stream
+            if use_cuda_streams and self._pipeline_last_combine_stream is not None
+            else comm_stream_1
+        )
         split_c1 = (
             use_cuda_streams
-            and comm_stream_1 is not None
-            and comm_stream_1 is not comm_stream_0
+            and c1_stream is not None
+            and c1_stream is not comm_stream_0
             and self._ev_c0_done is not None
         )
 
@@ -1689,22 +1705,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
         )
 
-        # 3. Wave 0 MoE compute on compute_stream (overlaps with D1 on comm_stream).
-        if use_cuda_streams:
-            assert compute_stream is not None
-            assert self._ev_d0_done is not None
-            compute_stream.wait_event(self._ev_d0_done)
-
-        a1q_0, a1q_scale_0 = self._postprocess_recv(
-            d0.data,
-            d0.scales,
-            d0.counts,
-            quant_config,
-            defer_input_quant,
-            dispatch_dtype_0,
-            wire_fp8_0,
-            wire_mxfp8_0,
-        )
+        # 3. Wave 0 MoE compute on moe_stream (compute GreenCtx when active,
+        #    otherwise compute_stream), overlapping with D1 on comm_stream_1.
         slice_supports_num_sms = (
             use_cuda_streams and self._supports_expert_slice_num_sms(fused_experts)
         )
@@ -1712,47 +1714,133 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         moe0_kwargs: dict[str, Any] = {}
         moe1_kwargs: dict[str, Any] = {}
         if slice_supports_num_sms:
-            moe0_sms = self._resolve_expert_pipeline_moe_sms(overlap_sms, a1.device)
-            moe1_sms = self._resolve_expert_pipeline_moe_sms(overlap_sms, a1.device)
-            if moe0_sms is not None:
-                moe0_kwargs["num_sms"] = moe0_sms
-            if moe1_sms is not None:
-                moe1_kwargs["num_sms"] = moe1_sms
-        fused_experts.apply_expert_slice(
-            output=expert_out_0,
-            hidden_states=a1q_0,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=wave0_ids,
-            activation=activation,
-            global_num_experts=wave_global_experts,
-            expert_map=expert_map,
-            a1q_scale=a1q_scale_0,
-            a2_scale=fused_experts.a2_scale,
-            workspace13=workspace13,
-            workspace2=workspace2,
-            expert_tokens_meta=mk.ExpertTokensMetadata(
-                expert_num_tokens=d0.counts,
-                expert_num_tokens_cpu=None,
-            ),
-            apply_router_weight_on_input=False,
-            expert_start=0,
-            expert_end=half_local,
-            **moe0_kwargs,
-        )
+            if use_moe_green_stream and self._pipeline_moe_green_sms is not None:
+                override = envs.VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS
+                moe_sms = (
+                    min(override, self._pipeline_moe_green_sms)
+                    if override is not None and override > 0
+                    else self._pipeline_moe_green_sms
+                )
+                moe0_kwargs["num_sms"] = moe_sms
+                moe1_kwargs["num_sms"] = moe_sms
+            else:
+                moe0_sms = self._resolve_expert_pipeline_moe_sms(
+                    overlap_sms, a1.device
+                )
+                moe1_sms = self._resolve_expert_pipeline_moe_sms(
+                    overlap_sms, a1.device
+                )
+                if moe0_sms is not None:
+                    moe0_kwargs["num_sms"] = moe0_sms
+                if moe1_sms is not None:
+                    moe1_kwargs["num_sms"] = moe1_sms
 
-        if prefetching_w0 and l2_prefetcher is not None:
-            l2_prefetcher.join()
+        if use_moe_green_stream:
+            assert compute_stream is not None
+            assert moe_stream is not None
+            assert self._ev_moe_entry is not None
+            assert self._ev_d0_done is not None
+            assert self._ev_moe0_done is not None
+            # Guard WorkspaceManager buffers against shared_experts before
+            # forking MoE0 onto moe_stream.
+            self._ev_moe_entry.record(compute_stream)
+            for _t in (
+                workspace13,
+                workspace2,
+                expert_out_0,
+                expert_out_1,
+                wave0_ids,
+                wave1_ids,
+                topk_weights,
+            ):
+                self._record_stream(_t, moe_stream)
+            with torch.cuda.stream(moe_stream):
+                moe_stream.wait_event(self._ev_moe_entry)
+                moe_stream.wait_event(self._ev_d0_done)
+                a1q_0, a1q_scale_0 = self._postprocess_recv(
+                    d0.data,
+                    d0.scales,
+                    d0.counts,
+                    quant_config,
+                    defer_input_quant,
+                    dispatch_dtype_0,
+                    wire_fp8_0,
+                    wire_mxfp8_0,
+                )
+                fused_experts.apply_expert_slice(
+                    output=expert_out_0,
+                    hidden_states=a1q_0,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=wave0_ids,
+                    activation=activation,
+                    global_num_experts=wave_global_experts,
+                    expert_map=expert_map,
+                    a1q_scale=a1q_scale_0,
+                    a2_scale=fused_experts.a2_scale,
+                    workspace13=workspace13,
+                    workspace2=workspace2,
+                    expert_tokens_meta=mk.ExpertTokensMetadata(
+                        expert_num_tokens=d0.counts,
+                        expert_num_tokens_cpu=None,
+                    ),
+                    apply_router_weight_on_input=False,
+                    expert_start=0,
+                    expert_end=half_local,
+                    **moe0_kwargs,
+                )
+                self._ev_moe0_done.record(moe_stream)
+        else:
+            if use_cuda_streams:
+                assert compute_stream is not None
+                assert self._ev_d0_done is not None
+                compute_stream.wait_event(self._ev_d0_done)
+            a1q_0, a1q_scale_0 = self._postprocess_recv(
+                d0.data,
+                d0.scales,
+                d0.counts,
+                quant_config,
+                defer_input_quant,
+                dispatch_dtype_0,
+                wire_fp8_0,
+                wire_mxfp8_0,
+            )
+            fused_experts.apply_expert_slice(
+                output=expert_out_0,
+                hidden_states=a1q_0,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=wave0_ids,
+                activation=activation,
+                global_num_experts=wave_global_experts,
+                expert_map=expert_map,
+                a1q_scale=a1q_scale_0,
+                a2_scale=fused_experts.a2_scale,
+                workspace13=workspace13,
+                workspace2=workspace2,
+                expert_tokens_meta=mk.ExpertTokensMetadata(
+                    expert_num_tokens=d0.counts,
+                    expert_num_tokens_cpu=None,
+                ),
+                apply_router_weight_on_input=False,
+                expert_start=0,
+                expert_end=half_local,
+                **moe0_kwargs,
+            )
+            if use_cuda_streams:
+                assert compute_stream is not None
+                assert self._ev_moe0_done is not None
+                self._ev_moe0_done.record(compute_stream)
 
         # 4. Launch Wave 0 combine on comm_stream_0 (send + recv overlaps with
         #    Wave 1 MoE compute; _ev_c0_done guards C1_recv accumulation onto
-        #    `output` while letting C1_send overlap C0_recv on comm_stream_1).
+        #    `output` while letting C1_send overlap C0_recv on c1_stream).
         if use_cuda_streams:
-            assert compute_stream is not None
             assert comm_stream_0 is not None
             assert self._ev_moe0_done is not None
-            self._ev_moe0_done.record(compute_stream)
+            self._record_stream(expert_out_0, comm_stream_0)
             with torch.cuda.stream(comm_stream_0):
                 comm_stream_0.wait_event(self._ev_moe0_done)
                 c0 = _combine_wave(
@@ -1782,57 +1870,101 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if c0.recv_hook is not None:
                 c0.recv_hook()
 
-        # 5. Wave 1 MoE compute on compute_stream (overlaps with C0 on comm_stream).
-        if use_cuda_streams:
-            assert compute_stream is not None
+        # 5. Wave 1 MoE compute on moe_stream (overlaps with C0 on comm_stream_0).
+        if use_moe_green_stream:
+            assert moe_stream is not None
             assert self._ev_d1_done is not None
-            compute_stream.wait_event(self._ev_d1_done)
+            assert self._ev_moe1_done is not None
+            with torch.cuda.stream(moe_stream):
+                moe_stream.wait_event(self._ev_d1_done)
+                a1q_1, a1q_scale_1 = self._postprocess_recv(
+                    d1.data,
+                    d1.scales,
+                    d1.counts,
+                    quant_config,
+                    defer_input_quant,
+                    dispatch_dtype_1,
+                    wire_fp8_1,
+                    wire_mxfp8_1,
+                )
+                fused_experts.apply_expert_slice(
+                    output=expert_out_1,
+                    hidden_states=a1q_1,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=wave1_ids,
+                    activation=activation,
+                    global_num_experts=wave_global_experts,
+                    expert_map=expert_map,
+                    a1q_scale=a1q_scale_1,
+                    a2_scale=fused_experts.a2_scale,
+                    workspace13=workspace13,
+                    workspace2=workspace2,
+                    expert_tokens_meta=mk.ExpertTokensMetadata(
+                        expert_num_tokens=d1.counts,
+                        expert_num_tokens_cpu=None,
+                    ),
+                    apply_router_weight_on_input=False,
+                    expert_start=half_local,
+                    expert_end=local_num_experts,
+                    **moe1_kwargs,
+                )
+                self._ev_moe1_done.record(moe_stream)
+        else:
+            if use_cuda_streams:
+                assert compute_stream is not None
+                assert self._ev_d1_done is not None
+                compute_stream.wait_event(self._ev_d1_done)
+            a1q_1, a1q_scale_1 = self._postprocess_recv(
+                d1.data,
+                d1.scales,
+                d1.counts,
+                quant_config,
+                defer_input_quant,
+                dispatch_dtype_1,
+                wire_fp8_1,
+                wire_mxfp8_1,
+            )
+            fused_experts.apply_expert_slice(
+                output=expert_out_1,
+                hidden_states=a1q_1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=wave1_ids,
+                activation=activation,
+                global_num_experts=wave_global_experts,
+                expert_map=expert_map,
+                a1q_scale=a1q_scale_1,
+                a2_scale=fused_experts.a2_scale,
+                workspace13=workspace13,
+                workspace2=workspace2,
+                expert_tokens_meta=mk.ExpertTokensMetadata(
+                    expert_num_tokens=d1.counts,
+                    expert_num_tokens_cpu=None,
+                ),
+                apply_router_weight_on_input=False,
+                expert_start=half_local,
+                expert_end=local_num_experts,
+                **moe1_kwargs,
+            )
+            if use_cuda_streams:
+                assert compute_stream is not None
+                assert self._ev_moe1_done is not None
+                self._ev_moe1_done.record(compute_stream)
 
-        a1q_1, a1q_scale_1 = self._postprocess_recv(
-            d1.data,
-            d1.scales,
-            d1.counts,
-            quant_config,
-            defer_input_quant,
-            dispatch_dtype_1,
-            wire_fp8_1,
-            wire_mxfp8_1,
-        )
-        fused_experts.apply_expert_slice(
-            output=expert_out_1,
-            hidden_states=a1q_1,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=wave1_ids,
-            activation=activation,
-            global_num_experts=wave_global_experts,
-            expert_map=expert_map,
-            a1q_scale=a1q_scale_1,
-            a2_scale=fused_experts.a2_scale,
-            workspace13=workspace13,
-            workspace2=workspace2,
-            expert_tokens_meta=mk.ExpertTokensMetadata(
-                expert_num_tokens=d1.counts,
-                expert_num_tokens_cpu=None,
-            ),
-            apply_router_weight_on_input=False,
-            expert_start=half_local,
-            expert_end=local_num_experts,
-            **moe1_kwargs,
-        )
-
-        # 6. Wave 1 combine on comm_stream_1 (full SMs, FP32 in-place accumulate
-        #    onto Wave 0's output), overlapping C1_send with C0_recv's tail via
-        #    split_c1, then rejoining compute_stream.
+        # 6. Wave 1 combine on c1_stream (full-SM stream when GreenCtx active,
+        #    FP32 in-place accumulate onto Wave 0's output), overlapping C1_send
+        #    with C0_recv's tail via split_c1, then rejoining compute_stream.
         if use_cuda_streams:
             assert compute_stream is not None
-            assert comm_stream_1 is not None
+            assert c1_stream is not None
             assert self._ev_moe1_done is not None
             assert self._ev_c1_done is not None
-            self._ev_moe1_done.record(compute_stream)
-            with torch.cuda.stream(comm_stream_1):
-                comm_stream_1.wait_event(self._ev_moe1_done)
+            self._record_stream(expert_out_1, c1_stream)
+            with torch.cuda.stream(c1_stream):
+                c1_stream.wait_event(self._ev_moe1_done)
                 if split_c1:
                     assert self._ev_c0_done is not None
                     # C1 send phase never reads or writes `output`, so it runs
@@ -1847,7 +1979,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         accumulate=True,
                         return_recv_hook=True,
                     )
-                    comm_stream_1.wait_event(self._ev_c0_done)
+                    c1_stream.wait_event(self._ev_c0_done)
                     if c1.recv_hook is not None:
                         c1.recv_hook()
                 else:
@@ -1860,9 +1992,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         accumulate=True,
                         return_recv_hook=False,
                     )
-                self._ev_c1_done.record(comm_stream_1)
+                self._ev_c1_done.record(c1_stream)
+            if prefetching_w0 and l2_prefetcher is not None:
+                l2_prefetcher.join()
             compute_stream.wait_event(self._ev_c1_done)
         else:
+            if prefetching_w0 and l2_prefetcher is not None:
+                l2_prefetcher.join()
             _combine_wave(
                 buf1,
                 expert_out_1,
