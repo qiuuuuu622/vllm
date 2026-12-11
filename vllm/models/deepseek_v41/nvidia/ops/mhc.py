@@ -85,7 +85,7 @@ SM90_MHC_MAX_TOKENS = 48
 # graphs: on RTX PRO 6000 (188 SMs, hidden=5120) this cuts exposed mHC latency
 # by 39-70% across M=1..256 over the serialized DeepGEMM + TileLang fallback
 # with zero runtime JIT after `prepare_ampere_mhc`.
-SM12X_MHC_MAX_TOKENS = 256
+SM12X_MHC_MAX_TOKENS = 512
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
 # ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at
@@ -138,7 +138,7 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
     device and compile them, before any capture."""
     from ..specialized_decode.ampere.mhc import HC, MAX_ROWS, prepare, supports
 
-    assert MAX_ROWS == AMPERE_MHC_MAX_TOKENS
+    assert AMPERE_MHC_MAX_TOKENS <= MAX_ROWS
     assert SM12X_MHC_MAX_TOKENS <= MAX_ROWS
     if supports(1, hidden_size, HC):
         prepare(torch.accelerator.current_device_index(), hidden_size)
@@ -1165,6 +1165,9 @@ def mhc_shifted_post_pre(
     boundary_weight: torch.Tensor | None = None,
     defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
     skip_next_mix: bool = False,
+    defer_coefficients_out: (
+        list[Callable[[torch.cuda.Event | None], None]] | None
+    ) = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -1344,6 +1347,9 @@ def mhc_shifted_post_pre(
             norm_eps,
             capture_aux,
             stream=stream,
+            defer_coefficients_out=(
+                None if reduce_results else defer_coefficients_out
+            ),
         )
     layer_input = None
     if isinstance(x, MoEOutput):

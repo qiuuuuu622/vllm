@@ -1869,8 +1869,9 @@ def test_batched_humming_expert_slice_disables_pdl_to_prevent_tensor_map_race():
     assert all(cfg["use_pdl"] is True for _, _, cfg in heuristic_intervals)
 
 
+@pytest.mark.parametrize("split_c1_env", ["0", "1"])
 def test_2wave_dual_comm_streams_overlap_c1_send_with_c0_recv_and_l2_prefetch(
-    monkeypatch,
+    monkeypatch, split_c1_env
 ):
     """Verify 2-wave dual high-priority comm streams:
     1. D0 runs on comm_stream_0 (overlap_sms) and D1 waits _ev_d0_done on
@@ -1878,11 +1879,12 @@ def test_2wave_dual_comm_streams_overlap_c1_send_with_c0_recv_and_l2_prefetch(
     2. L2 prefetcher is invoked ONLY for Wave 0's w1[:half_local] (and scale)
        after shared_experts during D0, and joined right after MoE0 (never
        during combine).
-    3. C1_send (return_recv_hook=True) fires on comm_stream_1 immediately at
-       _ev_moe1_done BEFORE waiting on _ev_c0_done, while C1_recv waits on
-       _ev_c0_done before accumulating onto `output`, then _ev_c1_done rejoins
-       compute_stream.
+    3. Default (`VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1=0`): C1 waits on
+       `_ev_c0_done` before launching monolithic `C1` (`return_recv_hook=False`),
+       then `_ev_c1_done` rejoins `compute_stream`. With `SPLIT_C1=1`, `C1_send`
+       fires at `_ev_moe1_done` before waiting on `_ev_c0_done` for `C1_recv`.
     """
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1", split_c1_env)
     torch.manual_seed(11)
     num_tokens = 6
     top_k = 4
@@ -2088,11 +2090,16 @@ def test_2wave_dual_comm_streams_overlap_c1_send_with_c0_recv_and_l2_prefetch(
     assert "comm1:buf1.dispatch" in timeline
     assert "comm0:buf0.combine_recv" in timeline
     assert "comm0.record(ev_c0)" in timeline
-    idx_c1_send = timeline.index("comm1:buf1.combine_send(hook=True,acc=True)")
     idx_wait_c0 = timeline.index("comm1.wait(ev_c0)")
-    idx_c1_recv = timeline.index("comm1:buf1.combine_recv")
     idx_join_c1 = timeline.index("compute.wait(ev_c1)")
-    assert idx_c1_send < idx_wait_c0 < idx_c1_recv < idx_join_c1
+    if split_c1_env == "1":
+        idx_c1_send = timeline.index("comm1:buf1.combine_send(hook=True,acc=True)")
+        idx_c1_recv = timeline.index("comm1:buf1.combine_recv")
+        assert idx_c1_send < idx_wait_c0 < idx_c1_recv < idx_join_c1
+    else:
+        idx_c1_mono = timeline.index("comm1:buf1.combine_send(hook=False,acc=True)")
+        assert "comm1:buf1.combine_recv" not in timeline
+        assert idx_wait_c0 < idx_c1_mono < idx_join_c1
 
 
 def test_expert_pipeline_2wave_humming_sm_budgeting(monkeypatch):
@@ -2458,7 +2465,28 @@ def test_expert_pipeline_2wave_humming_sm_budgeting(monkeypatch):
         )
         assert out_gc.shape == a1.shape
         assert experts.recorded_num_sms == [164, 164]
-        assert pf_gc.buffers[1].combine_calls[0]["return_recv_hook"] is True
+        # Default D10B (SPLIT_C1=0) runs monolithic C0 & C1 under GreenCtx.
+        assert pf_gc.buffers[0].combine_calls[0]["return_recv_hook"] is False
+        assert pf_gc.buffers[1].combine_calls[0]["return_recv_hook"] is False
+
+        # Explicit SPLIT_C1=1 retains split C0 & C1 recv hooks under GreenCtx.
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1", "1")
+        out_gc_split = pf_gc.run_expert_pipeline(
+            output=torch.empty_like(a1),
+            a1=a1_cuda_like,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            local_num_experts=num_experts,
+            expert_map=None,
+            fused_experts=experts,
+        )
+        assert out_gc_split.shape == a1.shape
+        assert pf_gc.buffers[0].combine_calls[1]["return_recv_hook"] is True
+        assert pf_gc.buffers[1].combine_calls[1]["return_recv_hook"] is True
 
 
 @pytest.mark.parametrize(
@@ -2691,3 +2719,255 @@ def test_dsv41_moe_take_mxfp8_rows_enables_prequant_for_expert_pipeline(
     )
     DeepseekV4MoE.take_mxfp8_rows(fake_moe)  # type: ignore[arg-type]
     assert gate_up.prequantized_input is expect_prequant
+
+
+def test_expert_pipeline_d10_accumulate_shared_and_deferred_mhc(monkeypatch) -> None:
+    """D10A + D10B: verify C0/C1 accumulate directly into `shared_experts`
+    ready output (eliminating post-C1 add) and deferred `mhc_coefficients`
+    fires during D0 right after `shared_experts`."""
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        pop_pending_mhc_coefficients,
+        register_pending_mhc_coefficients,
+    )
+
+    torch.manual_seed(31)
+    num_tokens, top_k, hidden, inter, num_experts = 6, 4, 64, 32, 8
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    shared_val = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.5
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    ).to(torch.int32)
+    topk_weights = torch.softmax(torch.randn((num_tokens, top_k)), dim=-1)
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        ep_size=2,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=num_tokens,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+    buf0 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    buf1 = _SimRdmaMoeAlltoAll(
+        capacity=num_tokens, hidden=hidden, num_experts=num_experts // 2
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=(buf0, buf1),
+        max_tokens_per_rank=num_tokens,
+        num_dispatchers=1,
+        expert_pipeline=True,
+    )
+    assert pf.supports_expert_pipeline_combine_accumulate() is True
+    experts = _LinearSliceableBatchedExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, num_tokens, 1
+    )
+
+    # Reference: routed-only output + shared_val.
+    routed_only = pf.run_expert_pipeline(
+        output=torch.empty_like(a1),
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=experts,
+    )
+    expected_total = (routed_only.float() + shared_val.float()).to(torch.bfloat16)
+
+    # D10B accumulate directly into shared_experts ready buffer + D10A deferred mHC.
+    events: list[str] = []
+    ready_buf = shared_val.clone()
+
+    class _FakeSharedAccum:
+        def __init__(self, buf: torch.Tensor) -> None:
+            self._buf: torch.Tensor | None = None
+            self._src = buf
+            self.restored = False
+
+        def __call__(self, _inp: Any, _order: Any) -> None:
+            events.append("shared_experts")
+            self._buf = self._src
+
+        def pop_ready_output(self) -> torch.Tensor | None:
+            out = self._buf
+            self._buf = None
+            return out
+
+        def restore_output(self, tensor: torch.Tensor) -> None:
+            self.restored = True
+            self._buf = tensor
+
+    fake_shared = _FakeSharedAccum(ready_buf)
+    register_pending_mhc_coefficients(lambda ev: events.append(f"mhc_cb:{ev}"))
+    pf._expert_pipeline_accumulate_shared_output = True
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
+    out_accum = pf.run_expert_pipeline(
+        output=torch.empty_like(a1),
+        a1=a1,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        local_num_experts=num_experts,
+        expert_map=None,
+        fused_experts=experts,
+        shared_experts=fake_shared,  # type: ignore[arg-type]
+        shared_experts_input=a1,
+    )
+    assert out_accum is ready_buf
+    assert not fake_shared.restored
+    assert buf0.combine_calls[-1]["accumulate"] is True
+    assert buf1.combine_calls[-1]["accumulate"] is True
+    assert buf0.combine_calls[-1]["out_ptr"] == ready_buf.data_ptr()
+    assert buf1.combine_calls[-1]["out_ptr"] == ready_buf.data_ptr()
+    torch.testing.assert_close(out_accum, expected_total, atol=2e-2, rtol=2e-2)
+    assert events == ["shared_experts", "mhc_cb:None"]
+    assert pop_pending_mhc_coefficients() is None
+
+
+def test_all2all_utils_expert_pipeline_green_ctx_no_unbound_local_error(
+    monkeypatch,
+) -> None:
+    """Regression: `maybe_make_prepare_finalize` must not hit UnboundLocalError
+    when `VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX > 0` (previously
+    triggered by a shadowing local import inside the `elif use_chunk_pipeline:`
+    branch)."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX", "32")
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS", raising=False)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS", "128")
+
+    pconf = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        ep_size=2,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe = FusedMoEConfig(
+        num_experts=384,
+        experts_per_token=8,
+        hidden_dim=5120,
+        intermediate_size=2304,
+        num_local_experts=192,
+        num_logical_experts=384,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=512,
+        moe_parallel_config=pconf,
+        moe_backend="humming",
+    )
+
+    fake_comm0 = SimpleNamespace(name="comm0")
+    fake_comm1 = SimpleNamespace(name="comm1")
+    fake_moe_s = SimpleNamespace(name="moe")
+    fake_c1_s = SimpleNamespace(name="c1")
+    fake_green_ctx = SimpleNamespace(
+        comm_sms=32,
+        compute_sms=156,
+        lost_sms=0,
+        backend="cuda_driver",
+        comm_stream=fake_comm0,
+        compute_stream=fake_moe_s,
+    )
+    seen_handles: list[dict[str, Any]] = []
+
+    class _FakeA2AManager:
+        def get_handle(self, args: dict[str, Any]) -> Any:
+            seen_handles.append(dict(args))
+            return _SimRdmaMoeAlltoAll(
+                capacity=int(args["num_max_dispatch_tokens_per_rank"]),
+                hidden=int(args["hidden"]),
+                num_experts=int(args["num_experts"]),
+            )
+
+        def get_pipeline_comm_stream(self, *, priority: int = -1, slot: int = 0) -> Any:
+            del priority, slot
+            return fake_c1_s
+
+    fake_vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_ubatching=False)
+    )
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.all2all_utils."
+            "get_current_vllm_config",
+            return_value=fake_vllm_cfg,
+        ),
+        mock.patch(
+            "vllm.utils.cuda_green_ctx.maybe_create_comm_compute_green_ctx",
+            return_value=fake_green_ctx,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.all2all_utils."
+            "get_or_create_comm_green_streams",
+            return_value=(fake_comm0, fake_comm1),
+        ),
+        mock.patch.object(
+            FlashInferRdmaPrepareAndFinalize,
+            "resolve_dispatch_dtype",
+            return_value="bf16",
+        ),
+    ):
+        pf = maybe_make_prepare_finalize(
+            moe=moe,
+            quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
+            routing_tables=None,
+            allow_new_interface=True,
+            all2all_manager=_FakeA2AManager(),  # type: ignore[arg-type]
+        )
+
+    assert isinstance(pf, FlashInferRdmaPrepareAndFinalize)
+    assert pf.supports_expert_pipeline() is True
+    assert len(seen_handles) == 2
+    assert seen_handles[0]["dispatch_num_sms"] == 32
+    assert seen_handles[0]["combine_num_sms"] == 32
+    assert seen_handles[1]["dispatch_num_sms"] == 32
+    assert seen_handles[1]["combine_num_sms"] == 128
+    assert pf._pipeline_comm_stream is fake_comm0
+    assert pf._pipeline_comm_stream_wave1 is fake_comm1
+    assert pf._pipeline_moe_stream is fake_moe_s
+    assert pf._pipeline_moe_green_sms == 156
+    assert pf._pipeline_last_combine_stream is fake_c1_s

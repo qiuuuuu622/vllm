@@ -78,6 +78,7 @@ The ticket counters are shared per device, so launches of `Coefficients`
 must be ordered on one stream at a time, which the model's boundaries are.
 """
 
+from collections.abc import Callable
 from functools import cache
 from typing import Any
 
@@ -90,6 +91,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+import vllm.envs as envs
 from vllm.cute_utils.codecs import f32_from_bits, store_u32
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 from vllm.platforms import current_platform
@@ -111,7 +113,7 @@ COEF_THREADS = 256
 COEF_WARPS = COEF_THREADS // 32
 MIXES_PER_WARP = MIXES // COEF_WARPS
 # The most rows these kernels take; larger batches keep the stock kernels.
-MAX_ROWS = 256
+MAX_ROWS = 512
 MAX_ROW_GROUPS = MAX_ROWS // ROW_GROUP
 # CoefficientsMma: default hidden columns per CTA (SM80 and smaller SM12x
 # GPUs); the projection width each of its eight warps multiplies (a stream's
@@ -2495,6 +2497,10 @@ def mhc_coefficients(
     sinkhorn_repeat: int,
     *,
     stream: torch.cuda.Stream | None = None,
+    max_m_tiles: int | None = None,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    partials: torch.Tensor | None = None,
+    wait_event: torch.cuda.Event | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`reference.mhc_coefficients` on the GPU: the post-, comb- and
     pre-mix `[rows, 4]`, `[rows, 4, 4]`, `[rows, 4]` (FP32).
@@ -2502,9 +2508,9 @@ def mhc_coefficients(
     `residual` is `[rows, 4, hidden]` or, for a projection of one
     hidden-wide row, `[rows, hidden]`; with `x` the streams are first
     post-mixed as in `mhc_post_collapse`. With `stream` the kernel runs
-    there after the work queued so far on the current stream; the outputs
-    are allocated on the current stream, which must wait for `stream`
-    before reading them.
+    there after the work queued so far on the current stream (or after
+    `wait_event` when supplied); the outputs are allocated on the current
+    stream, which must wait for `stream` before reading them.
     """
     rows = residual.shape[0]
     hidden = residual.shape[-1]
@@ -2520,9 +2526,22 @@ def mhc_coefficients(
         assert post_mix is not None and comb_mix is not None
         assert x.shape == (rows, hidden) and x.is_contiguous()
         assert post_mix.is_contiguous() and comb_mix.is_contiguous()
-    post = torch.empty((rows, HC), dtype=torch.float32, device=device)
-    comb = torch.empty((rows, HC, HC), dtype=torch.float32, device=device)
-    pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    if out is None:
+        post = torch.empty((rows, HC), dtype=torch.float32, device=device)
+        comb = torch.empty((rows, HC, HC), dtype=torch.float32, device=device)
+        pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
+    else:
+        post, comb, pre = out
+        assert (
+            post.shape == (rows, HC)
+            and comb.shape == (rows, HC, HC)
+            and pre.shape == (rows, HC)
+            and post.dtype == comb.dtype == pre.dtype == torch.float32
+            and post.device == comb.device == pre.device == device
+            and post.is_contiguous()
+            and comb.is_contiguous()
+            and pre.is_contiguous()
+        )
     if rows == 0:
         return post, comb, pre
     assert rows <= MAX_ROWS
@@ -2530,12 +2549,23 @@ def mhc_coefficients(
     mma = _uses_mma(streams, hidden)
     slice_cols = _mma_slice(device.index, hidden) if mma else SLICE
     ctas = hidden // slice_cols
-    partials = torch.empty(
-        (groups, ctas, ROW_GROUP, STATS), dtype=torch.float32, device=device
-    )
+    if partials is None:
+        partials = torch.empty(
+            (groups, ctas, ROW_GROUP, STATS), dtype=torch.float32, device=device
+        )
+    else:
+        assert (
+            partials.shape == (groups, ctas, ROW_GROUP, STATS)
+            and partials.dtype == torch.float32
+            and partials.device == device
+            and partials.is_contiguous()
+        )
     cu_stream = current_cu_stream()
     if stream is not None:
-        stream.wait_stream(torch.cuda.current_stream())
+        if wait_event is not None:
+            stream.wait_event(wait_event)
+        else:
+            stream.wait_stream(torch.cuda.current_stream())
         cu_stream = cuda.CUstream(stream.cuda_stream)
         # The caching allocator must not hand these to the current stream
         # before the side stream is done with them.
@@ -2544,6 +2574,15 @@ def mhc_coefficients(
                 tensor.record_stream(stream)
     if mma:
         m_tiles = _mma_m_tiles(device.index, hidden, slice_cols, groups)
+        if stream is not None:
+            side_cap = (
+                max_m_tiles
+                if max_m_tiles is not None
+                else envs.VLLM_DSV41_MHC_SIDE_MAX_M_TILES
+            )
+            if side_cap > 0 and m_tiles > side_cap:
+                max_per_tile = (groups + side_cap - 1) // side_cap
+                m_tiles = (groups + max_per_tile - 1) // max_per_tile
         _coefficients_mma_kernel(device.index, hidden, has_post, slice_cols)(
             _address(x),
             Int64(residual.data_ptr()),
@@ -2610,6 +2649,9 @@ def mhc_post_pre(
     capture_aux: bool = False,
     *,
     stream: torch.cuda.Stream | None = None,
+    defer_coefficients_out: (
+        list[Callable[[torch.cuda.Event | None], None]] | None
+    ) = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -2619,19 +2661,59 @@ def mhc_post_pre(
     Returns, as the stock fused post + pre op does, the new streams, the
     post-, comb-mix `[rows, 4, 1]`, `[rows, 4, 4]`, the layer input, the
     next pre-mix and the stream mean (empty without `capture_aux`). With
-    `stream` the coefficients run there, concurrently with the collapse
-    and whatever follows it; join `stream` before reading them.
+    `stream` the coefficients run there, concurrently with whatever follows
+    `PostCollapse`; join `stream` before reading them.
     """
     rows = x.shape[0]
     x = x.contiguous()
     post_mix = post_mix.reshape(rows, HC).contiguous()
-    if stream is None:
-        # On a single stream, run collapse first and let coefficients read the
-        # post-mixed streams directly from L2 instead of reading x/residual/mix
-        # twice and recomputing the 4x4 post-mix.
+    if stream is None or envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST:
+        # Run PostCollapse first on the caller stream (uncontended, preserving
+        # PDL), then let mhc_coefficients(has_post=False) read the L2-hot
+        # post-mixed `streams` without recomputing the 4x4 post-mix.
         streams, layer_input, aux = mhc_post_collapse(
             x, residual, post_mix, comb_mix, pre_mix, norm_weight, norm_eps, capture_aux
         )
+        if stream is not None and defer_coefficients_out is not None and rows > 0:
+            hidden = streams.shape[-1]
+            device = streams.device
+            post = torch.empty((rows, HC), dtype=torch.float32, device=device)
+            comb = torch.empty((rows, HC, HC), dtype=torch.float32, device=device)
+            pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
+            groups = (rows + ROW_GROUP - 1) // ROW_GROUP
+            mma = _uses_mma(HC, hidden)
+            slice_cols = _mma_slice(device.index, hidden) if mma else SLICE
+            ctas = hidden // slice_cols
+            partials = torch.empty(
+                (groups, ctas, ROW_GROUP, STATS), dtype=torch.float32, device=device
+            )
+            launched = [False]
+
+            def _launch_deferred(wait_event: torch.cuda.Event | None = None) -> None:
+                if launched[0]:
+                    return
+                launched[0] = True
+                mhc_coefficients(
+                    None,
+                    streams,
+                    None,
+                    None,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    stream=stream,
+                    out=(post, comb, pre),
+                    partials=partials,
+                    wait_event=wait_event,
+                )
+
+            defer_coefficients_out.append(_launch_deferred)
+            return streams, post.unsqueeze(-1), comb, layer_input, pre, aux
         post, comb, pre = mhc_coefficients(
             None,
             streams,
@@ -2645,11 +2727,11 @@ def mhc_post_pre(
             hc_sinkhorn_eps,
             hc_post_mult_value,
             sinkhorn_repeat,
-            stream=None,
+            stream=stream,
         )
         return streams, post.unsqueeze(-1), comb, layer_input, pre, aux
-    # Queue the coefficients first so that the side stream waits only for
-    # the sublayer output, not for the collapse too.
+    # Legacy order (VLLM_DSV41_MHC_ASYNC_POST_FIRST=0): queue coefficients
+    # before PostCollapse so the side stream waits only for sublayer output.
     post, comb, pre = mhc_coefficients(
         x,
         residual,
@@ -2692,6 +2774,26 @@ def mhc_pre(
     `residual` (or of the one-row projection input `x`) and its collapse
     with `pre_mix` (stream zero when None), as the stock delayed mHC pre
     op returns them: post-, comb-mix, layer input and next pre-mix."""
+    if stream is not None and envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST:
+        _, layer_input, _ = mhc_post_collapse(
+            None, residual, None, None, pre_mix, norm_weight, norm_eps
+        )
+        post, comb, pre = mhc_coefficients(
+            None,
+            residual if x is None else x,
+            None,
+            None,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            stream=stream,
+        )
+        return post.unsqueeze(-1), comb, layer_input, pre
     post, comb, pre = mhc_coefficients(
         None,
         residual if x is None else x,

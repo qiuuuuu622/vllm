@@ -60,6 +60,8 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     flush_pending_chunk_combine,
     has_pending_chunk_combine,
+    pop_pending_mhc_coefficients,
+    register_pending_mhc_coefficients,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
@@ -1593,6 +1595,21 @@ class DeepseekV4DecoderLayer(nn.Module):
                 torch.cuda.current_stream().wait_stream(mhc_stream)
         if prefetch is not None:
             prefetch.launch("ffn")
+        deferred_mhc_coeff: list[Callable[[torch.cuda.Event | None], None]] = []
+        can_defer_mhc_coeff = (
+            mhc_stream is not None
+            and capture is None
+            and self.ampere_mhc
+            and envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST
+            and envs.VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE
+            and not torch.compiler.is_compiling()
+            and not self.token_parallel_step
+            and not self.token_parallel
+            and not self.fuse_mhc_all_reduce
+            and not self.reduce_attn_in_boundary
+            and not self.ffn.defers_finalize(x.shape[0])
+            and self._ffn_uses_expert_pipeline()
+        )
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -1612,39 +1629,64 @@ class DeepseekV4DecoderLayer(nn.Module):
             stream=mhc_stream,
             reduce_results=self.fuse_mhc_all_reduce or self.reduce_attn_in_boundary,
             boundary_weight=self.hc_ffn_boundary_weight,
+            defer_coefficients_out=(
+                deferred_mhc_coeff if can_defer_mhc_coeff else None
+            ),
         )
-        if mhc_stream is not None and capture is not None:
+        if deferred_mhc_coeff:
+            register_pending_mhc_coefficients(deferred_mhc_coeff[0])
+        elif mhc_stream is not None and capture is not None:
             capture.register_pending_stream(mhc_stream)
-        if self.token_parallel_step:
-            tp_size = get_tensor_model_parallel_world_size()
-            out = self.ffn.forward_token_parallel(
-                x,
-                positions.shape[0],
-                input_ids,
-                output_row_multiple=tp_size,
-            )
-            if isinstance(out, MoEOutput):
-                # Padded to the reduce-scatter's rows in the same pass.
-                out = finalize_moe_output(out, tp_size)
-            x = sp_reduce_scatter(out)
-        elif self.ffn.defers_finalize(x.shape[0]):
-            # The next layer's first boundary finalizes it with the all-reduce,
-            # or this layer's tail does.
-            x = self.ffn.forward_unfinalized(x, input_ids)
-            if self.ffn.finalize_in_layer:
-                x = moe_all_reduce(x)
-        elif self.token_parallel:
-            x = tensor_model_parallel_all_reduce(self.ffn(x, input_ids))
-        else:
-            x = self.ffn(x, input_ids, mega_gate_metadata)
+        try:
+            if self.token_parallel_step:
+                tp_size = get_tensor_model_parallel_world_size()
+                out = self.ffn.forward_token_parallel(
+                    x,
+                    positions.shape[0],
+                    input_ids,
+                    output_row_multiple=tp_size,
+                )
+                if isinstance(out, MoEOutput):
+                    # Padded to the reduce-scatter's rows in the same pass.
+                    out = finalize_moe_output(out, tp_size)
+                x = sp_reduce_scatter(out)
+            elif self.ffn.defers_finalize(x.shape[0]):
+                # The next layer's first boundary finalizes it with the all-reduce,
+                # or this layer's tail does.
+                x = self.ffn.forward_unfinalized(x, input_ids)
+                if self.ffn.finalize_in_layer:
+                    x = moe_all_reduce(x)
+            elif self.token_parallel:
+                x = tensor_model_parallel_all_reduce(self.ffn(x, input_ids))
+            else:
+                x = self.ffn(x, input_ids, mega_gate_metadata)
+        except Exception:
+            if deferred_mhc_coeff:
+                pop_pending_mhc_coefficients()
+            raise
+        if deferred_mhc_coeff:
+            unconsumed = pop_pending_mhc_coefficients()
+            if unconsumed is not None:
+                unconsumed(None)
         if mhc_stream is not None:
             if capture is not None:
                 capture.join_pending_stream(mhc_stream)
             else:
                 torch.cuda.current_stream().wait_stream(mhc_stream)
+        deferred_mhc_coeff.clear()
         if prefetch is not None:
             prefetch.join()
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+
+    def _ffn_uses_expert_pipeline(self) -> bool:
+        experts = getattr(self.ffn, "experts", None)
+        routed = getattr(experts, "routed_experts", None)
+        moe_kernel = getattr(getattr(routed, "quant_method", None), "moe_kernel", None)
+        rdma_pf = getattr(moe_kernel, "prepare_finalize", None)
+        return bool(
+            rdma_pf is not None
+            and getattr(rdma_pf, "supports_expert_pipeline", lambda: False)()
+        )
 
     def set_token_parallel_step(self, active: bool) -> None:
         """Shard this token-parallel layer's rows this step, or run every row

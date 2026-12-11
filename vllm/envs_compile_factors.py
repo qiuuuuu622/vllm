@@ -64,6 +64,17 @@ COMPILE_FACTORS: dict[str, str] = {
     "path, and the EPLB placement it implies.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": "Hardware Green Context "
     "SM split of the RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
+    "monolithic C1 combine in the RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED": "Accumulates "
+    "routed outputs directly into shared_experts output in the RDMA expert "
+    "pipeline.",
+    "VLLM_DSV41_MHC_ASYNC_POST_FIRST": "Runs mHC PostCollapse before "
+    "side-stream mhc_coefficients(has_post=False).",
+    "VLLM_DSV41_MHC_SIDE_MAX_M_TILES": "Caps side-stream mHC CoefficientsMma "
+    "row-tile parallelism.",
+    "VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE": "Defers Attn->FFN mHC "
+    "coefficients into the RDMA expert pipeline D0 idle window.",
     "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": "SM split of the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": "SM split of the RDMA expert "
     "pipeline.",

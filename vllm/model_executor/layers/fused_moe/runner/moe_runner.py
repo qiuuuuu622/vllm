@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
@@ -733,6 +734,33 @@ class MoERunner(MoERunnerInterface):
             and pf.supports_chunk_pipeline_combine_accumulate()
         )
 
+    def _supports_expert_pipeline_accumulate_shared_output(self) -> bool:
+        """Whether the 2-wave expert RDMA pipeline can accumulate routed outputs
+        directly into `shared_output` inside `combine(..., accumulate=True)`."""
+        if not envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED:
+            return False
+        moe_kernel = self._quant_method.moe_kernel
+        if (
+            self._shared_experts is None
+            or self.routed_experts.quant_method.is_monolithic
+            or moe_kernel is None
+            or not isinstance(moe_kernel.impl, mk.FusedMoEKernelModularImpl)
+            or self.moe_config.tp_size != 1
+            or self.moe_config.is_sequence_parallel
+            or self.routed_scaling_factor != 1.0
+            or self.routed_output_transform is not None
+            or self.do_naive_dispatch_combine
+            or self.moe_config.pcp_size != 1
+            or self.moe_config.is_lora_enabled
+            or isinstance(self.router, ZeroExpertRouter)
+        ):
+            return False
+        pf = moe_kernel.impl.prepare_finalize
+        return (
+            pf.supports_expert_pipeline()
+            and pf.supports_expert_pipeline_combine_accumulate()
+        )
+
     def supports_padded_output_rows(self) -> bool:
         """Whether `forward(..., output_row_multiple=...)` can emit a
         zero-padded `[round_up(m, row_multiple), H]` buffer in place."""
@@ -954,11 +982,21 @@ class MoERunner(MoERunnerInterface):
                 and self._supports_chunk_pipeline_accumulate_shared_output()
                 else None
             )
+            expert_pipe_pf = (
+                modular_impl.prepare_finalize
+                if modular_impl is not None
+                and combine_shared_output
+                and not accumulated_shared
+                and self._supports_expert_pipeline_accumulate_shared_output()
+                else None
+            )
             if chunk_pipe_pf is not None:
                 chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = True
                 chunk_pipe_pf._chunk_pipeline_defer_last_combine = (
                     self._defer_last_combine_to_next_mhc
                 )
+            if expert_pipe_pf is not None:
+                expert_pipe_pf._expert_pipeline_accumulate_shared_output = True
             try:
                 fused_out = self.routed_experts.forward_modular(
                     x=hidden_states,
@@ -976,6 +1014,8 @@ class MoERunner(MoERunnerInterface):
                 if chunk_pipe_pf is not None:
                     chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = False
                     chunk_pipe_pf._chunk_pipeline_defer_last_combine = False
+                if expert_pipe_pf is not None:
+                    expert_pipe_pf._expert_pipeline_accumulate_shared_output = False
             if output_container is not None:
                 assert isinstance(fused_out, torch.Tensor)
                 assert routed_output_buf is not None
@@ -1085,6 +1125,7 @@ class MoERunner(MoERunnerInterface):
         combine_shared_in_impl = og_hidden_dim_pre_xform is None and (
             self.supports_accumulate_into_shared_output()
             or self._supports_chunk_pipeline_accumulate_shared_output()
+            or self._supports_expert_pipeline_accumulate_shared_output()
         )
         effective_row_multiple = (
             output_row_multiple

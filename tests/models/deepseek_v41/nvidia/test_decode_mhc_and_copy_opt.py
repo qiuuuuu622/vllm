@@ -10,6 +10,7 @@ import sys
 import types
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -523,8 +524,14 @@ def test_mhc_coefficients_slice_and_sinkhorn_rcp_parity(rows, slice_cols):
 
 
 @pytest.mark.parametrize("with_stream", [False, True])
-def test_mhc_post_pre_single_stream_skips_recompute(monkeypatch, with_stream):
+@pytest.mark.parametrize("async_post_first", [True, False])
+def test_mhc_post_pre_single_stream_skips_recompute(
+    monkeypatch, with_stream, async_post_first
+):
     mhc_mod = _load_ampere_mhc(monkeypatch)
+    monkeypatch.setenv(
+        "VLLM_DSV41_MHC_ASYNC_POST_FIRST", "1" if async_post_first else "0"
+    )
     rows, hidden = 7, 128
     x = torch.randn(rows, hidden, dtype=torch.bfloat16)
     residual = torch.randn(rows, 4, hidden, dtype=torch.bfloat16)
@@ -535,7 +542,7 @@ def test_mhc_post_pre_single_stream_skips_recompute(monkeypatch, with_stream):
         order.append(("collapse", args[0] is not None, args[1] is residual))
         return out_streams, torch.empty_like(x), torch.empty(0, hidden)
 
-    def fake_coefs(*args, stream=None):
+    def fake_coefs(*args, stream=None, **_kwargs):
         order.append(("coefficients", args[0] is not None, args[1] is out_streams))
         return (torch.zeros(rows, 4), torch.zeros(rows, 4, 4), torch.zeros(rows, 4))
 
@@ -561,7 +568,7 @@ def test_mhc_post_pre_single_stream_skips_recompute(monkeypatch, with_stream):
     )
     expected = (
         [("coefficients", True, False), ("collapse", True, True)]
-        if with_stream
+        if (with_stream and not async_post_first)
         else [("collapse", True, True), ("coefficients", False, True)]
     )
     assert order == expected
@@ -944,3 +951,125 @@ def test_inv_rope_token_major_sparse_tail_zero_and_dspark_expand(monkeypatch):
 
     src = inspect.getsource(dspark.DSparkDeepseekV4Model.forward)
     assert "hc_expand(" in src and ".repeat(1, self.hc_mult, 1)" not in src
+
+
+def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
+    """D10A + mHC-512: verify MAX_ROWS=512, side-stream m_tiles capping,
+    deferred Attn->FFN coefficients callback with wait_event, and mhc_pre
+    post-first launch ordering."""
+    mhc_mod = _load_ampere_mhc(monkeypatch)
+    assert mhc_mod.MAX_ROWS == 512
+    assert mhc_mod.MAX_ROW_GROUPS == 32
+
+    mhc_mod._sm_count.cache_clear()
+    monkeypatch.setattr(mhc_mod, "is_ampere", lambda: False)
+    monkeypatch.setattr(
+        mhc_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda f: f == 120,
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=0: SimpleNamespace(multi_processor_count=188),
+    )
+    launched_m_tiles: list[int] = []
+    waited_events: list[object] = []
+
+    class _FakeSideStream:
+        cuda_stream = 1234
+
+        def wait_stream(self, _other: object) -> None:
+            waited_events.append("wait_stream")
+
+        def wait_event(self, ev: object) -> None:
+            waited_events.append(ev)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _s: None)
+    monkeypatch.setattr(mhc_mod, "_counters", lambda dev: torch.zeros(32))
+    monkeypatch.setattr(mhc_mod, "current_cu_stream", lambda: 0)
+    monkeypatch.setattr(
+        mhc_mod,
+        "_coefficients_mma_kernel",
+        lambda *a: (lambda *args: launched_m_tiles.append(int(args[13]))),
+    )
+
+    hidden = 5120
+    fn = torch.zeros(24, 4 * hidden, dtype=torch.float32)
+    scale = torch.ones(3)
+    base = torch.zeros(24)
+    side = _FakeSideStream()
+
+    try:
+        # Side-stream cap default=2 bounds m_tiles at M=384 and M=512 (<= MAX_ROWS).
+        monkeypatch.setenv("VLLM_DSV41_MHC_SIDE_MAX_M_TILES", "2")
+        for rows in (384, 512):
+            res = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
+            mhc_mod.mhc_coefficients(
+                None, res, None, None, fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
+                stream=side,  # type: ignore[arg-type]
+            )
+        assert launched_m_tiles == [2, 2]
+
+        # Setting VLLM_DSV41_MHC_SIDE_MAX_M_TILES=0 disables the side-stream cap.
+        launched_m_tiles.clear()
+        monkeypatch.setenv("VLLM_DSV41_MHC_SIDE_MAX_M_TILES", "0")
+        res512 = torch.zeros(512, 4, hidden, dtype=torch.bfloat16)
+        mhc_mod.mhc_coefficients(
+            None, res512, None, None, fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
+            stream=side,  # type: ignore[arg-type]
+        )
+        assert launched_m_tiles == [8]
+
+        # Deferred mhc_post_pre records a one-shot callback and binds wait_event.
+        launched_m_tiles.clear()
+        waited_events.clear()
+        monkeypatch.setenv("VLLM_DSV41_MHC_ASYNC_POST_FIRST", "1")
+        monkeypatch.setenv("VLLM_DSV41_MHC_SIDE_MAX_M_TILES", "2")
+        rows = 288
+        out_streams = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
+        monkeypatch.setattr(
+            mhc_mod,
+            "mhc_post_collapse",
+            lambda *a, **k: (
+                out_streams,
+                torch.zeros(rows, hidden, dtype=torch.bfloat16),
+                torch.empty(0, hidden),
+            ),
+        )
+        deferred: list[Any] = []
+        streams, post, comb, layer_in, pre, _ = mhc_mod.mhc_post_pre(
+            torch.zeros(rows, hidden, dtype=torch.bfloat16),
+            torch.zeros(rows, 4, hidden, dtype=torch.bfloat16),
+            torch.zeros(rows, 4, 1),
+            torch.zeros(rows, 4, 4),
+            fn,
+            scale,
+            base,
+            1e-20,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+            torch.zeros(rows, 4),
+            torch.ones(hidden, dtype=torch.bfloat16),
+            1e-20,
+            stream=side,  # type: ignore[arg-type]
+            defer_coefficients_out=deferred,
+        )
+        assert streams is out_streams and post.shape == (rows, 4, 1)
+        assert comb.shape == (rows, 4, 4) and pre.shape == (rows, 4)
+        assert layer_in.shape == (rows, hidden)
+        assert len(deferred) == 1 and launched_m_tiles == []
+
+        marker_event = SimpleNamespace(name="ev_moe_entry")
+        deferred[0](marker_event)
+        deferred[0](marker_event)  # Idempotent on second call.
+        assert launched_m_tiles == [2]
+        assert waited_events == [marker_event]
+    finally:
+        mhc_mod._sm_count.cache_clear()
