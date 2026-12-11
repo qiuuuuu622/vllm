@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Compile-cache classification of the environment variables the fork reads.
+
+`vllm.envs.compile_factors` keys the torch.compile cache (and, through
+`weight_snapshot_key.env_identity`, processed-weight snapshots). Every env var
+that this fork reads and upstream vLLM does not is declared here, with the
+reason, either as a compile factor (it can change a compiled graph, a kernel
+baked into it, or processed weights) or as not one (it provably cannot).
+Unregistered compile factors are hashed by name. When in doubt, a variable is
+a compile factor: a missing factor reuses a wrong cache, an extra one only
+recompiles. `tests/test_envs_compile_factors.py` fails on a fork env var read
+in `vllm/` without a declaration here.
+"""
+
+COMPILE_FACTORS: dict[str, str] = {
+    # DeepSeek-V4.1 model paths.
+    "VLLM_DSV41_TOKEN_PARALLEL": "Token-parallel decoder layers and their "
+    "process groups: changes layer construction and forward.",
+    "VLLM_DSV41_TOKEN_PARALLEL_MIN_TOKENS": "Row count from which token-parallel "
+    "layers shard their rows: a branch in the decoder layer forward.",
+    "VLLM_DSV41_MXFP8_KV": "MXFP8 KV cache record and the sparse MLA backend "
+    "it selects.",
+    "VLLM_DSV41_ENGRAM_SHARD_WKV": "Shards the Engram `wkv` projection across "
+    "TP ranks: changes layer construction.",
+    "VLLM_ENGRAM_PREFETCH_MAX_CTAS": "Launch width of the Engram lookup kernel.",
+    "VLLM_SPARSE_INDEXER_TP_SPLIT": "TP-split sparse attention indexer: changes "
+    "indexer construction and decode.",
+    "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK": "Row chunking of the SM120 sparse MLA "
+    "decode kernel.",
+    "VLLM_DCP_MIXED_PREFILL_GATHER": "DCP gather for mixed prefill batches in "
+    "the sparse MLA metadata builder; kept as a factor conservatively.",
+    # MoE and its weights.
+    "VLLM_SP_MOE_WITHOUT_DP": "Sequence-parallel MoE without DP "
+    "(`ParallelConfig.use_sequence_parallel_moe`): changes the MoE forward.",
+    "VLLM_HUMMING_MOE_PAD_N": "Pads Humming MoE weights and the MXFP4 hidden "
+    "and intermediate sizes: changes tensor shapes and processed weights.",
+    "VLLM_MOE_L2_PREFETCH": "L2 prefetch in the modular MoE kernel.",
+    "VLLM_DEEPEP_V2_DISPATCH_DTYPE": "Dtype of DeepEP v2 dispatch payloads.",
+    "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE": "Dtype of RDMA MoE dispatch payloads: "
+    "changes the prepare path and its tensors.",
+    "VLLM_FLASHINFER_RDMA_COMBINE_DTYPE": "Dtype of RDMA MoE combine payloads.",
+    "VLLM_FLASHINFER_RDMA_COMM_MODE": "RDMA MoE communication mode: selects the "
+    "prepare/finalize path.",
+    "VLLM_FLASHINFER_RDMA_DISPATCH_MODE": "RDMA MoE dispatch mode.",
+    "VLLM_FLASHINFER_RDMA_COMBINE_MODE": "RDMA MoE combine mode.",
+    "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS": "SMs of the RDMA MoE dispatch "
+    "kernels; also sizes the expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS": "SMs of the RDMA MoE combine "
+    "kernels; also sizes the expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS": "RDMA contexts of the "
+    "dispatch, part of the all-to-all configuration the MoE path is built "
+    "with; kept as a factor conservatively.",
+    "VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS": "RDMA contexts of the combine, "
+    "part of the all-to-all configuration the MoE path is built with; kept as "
+    "a factor conservatively.",
+    "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION": "Where the RDMA combine reduces: "
+    "changes the finalize path.",
+    "VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE": "Global scale of NVFP4 dispatch: "
+    "changes the quantization of dispatched activations.",
+    "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS": "Chunk size of the RDMA MoE "
+    "pipeline: changes buffer shapes and chunking.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": "Expert pipeline of the RDMA MoE "
+    "path, and the EPLB placement it implies.",
+    "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": "SM split of the RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": "SM split of the RDMA expert "
+    "pipeline.",
+    "VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS": "SM split of the RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": "SM split of the chunked "
+    "RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS": "SM split of the chunked "
+    "RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX": "Full-duplex chunked RDMA "
+    "MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": "Defers the last chunk's combine "
+    "in the chunked RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM": "Runs RDMA MoE communication on a "
+    "DBO side stream.",
+    "VLLM_DBO_GREEN_CTX": "Green-context communication streams under DBO: "
+    "changes the streams the MoE prepare/finalize path uses.",
+    "VLLM_COMM_GREEN_CTX_SMS": "SMs of the communication green context; sizes "
+    "the RDMA MoE kernels.",
+    # Collectives.
+    "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC": "FlashInfer PCIe IPC all-gather "
+    "and reduce-scatter for TP: selects the collective implementation.",
+    "VLLM_PCIE_DMA_MAX_MB": "Capacity of the PCIe DMA ring for TP collectives; "
+    "kept as a factor conservatively.",
+    "VLLM_AG_RS_PCIE_DMA_MIN_MB": "Size from which TP all-gather and "
+    "reduce-scatter use the PCIe DMA ring; kept as a factor conservatively.",
+    "VLLM_AG_PCIE_DMA_DBO_MIN_KB": "DMA ring floor for all-gathers under DBO; "
+    "kept as a factor conservatively.",
+    "VLLM_RS_PCIE_DMA_CODEC": "Codec of DMA-ring reduce-scatters: changes "
+    "collective results.",
+    # KV cache layout.
+    "VLLM_DECOUPLE_SSM_KV_PAGES": "Separate SSM state pool: changes the KV "
+    "cache layout and the block size default.",
+    # Kimi K3 on ROCm.
+    "VLLM_K3_FUSED_INDEXER_PREP": "Fused DSA indexer prep: changes indexer "
+    "construction.",
+    "VLLM_K3_KDA_FB_STRIDED": "Strided KDA forward/backward layout.",
+    "VLLM_K3_LATENT_NORM_UP_PROJ": "Latent MoE norm before the up projection.",
+    "VLLM_K3_SP_PREFILL": "Sequence-parallel prefill.",
+    "VLLM_K3_SP_PREFILL_MIN_TOKENS": "Token count from which prefill runs "
+    "sequence-parallel.",
+    "VLLM_K3_SP_PREFILL_OPT_BARRIERS": "Barrier placement of sequence-parallel "
+    "prefill.",
+    "VLLM_ROCM_DSA_MULTISTREAM": "Multi-stream DSA attention.",
+    "VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM": "Runs the router on an overlap stream.",
+    "VLLM_ROCM_KDA_MIXED_PREFILL_AKR": "AKR kernels for mixed KDA prefill "
+    "(unregistered).",
+    "VLLM_ROCM_KDA_MIXED_SPEC_FUSED": "Fused KDA path for mixed spec-decode "
+    "batches (unregistered).",
+    "VLLM_KIMI_AKR": "AKR kernel routes (unregistered; also in "
+    "`AmdKernelsConfig.compile_factors`).",
+    "VLLM_KIMI_AKR_DOWN_QUANT_MAX_M": "Row threshold of the AKR MoE down-proj "
+    "quantization (unregistered).",
+    "VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS": "Row threshold of the AKR drafter "
+    "all-reduce (unregistered).",
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M": "Row range of the AKR KDA input "
+    "projection (unregistered).",
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M": "Row range of the AKR KDA input "
+    "projection (unregistered).",
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT": "Kernel variant of the AKR KDA input "
+    "projection (unregistered).",
+    "VLLM_KIMI_AKR_KDA_PREFILL": "AKR kernels for KDA prefill (unregistered).",
+    "VLLM_KIMI_AKR_KDA_PREFILL_IMPL": "Implementation of AKR KDA prefill "
+    "(unregistered).",
+    "VLLM_KIMI_AKR_MOE_MAX_M": "Row threshold of the AKR MoE kernels (unregistered).",
+    "VLLM_KIMI_AKR_ROUTER_MAX_M": "Row threshold of the AKR router kernel "
+    "(unregistered).",
+    "VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS": "Count zeroing in the AKR DSA "
+    "score top-k kernel (unregistered).",
+    "VLLM_KIMI_AKR_SHARED_AT": "Where AKR runs the shared expert (unregistered).",
+    "AITER_CONFIG_FMOE": "AITER tuned fused-MoE configuration: selects the "
+    "fused MoE kernel (unregistered).",
+    "AITER_SITUV2_A4W4": "AITER SituV2 A4W4 MoE kernel override (unregistered).",
+    "AITER_SITUV2_A4W4_FP8_INTER": "AITER SituV2 A4W4 MoE kernel with FP8 "
+    "intermediates (unregistered).",
+    "AITER_SITUV2_A8W4": "AITER SituV2 A8W4 MoE kernel override (unregistered).",
+}
+
+NOT_COMPILE_FACTORS: dict[str, str] = {
+    # Worker and scheduler runtime.
+    "VLLM_WORKER_GC_FREEZE": "Python GC policy of the worker loop, read only by "
+    "`WorkerGCController.from_env`.",
+    "VLLM_WORKER_GC_INTERVAL_STEPS": "Python GC policy of the worker loop, read "
+    "only by `WorkerGCController.from_env`.",
+    "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS": "Scheduler coalescing of "
+    "DeepSeek-V4.1 boundary replays.",
+    "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE": "Scheduler coalescing of "
+    "DeepSeek-V4.1 boundary replays.",
+    "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS": "Steps the scheduler lets "
+    "offloaded KV loads settle.",
+    "VLLM_DP_SETTLE_KV_LOAD_STEPS": "Steps the DP engine lets KV loads settle.",
+    "VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM": "Eviction order of the CPU "
+    "offload scheduler.",
+    "VLLM_CUDAGRAPH_WARMUP_ALL": "Warm-up policy before CUDA graph capture; "
+    "compiled artifacts are per shape either way.",
+    "VLLM_DSPARK_SUFFIX_MIN_N": "GPU suffix-copy overlay around DSpark "
+    "`propose` and dense token history in request states, both outside the "
+    "compiled target and draft models; the verify width is unchanged.",
+    "VLLM_DSPARK_SUFFIX_MAX_N": "Parameter of the DSpark suffix-copy overlay, "
+    "outside the compiled models.",
+    "VLLM_DSPARK_SUFFIX_MAX_WINDOW": "Parameter of the DSpark suffix-copy "
+    "overlay, outside the compiled models.",
+    "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": "Parameter of the DSpark suffix-copy "
+    "overlay, outside the compiled models.",
+    # Transfers, fabrics and timeouts.
+    "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
+    "all-to-all transport (`RdmaMoeAlltoAllConfig.traffic_class`): network QoS "
+    "only.",
+    "VLLM_MOONCAKE_SAVED_KEY_CACHE_MAX_ENTRIES": "Mooncake store saved-key "
+    "cache bookkeeping.",
+    "VLLM_MOONCAKE_SAVED_KEY_CACHE_TTL_S": "Mooncake store saved-key cache "
+    "bookkeeping.",
+    "VLLM_WEIGHT_CACHE_RDMA_HOST": "Weight cache transfer endpoint.",
+    "VLLM_WEIGHT_CACHE_RDMA_DEVICE": "Weight cache transfer endpoint.",
+    "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL": "Weight cache transfer protocol.",
+    "MC_ENABLE_DEST_DEVICE_AFFINITY": "Mooncake store transfer affinity "
+    "(unregistered).",
+    "NCCL_EP_TIMEOUT_MS": "Timeout of the FlashInfer EP all-to-all manager "
+    "(unregistered).",
+    "NCCL_IB_HCA": "NIC selection for weight-seed Mooncake transfers (unregistered).",
+    "UCX_NET_DEVICES": "NIC selection for weight-seed Mooncake transfers "
+    "(unregistered).",
+    "VLLM_WARM_POOL_SOCKET": "Warm-pool control socket (unregistered).",
+    # Locations and caching switches.
+    "VLLM_WEIGHT_SNAPSHOT_DIR": "Where processed-weight snapshots live.",
+    "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": "Time budget for collapsing Engram "
+    "host tables into huge pages.",
+    "VLLM_CUTE_DSL_COMPILE_CACHE": "Whether CuTe DSL compile results are "
+    "cached; the kernels are the same.",
+    "VLLM_CUTE_DSL_AOT_CACHE": "Whether CuTe DSL AOT results are cached; the "
+    "kernels are the same.",
+    "VLLM_KIMI_AKR_WARM_WORKERS": "Number of AKR warm-up compile workers; the "
+    "kernels are the same (unregistered).",
+    "CUTE_DSL_CACHE_DIR": "Cache directory location (unregistered).",
+    "TILELANG_CACHE_DIR": "Cache directory location (unregistered).",
+    "DG_JIT_CACHE_DIR": "Cache directory location (unregistered).",
+}
