@@ -299,7 +299,7 @@ def _get_cublas_mxfp8_weight_views(
     if not perm.is_contiguous():
         return None
     w_sf = perm.view(-1).view(_E8M0_DTYPE)
-    layer._cublas_mxfp8_weight_cache = (pw_id, w_val, w_sf)
+    setattr(layer, "_cublas_mxfp8_weight_cache", (pw_id, w_val, w_sf))
     return w_val, w_sf
 
 
