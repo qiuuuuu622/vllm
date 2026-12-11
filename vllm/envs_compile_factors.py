@@ -62,6 +62,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "pipeline: changes buffer shapes and chunking.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": "Expert pipeline of the RDMA MoE "
     "path, and the EPLB placement it implies.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": "Hardware Green Context "
+    "SM split of the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS": "SM split of the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": "SM split of the RDMA expert "
     "pipeline.",

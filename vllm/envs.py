@@ -282,6 +282,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
     VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX: int = 0
     VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
     VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS: int | None = None
@@ -2304,6 +2305,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0").lower()
         in ("true", "1")
+    ),
+    # Hardware Green Context comm SM budget for 2-wave EXPERT_PIPELINE=1
+    # (0 disables; e.g. 24 or 32 partitions SM120 into 24/164 or 32/156).
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": lambda: int(
+        os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX", "0")
     ),
     # SM budget for unoverlapped RDMA phases (Wave 1 combine tail)
     # in the 2-wave expert-partitioned RDMA decode pipeline.

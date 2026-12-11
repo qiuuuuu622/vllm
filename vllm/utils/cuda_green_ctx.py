@@ -61,6 +61,7 @@ class CommComputeGreenCtx:
 
 _COMM_COMPUTE_GREEN_CTXS: dict[int, CommComputeGreenCtx] = {}
 _COMPUTE_AUX_STREAMS: dict[int, tuple[torch.cuda.Stream, Any]] = {}
+_COMM_AUX_STREAMS: dict[tuple[int, int, int], tuple[torch.cuda.Stream, Any]] = {}
 
 
 def get_sm_count_constraint(major: int, minor: int) -> tuple[int, int]:
@@ -636,7 +637,86 @@ def get_or_create_compute_aux_stream(
         return None
 
 
+def get_or_create_comm_green_streams(
+    device: torch.device | int | None = None,
+    *,
+    count: int = 2,
+    priority: int = -1,
+) -> tuple[torch.cuda.Stream, ...] | None:
+    """Return ``count`` cached non-blocking CUDA streams bound to the active
+    comm Green Context at hardware ``priority`` (e.g. ``-1`` high priority).
+
+    Uses ``cuStreamGetGreenCtx`` + ``cuGreenCtxStreamCreate`` because
+    ``flashinfer.green_ctx.split_device_green_ctx`` creates its default comm
+    stream at priority 0. Fails open to ``None`` if unavailable.
+    """
+    ctx = get_comm_compute_green_ctx(device)
+    if ctx is None or count <= 0:
+        return None
+    try:
+        import cuda.bindings.driver as driver
+
+        raw_comm = int(ctx.comm_stream.cuda_stream)
+        gctx_h = _check_driver_result(
+            driver.cuStreamGetGreenCtx(raw_comm),
+            "cuStreamGetGreenCtx(comm)",
+        )
+        if not gctx_h:
+            return None
+        base_prio = int(
+            _check_driver_result(
+                driver.cuStreamGetPriority(raw_comm),
+                "cuStreamGetPriority(comm)",
+            )
+        )
+        streams: list[torch.cuda.Stream] = []
+        for slot in range(count):
+            if slot == 0 and base_prio == priority:
+                streams.append(ctx.comm_stream)
+                continue
+            key = (ctx.device_index, slot, priority)
+            cached = _COMM_AUX_STREAMS.get(key)
+            if cached is not None:
+                streams.append(cached[0])
+                continue
+            raw_s = _check_driver_result(
+                driver.cuGreenCtxStreamCreate(
+                    gctx_h,
+                    driver.CUstream_flags.CU_STREAM_NON_BLOCKING,
+                    int(priority),
+                ),
+                f"cuGreenCtxStreamCreate(comm_slot_{slot})",
+            )
+            ext = cast(
+                torch.cuda.Stream,
+                torch.cuda.ExternalStream(
+                    int(raw_s),
+                    device=torch.device("cuda", ctx.device_index),
+                ),
+            )
+            _COMM_AUX_STREAMS[key] = (ext, raw_s)
+            streams.append(ext)
+        logger.info_once(
+            "CUDA Green Context comm streams active on cuda:%d "
+            "(count=%d, comm=%d SMs, priority=%d).",
+            ctx.device_index,
+            count,
+            ctx.comm_sms,
+            priority,
+        )
+        return tuple(streams)
+    except Exception as exc:  # noqa: BLE001 - optional driver path
+        logger.warning_once(
+            "Failed to create comm Green Context streams on cuda:%d (%s); "
+            "falling back to base comm Green Context stream.",
+            ctx.device_index,
+            exc,
+        )
+        return None
+
+
 def reset_comm_compute_green_ctx_cache() -> None:
     """Clear cached Green Contexts (for unit tests)."""
     _COMM_COMPUTE_GREEN_CTXS.clear()
     _COMPUTE_AUX_STREAMS.clear()
+    _COMM_AUX_STREAMS.clear()
