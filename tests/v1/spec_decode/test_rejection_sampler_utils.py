@@ -1110,6 +1110,262 @@ def test_synthetic_rejection_rejects_masked_drafts(temperature: float):
         assert not masked[emitted].any()
 
 
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("target_token", [17, 1500, 9000])
+@pytest.mark.parametrize("rejected_step", [0, 1])
+def test_synthetic_rejection_single_token_support_never_emits_token_zero(
+    has_draft_logits: bool,
+    skip_masked_vocab_blocks: bool,
+    use_fp64: bool,
+    target_token: int,
+    rejected_step: int,
+):
+    """Synthetic rejection at temperature > 0 must sample from target_logits
+    directly instead of subtracting the rejected draft token.
+
+    When top-p/min-p/top-k/grammar masking leaves a single finite token t*
+    matching draft_sampled, masking out rejected_draft_token leaves every
+    residual logit at -inf, causing argmax over block maxima to emit token 0
+    (often BOS).
+    """
+    torch.manual_seed(0)
+    device = DEVICE
+    vocab_size = 10000  # Spans >1 resample block (1024) and >1 vocab block (8192).
+    num_speculative_steps = 3
+    num_trials = 32
+    temperature = 0.7
+
+    target_logits_1d = torch.full((vocab_size,), float("-inf"), device=device)
+    target_logits_1d[target_token] = 0.0
+    draft_logits_1d = torch.full((vocab_size,), float("-inf"), device=device)
+    draft_logits_1d[target_token] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        num_speculative_steps,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    inputs["draft_sampled"].view(num_trials, num_speculative_steps + 1)[:, 1:] = (
+        target_token
+    )
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+
+    rates = [
+        1.0 if i < rejected_step else 0.0 for i in range(num_speculative_steps)
+    ]
+    synthetic_rates = torch.tensor(rates, dtype=torch.float32, device=device)
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        synthetic_conditional_rates=synthetic_rates,
+        use_fp64=use_fp64,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+
+    assert (num_sampled == rejected_step + 1).all()
+    emitted = sampled[:, : rejected_step + 1]
+    assert (emitted == target_token).all(), (
+        f"Expected only token {target_token}, got unique tokens "
+        f"{emitted.unique().tolist()}"
+    )
+
+
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+def test_synthetic_rejection_stochastic_samples_from_target_distribution(
+    has_draft_logits: bool,
+):
+    """Stochastic synthetic rejection must draw the recovered token from the
+    full target distribution rather than zeroing out the rejected draft token."""
+    torch.manual_seed(42)
+    device = DEVICE
+    num_speculative_steps = 2
+    num_trials = 50_000
+    temperature = 0.7
+
+    target_logits_1d = (
+        torch.randn(NARROW_VOCAB_SIZE, device=device, dtype=torch.float32)
+        / temperature
+    )
+    draft_token = int(target_logits_1d.argmax().item())
+    draft_logits_1d = torch.full((NARROW_VOCAB_SIZE,), -10.0, device=device)
+    draft_logits_1d[draft_token] = 10.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        num_speculative_steps,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    inputs["draft_sampled"].view(num_trials, num_speculative_steps + 1)[:, 1:] = (
+        draft_token
+    )
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+
+    synthetic_rates = torch.zeros(
+        num_speculative_steps, dtype=torch.float32, device=device
+    )
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        synthetic_conditional_rates=synthetic_rates,
+    )
+
+    assert (num_sampled == 1).all()
+    recovered = sampled[:, 0]
+    assert (recovered == draft_token).any(), (
+        "Synthetic recovery suppressed the rejected draft token."
+    )
+    target_probs = torch.softmax(target_logits_1d, dim=0)
+    _assert_distribution_match(
+        recovered,
+        target_probs,
+        str(device),
+        label=f"synthetic has_draft_logits={has_draft_logits}",
+    )
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("rejected_step", [0, 1])
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+def test_empty_residual_fallback_returns_target_argmax(
+    use_block_verification: bool,
+    rejected_step: int,
+    use_fp64: bool,
+    skip_masked_vocab_blocks: bool,
+):
+    """When every residual logit becomes -inf (e.g. ratio >= 1.0 everywhere
+    under FP32 LSE rounding or block-verification scaling), resampling must
+    fall back to the rejected row's target argmax rather than emitting token 0."""
+    torch.manual_seed(0)
+    device = DEVICE
+    vocab_size = 10000  # Spans >1 resample block (1024) and >1 vocab block (8192).
+    num_speculative_steps = 2
+    num_trials = 32
+    temperature = 0.7
+    step0_token = 17
+    target_token = 9000
+    rejected_draft = 9001
+
+    target_rows = torch.full(
+        (num_speculative_steps + 1, vocab_size), float("-inf"), device=device
+    )
+    draft_rows = torch.full(
+        (num_speculative_steps, vocab_size), float("-inf"), device=device
+    )
+    draft_ids = torch.full(
+        (num_speculative_steps,), rejected_draft, dtype=torch.int64, device=device
+    )
+
+    if rejected_step == 1:
+        # Step 0 has exact agreement p(17) = q(17) = 1.0, so it is accepted.
+        target_rows[0, step0_token] = 0.0
+        draft_rows[0, step0_token] = 0.0
+        draft_ids[0] = step0_token
+
+    # At rejected_step (and any trailing step so block verification sees valid
+    # distributions rather than all--inf rows), target puts all mass on
+    # target_token; draft puts effectively all mass on target_token plus a tiny
+    # mass exp(-30) on rejected_draft so draft_lse rounds to 0.0 in FP32 while
+    # draft_log_prob of rejected_draft stays finite (-30.0). Proposing
+    # rejected_draft guarantees rejection while
+    # ratio = exp(draft_log_prob - target_log_prob) >= 1.0 for every token,
+    # making all residual_logits -inf.
+    for step in range(rejected_step, num_speculative_steps):
+        target_rows[step, target_token] = 0.0
+        draft_rows[step, target_token] = 0.0
+        draft_rows[step, rejected_draft] = -30.0 * temperature
+    target_rows[-1, target_token] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_rows[0],
+        draft_rows[0],
+        num_speculative_steps,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    inputs["target_logits"] = target_rows.repeat(num_trials, 1).contiguous()
+    inputs["draft_logits"] = (
+        draft_rows.unsqueeze(0).expand(num_trials, -1, -1).contiguous()
+    )
+    inputs["draft_sampled"].view(num_trials, num_speculative_steps + 1)[:, 1:] = (
+        draft_ids
+    )
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        use_block_verification=use_block_verification,
+        use_fp64=use_fp64,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+
+    assert (num_sampled == rejected_step + 1).all()
+    if rejected_step == 1:
+        assert (sampled[:, 0] == step0_token).all()
+    assert (sampled[:, rejected_step] == target_token).all(), (
+        f"Expected fallback token {target_token}, got "
+        f"{sampled[:, rejected_step].unique().tolist()}"
+    )
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_empty_residual_multitoken_fallback_returns_target_argmax(
+    use_block_verification: bool,
+):
+    """Even with multi-token target support, an all--inf residual falls back
+    to the highest-logit target token instead of emitting token 0."""
+    torch.manual_seed(0)
+    device = DEVICE
+    vocab_size = 10000
+    num_speculative_steps = 1
+    num_trials = 32
+    temperature = 0.7
+    best_token = 9000
+    second_token = 9002
+    rejected_draft = 9001
+
+    target_logits_1d = torch.full((vocab_size,), float("-inf"), device=device)
+    target_logits_1d[best_token] = 5.0
+    target_logits_1d[second_token] = 3.0
+
+    draft_logits_1d = torch.full((vocab_size,), float("-inf"), device=device)
+    draft_logits_1d[best_token] = 5.0 * temperature
+    draft_logits_1d[second_token] = 3.0 * temperature
+    draft_logits_1d[rejected_draft] = -30.0 * temperature
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        num_speculative_steps,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    inputs["draft_sampled"].view(num_trials, num_speculative_steps + 1)[:, 1] = (
+        rejected_draft
+    )
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        use_block_verification=use_block_verification,
+    )
+
+    assert (num_sampled == 1).all()
+    assert (sampled[:, 0] == best_token).all(), (
+        f"Expected fallback target argmax {best_token}, got "
+        f"{sampled[:, 0].unique().tolist()}"
+    )
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_all_nan_target_logits_in_range(temperature: float):
     """Regression test for NaN breaking tl.argmax index bounds.
