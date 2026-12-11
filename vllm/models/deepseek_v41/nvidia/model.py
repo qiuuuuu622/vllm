@@ -2752,6 +2752,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # (KV cache unbound) look up dead rows instead.
         engram_hashes: torch.Tensor | None = None
         engram_mask: torch.Tensor | None = None
+        deferred_engram_prep: dict[int, list[typing.Any]] | None = None
+        gathered_engram_hashes: torch.Tensor | None = None
         if (
             self.engram_hash is not None
             and input_ids is not None
@@ -2796,12 +2798,47 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     gathered_hashes = gather_engram_hashes(
                         engram_hashes, dp_shared_memory=self.engram_dp_shared_memory
                     )
-                    for layer in islice(self.layers, self.start_layer, self.end_layer):
+                    can_defer_late_engram = (
+                        self.engram_dp_shared_memory
+                        and decode_step is None
+                        and not dbo_enabled()
+                        and not (
+                            torch.cuda.is_available()
+                            and torch.cuda.is_current_stream_capturing()
+                        )
+                        and not in_piecewise_cudagraph()
+                        and positions.shape[0] >= 1024
+                    )
+                    engram_layer_end = (
+                        self.encoder_only_boundary_layer
+                        if self.encoder_only_prefill
+                        and self.encoder_only_boundary_layer is not None
+                        else (
+                            self.decoder_replay_start
+                            if self.decoder_replay_start is not None
+                            else self.end_layer
+                        )
+                    )
+                    for lid in range(self.start_layer, self.end_layer):
+                        layer = self.layers[lid]
                         engram = getattr(layer, "engram", None)
                         if engram is not None:
-                            engram.prepare_embeddings(
-                                gathered_hashes[:, engram.layer_hash_index]
-                            )
+                            if (
+                                can_defer_late_engram
+                                and engram._prefetch_stream is not None
+                                and lid > self.start_layer + 1
+                                and lid < engram_layer_end
+                            ):
+                                if deferred_engram_prep is None:
+                                    deferred_engram_prep = {}
+                                    gathered_engram_hashes = gathered_hashes
+                                deferred_engram_prep.setdefault(lid - 1, []).append(
+                                    engram
+                                )
+                            else:
+                                engram.prepare_embeddings(
+                                    gathered_hashes[:, engram.layer_hash_index]
+                                )
 
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel:
@@ -2860,6 +2897,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             aux_hidden_by_layer,
             engram_hashes,
             engram_mask,
+            deferred_engram_prep=deferred_engram_prep,
+            gathered_engram_hashes=gathered_engram_hashes,
         )
         if self.encoder_only_prefill:
             layer = self.layers[layer_end]
@@ -3008,6 +3047,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         aux_hidden_by_layer: dict[int, torch.Tensor],
         engram_hashes: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
+        deferred_engram_prep: dict[int, list[typing.Any]] | None = None,
+        gathered_engram_hashes: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | MoEOutput, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     ]:
@@ -3016,6 +3057,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         full_num_tokens = positions.shape[0]
         mega_gate_metadata = self._mega_gate_metadata(input_ids)
         for idx in layer_ids:
+            if deferred_engram_prep is not None:
+                prep_list = deferred_engram_prep.get(idx)
+                if prep_list:
+                    assert gathered_engram_hashes is not None
+                    for engram in prep_list:
+                        engram.prepare_embeddings(
+                            gathered_engram_hashes[:, engram.layer_hash_index]
+                        )
             hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
                 self.layers[idx](
                     hidden_states,

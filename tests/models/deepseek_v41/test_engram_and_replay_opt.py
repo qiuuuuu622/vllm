@@ -11,8 +11,12 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.models.deepseek_v41.common.engram as engram_mod
 import vllm.models.deepseek_v41.nvidia.model as dsv41_model
-from vllm.models.deepseek_v41.common.engram import _engram_lookup_launch_config
+from vllm.models.deepseek_v41.common.engram import (
+    _engram_lookup_launch_config,
+    _engram_lookup_thresholds,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import ReplayBatch
 from vllm.models.deepseek_v41.nvidia.model import DeepseekV4Model, _per_dtype
 from vllm.models.deepseek_v41.nvidia.model_state import replay_shard_row_sizes
@@ -266,3 +270,83 @@ def test_replay_from_shards_all_gatherv_matches_all_reduce_bit_exact(
         assert torch.equal(res_m, full_res_m.index_select(0, rows))
         assert torch.equal(pre, full_pre.index_select(0, rows))
         assert torch.equal(pos, full_pos.index_select(0, rows))
+
+
+def test_engram_sm120_thresholds_and_default_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engram_mod.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(engram_mod.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(
+        engram_mod.current_platform,
+        "is_device_capability_family",
+        lambda fam, *_args: fam == 120,
+    )
+    assert _engram_lookup_thresholds(torch.device("cpu")) == (32768, None)
+
+    monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", raising=False)
+    assert _engram_lookup_launch_config(
+        rows=264960, num_sms=188, cpu_offload=True, background=True
+    ) == (8, 16, 4)
+
+    # Explicit environment override still takes precedence.
+    monkeypatch.setenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
+    monkeypatch.setattr(engram_mod.envs, "VLLM_ENGRAM_PREFETCH_MAX_CTAS", 16)
+    assert _engram_lookup_launch_config(
+        rows=264960, num_sms=188, cpu_offload=True, background=True
+    ) == (16, 16, 4)
+
+
+def test_run_layers_fires_deferred_engram_prep_before_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class _FakeEngram:
+        def __init__(self, idx: int) -> None:
+            self.layer_hash_index = idx
+
+        def prepare_embeddings(self, hashes: torch.Tensor) -> None:
+            events.append(f"prep_{self.layer_hash_index}_{hashes.shape[0]}")
+
+    def _make_layer(lid: int):
+        def _call(
+            hidden,
+            positions,
+            input_ids,
+            pre_mix,
+            post_mix,
+            res_mix,
+            residual,
+            *_args,
+            **_kwargs,
+        ):
+            events.append(f"layer_{lid}")
+            return hidden, residual, post_mix, res_mix, pre_mix, None
+
+        return _call
+
+    model = DeepseekV4Model.__new__(DeepseekV4Model)
+    model.layers = [_make_layer(i) for i in range(4)]  # type: ignore[assignment]
+    model.aux_hidden_state_layers = ()
+    model.use_sequence_parallel = False
+    model.token_parallel_step = False
+    model.token_parallel_end = 0
+    monkeypatch.setattr(model, "_mega_gate_metadata", lambda _ids: None)
+
+    t = torch.zeros((2, 4))
+    gathered = torch.zeros((2, 2, 3), dtype=torch.int64)
+    model._run_layers(
+        range(0, 4),
+        t,
+        torch.arange(2),
+        None,
+        t,
+        t,
+        t,
+        t,
+        {},
+        deferred_engram_prep={2: [_FakeEngram(1)]},
+        gathered_engram_hashes=gathered,
+    )
+    assert events == ["layer_0", "layer_1", "prep_1_2", "layer_2", "layer_3"]
