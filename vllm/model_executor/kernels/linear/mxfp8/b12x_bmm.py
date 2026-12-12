@@ -400,7 +400,7 @@ def _try_b12x_prefill_wo_a_opt(
     """
     if not _d19_prefill_woa_opt_enabled():
         return None
-    if tokens < _CUBLAS_BMM_MIN_M:
+    if tokens < 2048:
         return None
     g_count = packed.num_groups
     k_dim = packed.in_features

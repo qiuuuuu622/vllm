@@ -196,7 +196,7 @@ def _make_padded_k_weight(packed_weight: Any) -> Any | None:
     return None
 
 
-_CUBLAS_MXFP8_MIN_M = 4096
+_CUBLAS_MXFP8_MIN_M = 1024
 _CUBLAS_MXFP8_MIN_N = 128
 _CUBLAS_MXFP8_MAX_N = 16384
 _CUBLAS_MXFP8_WIDE_N_MAX = 32768
