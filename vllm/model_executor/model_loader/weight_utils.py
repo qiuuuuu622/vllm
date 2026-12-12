@@ -1011,6 +1011,44 @@ def drop_checkpoint_cache_if_needed(
     return True
 
 
+def _read_mem_available_gib() -> float:
+    """Return Linux `/proc/meminfo` `MemAvailable` in GiB, or 0.0 on error."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as mf:
+            for line in mf:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        return 0.0
+    return 0.0
+
+
+def _should_skip_checkpoint_eviction_on_node(model_name_or_path: str) -> bool:
+    """Return True when this node should retain checkpoint files in page cache."""
+    keep_pc = envs.VLLM_KEEP_CHECKPOINT_PAGE_CACHE
+    if keep_pc in ("1", "true", "yes", "on", "force"):
+        logger.info_once(
+            "Skipping checkpoint page-cache eviction for %s "
+            "(VLLM_KEEP_CHECKPOINT_PAGE_CACHE=%s)",
+            model_name_or_path,
+            keep_pc,
+        )
+        return True
+    if keep_pc == "auto":
+        min_gib = envs.VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB
+        avail_gib = _read_mem_available_gib()
+        if avail_gib >= min_gib:
+            logger.info_once(
+                "Skipping checkpoint page-cache eviction for %s "
+                "(auto: MemAvailable=%.1f GiB >= %.0f GiB)",
+                model_name_or_path,
+                avail_gib,
+                min_gib,
+            )
+            return True
+    return False
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
@@ -1032,7 +1070,18 @@ def drop_checkpoint_cache(
     still loading or prefetching."""
     if sys.platform != "linux":
         return
+    keep_pc = envs.VLLM_KEEP_CHECKPOINT_PAGE_CACHE
+    if keep_pc in ("1", "true", "yes", "on", "force"):
+        logger.info_once(
+            "Skipping checkpoint page-cache eviction for %s "
+            "(VLLM_KEEP_CHECKPOINT_PAGE_CACHE=%s)",
+            model_name_or_path,
+            keep_pc,
+        )
+        return
     if not torch.distributed.is_initialized():
+        if _should_skip_checkpoint_eviction_on_node(model_name_or_path):
+            return
         _evict_checkpoint(
             model_name_or_path, revision, cache_dir, keep_weights, only_weights
         )
@@ -1040,7 +1089,9 @@ def drop_checkpoint_cache(
     world = get_world_group()
     world.barrier()
     try:
-        if _node_rank()[0] == 0:
+        if _node_rank()[0] == 0 and not _should_skip_checkpoint_eviction_on_node(
+            model_name_or_path
+        ):
             _evict_checkpoint(
                 model_name_or_path, revision, cache_dir, keep_weights, only_weights
             )
