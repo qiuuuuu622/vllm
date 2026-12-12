@@ -45,9 +45,13 @@ from .b12x import (
     _SCALING_TYPE,
     _SWIZZLE_TYPE,
     B12xMxfp8LinearKernel,
+    _attach_opt16_grouped_meta,
+    _attach_opt16_padded_2d,
+    _fill_swizzled_scale_pad_rows,
     _get_b12x_row_quantizers,
     _opt14c_m_align_enabled,
-)
+    _opt16_m16_zeropad_enabled,
+)  # OPT16_M16_ZEROPAD
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _GROUPED_DENSE_ALIGN = 128
@@ -386,12 +390,22 @@ def _try_cublas_grouped_dense_gemm(
     device = x_val.device
     if x_smma.device != device or w_val.device != device or w_smma.device != device:
         return None
+    m_pad = (tokens + 15) & ~15
+    use_m16_pad = (
+        (tokens % 16) != 0
+        and _opt16_m16_zeropad_enabled()
+        and x_val.ndim == 3
+        and x_val.shape == (m_pad, k_dim, g_count)
+        and x_val.stride() == (k_dim, 1, m_pad * k_dim)
+        and getattr(x_val, "_opt16_m16_logical_m", None) == tokens
+    )
+    m_exec = m_pad if use_m16_pad else tokens
     if (
         x_val.dtype != MXFP8_VALUE_DTYPE
         or w_val.dtype != MXFP8_VALUE_DTYPE
         or x_val.ndim != 3
-        or x_val.shape != (tokens, k_dim, g_count)
-        or x_val.stride() != (k_dim, 1, tokens * k_dim)
+        or x_val.shape != (m_exec, k_dim, g_count)
+        or x_val.stride() != (k_dim, 1, m_exec * k_dim)
         or (x_val.data_ptr() % 16) != 0
         or w_val.ndim != 3
         or w_val.shape != (n_dim, k_dim, g_count)
@@ -417,6 +431,8 @@ def _try_cublas_grouped_dense_gemm(
     b_sf_all = w_smma.permute(5, 2, 4, 0, 1, 3)
     if not a_sf_all.is_contiguous() or not b_sf_all.is_contiguous():
         return None
+    if use_m16_pad and not getattr(x_val, "_opt16_m16_scales_clean", False):
+        _fill_swizzled_scale_pad_rows(a_sf_all.view(torch.uint8), tokens, m_pad)
 
     # 4. Stream capture & caller stream identity guard.
     if torch.cuda.is_current_stream_capturing():
@@ -442,9 +458,9 @@ def _try_cublas_grouped_dense_gemm(
 
     total_k = g_count * n_dim
     if return_mxfp8_mma:
-        out_buf = torch.empty((tokens, total_k), dtype=out_dtype, device=device)
+        out_buf = torch.empty((m_exec, total_k), dtype=out_dtype, device=device)
     else:
-        out_buf = torch.empty((tokens, g_count, n_dim), dtype=out_dtype, device=device)
+        out_buf = torch.empty((m_exec, g_count, n_dim), dtype=out_dtype, device=device)
     if (out_buf.data_ptr() % 16) != 0:
         return None
 
@@ -469,7 +485,7 @@ def _try_cublas_grouped_dense_gemm(
 
     scaling_type = [_SCALING_TYPE.BlockWise1x32.value]
     swizzle_type = [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value]
-    if (tokens % 16) == 0:
+    if (m_exec % 16) == 0:
         try:
             for g in range(g_count):
                 out_slice = (
@@ -621,28 +637,40 @@ def _try_cublas_grouped_dense_gemm(
             cur_stream.wait_stream(aux_stream)
         out_buf[head:].copy_(tail_out[:tail])
 
+    out_valid = out_buf[:tokens] if m_exec != tokens else out_buf
     if not return_mxfp8_mma:
-        return out_buf
+        return out_valid
 
-    rows = empty_rows_fn(tokens, total_k, device=device)
-    quant_rows_fn(
-        out_buf, rows.values, rows.scale_rows, rows.scale_mma, expected_m=tokens
+    m_pad_out = (
+        m_pad
+        if (tokens % 16) != 0 and _opt16_m16_zeropad_enabled()
+        else tokens
     )
-    codes = rows.values
-    if codes.ndim == 3 and codes.shape[2] == 1:
-        codes = codes.squeeze(-1)
+    rows = empty_rows_fn(m_pad_out, total_k, device=device)
+    quant_rows_fn(
+        out_valid, rows.values, rows.scale_rows, rows.scale_mma, expected_m=tokens
+    )
+    codes_full = rows.values
+    if codes_full.ndim == 3 and codes_full.shape[2] == 1:
+        codes_full = codes_full.squeeze(-1)
     scale_5d = rows.scale_mma.permute(5, 2, 4, 0, 1, 3).squeeze(0).view(_E8M0_DTYPE)
     if (
-        codes.ndim != 2
-        or codes.shape != (tokens, total_k)
-        or not codes.is_contiguous()
+        codes_full.ndim != 2
+        or codes_full.shape != (m_pad_out, total_k)
+        or not codes_full.is_contiguous()
         or scale_5d.ndim != 5
         or scale_5d.shape != (m_tiles, total_k // 128, 32, 4, 4)
         or not scale_5d.is_contiguous()
     ):
         return quantize_grouped_mxfp8_to_mma(
-            out_buf.view(tokens, g_count, n_dim).transpose(1, 2)
+            out_valid.view(tokens, g_count, n_dim).transpose(1, 2)
         )
+    if m_pad_out > tokens:
+        codes_full[tokens:].zero_()
+        codes = codes_full[:tokens]
+        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
     return QuantizedActivation(
         data=codes,
         scale=scale_5d,
@@ -697,9 +725,10 @@ def _run_grouped_dense_gemm(
         return cublas_out
     gemm = get_b12x_gemm()
     assert gemm is not None
+    m_in = int(x_q.values.shape[0])
     plan = _get_grouped_dense_plan(
         x_q.values.device,
-        tokens=tokens,
+        tokens=m_in,
         out_features=packed.out_features,
         in_features=packed.in_features,
         num_groups=packed.num_groups,
@@ -712,6 +741,8 @@ def _run_grouped_dense_gemm(
         out_dtype=out_dtype,
         stream=stream,
     )
+    if m_in != tokens:
+        out_mng = out_mng[:tokens]
     if return_mxfp8_mma and out_mng.stride(1) == 1:
         return quantize_grouped_mxfp8_to_mma(out_mng)
     # `[T, N_group, G]` -> `[T, G, N_group]`.
@@ -733,7 +764,21 @@ def apply_grouped_mxfp8_bmm(
         return x.new_empty((0, packed.num_groups, packed.out_features))
     wo = get_b12x_wo_mxfp8()
     assert wo is not None
-    x_q = wo.quantize_wo_a_input_mxfp8(x.contiguous())
+    x_c = x.contiguous()
+    x_q = None
+    if (
+        tokens >= _CUBLAS_BMM_MIN_M
+        and (tokens % 16) != 0
+        and x_c.is_cuda
+        and x_c.dtype == torch.bfloat16
+        and packed.num_groups >= 2
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+        and _opt16_m16_zeropad_enabled()
+    ):
+        x_q = _quantize_wo_a_input_mxfp8_padded(wo, x_c, (tokens + 15) & ~15)
+    if x_q is None:
+        x_q = wo.quantize_wo_a_input_mxfp8(x_c)
     out = _run_grouped_dense_gemm(
         x_q, packed, tokens=tokens, out_dtype=x.dtype, stream=stream
     )
@@ -757,6 +802,138 @@ def _supports_initialize_scales(fn: Any) -> bool:
     with contextlib.suppress(TypeError):
         _INIT_SCALES_KWARG_SUPPORT[fn] = supported
     return supported
+
+
+def _quantize_wo_a_input_mxfp8_padded(
+    wo: Any,
+    source_tgd: torch.Tensor,
+    m_pad: int,
+) -> Any | None:
+    empty_bases_fn = getattr(wo, "empty_mxfp8_rows_bases", None)
+    from_bases_fn = getattr(wo, "mxfp8_rows_from_bases", None)
+    chunks_fn = getattr(wo, "_wo_quant_chunks_per_program", None)
+    kernel_fn = getattr(wo, "_quantize_grouped_tgd_to_tdg_kernel", None)
+    if (
+        empty_bases_fn is None
+        or from_bases_fn is None
+        or chunks_fn is None
+        or kernel_fn is None
+    ):
+        return None
+    tokens, groups, group_width = map(int, source_tgd.shape)
+    if groups < 2 or m_pad <= tokens:
+        return None
+    values_base, scale_rows_base, scale_physical_base = empty_bases_fn(
+        m_pad,
+        group_width,
+        num_groups=groups,
+        device=source_tgd.device,
+        initialize_scales=False,
+    )
+    values_base[:, tokens:, :].zero_()
+    _fill_swizzled_scale_pad_rows(scale_physical_base, tokens, m_pad)
+    x_q = from_bases_fn(
+        values_base,
+        scale_rows_base,
+        scale_physical_base,
+        m_pad,
+        group_width,
+        num_groups=groups,
+    )
+    chunks_per_program = chunks_fn(group_width)
+    kernel_fn[
+        (
+            tokens,
+            groups,
+            group_width // MXFP8_BLOCK_SIZE // chunks_per_program,
+        )
+    ](
+        source_tgd,
+        x_q.values,
+        x_q.scale_rows.view(torch.uint8),
+        x_q.scale_mma.view(torch.uint8),
+        tokens,
+        groups,
+        group_width,
+        source_tgd.stride(0),
+        source_tgd.stride(1),
+        source_tgd.stride(2),
+        x_q.values.stride(0),
+        x_q.values.stride(1),
+        x_q.values.stride(2),
+        x_q.scale_mma.stride(0),
+        x_q.scale_mma.stride(1),
+        x_q.scale_mma.stride(2),
+        x_q.scale_mma.stride(3),
+        x_q.scale_mma.stride(4),
+        x_q.scale_mma.stride(5),
+        CHUNKS_PER_PROGRAM=chunks_per_program,
+        num_warps=4,
+    )
+    _attach_opt16_grouped_meta(x_q.values, tokens, scales_clean=True)
+    return x_q
+
+
+def _quantize_inv_rope_mxfp8_padded(
+    wo: Any,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    groups: int,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+    m_pad: int,
+) -> Any | None:
+    empty_bases_fn = getattr(wo, "empty_mxfp8_rows_bases", None)
+    from_bases_fn = getattr(wo, "mxfp8_rows_from_bases", None)
+    run_kernel_fn = getattr(wo, "_run_wo_a_quant_kernel", None)
+    if empty_bases_fn is None or from_bases_fn is None or run_kernel_fn is None:
+        return None
+    tokens = int(o.shape[0])
+    if groups < 2 or m_pad <= tokens:
+        return None
+    head_dim = nope_dim + rope_dim
+    group_width = heads_per_group * head_dim
+    if positions.stride(0) != 1:
+        positions = positions.contiguous()
+    if cos_sin_cache.stride(1) != 1:
+        cos_sin_cache = cos_sin_cache.contiguous()
+    values_base, scale_rows_base, scale_physical_base = empty_bases_fn(
+        m_pad,
+        group_width,
+        num_groups=groups,
+        device=o.device,
+        initialize_scales=False,
+    )
+    values_base[:, tokens:, :].zero_()
+    _fill_swizzled_scale_pad_rows(scale_physical_base, tokens, m_pad)
+    x_q = from_bases_fn(
+        values_base,
+        scale_rows_base,
+        scale_physical_base,
+        m_pad,
+        group_width,
+        num_groups=groups,
+    )
+    run_kernel_fn(
+        o,
+        positions,
+        cos_sin_cache,
+        x_q.values,
+        x_q.scale_rows,
+        x_q.scale_mma,
+        tokens,
+        groups,
+        heads_per_group,
+        group_width,
+        head_dim,
+        nope_dim,
+        rope_dim,
+    )
+    _attach_opt16_grouped_meta(x_q.values, tokens, scales_clean=True)
+    return x_q
 
 
 def _quantize_inv_rope_mxfp8(
@@ -888,16 +1065,39 @@ def apply_b12x_mxfp8_inv_rope(
                     o.new_empty((0, packed.out_features, packed.num_groups))
                 )
             return o.new_empty((0, packed.num_groups, packed.out_features))
-        x_q = _quantize_inv_rope_mxfp8(
-            quant_fn,
-            o,
-            positions,
-            cos_sin_cache,
-            groups=packed.num_groups,
-            heads_per_group=heads_per_group,
-            nope_dim=nope_dim,
-            rope_dim=rope_dim,
-        )
+        x_q = None
+        if (
+            tokens >= _CUBLAS_BMM_MIN_M
+            and (tokens % 16) != 0
+            and o.is_cuda
+            and o.dtype == torch.bfloat16
+            and packed.num_groups >= 2
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and _opt16_m16_zeropad_enabled()
+        ):
+            x_q = _quantize_inv_rope_mxfp8_padded(
+                wo,
+                o,
+                positions,
+                cos_sin_cache,
+                groups=packed.num_groups,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+                m_pad=(tokens + 15) & ~15,
+            )
+        if x_q is None:
+            x_q = _quantize_inv_rope_mxfp8(
+                quant_fn,
+                o,
+                positions,
+                cos_sin_cache,
+                groups=packed.num_groups,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
         return _run_grouped_dense_gemm(
             x_q,
             packed,

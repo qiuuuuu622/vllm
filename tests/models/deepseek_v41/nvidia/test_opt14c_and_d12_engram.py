@@ -640,3 +640,193 @@ def test_d12_green_ctx_cached_aux_stream_and_engram_cg_hooks(
     assert observed_precomputed == [None, sentinel_pre, None]
     assert rdma_mod.pop_pending_engram_moe_sms_reserve() == 0
     assert rdma_mod.pop_pending_post_moe1_overlap() is None
+
+
+@pytest.mark.cpu_test
+def test_opt16_m16_zeropad_envs_and_single_launch_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "VLLM_OPT16_M16_ZEROPAD" in envs.environment_variables
+    assert "VLLM_OPT16_M16_ZEROPAD" in COMPILE_FACTORS
+    monkeypatch.delenv("VLLM_OPT16_M16_ZEROPAD", raising=False)
+    assert envs.VLLM_OPT16_M16_ZEROPAD is True
+    monkeypatch.setenv("VLLM_OPT16_M16_ZEROPAD", "0")
+    assert envs.VLLM_OPT16_M16_ZEROPAD is False
+    monkeypatch.setenv("VLLM_OPT16_M16_ZEROPAD", "1")
+    assert envs.VLLM_OPT16_M16_ZEROPAD is True
+
+    _make_fake_scaled_mm_env(monkeypatch)
+    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "1")
+    monkeypatch.setenv("VLLM_OPT16_M16_ZEROPAD", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(b12x_mod, "_CUBLAS_MXFP8_WARMED_DEVICES", {0})
+
+    k, n = 128, 128
+    m_unaligned = 4101
+    m_pad = (m_unaligned + 15) & ~15
+    assert m_pad == 4112
+
+    layer = torch.nn.Module()
+    pw = SimpleNamespace(out_features=n, in_features=k, padded_in_features=k)
+    w_val = _FakeCudaTensor(torch.ones((n, k), dtype=torch.uint8))
+    w_sf = _FakeCudaTensor(torch.ones((n * k // 32,), dtype=torch.uint8))
+    setattr(layer, "b12x_mxfp8_packed_weight", pw)
+    setattr(layer, "_cublas_mxfp8_weight_cache", (id(pw), w_val, w_sf))
+
+    # 1. Producer-tagged zero-padded QuantizedActivation runs in 1 _F_SCALED_MM call.
+    mm_rows: list[int] = []
+
+    def _fake_single_mm(
+        a: torch.Tensor, b_t: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        del kwargs
+        mm_rows.append(int(a.shape[0]))
+        return torch.full(
+            (int(a.shape[0]), int(b_t.shape[1])), 3.5, dtype=torch.bfloat16
+        )
+
+    monkeypatch.setattr(b12x_mod, "_F_SCALED_MM", _fake_single_mm)
+    m_tiles = (m_pad + 127) // 128
+    qa_buf = _FakeCudaTensor(
+        torch.zeros((m_pad, k), dtype=torch.uint8).view(b12x_mod.MXFP8_VALUE_DTYPE)
+    )
+    qa_view = qa_buf[:m_unaligned]
+    b12x_mod._attach_opt16_padded_2d(qa_view, qa_buf)
+    qa_scale = _FakeCudaTensor(
+        torch.ones((m_tiles, k // 128, 32, 4, 4), dtype=torch.uint8)
+    )
+    qa = QuantizedActivation(
+        data=qa_view,
+        scale=qa_scale,
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((m_unaligned, k)),
+        quant_key=kMxfp8Dynamic,
+    )
+    out_preq = b12x_mod._try_cublas_mxfp8_prequantized(layer, qa, None)
+    assert out_preq is not None
+    assert out_preq.shape == (m_unaligned, n)
+    assert mm_rows == [m_pad]
+    assert torch.all(out_preq == 3.5)
+
+    # 2. Tagged padded output in apply_cublas_mxfp8_packed_linear_out runs in 1 call.
+    def _empty_rows(rows: int, cols: int, device: torch.device) -> Any:
+        vals = torch.full((rows, cols), 9, dtype=torch.uint8, device=device)
+        scale_rows = torch.zeros((rows, cols // 32), dtype=torch.uint8, device=device)
+        mt = (rows + 127) // 128
+        base = torch.zeros(
+            (1, mt, cols // 128, 32, 4, 4), dtype=torch.uint8, device=device
+        )
+        return SimpleNamespace(
+            values=vals, scale_rows=scale_rows, scale_mma=base.permute(3, 4, 1, 5, 2, 0)
+        )
+
+    def _quant_rows(
+        inp: torch.Tensor,
+        vals: torch.Tensor,
+        scale_rows: torch.Tensor,
+        scale_mma: torch.Tensor,
+        *,
+        expected_m: int,
+    ) -> None:
+        del scale_rows, scale_mma, expected_m
+        vals[: int(inp.shape[0])].fill_(1)
+
+    v2_rows: list[int] = []
+
+    def _fake_v2_out(
+        a: torch.Tensor, b_t: torch.Tensor, *args: Any, out: torch.Tensor
+    ) -> None:
+        del b_t, args
+        v2_rows.append(int(a.shape[0]))
+        assert torch.all(a[37:] == 0)
+        out.fill_(2.25)
+
+    monkeypatch.setattr(
+        b12x_mod, "_get_b12x_row_quantizers", lambda: (_empty_rows, _quant_rows)
+    )
+    monkeypatch.setattr(b12x_mod, "_ATEN_SCALED_MM_V2_OUT", _fake_v2_out)
+    x37 = _FakeCudaTensor(torch.ones((37, k), dtype=torch.bfloat16))
+    out48 = _FakeCudaTensor(torch.empty((48, n), dtype=torch.bfloat16))
+    out37 = out48[:37]
+    b12x_mod._attach_opt16_padded_out(out37, out48)
+    assert b12x_mod.apply_cublas_mxfp8_packed_linear_out(layer, x37, out37) is True
+    assert v2_rows == [48]
+    assert torch.all(out37 == 2.25)
+
+    # 3. Pre-padded grouped BMM runs 1 aligned call per group (zero tail split).
+    monkeypatch.setattr(b12x_bmm_mod, "_CUBLAS_MXFP8_AVAILABLE", True)
+    monkeypatch.setattr(b12x_bmm_mod, "_E8M0_DTYPE", torch.uint8)
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "_SCALING_TYPE",
+        SimpleNamespace(BlockWise1x32=SimpleNamespace(value=1)),
+    )
+    monkeypatch.setattr(
+        b12x_bmm_mod,
+        "_SWIZZLE_TYPE",
+        SimpleNamespace(SWIZZLE_32_4_4=SimpleNamespace(value=2)),
+    )
+    monkeypatch.setattr(b12x_bmm_mod.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(b12x_bmm_mod, "dbo_enabled", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+    class _FakeStream:
+        cuda_stream = 88
+
+        def wait_stream(self, _other: object) -> None:
+            pass
+
+    fake_cur = _FakeStream()
+    fake_aux = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: fake_cur)
+    monkeypatch.setattr(
+        torch.cuda, "stream", lambda _s: contextlib.nullcontext()
+    )
+    monkeypatch.setitem(b12x_bmm_mod._CUBLAS_BMM_AUX_STREAMS, 0, cast(Any, fake_aux))
+
+    bmm_rows: list[int] = []
+
+    def _fake_bmm_v2(
+        a: torch.Tensor, b_t: torch.Tensor, *args: Any, out: torch.Tensor
+    ) -> None:
+        del b_t, args
+        bmm_rows.append(int(a.shape[0]))
+        out.fill_(1.75)
+
+    monkeypatch.setattr(b12x_bmm_mod, "_ATEN_SCALED_MM_V2_OUT", _fake_bmm_v2)
+
+    g_count = 2
+    x_raw = torch.zeros((g_count, m_pad, k), dtype=torch.uint8).view(
+        b12x_mod.MXFP8_VALUE_DTYPE
+    )
+    x_val = _FakeCudaTensor(x_raw.permute(1, 2, 0))
+    b12x_mod._attach_opt16_grouped_meta(x_val, m_unaligned, scales_clean=True)
+    w_raw = torch.ones((g_count, n, k), dtype=torch.uint8).view(
+        b12x_mod.MXFP8_VALUE_DTYPE
+    )
+    w_val_g = _FakeCudaTensor(w_raw.permute(1, 2, 0))
+    x_smma = _FakeCudaTensor(
+        torch.full((g_count, m_tiles, k // 128, 32, 4, 4), 127, dtype=torch.uint8)
+        .permute(3, 4, 1, 5, 2, 0)
+    )
+    w_smma = _FakeCudaTensor(
+        torch.ones((g_count, (n + 127) // 128, k // 128, 32, 4, 4), dtype=torch.uint8)
+        .permute(3, 4, 1, 5, 2, 0)
+    )
+    packed = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+        values=w_val_g,
+        scale_mma=w_smma,
+        num_groups=g_count,
+        out_features=n,
+        in_features=k,
+    )
+    bmm_out = b12x_bmm_mod._try_cublas_grouped_dense_gemm(
+        SimpleNamespace(values=x_val, scale_mma=x_smma),
+        packed,
+        tokens=m_unaligned,
+        out_dtype=torch.bfloat16,
+    )
+    assert isinstance(bmm_out, torch.Tensor)
+    assert bmm_out.shape == (m_unaligned, g_count, n)
+    assert bmm_rows == [m_pad, m_pad]
+    assert torch.all(bmm_out == 1.75)

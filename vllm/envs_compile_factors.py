@@ -72,6 +72,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "Graphs.",
     "VLLM_OPT14C_M_ALIGN": "Allows cuBLASLt MXFP8 GEMMs on unaligned "
     "M % 16 != 0 via zero-copy padding and 128-row tile splitting.",
+    "VLLM_OPT16_M16_ZEROPAD": "Eliminates cuBLASLt MXFP8 unaligned-M tail "
+    "splits via localized 16-row zero-padding at producers.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
     "monolithic C1 combine in the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED": "Accumulates "

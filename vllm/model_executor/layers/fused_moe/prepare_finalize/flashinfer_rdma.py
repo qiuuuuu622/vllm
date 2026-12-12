@@ -615,7 +615,31 @@ def _quantize_mxfp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     num_rows, hidden = x.shape
     assert hidden % (RDMA_MXFP8_GROUP_SIZE * 4) == 0
     packed_groups = hidden // (RDMA_MXFP8_GROUP_SIZE * 4)
-    out = torch.empty((num_rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+    # OPT16_M16_ZEROPAD: pad large-M unaligned MXFP8 codes for shared_gu single-launch cuBLASLt
+    # while keeping exact logical `[num_rows, hidden]` shape for RDMA dispatch.
+    out: torch.Tensor | None = None
+    if (
+        num_rows >= 4096
+        and (num_rows % 16) != 0
+        and x.is_cuda
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_opt16_padded_2d,
+            _opt16_m16_zeropad_enabled,
+        )
+
+        if _opt16_m16_zeropad_enabled():
+            m_pad = (num_rows + 15) & ~15
+            out_buf = torch.empty(
+                (m_pad, hidden), dtype=torch.float8_e4m3fn, device=x.device
+            )
+            out_buf[num_rows:].zero_()
+            out = out_buf[:num_rows]
+            _attach_opt16_padded_2d(out, out_buf)
+    if out is None:
+        out = torch.empty((num_rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((num_rows, packed_groups), dtype=torch.int32, device=x.device)
     _quantize_mxfp8_packed_into(x, out, scales)
     return out, scales
@@ -2360,11 +2384,34 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if any(wire_mxfp8):
             assert hidden_size % (RDMA_MXFP8_GROUP_SIZE * 4) == 0
             packed_groups = hidden_size // (RDMA_MXFP8_GROUP_SIZE * 4)
-            x_mxfp8 = torch.empty(
-                (num_local_tokens, hidden_size),
-                dtype=torch.float8_e4m3fn,
-                device=a1.device,
-            )
+            if (
+                num_local_tokens >= 4096
+                and (num_local_tokens % 16) != 0
+                and a1.is_cuda
+                and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    _attach_opt16_padded_2d,
+                    _opt16_m16_zeropad_enabled,
+                )
+
+                if _opt16_m16_zeropad_enabled():
+                    m_pad = (num_local_tokens + 15) & ~15
+                    x_mxfp8_buf = torch.empty(
+                        (m_pad, hidden_size),
+                        dtype=torch.float8_e4m3fn,
+                        device=a1.device,
+                    )
+                    x_mxfp8_buf[num_local_tokens:].zero_()
+                    x_mxfp8 = x_mxfp8_buf[:num_local_tokens]
+                    _attach_opt16_padded_2d(x_mxfp8, x_mxfp8_buf)
+            if x_mxfp8 is None:
+                x_mxfp8 = torch.empty(
+                    (num_local_tokens, hidden_size),
+                    dtype=torch.float8_e4m3fn,
+                    device=a1.device,
+                )
             x_mxfp8_scales = torch.empty(
                 (num_local_tokens, packed_groups),
                 dtype=torch.int32,
