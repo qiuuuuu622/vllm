@@ -396,18 +396,67 @@ def _convert_sublayer_to_humming(
     return converted_weight_schema, converted_input_schema
 
 
-def _pad_multiples(input_schema: Any) -> tuple[int, int]:
+def _can_use_d20_humming_w2_pad_k32(
+    sublayer_name: str | None,
+    shape_k: int | None,
+    input_schema: Any,
+    weight_schema: Any | None,
+) -> bool:
+    """Whether D20 exact K=288 (pad_k=32 via 4D TMA-B OOB zero-fill) applies."""
+    if (
+        not getattr(envs, "VLLM_D20_HUMMING_W2_K288", False)
+        or sublayer_name != "w2"
+        or shape_k is None
+        or shape_k <= 0
+        or shape_k % 32 != 0
+        or shape_k % 64 == 0
+        or not current_platform.is_device_capability_family(120)
+        or weight_schema is None
+    ):
+        return False
+    a_dtype = getattr(input_schema, "a_dtype", None)
+    b_dtype = getattr(weight_schema, "b_dtype", None)
+    bs_dtype = getattr(weight_schema, "bs_dtype", None)
+    if (
+        a_dtype is None
+        or b_dtype is None
+        or bs_dtype is None
+        or getattr(a_dtype, "num_bits", 0) != 8
+        or not getattr(a_dtype, "is_floating_point_type", False)
+        or getattr(b_dtype, "num_bits", 0) != 4
+        or not getattr(b_dtype, "is_floating_point_type", False)
+        or getattr(weight_schema, "weight_scale_group_size", 0) != 32
+        or getattr(input_schema, "input_scale_group_size", 0) not in (0, 32)
+        or getattr(weight_schema, "has_zero_point", False)
+    ):
+        return False
+    return True
+
+
+def _pad_multiples(
+    input_schema: Any,
+    *,
+    sublayer_name: str | None = None,
+    shape_k: int | None = None,
+    weight_schema: Any | None = None,
+) -> tuple[int, int]:
     """N and K multiples the Humming MoE weights are padded to.
 
     The kernels read every padded weight row. On SM120,
     `VLLM_HUMMING_MOE_PAD_N` below 256 pads N to that multiple and K to one
-    warp K step (512 activation bits).
+    warp K step (512 activation bits), or to 32 (one MXFP8 pack_size_k slab)
+    for W2 when `VLLM_D20_HUMMING_W2_K288=1` and `shape_k % 64 == 32`.
     """
     pad_n = envs.VLLM_HUMMING_MOE_PAD_N
     if pad_n >= 256 or not current_platform.is_device_capability_family(120):
         return 256, 128
     a_bits = 16 if input_schema.a_dtype is None else input_schema.a_dtype.num_bits
-    return pad_n, 512 // a_bits
+    pad_k = 512 // a_bits
+    if _can_use_d20_humming_w2_pad_k32(
+        sublayer_name, shape_k, input_schema, weight_schema
+    ):
+        pad_k = 32
+    return pad_n, pad_k
 
 
 def _pair_interleave_gate_up_n(tensor: torch.Tensor) -> torch.Tensor:
@@ -431,10 +480,12 @@ def _should_pair_interleave_humming_w13(
     input_schema: Any,
     has_bias: bool,
 ) -> bool:
-    """Whether D18 fused W13 SiLU*Mul+MXFP8 epilogue applies to this MoE layer."""
+    """Whether D18/D20 fused W13 SiLU*Mul+MXFP8 epilogue applies to this MoE layer."""
+    d18_on = bool(envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8)
+    d20_indexed_on = bool(envs.VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8)
     if (
         sublayer_name != "w13"
-        or not envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8
+        or not (d18_on or d20_indexed_on)
         or envs.VLLM_HUMMING_USE_F16_ACCUM
         or has_bias
         or shape_n <= 0
@@ -460,6 +511,13 @@ def _should_pair_interleave_humming_w13(
     moe_config = getattr(layer, "moe_config", None)
     if moe_config is None or not moe_config.activation.is_gated:
         return False
+    if not d18_on and d20_indexed_on:
+        from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+            get_humming_moe_gemm_type,
+        )
+
+        if get_humming_moe_gemm_type(moe_config) != "indexed":
+            return False
     clamp_limit = getattr(layer, "swiglu_limit", None)
     if clamp_limit is None:
         clamp_limit = getattr(moe_config, "swiglu_limit", None)
@@ -544,7 +602,12 @@ def _prepare_and_transform_sublayer(
             )
         else:
             layer._humming_w13_paired_gate_up = False
-    pad_n, pad_k = _pad_multiples(input_schema)
+    pad_n, pad_k = _pad_multiples(
+        input_schema,
+        sublayer_name=sublayer_name,
+        shape_k=shape_k,
+        weight_schema=weight_schema,
+    )
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=source_tensors,
         shape_n=shape_n,
@@ -801,7 +864,22 @@ def prepare_humming_moe_configs_for_pre_processed(
             allow_fallback=allow_input_schema_fallback,
             allow_fp8_sm100=False,
         )
-        pad_n, pad_k = _pad_multiples(final_input_schema)
+        pad_n, pad_k = _pad_multiples(
+            final_input_schema,
+            sublayer_name=sublayer_name,
+            shape_k=configs["shape_k"],
+            weight_schema=final_weight_schema,
+        )
+        # For pre-processed checkpoints, match the actual stored weight K-slabs
+        # so pre-padded K=320 checkpoints never fail shape checks when D20 is on.
+        if pad_k == 32:
+            stored_w = getattr(layer, f"{sublayer_name}_weight", None)
+            if (
+                stored_w is not None
+                and stored_w.ndim >= 2
+                and int(stored_w.shape[-2]) != configs["shape_k"] // 32
+            ):
+                pad_k = 64
         config = prepare_layer_config(
             shape_n=configs["shape_n"],
             shape_k=configs["shape_k"],
@@ -825,12 +903,53 @@ def prepare_humming_moe_configs_for_pre_processed(
         layer.input_schemas[sublayer_name] = final_input_schema
         humming_configs[sublayer_name] = config
 
-    layer._humming_w13_paired_gate_up = False
-    if envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8:
-        logger.warning_once(
-            "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8=1 is disabled for pre-processed "
-            "Humming MoE weights (checkpoint weights are not gate/up pair-interleaved)."
+    from vllm.model_executor.utils import is_pre_processed_w13_paired_gate_up
+
+    paired_from_cache = is_pre_processed_w13_paired_gate_up()
+    w13_cfg_dict = sublayer_configs.get("w13")
+    if paired_from_cache:
+        can_pair = (
+            w13_cfg_dict is not None
+            and "w13" in layer.weight_schemas
+            and "w13" in layer.input_schemas
+            and _should_pair_interleave_humming_w13(
+                layer,
+                "w13",
+                w13_cfg_dict["shape_n"],
+                layer.weight_schemas["w13"],
+                layer.input_schemas["w13"],
+                has_bias,
+            )
         )
+        if not can_pair:
+            raise RuntimeError(
+                "Pre-processed IPC weight cache supplied gate/up pair-interleaved "
+                "Humming w13 weights, but fused W13 SiLU*Mul+MXFP8 epilogue is "
+                "disabled or unsupported in this worker. Ensure "
+                "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8 matches the preload daemon."
+            )
+        layer._humming_w13_paired_gate_up = True
+        logger.info_once(
+            "D20-1a Humming W13 fused SiLU*Mul+MXFP8: enabled for pre-processed "
+            "IPC weights (shape_n=%d, shape_k=%d, num_experts=%d).",
+            w13_cfg_dict["shape_n"],
+            w13_cfg_dict["shape_k"],
+            num_experts,
+        )
+    else:
+        layer._humming_w13_paired_gate_up = False
+        if envs.VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8:
+            logger.warning_once(
+                "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8=1 is disabled for pre-processed "
+                "Humming MoE weights because the weight cache/checkpoint is not "
+                "gate/up pair-interleaved (restart preload with "
+                "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8=1)."
+            )
+        elif envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8:
+            logger.warning_once(
+                "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8=1 is disabled for pre-processed "
+                "Humming MoE weights (checkpoint weights are not gate/up pair-interleaved)."
+            )
     layer.humming_configs = humming_configs
     return humming_configs
 

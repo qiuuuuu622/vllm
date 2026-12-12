@@ -1673,8 +1673,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             and not self.fuse_mhc_all_reduce
             and positions.shape[0] > SM12X_DECODE_GEMV.max_rows
         )
+        can_inplace_residual_prefill = (
+            envs.VLLM_D21_MHC_POST_OPT
+            and mhc_stream is None
+            and capture is None
+            and not in_piecewise_cudagraph()
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+        )
         can_inplace_residual_ffn = (
-            mhc_stream is not None
+            (mhc_stream is not None or can_inplace_residual_prefill)
             and capture is None
             and not torch.compiler.is_compiling()
             and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
@@ -2221,6 +2230,14 @@ class DeepseekV4DecoderLayer(nn.Module):
             or not torch.cuda.is_current_stream_capturing()
         ):
             mhc_stream = None
+        can_inplace_wgc = (
+            envs.VLLM_D21_MHC_POST_OPT
+            and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+            and mhc_stream is None
+            and not in_piecewise_cudagraph()
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+        )
         residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -2242,6 +2259,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
             skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
+            inplace_residual=can_inplace_wgc,
         )
         if group is None and self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
@@ -2541,6 +2559,14 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             and self.attn.compressor.state_cache is None
             and self.attn.compressor.akr is None
         )
+        can_inplace_wgc = (
+            envs.VLLM_D21_MHC_POST_OPT
+            and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+            and mhc_stream is None
+            and not in_piecewise_cudagraph()
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+        )
         residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -2563,6 +2589,7 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             boundary_weight=self.hc_attn_boundary_weight,
             defer_tail_out=pending_mhc_tail if allow_wgc_overlap else None,
             skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
+            inplace_residual=can_inplace_wgc,
         )
         if group is None and self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]

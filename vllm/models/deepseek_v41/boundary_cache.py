@@ -215,6 +215,248 @@ def _load_boundary_cache_kernel(
             tl.store(pm_ptr + pm_base + offs.to(tl.int64), pvals, mask=mask)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "stride_kb",
+        "stride_kh",
+        "stride_kn",
+        "stride_rt",
+        "stride_rh",
+        "stride_pt",
+        "stride_sm",
+    ]
+)
+def _load_boundary_cache_split_kernel(
+    kv_ptr,
+    res_ptr,
+    pm_ptr,
+    slot_ptr,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_rt,
+    stride_rh,
+    stride_pt,
+    stride_sm,
+    block_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    k_splits: tl.constexpr,
+    shard_hidden_elems: tl.constexpr,
+    chunk_elems: tl.constexpr,
+    pre_mix_offset_elems: tl.constexpr,
+    pre_mix_elems: tl.constexpr,
+    BLOCK_ELEMS: tl.constexpr,
+    PM_BLOCK_ELEMS: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    shard = tl.program_id(1).to(tl.int64)
+    hc_split_i32 = tl.program_id(2)
+
+    slot = tl.load(slot_ptr + tok * stride_sm).to(tl.int64)
+    valid = slot >= block_size
+    safe_slot = tl.where(valid, slot, 0)
+    block_idx = safe_slot // block_size
+    block_off = safe_slot % block_size
+    base_kv = block_idx * stride_kb + shard * stride_kh + block_off * stride_kn
+    res_tok_base = tok * stride_rt + shard * shard_hidden_elems
+
+    if k_splits == 1:
+        hc = hc_split_i32.to(tl.int64)
+        offs = tl.arange(0, BLOCK_ELEMS)
+        mask = offs < shard_hidden_elems
+        do_pre_mix = (shard == 0) & (hc == 0)
+    else:
+        hc = (hc_split_i32 // k_splits).to(tl.int64)
+        split_idx = hc_split_i32 % k_splits
+        chunk_start = split_idx * chunk_elems
+        offs = chunk_start + tl.arange(0, BLOCK_ELEMS)
+        chunk_limit = chunk_start + chunk_elems
+        chunk_end = tl.where(
+            chunk_limit < shard_hidden_elems, chunk_limit, shard_hidden_elems
+        )
+        mask = offs < chunk_end
+        do_pre_mix = (shard == 0) & (hc == 0) & (split_idx == 0)
+
+    src_hc = base_kv + hc * shard_hidden_elems
+    dst_hc = res_tok_base + hc * stride_rh
+    vals = tl.load(kv_ptr + src_hc + offs.to(tl.int64), mask=mask & valid, other=0)
+    tl.store(res_ptr + dst_hc + offs.to(tl.int64), vals, mask=mask)
+
+    if do_pre_mix:
+        pm_offs = tl.arange(0, PM_BLOCK_ELEMS)
+        pm_mask = pm_offs < pre_mix_elems
+        pvals = tl.load(
+            kv_ptr + base_kv + pre_mix_offset_elems + pm_offs.to(tl.int64),
+            mask=pm_mask & valid,
+            other=0,
+        )
+        tl.store(
+            pm_ptr + tok * stride_pt + pm_offs.to(tl.int64),
+            pvals,
+            mask=pm_mask,
+        )
+
+
+def _next_pow2(n: int) -> int:
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def _plan_boundary_load_split(
+    *,
+    num_tokens: int,
+    local_shards: int,
+    hc_mult: int,
+    shard_hidden_bytes: int,
+    pre_mix_offset: int,
+    pre_mix_bytes: int,
+    can_u32: bool,
+    split_mode: int,
+) -> tuple[tuple[int, int, int], int, int, int, int, int, int]:
+    """Compute grid, element geometry, and launch params for split boundary load.
+
+    Returns ``(grid, elem_size, k_splits, chunk_elems, block_elems, pm_block_elems, num_warps)``.
+    """
+    elem_size = 4 if can_u32 else 1
+    shard_hidden_elems = shard_hidden_bytes // elem_size
+    pre_mix_elems = pre_mix_bytes // elem_size
+    max_chunk_elems = 512 if can_u32 else 1024
+    min_k_splits = max(1, (shard_hidden_elems + max_chunk_elems - 1) // max_chunk_elems)
+    k_splits = max(min_k_splits, int(split_mode))
+    # Keep each split chunk aligned to 4 int32 elements (16 B) when possible
+    # so Triton emits 128-bit LDG.E.128 / STG.E.128 without unaligned peels.
+    align_elems = 4 if can_u32 else 16
+    raw_chunk = (shard_hidden_elems + k_splits - 1) // k_splits
+    chunk_elems = ((raw_chunk + align_elems - 1) // align_elems) * align_elems
+    chunk_elems = min(chunk_elems, shard_hidden_elems)
+    k_splits = max(1, (shard_hidden_elems + chunk_elems - 1) // chunk_elems)
+    block_elems = max(16, _next_pow2(chunk_elems))
+    pm_block_elems = max(4, _next_pow2(pre_mix_elems))
+    # Target 4 elements/thread for int32 (16B LDG.E.128) or 8 bytes/thread for uint8.
+    target_elems_per_thread = 4 if can_u32 else 8
+    warps = max(1, min(8, block_elems // (32 * target_elems_per_thread)))
+    if block_elems >= 256 and can_u32:
+        warps = max(2, min(4, block_elems // (32 * 4)))
+    grid = (num_tokens, local_shards, hc_mult * k_splits)
+    return grid, elem_size, k_splits, chunk_elems, block_elems, pm_block_elems, warps
+
+
+def launch_boundary_cache_load(
+    kv_cache: torch.Tensor,
+    res_shard: torch.Tensor,
+    pre_mix: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    block_size: int,
+    local_shards: int,
+    hc_mult: int,
+    shard_hidden_bytes: int,
+    pre_mix_offset: int,
+    pre_mix_bytes: int,
+    split_mode: int | None = None,
+) -> None:
+    """Launch either the D20 split vectorized loader or D19 single-CTA loader."""
+    res_u8 = res_shard.view(torch.uint8)
+    pm_u8 = pre_mix.view(torch.uint8)
+    num_tokens = int(slot_mapping.shape[0])
+    if split_mode is None:
+        split_mode = int(getattr(envs, "VLLM_D20_BOUNDARY_LOAD_SPLIT", 0))
+    if split_mode <= 0:
+        _load_boundary_cache_kernel[(num_tokens, local_shards)](
+            kv_cache,
+            res_u8,
+            pm_u8,
+            slot_mapping,
+            kv_cache.stride(0),
+            kv_cache.stride(1),
+            kv_cache.stride(2),
+            res_u8.stride(0),
+            res_u8.stride(1),
+            pm_u8.stride(0),
+            slot_mapping.stride(0),
+            block_size=block_size,
+            hc_mult=hc_mult,
+            shard_hidden_bytes=shard_hidden_bytes,
+            pre_mix_offset=pre_mix_offset,
+            pre_mix_bytes=pre_mix_bytes,
+            BLOCK_BYTES=256,
+        )
+        return
+
+    can_u32 = (
+        shard_hidden_bytes % 4 == 0
+        and pre_mix_offset % 4 == 0
+        and pre_mix_bytes % 4 == 0
+        and kv_cache.stride(3) == 1
+        and kv_cache.shape[3] % 4 == 0
+        and kv_cache.stride(0) % 4 == 0
+        and kv_cache.stride(1) % 4 == 0
+        and kv_cache.stride(2) % 4 == 0
+        and res_u8.stride(2) == 1
+        and res_u8.shape[2] % 4 == 0
+        and res_u8.stride(0) % 4 == 0
+        and res_u8.stride(1) % 4 == 0
+        and pm_u8.stride(1) == 1
+        and pm_u8.shape[1] % 4 == 0
+        and pm_u8.stride(0) % 4 == 0
+        and kv_cache.data_ptr() % 4 == 0
+        and res_u8.data_ptr() % 4 == 0
+        and pm_u8.data_ptr() % 4 == 0
+    )
+    (
+        grid,
+        elem_size,
+        k_splits,
+        chunk_elems,
+        block_elems,
+        pm_block_elems,
+        num_warps,
+    ) = _plan_boundary_load_split(
+        num_tokens=num_tokens,
+        local_shards=local_shards,
+        hc_mult=hc_mult,
+        shard_hidden_bytes=shard_hidden_bytes,
+        pre_mix_offset=pre_mix_offset,
+        pre_mix_bytes=pre_mix_bytes,
+        can_u32=can_u32,
+        split_mode=split_mode,
+    )
+    if can_u32:
+        kv_t = kv_cache.view(torch.int32)
+        res_t = res_u8.view(torch.int32)
+        pm_t = pm_u8.view(torch.int32)
+    else:
+        kv_t = kv_cache
+        res_t = res_u8
+        pm_t = pm_u8
+
+    _load_boundary_cache_split_kernel[grid](
+        kv_t,
+        res_t,
+        pm_t,
+        slot_mapping,
+        kv_t.stride(0),
+        kv_t.stride(1),
+        kv_t.stride(2),
+        res_t.stride(0),
+        res_t.stride(1),
+        pm_t.stride(0),
+        slot_mapping.stride(0),
+        block_size=block_size,
+        hc_mult=hc_mult,
+        k_splits=k_splits,
+        shard_hidden_elems=shard_hidden_bytes // elem_size,
+        chunk_elems=chunk_elems,
+        pre_mix_offset_elems=pre_mix_offset // elem_size,
+        pre_mix_elems=pre_mix_bytes // elem_size,
+        BLOCK_ELEMS=block_elems,
+        PM_BLOCK_ELEMS=pm_block_elems,
+        num_warps=num_warps,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BoundaryCacheLayout:
     """TP-canonical geometry for `DeepseekV4BoundaryCache`."""
@@ -701,11 +943,6 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
                 ),
             )
         assert self.kv_cache.numel() > 0, "DeepseekV4BoundaryCache is not bound."
-        slots = slot_mapping.to(torch.int64)
-        if not slots.is_cuda:
-            assert bool((slots >= self.block_size).all()), (
-                "Attempted to read boundary cache from null or padded slot."
-            )
         num_tokens = int(slot_mapping.shape[0])
         use_fused = envs.VLLM_D19_BOUNDARY_LOAD_FUSED
         if (
@@ -730,31 +967,27 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
                 dtype=torch.float32,
                 device=slot_mapping.device,
             )
-            res_u8 = res_shard.view(torch.uint8)
-            pm_u8 = pre_mix.view(torch.uint8)
             shard_hidden_bytes = self.shard_hidden_size * get_dtype_size(
                 self.model_dtype
             )
-            _load_boundary_cache_kernel[(num_tokens, self.local_shards)](
+            launch_boundary_cache_load(
                 self.kv_cache,
-                res_u8,
-                pm_u8,
+                res_shard,
+                pre_mix,
                 slot_mapping,
-                self.kv_cache.stride(0),
-                self.kv_cache.stride(1),
-                self.kv_cache.stride(2),
-                res_u8.stride(0),
-                res_u8.stride(1),
-                pm_u8.stride(0),
-                slot_mapping.stride(0),
                 block_size=self.block_size,
+                local_shards=self.local_shards,
                 hc_mult=self.hc_mult,
                 shard_hidden_bytes=shard_hidden_bytes,
                 pre_mix_offset=self.pre_mix_offset,
                 pre_mix_bytes=self.pre_mix_bytes,
-                BLOCK_BYTES=256,
             )
         else:
+            slots = slot_mapping.to(torch.int64)
+            if not slots.is_cuda:
+                assert bool((slots >= self.block_size).all()), (
+                    "Attempted to read boundary cache from null or padded slot."
+                )
             block_idx = slots // self.block_size
             block_off = slots % self.block_size
             packed = self.kv_cache.transpose(1, 2)[block_idx, block_off].contiguous()

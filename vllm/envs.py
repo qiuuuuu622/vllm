@@ -313,6 +313,8 @@ if TYPE_CHECKING:
     VLLM_D16_LMHEAD_REPLACE_WEIGHT: bool = False
     VLLM_D18_SM120_GATE_GEMM: str = "0"
     VLLM_D18_SM120_GATE_MIN_M: int = 0
+    VLLM_D18_SM120_GATE_MAX_DECODE_M: int = 384
+    VLLM_D18_SM120_GATE_MIN_PREFILL_M: int = 3072
     VLLM_D18_SM120_GATE_AUTOTUNE: bool = False
     VLLM_D18_SM120_GATE_AUX: bool = False
     VLLM_D18_SM120_GATE_CONFIG: str = ""
@@ -321,6 +323,7 @@ if TYPE_CHECKING:
     VLLM_D15_BATCH_SWA_METADATA: bool = False
     VLLM_D17_HUMMING_SM120_TUNE: str = "1"
     VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8: bool = False
+    VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE: bool = True
     VLLM_D18_HUMMING_FUSED_W13_ROUND_BF16: bool = True
     VLLM_D19_SM120_INDEXER_TP_SPLIT: bool = False
     VLLM_D19_HUMMING_INDEXED_SM120_TUNE: bool = False
@@ -330,6 +333,17 @@ if TYPE_CHECKING:
     VLLM_D19_TP8_AG_8MB: bool = False
     VLLM_D19_TP8_WOA_FUSED_MXFP8: bool = False
     VLLM_D19_SHARDED_FUSED_MARKOV: bool = False
+    VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8: bool = False
+    VLLM_D20_HUMMING_INDEXED_W13_2CTA: bool = False
+    VLLM_D20_HUMMING_INDEXED_W2_2CTA: str = "auto"
+    VLLM_D20_HUMMING_INDEXED_PROFILE: str = ""
+    VLLM_D20_HUMMING_W2_K288: bool = False
+    VLLM_D20_BOUNDARY_LOAD_SPLIT: int = 0
+    VLLM_D20_SHARDED_COMM_PCIE_IPC: bool = False
+    VLLM_D20_MHC_COEFF_SM120: str = "0"
+    VLLM_D20_MHC_COEFF_MAX_M_TILES: int = -1
+    VLLM_D21_HUMMING_MASKED_TUNE: bool = False
+    VLLM_D21_MHC_POST_OPT: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2551,6 +2565,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D18_SM120_GATE_MIN_M": lambda: int(
         os.getenv("VLLM_D18_SM120_GATE_MIN_M", "0")
     ),
+    "VLLM_D18_SM120_GATE_MAX_DECODE_M": lambda: int(
+        os.getenv("VLLM_D18_SM120_GATE_MAX_DECODE_M", "384")
+    ),
+    "VLLM_D18_SM120_GATE_MIN_PREFILL_M": lambda: int(
+        os.getenv("VLLM_D18_SM120_GATE_MIN_PREFILL_M", "3072")
+    ),
     "VLLM_D18_SM120_GATE_AUTOTUNE": lambda: (
         os.environ.get("VLLM_D18_SM120_GATE_AUTOTUNE", "0").lower()
         in ("true", "1")
@@ -2586,9 +2606,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # D18 Target 1: Fuse gated SiLU*Mul + Group-32 UE8M0 MXFP8 quantization
     # directly into Humming SM120 MXMMA W13 epilogue (eliminates BF16 HBM
     # round-trip and standalone _masked_gated_activation_mxfp8 launch).
+    # D19_P1_D18_UNIFIED_GATES_V1: accepts 1/true/auto/on/force.
     "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8": lambda: (
-        os.environ.get("VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", "0").lower()
-        in ("true", "1")
+        os.environ.get("VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "auto", "on", "force")
+    ),
+    # Automatically bypass non-Stream-K fused W13 on EP>1 multi-wave
+    # skew (288 < valid_shape_m < 4096) while keeping pure TP8 (ep_size==1),
+    # single-wave (<=288), and Prefill (>=4096) fused.
+    "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE": lambda: (
+        True
+        if os.environ.get("VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", "0")
+        .strip()
+        .lower()
+        == "auto"
+        else (
+            False
+            if os.environ.get("VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", "0")
+            .strip()
+            .lower()
+            == "force"
+            else (
+                os.environ.get("VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE", "1")
+                .strip()
+                .lower()
+                in ("true", "1", "yes", "on")
+            )
+        )
     ),
     # Round W13 FP32 accumulators to BF16 before fused SiLU*Mul (1=bit-exact
     # parity with unfused W13->BF16->SiLU+MXFP8; 0=direct FP32 higher precision).
@@ -2641,6 +2687,82 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # FusedMarkovChainSampler and pre-allocate sharded owner index tables.
     "VLLM_D19_SHARDED_FUSED_MARKOV": lambda: (
         os.environ.get("VLLM_D19_SHARDED_FUSED_MARKOV", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D20-1a: Enable Humming EpilogueFusedSiluMxfp8 on INDEXED MoE (including
+    # zero-copy IPC preloaded weights via paired WeightCacheKey + attrs).
+    "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8": lambda: (
+        os.environ.get("VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D20-1b: Enable SM120 INDEXED multi-CTA/SM tuning for W13 (replaces
+    # 1-CTA block_k=512 smem=80KB with 0-spill 2-CTA block_k=128 6-stage).
+    "VLLM_D20_HUMMING_INDEXED_W13_2CTA": lambda: (
+        os.environ.get("VLLM_D20_HUMMING_INDEXED_W13_2CTA", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D20-1b companion toggle for W2 2-CTA/SM ("auto" follows W13_2CTA,
+    # or explicit "0"/"1" for isolated W13 vs W2 A/B).
+    "VLLM_D20_HUMMING_INDEXED_W2_2CTA": lambda: (
+        os.environ.get("VLLM_D20_HUMMING_INDEXED_W2_2CTA", "auto")
+        .strip()
+        .lower()
+    ),
+    # Optional D20-1b tuning profile selector (e.g. "bk128_c2_s6", "bk128_c3_s4",
+    # "bk128_c4_s3", "bk256_kw1_c2_s3", or "w13=...,w2=...").
+    "VLLM_D20_HUMMING_INDEXED_PROFILE": lambda: os.environ.get(
+        "VLLM_D20_HUMMING_INDEXED_PROFILE", ""
+    ).strip(),
+    # D20-1b: Store Humming SM120 MXFP8xMXFP4 W2 weights at exact
+    # pad_k=32 (K=288 -> 9 K-slabs instead of 10 at K=320) using 4D TMA-B OOB
+    # zero-fill on the final K-tile (~-10% W2 weight DRAM reads).
+    "VLLM_D20_HUMMING_W2_K288": lambda: (
+        os.environ.get("VLLM_D20_HUMMING_W2_K288", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D20-5b P4: Split _load_boundary_cache_kernel across hc_mult
+    # (and optional K chunks when set to >=2) with 128-bit vectorized int32
+    # loads/stores. Default 0 (opt-in); set 1 (or >=2 for K-chunks) to enable.
+    "VLLM_D20_BOUNDARY_LOAD_SPLIT": lambda: (
+        0
+        if os.environ.get("VLLM_D20_BOUNDARY_LOAD_SPLIT", "0").strip().lower()
+        in ("", "0", "false", "no", "off")
+        else max(
+            1,
+            int(os.environ.get("VLLM_D20_BOUNDARY_LOAD_SPLIT", "0").strip())
+            if os.environ.get("VLLM_D20_BOUNDARY_LOAD_SPLIT", "0").strip().isdigit()
+            else 1,
+        )
+    ),
+    # D20-2: Replace NCCL SendRecv in batch-sharded sampling with
+    # direct SM PCIe-IPC P2P vocab all-to-all + fused transpose.
+    "VLLM_D20_SHARDED_COMM_PCIE_IPC": lambda: (
+        os.environ.get("VLLM_D20_SHARDED_COMM_PCIE_IPC", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D20-4: SM120 mhcCoefficientsMma (0|1|s64|s32|s128|mt_only|p2|p2_s64|p2_prepack|p2_prepack_s64|p2_prepack_s256).
+    "VLLM_D20_MHC_COEFF_SM120": lambda: os.environ.get(
+        "VLLM_D20_MHC_COEFF_SM120", "0"
+    ).strip(),
+    "VLLM_D20_MHC_COEFF_MAX_M_TILES": lambda: int(
+        os.environ.get("VLLM_D20_MHC_COEFF_MAX_M_TILES", "-1")
+    ),
+    # D21-1: SM120 Humming GROUPED_MASKED Track 1A + 1P/5P Prefill tuning
+    # refinement (raises prefill_cut to 128*E+1, fixes E<=18 sawtooth 48->64,
+    # extends 4->6 stage warp-spec upgrade to E<=128).
+    "VLLM_D21_HUMMING_MASKED_TUNE": lambda: (
+        os.environ.get("VLLM_D21_HUMMING_MASKED_TUNE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D21-2: SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
+    # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,
+    # and Prefill chunk threshold=1536 / chunk_rows=1024.
+    "VLLM_D21_MHC_POST_OPT": lambda: (
+        os.environ.get("VLLM_D21_MHC_POST_OPT", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Use the pre-created compute Green Context aux stream for Engram host

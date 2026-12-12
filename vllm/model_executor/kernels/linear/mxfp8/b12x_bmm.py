@@ -341,6 +341,226 @@ def _d18_wo_a_l2_stripe_quant_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "no", "off")
 
 
+_B12X_DENSE_GEMM_MOD_PROBED = False
+_B12X_DENSE_GEMM_MOD: Any = None
+
+
+def _get_b12x_dense_gemm_mod() -> Any:
+    global _B12X_DENSE_GEMM_MOD_PROBED, _B12X_DENSE_GEMM_MOD
+    if not _B12X_DENSE_GEMM_MOD_PROBED:
+        _B12X_DENSE_GEMM_MOD_PROBED = True
+        try:
+            from b12x._lib import dense_gemm as _mod
+
+            _B12X_DENSE_GEMM_MOD = _mod
+        except Exception:
+            try:
+                from flashinfer.experimental.b12x._lib import dense_gemm as _mod
+
+                _B12X_DENSE_GEMM_MOD = _mod
+            except Exception:
+                _B12X_DENSE_GEMM_MOD = None
+    return _B12X_DENSE_GEMM_MOD
+
+
+def _d19_prefill_woa_opt_enabled() -> bool:
+    raw = os.environ.get("VLLM_D19_PREFILL_WOA_OPT", "0").strip().lower()
+    if not raw:
+        return False
+    return raw not in ("0", "false", "no", "off")
+
+
+def _d19_prefill_woa_tile_plan() -> tuple[tuple[int, int], int]:
+    raw = os.environ.get("B12X_D19_PREFILL_WOA_TILE", "128x128_bk64").strip().lower()
+    if raw in ("128x64_bk128", "128x64"):
+        return (128, 64), 128
+    if raw in ("64x128_bk128", "64x128"):
+        return (64, 128), 128
+    return (128, 128), 64
+
+
+def _try_b12x_prefill_wo_a_opt(
+    x_q: Any,
+    packed: PackedGroupedMxfp8Weight,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    return_mxfp8_mma: bool = False,
+) -> torch.Tensor | QuantizedActivation | None:
+    """Single persistent grouped b12x MXFP8 launch + fused `quantize_c` epilogue.
+
+    Gated on `VLLM_D19_PREFILL_WOA_OPT=1` (default OFF). Eliminates 8-stripe
+    cuBLASLt wave quantization (`8 x 704 CTAs = 8 x 3.745 waves` on 188 SMs)
+    via one persistent 188-CTA grouped launch (`5,632 CTAs = 29.957 waves` at
+    `128x128_bk64`, `99.86%` wave efficiency) and fuses downstream `wo_b` MXFP8
+    quantization + `F8_128x4` scale swizzling directly inside the epilogue,
+    eliminating 100% of BF16 scratch (`-45.8 MB` VRAM, `-366.4 MB/layer` L2
+    traffic) and all 8 separate Triton quantization launches per layer.
+    """
+    if not _d19_prefill_woa_opt_enabled():
+        return None
+    if tokens < _CUBLAS_BMM_MIN_M:
+        return None
+    g_count = packed.num_groups
+    k_dim = packed.in_features
+    n_dim = packed.out_features
+    if g_count < 2 or (k_dim % 128) != 0 or (n_dim % 128) != 0:
+        return None
+    if (
+        out_dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+        or dbo_enabled()
+    ):
+        return None
+    dense_mod = _get_b12x_dense_gemm_mod()
+    if dense_mod is None or not getattr(
+        dense_mod, "_d19_prefill_woa_opt_supported", lambda: False
+    )():
+        return None
+
+    x_val = getattr(x_q, "values", None)
+    x_smma = getattr(x_q, "scale_mma", None)
+    w_val = packed.values
+    w_smma = packed.scale_mma
+    if (
+        not isinstance(x_val, torch.Tensor)
+        or not isinstance(x_smma, torch.Tensor)
+        or not isinstance(w_val, torch.Tensor)
+        or not isinstance(w_smma, torch.Tensor)
+    ):
+        return None
+    if (
+        not x_val.is_cuda
+        or not x_smma.is_cuda
+        or not w_val.is_cuda
+        or not w_smma.is_cuda
+    ):
+        return None
+    device = x_val.device
+    if x_smma.device != device or w_val.device != device or w_smma.device != device:
+        return None
+    m_pad = (tokens + 15) & ~15
+    use_m16_pad = (
+        (tokens % 16) != 0
+        and _opt16_m16_zeropad_enabled()
+        and x_val.ndim == 3
+        and x_val.shape == (m_pad, k_dim, g_count)
+        and x_val.stride() == (k_dim, 1, m_pad * k_dim)
+        and getattr(x_val, "_opt16_m16_logical_m", None) == tokens
+    )
+    m_exec = m_pad if use_m16_pad else tokens
+    if (
+        x_val.dtype != MXFP8_VALUE_DTYPE
+        or w_val.dtype != MXFP8_VALUE_DTYPE
+        or x_val.ndim != 3
+        or x_val.shape != (m_exec, k_dim, g_count)
+        or x_val.stride() != (k_dim, 1, m_exec * k_dim)
+        or (x_val.data_ptr() % 16) != 0
+        or w_val.ndim != 3
+        or w_val.shape != (n_dim, k_dim, g_count)
+        or w_val.stride() != (k_dim, 1, n_dim * k_dim)
+        or (w_val.data_ptr() % 16) != 0
+    ):
+        return None
+    m_tiles = (tokens + 127) // 128
+    n_tiles = (n_dim + 127) // 128
+    k_tiles = k_dim // 128
+    if (
+        x_smma.ndim != 6
+        or x_smma.shape != (32, 4, m_tiles, 4, k_tiles, g_count)
+        or x_smma.element_size() != 1
+        or w_smma.ndim != 6
+        or w_smma.shape != (32, 4, n_tiles, 4, k_tiles, g_count)
+        or w_smma.element_size() != 1
+    ):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    if use_m16_pad and not getattr(x_val, "_opt16_m16_scales_clean", False):
+        a_sf_all = x_smma.permute(5, 2, 4, 0, 1, 3)
+        if not a_sf_all.is_contiguous():
+            return None
+        _fill_swizzled_scale_pad_rows(a_sf_all.view(torch.uint8), tokens, m_pad)
+
+    mma_tiler_mn, tile_k = _d19_prefill_woa_tile_plan()
+    bucket_m = _next_power_of_two(m_exec)
+    large_m_unroll_override = (
+        False if (mma_tiler_mn == (128, 128) and tile_k == 64) else None
+    )
+
+    if not return_mxfp8_mma:
+        out_mng = dense_mod.dense_gemm(
+            (x_val, x_smma),
+            (w_val, w_smma),
+            out=None,
+            ab_dtype="float8_e4m3fn",
+            sf_dtype="float8_e8m0fnu",
+            c_dtype="bfloat16",
+            sf_vec_size=32,
+            mma_tiler_mn=mma_tiler_mn,
+            expected_m=bucket_m,
+            _tile_k_override=tile_k,
+            _large_m_unroll_override=large_m_unroll_override,
+            stream=stream,
+        )
+        if m_exec != tokens:
+            out_mng = out_mng[:tokens]
+        return out_mng.transpose(1, 2).contiguous()
+
+    total_k = g_count * n_dim
+    total_k_tiles = total_k // 128
+    m_pad_out = (
+        m_pad if (tokens % 16) != 0 and _opt16_m16_zeropad_enabled() else tokens
+    )
+    codes_full = torch.empty(
+        (m_pad_out, total_k), dtype=MXFP8_VALUE_DTYPE, device=device
+    )
+    scales_5d = torch.empty(
+        (m_tiles, total_k_tiles, 32, 4, 4),
+        dtype=torch.float8_e8m0fnu,
+        device=device,
+    )
+    if (codes_full.data_ptr() % 16) != 0 or (scales_5d.data_ptr() % 16) != 0:
+        return None
+    scale_mma_6d = scales_5d.unsqueeze(0).permute(3, 4, 1, 5, 2, 0)
+    codes_write = codes_full if m_exec == m_pad_out else codes_full[:m_exec]
+    dense_mod.dense_gemm(
+        (x_val, x_smma),
+        (w_val, w_smma),
+        out=None,
+        ab_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        c_dtype="bfloat16",
+        sf_vec_size=32,
+        mma_tiler_mn=mma_tiler_mn,
+        expected_m=bucket_m,
+        _quantized_c=(codes_write, None, scale_mma_6d),
+        _tile_k_override=tile_k,
+        _large_m_unroll_override=large_m_unroll_override,
+        stream=stream,
+    )
+    if m_pad_out > m_exec:
+        codes_full[m_exec:m_pad_out].zero_()
+    if mma_tiler_mn[0] == 64 and ((m_exec + 63) // 64) % 2 == 1:
+        # A 64-row M tile on an odd number of 64-row blocks leaves the upper
+        # 64 rows (r4 in {2, 3}) of the final 128-row scale tile unvisited.
+        scales_5d[-1, :, :, 2:, :].view(torch.uint8).fill_(127)
+    if m_pad_out > tokens:
+        codes = codes_full[:tokens]
+        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_5d,
+        orig_dtype=out_dtype,
+        orig_shape=torch.Size((tokens, total_k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
 @triton.jit(do_not_specialize=["tokens", "m_pad_out", "stride_src", "g_idx"])
 def _quantize_wo_a_stripe_mxfp8_kernel(
     src_ptr,
@@ -935,6 +1155,16 @@ def _run_grouped_dense_gemm(
     stream: Any = None,
     return_mxfp8_mma: bool = False,
 ) -> torch.Tensor | QuantizedActivation:
+    b12x_opt_out = _try_b12x_prefill_wo_a_opt(
+        x_q,
+        packed,
+        tokens=tokens,
+        out_dtype=out_dtype,
+        stream=stream,
+        return_mxfp8_mma=return_mxfp8_mma,
+    )
+    if b12x_opt_out is not None:
+        return b12x_opt_out
     cublas_out = _try_cublas_grouped_dense_gemm(
         x_q,
         packed,

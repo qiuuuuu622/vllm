@@ -142,6 +142,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D18_SM120_GATE_AUX": "Also route _LowBatchReplicatedLinear above "
     "ll_bf16 range through D18 SM120 gate GEMM.",
     "VLLM_D18_SM120_GATE_CONFIG": "Optional tile/split-K override for D18 gate GEMM.",
+    "VLLM_D18_SM120_GATE_MAX_DECODE_M": "Upper Decode token bound for D18 SM120 gate GEMM (D19_P1_D18_UNIFIED_GATES_V1).",
+    "VLLM_D18_SM120_GATE_MIN_PREFILL_M": "Lower Prefill token bound for D18 SM120 gate GEMM.",
+    "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8": "D18 Humming W13 fused SiLU*Mul+MXFP8 epilogue mode.",
+    "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE": "Automatic regime gating for D18 Humming W13 fused epilogue.",
+    "VLLM_D21_HUMMING_MASKED_TUNE": "D21-1 SM120 Humming GROUPED_MASKED Track 1A + Prefill tile/stage refinement.",
+    "VLLM_D21_MHC_POST_OPT": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, Prefill in-place residual and chunk=1024.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "

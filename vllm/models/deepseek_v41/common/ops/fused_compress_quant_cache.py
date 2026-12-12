@@ -1500,3 +1500,174 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
         **launch_kwargs,
     )
     return q_out
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens_insert",
+        "cos_stride",
+        "cache_stride",
+    ]
+)
+def _d19_kv_mxfp8_footer_insert_only_kernel(
+    kv_in,
+    cache,
+    slot_mapping,
+    positions,
+    cos_sin,
+    num_tokens_insert,
+    cos_stride,
+    cache_stride,
+    CACHE_BLOCK: tl.constexpr,
+    SANITIZE_CACHE_NANS: tl.constexpr,
+):
+    """KV-only RoPE64 + MXFP8 footer-scale cache insert when Q was pre-rotated
+    inside `wq_b` (`VLLM_D19_PREFILL_WQB_OPT=rope` or `l2_stripe`).
+
+    Zero Q reads or writes: eliminates 182.7 MB/layer of DRAM Q-RoPE traffic
+    while preserving 100% bit-exact KV quantization via
+    `_d16_store_v41_mxfp8_footer_fast_cs`.
+    """
+    token_idx = tl.program_id(0).to(tl.int64)
+    if token_idx >= num_tokens_insert:
+        return
+    slot = tl.load(slot_mapping + token_idx)
+    if slot < 0:
+        return
+    position = tl.load(positions + token_idx)
+    pair = tl.arange(0, 32)
+    cs = cos_sin + position * cos_stride
+    c = tl.load(cs + pair).to(tl.float32)
+    s = tl.load(cs + 32 + pair).to(tl.float32)
+    _d16_store_v41_mxfp8_footer_fast_cs(
+        kv_in,
+        token_idx,
+        slot,
+        c,
+        s,
+        cache,
+        cache_stride,
+        CACHE_BLOCK,
+        SANITIZE_CACHE_NANS,
+    )
+
+
+def d19_kv_mxfp8_footer_insert_only(
+    kv: torch.Tensor,
+    swa_kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+) -> None:
+    """Insert KV with RoPE64 + MXFP8 footer scales without touching Q."""
+    assert kv.ndim == 2 and kv.shape[1] == 512 and kv.dtype == torch.bfloat16
+    assert swa_kv_cache.ndim == 3 and swa_kv_cache.dtype == torch.uint8
+    assert swa_kv_cache.shape[2] == 528 and swa_kv_cache.stride(2) == 1
+    assert swa_kv_cache.stride(1) == 528
+    assert slot_mapping.ndim == 1 and slot_mapping.numel() <= kv.shape[0]
+    num_tokens_insert = int(slot_mapping.numel())
+    if num_tokens_insert == 0:
+        return
+    kv = kv.contiguous()
+    positions = positions.contiguous()
+    slot_mapping = slot_mapping.contiguous()
+    launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
+    _d19_kv_mxfp8_footer_insert_only_kernel[(num_tokens_insert,)](
+        kv,
+        swa_kv_cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        num_tokens_insert,
+        cos_sin_cache.stride(0),
+        swa_kv_cache.stride(0),
+        CACHE_BLOCK=swa_kv_cache.shape[1],
+        SANITIZE_CACHE_NANS=_ON_GFX950,
+        num_warps=2,
+        **launch_kwargs,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "cos_stride",
+    ]
+)
+def _d19_qrope64_inplace_only_kernel(
+    q_io,
+    positions,
+    cos_sin,
+    num_tokens,
+    cos_stride,
+    NUM_HEADS_Q: tl.constexpr,
+    HEADS_STEP: tl.constexpr,
+    EVICT_Q_FIRST: tl.constexpr,
+):
+    """In-place GPT-J Q-RoPE64 on an L2-hot `[S, NUM_HEADS_Q, 512]` stripe."""
+    token_idx = tl.program_id(0).to(tl.int64)
+    if token_idx >= num_tokens:
+        return
+    position = tl.load(positions + token_idx)
+    pair = tl.arange(0, 32)
+    cs = cos_sin + position * cos_stride
+    c = tl.load(cs + pair).to(tl.float32)
+    s = tl.load(cs + 32 + pair).to(tl.float32)
+    d_rope = 448 + tl.arange(0, 64)
+    q_tok_base = q_io + token_idx * NUM_HEADS_Q * 512
+    num_h_steps: tl.constexpr = (NUM_HEADS_Q + HEADS_STEP - 1) // HEADS_STEP
+    for h_step in tl.static_range(num_h_steps):
+        h_base = h_step * HEADS_STEP
+        h_offs = h_base + tl.arange(0, HEADS_STEP)
+        h_mask = h_offs[:, None] < NUM_HEADS_Q
+        ptrs = q_tok_base + h_offs[:, None].to(tl.int64) * 512 + d_rope[None, :]
+        if EVICT_Q_FIRST:
+            q_tail = tl.load(
+                ptrs, mask=h_mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+        else:
+            q_tail = tl.load(ptrs, mask=h_mask, other=0.0).to(tl.float32)
+        even_flat, odd_flat = tl.split(tl.reshape(q_tail, (HEADS_STEP * 32, 2)))
+        even = tl.reshape(even_flat, (HEADS_STEP, 32))
+        odd = tl.reshape(odd_flat, (HEADS_STEP, 32))
+        rot_even = tl.reshape(even * c[None, :] - odd * s[None, :], (HEADS_STEP * 32,))
+        rot_odd = tl.reshape(odd * c[None, :] + even * s[None, :], (HEADS_STEP * 32,))
+        rotated = tl.reshape(
+            tl.interleave(rot_even, rot_odd), (HEADS_STEP, 64)
+        ).to(tl.bfloat16)
+        if EVICT_Q_FIRST:
+            tl.store(ptrs, rotated, mask=h_mask, eviction_policy="evict_first")
+        else:
+            tl.store(ptrs, rotated, mask=h_mask)
+
+
+def d19_qrope64_inplace_only(
+    q: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    evict_q_first: bool = True,
+) -> torch.Tensor:
+    """In-place GPT-J Q-RoPE64 on `[S, H, 512]` without touching KV cache."""
+    assert q.ndim == 3 and q.shape[2] == 512 and q.dtype == torch.bfloat16
+    assert positions.ndim == 1 and positions.shape[0] == q.shape[0]
+    num_tokens, num_heads_q, _ = map(int, q.shape)
+    if num_tokens == 0:
+        return q
+    q = q.contiguous()
+    positions = positions.contiguous()
+    h_step = 16 if num_heads_q >= 16 else 8
+    launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
+    _d19_qrope64_inplace_only_kernel[(num_tokens,)](
+        q,
+        positions,
+        cos_sin_cache,
+        num_tokens,
+        cos_sin_cache.stride(0),
+        NUM_HEADS_Q=num_heads_q,
+        HEADS_STEP=h_step,
+        EVICT_Q_FIRST=bool(evict_q_first),
+        num_warps=4,
+        **launch_kwargs,
+    )
+    return q

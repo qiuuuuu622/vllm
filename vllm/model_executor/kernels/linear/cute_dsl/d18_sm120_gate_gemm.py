@@ -37,9 +37,13 @@ from ._ll_router_common import current_cuda_stream, is_cutedsl_available
 
 logger = logging.getLogger(__name__)
 
+# D19_P1_D18_UNIFIED_GATES_V1
 D18_GATE_MIN_K = 512
 D18_GATE_MIN_N = 16
 D18_GATE_MAX_N = 1024
+D18_GATE_DEFAULT_MAX_DECODE_M = 384
+D18_GATE_DEFAULT_MIN_PREFILL_M = 3072
+D18_GATE_CUBLASLT_MAX_DECODE_M = 320
 D18_COUNTER_STRIDE_INTS = 64  # 256 B/tile: arr (+0 B) & done (+128 B) on distinct L2 lines
 D18_DEFAULT_MAX_TILES = 4096
 D18_DEFAULT_MAX_COUNTERS = D18_DEFAULT_MAX_TILES * D18_COUNTER_STRIDE_INTS
@@ -59,15 +63,24 @@ def d18_gate_mode() -> str:
     except Exception:
         raw = os.getenv("VLLM_D18_SM120_GATE_GEMM", "0")
     val = raw.strip().lower()
-    if val in ("1", "true", "cute", "cutedsl", "streamk", "tma", "on"):
+    if val in ("1", "true", "auto", "cute", "cutedsl", "streamk", "tma", "on"):
         return "cute"
     if val in ("2", "cublaslt", "lt"):
         return "cublaslt"
     return "off"
 
 
+def _d18_ll_bf16_cutoff(n: int, k: int) -> int:
+    """Silicon-verified upper bound (exclusive) where LLBf16SplitK beats D18/mm."""
+    if n >= 256 and k >= 4096:
+        return 49
+    if n <= 128 and k >= 4096:
+        return 65
+    return 1
+
+
 def d18_gate_min_m(n: int, k: int) -> int:
-    """Minimum M routed to D18 (below this, `GateLinear` keeps `LLBf16SplitK`)."""
+    """Minimum M routed to D18 (below this, `GateLinear` keeps `LLBf16SplitK` or `mm`)."""
     try:
         from vllm import envs
 
@@ -81,11 +94,86 @@ def d18_gate_min_m(n: int, k: int) -> int:
     #     degrades to 9.54 us at M=64 where D18 COOP runs in 6.64 us (-2.90 us).
     #   - Draft N=128, K=5120: LLBf16SplitK runs in 3.3-4.24 us for M<=64, and
     #     D18 COOP beats torch.mm across M>=65 (e.g. 5.98 us vs 7.21 us at M=288).
-    if n >= 256 and k >= 4096:
-        return 49
-    if n <= 128 and k >= 4096:
-        return 65
-    return 1
+    return _d18_ll_bf16_cutoff(n, k)
+
+
+def d18_gate_max_decode_m() -> int:
+    """Upper Decode M bound for D18 CuTe-DSL COOP Split-K (default 384)."""
+    try:
+        from vllm import envs
+
+        val = int(
+            getattr(envs, "VLLM_D18_SM120_GATE_MAX_DECODE_M", D18_GATE_DEFAULT_MAX_DECODE_M)
+        )
+    except Exception:
+        val = int(
+            os.getenv(
+                "VLLM_D18_SM120_GATE_MAX_DECODE_M",
+                str(D18_GATE_DEFAULT_MAX_DECODE_M),
+            )
+        )
+    return max(0, val)
+
+
+def d18_gate_min_prefill_m() -> int:
+    """Lower Prefill M bound for D18 CuTe-DSL Persistent TMA (default 3072)."""
+    try:
+        from vllm import envs
+
+        val = int(
+            getattr(envs, "VLLM_D18_SM120_GATE_MIN_PREFILL_M", D18_GATE_DEFAULT_MIN_PREFILL_M)
+        )
+    except Exception:
+        val = int(
+            os.getenv(
+                "VLLM_D18_SM120_GATE_MIN_PREFILL_M",
+                str(D18_GATE_DEFAULT_MIN_PREFILL_M),
+            )
+        )
+    return max(1, val)
+
+
+def d18_gate_config_override() -> str:
+    try:
+        from vllm import envs
+
+        return str(getattr(envs, "VLLM_D18_SM120_GATE_CONFIG", "") or "").strip()
+    except Exception:
+        return os.getenv("VLLM_D18_SM120_GATE_CONFIG", "").strip()
+
+
+def d18_cute_gate_shape_eligible(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    min_m: int | None = None,
+    max_decode_m: int | None = None,
+    min_prefill_m: int | None = None,
+    has_config_override: bool | None = None,
+) -> bool:
+    """Whether `(M, N, K)` lies in a silicon-verified winning D18 CuTe-DSL band.
+
+    Verified bands on SM120 (188 SMs):
+      - Decode COOP Split-K: `M in [min_m, max_decode_m]` (default `49..384` for
+        Target `N=384`, `65..384` for Draft `N=128`; single-wave `<=180` CTAs).
+      - Prefill Persistent TMA (`split_k=1`): `N > 128` and `M >= 3072`.
+    Bypasses Decode boundary replay (`M=448..2048`, e.g. `M=576..704`) where
+    `GATE_64x64x64_W2x2_S4_SK2` regresses (`20.0 us` vs stock `10.2 us`).
+    """
+    eff_min_m = d18_gate_min_m(n, k) if min_m is None else min_m
+    if m < eff_min_m:
+        return False
+    has_ov = (
+        bool(d18_gate_config_override())
+        if has_config_override is None
+        else has_config_override
+    )
+    if has_ov:
+        return True
+    eff_max_dec = d18_gate_max_decode_m() if max_decode_m is None else max_decode_m
+    eff_min_pf = d18_gate_min_prefill_m() if min_prefill_m is None else min_prefill_m
+    return m <= eff_max_dec or (n > 128 and m >= eff_min_pf)
 
 
 def d18_gate_autotune_enabled() -> bool:
@@ -401,7 +489,7 @@ class _CublasLtGateEngine:
 
         # Fast-path explicit verified pins before running heuristic sweep.
         if not autotune and k == 5120 and n == 384:
-            if 64 < m <= 384:
+            if 64 < m <= D18_GATE_CUBLASLT_MAX_DECODE_M:
                 for stg in (15, 12, 10):
                     pinned = self._try_explicit_algo(
                         op_desc,
@@ -495,7 +583,7 @@ class _CublasLtGateEngine:
                 return None
 
             if not autotune:
-                if 64 < m <= 384 and n == 384:
+                if 64 < m <= D18_GATE_CUBLASLT_MAX_DECODE_M and n == 384:
                     for cand in candidates:
                         if cand.tile_id == 18 and cand.splitk == 12:
                             return cand
@@ -2283,28 +2371,26 @@ def d18_sm120_gate_gemm_forward(
     if not x.is_contiguous():
         x = x.contiguous()
 
-    # Preserve LLBf16SplitK below the shape-aware min-M cutoff when enabled.
-    if allow_ll_bf16 and m < d18_gate_min_m(n, k):
+    # Preserve LLBf16SplitK strictly within its winning low-M cutoff (<=48 / <=64),
+    # never routing M > 64 into ll_bf16_gemm when VLLM_D18_SM120_GATE_MIN_M > 64.
+    if allow_ll_bf16 and m < _d18_ll_bf16_cutoff(n, k):
         from .ll_bf16 import ll_bf16_gemm
 
         return ll_bf16_gemm(x, weight, output_dtype=out_dtype)
 
     eff_mode = d18_gate_mode() if mode is None else mode
     if eff_mode == "cute":
-        # Guard sub-wave Prefill bands where stock cuBLAS split-K is faster
-        # (M in (768, 3072) on N>128, or M > 768 on narrow N<=128).
-        use_cute_band = (
-            m <= 768
-            or (n > 128 and m >= 3072)
-        )
-        if use_cute_band:
+        # Route strictly verified Decode COOP (M in [min_m, 384]) and Prefill TMA
+        # (N > 128, M >= 3072); bypass Decode boundary M=385..3071 (e.g. M=704).
+        if d18_cute_gate_shape_eligible(m, n, k):
             out = run_sm120_cute_gate_gemm(x, weight, out_dtype=out_dtype)
             if out is not None:
                 return out
     elif eff_mode == "cublaslt":
-        out = run_sm120_cublaslt_gate_gemm(x, weight, out_dtype=out_dtype)
-        if out is not None:
-            return out
+        if d18_gate_min_m(n, k) <= m <= D18_GATE_CUBLASLT_MAX_DECODE_M:
+            out = run_sm120_cublaslt_gate_gemm(x, weight, out_dtype=out_dtype)
+            if out is not None:
+                return out
 
     # Clean pure-BF16 fallback (FP32 accumulation, zero quantization)
     if out_is_fp32:

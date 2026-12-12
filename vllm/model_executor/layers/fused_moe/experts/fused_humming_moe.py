@@ -406,11 +406,18 @@ def _d17_validate_sm120_mxfp8_mxfp4_cfg(
     if len(bs) != 3 or len(ws) != 3:
         return False
     block_m, block_n, block_k = bs
+    allow_partial_k = (
+        bool(getattr(envs, "VLLM_D20_HUMMING_W2_K288", False))
+        and block_k == 64
+        and layer_config.shape_k % 32 == 0
+        and not getattr(layer_config, "use_raw_weight", False)
+        and not getattr(layer_config, "use_flat_weight", False)
+    )
     if (
         block_n <= 0
         or block_k <= 0
         or layer_config.shape_n % block_n != 0
-        or layer_config.shape_k % block_k != 0
+        or (layer_config.shape_k % block_k != 0 and not allow_partial_k)
     ):
         return False
     num_stages = int(cfg.get("num_stages", 4))
@@ -560,6 +567,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
         return _merge_tuning_intervals(refined)
 
     num_experts = int(layer_config.num_experts)
+    d21_masked_on = bool(getattr(envs, "VLLM_D21_HUMMING_MASKED_TUNE", False))
     enable_decode = mode in ("all", "decode_only") and (
         gemm_type == HummingGemmType.GROUPED_MASKED
     )
@@ -567,15 +575,26 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
         HummingGemmType.GROUPED_MASKED,
         HummingGemmType.GROUPED_CONTIGUOUS,
     )
-    # Gate Prefill 80x256x128 to valid_shape_m > max(4096, 64 * E) so both
-    # E=48 (M=11151) and 5P EP4 E=100 (M=16896) hit 80x256x128 while small
-    # partial chunks stay on smaller block_m.
-    prefill_cut = max(4096, 64 * num_experts) + 1
+    # Gate Prefill 80x256x128: D20 uses max(4096, 64 * E) + 1; D21-1 raises to
+    # max(4096, 128 * E) + 1 so 5P/1P EP4 E=96/100 vm=4096..11151 keep
+    # (48/64, 256, 64) stg=6 ws=1 while b11040 vm>=16896 still hit 80x256x128.
+    prefill_cut = (
+        max(4096, 128 * num_experts) + 1
+        if d21_masked_on
+        else max(4096, 64 * num_experts) + 1
+    )
+    decode_upper = (
+        max(_SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M, prefill_cut)
+        if d21_masked_on
+        else _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M
+    )
 
     # Collect boundary cuts so each rule applies cleanly to exact M ranges.
     cuts: list[int] = [prefill_cut, _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M]
     if enable_decode:
         cuts.extend([33, 1025])
+        if d21_masked_on and 4 <= num_experts <= 18:
+            cuts.extend([56 * num_experts, 90 * num_experts])
         for lo, hi, cfg in tuning_config:
             if isinstance(cfg, dict) and "block_shape" in cfg:
                 bm = int(cfg["block_shape"][0])
@@ -635,8 +654,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             refined.append([lo, hi, new_cfg])
             continue
 
-        # 2) Decode overrides (GROUPED_MASKED, valid_shape_m <= 8192)
-        if enable_decode and hi <= _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M:
+        # 2) Decode / sub-prefill_cut overrides (GROUPED_MASKED)
+        if enable_decode and hi <= decode_upper:
             # 2a) Track 1B low-M (M <= 32, E <= 8)
             if low_m_template is not None and hi <= 33 and lo >= 4:
                 for k in (
@@ -654,17 +673,41 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             bs = tuple(new_cfg.get("block_shape", ()))
             ws = tuple(new_cfg.get("warp_shape", ()))
             if len(bs) == 3 and len(ws) == 3 and new_cfg.get("mma_type") == "mxmma":
+                # D21-1: Fix Sm120Heuristics sawtooth drop (64 -> 48 -> 64) for
+                # 4 <= E <= 18 in [56*E, 90*E] by upgrading (48, 256, 64) to
+                # (64, 256, 64) stg=6 evict_weights_first=True.
+                if (
+                    d21_masked_on
+                    and 4 <= num_experts <= 18
+                    and bs == (48, 256, 64)
+                    and bool(new_cfg.get("use_warp_spec", False))
+                    and lo >= 56 * num_experts
+                    and hi <= 90 * num_experts
+                ):
+                    cand_sawtooth = dict(new_cfg)
+                    cand_sawtooth["block_shape"] = (64, 256, 64)
+                    cand_sawtooth["warp_shape"] = (64, 32, 64)
+                    cand_sawtooth["num_stages"] = 6
+                    cand_sawtooth["evict_weights_first"] = True
+                    if _d17_validate_sm120_mxfp8_mxfp4_cfg(
+                        layer_config, gemm_type, cand_sawtooth
+                    ):
+                        new_cfg = cand_sawtooth
+                        bs = (64, 256, 64)
+                        ws = (64, 32, 64)
+
                 bm = int(bs[0])
                 # 2b) Fix sm120.py:252 `block_m / 2` bug -> evict_weights_first=True
                 # whenever tokens_per_expert <= block_m (at most 1 M-tile/expert).
                 if hi <= num_experts * bm + 1:
                     new_cfg["evict_weights_first"] = True
 
-                # 2c) Track 1A Decode & Draft (32 < M <= 8192, E in 4..18):
+                # 2c) Track 1A Decode & Draft (and D21-1 5P/1P EP4 up to E<=128):
                 # Upgrade num_stages 4 -> 6 on warp-specialized (32/48/64, 256, 64).
+                max_2c_experts = 128 if d21_masked_on else 18
                 if (
                     lo >= 33
-                    and 4 <= num_experts <= 18
+                    and 4 <= num_experts <= max_2c_experts
                     and bs in ((32, 256, 64), (48, 256, 64), (64, 256, 64))
                     and bool(new_cfg.get("use_warp_spec", False))
                 ):
@@ -726,6 +769,162 @@ def _indexed_stream_k_off_cut(
     return lo
 
 
+_D20_INDEXED_W13_PROFILES: dict[
+    str, tuple[tuple[int, int, int], tuple[int, int, int], int, int, bool]
+] = {
+    # PAD_N=64 (BN=64, N=576, K=5120) — all verified 0/0 spills via sm_120a nvcc
+    "bk128_c2_s6": ((16, 64, 128), (16, 16, 128), 2, 6, False),
+    "bk128_c3_s4": ((16, 64, 128), (16, 16, 128), 3, 4, False),
+    "bk128_c4_s3": ((16, 64, 128), (16, 16, 128), 4, 3, False),
+    "bk256_kw1_c2_s3": ((16, 64, 256), (16, 16, 256), 2, 3, False),
+    "bk256_kw2_c2_s3": ((16, 64, 256), (16, 32, 128), 2, 3, False),
+    "bk128_mw2_c4_s3": ((16, 64, 128), (16, 32, 128), 4, 3, False),
+    "bk64_c3_s4": ((16, 64, 64), (16, 16, 64), 3, 4, False),
+    "bk128_ws1_c2_s6": ((16, 64, 128), (16, 16, 128), 2, 6, True),
+    "bk256_ws1_c2_s3": ((16, 64, 256), (16, 32, 128), 2, 3, True),
+    # PAD_N=128 (BN=128, N=640, K=5120) — verified 0/0 spills via sm_120a nvcc
+    "bn128_bk128_c2_s4": ((16, 128, 128), (16, 32, 128), 2, 4, False),
+    "bn128_bk256_c2_s2": ((16, 128, 256), (16, 32, 256), 2, 2, False),
+    "bn128_bk128_ws1_c2_s4": ((16, 128, 128), (16, 32, 128), 2, 4, True),
+}
+
+_D20_INDEXED_W2_PROFILES: dict[
+    str, tuple[tuple[int, int, int], tuple[int, int, int], int, int, bool]
+] = {
+    # PAD_N=64 (K=320, bk=64) — verified 0/0 spills via sm_120a nvcc
+    "w2_bn128_wn16_c2_s4": ((16, 128, 64), (16, 16, 64), 2, 4, False),
+    "w2_bn128_wn32_c2_s4": ((16, 128, 64), (16, 32, 64), 2, 4, False),
+    "w2_bn64_wn16_c3_s4": ((16, 64, 64), (16, 16, 64), 3, 4, False),
+    "w2_bn64_wn16_c4_s4": ((16, 64, 64), (16, 16, 64), 4, 4, False),
+    # PAD_N=128 (K=384, bk=128) — verified 0/0 spills via sm_120a nvcc
+    "w2_p128_bn128_wn16_c2_s3": ((16, 128, 128), (16, 16, 128), 2, 3, False),
+    "w2_p128_bn128_wn32_c2_s3": ((16, 128, 128), (16, 32, 128), 2, 3, False),
+}
+
+
+def _d20_indexed_w2_2cta_enabled() -> bool:
+    raw = str(envs.VLLM_D20_HUMMING_INDEXED_W2_2CTA).strip().lower()
+    if raw in ("", "auto"):
+        return bool(envs.VLLM_D20_HUMMING_INDEXED_W13_2CTA)
+    return raw in ("1", "true", "yes", "on")
+
+
+def _d20_parse_indexed_profile() -> tuple[str | None, str | None]:
+    raw = str(envs.VLLM_D20_HUMMING_INDEXED_PROFILE).strip()
+    if not raw:
+        return None, None
+    w13_prof: str | None = None
+    w2_prof: str | None = None
+    for part in (p.strip() for p in raw.split(",") if p.strip()):
+        if "=" in part:
+            k, v = (x.strip() for x in part.split("=", 1))
+            if k == "w13":
+                w13_prof = v
+            elif k == "w2":
+                w2_prof = v
+        elif part.startswith("w2_"):
+            w2_prof = part
+        else:
+            w13_prof = part
+    return w13_prof, w2_prof
+
+
+def _d20_select_indexed_multi_cta_candidate(
+    layer_config: "HummingLayerConfig",
+    gemm_type: "HummingGemmType",
+    tma_base: dict[str, Any],
+    *,
+    bm: int,
+    bn: int,
+    shape_n: int,
+    shape_k: int,
+    disable_sk: bool,
+) -> dict[str, Any] | None:
+    """D20-1b SM120 INDEXED multi-CTA candidate selector for W13 and W2."""
+    if bm != 16 or not disable_sk:
+        return None
+    w13_prof, w2_prof = _d20_parse_indexed_profile()
+
+    specs: list[tuple[tuple[int, int, int], tuple[int, int, int], int, int, bool]] = []
+    # Deep-K narrow-N W13 regime (e.g. N=576/640, K=5120): replace 1-CTA
+    # block_k=512 (smem=80KB, 4 K-warps) with 0-spill 2+ CTA/SM kw=1 tiles.
+    if (
+        envs.VLLM_D20_HUMMING_INDEXED_W13_2CTA
+        and shape_k >= 2048
+        and shape_n <= 1024
+        and bn in (64, 128)
+    ):
+        if w13_prof == "base":
+            return None
+        if w13_prof is not None and w13_prof in _D20_INDEXED_W13_PROFILES:
+            specs.append(_D20_INDEXED_W13_PROFILES[w13_prof])
+        elif bn == 64:
+            specs.extend(
+                [
+                    _D20_INDEXED_W13_PROFILES["bk128_c2_s6"],
+                    _D20_INDEXED_W13_PROFILES["bk256_kw1_c2_s3"],
+                    _D20_INDEXED_W13_PROFILES["bk128_c3_s4"],
+                ]
+            )
+        else:
+            specs.extend(
+                [
+                    _D20_INDEXED_W13_PROFILES["bn128_bk128_c2_s4"],
+                    _D20_INDEXED_W13_PROFILES["bn128_bk256_c2_s2"],
+                ]
+            )
+    # Shallow-K wide-N W2 regime (e.g. N=5120, K=320 pad64 -> bk=64, 5 k-tiles):
+    # D19 missed 2 CTAs/SM because num_k_tiles=5 > 4, and naive BN=256 ctas=2
+    # spills 2KB/thread. BN=128 WN=16 ctas=2 stg=4 is 128 regs & 0/0 spills.
+    elif (
+        _d20_indexed_w2_2cta_enabled()
+        and shape_k <= 512
+        and shape_n >= 2048
+        and shape_n % 128 == 0
+    ):
+        if w2_prof == "w2_base":
+            return None
+        if w2_prof is not None and w2_prof in _D20_INDEXED_W2_PROFILES:
+            specs.append(_D20_INDEXED_W2_PROFILES[w2_prof])
+        elif shape_k % 128 != 0 and shape_k % 64 == 0:
+            specs.extend(
+                [
+                    _D20_INDEXED_W2_PROFILES["w2_bn128_wn16_c2_s4"],
+                    _D20_INDEXED_W2_PROFILES["w2_bn128_wn32_c2_s4"],
+                ]
+            )
+        else:
+            # PAD_N=128 W2 (K=384, bk=128) is already 2 CTAs/SM (106r, 0 spills)
+            # under D19; keep unless explicitly overridden via profile.
+            return None
+    else:
+        return None
+
+    for bs_cand, ws_cand, ctas_cand, stg_cand, wspec_cand in specs:
+        _, cand_bn, cand_bk = bs_cand
+        if shape_n % cand_bn != 0 or shape_k % cand_bk != 0:
+            continue
+        max_stg = min(stg_cand, max(2, shape_k // cand_bk))
+        for srm in ("last_stage", "all_stages"):
+            for stages in range(max_stg, 1, -1):
+                cand = dict(tma_base)
+                cand.update(
+                    block_shape=bs_cand,
+                    warp_shape=ws_cand,
+                    num_ctas_per_sm=ctas_cand,
+                    num_stages=stages,
+                    smem_reuse_mode=srm,
+                    use_warp_spec=wspec_cand,
+                    use_stream_k=False,
+                    evict_weights_first=True,
+                )
+                if _d17_validate_sm120_mxfp8_mxfp4_cfg(
+                    layer_config, gemm_type, cand
+                ):
+                    return cand
+    return None
+
+
 def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
     layer_config: "HummingLayerConfig",
     tuning_config: list[list[Any]],
@@ -735,19 +934,28 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
     use_batch_invariant: bool,
     num_sms: int = 188,
 ) -> list[list[Any]]:
-    """D19-TP8 SM120 INDEXED MXFP8xMXFP4 tuning refinement.
+    """D19-TP8 + D20-1b SM120 INDEXED MXFP8xMXFP4 tuning refinement.
 
     Promotes cp.async low-bit INDEXED tiles to TMA-B (`use_tma_b=True`,
     `use_tma_a=False`, `use_tma_c=False`), fixes `evict_weights_first=True`
     for `tokens_per_expert <= block_m`, disables Stream-K once output tiles
     reach `2 * num_sms`, and fits the deepest SMEM/register-legal pipeline
-    stages while preserving `block_m` alignment across w13/w2 and D18-1
+    stages while preserving `block_m` alignment across w13/w2 and D18-1/D20-1a
     fused W13+SiLU+MXFP8 compatibility.
+
+    When `VLLM_D20_HUMMING_INDEXED_W13_2CTA=1`, additionally reshapes 1-CTA
+    deep-K W13 (`block_k=512`, `smem=80KB`) and shallow-K W2 (`K=320`) tiles
+    into spill-free 2+ CTA/SM configs verified on SM120 (`sm_120a`).
     """
     from vllm.utils.humming import GemmType as HummingGemmType
 
+    d19_on = bool(envs.VLLM_D19_HUMMING_INDEXED_SM120_TUNE)
+    d20_on = bool(envs.VLLM_D20_HUMMING_INDEXED_W13_2CTA) or (
+        str(envs.VLLM_D20_HUMMING_INDEXED_W2_2CTA).strip().lower()
+        in ("1", "true", "yes", "on")
+    )
     if not (
-        envs.VLLM_D19_HUMMING_INDEXED_SM120_TUNE
+        (d19_on or d20_on)
         and tuning_config
         and has_humming()
         and gemm_type == HummingGemmType.INDEXED
@@ -799,7 +1007,19 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
             continue
 
         bm, bn, bk = map(int, bs)
-        if bk <= 0 or bn <= 0 or shape_k % bk != 0 or shape_n % bn != 0:
+        allow_partial_k = (
+            getattr(envs, "VLLM_D20_HUMMING_W2_K288", False)
+            and bk == 64
+            and shape_k % 32 == 0
+            and not getattr(layer_config, "use_raw_weight", False)
+            and not getattr(layer_config, "use_flat_weight", False)
+        )
+        if (
+            bk <= 0
+            or bn <= 0
+            or (shape_k % bk != 0 and not allow_partial_k)
+            or shape_n % bn != 0
+        ):
             refined.append([lo, hi, new_cfg])
             continue
 
@@ -812,7 +1032,7 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
         if disable_sk:
             new_cfg["use_stream_k"] = False
 
-        num_k_tiles = max(2, shape_k // bk)
+        num_k_tiles = max(2, math.ceil(shape_k / bk))
         cur_ctas = int(new_cfg.get("num_ctas_per_sm", 1))
         # Build TMA-B-only base (INDEXED requires use_tma_a/c/as/as2=False).
         tma_base = dict(new_cfg)
@@ -826,32 +1046,44 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
             use_warp_spec=False,
             output_chunk_rows=0,
         )
-        # Cap stages at 4 when bk==64 & wspec=False (hard livelock guard).
-        max_stage_cap = 4 if bk == 64 else 6
-        max_stages = min(max_stage_cap, num_k_tiles)
         chosen: dict[str, Any] | None = None
-        # For shallow-K (e.g. W2 K=320/384), prefer 2 CTAs/SM when legal.
-        cta_order = (
-            (2, cur_ctas)
-            if (num_k_tiles <= 4 and cur_ctas == 1 and disable_sk)
-            else (cur_ctas,)
-        )
-        for ctas in cta_order:
-            for srm in ("last_stage", "all_stages"):
-                for stages in range(max_stages, 1, -1):
-                    cand = dict(tma_base)
-                    cand["num_ctas_per_sm"] = ctas
-                    cand["smem_reuse_mode"] = srm
-                    cand["num_stages"] = stages
-                    if _d17_validate_sm120_mxfp8_mxfp4_cfg(
-                        layer_config, gemm_type, cand
-                    ):
-                        chosen = cand
+        if d20_on:
+            chosen = _d20_select_indexed_multi_cta_candidate(
+                layer_config,
+                gemm_type,
+                tma_base,
+                bm=bm,
+                bn=bn,
+                shape_n=shape_n,
+                shape_k=shape_k,
+                disable_sk=disable_sk,
+            )
+        if chosen is None and d19_on:
+            # Cap stages at 4 when bk==64 & wspec=False (hard livelock guard).
+            max_stage_cap = 4 if bk == 64 else 6
+            max_stages = min(max_stage_cap, num_k_tiles)
+            # For shallow-K (e.g. W2 K=320/384), prefer 2 CTAs/SM when legal.
+            cta_order = (
+                (2, cur_ctas)
+                if (num_k_tiles <= 4 and cur_ctas == 1 and disable_sk)
+                else (cur_ctas,)
+            )
+            for ctas in cta_order:
+                for srm in ("last_stage", "all_stages"):
+                    for stages in range(max_stages, 1, -1):
+                        cand = dict(tma_base)
+                        cand["num_ctas_per_sm"] = ctas
+                        cand["smem_reuse_mode"] = srm
+                        cand["num_stages"] = stages
+                        if _d17_validate_sm120_mxfp8_mxfp4_cfg(
+                            layer_config, gemm_type, cand
+                        ):
+                            chosen = cand
+                            break
+                    if chosen is not None:
                         break
                 if chosen is not None:
                     break
-            if chosen is not None:
-                break
 
         if chosen is not None:
             refined.append([lo, hi, chosen])
@@ -1070,6 +1302,37 @@ def _float_to_u32_bits(value: float) -> int:
     return int(struct.unpack("<I", struct.pack("<f", float(value)))[0])
 
 
+# D19_P1_D18_UNIFIED_GATES_V1: automatic regime gate thresholds for D18-1.
+# EpilogueFusedSiluMxfp8 requires use_stream_k=False (nonlinear SiLU*Mul +
+# dynamic group-32 UE8M0 amax cannot reduce across K-splits without an extra
+# GMEM partial buffer). Keep it active for pure TP8 (ep_size==1, E=384),
+# Prefill (valid_shape_m >= 4096), and single-wave Decode (<= 288), while
+# automatically bypassing EP>1 multi-wave skew (288 < valid_shape_m < 4096)
+# so Humming's native use_stream_k=True prevents cross-rank stragglers.
+_D18_W13_FUSED_SINGLE_WAVE_MAX_M = 288
+_D18_W13_FUSED_PREFILL_MIN_M = 4096
+
+
+def should_use_d18_w13_fused_silu_mxfp8(
+    *,
+    ep_size: int,
+    valid_shape_m: int,
+    auto_gate: bool = True,
+    single_wave_max_m: int = _D18_W13_FUSED_SINGLE_WAVE_MAX_M,
+    prefill_min_m: int = _D18_W13_FUSED_PREFILL_MIN_M,
+) -> bool:
+    """Return True when D18-1 fused W13 SiLU*Mul+MXFP8 epilogue should execute."""
+    if not auto_gate:
+        return True
+    if ep_size <= 1:
+        return True
+    if valid_shape_m >= prefill_min_m:
+        return True
+    if valid_shape_m <= single_wave_max_m:
+        return True
+    return False
+
+
 def _adapt_tuning_config_for_fused_silu_mxfp8(
     tuning_config: list[list[Any]],
 ) -> list[list[Any]]:
@@ -1168,12 +1431,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.locks = create_humming_locks(moe_config.device)
         self.num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
+        self._ep_size: int = int(getattr(moe_config, "ep_size", 1))
         self.quant_config = humming_quant_config
         self._sliced_humming_configs: dict[tuple[str, int], Any] = {}
         self._sliced_tuning_config_strs: dict[
-            tuple[str, int, bool, int | None], str
+            tuple[str, int, bool, int | None, bool], str
         ] = {}
         self._w13_fused_silu_mxfp8: bool = False
+        self._w13_fused_auto_gate: bool = False
+        self._w13_fused_can_bypass: bool = False
         self._w13_fused_activation: MoEActivation | None = None
         self._w13_fused_compute_config_str: str = "{}"
         self._init_w13_fused_silu_mxfp8(moe_config, humming_quant_config)
@@ -1226,6 +1492,22 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             )
         clamped, limit, alpha, beta = params
         self._w13_fused_silu_mxfp8 = True
+        self._w13_fused_auto_gate = bool(
+            getattr(envs, "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE", True)
+        )
+        # Harmonize P1 EP>1 auto-gate with D20-1a INDEXED fused W13:
+        # keep pure TP8 (ep_size==1) and D20-1a INDEXED-only runs always fused,
+        # while EP>1 D18-1 runs retain P1's multi-wave skew auto-gate.
+        d20_indexed_only = (
+            bool(getattr(envs, "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8", False))
+            and self.humming_gemm_type() == _hm.GemmType.INDEXED
+            and not bool(getattr(envs, "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", False))
+        )
+        self._w13_fused_can_bypass = (
+            self._w13_fused_auto_gate
+            and self._ep_size > 1
+            and not d20_indexed_only
+        )
         self._w13_fused_activation = moe_config.activation
         self._w13_fused_epilogue_fields = {
             "epilogue_fused_silu_mxfp8": True,
@@ -1239,11 +1521,27 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         }
         logger.info_once(
             "Enabled D18 Humming W13 fused SiLU*Mul+MXFP8 epilogue "
-            "(gemm=%s, clamped=%s, limit=%s, round_bf16=%s).",
+            "(gemm=%s, ep_size=%d, auto_gate=%s, clamped=%s, limit=%s, round_bf16=%s).",
             self.humming_gemm_type().value,
+            self._ep_size,
+            self._w13_fused_auto_gate,
             clamped,
             limit if clamped else None,
             self._w13_fused_epilogue_fields["epilogue_silu_round_bf16"],
+        )
+
+    def _should_use_w13_fused_silu_mxfp8(self, valid_shape_m: int) -> bool:
+        if not self._w13_fused_silu_mxfp8:
+            return False
+        if not self._w13_fused_can_bypass:
+            return True
+        auto_gate = bool(
+            getattr(envs, "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE", self._w13_fused_auto_gate)
+        )
+        return should_use_d18_w13_fused_silu_mxfp8(
+            ep_size=self._ep_size,
+            valid_shape_m=valid_shape_m,
+            auto_gate=auto_gate,
         )
 
     def init_humming_moe(self):
@@ -1294,13 +1592,24 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             l2_cache_size=l2_cache_size,
             num_sms=num_sms,
         )
+        self.w13_unfused_tuning_config = self.w13_tuning_config
+        self.w13_unfused_tuning_config_str = json.dumps(
+            self.w13_unfused_tuning_config
+        )
         if self._w13_fused_silu_mxfp8:
-            self.w13_tuning_config = _adapt_tuning_config_for_fused_silu_mxfp8(
-                self.w13_tuning_config
+            self.w13_fused_tuning_config = _adapt_tuning_config_for_fused_silu_mxfp8(
+                self.w13_unfused_tuning_config
             )
+            self.w13_fused_tuning_config_str = json.dumps(
+                self.w13_fused_tuning_config
+            )
+            self.w13_tuning_config = self.w13_fused_tuning_config
             self._w13_fused_compute_config_str = json.dumps(
                 {**self.compute_config, **self._w13_fused_epilogue_fields}
             )
+        else:
+            self.w13_fused_tuning_config = self.w13_tuning_config
+            self.w13_fused_tuning_config_str = self.w13_unfused_tuning_config_str
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
@@ -1398,12 +1707,21 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         *,
         disable_pdl: bool = False,
         num_sms: int | None = None,
+        fused: bool | None = None,
     ) -> str:
-        default_str = (
-            self.w13_tuning_config_str
+        use_fused = (
+            (self._w13_fused_silu_mxfp8 if fused is None else bool(fused))
             if sublayer_name == "w13"
-            else self.w2_tuning_config_str
+            else False
         )
+        if sublayer_name == "w13":
+            default_str = (
+                self.w13_fused_tuning_config_str
+                if use_fused
+                else self.w13_unfused_tuning_config_str
+            )
+        else:
+            default_str = self.w2_tuning_config_str
         if (
             not disable_pdl
             and num_sms is None
@@ -1411,16 +1729,19 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         ):
             return default_str
         effective_experts = self.num_experts if num_experts is None else num_experts
-        key = (sublayer_name, effective_experts, disable_pdl, num_sms)
+        key = (sublayer_name, effective_experts, disable_pdl, num_sms, use_fused)
         cached = self._sliced_tuning_config_strs.get(key)
         if cached is not None:
             return cached
         if effective_experts == self.num_experts or not has_humming():
-            base_cfg = (
-                self.w13_tuning_config
-                if sublayer_name == "w13"
-                else self.w2_tuning_config
-            )
+            if sublayer_name == "w13":
+                base_cfg = (
+                    self.w13_fused_tuning_config
+                    if use_fused
+                    else self.w13_unfused_tuning_config
+                )
+            else:
+                base_cfg = self.w2_tuning_config
             if isinstance(base_cfg, list) and (disable_pdl or num_sms is not None):
                 updated = base_cfg
                 if disable_pdl:
@@ -1456,7 +1777,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=use_batch_invariant,
             l2_cache_size=l2_cache_size,
         )
-        if sublayer_name == "w13" and self._w13_fused_silu_mxfp8:
+        if sublayer_name == "w13" and use_fused:
             tuning_cfg = _adapt_tuning_config_for_fused_silu_mxfp8(tuning_cfg)
         if disable_pdl:
             tuning_cfg = _disable_pdl_in_tuning_config(tuning_cfg)
@@ -1479,11 +1800,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         scatter_idx: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         expert_slice: tuple[int, int] | None = None,
+        paired_gate_up: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         from vllm.model_executor.layers.quantization.utils.humming.activation import (
             get_humming_activation,
         )
         from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
+            contiguous_paired_gated_activation_mxfp8,
             masked_activation_params,
             masked_gated_activation,
             masked_gated_activation_mxfp8,
@@ -1577,13 +1900,48 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                     workspace_group_scales,
                     expert_tokens,
                     masked_params,
+                    paired_gate_up=paired_gate_up,
                 )
             else:
                 inputs = masked_gated_activation(
-                    inputs, quanted_input, expert_tokens, masked_params
+                    inputs,
+                    quanted_input,
+                    expert_tokens,
+                    masked_params,
+                    paired_gate_up=paired_gate_up,
                 )
                 group_scales_out = None
+        elif (
+            paired_gate_up
+            and layout == "normal"
+            and activation is not None
+            and quanted_input is not None
+            and workspace_group_scales is not None
+            and token_scales is None
+            and not has_transform
+            and masked_mxfp8_supported(config, quanted_input.size(1))
+            and masked_activation_params(activation, self.activation_config) is not None
+        ):
+            contig_params = masked_activation_params(
+                activation, self.activation_config
+            )
+            assert contig_params is not None
+            inputs, group_scales_out = contiguous_paired_gated_activation_mxfp8(
+                inputs,
+                quanted_input,
+                workspace_group_scales,
+                contig_params,
+                num_valid_tokens=num_valid_tokens,
+            )
         else:
+            if paired_gate_up and activation is not None:
+                # Convert [g0, u0, ...] -> [g0..g_{N-1}, u0..u_{N-1}] for generic fallback.
+                inputs = (
+                    inputs.view(*inputs.shape[:-1], -1, 2)
+                    .transpose(-2, -1)
+                    .contiguous()
+                    .view_as(inputs)
+                )
             # Module attribute, not a function-level import: importing from the
             # lazy facade inside a hot function costs a failed `__path__` lookup
             # per call.
@@ -1935,7 +2293,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 cols, dtype = group_scale
                 buffer_metas[name] = {"shape": (rows, cols), "dtype": dtype}
 
-        if self._w13_fused_silu_mxfp8:
+        if self._w13_fused_silu_mxfp8 and not self._w13_fused_can_bypass:
             required_buffers = [
                 "quanted_down_input",
                 "down_output",
@@ -2442,11 +2800,14 @@ class HummingIndexedExperts(HummingExpertsBase):
             group_scales=buffers.get("w13_group_scales", None),
         )
 
-        if self._w13_fused_silu_mxfp8:
+        valid_shape_m = int(moe_kwargs1["valid_shape_m"])
+        use_fused_w13 = self._should_use_w13_fused_silu_mxfp8(valid_shape_m)
+        if use_fused_w13:
             assert activation == self._w13_fused_activation
             fused_kwargs1 = {
                 **moe_kwargs1,
                 "compute_config": self._w13_fused_compute_config_str,
+                "tuning_config": self.w13_fused_tuning_config_str,
             }
             w2_scales = buffers["w2_group_scales"]
             self.humming_forward(
@@ -2463,6 +2824,10 @@ class HummingIndexedExperts(HummingExpertsBase):
             input_scale = w2_scales
             input_scale_2 = None
         else:
+            unfused_kwargs1 = {
+                **moe_kwargs1,
+                "tuning_config": self.w13_unfused_tuning_config_str,
+            }
             self.humming_forward(
                 "w13",
                 inputs=inputs,
@@ -2470,8 +2835,17 @@ class HummingIndexedExperts(HummingExpertsBase):
                 input_scale=input_scale,
                 input_scale_2=input_scale_2,
                 outputs=buffers["gate_up_output"],
-                **moe_kwargs1,
+                **unfused_kwargs1,
             )
+            if self._w13_fused_silu_mxfp8:
+                # Only reachable if EP>1 forces INDEXED bypass; deinterleave [g0,u0,...] -> [g|u].
+                gu = buffers["gate_up_output"]
+                gu.copy_(
+                    gu.view(gu.shape[0], -1, 2)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .view_as(gu)
+                )
 
             from vllm.model_executor.layers.quantization.utils.humming.indexed_activation_quant import (  # noqa: E501
                 indexed_gated_activation_quant,
@@ -2575,14 +2949,30 @@ class HummingIndexedExperts(HummingExpertsBase):
                     expert_map=expert_map,
                     ignore_invalid_experts=True,
                 )[:3]
-                use_fused_w13 = sub == "w13" and self._w13_fused_silu_mxfp8
+                use_fused_w13 = sub == "w13" and self._should_use_w13_fused_silu_mxfp8(
+                    rep_m
+                )
+                if sub == "w13":
+                    bucket_out = (
+                        bufs["quanted_down_input"]
+                        if use_fused_w13
+                        else bufs["gate_up_output"]
+                    )
+                    bucket_tuning_str = (
+                        self.w13_fused_tuning_config_str
+                        if use_fused_w13
+                        else self.w13_unfused_tuning_config_str
+                    )
+                else:
+                    bucket_out = out
+                    bucket_tuning_str = tuning_str
                 self.humming_forward(
                     sub,
                     inputs=inp,
                     weight=weight,
                     input_scale=sc1,
                     input_scale_2=sc2,
-                    outputs=out,
+                    outputs=bucket_out,
                     output_scale=bufs["w2_group_scales"] if use_fused_w13 else None,
                     sorted_ids=s_ids,
                     expert_ids=e_ids,
@@ -2593,7 +2983,7 @@ class HummingIndexedExperts(HummingExpertsBase):
                         if use_fused_w13
                         else self.compute_config_str
                     ),
-                    tuning_config=tuning_str,
+                    tuning_config=bucket_tuning_str,
                     valid_shape_m=rep_m,
                 )
             return len(buckets)
@@ -2797,7 +3187,8 @@ class HummingGroupedExperts(HummingExpertsBase):
             num_valid_tokens=num_valid_tokens,
         )
 
-        if self._w13_fused_silu_mxfp8:
+        use_fused_w13 = self._should_use_w13_fused_silu_mxfp8(valid_shape_m)
+        if use_fused_w13:
             assert activation == self._w13_fused_activation
             w2_scales = buffers["w2_group_scales"]
             self.humming_forward(
@@ -2811,7 +3202,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                 valid_shape_m=valid_shape_m,
                 expert_layout=expert_offsets,
                 compute_config=self._w13_fused_compute_config_str,
-                tuning_config=self.w13_tuning_config_str,
+                tuning_config=self.w13_fused_tuning_config_str,
             )
             inputs = buffers["quanted_down_input"]
             input_scale = w2_scales
@@ -2827,7 +3218,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                 valid_shape_m=valid_shape_m,
                 expert_layout=expert_offsets,
                 compute_config=self.compute_config_str,
-                tuning_config=self.w13_tuning_config_str,
+                tuning_config=self.w13_unfused_tuning_config_str,
             )
 
             inputs, input_scale, input_scale_2 = self.process_input(
@@ -2837,6 +3228,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                 group_scales=buffers.get("w2_group_scales", None),
                 activation=activation,
                 num_valid_tokens=expert_offsets[-1:],
+                paired_gate_up=self._w13_fused_silu_mxfp8,
             )
 
         self.humming_forward(
@@ -2905,21 +3297,32 @@ class HummingGroupedExperts(HummingExpertsBase):
             out: torch.Tensor,
         ) -> int:
             key, buckets = buckets_by_sublayer[sub]
-            tuning_str = (
-                self.w13_tuning_config_str
-                if sub == "w13"
-                else self.w2_tuning_config_str
-            )
-            use_fused_w13 = sub == "w13" and self._w13_fused_silu_mxfp8
             for rep_m, block_m in buckets:
                 seen.add((*key, (rep_m, block_m)))
+                use_fused_w13 = sub == "w13" and self._should_use_w13_fused_silu_mxfp8(
+                    rep_m
+                )
+                if sub == "w13":
+                    bucket_out = (
+                        bufs["quanted_down_input"]
+                        if use_fused_w13
+                        else bufs["gate_up_output"]
+                    )
+                    bucket_tuning_str = (
+                        self.w13_fused_tuning_config_str
+                        if use_fused_w13
+                        else self.w13_unfused_tuning_config_str
+                    )
+                else:
+                    bucket_out = out
+                    bucket_tuning_str = self.w2_tuning_config_str
                 self.humming_forward(
                     sub,
                     inputs=inp,
                     weight=weight,
                     input_scale=sc1,
                     input_scale_2=sc2,
-                    outputs=out,
+                    outputs=bucket_out,
                     output_scale=bufs["w2_group_scales"] if use_fused_w13 else None,
                     valid_shape_m=rep_m,
                     expert_layout=expert_offsets,
@@ -2928,7 +3331,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                         if use_fused_w13
                         else self.compute_config_str
                     ),
-                    tuning_config=tuning_str,
+                    tuning_config=bucket_tuning_str,
                 )
             return len(buckets)
 
@@ -3087,7 +3490,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             expert_slice=expert_slice,
         )
 
-        if self._w13_fused_silu_mxfp8:
+        use_fused_w13 = self._should_use_w13_fused_silu_mxfp8(valid_shape_m)
+        if use_fused_w13:
             assert activation == self._w13_fused_activation
             w2_scales = buffers["w2_group_scales"]
             self.humming_forward(
@@ -3106,6 +3510,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                     slice_experts,
                     disable_pdl=expert_slice is not None,
                     num_sms=num_sms,
+                    fused=True,
                 ),
                 expert_slice=expert_slice,
             )
@@ -3128,6 +3533,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                     slice_experts,
                     disable_pdl=expert_slice is not None,
                     num_sms=num_sms,
+                    fused=False,
                 ),
                 expert_slice=expert_slice,
             )
@@ -3140,6 +3546,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 expert_tokens=expert_num_tokens,
                 activation=activation,
                 expert_slice=expert_slice,
+                paired_gate_up=self._w13_fused_silu_mxfp8,
             )
 
         self.humming_forward(
@@ -3241,7 +3648,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             group_scales=buffers.get("w13_group_scales", None),
             expert_tokens=expert_num_tokens,
         )
-        if self._w13_fused_silu_mxfp8:
+        use_fused_w13 = self._should_use_w13_fused_silu_mxfp8(valid_shape_m)
+        if use_fused_w13:
             assert activation == self._w13_fused_activation
             w2_in = buffers["quanted_down_input"]
             w2_scale = buffers["w2_group_scales"]
@@ -3262,6 +3670,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                     None,
                     disable_pdl=False,
                     num_sms=num_sms,
+                    fused=True,
                 ),
             )
         else:
@@ -3280,6 +3689,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                     None,
                     disable_pdl=False,
                     num_sms=num_sms,
+                    fused=False,
                 ),
             )
             w2_in, w2_scale, w2_scale_2 = self.process_input(
@@ -3289,6 +3699,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 group_scales=buffers.get("w2_group_scales", None),
                 expert_tokens=expert_num_tokens,
                 activation=activation,
+                paired_gate_up=self._w13_fused_silu_mxfp8,
             )
         return w2_in, w2_scale, w2_scale_2, valid_shape_m, hidden_dim
 

@@ -1730,6 +1730,11 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     )
 
     tp_group = get_tp_group()
+    from vllm.distributed.device_communicators.pcie_ipc_vocab_all_to_all import (
+        warmup_pcie_ipc_vocab_all_to_all,
+    )
+
+    warmup_pcie_ipc_vocab_all_to_all(tp_group)
     communicator = tp_group.device_communicator
     if not isinstance(communicator, CudaCommunicator):
         return

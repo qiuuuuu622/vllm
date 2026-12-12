@@ -199,6 +199,62 @@ def _make_padded_k_weight(packed_weight: Any) -> Any | None:
 _CUBLAS_MXFP8_MIN_M = 4096
 _CUBLAS_MXFP8_MIN_N = 128
 _CUBLAS_MXFP8_MAX_N = 16384
+_CUBLAS_MXFP8_WIDE_N_MAX = 32768
+
+_B12X_DENSE_GEMM_MOD_PROBED = False
+_B12X_DENSE_GEMM_MOD: Any = None
+
+
+def _get_b12x_dense_gemm_mod() -> Any:
+    global _B12X_DENSE_GEMM_MOD_PROBED, _B12X_DENSE_GEMM_MOD
+    if not _B12X_DENSE_GEMM_MOD_PROBED:
+        _B12X_DENSE_GEMM_MOD_PROBED = True
+        try:
+            from b12x._lib import dense_gemm as _mod
+
+            _B12X_DENSE_GEMM_MOD = _mod
+        except Exception:
+            try:
+                from flashinfer.experimental.b12x._lib import dense_gemm as _mod
+
+                _B12X_DENSE_GEMM_MOD = _mod
+            except Exception:
+                _B12X_DENSE_GEMM_MOD = None
+    return _B12X_DENSE_GEMM_MOD
+
+
+def _d19_prefill_wqb_opt_mode() -> str:
+    """Return Prefill `wq_b` optimization mode (default ``"off"``).
+
+    - ``"rope"`` (`VLLM_D19_PREFILL_WQB_OPT=1|rope`): fused b12x `(128,128,64)`
+      swizzle-16 + in-SMEM Q-RoPE64 epilogue + KV-only insert (non-Engram
+      layers) AND raises cuBLASLt wide-N cap to 32768 (fixing L1/L14 Engram).
+    - ``"cublas"`` (`VLLM_D19_PREFILL_WQB_OPT=cublas`): raises cuBLASLt wide-N
+      cap to 32768 (zero-risk floor for L1/L14).
+    - ``"l2_stripe"`` (`VLLM_D19_PREFILL_WQB_OPT=l2_stripe` or
+      `VLLM_D19_PREFILL_WQB_L2_STRIPE=1`): L2-striped cuBLASLt `wq_b` +
+      immediate in-place Q-RoPE64 per 128-row-aligned stripe + KV-only insert.
+    """
+    raw = os.environ.get("VLLM_D19_PREFILL_WQB_OPT", "0").strip().lower()
+    if raw in ("1", "true", "yes", "on", "rope", "epilogue_rope"):
+        return "rope"
+    if raw in ("cublas", "wide_n"):
+        return "cublas"
+    if raw in ("l2_stripe", "stripe"):
+        return "l2_stripe"
+    l2_raw = os.environ.get("VLLM_D19_PREFILL_WQB_L2_STRIPE", "0").strip().lower()
+    if l2_raw and l2_raw not in ("0", "false", "no", "off"):
+        return "l2_stripe"
+    return "off"
+
+
+def _d19_prefill_wqb_l2_stripe_rows() -> int:
+    raw = os.environ.get("VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS", "1024").strip()
+    try:
+        rows = int(raw)
+    except ValueError:
+        rows = 1024
+    return max(128, (rows // 128) * 128)
 
 
 def _opt14c_m_align_enabled() -> bool:
@@ -381,10 +437,15 @@ def _get_cublas_mxfp8_weight_views(
     n = getattr(packed_weight, "out_features", None)
     in_features = getattr(packed_weight, "in_features", None)
     padded_in_features = getattr(packed_weight, "padded_in_features", None)
+    max_n = (
+        _CUBLAS_MXFP8_WIDE_N_MAX
+        if _d19_prefill_wqb_opt_mode() != "off"
+        else _CUBLAS_MXFP8_MAX_N
+    )
     if (
         not isinstance(n, int)
         or n < _CUBLAS_MXFP8_MIN_N
-        or n > _CUBLAS_MXFP8_MAX_N
+        or n > max_n
         or (n % 16) != 0
         or in_features != k
         or padded_in_features != k
@@ -1055,6 +1116,402 @@ def apply_cublas_mxfp8_packed_linear_out(
     out[head:].copy_(tail_out[:tail])
     if not capturing:
         _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+    return True
+
+
+def apply_b12x_mxfp8_wqb_rope_out(
+    layer: torch.nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    head_dim: int = 512,
+    nope_dim: int = 448,
+    rope_dim: int = 64,
+    min_m: int = 1024,
+) -> bool:
+    """Fused Prefill `wq_b` MXFP8 GEMM + in-SMEM GPT-J Q-RoPE64 epilogue.
+
+    Writes rotated BF16 `Q` directly into `out` (`[M, N]`) using b12x
+    `(128, 128, 64)` (`swizzle_size=16`, `coprime` SF, `defer_consumer_wait`),
+    eliminating the post-GEMM Q-RoPE DRAM read+write pass (`182.7 MB/layer`).
+    Returns False if any guard fails so callers fall back cleanly.
+    """
+    if torch.compiler.is_compiling() or envs.VLLM_BATCH_INVARIANT:
+        return False
+    dense_mod = _get_b12x_dense_gemm_mod()
+    if dense_mod is None or not getattr(
+        dense_mod, "_d19_prefill_wqb_rope_supported", lambda: False
+    )():
+        return False
+    is_prequant = isinstance(x, QuantizedActivation)
+    x_tensor = x.data if is_prequant else x
+    if (
+        not isinstance(x_tensor, torch.Tensor)
+        or not x_tensor.is_cuda
+        or x_tensor.ndim != 2
+        or (
+            x_tensor.dtype != MXFP8_VALUE_DTYPE
+            if is_prequant
+            else x_tensor.dtype != torch.bfloat16
+        )
+        or (is_prequant and x.quant_key != kMxfp8Dynamic)
+        or not x_tensor.is_contiguous()
+        or (x_tensor.data_ptr() % 16) != 0
+        or not out.is_cuda
+        or out.ndim != 2
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or (out.data_ptr() % 16) != 0
+        or not positions.is_cuda
+        or positions.ndim != 1
+        or not positions.is_contiguous()
+        or positions.dtype not in (torch.int32, torch.int64)
+        or not cos_sin_cache.is_cuda
+        or cos_sin_cache.ndim != 2
+        or int(cos_sin_cache.shape[1]) != rope_dim
+        or not cos_sin_cache.is_contiguous()
+        or cos_sin_cache.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        return False
+    m, k = int(x_tensor.shape[0]), int(x_tensor.shape[1])
+    n = int(out.shape[1])
+    if (
+        int(out.shape[0]) != m
+        or int(positions.shape[0]) != m
+        or m < min_m
+        or (k % 128) != 0
+        or rope_dim != 64
+        or head_dim != nope_dim + rope_dim
+        or (nope_dim % 64) != 0
+        or (n % head_dim) != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+
+    packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
+    if packed_weight is None:
+        return False
+    if (
+        getattr(packed_weight, "out_features", None) != n
+        or getattr(packed_weight, "in_features", None) != k
+        or getattr(packed_weight, "padded_in_features", None) != k
+    ):
+        return False
+    weight_obj = getattr(packed_weight, "weight", None)
+    if weight_obj is None:
+        return False
+    w_val = getattr(weight_obj, "values", None)
+    w_smma = getattr(weight_obj, "scale_mma", None)
+    if (
+        not isinstance(w_val, torch.Tensor)
+        or not isinstance(w_smma, torch.Tensor)
+        or not w_val.is_cuda
+        or w_val.ndim != 2
+        or w_val.shape != (n, k)
+        or w_val.dtype != MXFP8_VALUE_DTYPE
+        or not w_val.is_contiguous()
+        or (w_val.data_ptr() % 16) != 0
+        or not w_smma.is_cuda
+        or w_smma.ndim != 6
+        or w_smma.shape != (32, 4, (n + 127) // 128, 4, k // 128, 1)
+    ):
+        return False
+
+    if is_prequant:
+        assert isinstance(x, QuantizedActivation)
+        scale = x.scale
+        if not isinstance(scale, torch.Tensor) or not scale.is_cuda:
+            return False
+        m_tiles = (m + 127) // 128
+        k_tiles = k // 128
+        if (
+            scale.ndim == 1
+            and scale.numel() == m_tiles * k_tiles * 512
+            and scale.element_size() == 1
+            and scale.is_contiguous()
+        ):
+            scale_5d = scale.view(m_tiles, k_tiles, 32, 4, 4)
+        elif (
+            scale.ndim == 5
+            and scale.shape == (m_tiles, k_tiles, 32, 4, 4)
+            and scale.is_contiguous()
+        ):
+            scale_5d = scale
+        elif scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE):
+            scale_5d = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(
+                m_tiles, k_tiles, 32, 4, 4
+            )
+        else:
+            return False
+        a_3d = x_tensor.unsqueeze(-1)
+        sfa_6d = (
+            scale_5d.view(torch.float8_e8m0fnu)
+            .unsqueeze(0)
+            .permute(3, 4, 1, 5, 2, 0)
+        )
+    else:
+        empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+        if empty_rows_fn is None or quant_rows_fn is None:
+            return False
+        rows = empty_rows_fn(m, k, device=x_tensor.device)
+        quant_rows_fn(
+            x_tensor, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
+        )
+        a_3d = rows.values
+        if a_3d.ndim == 2:
+            a_3d = a_3d.unsqueeze(-1)
+        sfa_6d = rows.scale_mma
+
+    b_3d = w_val.unsqueeze(-1)
+    dense_mod.dense_gemm_epilogue_rope(
+        (a_3d, sfa_6d),
+        (b_3d, w_smma.view(torch.float8_e8m0fnu)),
+        positions,
+        cos_sin_cache,
+        out=out,
+        head_dim=head_dim,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        expected_m=max(2048, m),
+        mma_tiler_mn=(128, 128),
+        _tile_k_override=64,
+    )
+    return True
+
+
+def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
+    layer: torch.nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    stripe_rows: int | None = None,
+    head_dim: int = 512,
+    nope_dim: int = 448,
+    rope_dim: int = 64,
+    min_m: int = 2048,
+) -> bool:
+    """L2-striped cuBLASLt `wq_b` + immediate L2-hot Q-RoPE64 per M-stripe.
+
+    Processes `M` in 128-row-aligned stripes (default `S=1024`, writing
+    `67.1 MB` BF16 + `43.25 MB` weight = `110.4 MB < 128 MB` SM120 L2) so each
+    stripe's RoPE columns (`8.4 MB`) stay L2-resident for immediate in-place
+    Q-RoPE64 with `evict_first` before the next stripe executes.
+    """
+    if (
+        not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or _ATEN_SCALED_MM_V2_OUT is None
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return False
+    is_prequant = isinstance(x, QuantizedActivation)
+    x_tensor = x.data if is_prequant else x
+    if (
+        not isinstance(x_tensor, torch.Tensor)
+        or not x_tensor.is_cuda
+        or x_tensor.ndim != 2
+        or (
+            x_tensor.dtype != MXFP8_VALUE_DTYPE
+            if is_prequant
+            else x_tensor.dtype != torch.bfloat16
+        )
+        or (is_prequant and x.quant_key != kMxfp8Dynamic)
+        or not x_tensor.is_contiguous()
+        or (x_tensor.data_ptr() % 16) != 0
+        or not out.is_cuda
+        or out.ndim != 2
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or (out.data_ptr() % 16) != 0
+        or not positions.is_cuda
+        or positions.ndim != 1
+        or not positions.is_contiguous()
+        or not cos_sin_cache.is_cuda
+        or cos_sin_cache.ndim != 2
+        or int(cos_sin_cache.shape[1]) != rope_dim
+    ):
+        return False
+    m, k = int(x_tensor.shape[0]), int(x_tensor.shape[1])
+    n = int(out.shape[1])
+    if (
+        int(out.shape[0]) != m
+        or int(positions.shape[0]) != m
+        or m < min_m
+        or (k % 128) != 0
+        or head_dim != 512
+        or nope_dim != 448
+        or rope_dim != 64
+        or (n % head_dim) != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+
+    packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
+    if packed_weight is None:
+        return False
+    if (
+        getattr(packed_weight, "out_features", None) != n
+        or getattr(packed_weight, "in_features", None) != k
+        or getattr(packed_weight, "padded_in_features", None) != k
+    ):
+        return False
+    pw_id = id(packed_weight)
+    cached = getattr(layer, "_cublas_mxfp8_weight_cache", None)
+    if cached is not None and cached[0] == pw_id:
+        w_val, w_sf = cached[1], cached[2]
+    else:
+        weight_obj = getattr(packed_weight, "weight", None)
+        if weight_obj is None:
+            return False
+        w_val = getattr(weight_obj, "values", None)
+        scale_mma = getattr(weight_obj, "scale_mma", None)
+        if (
+            not isinstance(w_val, torch.Tensor)
+            or not isinstance(scale_mma, torch.Tensor)
+            or not w_val.is_cuda
+            or w_val.ndim != 2
+            or w_val.shape != (n, k)
+            or w_val.dtype != MXFP8_VALUE_DTYPE
+            or not w_val.is_contiguous()
+            or (w_val.data_ptr() % 16) != 0
+            or not scale_mma.is_cuda
+            or scale_mma.ndim != 6
+            or scale_mma.shape != (32, 4, (n + 127) // 128, 4, k // 128, 1)
+        ):
+            return False
+        perm = scale_mma.permute(5, 2, 4, 0, 1, 3)
+        if not perm.is_contiguous():
+            return False
+        w_sf = perm.view(-1).view(_E8M0_DTYPE)
+        setattr(layer, "_cublas_mxfp8_weight_cache", (pw_id, w_val, w_sf))
+
+    from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+        d19_qrope64_inplace_only,
+    )
+
+    m_tiles = (m + 127) // 128
+    k_tiles = k // 128
+    if is_prequant:
+        assert isinstance(x, QuantizedActivation)
+        scale = x.scale
+        if not isinstance(scale, torch.Tensor) or not scale.is_cuda:
+            return False
+        if (
+            scale.ndim == 1
+            and scale.numel() == m_tiles * k_tiles * 512
+            and scale.element_size() == 1
+            and scale.is_contiguous()
+        ):
+            scale_5d = scale.view(m_tiles, k_tiles, 32, 4, 4)
+        elif (
+            scale.ndim == 5
+            and scale.shape == (m_tiles, k_tiles, 32, 4, 4)
+            and scale.is_contiguous()
+        ):
+            scale_5d = scale
+        elif scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE):
+            scale_5d = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(
+                m_tiles, k_tiles, 32, 4, 4
+            )
+        else:
+            return False
+        m_pad = (m + 15) & ~15
+        a_pad = _get_opt16_padded_2d(x_tensor, m_pad, k) if (m % 16) != 0 else None
+        a_all = a_pad if a_pad is not None else x_tensor
+    else:
+        empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+        if empty_rows_fn is None or quant_rows_fn is None:
+            return False
+        m_pad = (m + 15) & ~15
+        rows = empty_rows_fn(m_pad, k, device=x_tensor.device)
+        a_all = rows.values
+        if a_all.ndim == 3 and a_all.shape[2] == 1:
+            a_all = a_all.squeeze(-1)
+        if a_all.ndim != 2 or a_all.shape != (m_pad, k) or not a_all.is_contiguous():
+            return False
+        quant_rows_fn(
+            x_tensor, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
+        )
+        if m_pad > m:
+            a_all[m:].zero_()
+        scale_5d = rows.scale_mma.permute(5, 2, 4, 0, 1, 3).squeeze(0)
+        if not scale_5d.is_contiguous():
+            return False
+
+    s_rows = (
+        _d19_prefill_wqb_l2_stripe_rows()
+        if stripe_rows is None
+        else max(128, (int(stripe_rows) // 128) * 128)
+    )
+    num_heads = n // head_dim
+    scaling_type = [_SCALING_TYPE.BlockWise1x32.value]
+    swizzle_type = [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value]
+    w_t = w_val.t()
+
+    m0 = 0
+    while m0 < m:
+        m1 = min(m, m0 + s_rows)
+        t0 = m0 // 128
+        t1 = (m1 + 127) // 128
+        rows_s = m1 - m0
+        a_sf_s = scale_5d[t0:t1].view(-1).view(_E8M0_DTYPE)
+        if (rows_s % 16) == 0:
+            _ATEN_SCALED_MM_V2_OUT(
+                a_all[m0:m1],
+                w_t,
+                [a_sf_s],
+                scaling_type,
+                swizzle_type,
+                [w_sf],
+                scaling_type,
+                swizzle_type,
+                None,
+                torch.bfloat16,
+                [],
+                False,
+                out=out[m0:m1],
+            )
+        else:
+            # Final unaligned tail: align to 16 rows.
+            rows_pad = (rows_s + 15) & ~15
+            if a_all.shape[0] >= m0 + rows_pad:
+                a_tail = a_all[m0 : m0 + rows_pad]
+            else:
+                a_tail = torch.zeros(
+                    (rows_pad, k), dtype=a_all.dtype, device=a_all.device
+                )
+                a_tail[:rows_s].copy_(a_all[m0:m1])
+            if is_prequant and not getattr(x_tensor, "_opt16_m16_scales_clean", False):
+                _fill_swizzled_scale_pad_rows(
+                    scale_5d.view(torch.uint8), m, (m + 15) & ~15
+                )
+                a_sf_s = scale_5d[t0:t1].view(-1).view(_E8M0_DTYPE)
+            tail_res = _F_SCALED_MM(
+                a_tail,
+                w_t,
+                scale_a=a_sf_s,
+                scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+                scale_b=w_sf,
+                scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+                swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+                swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+                output_dtype=torch.bfloat16,
+            )
+            out[m0:m1].copy_(tail_res[:rows_s])
+        d19_qrope64_inplace_only(
+            out[m0:m1].view(rows_s, num_heads, head_dim),
+            positions[m0:m1],
+            cos_sin_cache,
+            evict_q_first=True,
+        )
+        m0 = m1
     return True
 
 

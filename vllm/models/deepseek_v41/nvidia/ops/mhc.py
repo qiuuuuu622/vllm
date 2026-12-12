@@ -175,6 +175,8 @@ def ampere_projection_splits() -> tuple[int, ...]:
 SM12X_PREFILL_MHC_MIN_TOKENS = 1024
 SM12X_PREFILL_MHC_CHUNK_THRESHOLD = 2048
 SM12X_PREFILL_MHC_CHUNK_ROWS = 1408
+SM12X_PREFILL_MHC_CHUNK_THRESHOLD_D21 = 1536
+SM12X_PREFILL_MHC_CHUNK_ROWS_D21 = 1024
 
 
 def _sm12x_prefill_mhc(
@@ -326,6 +328,7 @@ def _sm12x_prefill_shifted_post_pre(
     capture_aux: bool = False,
     defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
     skip_next_mix: bool = False,
+    inplace_residual: bool = False,
     mxfp8_mode: int = 0,
     mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None = None,
     mxfp8_tail_out: (
@@ -337,22 +340,41 @@ def _sm12x_prefill_shifted_post_pre(
     """SM12x prefill shifted post/pre: fuse post-mix, collapse, aux mean, and
     RMSNorm into CuTe DSL `PostCollapse` (`vecs_per_thread=2`), then run
     DeepGEMM's split-K projection and CuTe DSL `StatsFinish`. Above
-    `SM12X_PREFILL_MHC_CHUNK_THRESHOLD`, processes `SM12X_PREFILL_MHC_CHUNK_ROWS`
-    slices directly into contiguous output slices (zero DtoD copies) so
-    `residual_cur` stays L2-resident between `PostCollapse` and DeepGEMM, and
-    overlaps leading chunks with any deferred final-chunk RDMA combine."""
+    `chunk_threshold`, processes `chunk` slices directly into contiguous output
+    slices (zero DtoD copies) so `residual_cur` stays L2-resident between
+    `PostCollapse` and DeepGEMM, and overlaps leading chunks with any deferred
+    final-chunk RDMA combine."""
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+
+    d21_post_opt = bool(getattr(envs, "VLLM_D21_MHC_POST_OPT", False))
+    chunk_threshold = (
+        SM12X_PREFILL_MHC_CHUNK_THRESHOLD_D21
+        if d21_post_opt
+        else SM12X_PREFILL_MHC_CHUNK_THRESHOLD
+    )
+    chunk = (
+        SM12X_PREFILL_MHC_CHUNK_ROWS_D21
+        if d21_post_opt
+        else SM12X_PREFILL_MHC_CHUNK_ROWS
+    )
 
     num_tokens, hc_mult, hidden_size = residual.shape
     pending = pop_pending_chunk_combine(x)
     if pending is not None and (
-        not x.is_contiguous() or num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD
+        not x.is_contiguous() or num_tokens <= chunk_threshold
     ):
         wait_pending_chunk_combine(pending)
         pending = None
 
     x_c = x.contiguous()
-    residual_c = residual.contiguous()
+    use_inplace_residual = (
+        inplace_residual
+        and d21_post_opt
+        and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+        and residual.is_contiguous()
+        and not torch.compiler.is_compiling()
+    )
+    residual_c = residual if use_inplace_residual else residual.contiguous()
     post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
     comb_c = comb_res_mix.contiguous()
     pre_c = pre_mix.contiguous() if pre_mix is not None else None
@@ -369,13 +391,10 @@ def _sm12x_prefill_shifted_post_pre(
         mxfp8_mode != QUANT_NONE
         and mxfp8_out is not None
         and hidden_size % 128 == 0
-        and (
-            num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD
-            or (SM12X_PREFILL_MHC_CHUNK_ROWS % 128) == 0
-        )
+        and (num_tokens <= chunk_threshold or (chunk % 128) == 0)
         and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
     )
-    if num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD:
+    if num_tokens <= chunk_threshold:
         return _sm12x_prefill_shifted_post_pre_chunk(
             x_c,
             residual_c,
@@ -393,12 +412,15 @@ def _sm12x_prefill_shifted_post_pre(
             norm_w,
             norm_eps,
             capture_aux,
+            residual_out=residual_c if use_inplace_residual else None,
             skip_next_mix=skip_next_mix,
             mxfp8_mode=mxfp8_mode if emit_mxfp8 else 0,
             mxfp8_out=mxfp8_out if emit_mxfp8 else None,
         )
 
-    residual_out = torch.empty_like(residual_c)
+    residual_out = (
+        residual_c if use_inplace_residual else torch.empty_like(residual_c)
+    )
     layer_out = torch.empty(
         (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
     )
@@ -409,7 +431,6 @@ def _sm12x_prefill_shifted_post_pre(
         if capture_aux
         else residual_c.new_empty(0, hidden_size)
     )
-    chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
     if skip_next_mix:
         post_out = residual_c.new_empty((0, hc_mult, 1), dtype=torch.float32)
         comb_out = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
@@ -1840,6 +1861,7 @@ def mhc_shifted_post_pre(
             capture_aux,
             defer_tail_out=defer_tail_out,
             skip_next_mix=skip_next_mix,
+            inplace_residual=inplace_residual and not reduce_results,
             mxfp8_mode=0 if reduce_results else mxfp8_mode,
             mxfp8_out=None if reduce_results else mxfp8_out,
             mxfp8_tail_out=None if reduce_results else mxfp8_tail_out,
