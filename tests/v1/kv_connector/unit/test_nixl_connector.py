@@ -887,21 +887,53 @@ class TestNixlHandshake:
 
         expected_payload = payload if expected_tracked else None
         assert connector.get_handshake_metadata() is expected_payload
+        # V1 GPU workers poll get_transfer_results() rather than get_finished():
+        # replicated PCP rank > 0 must preserve finished_sending so
+        # KVOutputAggregator (expected_finished_count == world_size) completes
+        # and releases producer GPU KV blocks instead of deadlocking.
+        results = connector.get_transfer_results(set())
+        assert results.finished_sending == ({"sent"} if expected_tracked else {req_id})
+        assert results.finished_recving == set()
+        if not expected_tracked:
+            assert connector.get_transfer_results(set()).finished_sending == set()
+            # Verify replicated PCP=2 aggregation completes when rank 0 and
+            # rank 1 both report finished_sending via get_transfer_results().
+            aggregator = KVOutputAggregator.from_connector(connector, world_size=2)
+            out0 = ModelRunnerOutput(
+                req_ids=[req_id],
+                sampled_token_ids=[[0]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[None],
+                kv_connector_output=KVConnectorOutput(
+                    finished_sending={req_id},
+                    finished_recving=None,
+                ),
+            )
+            out1 = ModelRunnerOutput(
+                req_ids=[req_id],
+                sampled_token_ids=[[0]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[None],
+                kv_connector_output=KVConnectorOutput(
+                    finished_sending=results.finished_sending,
+                    finished_recving=None,
+                ),
+            )
+            aggregated = aggregator.aggregate([out0, out1], output_rank=0)
+            assert aggregated is not None
+            assert aggregated.kv_connector_output is not None
+            assert aggregated.kv_connector_output.finished_sending == {req_id}
+
+        # Re-populate via start_load_kv for the get_finished() alias check.
+        if not expected_tracked:
+            worker.start_load_kv(metadata)
         done_sending, done_recving = connector.get_finished(set())
         assert done_sending == ({"sent"} if expected_tracked else {req_id})
         assert done_recving == set()
         if not expected_tracked:
             assert connector.get_finished(set()) == (set(), set())
-
-        monkeypatch.setattr(
-            worker,
-            "get_transfer_results",
-            MagicMock(
-                return_value=KVConnectorTransferResults(finished_sending={"sent"})
-            ),
-        )
-        results = connector.get_transfer_results(set())
-        assert results.finished_sending == ({"sent"} if expected_tracked else set())
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
