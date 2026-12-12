@@ -203,6 +203,110 @@ _CUBLAS_MXFP8_MAX_N = 16384
 def _opt14c_m_align_enabled() -> bool:
     return bool(envs.VLLM_OPT14C_M_ALIGN)
 
+def _opt16_m16_zeropad_enabled() -> bool:
+    # OPT16_M16_ZEROPAD: eliminate cuBLASLt MXFP8 unaligned-M tail splits via localized
+    # m_pad = (m + 15) & ~15 zero-padding at producers + [:m] output slice.
+    return _opt14c_m_align_enabled() and bool(envs.VLLM_OPT16_M16_ZEROPAD)
+
+
+def _fill_swizzled_scale_pad_rows(
+    scale_phys_u8: torch.Tensor, m: int, m_pad: int
+) -> None:
+    """Set swizzled UE8M0 scales for padded rows `[m, m_pad)` to 127 (1.0).
+
+    `scale_phys_u8` has shape `[..., m_tiles, k_tiles, 32, 4, 4]` (uint8).
+    Since `16 | 32` and `m_pad = (m + 15) & ~15`, all rows in `[m, m_pad)` fall
+    in the last 128-row tile, share `row4 = (m & 127) >> 5`, and occupy one
+    contiguous `row32` slice `[r32_start:r32_end)`.
+    """
+    if m_pad <= m:
+        return
+    rem = m & 127
+    r4 = rem >> 5
+    r32_start = rem & 31
+    r32_end = r32_start + (m_pad - m)
+    scale_phys_u8[..., -1, :, r32_start:r32_end, r4, :].fill_(127)
+
+
+def _attach_opt16_padded_2d(
+    view: torch.Tensor,
+    padded: torch.Tensor,
+    *,
+    scales_clean: bool = False,
+) -> None:
+    """Tag logical `[m, k]` view with its zero-padded `[m_pad, k]` buffer."""
+    try:
+        setattr(view, "_opt16_m16_padded", padded)
+        if scales_clean:
+            setattr(view, "_opt16_m16_scales_clean", True)
+    except (AttributeError, TypeError):
+        pass
+
+
+def _get_opt16_padded_2d(
+    tensor: torch.Tensor, m_pad: int, k: int
+) -> torch.Tensor | None:
+    padded = getattr(tensor, "_opt16_m16_padded", None)
+    if (
+        isinstance(padded, torch.Tensor)
+        and padded.is_cuda
+        and padded.dtype == tensor.dtype
+        and padded.device == tensor.device
+        and padded.ndim == 2
+        and padded.shape == (m_pad, k)
+        and padded.is_contiguous()
+        and padded.data_ptr() == tensor.data_ptr()
+        and (padded.data_ptr() % 16) == 0
+    ):
+        return padded
+    return None
+
+
+def _attach_opt16_padded_out(
+    out_view: torch.Tensor,
+    out_padded: torch.Tensor,
+) -> None:
+    """Tag logical `[m, n]` output view with its `[m_pad, n]` backing buffer."""
+    try:
+        setattr(out_view, "_opt16_m16_padded_out", out_padded)
+    except (AttributeError, TypeError):
+        pass
+
+
+def _get_opt16_padded_out(
+    out: torch.Tensor, m_pad: int, n: int
+) -> torch.Tensor | None:
+    padded = getattr(out, "_opt16_m16_padded_out", None)
+    if (
+        isinstance(padded, torch.Tensor)
+        and padded.is_cuda
+        and padded.dtype == out.dtype
+        and padded.device == out.device
+        and padded.ndim == 2
+        and padded.shape == (m_pad, n)
+        and padded.is_contiguous()
+        and padded.data_ptr() == out.data_ptr()
+        and (padded.data_ptr() % 16) == 0
+    ):
+        return padded
+    return None
+
+
+def _attach_opt16_grouped_meta(
+    values: torch.Tensor,
+    logical_m: int,
+    *,
+    scales_clean: bool = False,
+) -> None:
+    """Tag padded `[m_pad, k, g]` grouped MXFP8 values with logical row count."""
+    try:
+        setattr(values, "_opt16_m16_logical_m", int(logical_m))
+        if scales_clean:
+            setattr(values, "_opt16_m16_scales_clean", True)
+    except (AttributeError, TypeError):
+        pass
+
+
 _F_SCALED_MM: Any = getattr(torch.nn.functional, "scaled_mm", None)
 _SCALING_TYPE: Any = getattr(torch.nn.functional, "ScalingType", None)
 _SWIZZLE_TYPE: Any = getattr(torch.nn.functional, "SwizzleType", None)
@@ -429,6 +533,31 @@ def _try_cublas_mxfp8_prequantized(
             output_dtype=x.orig_dtype,
         )
 
+    if _opt16_m16_zeropad_enabled():
+        m_pad = (m + 15) & ~15
+        a_padded = _get_opt16_padded_2d(a_val, m_pad, k)
+        if a_padded is not None:
+            if is_5d:
+                if not getattr(a_val, "_opt16_m16_scales_clean", False):
+                    _fill_swizzled_scale_pad_rows(scale.view(torch.uint8), m, m_pad)
+                a_sf = scale.view(-1).view(_E8M0_DTYPE)
+            else:
+                a_sf = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(
+                    _E8M0_DTYPE
+                )
+            out = _F_SCALED_MM(
+                a_padded,
+                w_val.t(),
+                scale_a=a_sf,
+                scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+                scale_b=w_sf,
+                scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+                swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+                swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+                output_dtype=x.orig_dtype,
+            )
+            return out[:m]
+
     # Unaligned M % 16 != 0: zero-copy 128-row tile split on outer m_tiles axis.
     if _ATEN_SCALED_MM_V2_OUT is None or _SCALING_TYPE is None or _SWIZZLE_TYPE is None:
         return None
@@ -646,6 +775,54 @@ def apply_cublas_mxfp8_packed_linear_out(
         if not capturing:
             _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
         return True
+
+    if not torch.cuda.is_current_stream_capturing() and _opt16_m16_zeropad_enabled():
+        m_pad = (m + 15) & ~15
+        out_padded = _get_opt16_padded_out(out, m_pad, n)
+        if out_padded is not None:
+            rows_p = empty_rows_fn(m_pad, k, device=x.device)
+            a_pad = rows_p.values
+            if a_pad.ndim == 3 and a_pad.shape[2] == 1:
+                a_pad = a_pad.squeeze(-1)
+            if (
+                a_pad.ndim == 2
+                and a_pad.shape == (m_pad, k)
+                and a_pad.is_contiguous()
+                and (a_pad.data_ptr() % 16) == 0
+            ):
+                quant_rows_fn(
+                    x,
+                    rows_p.values,
+                    rows_p.scale_rows,
+                    rows_p.scale_mma,
+                    expected_m=m,
+                )
+                a_pad[m:].zero_()
+                expected_p_smma = (32, 4, (m_pad + 127) // 128, 4, k // 128, 1)
+                if (
+                    rows_p.scale_mma.ndim == 6
+                    and rows_p.scale_mma.shape == expected_p_smma
+                ):
+                    p_perm = rows_p.scale_mma.permute(5, 2, 4, 0, 1, 3)
+                    if p_perm.is_contiguous():
+                        a_sf_p = p_perm.view(-1).view(_E8M0_DTYPE)
+                        _ATEN_SCALED_MM_V2_OUT(
+                            a_pad,
+                            w_val.t(),
+                            [a_sf_p],
+                            [_SCALING_TYPE.BlockWise1x32.value],
+                            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+                            [w_sf],
+                            [_SCALING_TYPE.BlockWise1x32.value],
+                            [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+                            None,
+                            torch.bfloat16,
+                            [],
+                            False,
+                            out=out_padded,
+                        )
+                        _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+                        return True
 
     # Unaligned M % 16 != 0: write aligned head directly into out[:head], and
     # pad only the <= 15 tail rows into a tiny 16-row cuBLASLt launch.

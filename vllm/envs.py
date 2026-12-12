@@ -299,6 +299,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
+    VLLM_OPT16_M16_ZEROPAD: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
     VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
@@ -2427,6 +2428,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # padding and 128-row tile splitting (100% bit-exact). Set to 0 to disable.
     "VLLM_OPT14C_M_ALIGN": lambda: (
         os.environ.get("VLLM_OPT14C_M_ALIGN", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    # Eliminate cuBLASLt MXFP8 unaligned-M tail splits via localized 16-row
+    # zero-padding at producers with [:m] output slicing (100% bit-exact).
+    "VLLM_OPT16_M16_ZEROPAD": lambda: (
+        os.environ.get("VLLM_OPT16_M16_ZEROPAD", "1").strip().lower()
         not in ("0", "false", "no", "off")
     ),
     # Run CuTe DSL PostCollapse on the compute stream before launching

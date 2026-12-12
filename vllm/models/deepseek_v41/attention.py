@@ -925,16 +925,39 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     dtype=hidden_states.dtype,
                     device=hidden_states.device,
                 )
+            q_buf_full: torch.Tensor | None = None
             if use_split_wq_b:
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    _attach_opt16_padded_out,
+                    _opt16_m16_zeropad_enabled,
                     apply_cublas_mxfp8_packed_linear_out,
                 )
 
-                q_buf = torch.empty(
-                    (total_rows, int(self.wq_b.output_size_per_partition)),
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
-                )
+                # OPT16_M16_ZEROPAD: back split-overlap q_buf with 16-row padded tail storage
+                # so unaligned head/tail chunks (e.g. 2703) run in 1 cuBLASLt launch.
+                q_n = int(self.wq_b.output_size_per_partition)
+                if (
+                    total_rows >= 4096
+                    and ((ready_rows % 16) != 0 or (tail_rows % 16) != 0)
+                    and _opt16_m16_zeropad_enabled()
+                ):
+                    q_buf_alloc_rows = max(
+                        total_rows,
+                        (ready_rows + 15) & ~15,
+                        ready_rows + ((tail_rows + 15) & ~15),
+                    )
+                    q_buf_full = torch.empty(
+                        (q_buf_alloc_rows, q_n),
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                    )
+                    q_buf = q_buf_full[:total_rows]
+                else:
+                    q_buf = torch.empty(
+                        (total_rows, q_n),
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                    )
             try:
                 qr_kv_h, kv_score_h, idx_w_h = self._run_parallel_input_projections(
                     hidden_states[:ready_rows]
@@ -956,14 +979,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     qr_scale_h: torch.Tensor | None = None
                 else:
                     qr_h, qr_scale_h, kv_h = self._split_qkv_and_norm(qr_kv_h)
-                if q_buf is not None and not (
-                    isinstance(qr_h, torch.Tensor)
-                    and qr_scale_h is None
-                    and apply_cublas_mxfp8_packed_linear_out(
-                        self.wq_b, qr_h, q_buf[:ready_rows]
-                    )
-                ):
-                    q_buf = None
+                if q_buf is not None:
+                    q_head_out = q_buf[:ready_rows]
+                    if q_buf_full is not None and (ready_rows % 16) != 0:
+                        _attach_opt16_padded_out(
+                            q_head_out, q_buf_full[: (ready_rows + 15) & ~15]
+                        )
+                    if not (
+                        isinstance(qr_h, torch.Tensor)
+                        and qr_scale_h is None
+                        and apply_cublas_mxfp8_packed_linear_out(
+                            self.wq_b, qr_h, q_head_out
+                        )
+                    ):
+                        q_buf = None
+                        q_buf_full = None
             finally:
                 finish_tail()
             qr_kv_t, kv_score_t, idx_w_t = self._run_parallel_input_projections(
@@ -1002,16 +1032,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                         torch.cat((qr_kv_h, qr_kv_t), dim=0)
                     )
             if q_buf is not None:
+                q_tail_out = q_buf[ready_rows:]
+                if q_buf_full is not None and (tail_rows % 16) != 0:
+                    _attach_opt16_padded_out(
+                        q_tail_out,
+                        q_buf_full[ready_rows : ready_rows + ((tail_rows + 15) & ~15)],
+                    )
                 if not (
                     isinstance(qr_t, torch.Tensor)
                     and qr_scale_t is None
                     and apply_cublas_mxfp8_packed_linear_out(
-                        self.wq_b, qr_t, q_buf[ready_rows:]
+                        self.wq_b, qr_t, q_tail_out
                     )
                 ):
                     q_buf[ready_rows:].copy_(self._wq_b_proj(qr_t, qr_scale_t))
                 q_box = [q_buf]
                 del q_buf
+                q_buf_full = None
             kv_score = (
                 None
                 if kv_score_h is None or kv_score_t is None
@@ -1650,6 +1687,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         try:
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                 B12xMxfp8LinearKernel,
+                _attach_opt16_padded_out,
+                _opt16_m16_zeropad_enabled,
                 apply_cublas_mxfp8_packed_linear_out,
             )
         except ImportError:
@@ -1665,7 +1704,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         qr_c = qr if qr.is_contiguous() else qr.contiguous()
         m = int(qr_c.shape[0])
-        q_out = torch.empty((m, n), dtype=qr_c.dtype, device=qr_c.device)
+        if (m % 16) != 0 and _opt16_m16_zeropad_enabled():
+            m_pad = (m + 15) & ~15
+            q_out_full = torch.empty((m_pad, n), dtype=qr_c.dtype, device=qr_c.device)
+            q_out = q_out_full[:m]
+            _attach_opt16_padded_out(q_out, q_out_full)
+        else:
+            q_out = torch.empty((m, n), dtype=qr_c.dtype, device=qr_c.device)
         if apply_cublas_mxfp8_packed_linear_out(self.wq_b, qr_c, q_out):
             pass
         else:
