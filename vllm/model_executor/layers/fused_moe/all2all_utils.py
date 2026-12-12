@@ -37,6 +37,7 @@ from vllm.utils import cuda_green_ctx
 from vllm.utils.cuda_green_ctx import (
     get_or_create_comm_green_streams,
     get_or_create_compute_aux_stream,
+    maybe_create_comm_compute_green_ctx,
 )
 from vllm.utils.math_utils import cdiv
 
@@ -186,6 +187,64 @@ def maybe_roundup_layer_hidden_size(
 
 # Elements per E8M0 exponent in AITER's per_1x32 MXFP8 activation quant.
 MXFP8_GROUP_SIZE = 32
+
+
+
+
+def _plan_expert_pipeline_waves(
+    *,
+    num_local_experts: int,
+    num_experts: int,
+    world_size: int,
+    experts_per_token: int,
+    target_waves: int,
+    draft_mode: str,
+) -> tuple[int, ...] | None:
+    """Plan per-wave local expert counts for FlashInfer RDMA expert pipeline.
+
+    - When `draft_mode` is disabled (`"0"`/`"off"`): exact D13 behavior
+      (uniform `target_waves` iff `num_local_experts` divides evenly).
+    - When `draft_mode` is enabled (`"1"`/`"2"`/`"auto"` -> 2 waves; `"3"` -> 3 waves):
+      keeps Target layers (`num_local_experts > 8` and divisible by `target_waves`)
+      on uniform `target_waves`, while unlocking balanced 2-wave (or 3-wave)
+      partitions for Draft 3L (`experts_per_token <= 4 and num_local_experts <= 8`)
+      and non-divisible local expert counts (e.g. EP24 Draft `E_local=7 -> (4, 3)`,
+      `E_local=6 -> (3, 3)`, `E_local=8 -> (4, 4)`).
+    """
+    if (
+        num_local_experts < 2
+        or world_size <= 0
+        or num_experts != num_local_experts * world_size
+    ):
+        return None
+    mode = draft_mode.strip().lower()
+    draft_enabled = mode not in ("", "0", "false", "no", "off")
+    uniform_ok = (
+        num_local_experts >= target_waves
+        and num_local_experts % target_waves == 0
+        and num_experts % target_waves == 0
+    )
+    if not draft_enabled:
+        if not uniform_ok:
+            return None
+        w = num_local_experts // target_waves
+        return (w,) * target_waves
+
+    is_draft_like = (not uniform_ok) or (
+        experts_per_token <= 4 and num_local_experts <= 8
+    )
+    if not is_draft_like and uniform_ok:
+        w = num_local_experts // target_waves
+        return (w,) * target_waves
+
+    desired_waves = 3 if mode == "3" else 2
+    eff_waves = min(desired_waves, num_local_experts)
+    if eff_waves < 2:
+        return None
+    q, r = divmod(num_local_experts, eff_waves)
+    if q < 1:
+        return None
+    return tuple(q + (1 if i < r else 0) for i in range(eff_waves))
 
 
 def maybe_make_prepare_finalize(
@@ -589,23 +648,34 @@ def maybe_make_prepare_finalize(
         pipeline_last_combine_stream = None
         pipeline_dispatch_out_cache = None
         chunk_pipeline_comm_sms: tuple[int, int] | None = None
+        num_expert_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
+        pipeline_wave_local_counts: tuple[int, ...] | None = None
+        pipeline_comm_disjoint = False
+        pipeline_disp_can_run_combine = True
+        draft_pipe_mode = str(getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0"))
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
+            planned_waves = _plan_expert_pipeline_waves(
+                num_local_experts=moe.num_local_experts,
+                num_experts=moe.num_experts,
+                world_size=all2all_manager.world_size,
+                experts_per_token=moe.experts_per_token,
+                target_waves=num_expert_waves,
+                draft_mode=draft_pipe_mode,
+            )
             if use_ubatching:
                 logger.warning_once(
                     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 is incompatible "
                     "with DBO (use_ubatching=True); falling back to monolithic "
                     "FlashInfer RDMA."
                 )
-            elif (
-                moe.num_local_experts < 2
-                or moe.num_local_experts % 2 != 0
-                or moe.num_experts % 2 != 0
-            ):
+            elif planned_waves is None:
                 logger.warning_once(
-                    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 requires an even "
-                    "num_local_experts >= 2 (got num_experts=%d, "
-                    "num_local_experts=%d); falling back to monolithic "
+                    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 (waves=%d, "
+                    "draft_mode=%s) cannot partition num_experts=%d, "
+                    "num_local_experts=%d; falling back to monolithic "
                     "FlashInfer RDMA.",
+                    num_expert_waves,
+                    draft_pipe_mode,
                     moe.num_experts,
                     moe.num_local_experts,
                 )
@@ -617,6 +687,8 @@ def maybe_make_prepare_finalize(
                 )
             else:
                 use_expert_pipeline = True
+                pipeline_wave_local_counts = planned_waves
+                num_expert_waves = len(planned_waves)
 
         if envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE:
             chunk_comm_sms = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
@@ -641,60 +713,263 @@ def maybe_make_prepare_finalize(
                 use_chunk_pipeline = True
 
         if use_expert_pipeline:
-            wave_experts = moe.num_experts // 2
+            assert pipeline_wave_local_counts is not None
+            wave_global_counts = tuple(
+                c * all2all_manager.world_size for c in pipeline_wave_local_counts
+            )
             full_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
             overlap_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS
             ep_green_req = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX
-            ep_green_ctx = (
-                cuda_green_ctx.maybe_create_comm_compute_green_ctx(
-                    comm_sms=ep_green_req,
-                    force_enable=True,
-                )
-                if ep_green_req > 0
-                else None
+            disp_sms_override = envs.VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS
+            comb_sms_override = envs.VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS
+            want_disjoint_comm_ctx = (
+                ep_green_req > 0
+                and num_expert_waves >= 3
+                and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX
             )
+            ep_green_ctx = None
+            if ep_green_req > 0:
+                if want_disjoint_comm_ctx:
+                    disjoint_req = cuda_green_ctx.resolve_disjoint_comm_group_sms(
+                        ep_green_req,
+                        disp_sms=disp_sms_override,
+                        comb_sms=comb_sms_override,
+                    )
+                    if disjoint_req is not None:
+                        ep_green_ctx = (
+                            cuda_green_ctx.maybe_create_comm_compute_green_ctx(
+                                comm_sms=ep_green_req,
+                                comm_group_sms=disjoint_req,
+                                force_enable=True,
+                            )
+                        )
+                    else:
+                        logger.warning_once(
+                            "Cannot partition comm GreenCtx (%d SMs, disp=%s, "
+                            "comb=%s) into two hardware-aligned disjoint comm "
+                            "GreenCtxs; falling back to a single shared comm "
+                            "GreenCtx.",
+                            ep_green_req,
+                            disp_sms_override,
+                            comb_sms_override,
+                        )
+                if ep_green_ctx is None:
+                    ep_green_ctx = cuda_green_ctx.maybe_create_comm_compute_green_ctx(
+                        comm_sms=ep_green_req,
+                        force_enable=True,
+                    )
             if ep_green_ctx is not None:
                 if "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS" in os.environ:
                     overlap_sms = min(overlap_sms, ep_green_ctx.comm_sms)
                 else:
                     overlap_sms = ep_green_ctx.comm_sms
-            wave_args = {**base_args, "num_experts": wave_experts}
-            # D0 overlaps shared_experts on compute_stream (and rank-packet
-            # dispatch launches up to 4 CTAs/SM), so keep D0 at overlap_sms to
-            # avoid saturating all SMs and starving shared_experts; reserve
-            # full_sms for the solo C1 tail.
-            buffers: Any = (
+            if num_expert_waves >= 3:
+                if ep_green_ctx is not None and ep_green_ctx.has_disjoint_comm_ctxs:
+                    disp_ctx_sms, comb_ctx_sms = ep_green_ctx.disjoint_comm_sms[:2]
+                    disp_sms = (
+                        disp_sms_override
+                        if disp_sms_override is not None
+                        else disp_ctx_sms
+                    )
+                    comb_sms = (
+                        comb_sms_override
+                        if comb_sms_override is not None
+                        else comb_ctx_sms
+                    )
+                    if disp_sms > disp_ctx_sms:
+                        logger.warning_once(
+                            "N-wave expert pipeline disp_sms (%d) exceeds disjoint "
+                            "disp GreenCtx (%d SMs); clamping disp_sms to %d.",
+                            disp_sms,
+                            disp_ctx_sms,
+                            disp_ctx_sms,
+                        )
+                        disp_sms = disp_ctx_sms
+                    if comb_sms > comb_ctx_sms:
+                        logger.warning_once(
+                            "N-wave expert pipeline comb_sms (%d) exceeds disjoint "
+                            "comb GreenCtx (%d SMs); clamping comb_sms to %d.",
+                            comb_sms,
+                            comb_ctx_sms,
+                            comb_ctx_sms,
+                        )
+                        comb_sms = comb_ctx_sms
+                    disp_sms = max(1, disp_sms)
+                    comb_sms = max(1, comb_sms)
+                else:
+                    comm_budget = (
+                        ep_green_ctx.comm_sms
+                        if ep_green_ctx is not None
+                        else overlap_sms
+                    )
+                    default_fd_sms = max(1, comm_budget // 2)
+                    disp_sms = (
+                        disp_sms_override
+                        if disp_sms_override is not None
+                        else default_fd_sms
+                    )
+                    comb_sms = (
+                        comb_sms_override
+                        if comb_sms_override is not None
+                        else default_fd_sms
+                    )
+                    if ep_green_ctx is not None:
+                        disp_sms = max(1, min(disp_sms, ep_green_ctx.comm_sms))
+                        comb_sms = max(1, min(comb_sms, ep_green_ctx.comm_sms))
+                        if disp_sms + comb_sms > ep_green_ctx.comm_sms:
+                            clamped_comb = max(1, ep_green_ctx.comm_sms - disp_sms)
+                            logger.warning_once(
+                                "N-wave expert pipeline disp_sms (%d) + comb_sms (%d) "
+                                "exceeds comm GreenCtx (%d SMs); clamping comb_sms to %d "
+                                "to guarantee deadlock-free full-duplex overlap.",
+                                disp_sms,
+                                comb_sms,
+                                ep_green_ctx.comm_sms,
+                                clamped_comb,
+                            )
+                            comb_sms = clamped_comb
+            else:
+                if ep_green_ctx is not None and ep_green_ctx.has_disjoint_comm_ctxs:
+                    disp_ctx_sms, comb_ctx_sms = ep_green_ctx.disjoint_comm_sms[:2]
+                    disp_sms = (
+                        disp_sms_override
+                        if disp_sms_override is not None
+                        else disp_ctx_sms
+                    )
+                    comb_sms = (
+                        comb_sms_override
+                        if comb_sms_override is not None
+                        else comb_ctx_sms
+                    )
+                    disp_sms = max(1, min(disp_sms, disp_ctx_sms))
+                    comb_sms = max(1, min(comb_sms, comb_ctx_sms))
+                else:
+                    disp_sms = (
+                        disp_sms_override
+                        if disp_sms_override is not None
+                        else overlap_sms
+                    )
+                    comb_sms = (
+                        comb_sms_override
+                        if comb_sms_override is not None
+                        else overlap_sms
+                    )
+                    if ep_green_ctx is not None:
+                        disp_sms = max(1, min(disp_sms, ep_green_ctx.comm_sms))
+                        comb_sms = max(1, min(comb_sms, ep_green_ctx.comm_sms))
+            # buf[0..N-2] use overlapped (disp_sms, comb_sms); buf[N-1] keeps
+            # disp_sms for D(N-1) and reserves full_sms for C(N-1). Each wave
+            # may hold a distinct expert count (e.g. Draft 4+3 -> 96 & 72).
+            buffers: Any = tuple(
                 all2all_manager.get_handle(
                     {
-                        **wave_args,
-                        "slot_id": 0,
+                        **base_args,
+                        "num_experts": wave_global_counts[slot_id],
+                        "slot_id": slot_id,
                         "use_ubatching": False,
-                        "dispatch_num_sms": overlap_sms,
-                        "combine_num_sms": overlap_sms,
+                        "dispatch_num_sms": disp_sms,
+                        "combine_num_sms": (
+                            full_sms if slot_id == num_expert_waves - 1 else comb_sms
+                        ),
                     }
-                ),
-                all2all_manager.get_handle(
-                    {
-                        **wave_args,
-                        "slot_id": 1,
-                        "use_ubatching": False,
-                        "dispatch_num_sms": overlap_sms,
-                        "combine_num_sms": full_sms,
-                    }
-                ),
+                )
+                for slot_id in range(num_expert_waves)
+            )
+            buf0_cfg = getattr(buffers[0], "config", None)
+            eff_disp_sms = getattr(buf0_cfg, "dispatch_num_sms", None)
+            eff_comb_sms = getattr(buf0_cfg, "combine_num_sms", None)
+            actual_disp_sms = (
+                int(eff_disp_sms)
+                if isinstance(eff_disp_sms, int) and eff_disp_sms > 0
+                else disp_sms
+            )
+            actual_comb_sms = (
+                int(eff_comb_sms)
+                if isinstance(eff_comb_sms, int) and eff_comb_sms > 0
+                else comb_sms
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
+            full_duplex_comm = False
+            disjoint_comm_active = False
             if ep_green_ctx is not None:
                 # Eagerly pre-create the compute GreenCtx aux stream outside
                 # CUDA Graph capture so FULL CG Engram prefetch can isolate
                 # _engram_lookup_kernel onto compute SMs with zero driver calls.
                 get_or_create_compute_aux_stream()
                 comm_streams = get_or_create_comm_green_streams(count=2, priority=-1)
-                if comm_streams is not None and len(comm_streams) == 2:
-                    pipeline_comm_stream, pipeline_comm_stream_wave1 = comm_streams
+                if ep_green_ctx.has_disjoint_comm_ctxs:
+                    if comm_streams is None or len(comm_streams) != 2:
+                        comm_streams = ep_green_ctx.disjoint_comm_streams[:2]
+                    disp_ctx_sms, comb_ctx_sms = ep_green_ctx.disjoint_comm_sms[:2]
+                    fits_disjoint = (
+                        actual_disp_sms <= disp_ctx_sms
+                        and actual_comb_sms <= comb_ctx_sms
+                    )
+                    if len(comm_streams) == 2 and fits_disjoint:
+                        pipeline_comm_stream, pipeline_comm_stream_wave1 = comm_streams
+                        pipeline_combine_stream = comm_streams[1]
+                        full_duplex_comm = True
+                        disjoint_comm_active = True
+                        pipeline_disp_can_run_combine = actual_comb_sms <= disp_ctx_sms
+                    else:
+                        logger.warning_once(
+                            "Post-clamp N-wave comm SMs (D=%d, C=%d) exceed "
+                            "disjoint comm GreenCtx partitions (%d, %d SMs); "
+                            "falling back to high-priority primary comm streams "
+                            "to avoid cudaErrorCooperativeLaunchTooLarge.",
+                            actual_disp_sms,
+                            actual_comb_sms,
+                            disp_ctx_sms,
+                            comb_ctx_sms,
+                        )
+                        if callable(get_stream):
+                            try:
+                                pipeline_comm_stream = get_stream(priority=-1, slot=0)
+                                pipeline_comm_stream_wave1 = get_stream(
+                                    priority=-1, slot=1
+                                )
+                                pipeline_combine_stream = pipeline_comm_stream_wave1
+                                full_duplex_comm = (
+                                    pipeline_combine_stream
+                                    is not pipeline_comm_stream
+                                )
+                            except TypeError:
+                                pipeline_comm_stream = get_stream()
+                                pipeline_comm_stream_wave1 = pipeline_comm_stream
+                                pipeline_combine_stream = pipeline_comm_stream
+                        else:
+                            pipeline_comm_stream = torch.cuda.Stream(priority=-1)
+                            pipeline_comm_stream_wave1 = torch.cuda.Stream(priority=-1)
+                            pipeline_combine_stream = pipeline_comm_stream_wave1
+                            full_duplex_comm = True
                 else:
-                    pipeline_comm_stream = ep_green_ctx.comm_stream
-                    pipeline_comm_stream_wave1 = ep_green_ctx.comm_stream
+                    can_full_duplex = (
+                        actual_disp_sms + actual_comb_sms <= ep_green_ctx.comm_sms
+                    )
+                    if comm_streams is not None and len(comm_streams) == 2:
+                        pipeline_comm_stream, pipeline_comm_stream_wave1 = comm_streams
+                        if can_full_duplex:
+                            pipeline_combine_stream = comm_streams[1]
+                            full_duplex_comm = True
+                        else:
+                            if num_expert_waves >= 3:
+                                logger.warning_once(
+                                    "Post-clamp N-wave comm SMs (%d + %d > %d comm "
+                                    "GreenCtx SMs); serializing D/C onto one comm "
+                                    "GreenCtx stream to guarantee zero cooperative "
+                                    "deadlock.",
+                                    actual_disp_sms,
+                                    actual_comb_sms,
+                                    ep_green_ctx.comm_sms,
+                                )
+                            pipeline_combine_stream = pipeline_comm_stream
+                    else:
+                        pipeline_comm_stream = ep_green_ctx.comm_stream
+                        pipeline_comm_stream_wave1 = ep_green_ctx.comm_stream
+                        pipeline_combine_stream = ep_green_ctx.comm_stream
+                    pipeline_disp_can_run_combine = (
+                        actual_comb_sms <= ep_green_ctx.comm_sms
+                    )
                 pipeline_moe_stream = ep_green_ctx.compute_stream
                 pipeline_moe_green_sms = ep_green_ctx.compute_sms
                 if callable(get_stream):
@@ -708,28 +983,51 @@ def maybe_make_prepare_finalize(
                 try:
                     pipeline_comm_stream = get_stream(priority=-1, slot=0)
                     pipeline_comm_stream_wave1 = get_stream(priority=-1, slot=1)
+                    pipeline_combine_stream = pipeline_comm_stream_wave1
+                    if num_expert_waves >= 3:
+                        pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
+                    full_duplex_comm = (
+                        pipeline_combine_stream is not pipeline_comm_stream
+                    )
                 except TypeError:
                     pipeline_comm_stream = get_stream()
+                    pipeline_combine_stream = pipeline_comm_stream
+            pipeline_comm_disjoint = disjoint_comm_active
             get_out_cache = getattr(
                 all2all_manager, "get_dispatch_out_cache", None
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
             logger.info_once(
-                "Enabled FlashInfer RDMA 2-wave expert pipeline "
-                "(E_wave=%d, E_local_wave=%d, buf0 D=%d/C=%d SMs, "
-                "buf1 D=%d/C=%d SMs, %s).",
-                wave_experts,
-                moe.num_local_experts // 2,
-                overlap_sms,
-                overlap_sms,
-                overlap_sms,
+                "Enabled FlashInfer RDMA %d-wave expert pipeline "
+                "(E_waves=%s, E_local_waves=%s, buf[0..%d] D=%d/C=%d SMs, "
+                "buf[%d] D=%d/C=%d SMs, full_duplex=%s, unchain=%s, d0_first=%s, %s).",
+                num_expert_waves,
+                wave_global_counts,
+                pipeline_wave_local_counts,
+                num_expert_waves - 2,
+                actual_disp_sms,
+                actual_comb_sms,
+                num_expert_waves - 1,
+                actual_disp_sms,
                 full_sms,
+                full_duplex_comm,
+                getattr(envs, "VLLM_D15_UNCHAIN_COMBINE", "0"),
+                getattr(envs, "VLLM_D15_D0_BEFORE_SHARED", "0"),
                 (
-                    f"hardware GreenCtx comm={ep_green_ctx.comm_sms}/"
-                    f"compute={ep_green_ctx.compute_sms} SMs + full-SM C1"
-                    if ep_green_ctx is not None
-                    else "dual high-priority comm streams"
+                    f"hardware disjoint GreenCtx "
+                    f"disp={ep_green_ctx.disjoint_comm_sms[0]}/"
+                    f"comb={ep_green_ctx.disjoint_comm_sms[1]}/"
+                    f"compute={ep_green_ctx.compute_sms} SMs + "
+                    f"full-SM C{num_expert_waves - 1}"
+                    if ep_green_ctx is not None and disjoint_comm_active
+                    else (
+                        f"hardware GreenCtx comm={ep_green_ctx.comm_sms}/"
+                        f"compute={ep_green_ctx.compute_sms} SMs + "
+                        f"full-SM C{num_expert_waves - 1}"
+                        if ep_green_ctx is not None
+                        else "high-priority comm streams"
+                    )
                 ),
             )
         elif use_chunk_pipeline:
@@ -755,7 +1053,9 @@ def maybe_make_prepare_finalize(
             chunk_green_req = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX
             chunk_green_ctx = None
             if chunk_green_req > 0 and not full_duplex:
-                chunk_green_ctx = cuda_green_ctx.maybe_create_comm_compute_green_ctx(
+                # Uses top-level maybe_create_comm_compute_green_ctx (avoid
+                # shadowing local binding before the expert_pipeline branch).
+                chunk_green_ctx = maybe_create_comm_compute_green_ctx(
                     comm_sms=chunk_green_req,
                     force_enable=True,
                 )
@@ -861,6 +1161,9 @@ def maybe_make_prepare_finalize(
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,
             prealloc_output_dtype=prealloc_output_dtype,
+            pipeline_wave_local_counts=pipeline_wave_local_counts,
+            pipeline_comm_disjoint=pipeline_comm_disjoint,
+            pipeline_disp_can_run_combine=pipeline_disp_can_run_combine,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

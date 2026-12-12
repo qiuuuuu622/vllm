@@ -123,11 +123,14 @@ class SamplingStates:
         logits: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
+        defer_temperature: bool = False,
     ) -> None:
+        # D15_BF16_SAMPLER: optional deferred temperature scaling
         if np.all(self.min_p.np[idx_mapping_np] == 0.0):
             # No request uses min_p. Skip the kernel launch.
             return
-        apply_min_p(logits, expanded_idx_mapping, self.min_p.gpu)
+        temp = self.temperature.gpu if defer_temperature else None
+        apply_min_p(logits, expanded_idx_mapping, self.min_p.gpu, temperature=temp)
 
     def get_top_k_top_p(
         self,
@@ -142,16 +145,32 @@ class SamplingStates:
         top_p = self.top_p.gpu[expanded_idx_mapping] if do_top_p else None
         return top_k, top_p
 
+    def get_deferred_row_temperature(
+        self,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+    ) -> torch.Tensor | None:
+        temp_np = self.temperature.np[idx_mapping_np]
+        if np.all((temp_np == 0.0) | (temp_np == 1.0)):
+            return None
+        return self.temperature.gpu[expanded_idx_mapping]
+
     def apply_top_k_top_p(
         self,
         logits: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
+        defer_temperature: bool = False,
     ) -> torch.Tensor:
         top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
         if top_k is None and top_p is None:
             return logits
-        return apply_top_k_top_p(logits, top_k, top_p)
+        row_temp = (
+            self.get_deferred_row_temperature(expanded_idx_mapping, idx_mapping_np)
+            if defer_temperature
+            else None
+        )
+        return apply_top_k_top_p(logits, top_k, top_p, temperature=row_temp)
 
     def masks_logits(self, req_idx: int) -> bool:
         """Whether min-p, top-k or top-p can set some of this request's logits

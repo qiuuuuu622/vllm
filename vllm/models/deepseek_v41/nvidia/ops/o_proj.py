@@ -11,8 +11,10 @@ from torch import nn
 from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
     PackedGroupedMxfp8Weight,
+    _run_grouped_dense_gemm,
     apply_b12x_mxfp8_inv_rope,
 )
+from vllm.utils.b12x import get_b12x_wo_mxfp8
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
 )
@@ -119,9 +121,18 @@ def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
     )
 
 
+def _is_b12x_mxfp8_rows(obj: Any) -> bool:
+    """OPT14B_CAKE_FUSED_MXFP8: fast check whether `obj` is a b12x `MXFP8Rows` bundle."""
+    if isinstance(obj, torch.Tensor):
+        return False
+    wo = get_b12x_wo_mxfp8()
+    rows_cls = getattr(wo, "MXFP8Rows", None) if wo is not None else None
+    return rows_cls is not None and isinstance(obj, rows_cls)
+
+
 def dsv41_o_proj(
     layer: nn.Module,
-    attn_out: torch.Tensor,
+    attn_out: torch.Tensor | Any,
     positions: torch.Tensor,
     wo_b_proj: Callable[..., torch.Tensor] | None = None,
     early_trigger: bool = False,
@@ -132,6 +143,32 @@ def dsv41_o_proj(
     for a `wo_b_proj` that loads its weights before its grid wait."""
     use_default_wo_b = wo_b_proj is None
     wo_b_proj = wo_b_proj or layer._wo_b_proj
+    if _is_b12x_mxfp8_rows(attn_out):
+        # OPT14B_CAKE_FUSED_MXFP8: fused CAKE epilogue already applied inv-RoPE and quantized
+        # directly into grouped MXFP8Rows; skip `_quantize_attention_inv_rope_to_tdg`.
+        attn_layer: Any = layer
+        packed_a = attn_layer.wo_a.b12x_mxfp8_packed_weight
+        # OPT16_M16_ZEROPAD: recover logical token count when OPT14-B allocated m_pad rows.
+        tokens = int(
+            getattr(attn_out.values, "_opt16_m16_logical_m", attn_out.values.shape[0])
+        )
+        if tokens == 0:
+            z_empty = attn_out.values.new_empty(
+                (0, packed_a.num_groups * packed_a.out_features),
+                dtype=torch.bfloat16,
+            )
+            return wo_b_proj(z_empty)
+        use_mma_out = use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, tokens)
+        z_out = _run_grouped_dense_gemm(
+            attn_out,
+            packed_a,
+            tokens=tokens,
+            out_dtype=torch.bfloat16,
+            return_mxfp8_mma=use_mma_out,
+        )
+        if use_mma_out:
+            return wo_b_proj(z_out)
+        return wo_b_proj(z_out.flatten(1))
     o = attn_out[:, : layer.n_local_heads, :]
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
     if 1 <= o.shape[0] <= _fused_wo_a_max_tokens(layer) and _can_fuse_wo_a(layer):

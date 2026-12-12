@@ -1669,7 +1669,10 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
                 and num_experts >= 2
             )
             dispatch_expert_tiled = not dispatch_rank_packet
-            combine_expert_tiled = combine_reduction != "nvfp4_local_partial"
+            combine_expert_tiled = combine_reduction not in (
+                "nvfp4_local_partial",
+                "nvfp4_local_partial_planned",
+            )
             effective_max_sms = (
                 min(device_num_sms, green_ctx_comm_sms)
                 if device_num_sms is not None and green_ctx_comm_sms is not None

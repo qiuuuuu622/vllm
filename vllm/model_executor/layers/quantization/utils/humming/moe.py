@@ -60,6 +60,7 @@ class HummingMoEQuantConfig(FusedMoEQuantConfig):
     w2_input_scale: torch.Tensor | None = None
     w1_input_scale_2: torch.Tensor | None = None
     w2_input_scale_2: torch.Tensor | None = None
+    w13_paired_gate_up: bool = False
 
 
 def make_humming_moe_quant_config(
@@ -79,6 +80,7 @@ def make_humming_moe_quant_config(
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
     humming_configs: dict[str, "LayerConfig"] | None = None,
+    w13_paired_gate_up: bool = False,
 ) -> HummingMoEQuantConfig:
     assert humming_configs is not None
     if quant_dtype is None:
@@ -122,6 +124,7 @@ def make_humming_moe_quant_config(
         gemm1_clamp_limit=gemm1_clamp_limit,
         w1_humming_config=humming_configs["w13"],
         w2_humming_config=humming_configs["w2"],
+        w13_paired_gate_up=w13_paired_gate_up,
     )
 
 
@@ -189,6 +192,9 @@ def get_humming_moe_quant_config(
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
         humming_configs=humming_configs,
+        w13_paired_gate_up=bool(
+            getattr(layer, "_humming_w13_paired_gate_up", False)
+        ),
     )
     for prefix, sublayer in (("w1", "w13"), ("w2", "w2")):
         setattr(
@@ -404,6 +410,95 @@ def _pad_multiples(input_schema: Any) -> tuple[int, int]:
     return pad_n, 512 // a_bits
 
 
+def _pair_interleave_gate_up_n(tensor: torch.Tensor) -> torch.Tensor:
+    """Permute [..., 2 * N_half, K_dim] from [gate | up] to [g0, u0, g1, u1, ...]."""
+    n_total = tensor.shape[-2]
+    assert n_total % 2 == 0, f"Expected even N for gate/up pairing, got {n_total}"
+    n_half = n_total // 2
+    return (
+        tensor.reshape(*tensor.shape[:-2], 2, n_half, tensor.shape[-1])
+        .transpose(-3, -2)
+        .contiguous()
+        .reshape(*tensor.shape[:-2], n_total, tensor.shape[-1])
+    )
+
+
+def _should_pair_interleave_humming_w13(
+    layer: "RoutedExperts",
+    sublayer_name: str,
+    shape_n: int,
+    weight_schema: Any,
+    input_schema: Any,
+    has_bias: bool,
+) -> bool:
+    """Whether D18 fused W13 SiLU*Mul+MXFP8 epilogue applies to this MoE layer."""
+    if (
+        sublayer_name != "w13"
+        or not envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8
+        or envs.VLLM_HUMMING_USE_F16_ACCUM
+        or has_bias
+        or shape_n <= 0
+        or shape_n % 64 != 0
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+    ):
+        return False
+
+    from vllm.model_executor.layers.fused_moe.activation import (
+        ApplyMoEActivationConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
+        masked_activation_params,
+    )
+    from vllm.utils.humming import (
+        InputQuantizationMode,
+        WeightScale2Type,
+        WeightScaleType,
+        dtypes,
+    )
+
+    moe_config = getattr(layer, "moe_config", None)
+    if moe_config is None or not moe_config.activation.is_gated:
+        return False
+    clamp_limit = getattr(layer, "swiglu_limit", None)
+    if clamp_limit is None:
+        clamp_limit = getattr(moe_config, "swiglu_limit", None)
+    act_cfg = ApplyMoEActivationConfig(
+        clamp_limit=clamp_limit,
+        alpha=getattr(moe_config, "swiglu_alpha", None) or 1.0,
+        beta=getattr(moe_config, "swiglu_beta", None) or 0.0,
+    )
+    if masked_activation_params(moe_config.activation, act_cfg) is None:
+        return False
+
+    if (
+        getattr(weight_schema, "has_zero_point", False)
+        or getattr(weight_schema, "hadamard_block_size", 0) > 1
+        or getattr(weight_schema, "b_dtype", None) != dtypes.float4e2m1
+        or getattr(weight_schema, "bs_dtype", None) != dtypes.float8e8m0
+        or getattr(weight_schema, "weight_scale_group_size", 0) != 32
+        or getattr(weight_schema, "weight_scale_type", WeightScaleType.GROUP)
+        != WeightScaleType.GROUP
+        or getattr(weight_schema, "weight_scale_2_type", WeightScale2Type.NONE)
+        not in (None, WeightScale2Type.NONE)
+    ):
+        return False
+
+    in_mode = getattr(input_schema, "input_quant_mode", None)
+    if isinstance(in_mode, str):
+        in_mode = InputQuantizationMode(in_mode)
+    if (
+        in_mode not in (None, InputQuantizationMode.DynamicGroup)
+        or getattr(input_schema, "a_dtype", None) != dtypes.float8e4m3
+        or getattr(input_schema, "input_scale_dtype", dtypes.float8e8m0)
+        not in (None, dtypes.float8e8m0)
+        or getattr(input_schema, "input_scale_group_size", 0) != 32
+        or getattr(input_schema, "static_tensor_scale_name", None) is not None
+    ):
+        return False
+    return True
+
+
 def _prepare_and_transform_sublayer(
     layer: "RoutedExperts",
     sublayer_name: str,
@@ -424,6 +519,31 @@ def _prepare_and_transform_sublayer(
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
+    if sublayer_name == "w13":
+        if _should_pair_interleave_humming_w13(
+            layer,
+            sublayer_name,
+            shape_n,
+            weight_schema,
+            input_schema,
+            has_bias,
+        ):
+            source_tensors["weight"] = _pair_interleave_gate_up_n(
+                source_tensors["weight"]
+            )
+            source_tensors["weight_scale"] = _pair_interleave_gate_up_n(
+                source_tensors["weight_scale"]
+            )
+            layer._humming_w13_paired_gate_up = True
+            logger.info_once(
+                "D18 Humming W13 fused SiLU*Mul+MXFP8: pair-interleaved w13 gate/up "
+                "weights along N (shape_n=%d, shape_k=%d, num_experts=%d).",
+                shape_n,
+                shape_k,
+                num_experts,
+            )
+        else:
+            layer._humming_w13_paired_gate_up = False
     pad_n, pad_k = _pad_multiples(input_schema)
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=source_tensors,
@@ -705,6 +825,12 @@ def prepare_humming_moe_configs_for_pre_processed(
         layer.input_schemas[sublayer_name] = final_input_schema
         humming_configs[sublayer_name] = config
 
+    layer._humming_w13_paired_gate_up = False
+    if envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8:
+        logger.warning_once(
+            "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8=1 is disabled for pre-processed "
+            "Humming MoE weights (checkpoint weights are not gate/up pair-interleaved)."
+        )
     layer.humming_configs = humming_configs
     return humming_configs
 

@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+import os
 from collections.abc import Hashable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
-from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -24,9 +25,12 @@ from vllm.models.deepseek_v41.common.ops import (
     compute_global_topk_indices_and_lens,
 )
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
+    _can_fuse_b12x_wo_a_to_wo_b,
+    _is_b12x_mxfp8_rows,
     dsv41_o_proj,
     register_dsv41_o_proj_warmup,
 )
+from vllm.utils.b12x import get_b12x_wo_mxfp8
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
@@ -55,6 +59,108 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
 logger = init_logger(__name__)
+
+# OPT14B_CAKE_FUSED_MXFP8: env-gated SM120 dual-cache CAKE fused inv-RoPE + MXFP8 prefill helpers.
+_OPT14B_DEVICE_FACTS: dict[int, tuple[int, bool]] = {}
+_OPT14B_CAKE_FUSED_FNS: tuple[Any, Any, Any, Any] | None = None
+_OPT14B_CAKE_FUSED_RESOLVED = False
+
+
+def _opt14b_cake_fused_mxfp8_enabled() -> bool:
+    raw = os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _opt14b_cake_fused_mxfp8_decode_enabled() -> bool:
+    # OPT14B_CAKE_FUSED_MXFP8_DECODE: defaults ON whenever VLLM_OPT14B_CAKE_FUSED_MXFP8=1 unless
+    # explicitly disabled via VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE=0.
+    if not _opt14b_cake_fused_mxfp8_enabled():
+        return False
+    raw = os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE", "1").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _opt14b_get_device_facts(device: torch.device) -> tuple[int, bool]:
+    idx = (
+        int(device.index)
+        if device.index is not None
+        else int(torch.cuda.current_device())
+    )
+    facts = _OPT14B_DEVICE_FACTS.get(idx)
+    if facts is None:
+        props = torch.cuda.get_device_properties(idx)
+        facts = (
+            int(props.multi_processor_count),
+            (int(props.major), int(props.minor)) == (12, 1),
+        )
+        _OPT14B_DEVICE_FACTS[idx] = facts
+    return facts
+
+
+def _opt14b_get_cake_fused_fns() -> tuple[Any, Any, Any, Any] | None:
+    global _OPT14B_CAKE_FUSED_FNS, _OPT14B_CAKE_FUSED_RESOLVED
+    if not _OPT14B_CAKE_FUSED_RESOLVED:
+        try:
+            from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
+                cache_page_geometry,
+                cake_sparse_mla_sm120_dsv41_mixed_decode_mxfp8_inv_rope,
+                cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_available,
+                cake_sparse_mla_sm120_dsv41_mixed_plan_splits,
+            )
+
+            _OPT14B_CAKE_FUSED_FNS = (
+                cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_available,
+                cake_sparse_mla_sm120_dsv41_mixed_decode_mxfp8_inv_rope,
+                cake_sparse_mla_sm120_dsv41_mixed_plan_splits,
+                cache_page_geometry,
+            )
+        except ImportError:
+            _OPT14B_CAKE_FUSED_FNS = None
+        _OPT14B_CAKE_FUSED_RESOLVED = True
+    return _OPT14B_CAKE_FUSED_FNS
+
+
+def _opt14b_alloc_mxfp8_rows(num_tokens: int, device: torch.device) -> Any:
+    """Allocate grouped MXFP8Rows without BF16 attn_out or unused scale_rows."""
+    wo = get_b12x_wo_mxfp8()
+    assert wo is not None
+    # OPT16_M16_ZEROPAD: pad large-M unaligned OPT14-B CAKE MXFP8Rows to 16-row boundary
+    # so downstream wo_a runs 8 aligned cuBLASLt launches instead of 16.
+    alloc_tokens = num_tokens
+    if (
+        num_tokens >= 4096
+        and (num_tokens % 16) != 0
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_opt16_grouped_meta,
+            _fill_swizzled_scale_pad_rows,
+            _opt16_m16_zeropad_enabled,
+        )
+
+        if _opt16_m16_zeropad_enabled():
+            alloc_tokens = (num_tokens + 15) & ~15
+    m_tiles = (alloc_tokens + 127) // 128
+    values_base = torch.empty(
+        (8, alloc_tokens, 4096), dtype=torch.float8_e4m3fn, device=device
+    )
+    scale_physical_base = torch.empty(
+        (8, m_tiles, 32, 32, 4, 4), dtype=torch.uint8, device=device
+    )
+    if alloc_tokens > num_tokens:
+        values_base[:, num_tokens:, :].zero_()
+        _fill_swizzled_scale_pad_rows(scale_physical_base, num_tokens, alloc_tokens)
+    values = values_base.as_strided(
+        (alloc_tokens, 4096, 8), (4096, 1, alloc_tokens * 4096)
+    )
+    if alloc_tokens > num_tokens:
+        _attach_opt16_grouped_meta(values, num_tokens, scales_clean=True)
+    scale_rows = scale_physical_base.new_empty((0,), dtype=torch.float8_e8m0fnu)
+    scale_mma = scale_physical_base.view(torch.float8_e8m0fnu).permute(
+        3, 4, 1, 5, 2, 0
+    )
+    return wo.MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
 
 
 def _requested_sparse_mla_kernel(vllm_config: VllmConfig | None = None) -> str:
@@ -695,7 +801,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         return pad_to_supported_q_heads(num_heads)
 
-    def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _o_proj(
+        self, attn_out: torch.Tensor | Any, positions: torch.Tensor
+    ) -> torch.Tensor:
         return dsv41_o_proj(self, attn_out, positions)
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
@@ -834,6 +942,323 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             and extra_width % 4 == 0
         )
 
+    def _can_use_cake_fused_mxfp8_prefill(
+        self,
+        num_tokens: int,
+        hidden_states: torch.Tensor,
+    ) -> bool:
+        if not _opt14b_cake_fused_mxfp8_enabled():
+            return False
+        if (
+            num_tokens <= 0
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        if (
+            not getattr(self, "_use_cake_decode", False)
+            or self.compress_ratio <= 0
+            or self.use_pcp
+            or self.padded_heads != 64
+            or self.n_local_heads != 64
+            or self.n_local_groups != 8
+            or self.head_dim != 512
+            or self.nope_head_dim != 448
+            or self.rope_head_dim != 64
+            or self.kv_cache_torch_dtype == torch.float8_e4m3fn
+            or self.topk_indices_buffer is None
+        ):
+            return False
+        cos_sin_cache = getattr(self.rotary_emb, "cos_sin_cache", None)
+        if (
+            not isinstance(cos_sin_cache, torch.Tensor)
+            or cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.ndim != 2
+            or int(cos_sin_cache.shape[1]) != 64
+            or cos_sin_cache.stride(1) != 1
+        ):
+            return False
+        if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
+            return False
+        packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
+        if (
+            packed_a is None
+            or packed_a.num_groups != 8
+            or packed_a.in_features != 4096
+            or get_b12x_wo_mxfp8() is None
+        ):
+            return False
+        fns = _opt14b_get_cake_fused_fns()
+        if fns is None:
+            return False
+        fused_avail, _, plan_splits_fn, page_geom_fn = fns
+        if not fused_avail():
+            return False
+
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return False
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        flashmla_metadata = cast(
+            DeepseekV4FlashMLAMetadata | None,
+            attn_metadata.get(self.compressed_cache_prefix)
+            if self.compressed_cache_prefix is not None
+            else None,
+        )
+        if swa_metadata is None or flashmla_metadata is None:
+            return False
+        if (
+            swa_metadata.num_decodes != 0
+            or swa_metadata.num_decode_tokens != 0
+            or swa_metadata.num_prefill_tokens != num_tokens
+            or swa_metadata.num_prefills <= 0
+            or swa_metadata.prefill_swa_indices is None
+            or swa_metadata.prefill_swa_lens is None
+            or swa_metadata.query_start_loc_cpu is None
+            or swa_metadata.token_to_req_indices is None
+            or swa_metadata.is_valid_token is None
+        ):
+            return False
+
+        swa_kv = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
+        extra_kv = self._as_sparse_cache(self._compressed_kv_cache())
+        if (
+            swa_kv.numel() == 0
+            or extra_kv.numel() == 0
+            or swa_kv.dtype != torch.uint8
+            or swa_kv.shape[-1] != 528
+            or extra_kv.dtype != torch.uint8
+            or extra_kv.shape[-1] != 288
+        ):
+            return False
+        try:
+            _, swa_ps, _ = page_geom_fn(
+                swa_kv.shape, swa_kv.stride(), bytes_per_token=528, name="kv_cache"
+            )
+            _, extra_ps, _ = page_geom_fn(
+                extra_kv.shape,
+                extra_kv.stride(),
+                bytes_per_token=288,
+                name="extra_kv_cache",
+            )
+        except ValueError:
+            return False
+        if (swa_ps & (swa_ps - 1)) != 0 or (extra_ps & (extra_ps - 1)) != 0:
+            return False
+
+        swa_indices = swa_metadata.prefill_swa_indices
+        if not swa_indices.is_contiguous():
+            return False
+        swa_width = int(swa_indices.shape[-1])
+        extra_width = int(dbo_token_rows(self.topk_indices_buffer).shape[-1])
+        if not (
+            0 < swa_width <= 128
+            and swa_width % 4 == 0
+            and 0 < extra_width <= 512
+            and extra_width % 4 == 0
+        ):
+            return False
+
+        # Require single-split (`num_splits == 1`) across every prefill chunk.
+        num_sms, unified_memory = _opt14b_get_device_facts(hidden_states.device)
+        query_start_loc_cpu = swa_metadata.query_start_loc_cpu
+        num_prefills = swa_metadata.num_prefills
+        num_chunks = (
+            num_prefills + self.PREFILL_CHUNK_SIZE - 1
+        ) // self.PREFILL_CHUNK_SIZE
+        for chunk_idx in range(num_chunks):
+            chunk_start = chunk_idx * self.PREFILL_CHUNK_SIZE
+            chunk_end = min(chunk_start + self.PREFILL_CHUNK_SIZE, num_prefills)
+            chunk_tokens = (
+                int(query_start_loc_cpu[chunk_end])
+                - int(query_start_loc_cpu[chunk_start])
+            )
+            if chunk_tokens <= 0:
+                continue
+            splits, _ = plan_splits_fn(
+                num_tokens=chunk_tokens,
+                num_heads=64,
+                topk=swa_width,
+                extra_topk=extra_width,
+                num_sms=num_sms,
+                head_tiles=2,
+                unified_memory=unified_memory,
+                ragged=True,
+            )
+            if splits != 1:
+                return False
+        return True
+
+    def _can_use_cake_fused_mxfp8_decode(
+        self,
+        num_tokens: int,
+        hidden_states: torch.Tensor,
+        *,
+        attn_metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if not _opt14b_cake_fused_mxfp8_decode_enabled():
+            return False
+        if (
+            num_tokens <= 0
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            if get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL:
+                return False
+        if (
+            not getattr(self, "_use_cake_decode", False)
+            or self.compress_ratio <= 0
+            or self.use_pcp
+            or self.padded_heads != 64
+            or self.n_local_heads != 64
+            or self.n_local_groups != 8
+            or self.head_dim != 512
+            or self.nope_head_dim != 448
+            or self.rope_head_dim != 64
+            or self.kv_cache_torch_dtype == torch.float8_e4m3fn
+            or self.topk_indices_buffer is None
+        ):
+            return False
+        cos_sin_cache = getattr(self.rotary_emb, "cos_sin_cache", None)
+        if (
+            not isinstance(cos_sin_cache, torch.Tensor)
+            or cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.ndim != 2
+            or int(cos_sin_cache.shape[1]) != 64
+            or cos_sin_cache.stride(1) != 1
+        ):
+            return False
+        if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
+            return False
+        packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
+        if (
+            packed_a is None
+            or packed_a.num_groups != 8
+            or packed_a.in_features != 4096
+            or get_b12x_wo_mxfp8() is None
+        ):
+            return False
+        fns = _opt14b_get_cake_fused_fns()
+        if fns is None:
+            return False
+        fused_avail, _, plan_splits_fn, page_geom_fn = fns
+        if not fused_avail():
+            return False
+
+        meta = (
+            attn_metadata
+            if attn_metadata is not None
+            else get_forward_context().attn_metadata
+        )
+        if not isinstance(meta, Mapping):
+            return False
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            meta.get(self.swa_cache_layer.prefix),
+        )
+        flashmla_metadata = cast(
+            DeepseekV4FlashMLAMetadata | None,
+            meta.get(self.compressed_cache_prefix)
+            if self.compressed_cache_prefix is not None
+            else None,
+        )
+        if swa_metadata is None or flashmla_metadata is None:
+            return False
+        if (
+            swa_metadata.num_prefills != 0
+            or swa_metadata.num_prefill_tokens != 0
+            or swa_metadata.num_decodes <= 0
+            or swa_metadata.num_decode_tokens != num_tokens
+            or swa_metadata.decode_swa_indices is None
+            or swa_metadata.decode_swa_lens is None
+            or swa_metadata.is_valid_token is None
+        ):
+            return False
+
+        swa_kv = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
+        extra_kv = self._as_sparse_cache(self._compressed_kv_cache())
+        if (
+            swa_kv.numel() == 0
+            or extra_kv.numel() == 0
+            or swa_kv.dtype != torch.uint8
+            or swa_kv.shape[-1] != 528
+            or extra_kv.dtype != torch.uint8
+            or extra_kv.shape[-1] != 288
+        ):
+            return False
+        try:
+            _, swa_ps, _ = page_geom_fn(
+                swa_kv.shape, swa_kv.stride(), bytes_per_token=528, name="kv_cache"
+            )
+            _, extra_ps, _ = page_geom_fn(
+                extra_kv.shape,
+                extra_kv.stride(),
+                bytes_per_token=288,
+                name="extra_kv_cache",
+            )
+        except ValueError:
+            return False
+        if (swa_ps & (swa_ps - 1)) != 0 or (extra_ps & (extra_ps - 1)) != 0:
+            return False
+
+        swa_indices = swa_metadata.decode_swa_indices
+        if int(swa_indices.shape[0]) < num_tokens:
+            return False
+        swa_indices_slice = swa_indices[:num_tokens]
+        if not swa_indices_slice.is_contiguous():
+            return False
+        swa_width = int(swa_indices_slice.shape[-1])
+        extra_width = int(dbo_token_rows(self.topk_indices_buffer).shape[-1])
+        if not (
+            0 < swa_width <= 128
+            and swa_width % 4 == 0
+            and 0 < extra_width <= 512
+            and extra_width % 4 == 0
+        ):
+            return False
+
+        num_sms, unified_memory = _opt14b_get_device_facts(hidden_states.device)
+        splits, _ = plan_splits_fn(
+            num_tokens=num_tokens,
+            num_heads=64,
+            topk=swa_width,
+            extra_topk=extra_width,
+            num_sms=num_sms,
+            head_tiles=2,
+            unified_memory=unified_memory,
+            ragged=True,
+        )
+        return splits == 1
+
+    def _alloc_attn_out(
+        self, num_tokens: int, hidden_states: torch.Tensor
+    ) -> "torch.Tensor | Any":
+        if self._can_use_cake_fused_mxfp8_prefill(num_tokens, hidden_states):
+            logger.info_once(
+                "Opt14-B: SM120 CAKE fused inv-RoPE + MXFP8 prefill epilogue active "
+                "(layer=%s, T=%d)",
+                self.prefix,
+                num_tokens,
+            )
+            return _opt14b_alloc_mxfp8_rows(num_tokens, hidden_states.device)
+        if self._can_use_cake_fused_mxfp8_decode(num_tokens, hidden_states):
+            logger.info_once(
+                "Opt14-B: SM120 CAKE fused inv-RoPE + MXFP8 decode epilogue active "
+                "(layer=%s, T=%d)",
+                self.prefix,
+                num_tokens,
+            )
+            return _opt14b_alloc_mxfp8_rows(num_tokens, hidden_states.device)
+        return super()._alloc_attn_out(num_tokens, hidden_states)
+
     def cudagraph_pre_capture_key(self) -> Hashable:
         swa_kv = self.swa_cache_layer.kv_cache
         swa_only = self.compress_ratio == 0
@@ -926,6 +1351,25 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_kv_cache=swa_kv_cache,
                 swa_only=swa_only,
             )
+            if self._can_use_cake_fused_mxfp8_decode(
+                active_tokens, q, attn_metadata=attn_metadata
+            ):
+                # Warm JIT load + OptInDynamicSmem outside CUDA Graph capture so
+                # FULL CG capture performs zero driver/attribute calls.
+                fused_out = _opt14b_alloc_mxfp8_rows(active_tokens, device)
+                warm_positions = torch.zeros(
+                    active_tokens, dtype=torch.int64, device=device
+                )
+                self._forward_sparse_impl(
+                    q=q,
+                    output=fused_out,
+                    flashmla_metadata=flashmla_metadata,
+                    swa_metadata=swa_metadata,
+                    self_kv_cache=self_kv_cache,
+                    swa_kv_cache=swa_kv_cache,
+                    swa_only=swa_only,
+                    positions=warm_positions,
+                )
         finally:
             if flashmla_metadata is not None:
                 if saved_decode_keys is not None:
@@ -940,13 +1384,39 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     def _forward_sparse_impl(
         self,
         q: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | Any,
         flashmla_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_metadata: "DeepseekSparseSWAMetadata",
         self_kv_cache: torch.Tensor | None,
         swa_kv_cache: torch.Tensor,
         swa_only: bool,
+        positions: torch.Tensor | None = None,
     ) -> None:
+        if _is_b12x_mxfp8_rows(output):
+            assert positions is not None
+            if swa_metadata.num_decode_tokens == 0 and swa_metadata.num_prefill_tokens > 0:
+                self._forward_prefill(
+                    q=q,
+                    compressed_k_cache=self_kv_cache,
+                    swa_k_cache=swa_kv_cache,
+                    output=output,
+                    attn_metadata=flashmla_metadata,
+                    swa_metadata=swa_metadata,
+                    positions=positions,
+                )
+                return
+            assert swa_metadata.num_prefill_tokens == 0
+            assert swa_metadata.num_decode_tokens > 0
+            self._forward_decode(
+                q=q,
+                kv_cache=self_kv_cache,
+                swa_metadata=swa_metadata,
+                attn_metadata=flashmla_metadata,
+                swa_only=swa_only,
+                output=output,
+                positions=positions,
+            )
+            return
         num_decode_tokens = swa_metadata.num_decode_tokens
         # Trimming and token sharding can leave requests with no local tokens.
         if swa_metadata.num_prefill_tokens > 0:
@@ -957,6 +1427,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 output=output[num_decode_tokens:],
                 attn_metadata=flashmla_metadata,
                 swa_metadata=swa_metadata,
+                positions=(
+                    positions[num_decode_tokens:] if positions is not None else None
+                ),
             )
         if num_decode_tokens > 0:
             self._forward_decode(
@@ -973,29 +1446,48 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         q: torch.Tensor,
         kv: torch.Tensor,
         positions: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | Any,
     ) -> None:
-        # Output may be padded to backend-supported head counts.
-        assert output.shape[0] == q.shape[0] and output.shape[-1] == q.shape[-1], (
-            f"output buffer shape {output.shape} incompatible with q shape {q.shape}"
-        )
-        assert output.shape[1] >= q.shape[1], (
-            f"output heads {output.shape[1]} must be >= q heads {q.shape[1]}"
-        )
-        # Per-tensor FP8 q produces a bf16 attention output.
-        expected_output_dtype = (
-            torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
-        )
-        assert output.dtype == expected_output_dtype, (
-            f"output dtype {output.dtype} must match expected {expected_output_dtype} "
-            f"for q dtype {q.dtype}"
-        )
+        is_fused_mxfp8 = _is_b12x_mxfp8_rows(output)
+        if is_fused_mxfp8:
+            assert q.dtype == torch.bfloat16 and q.ndim == 3, (
+                f"fused MXFP8 CAKE requires BF16 3D q, got {q.shape} {q.dtype}"
+            )
+            assert q.shape[1] == 64 and q.shape[2] == 512, (
+                f"fused MXFP8 CAKE requires [T, 64, 512] q, got {q.shape}"
+            )
+            assert output.values.shape[1:] == (4096, 8) and output.values.shape[0] in (
+                q.shape[0],
+                (q.shape[0] + 15) & ~15,
+            ), (
+                f"MXFP8Rows values shape {output.values.shape} incompatible with q {q.shape}"
+            )
+        else:
+            # Output may be padded to backend-supported head counts.
+            assert output.shape[0] == q.shape[0] and output.shape[-1] == q.shape[-1], (
+                f"output buffer shape {output.shape} incompatible with q shape {q.shape}"
+            )
+            assert output.shape[1] >= q.shape[1], (
+                f"output heads {output.shape[1]} must be >= q heads {q.shape[1]}"
+            )
+            # Per-tensor FP8 q produces a bf16 attention output.
+            expected_output_dtype = (
+                torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+            )
+            assert output.dtype == expected_output_dtype, (
+                f"output dtype {output.dtype} must match expected {expected_output_dtype} "
+                f"for q dtype {q.dtype}"
+            )
 
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
             self._reserve_empty_forward_workspace()
-            output.zero_()
+            if is_fused_mxfp8:
+                output.values.zero_()
+                output.scale_mma.view(torch.uint8).fill_(127)
+            else:
+                output.zero_()
             return
 
         assert isinstance(attn_metadata, dict)
@@ -1039,6 +1531,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             self_kv_cache=self_kv_cache,
             swa_kv_cache=swa_kv_cache,
             swa_only=swa_only,
+            positions=positions,
         )
 
     def _prepare_query(self, q: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
@@ -1062,7 +1555,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         swa_metadata: "DeepseekSparseSWAMetadata",
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_only: bool,
-        output: torch.Tensor,
+        output: torch.Tensor | Any,
+        positions: torch.Tensor | None = None,
     ) -> None:
         num_decodes = swa_metadata.num_decodes
         num_decode_tokens = swa_metadata.num_decode_tokens
@@ -1114,12 +1608,45 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         assert swa_indices is not None
         swa_lens = swa_metadata.decode_swa_lens
         assert swa_lens is not None
-        q = self._prepare_query(q, output)
         extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
         if extra_cache is not None and extra_sparse_indices is None:
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
+        if _is_b12x_mxfp8_rows(output):
+            assert extra_cache is not None
+            assert extra_sparse_indices is not None
+            assert positions is not None
+            q = q.contiguous()
+            fp8_values_base = output.values.permute(2, 0, 1)
+            fp8_scale_mma_base = output.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
+                torch.uint8
+            )
+            fns = _opt14b_get_cake_fused_fns()
+            assert fns is not None
+            fns[1](
+                q=q,
+                kv_cache=swa_cache,
+                indices=swa_indices[:num_decode_tokens],
+                extra_kv_cache=extra_cache,
+                extra_indices=extra_sparse_indices[:num_decode_tokens],
+                positions=positions[:num_decode_tokens],
+                cos_sin_cache=self.rotary_emb.cos_sin_cache,
+                fp8_values=fp8_values_base,
+                fp8_scale_mma=fp8_scale_mma_base,
+                sm_scale=self.scale,
+                topk_length=swa_lens[:num_decode_tokens],
+                extra_topk_length=(
+                    extra_sparse_lengths[:num_decode_tokens]
+                    if extra_sparse_lengths is not None
+                    else None
+                ),
+                attn_sink=self.attn_sink,
+                token_offset=0,
+                total_tokens=num_decode_tokens,
+            )
+            return
+        q = self._prepare_query(q, output)
         workspace = self._get_workspace(q.device)
         use_cake = self._can_use_cake_decode(q, swa_cache, extra_cache)
         if use_cake:
@@ -1167,9 +1694,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         q: torch.Tensor,
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | Any,
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_metadata: "DeepseekSparseSWAMetadata",
+        positions: torch.Tensor | None = None,
     ) -> None:
         swa_only = self.compress_ratio == 0
 
@@ -1238,7 +1766,27 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         assert swa_metadata.prefill_swa_indices is not None
         assert swa_metadata.prefill_swa_lens is not None
 
-        q = self._prepare_query(q, output)
+        is_fused_mxfp8 = _is_b12x_mxfp8_rows(output)
+        if is_fused_mxfp8:
+            assert positions is not None
+            q = q.contiguous()
+            fp8_values_base = output.values.permute(2, 0, 1)
+            fp8_scale_mma_base = output.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
+                torch.uint8
+            )
+            total_tokens = int(output.values.shape[0])
+            cos_sin_cache = self.rotary_emb.cos_sin_cache
+            fns = _opt14b_get_cake_fused_fns()
+            assert fns is not None
+            fused_decode_fn = fns[1]
+        else:
+            q = self._prepare_query(q, output)
+            fp8_values_base = None
+            fp8_scale_mma_base = None
+            total_tokens = 0
+            cos_sin_cache = None
+            fused_decode_fn = None
+
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)
         extra_kv_paged = (
             self._as_sparse_cache(compressed_k_cache)
@@ -1279,6 +1827,32 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed sparse MLA prefill requires compressed sparse indices."
                 )
+            if is_fused_mxfp8:
+                assert extra_kv_paged is not None
+                assert extra_sparse_indices_chunk is not None
+                assert positions is not None
+                assert cos_sin_cache is not None
+                assert fp8_values_base is not None
+                assert fp8_scale_mma_base is not None
+                assert fused_decode_fn is not None
+                fused_decode_fn(
+                    q=q_chunk,
+                    kv_cache=swa_kv_paged,
+                    indices=swa_indices_chunk,
+                    extra_kv_cache=extra_kv_paged,
+                    extra_indices=extra_sparse_indices_chunk,
+                    positions=positions[query_start:query_end],
+                    cos_sin_cache=cos_sin_cache,
+                    fp8_values=fp8_values_base,
+                    fp8_scale_mma=fp8_scale_mma_base,
+                    sm_scale=self.scale,
+                    topk_length=swa_lens_chunk,
+                    extra_topk_length=extra_sparse_lengths_chunk,
+                    attn_sink=self.attn_sink,
+                    token_offset=int(query_start),
+                    total_tokens=total_tokens,
+                )
+                continue
             use_cake_prefill = self._can_use_cake_prefill(
                 q_chunk,
                 swa_kv_paged,

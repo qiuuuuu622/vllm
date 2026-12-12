@@ -110,6 +110,12 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Set when the sequential sampling can be batch-sharded across TP.
         self._sharded_sequential_comm: DeviceCommunicatorBase | None = None
+        # Pre-allocated owner index tables keyed by `(num_reqs, n_spec)` for
+        # `_sample_sequential_sharded` when `VLLM_D19_SHARDED_FUSED_MARKOV=1`.
+        self._sharded_index_tables: dict[
+            tuple[int, int],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
 
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
@@ -231,10 +237,64 @@ class DSparkSpeculator(DFlashSpeculator):
             return
 
         self._sharded_sequential_comm = comm
+        if envs.VLLM_D19_SHARDED_FUSED_MARKOV:
+            self._preallocate_sharded_index_tables(tp_size, tp_group.rank_in_group)
         logger.info(
             "DSpark sequential sampling is batch-sharded across %d TP ranks.",
             tp_size,
         )
+
+    def _build_sharded_index_table(
+        self,
+        num_reqs: int,
+        n_spec: int,
+        tp_size: int,
+        tp_rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        capacity = cdiv(num_reqs, tp_size)
+        send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
+            tp_size, device=self.device
+        ).unsqueeze(-1)
+        send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
+        req_idxs = torch.arange(num_reqs, device=self.device)
+        gathered_src_idxs = (
+            (req_idxs % tp_size) * capacity + req_idxs // tp_size
+        ).contiguous()
+        send_rows = (
+            send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols[:n_spec]
+        )
+        local_reqs = send_reqs[tp_rank]
+        return (
+            send_rows.flatten().contiguous(),
+            local_reqs.clamp(min=0).contiguous(),
+            (local_reqs >= 0).view(-1, 1).contiguous(),
+            send_rows[tp_rank].contiguous(),
+            gathered_src_idxs,
+        )
+
+    def _preallocate_sharded_index_tables(self, tp_size: int, tp_rank: int) -> None:
+        req_sizes: set[int] = set(range(1, min(self.max_num_reqs, 64) + 1))
+        req_sizes.add(self.max_num_reqs)
+        capture_sizes = (
+            self.vllm_config.compilation_config.cudagraph_capture_sizes or ()
+        )
+        for s in capture_sizes:
+            s_int = int(s)
+            if 1 <= s_int <= self.max_num_reqs:
+                req_sizes.add(s_int)
+            for k in self.draft_block_steps:
+                for q in (k, k + 1):
+                    if q > 0:
+                        r = s_int // q
+                        if 1 <= r <= self.max_num_reqs:
+                            req_sizes.add(r)
+        for n_spec in self.draft_block_steps:
+            for num_reqs in sorted(req_sizes):
+                self._sharded_index_tables[(num_reqs, n_spec)] = (
+                    self._build_sharded_index_table(
+                        num_reqs, n_spec, tp_size, tp_rank
+                    )
+                )
 
     def load_draft_model(
         self,
@@ -512,24 +572,51 @@ class DSparkSpeculator(DFlashSpeculator):
         tp_size, tp_rank = tp_group.world_size, tp_group.rank_in_group
         n_spec = getattr(self, "num_draft_steps", self.num_speculative_steps)
         capacity = cdiv(num_reqs, tp_size)
-        # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
-        send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
-            tp_size, device=self.device
-        ).unsqueeze(-1)
-        # Mark padding slots with -1.
-        send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
-        req_idxs = torch.arange(num_reqs, device=self.device)
-        # Inverse of send_reqs (ignoring padding), used for restoring the
-        # all-gathered drafts/confidences into the original request order.
-        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
+        table = (
+            self._sharded_index_tables.get((num_reqs, n_spec))
+            if envs.VLLM_D19_SHARDED_FUSED_MARKOV
+            else None
+        )
+        if (
+            table is None
+            and envs.VLLM_D19_SHARDED_FUSED_MARKOV
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            table = self._build_sharded_index_table(num_reqs, n_spec, tp_size, tp_rank)
+            self._sharded_index_tables[(num_reqs, n_spec)] = table
+
+        if table is not None:
+            (
+                send_rows_flat,
+                local_reqs_clamped,
+                local_reqs_valid,
+                local_rows,
+                gathered_src_idxs,
+            ) = table
+        else:
+            # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
+            send_reqs = torch.arange(
+                capacity, device=self.device
+            ) * tp_size + torch.arange(tp_size, device=self.device).unsqueeze(-1)
+            # Mark padding slots with -1.
+            send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
+            req_idxs = torch.arange(num_reqs, device=self.device)
+            # Inverse of send_reqs (ignoring padding), used for restoring the
+            # all-gathered drafts/confidences into the original request order.
+            gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
+            send_rows = (
+                send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols[:n_spec]
+            )
+            send_rows_flat = send_rows.flatten()
+            local_reqs = send_reqs[tp_rank]
+            local_reqs_clamped = local_reqs.clamp(min=0)
+            local_reqs_valid = local_reqs.view(-1, 1) >= 0
+            local_rows = send_rows[tp_rank]
 
         # Re-shard the draft logits from the vocab dimension to the batch dimension.
         # Afterwards, each rank holds the full-vocab logits of its own requests.
         # Padding slots read request 0's rows, and their results are discarded.
-        send_rows = (
-            send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols[:n_spec]
-        )
-        send_hidden = head_hidden[self.sample_indices[send_rows.flatten()]]
+        send_hidden = head_hidden[self.sample_indices[send_rows_flat]]
         local_logits = self.compute_draft_logits_local(send_hidden, 0)
         num_local_rows = capacity * n_spec
         base_logits = all_to_all_vocab_shards(
@@ -537,17 +624,15 @@ class DSparkSpeculator(DFlashSpeculator):
         ).view(capacity, n_spec, -1)[..., : self.model.logits_processor.org_vocab_size]
 
         # Sample draft tokens for the locally assigned requests.
-        local_reqs = send_reqs[tp_rank]
-        local_rows = send_rows[tp_rank]
         local_tokens = self.draft_tokens.new_empty(capacity, n_spec)
         local_hidden = send_hidden.view(tp_size, capacity * n_spec, -1)[tp_rank]
         confidence = self._sample_markov_chain(
             base_logits,
             local_hidden,
-            self.input_buffers.input_ids[self._anchor_idx[local_reqs.clamp(min=0)]],
+            self.input_buffers.input_ids[self._anchor_idx[local_reqs_clamped]],
             # Empty slots are inert: no draft logits cache writes.
             torch.where(
-                local_reqs.view(-1, 1) >= 0, self.sample_idx_mapping[local_rows], -1
+                local_reqs_valid, self.sample_idx_mapping[local_rows], -1
             ),
             self.sample_pos[local_rows],
             local_tokens,

@@ -475,7 +475,17 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
                 "dspark_fused_markov", is_ampere() or is_hopper() or _is_sm120()
             )
         )
-        and spec_config.draft_sample_method == "probabilistic"
+        and (
+            spec_config.draft_sample_method == "probabilistic"
+            or (
+                _is_sm120()
+                and spec_config.draft_sample_method == "greedy"
+                and __import__("os")
+                .environ.get("VLLM_D15_FUSED_MARKOV_SM120", "0")
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
+        )  # D15_FUSED_MARKOV_SM120
         # Adaptive verification reads the confidence head (the sampler feeds
         # it every step's Markov embedding); without the head it fits an
         # estimator on draft logits this sampler does not return.

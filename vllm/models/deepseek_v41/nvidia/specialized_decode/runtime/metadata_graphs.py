@@ -240,37 +240,158 @@ class AttnMetadataCudaGraphs:
                 for group in groups:
                     reads = type(group.get_metadata_builder()) in _BLOCK_TABLE_READERS
                     (readers if reads else writers).append((i, group))
-        # Each branch with the index of the branch it starts after, if any.
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            DeepseekSparseSWAMetadataBuilder,
+            d15_batch_swa_metadata_enabled,
+            d15_enter_shared_token_to_req,
+            d15_exit_shared_token_to_req,
+            d15_freeze_shared_token_to_req,
+            d15_has_shared_token_to_req,
+        )
+
+        # D15-HeavyOpt #10-C: coalesce all pure-SWA branches (15 streams!) into
+        # ONE batched main-stream build while strictly preserving the capture-
+        # time canonical `token_to_req_indices` buffer identity:
+        #   1. Run branches (and `swa_coalesced` at its serial position) on
+        #      `main_stream` in exact serial order ONLY until the serial-first
+        #      producer populates its OWN persistent `token_to_req_indices`
+        #      buffer (the exact address baked into FULL decode CUDA graphs
+        #      during `for_cudagraph_capture=True`) and publishes it to TLS.
+        #   2. Freeze TLS to read-only so no side stream can publish to sibling
+        #      side streams without synchronization.
+        #   3. Fork remaining non-SWA branches onto side streams (each waiting
+        #      on `main_stream` or its remaining writer) while running
+        #      `swa_coalesced` on `main_stream` concurrently, all reusing the
+        #      single canonical `token_to_req_indices` buffer.
+        batch_swa = d15_batch_swa_metadata_enabled()
+        swa_coalesced: Branch = []
         branches: list[tuple[Branch, int | None]] = []
         for writers, readers in tables.values():
+            if (
+                batch_swa
+                and writers
+                and not readers
+                and all(
+                    isinstance(
+                        g.get_metadata_builder(), DeepseekSparseSWAMetadataBuilder
+                    )
+                    for _, g in writers
+                )
+            ):
+                swa_coalesced.extend(writers)
+                continue
             after = None
             if writers:
                 after = len(branches)
                 branches.append((writers, None))
             branches += [([reader], after) for reader in readers]
-        if len(branches) < 2:
-            return build_fn(attn_groups)
-        # Reused, so a warm-up creates per-stream state (e.g. DeepGEMM's) on the
-        # streams its capture records.
-        while len(self._side_streams) < len(branches):
-            self._side_streams.append(torch.cuda.Stream())
-        main_stream = current_stream()
-        built: dict[str, Any] = {}
-        for stream, (branch, after) in zip(self._side_streams, branches):
-            stream.wait_stream(
-                main_stream if after is None else self._side_streams[after]
-            )
-            with torch.cuda.stream(stream):
-                built.update(
-                    build_fn(
-                        [
-                            [group for j, group in branch if j == i]
-                            for i in range(len(attn_groups))
-                        ]
-                    )
+
+        if not batch_swa:
+            if len(branches) < 2:
+                return build_fn(attn_groups)
+            # Reused, so a warm-up creates per-stream state (e.g. DeepGEMM's) on
+            # the streams its capture records.
+            while len(self._side_streams) < len(branches):
+                self._side_streams.append(torch.cuda.Stream())
+            main_stream = current_stream()
+            built: dict[str, Any] = {}
+            for stream, (branch, after) in zip(self._side_streams, branches):
+                stream.wait_stream(
+                    main_stream if after is None else self._side_streams[after]
                 )
-        for stream in self._side_streams[: len(branches)]:
-            main_stream.wait_stream(stream)
+                with torch.cuda.stream(stream):
+                    built.update(
+                        build_fn(
+                            [
+                                [group for j, group in branch if j == i]
+                                for i in range(len(attn_groups))
+                            ]
+                        )
+                    )
+            for stream in self._side_streams[: len(branches)]:
+                main_stream.wait_stream(stream)
+        elif not swa_coalesced and len(branches) < 2:
+            return build_fn(attn_groups)
+        else:
+            def _slice_groups(branch: Branch) -> list[list[AttentionGroup]]:
+                return [
+                    [group for j, group in branch if j == i]
+                    for i in range(len(attn_groups))
+                ]
+
+            main_stream = current_stream()
+            built = {}
+            prev_shared_t2r = d15_enter_shared_token_to_req()
+            try:
+                ran_branches: set[int] = set()
+                ran_swa = False
+
+                serial_items: list[tuple[int, int, str, int]] = []
+                for idx, (branch, _after) in enumerate(branches):
+                    first_kv = min(j for j, _ in branch)
+                    serial_items.append((first_kv, idx, "branch", idx))
+                if swa_coalesced:
+                    swa_first_kv = min(j for j, _ in swa_coalesced)
+                    serial_items.append((swa_first_kv, -1, "swa", -1))
+                serial_items.sort()
+
+                for _, _, kind, idx in serial_items:
+                    if d15_has_shared_token_to_req():
+                        break
+                    if kind == "swa":
+                        built.update(build_fn(_slice_groups(swa_coalesced)))
+                        ran_swa = True
+                    else:
+                        branch, after = branches[idx]
+                        if after is not None and after not in ran_branches:
+                            continue
+                        built.update(build_fn(_slice_groups(branch)))
+                        ran_branches.add(idx)
+
+                d15_freeze_shared_token_to_req()
+
+                rem_branches: list[tuple[Branch, int | None]] = []
+                old_to_new: dict[int, int] = {}
+                for old_idx, (branch, after) in enumerate(branches):
+                    if old_idx in ran_branches:
+                        continue
+                    new_after = (
+                        None
+                        if after is None or after in ran_branches
+                        else old_to_new[after]
+                    )
+                    old_to_new[old_idx] = len(rem_branches)
+                    rem_branches.append((branch, new_after))
+
+                need_swa = bool(swa_coalesced) and not ran_swa
+
+                if not rem_branches:
+                    if need_swa:
+                        built.update(build_fn(_slice_groups(swa_coalesced)))
+                elif len(rem_branches) == 1 and not need_swa:
+                    branch, _ = rem_branches[0]
+                    built.update(build_fn(_slice_groups(branch)))
+                else:
+                    # Reused, so a warm-up creates per-stream state (e.g.
+                    # DeepGEMM's) on the streams its capture records.
+                    while len(self._side_streams) < len(rem_branches):
+                        self._side_streams.append(torch.cuda.Stream())
+                    for stream, (branch, after) in zip(
+                        self._side_streams, rem_branches
+                    ):
+                        stream.wait_stream(
+                            main_stream
+                            if after is None
+                            else self._side_streams[after]
+                        )
+                        with torch.cuda.stream(stream):
+                            built.update(build_fn(_slice_groups(branch)))
+                    if need_swa:
+                        built.update(build_fn(_slice_groups(swa_coalesced)))
+                    for stream in self._side_streams[: len(rem_branches)]:
+                        main_stream.wait_stream(stream)
+            finally:
+                d15_exit_shared_token_to_req(prev_shared_t2r)
         # The serial build's layer order.
         return {
             name: built[name]

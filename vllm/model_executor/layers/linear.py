@@ -222,6 +222,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
         elif self._gemm_impl is cuda_unquantized_gemm:
             maybe_use_skinny_gemm(layer)
+            if not getattr(layer, "use_skinny_gemm", False):
+                from vllm.model_executor.layers.utils import (
+                    maybe_use_d16_bf16_lm_head,
+                )
+                from vllm.model_executor.layers.vocab_parallel_embedding import (
+                    ParallelLMHead,
+                )
+
+                if isinstance(layer, ParallelLMHead):
+                    maybe_use_d16_bf16_lm_head(layer)
 
     def apply(
         self,

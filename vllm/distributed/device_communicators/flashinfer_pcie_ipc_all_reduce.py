@@ -58,6 +58,7 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _WORKSPACE_MAX_SHARD_BYTES = 2 << 20
 _DCP_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
 _TP8_AG_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
+_TP8_AG_WORKSPACE_MAX_SHARD_BYTES_8MB = 8 << 20
 _WORKSPACE_MAX_AR_BYTES = 4 << 20
 # Uncalibrated fallback crossover for ar_codec="auto" when no PyNccl baseline is
 # available (~25 rows at hidden=5120 BF16).
@@ -138,6 +139,11 @@ def _all_gather_workspace_max_shard_bytes(
     on 1-4 MiB shards (e.g. vocab-sharded `ParallelLMHead` at M=32..128), so
     TP8 allocates up to 4 MiB per shard matching DCP.
     """
+    if world_size == 8:
+        import vllm.envs as envs
+
+        if envs.VLLM_D19_TP8_AG_8MB:
+            return _TP8_AG_WORKSPACE_MAX_SHARD_BYTES_8MB
     if include_dcp:
         return _DCP_WORKSPACE_MAX_SHARD_BYTES
     if world_size == 8:

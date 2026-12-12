@@ -530,6 +530,22 @@ class Scheduler(SchedulerInterface):
             if self.boundary_replay_coalesce_steps > 1
             else 0
         )
+        self.boundary_replay_soft_max_tokens = (
+            max(0, envs.VLLM_DSV41_BOUNDARY_REPLAY_SOFT_MAX_TOKENS)
+            if is_dsv41_boundary_decode
+            else 0
+        )
+        self.boundary_replay_escalate_queue = max(
+            1, envs.VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE
+        )
+        self.boundary_replay_escalate_step_tokens = max(
+            1, envs.VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_STEP_TOKENS
+        )
+        self.boundary_replay_whole_request = (
+            bool(envs.VLLM_DSV41_BOUNDARY_REPLAY_WHOLE_REQUEST)
+            if is_dsv41_boundary_decode
+            else False
+        )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -1414,8 +1430,10 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        step_replay_budget_initial: int | None = None
         if self.replay_budget is not None:
             exact_budget = self._step_replay_token_budget(scheduled_decode_tokens)
+            step_replay_budget_initial = exact_budget
             replay_token_budget = (
                 max(0, exact_budget - scheduled_running_replay_tokens)
                 if exact_budget is not None
@@ -1874,6 +1892,26 @@ class Scheduler(SchedulerInterface):
                         )
                     )
                 )
+                waiting_boundary_end = (
+                    num_computed_tokens
+                    if (did_prefix_cache_lookup and boundary_loaded)
+                    else request.boundary_replay_end
+                )
+                waiting_boundary_rem = (
+                    max(0, waiting_boundary_end - effective_computed_tokens)
+                    if waiting_boundary_end > effective_computed_tokens
+                    else 0
+                )
+                defer_partial_boundary = (
+                    self.boundary_replay_whole_request
+                    and replay_token_budget is not None
+                    and is_waiting_replay
+                    and waiting_boundary_rem > replay_token_budget
+                    and (
+                        step_replay_budget_initial is None
+                        or waiting_boundary_rem <= step_replay_budget_initial
+                    )
+                )
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert (
@@ -1888,7 +1926,7 @@ class Scheduler(SchedulerInterface):
                     or (
                         replay_token_budget is not None
                         and is_waiting_replay
-                        and replay_token_budget <= 0
+                        and (replay_token_budget <= 0 or defer_partial_boundary)
                     )
                 ):
                     if request_queue is self.async_kv_waiting:
@@ -4530,7 +4568,24 @@ class Scheduler(SchedulerInterface):
             and any(not req.is_prefill_chunk for req in self.running)
         ):
             decode_tokens = 1
-        return self.replay_budget.step_budget(decode_tokens)
+        budget = self.replay_budget.step_budget(decode_tokens)
+        soft_max = self.boundary_replay_soft_max_tokens
+        if budget is not None and soft_max > 0 and decode_tokens > 0:
+            # Pace steady-state boundary replay to `soft_max` per rank so all
+            # 24 DP ranks stay tight in L20..39 CUDA graph buckets (<=448/512)
+            # with bounded cross-rank skew and 3x smaller hot-expert bursts.
+            # Escalate smoothly when ready backlog reaches `escalate_queue` so
+            # sustained 72K+ admission never stalls.
+            escalate_q = self.boundary_replay_escalate_queue
+            step_tok = self.boundary_replay_escalate_step_tokens
+            max_extra_steps = max(0, (budget - soft_max + step_tok - 1) // step_tok)
+            ready = self._count_ready_boundary_replays(escalate_q + max_extra_steps)
+            if ready < escalate_q:
+                paced = soft_max
+            else:
+                paced = soft_max + (ready - escalate_q + 1) * step_tok
+            budget = min(budget, paced)
+        return budget
 
     def _planned_running_decode_tokens(self) -> int:
         """Estimate decode tokens eligible to schedule from `self.running`."""

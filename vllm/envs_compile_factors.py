@@ -21,6 +21,14 @@ COMPILE_FACTORS: dict[str, str] = {
     "layers shard their rows: a branch in the decoder layer forward.",
     "VLLM_DSV41_MXFP8_KV": "MXFP8 KV cache record and the sparse MLA backend "
     "it selects.",
+    "VLLM_DSV41_MHC_INPLACE_RESIDUAL": "Updates the 4-stream mHC residual "
+    "buffer in place inside CuTe DSL PostCollapse.",
+    "VLLM_DSV41_MHC_FUSE_MXFP8": "Fuses MXFP8 activation quantization into "
+    "SM12x CuTe DSL PostCollapse.",
+    "VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES": "Adds dense boundary decoder "
+    "CUDA graph capture sizes for DeepSeek-V4.1.",
+    "VLLM_DSV41_BOUNDARY_DECODER_LOCAL_PAD": "Uses local-rank boundary decoder "
+    "CUDA graph padding on TP=1 FlashInfer RDMA EP.",
     "VLLM_DSV41_ENGRAM_SHARD_WKV": "Shards the Engram `wkv` projection across "
     "TP ranks: changes layer construction.",
     "VLLM_ENGRAM_PREFETCH_MAX_CTAS": "Launch width of the Engram lookup kernel.",
@@ -87,6 +95,21 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS": "SM split of the RDMA expert "
     "pipeline.",
     "VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS": "SM split of the RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES": "Number of expert waves in the RDMA "
+    "expert pipeline and EPLB wave balancing.",
+    "VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS": "Dispatch SM budget of the RDMA "
+    "expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS": "Overlapped combine SM budget of the "
+    "RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX": "Partitions "
+    "the RDMA expert pipeline comm Green Context into disjoint dispatch and "
+    "combine hardware Green Contexts for N>=3 full-duplex overlap.",
+    "VLLM_D15_UNCHAIN_COMBINE": "Unchains RDMA expert-pipeline combine waves "
+    "with per-wave BF16 staging buffers and 1-kernel reduction.",
+    "VLLM_D15_DRAFT_EXPERT_PIPELINE": "Enables uneven/2-wave RDMA expert "
+    "pipeline for Draft 3L (DSpark) and non-divisible local expert counts.",
+    "VLLM_D15_D0_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
+    "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": "SM split of the chunked "
     "RDMA MoE pipeline.",
@@ -100,6 +123,31 @@ COMPILE_FACTORS: dict[str, str] = {
     "in the chunked RDMA MoE pipeline.",
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": "Overlaps next-layer mHC and QKV head "
     "projections with the deferred last chunk RDMA combine.",
+    "VLLM_D16_L2_PREFETCH_BLOCK_KB": "Per-CTA TMA bulk L2 prefetch block "
+    "size in KiB (default 2048 KiB = 32 chunks, 1 warp).",
+    "VLLM_D16_L2_PREFETCH_STREAM": "CG-safe side-stream offload for "
+    "Mode-1 TMA L2 attention weight prefetch.",
+    "VLLM_D16_FAST_QROPE_FOOTER": "Vectorized 2D Q-RoPE and exact IEEE-754 "
+    "MXFP8 footer KV insert kernel.",
+    "VLLM_D16_QROPE_PREFILL_EVICT": "Streaming evict_first policy for large-M "
+    "Prefill Q in D16 Q-RoPE footer kernel.",
+    "VLLM_D16_LMHEAD_BF16_NN": "Pure-BF16 SM120 lm_head dispatch (NN cuBLASLt / "
+    "CuTe-DSL Persistent TMA; zero quantization).",
+    "VLLM_D16_LMHEAD_AUTOTUNE": "Timed cuBLASLt autotune for pure-BF16 SM120 lm_head.",
+    "VLLM_D16_LMHEAD_REPLACE_WEIGHT": "Replaces untied lm_head weight with NN view.",
+    "VLLM_D18_SM120_GATE_GEMM": "SM120 CuTe-DSL Persistent TMA Turnstile "
+    "Split-K (or pinned cuBLASLt) BF16 router gate GEMM.",
+    "VLLM_D18_SM120_GATE_MIN_M": "Minimum token count for D18 SM120 gate GEMM.",
+    "VLLM_D18_SM120_GATE_AUTOTUNE": "Timed cuBLASLt autotune for D18 gate GEMM.",
+    "VLLM_D18_SM120_GATE_AUX": "Also route _LowBatchReplicatedLinear above "
+    "ll_bf16 range through D18 SM120 gate GEMM.",
+    "VLLM_D18_SM120_GATE_CONFIG": "Optional tile/split-K override for D18 gate GEMM.",
+    "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
+    "Triton replacement for masked gated activation + MXFP8 quantization.",
+    "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "
+    "attention weight prefetch and row-split mHC/QKV overlap.",
+    "VLLM_D15_BATCH_SWA_METADATA": "Batched 2D Triton SWA metadata build and "
+    "shared token-to-request mapping.",
     "VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM": "Runs RDMA MoE communication on a "
     "DBO side stream.",
     "VLLM_DBO_GREEN_CTX": "Green-context communication streams under DBO: "
@@ -175,6 +223,14 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "DeepSeek-V4.1 boundary replays.",
     "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE": "Scheduler coalescing of "
     "DeepSeek-V4.1 boundary replays.",
+    "VLLM_DSV41_BOUNDARY_REPLAY_SOFT_MAX_TOKENS": "Scheduler soft per-step "
+    "token pacing of DeepSeek-V4.1 boundary replays.",
+    "VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE": "Scheduler queue escalation "
+    "threshold for DeepSeek-V4.1 boundary replay pacing.",
+    "VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_STEP_TOKENS": "Scheduler escalation "
+    "step size for DeepSeek-V4.1 boundary replay pacing.",
+    "VLLM_DSV41_BOUNDARY_REPLAY_WHOLE_REQUEST": "Scheduler whole-request "
+    "admission for DeepSeek-V4.1 boundary replays.",
     "VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS": "Steps the scheduler lets "
     "offloaded KV loads settle.",
     "VLLM_DP_SETTLE_KV_LOAD_STEPS": "Steps the DP engine lets KV loads settle.",

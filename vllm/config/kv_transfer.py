@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
+import vllm.envs as envs
 from vllm.config.utils import CompileFactors, config
 from vllm.logger import init_logger
 
@@ -48,6 +49,9 @@ _DSV41_SMALL_BOUNDARY_SUBGRAPH_SIZES: tuple[int, ...] = (
     320,
     352,
     384,
+    416,
+    448,
+    480,
     512,
 )
 
@@ -61,11 +65,14 @@ def dsv41_boundary_subgraph_capture_sizes(
     """Compute sorted PIECEWISE capture sizes up to `max_tokens`."""
     assert max_tokens >= 1
     sizes = [s for s in _DSV41_SMALL_BOUNDARY_SUBGRAPH_SIZES if s <= max_tokens]
-    step = max(window, 128)
+    step = 64 if envs.VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES else max(window, 128)
     s = 512 + step
     while s < max_tokens:
         sizes.append(s)
-        s += max(step, 1 << max(s.bit_length() - 3, 0))
+        if envs.VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES and s < 1024:
+            s += 64
+        else:
+            s += max(step, 1 << max(s.bit_length() - 3, 0))
     if not sizes or sizes[-1] != max_tokens:
         sizes.append(max_tokens)
     for extra in extra_sizes:
@@ -228,7 +235,25 @@ def resolve_dsv41_boundary_subgraph_plan(
     )
 
     if custom_decoder_sizes is not None:
-        decoder_sizes = tuple(sorted(set(custom_decoder_sizes)))
+        merged_custom = set(custom_decoder_sizes)
+        max_custom = max(merged_custom)
+        if envs.VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES:
+            dense_extras = (
+                416,
+                448,
+                480,
+                512,
+                576,
+                640,
+                704,
+                768,
+                832,
+                896,
+            )
+            for s in dense_extras:
+                if s <= max_custom and s <= max_num_tokens:
+                    merged_custom.add(s)
+        decoder_sizes = tuple(sorted(merged_custom))
         max_decoder_tokens = decoder_sizes[-1]
         if raw_budget is not None:
             aligned_budget = Dsv41ReplayBudget(

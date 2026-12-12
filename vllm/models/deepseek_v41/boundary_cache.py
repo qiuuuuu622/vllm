@@ -32,6 +32,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -147,6 +148,71 @@ def _store_boundary_cache_kernel(
         offs = off + tl.arange(0, BLOCK_BYTES)
         mask = offs < row_bytes
         tl.store(kv_ptr + base_kv + offs.to(tl.int64), zeros, mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_kb",
+        "stride_kh",
+        "stride_kn",
+        "stride_rt",
+        "stride_rh",
+        "stride_pt",
+        "stride_sm",
+    ]
+)
+def _load_boundary_cache_kernel(
+    kv_ptr,
+    res_ptr,
+    pm_ptr,
+    slot_ptr,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_rt,
+    stride_rh,
+    stride_pt,
+    stride_sm,
+    block_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    shard_hidden_bytes: tl.constexpr,
+    pre_mix_offset: tl.constexpr,
+    pre_mix_bytes: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    shard = tl.program_id(1).to(tl.int64)
+
+    slot = tl.load(slot_ptr + tok * stride_sm).to(tl.int64)
+    valid = slot >= block_size
+    safe_slot = tl.where(valid, slot, 0)
+    block_idx = safe_slot // block_size
+    block_off = safe_slot % block_size
+    base_kv = block_idx * stride_kb + shard * stride_kh + block_off * stride_kn
+    res_tok_base = tok * stride_rt + shard * shard_hidden_bytes
+
+    for hc in tl.static_range(0, hc_mult):
+        src_hc = base_kv + hc * shard_hidden_bytes
+        dst_hc = res_tok_base + hc * stride_rh
+        for off in range(0, shard_hidden_bytes, BLOCK_BYTES):
+            offs = off + tl.arange(0, BLOCK_BYTES)
+            mask = offs < shard_hidden_bytes
+            vals = tl.load(
+                kv_ptr + src_hc + offs.to(tl.int64), mask=mask & valid, other=0
+            )
+            tl.store(res_ptr + dst_hc + offs.to(tl.int64), vals, mask=mask)
+
+    if shard == 0:
+        pm_base = tok * stride_pt
+        for off in range(0, pre_mix_bytes, BLOCK_BYTES):
+            offs = off + tl.arange(0, BLOCK_BYTES)
+            mask = offs < pre_mix_bytes
+            pvals = tl.load(
+                kv_ptr + base_kv + pre_mix_offset + offs.to(tl.int64),
+                mask=mask & valid,
+                other=0,
+            )
+            tl.store(pm_ptr + pm_base + offs.to(tl.int64), pvals, mask=mask)
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,17 +706,86 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             assert bool((slots >= self.block_size).all()), (
                 "Attempted to read boundary cache from null or padded slot."
             )
-        block_idx = slots // self.block_size
-        block_off = slots % self.block_size
-        packed = self.kv_cache.transpose(1, 2)[block_idx, block_off].contiguous()
-        res_shard, pre_mix = self._unpack_rows(packed)
-        if self.tp_size > 1:
-            gather = (
-                tensor_model_parallel_all_gather
-                if all_gather_fn is None
-                else all_gather_fn
+        num_tokens = int(slot_mapping.shape[0])
+        use_fused = envs.VLLM_D19_BOUNDARY_LOAD_FUSED
+        if (
+            use_fused
+            and HAS_TRITON
+            and self.kv_cache.is_cuda
+            and slot_mapping.is_cuda
+            and self.kv_cache.device == slot_mapping.device
+            and self.kv_cache.ndim == 4
+            and self.kv_cache.dtype == torch.uint8
+            and self.kv_cache.stride(3) == 1
+            and slot_mapping.ndim == 1
+            and slot_mapping.dtype in (torch.int32, torch.int64)
+        ):
+            res_shard = torch.empty(
+                (num_tokens, self.hc_mult, self.local_hidden_size),
+                dtype=self.model_dtype,
+                device=slot_mapping.device,
             )
-            residual = gather(res_shard, -1)
+            pre_mix = torch.empty(
+                (num_tokens, self.hc_mult),
+                dtype=torch.float32,
+                device=slot_mapping.device,
+            )
+            res_u8 = res_shard.view(torch.uint8)
+            pm_u8 = pre_mix.view(torch.uint8)
+            shard_hidden_bytes = self.shard_hidden_size * get_dtype_size(
+                self.model_dtype
+            )
+            _load_boundary_cache_kernel[(num_tokens, self.local_shards)](
+                self.kv_cache,
+                res_u8,
+                pm_u8,
+                slot_mapping,
+                self.kv_cache.stride(0),
+                self.kv_cache.stride(1),
+                self.kv_cache.stride(2),
+                res_u8.stride(0),
+                res_u8.stride(1),
+                pm_u8.stride(0),
+                slot_mapping.stride(0),
+                block_size=self.block_size,
+                hc_mult=self.hc_mult,
+                shard_hidden_bytes=shard_hidden_bytes,
+                pre_mix_offset=self.pre_mix_offset,
+                pre_mix_bytes=self.pre_mix_bytes,
+                BLOCK_BYTES=256,
+            )
+        else:
+            block_idx = slots // self.block_size
+            block_off = slots % self.block_size
+            packed = self.kv_cache.transpose(1, 2)[block_idx, block_off].contiguous()
+            res_shard, pre_mix = self._unpack_rows(packed)
+        if self.tp_size > 1:
+            if use_fused and all_gather_fn is None:
+                from vllm.models.common.ops.sequence_parallel import tp_all_gather
+
+                gathered = tp_all_gather(
+                    res_shard.reshape(
+                        num_tokens, self.hc_mult * self.local_hidden_size
+                    )
+                )
+                residual = (
+                    gathered.view(
+                        self.tp_size,
+                        num_tokens,
+                        self.hc_mult,
+                        self.local_hidden_size,
+                    )
+                    .permute(1, 2, 0, 3)
+                    .contiguous()
+                    .reshape(num_tokens, self.hc_mult, self.hidden_size)
+                )
+            else:
+                gather = (
+                    tensor_model_parallel_all_gather
+                    if all_gather_fn is None
+                    else all_gather_fn
+                )
+                residual = gather(res_shard, -1)
         else:
             residual = res_shard
         return residual, pre_mix

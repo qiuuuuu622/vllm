@@ -289,19 +289,26 @@ class RejectionSampler:
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        *,
+        allow_bf16_inplace: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # D15_BF16_SAMPLER: in-place BF16 verification with deferred FP32 temperature
         draft_allowed = None
         if self.synthetic_conditional_rates is not None:
             draft_allowed = _draft_allowed(logits, draft_sampled)
-        processed_logits = self.sampler.apply_sampling_params(
-            logits,
-            expanded_idx_mapping,
-            idx_mapping,
-            idx_mapping_np,
-            pos,
-            draft_sampled,
-            expanded_local_pos,
-            seq_lens_upper_bound_np,
+        can_bf16 = allow_bf16_inplace and self.fly_window_size == 0
+        processed_logits, deferred_temp = (
+            self.sampler.apply_sampling_params_with_deferred_temp(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                draft_sampled,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                allow_bf16_inplace=can_bf16,
+            )
         )
         sampled, num_sampled = rejection_sample(
             processed_logits,
@@ -326,6 +333,7 @@ class RejectionSampler:
             skip_masked_vocab_blocks=bool(
                 np.any(self.sampler.may_mask_logits[idx_mapping_np])
             ),
+            apply_target_temp=deferred_temp,
             **self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
             ),
@@ -394,6 +402,7 @@ class RejectionSampler:
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
+                allow_bf16_inplace=(logprobs_dims is None),
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,

@@ -19,10 +19,35 @@ class PeerGroup:
 
     def __init__(self, size: int, path: str) -> None:
         self.world_size = size
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.store = torch.distributed.FileStore(path, size)
-        # Peers load weights at their own pace; their engines wait as long.
-        self.store.set_timeout(timedelta(seconds=envs.VLLM_ENGINE_READY_TIMEOUT_S))
+        timeout = timedelta(seconds=envs.VLLM_ENGINE_READY_TIMEOUT_S)
+        if path.startswith("tcp://"):
+            host_port = path[len("tcp://") :].rstrip("/")
+            host, port_s = host_port.rsplit(":", 1)
+            port = int(port_s)
+            master_env = os.environ.get("VLLM_ENGRAM_POOL_MASTER")
+            if master_env is not None:
+                is_master = master_env.lower() in ("1", "true")
+            else:
+                local_ip = os.environ.get("NODE_IP") or os.environ.get("VLLM_HOST_IP")
+                dev_idx = (
+                    torch.accelerator.current_device_index()
+                    if torch.cuda.is_available()
+                    else 0
+                )
+                is_master = (local_ip == host) and (dev_idx == 0)
+            self.store: torch.distributed.Store = torch.distributed.TCPStore(
+                host_name=host,
+                port=port,
+                world_size=size,
+                is_master=is_master,
+                timeout=timeout,
+                wait_for_workers=True,
+            )
+        else:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            self.store = torch.distributed.FileStore(path, size)
+            # Peers load weights at their own pace; their engines wait as long.
+            self.store.set_timeout(timeout)
         # Any assignment works: a rank only decides which rows a GPU holds.
         self.rank_in_group = self.store.add("next_rank", 1) - 1
         if self.rank_in_group >= size:

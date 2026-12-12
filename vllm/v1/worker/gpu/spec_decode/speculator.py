@@ -857,9 +857,41 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
-        for groups in self.attn_groups:
-            for group in groups:
-                group.update_draft_decode_metadata(attn_metadata)
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            DeepseekSparseSWAMetadataBuilder,
+            batch_update_draft_decode_swa_metadata,
+            d15_batch_swa_metadata_enabled,
+        )
+
+        if d15_batch_swa_metadata_enabled():
+            swa_entries = []
+            other_groups = []
+            for groups in self.attn_groups:
+                for group in groups:
+                    if not group.metadata_builders:
+                        continue
+                    builder = group.get_metadata_builder()
+                    md = attn_metadata.get(group.layer_names[0])
+                    if (
+                        isinstance(builder, DeepseekSparseSWAMetadataBuilder)
+                        and md is not None
+                    ):
+                        swa_entries.append((group, builder, md))
+                    else:
+                        other_groups.append(group)
+            if len(swa_entries) >= 2 and batch_update_draft_decode_swa_metadata(
+                [(b, md) for _, b, md in swa_entries]
+            ):
+                for group in other_groups:
+                    group.update_draft_decode_metadata(attn_metadata)
+            else:
+                for groups in self.attn_groups:
+                    for group in groups:
+                        group.update_draft_decode_metadata(attn_metadata)
+        else:
+            for groups in self.attn_groups:
+                for group in groups:
+                    group.update_draft_decode_metadata(attn_metadata)
 
     def _map_kernel_block_tables(self) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""

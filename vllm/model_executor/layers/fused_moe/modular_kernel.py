@@ -570,6 +570,8 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         shared_experts_input: SharedExpertsInput | None = None,
         l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -2181,9 +2183,21 @@ class FusedMoEKernelModularImpl:
                 unsupported_reasons.append("LoRA is active")
             if eplb_state is not None:
                 unsupported_reasons.append("fused EPLB state was passed")
-            if a1_scale is not None:
+            if a1_scale is not None and (
+                not self.prepare_finalize.supports_prequantized_input()
+                or a1_scale2 is not None
+            ):
                 unsupported_reasons.append("pre-quantized a1_scale was passed")
-            if local_num_experts < 2 or local_num_experts % 2 != 0:
+            # --- D17_UNEVEN_WAVE_GUARD_FIX ---
+            _pf_waves = getattr(
+                self.prepare_finalize, "_pipeline_wave_local_counts", None
+            )
+            if _pf_waves is not None:
+                if len(_pf_waves) < 2 or sum(_pf_waves) != local_num_experts:
+                    unsupported_reasons.append(
+                        f"local_num_experts={local_num_experts} != sum(wave_local_counts={_pf_waves})"
+                    )
+            elif local_num_experts < 2 or local_num_experts % 2 != 0:
                 unsupported_reasons.append(
                     f"local_num_experts={local_num_experts} is not even >= 2"
                 )
@@ -2221,6 +2235,8 @@ class FusedMoEKernelModularImpl:
                         ),
                         l2_prefetcher=pipeline_l2_prefetcher,
                         accumulate_shared_output=False,
+                        a1_scale=None if a1_scale is None else a1_scale[start:end],
+                        in_dtype=in_dtype,
                     )
                 return output
             return self.prepare_finalize.run_expert_pipeline(
@@ -2238,17 +2254,23 @@ class FusedMoEKernelModularImpl:
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
                 l2_prefetcher=pipeline_l2_prefetcher,
+                a1_scale=a1_scale,
+                in_dtype=in_dtype,
             )
         if num_chunks > 1:
             assert chunk_cap is not None
             assert not accumulate_output, (
                 "Token-chunked modular MoE does not support accumulate_output=True."
             )
+            # D18_PREFILL_QUANT_FUSION: allow pre-quantized MXFP8 input in chunk_pipeline
             if (
                 self.prepare_finalize.supports_chunk_pipeline()
                 and not dbo_enabled()
                 and not apply_router_weight_on_input
-                and a1_scale is None
+                and (
+                    a1_scale is None
+                    or self.prepare_finalize.supports_prequantized_input()
+                )
                 and a1_scale2 is None
                 and eplb_state is None
                 and getattr(self.fused_experts, "_lora_context", None) is None
@@ -2270,6 +2292,8 @@ class FusedMoEKernelModularImpl:
                     num_chunks=num_chunks,
                     shared_experts=shared_experts,
                     shared_experts_input=shared_experts_input,
+                    a1_scale=a1_scale,
+                    in_dtype=in_dtype,
                 )
             num_local_tokens = a1.size(0)
             for chunk_idx in range(num_chunks):

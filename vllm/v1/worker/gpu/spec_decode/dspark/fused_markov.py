@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, LOG2E, tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 _BLOCK_SIZE = 2048
+_SM120_BLOCK_V = 128
+_SM120_BLOCK_K = 64
 _LOG2E = tl.constexpr(LOG2E)
 # Temperature-0 stores the block argmax index in float32 partial_sum, which is
 # exact for all integers strictly below 2**24.
@@ -252,6 +255,260 @@ def _markov_select_kernel(
         )
 
 
+@triton.jit(do_not_specialize=["step", "num_rows"])
+def _sm120_fused_markov_w2_sample_kernel(
+    embed_ptr,  # [num_rows, RANK] bf16
+    embed_stride,
+    w2_ptr,  # [VOCAB, RANK] bf16
+    w2_stride,
+    base_logits_ptr,  # [num_rows, n_spec, VOCAB] bf16
+    base_stride_req,
+    base_stride_step,
+    step,
+    num_rows,
+    idx_map_ptr,  # [num_rows, n_spec]
+    idx_map_stride_req,
+    idx_map_stride_step,
+    row_mapping_ptr,
+    temp_ptr,  # [max_num_reqs] fp32
+    cache_ptr,  # [cache_rows, cache_steps, VOCAB]
+    cache_stride_row,
+    cache_stride_step,
+    partial_max_ptr,  # [max_num_reqs, BLOCK_P] fp32
+    partial_sum_ptr,  # [max_num_reqs, BLOCK_P] fp32
+    VOCAB: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Single-pass SM120 Tensor-Core `markov_w2` GEMM + bias-add + cache write +
+    block reduction with `row_mapping` (batch-sharded) support.
+
+    Eliminates materializing `[num_rows, VOCAB]` bias per Markov step so the
+    66.2 MB `markov_w2` weight stays L2-resident across all draft steps.
+    """
+    pid_v = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    step_i64 = tl.cast(step, tl.int64)
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = rm < num_rows
+    v_base = pid_v * BLOCK_V
+    rv = v_base + tl.arange(0, BLOCK_V)
+    v_mask = rv < VOCAB
+
+    acc = tl.zeros((BLOCK_M, BLOCK_V), dtype=tl.float32)
+    rk_base = tl.arange(0, BLOCK_K)
+    for k0 in tl.static_range(0, RANK, BLOCK_K):
+        rk = k0 + rk_base
+        e_tile = tl.load(
+            embed_ptr + rm[:, None].to(tl.int64) * embed_stride + rk[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        )
+        w_tile = tl.load(
+            w2_ptr + rv[:, None].to(tl.int64) * w2_stride + rk[None, :],
+            mask=v_mask[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(e_tile, tl.trans(w_tile), acc)
+
+    bias = acc.to(tl.bfloat16).to(tl.float32)
+    base_tile = tl.load(
+        base_logits_ptr
+        + rm[:, None].to(tl.int64) * base_stride_req
+        + step_i64 * base_stride_step
+        + rv[None, :],
+        mask=m_mask[:, None] & v_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    logits = (base_tile + bias).to(cache_ptr.dtype.element_ty)
+
+    req_state_idx = tl.load(
+        idx_map_ptr
+        + rm.to(tl.int64) * idx_map_stride_req
+        + step_i64 * idx_map_stride_step,
+        mask=m_mask,
+        other=-1,
+    ).to(tl.int64)
+    is_valid = m_mask & (req_state_idx >= 0)
+    safe_req = tl.maximum(req_state_idx, 0)
+    cache_row_idx = draft_logits_row(req_state_idx, row_mapping_ptr)
+    write_cache = is_valid & (cache_row_idx >= 0)
+    safe_cache_row = tl.maximum(cache_row_idx, 0)
+    cache_ptrs = (
+        cache_ptr
+        + safe_cache_row[:, None] * cache_stride_row
+        + step_i64 * cache_stride_step
+        + rv[None, :]
+    )
+    tl.store(cache_ptrs, logits, mask=write_cache[:, None] & v_mask[None, :])
+
+    logits_f32 = tl.where(v_mask[None, :], logits.to(tl.float32), -float("inf"))
+    temp = tl.load(temp_ptr + safe_req, mask=is_valid, other=0.0).to(tl.float32)
+    is_stoch = temp != 0.0
+    safe_temp = tl.where(is_stoch, temp, 1.0)
+
+    g_val, g_idx = tl.max(
+        logits_f32,
+        axis=1,
+        return_indices=True,
+        return_indices_tie_break_left=True,
+    )
+    scaled = tl.where(
+        v_mask[None, :],
+        logits_f32 * (_LOG2E / safe_temp[:, None]),
+        -float("inf"),
+    )
+    s_max = tl.max(scaled, axis=1)
+    shifted = tl.where(
+        v_mask[None, :] & (scaled > -float("inf")),
+        scaled - s_max[:, None],
+        -float("inf"),
+    )
+    s_sum = tl.sum(tl.exp2(shifted), axis=1)
+
+    out_max = tl.where(is_stoch, s_max, g_val)
+    out_sum = tl.where(is_stoch, s_sum, (v_base + g_idx).to(tl.float32))
+    out_offs = rm.to(tl.int64) * BLOCK_P + pid_v
+    tl.store(partial_max_ptr + out_offs, out_max, mask=m_mask)
+    tl.store(partial_sum_ptr + out_offs, out_sum, mask=m_mask)
+
+
+@triton.jit(do_not_specialize=["step"])
+def _sm120_markov_select_kernel(
+    step,
+    idx_map_ptr,
+    idx_map_stride_req,
+    idx_map_stride_step,
+    row_mapping_ptr,
+    sample_pos_ptr,
+    sample_pos_stride_req,
+    sample_pos_stride_step,
+    temp_ptr,
+    seeds_ptr,
+    cache_ptr,
+    cache_stride_row,
+    cache_stride_step,
+    out_tokens_ptr,
+    out_tokens_stride_req,
+    out_tokens_stride_step,
+    embed_weight_ptr,
+    embed_weight_stride,
+    embed_out_ptr,
+    embed_out_stride,
+    partial_max_ptr,
+    partial_sum_ptr,
+    VOCAB: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    GATHER_NEXT_EMBED: tl.constexpr,
+):
+    """Select token from SM120 fused `markov_w2` partials, reading only the
+    winning `BLOCK_SIZE` slice from `DraftLogitsCache` (L2-hot) when
+    `temp != 0.0`, supporting both replicated and sharded `row_mapping`."""
+    req = tl.program_id(0).to(tl.int64)
+    step_i64 = tl.cast(step, tl.int64)
+    req_state_idx = tl.load(
+        idx_map_ptr + req * idx_map_stride_req + step_i64 * idx_map_stride_step
+    ).to(tl.int64)
+    is_valid_req = req_state_idx >= 0
+    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
+        tl.float32
+    )
+
+    p = tl.arange(0, BLOCK_P)
+    p_mask = p < tl.cdiv(VOCAB, BLOCK_SIZE)
+    values = tl.load(
+        partial_max_ptr + req * BLOCK_P + p, mask=p_mask, other=-float("inf")
+    )
+    sums = tl.load(partial_sum_ptr + req * BLOCK_P + p, mask=p_mask, other=0.0)
+
+    if temp != 0.0:
+        seed = spec_step_seed(
+            tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0), step
+        )
+        pos = (
+            tl.load(
+                sample_pos_ptr
+                + req * sample_pos_stride_req
+                + step_i64 * sample_pos_stride_step
+            )
+            - 1
+            + _DRAFT_NOISE_SALT
+        )
+        top = tl.max(values, axis=0)
+        mass = tl.where(
+            (sums > 0.0) & (values > -float("inf")),
+            sums * tl.exp2(values - top),
+            0.0,
+        )
+        cum = tl.cumsum(mass, axis=0)
+        target = murmur3_uniform32(seed, pos, tl.full((), VOCAB, tl.int32)) * tl.sum(
+            mass, axis=0
+        )
+        last = tl.max(tl.where(mass > 0.0, p, 0), axis=0)
+        blk = tl.minimum(tl.sum((cum <= target).to(tl.int32)), last)
+        at_blk = p == blk
+        blk_max = tl.sum(tl.where(at_blk, values, 0.0))
+        target = (target - tl.sum(tl.where(at_blk, cum - mass, 0.0))) * tl.exp2(
+            top - blk_max
+        )
+
+        i = tl.arange(0, BLOCK_SIZE)
+        offs = blk * BLOCK_SIZE + i
+        v_mask = offs < VOCAB
+        cache_row_idx = draft_logits_row(req_state_idx, row_mapping_ptr)
+        safe_cache_row = tl.maximum(cache_row_idx, 0)
+        has_cache_row = cache_row_idx >= 0
+        cached = tl.load(
+            cache_ptr
+            + safe_cache_row * cache_stride_row
+            + step_i64 * cache_stride_step
+            + offs,
+            mask=v_mask & has_cache_row,
+            other=-float("inf"),
+        )
+        scaled = cached.to(tl.float32) * (_LOG2E / temp)
+        weights = tl.where(
+            v_mask & (scaled > -float("inf")),
+            tl.exp2(scaled - blk_max),
+            0.0,
+        )
+        last_tok = tl.max(tl.where(weights > 0.0, i, 0), axis=0)
+        idx = tl.sum((tl.cumsum(weights, axis=0) <= target).to(tl.int32))
+        token = (blk * BLOCK_SIZE + tl.minimum(idx, last_tok)).to(tl.int64)
+    else:
+        winner = tl.argmax(values, axis=0, tie_break_left=True)
+        token = tl.sum(tl.where(p == winner, sums, 0.0)).to(tl.int64)
+
+    token = tl.minimum(tl.maximum(token, 0), VOCAB - 1)
+    tl.store(
+        out_tokens_ptr
+        + req * out_tokens_stride_req
+        + step_i64 * out_tokens_stride_step,
+        token,
+    )
+
+    if GATHER_NEXT_EMBED:
+        r = tl.arange(0, BLOCK_R)
+        r_mask = r < RANK
+        emb = tl.load(
+            embed_weight_ptr + token * embed_weight_stride + r,
+            mask=r_mask,
+            other=0.0,
+        )
+        tl.store(
+            embed_out_ptr + req * embed_out_stride + r,
+            emb.to(embed_out_ptr.dtype.element_ty),
+            mask=r_mask,
+        )
+
+
 def _get_markov_w1_weight(model: nn.Module) -> torch.Tensor | None:
     """Return contiguous 2-D `markov_w1.weight` for non-recurrent Markov heads."""
     if getattr(model, "has_recurrent_markov_head", False):
@@ -302,6 +559,22 @@ class FusedMarkovChainSampler:
             (max_num_reqs, self.block_p), dtype=torch.float32, device=device
         )
         self.partial_sum = torch.empty_like(self.partial_max)
+
+        self.sm120_num_blocks = cdiv(vocab_size, _SM120_BLOCK_V)
+        self.sm120_block_p = next_power_of_2(self.sm120_num_blocks)
+        self.sm120_partial_max: torch.Tensor | None = None
+        self.sm120_partial_sum: torch.Tensor | None = None
+        if (
+            envs.VLLM_D19_SHARDED_FUSED_MARKOV
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        ):
+            self.sm120_partial_max = torch.empty(
+                (max_num_reqs, self.sm120_block_p),
+                dtype=torch.float32,
+                device=device,
+            )
+            self.sm120_partial_sum = torch.empty_like(self.sm120_partial_max)
 
         self.markov_embeds: torch.Tensor | None = None
         self.markov_embed: torch.Tensor | None = None
@@ -426,35 +699,43 @@ class FusedMarkovChainSampler:
             else:
                 collected_embeds = [markov_embed]
 
+        w2 = (
+            model.markov_bias_weight()
+            if (
+                envs.VLLM_D19_SHARDED_FUSED_MARKOV
+                and self.sm120_partial_max is not None
+                and self.sm120_partial_sum is not None
+                and hasattr(model, "markov_bias_weight")
+                # Every valid row (`req_state_idx >= 0`) must have a local row
+                # in `DraftLogitsCache` so `_sm120_markov_select_kernel` can
+                # read back the winning block without materializing `bias`.
+                and (row_mapping is None or spec._sharded_sequential_comm is not None)
+                and not getattr(model, "has_recurrent_markov_head", False)
+            )
+            else None
+        )
+        embed_rank = int(markov_embed.shape[-1])
+        use_sm120_fused_w2 = (
+            w2 is not None
+            and w2.is_cuda
+            and w2.dtype == torch.bfloat16
+            and w2.is_contiguous()
+            and w2.shape == (self.vocab_size, embed_rank)
+            and embed_rank > 0
+            and embed_rank % _SM120_BLOCK_K == 0
+            and base_logits.is_cuda
+            and base_logits.dtype == torch.bfloat16
+            and markov_embed.is_cuda
+            and markov_embed.dtype == torch.bfloat16
+            and markov_embed.stride(-1) == 1
+        )
+        if use_sm120_fused_w2:
+            block_m = 16 if num_rows <= 16 else (32 if num_rows <= 32 else 64)
+            num_warps_w2 = 8 if block_m == 64 else 4
+            grid_m = cdiv(num_rows, block_m)
+
         dummy_embed = markov_embed
         for step in range(n_spec):
-            bias = model.markov_bias(markov_embed)
-            if bias.stride(-1) != 1:
-                bias = bias.contiguous()
-
-            _markov_sample_kernel[(num_rows, self.num_blocks)](
-                base_logits,
-                base_logits.stride(0),
-                base_logits.stride(1),
-                bias,
-                bias.stride(0),
-                step,
-                idx_map,
-                idx_map.stride(0),
-                idx_map.stride(1),
-                row_mapping,
-                spec.temperature,
-                cache,
-                cache.stride(0),
-                cache.stride(1),
-                self.partial_max,
-                self.partial_sum,
-                VOCAB=self.vocab_size,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                BLOCK_P=self.block_p,
-                num_warps=2,
-            )
-
             gather_next = (step + 1 < n_spec) and can_fuse_w1
             if gather_next:
                 assert w1_weight is not None
@@ -474,38 +755,133 @@ class FusedMarkovChainSampler:
                 embed_out_ptr = dummy_embed
                 embed_out_stride = 0
 
-            _markov_select_kernel[(num_rows,)](
-                base_logits,
-                base_logits.stride(0),
-                base_logits.stride(1),
-                bias,
-                bias.stride(0),
-                step,
-                idx_map,
-                idx_map.stride(0),
-                idx_map.stride(1),
-                sample_pos,
-                sample_pos.stride(0),
-                sample_pos.stride(1),
-                spec.temperature,
-                spec.seeds,
-                cache,
-                out_tokens,
-                out_tokens.stride(0),
-                out_tokens.stride(1),
-                embed_weight_ptr,
-                embed_weight_stride,
-                embed_out_ptr,
-                embed_out_stride,
-                self.partial_max,
-                self.partial_sum,
-                VOCAB=self.vocab_size,
-                RANK=self.rank or 1,
-                BLOCK_R=self.block_r,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                BLOCK_P=self.block_p,
-                GATHER_NEXT_EMBED=gather_next,
-            )
+            if use_sm120_fused_w2:
+                assert w2 is not None
+                assert self.sm120_partial_max is not None
+                assert self.sm120_partial_sum is not None
+                if markov_embed.stride(-1) != 1:
+                    markov_embed = markov_embed.contiguous()
+                _sm120_fused_markov_w2_sample_kernel[
+                    (self.sm120_num_blocks, grid_m)
+                ](
+                    markov_embed,
+                    markov_embed.stride(0),
+                    w2,
+                    w2.stride(0),
+                    base_logits,
+                    base_logits.stride(0),
+                    base_logits.stride(1),
+                    step,
+                    num_rows,
+                    idx_map,
+                    idx_map.stride(0),
+                    idx_map.stride(1),
+                    row_mapping,
+                    spec.temperature,
+                    cache,
+                    cache.stride(0),
+                    cache.stride(1),
+                    self.sm120_partial_max,
+                    self.sm120_partial_sum,
+                    VOCAB=self.vocab_size,
+                    RANK=embed_rank,
+                    BLOCK_M=block_m,
+                    BLOCK_V=_SM120_BLOCK_V,
+                    BLOCK_K=_SM120_BLOCK_K,
+                    BLOCK_P=self.sm120_block_p,
+                    num_warps=num_warps_w2,
+                    num_stages=3,
+                )
+                _sm120_markov_select_kernel[(num_rows,)](
+                    step,
+                    idx_map,
+                    idx_map.stride(0),
+                    idx_map.stride(1),
+                    row_mapping,
+                    sample_pos,
+                    sample_pos.stride(0),
+                    sample_pos.stride(1),
+                    spec.temperature,
+                    spec.seeds,
+                    cache,
+                    cache.stride(0),
+                    cache.stride(1),
+                    out_tokens,
+                    out_tokens.stride(0),
+                    out_tokens.stride(1),
+                    embed_weight_ptr,
+                    embed_weight_stride,
+                    embed_out_ptr,
+                    embed_out_stride,
+                    self.sm120_partial_max,
+                    self.sm120_partial_sum,
+                    VOCAB=self.vocab_size,
+                    RANK=self.rank or 1,
+                    BLOCK_R=self.block_r,
+                    BLOCK_SIZE=_SM120_BLOCK_V,
+                    BLOCK_P=self.sm120_block_p,
+                    GATHER_NEXT_EMBED=gather_next,
+                )
+            else:
+                bias = model.markov_bias(markov_embed)
+                if bias.stride(-1) != 1:
+                    bias = bias.contiguous()
+
+                _markov_sample_kernel[(num_rows, self.num_blocks)](
+                    base_logits,
+                    base_logits.stride(0),
+                    base_logits.stride(1),
+                    bias,
+                    bias.stride(0),
+                    step,
+                    idx_map,
+                    idx_map.stride(0),
+                    idx_map.stride(1),
+                    row_mapping,
+                    spec.temperature,
+                    cache,
+                    cache.stride(0),
+                    cache.stride(1),
+                    self.partial_max,
+                    self.partial_sum,
+                    VOCAB=self.vocab_size,
+                    BLOCK_SIZE=_BLOCK_SIZE,
+                    BLOCK_P=self.block_p,
+                    num_warps=2,
+                )
+
+                _markov_select_kernel[(num_rows,)](
+                    base_logits,
+                    base_logits.stride(0),
+                    base_logits.stride(1),
+                    bias,
+                    bias.stride(0),
+                    step,
+                    idx_map,
+                    idx_map.stride(0),
+                    idx_map.stride(1),
+                    sample_pos,
+                    sample_pos.stride(0),
+                    sample_pos.stride(1),
+                    spec.temperature,
+                    spec.seeds,
+                    cache,
+                    out_tokens,
+                    out_tokens.stride(0),
+                    out_tokens.stride(1),
+                    embed_weight_ptr,
+                    embed_weight_stride,
+                    embed_out_ptr,
+                    embed_out_stride,
+                    self.partial_max,
+                    self.partial_sum,
+                    VOCAB=self.vocab_size,
+                    RANK=self.rank or 1,
+                    BLOCK_R=self.block_r,
+                    BLOCK_SIZE=_BLOCK_SIZE,
+                    BLOCK_P=self.block_p,
+                    GATHER_NEXT_EMBED=gather_next,
+                )
 
             if step + 1 < n_spec:
                 if gather_next:

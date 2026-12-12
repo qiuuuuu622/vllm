@@ -68,9 +68,12 @@ def _compute_global_residual_mass(
     draft_token,
     logit_idx,
     vocab_num_blocks,
+    temp,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
+    # D15_BF16_SAMPLER: optional deferred FP32-register target temperature
     if HAS_DRAFT_LOGITS:
         blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
         mask = blocks < vocab_num_blocks
@@ -96,6 +99,8 @@ def _compute_global_residual_mass(
         target_logit = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + draft_token,
         ).to(tl.float32)
+        if APPLY_TARGET_TEMP and temp != 0.0 and temp != 1.0:
+            target_logit = target_logit / temp
         m_b = tl.exp(target_logit - target_lse)
         return prefix_joint_ratio * (1.0 - m_b)
 
@@ -153,14 +158,18 @@ def _compute_global_logprobs_and_logsumexp(
     draft_local_sumexp_ptr,
     draft_local_sumexp_stride,
     vocab_num_blocks,
+    temp,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
     target_logit = tl.load(
         target_logits_ptr + logit_idx * target_logits_stride + token,
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
+    if APPLY_TARGET_TEMP and temp != 0.0 and temp != 1.0:
+        target_logit = target_logit / temp
     target_lse = _compute_global_logsumexp(
         target_local_max_ptr,
         target_local_max_stride,
@@ -252,6 +261,7 @@ def _compute_local_logits_stats_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     draft_temp_ptr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
@@ -296,6 +306,8 @@ def _compute_local_logits_stats_kernel(
             mask=target_mask,
             other=float("-inf"),
         ).to(tl.float32)
+        if APPLY_TARGET_TEMP and temp != 1.0:
+            target_logits = target_logits / temp
         target_max, target_idx = tl.max(target_logits, axis=0, return_indices=True)
         target_sumexp = tl.where(
             target_max > float("-inf"),
@@ -385,6 +397,7 @@ def _compute_cumulative_log_p_kernel(
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     draft_temp_ptr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -427,8 +440,10 @@ def _compute_cumulative_log_p_kernel(
                     draft_local_sumexp_ptr,
                     draft_local_sumexp_stride,
                     vocab_num_blocks,
+                    temp,
                     PADDED_VOCAB_NUM_BLOCKS,
                     HAS_DRAFT_LOGITS,
+                    APPLY_TARGET_TEMP,
                 )
             )
             log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
@@ -477,6 +492,7 @@ def _compute_local_residual_mass_kernel(
     BLOCK_SIZE: tl.constexpr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     draft_temp_ptr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
     # Adaptive verification can end before num_speculative_steps.
@@ -526,8 +542,10 @@ def _compute_local_residual_mass_kernel(
         draft_local_sumexp_ptr,
         draft_local_sumexp_stride,
         vocab_num_blocks,
+        temp,
         PADDED_VOCAB_NUM_BLOCKS,
         True,  # HAS_DRAFT_LOGITS
+        APPLY_TARGET_TEMP,
     )
 
     # Compute the residual mass: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0)
@@ -608,6 +626,7 @@ def _rejection_kernel(
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
     draft_temp_ptr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -701,8 +720,10 @@ def _rejection_kernel(
                         next_draft_token,
                         logit_idx + 1,
                         vocab_num_blocks,
+                        temp,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
+                        APPLY_TARGET_TEMP,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
                     h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
@@ -736,8 +757,10 @@ def _rejection_kernel(
                         draft_local_sumexp_ptr,
                         draft_local_sumexp_stride,
                         vocab_num_blocks,
+                        temp,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
+                        APPLY_TARGET_TEMP,
                     )
                 )
                 if FLY_WINDOW_SIZE == 0 or pending_rejection < 0:
@@ -919,6 +942,7 @@ def _resample_kernel(
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     SKIP_MASKED_BLOCKS: tl.constexpr,
     draft_temp_ptr,
+    APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -951,6 +975,8 @@ def _resample_kernel(
         mask=target_mask,
         other=float("-inf"),
     ).to(tl.float32)
+    if APPLY_TARGET_TEMP and temp != 0.0 and temp != 1.0:
+        target_logits = target_logits / temp
 
     if SKIP_MASKED_BLOCKS and tl.max(target_logits, axis=0) == float("-inf"):
         # No target token survives in this block (e.g. top-k/top-p masked it),
@@ -1233,6 +1259,7 @@ def rejection_sample(
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    apply_target_temp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     if draft_temperature is None:
@@ -1345,6 +1372,7 @@ def rejection_sample(
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         draft_temp_ptr=draft_temperature,
+        APPLY_TARGET_TEMP=apply_target_temp,
     )
 
     # Precompute the running joint ratio and residual mass for block
@@ -1383,6 +1411,7 @@ def rejection_sample(
             PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
             HAS_DRAFT_LOGITS=has_draft_logits,
             draft_temp_ptr=draft_temperature,
+            APPLY_TARGET_TEMP=apply_target_temp,
             num_warps=1,
         )
 
@@ -1423,6 +1452,7 @@ def rejection_sample(
                 BLOCK_SIZE=VOCAB_BLOCK_SIZE,
                 PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
                 draft_temp_ptr=draft_temperature,
+                APPLY_TARGET_TEMP=apply_target_temp,
             )
         else:
             local_residual_mass = None
@@ -1483,6 +1513,7 @@ def rejection_sample(
         FLY_WINDOW_SIZE=fly_window_size,
         num_warps=1,
         draft_temp_ptr=draft_temperature,
+        APPLY_TARGET_TEMP=apply_target_temp,
     )
 
     # Resample the rejected/bonus tokens.
@@ -1536,6 +1567,7 @@ def rejection_sample(
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
         SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,
         draft_temp_ptr=draft_temperature,
+        APPLY_TARGET_TEMP=apply_target_temp,
     )
 
     # Insert the resampled tokens into the output sampled.

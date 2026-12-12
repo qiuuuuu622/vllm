@@ -74,6 +74,39 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         return pack_index, rank_in_pack
 
     @classmethod
+    def _balanced_packing_capacities(
+        cls, weight: np.ndarray, capacities: tuple[int, ...]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pack `n` weighted objects into `len(capacities)` bins with exact
+        per-bin capacities summing to `n` (supports uneven Draft waves e.g.
+        `(4, 3)` for `E_local=7`)."""
+        num_layers, num_groups = weight.shape
+        num_packs = len(capacities)
+        assert num_packs >= 2 and sum(capacities) == num_groups
+        if len(set(capacities)) == 1:
+            return cls.balanced_packing(weight, num_packs)
+
+        indices = np.argsort(-weight, axis=-1)
+        pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
+        rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
+        pack_weights = np.zeros((num_layers, num_packs), dtype=np.float64)
+        pack_items = np.zeros((num_layers, num_packs), dtype=np.int64)
+
+        for layer_idx in range(num_layers):
+            weights_row = pack_weights[layer_idx]
+            items_row = pack_items[layer_idx]
+            for group in indices[layer_idx]:
+                pack = int(np.argmin(weights_row))
+                pack_index[layer_idx, group] = pack
+                rank_in_pack[layer_idx, group] = items_row[pack]
+                weights_row[pack] += weight[layer_idx, group]
+                items_row[pack] += 1
+                if items_row[pack] == capacities[pack]:
+                    weights_row[pack] = np.inf
+
+        return pack_index, rank_in_pack
+
+    @classmethod
     def replicate_experts(
         cls, weight: np.ndarray, num_phy: int
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -173,17 +206,44 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         )
         phy2pphy = pack_index * phy_experts_per_gpu + rank_in_pack
         pphy2phy = inverse(phy2pphy)
-        if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE and phy_experts_per_gpu % 2 == 0:
-            # 2-bin LPT wave balancing: pack each GPU's physical experts into
-            # Wave0 [0:E/2] and Wave1 [E/2:E] with balanced token load so both
-            # waves in the 2-wave RDMA MoE pipeline have ~equal compute/comm.
-            half = phy_experts_per_gpu // 2
+        num_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
+        draft_pipe_mode = str(
+            getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0")
+        ).strip().lower()
+        draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
+        wave_caps: tuple[int, ...] | None = None
+        if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE and phy_experts_per_gpu >= 2:
+            if (
+                draft_pipe_on
+                and (
+                    phy_experts_per_gpu < num_waves
+                    or phy_experts_per_gpu % num_waves != 0
+                    or (phy_experts_per_gpu <= 8 and num_logical_experts <= 192)
+                )
+            ):
+                d_waves = 3 if draft_pipe_mode == "3" else 2
+                d_waves = min(d_waves, phy_experts_per_gpu)
+                q, r = divmod(phy_experts_per_gpu, d_waves)
+                wave_caps = tuple(q + (1 if i < r else 0) for i in range(d_waves))
+            elif (
+                phy_experts_per_gpu >= num_waves
+                and phy_experts_per_gpu % num_waves == 0
+            ):
+                wave_size = phy_experts_per_gpu // num_waves
+                wave_caps = (wave_size,) * num_waves
+        if wave_caps is not None:
+            # Capacity-aware N-bin LPT wave balancing: supports both uniform
+            # waves (e.g. 6+6+6) and D15 Draft uneven/2-wave (e.g. 4+3, 3+3).
             pphy_w = np.take_along_axis(tokens_per_phy, pphy2phy, axis=1).reshape(
                 -1, phy_experts_per_gpu
             )
-            wave_idx, wave_slot = cls.balanced_packing(pphy_w, 2)
-            # Invert local permutation [old_slot -> new_wave_slot] to gather pphy2phy
-            local_dest = wave_idx * half + wave_slot
+            wave_idx, wave_slot = cls._balanced_packing_capacities(pphy_w, wave_caps)
+            wave_starts = np.zeros(len(wave_caps), dtype=np.int64)
+            acc_start = 0
+            for _wi, _wc in enumerate(wave_caps):
+                wave_starts[_wi] = acc_start
+                acc_start += _wc
+            local_dest = wave_starts[wave_idx] + wave_slot
             local_inv = inverse(local_dest)
             pphy2phy = np.take_along_axis(
                 pphy2phy.reshape(-1, phy_experts_per_gpu), local_inv, axis=1

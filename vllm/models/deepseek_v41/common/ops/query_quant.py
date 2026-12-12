@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -33,7 +35,24 @@ def mxfp8_scale_bytes(tokens: int, width: int) -> int:
     return triton.cdiv(tokens, 128) * 128 * triton.cdiv(width // 32, 4) * 4
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+def _d18_q_kv_norm_mxfp8_enabled() -> bool:
+    # D18_PREFILL_QUANT_FUSION
+    if os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return False
+    return os.environ.get("VLLM_D18_Q_KV_NORM_MXFP8", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad"])
 def _q_kv_norm_quant_kernel(
     q,
     kv,
@@ -43,6 +62,7 @@ def _q_kv_norm_quant_kernel(
     kvo,
     scales,
     num_tokens,
+    m_pad,
     q_stride,
     kv_stride,
     eps,
@@ -51,14 +71,11 @@ def _q_kv_norm_quant_kernel(
     BLOCK: tl.constexpr,
     LAUNCH_PDL: tl.constexpr,
     TRIGGER_FIRST: tl.constexpr,
+    B12X_ZERO_SCALE_127: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     if LAUNCH_PDL:
-        # Dependents read the outputs only after their own grid-dependency
-        # wait, so triggering first only lets them launch sooner: a decode
-        # step's query projection then loads its weights while this kernel
-        # waits for its input.
         if TRIGGER_FIRST:
             tl.extra.cuda.gdc_launch_dependents()
         tl.extra.cuda.gdc_wait()
@@ -76,14 +93,24 @@ def _q_kv_norm_quant_kernel(
             bits = normalized.to(tl.uint32, bitcast=True)
             exponent = (bits >> 23) & 255
             mantissa = bits & 0x7FFFFF
-            bump = (mantissa != 0) & ~((exponent == 0) & (mantissa <= 0x400000))
-            sf = tl.minimum(exponent + bump, 254)
-            sf = tl.where(normalized <= 0, 0, sf)
-            # Match FlashInfer's UE8M0 conversion, including zero/subnormal scales.
-            inv_bits = tl.where(sf == 0, 0, (254 - sf) << 23)
+            if B12X_ZERO_SCALE_127:
+                sf = tl.minimum(exponent + (mantissa != 0).to(tl.uint32), 254)
+                sf = tl.where(amax <= 0.0, 127, sf)
+            else:
+                bump = (mantissa != 0) & ~((exponent == 0) & (mantissa <= 0x400000))
+                sf = tl.minimum(exponent + bump, 254)
+                sf = tl.where(normalized <= 0, 0, sf)
+            inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
             inv_scale = inv_bits.to(tl.float32, bitcast=True)
             quantized = tl.reshape(grouped * inv_scale[:, None], (BLOCK,))
             tl.store(qo + row * Q_SIZE + cols, quantized, cols < Q_SIZE)
+        elif row < m_pad:
+            tl.store(
+                qo + row * Q_SIZE + cols,
+                tl.zeros((BLOCK,), dtype=tl.float32),
+                cols < Q_SIZE,
+            )
+            sf = tl.full((BLOCK // 32,), 127, tl.uint32)
         else:
             sf = tl.full((BLOCK // 32,), 0, tl.uint32)
         padded_groups: tl.constexpr = triton.cdiv(Q_SIZE // 32, 4) * 4
@@ -102,23 +129,64 @@ def fused_q_kv_rmsnorm_quant(
     kv_weight: torch.Tensor,
     eps: float,
     early_trigger: bool = False,
+    *,
+    qo_out: torch.Tensor | None = None,
+    scales_out: torch.Tensor | None = None,
+    kv_out: torch.Tensor | None = None,
+    pad_m16: bool = False,
+    b12x_zero_scale_127: bool = False,
 ) -> tuple[QuantizedActivation, torch.Tensor]:
-    """Normalize Q/KV and quantize Q with FlashInfer's swizzled MXFP8 scales.
-    With `early_trigger`, the kernel triggers its PDL dependents before its
-    own grid-dependency wait, for a caller whose query projection loads its
-    weights before its wait."""
+    """Normalize Q/KV and quantize Q with `F8_128x4` swizzled MXFP8 scales.
+    Supports optional pre-allocated output slices and OPT16 M16 zero-pad so
+    split-overlap `attn.wq_b` and `indexer.wq_b` share one contiguous buffer."""
     assert qr.ndim == kv.ndim == 2 and qr.shape[0] == kv.shape[0]
     assert qr.stride(-1) == kv.stride(-1) == 1
     assert q_weight.is_contiguous() and kv_weight.is_contiguous()
     assert qr.shape[1] % 32 == 0
-    tokens, q_size = qr.shape
-    kv_size = kv.shape[1]
-    qo = torch.empty(qr.shape, dtype=torch.float8_e4m3fn, device=qr.device)
-    kvo = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+    tokens, q_size = int(qr.shape[0]), int(qr.shape[1])
+    kv_size = int(kv.shape[1])
+    m_pad = tokens
+    if (
+        pad_m16
+        and tokens > 0
+        and (tokens % 16) != 0
+        and qr.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _opt16_m16_zeropad_enabled,
+        )
+
+        if _opt16_m16_zeropad_enabled():
+            m_pad = (tokens + 15) & ~15
+    if qo_out is None:
+        qo_full = torch.empty((m_pad, q_size), dtype=torch.float8_e4m3fn, device=qr.device)
+    else:
+        assert (
+            qo_out.ndim == 2
+            and qo_out.shape[0] >= m_pad
+            and qo_out.shape[1] == q_size
+            and qo_out.dtype == torch.float8_e4m3fn
+            and qo_out.is_contiguous()
+        )
+        qo_full = qo_out[:m_pad]
+    if kv_out is None:
+        kvo = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+    else:
+        assert kv_out.shape == kv.shape and kv_out.dtype == kv.dtype and kv_out.is_contiguous()
+        kvo = kv_out
     padded_tokens = triton.cdiv(tokens, 128) * 128
-    scales = torch.empty(
-        mxfp8_scale_bytes(tokens, q_size), dtype=torch.uint8, device=qr.device
-    )
+    req_scale_bytes = mxfp8_scale_bytes(tokens, q_size)
+    if scales_out is None:
+        scales = torch.empty(req_scale_bytes, dtype=torch.uint8, device=qr.device)
+    else:
+        assert (
+            scales_out.ndim == 1
+            and scales_out.numel() >= req_scale_bytes
+            and scales_out.dtype == torch.uint8
+            and scales_out.is_contiguous()
+        )
+        scales = scales_out[:req_scale_bytes]
     if tokens:
         block = triton.next_power_of_2(max(q_size, kv_size))
         launch_pdl = current_platform.is_arch_support_pdl()
@@ -127,10 +195,11 @@ def fused_q_kv_rmsnorm_quant(
             kv,
             q_weight,
             kv_weight,
-            qo,
+            qo_full,
             kvo,
             scales,
             tokens,
+            m_pad,
             qr.stride(0),
             kv.stride(0),
             eps,
@@ -139,14 +208,38 @@ def fused_q_kv_rmsnorm_quant(
             block,
             launch_pdl,
             launch_pdl and early_trigger,
+            b12x_zero_scale_127,
             num_warps=8 if block >= 2048 else 4,
             launch_pdl=launch_pdl,
         )
+    if m_pad > tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_opt16_padded_2d,
+        )
+
+        qo = qo_full[:tokens]
+        _attach_opt16_padded_2d(qo, qo_full, scales_clean=True)
+    else:
+        qo = qo_full[:tokens]
     return QuantizedActivation(qo, scales, qr.dtype, qr.shape, kMxfp8Dynamic), kvo
 
 
+def is_b12x_query_quant_consumer(linears: list[torch.nn.Module]) -> bool:
+    from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+        B12xMxfp8LinearKernel,
+    )
+
+    return bool(linears) and all(
+        type(getattr(getattr(linear, "quant_method", None), "kernel", None))
+        is B12xMxfp8LinearKernel
+        and getattr(linear, "b12x_mxfp8_packed_weight", None) is not None
+        and not getattr(linear, "requires_unquantized_input", False)
+        for linear in linears
+    )
+
+
 def can_fuse_query_quant(linears: list[torch.nn.Module]) -> bool:
-    """Require both local projections to use the same MXFP8 activation ABI."""
+    """Require all local projections to use the same `F8_128x4` MXFP8 ABI."""
     if not current_platform.is_cuda():
         return False
     from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
@@ -157,9 +250,7 @@ def can_fuse_query_quant(linears: list[torch.nn.Module]) -> bool:
         TorchMxFp8LinearKernel,
     )
 
-    # QuantKey does not encode scale layout; restrict this producer to the
-    # consumers that accept F8_128x4 swizzled scales.
-    return all(
+    if all(
         get_input_quant_key(linear) == kMxfp8Dynamic
         and type(getattr(getattr(linear, "quant_method", None), "kernel", None))
         in (
@@ -168,4 +259,21 @@ def can_fuse_query_quant(linears: list[torch.nn.Module]) -> bool:
             TorchMxFp8LinearKernel,
         )
         for linear in linears
-    )
+    ):
+        return True
+    if (
+        current_platform.is_device_capability_family(120)
+        and _d18_q_kv_norm_mxfp8_enabled()
+        and is_b12x_query_quant_consumer(linears)
+    ):
+        for linear in linears:
+            packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
+            if (
+                packed is None
+                or getattr(packed, "in_features", None)
+                != getattr(packed, "padded_in_features", None)
+                or int(getattr(packed, "in_features", 0)) % 128 != 0
+            ):
+                return False
+        return True
+    return False

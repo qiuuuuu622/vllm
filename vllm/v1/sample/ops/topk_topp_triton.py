@@ -79,7 +79,7 @@ K_FIRST = tl.constexpr(1)
 P_AFTER_K = tl.constexpr(2)
 # stride and vocab stay specialized (aligned rows load vectorized), so a vocab that is
 # not a multiple of 16 compiles a second variant. Chunks are multiples of BLOCK.
-LEVELS_INTS = ["groups", "supergroups", "has_k", "has_p", "splits"]
+LEVELS_INTS = ["groups", "supergroups", "has_k", "has_p", "has_temp", "splits"]  # D15_BF16_SAMPLER
 FILTER_INTS = LEVELS_INTS + ["rows", "fsplits"]
 
 
@@ -100,13 +100,16 @@ def apply_top_k_top_p_triton(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
+    temperature: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mask logits outside the per-row top-k, then outside the top-p nucleus.
 
     Args:
-        logits: [batch_size, vocab_size] float32 CUDA tensor.
+        logits: [batch_size, vocab_size] float32 or bfloat16 CUDA tensor.
         k: [batch_size] top-k per row, or None. k >= vocab_size disables it.
         p: [batch_size] top-p per row, or None. p >= 1 disables it.
+        temperature: Optional [batch_size] float32 per-row temperatures for
+            deferred FP32-register scaling (keeps kept logits unscaled in-place).
 
     Returns:
         The masked logits. They alias the input unless its rows were not
@@ -114,13 +117,18 @@ def apply_top_k_top_p_triton(
 
     """
     assert logits.is_cuda
-    assert logits.dtype == torch.float32
+    assert logits.dtype in (torch.float32, torch.bfloat16)
     assert logits.ndim == 2
     if (k is None and p is None) or logits.shape[0] == 0:
         return logits
     if logits.stride(1) != 1:
         logits = logits.contiguous()
-    if k is None and p is not None:
+    if (
+        k is None
+        and p is not None
+        and logits.dtype == torch.float32
+        and temperature is None
+    ):
         override = split_top_p_override
         if override is not None and override(logits, p, float("-inf")):
             return logits
@@ -130,21 +138,28 @@ def apply_top_k_top_p_triton(
             part = slice(start, start + MAX_ROWS)
             k_part = None if k is None else k[part]
             p_part = None if p is None else p[part]
-            apply_top_k_top_p_triton(logits[part], k_part, p_part)
+            t_part = None if temperature is None else temperature[part]
+            apply_top_k_top_p_triton(logits[part], k_part, p_part, temperature=t_part)
         return logits
     has_k, has_p = k is not None, p is not None
-    # An absent k or p: an empty tensor (a null pointer the kernels never read), so the
-    # pointer dtypes, and thus the compiled variant, do not change.
+    has_temp = temperature is not None
+    # An absent k, p, or temp: an empty tensor (a null pointer the kernels never read),
+    # so the pointer dtypes, and thus the compiled variant, do not change.
     empty = functools.partial(torch.empty, 0, device=logits.device)
     k = empty(dtype=torch.int32) if k is None else k.to(torch.int32).contiguous()
     p = empty(dtype=torch.float32) if p is None else p.to(torch.float32).contiguous()
+    temp = (
+        empty(dtype=torch.float32)
+        if temperature is None
+        else temperature.to(torch.float32).contiguous()
+    )
     device = logits.device
     b = buffers(device, rows, vocab)
     levels_args, filter_args = kernel_args(
-        logits, k, p, has_k, has_p, b, num_sms(device)
+        logits, k, p, has_k, has_p, b, num_sms(device), temp=temp, has_temp=has_temp
     )
     _levels_kernel[(rows, levels_args["splits"])](**levels_args, **LEVELS_OPTS)
-    capacity_key = (device, filter_args["SUPERGROUPS_P2"])
+    capacity_key = (device, filter_args["SUPERGROUPS_P2"], logits.dtype)
     programs = min(capacity(capacity_key, filter_args), rows * levels_args["splits"])
     _filter_kernel[(programs,)](**filter_args, **FILTER_OPTS)
     return logits
@@ -212,12 +227,16 @@ def kernel_args(
     has_p: bool,
     b: dict[str, torch.Tensor],
     sms: int,
+    temp: torch.Tensor | None = None,
+    has_temp: bool = False,
 ) -> tuple[dict, dict]:
     """Arguments of the levels and the filter kernel."""
     rows, vocab = logits.shape
     splits = num_splits(rows, sms)
     fill_splits = max(splits, FILL_SPLITS)
     supergroups = triton.cdiv(vocab, 256)
+    if temp is None:
+        temp = torch.empty(0, device=logits.device, dtype=torch.float32)
     levels = dict(
         logits_ptr=logits,
         stride=logits.stride(0),
@@ -230,8 +249,10 @@ def kernel_args(
         supergroups=supergroups,
         k_ptr=k,
         p_ptr=p,
+        temp_ptr=temp,
         has_k=int(has_k),
         has_p=int(has_p),
+        has_temp=int(has_temp),
         splits=splits,
         MAX_SPLITS=MAX_SPLITS,
         BLOCK=BLOCK,
@@ -345,11 +366,29 @@ def num_sms(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+@triton.jit
+def _row_temp(temp_ptr, row, has_temp):
+    t = (row * 0).to(tl.float32) + 1.0
+    if has_temp:
+        raw_t = tl.load(temp_ptr + row).to(tl.float32)
+        t = tl.where((raw_t != 0.0) & (raw_t != 1.0), raw_t, 1.0)
+    return t
+
+
+@triton.jit
+def _load_scaled_f32(ptr, mask, other, temp):
+    x = tl.load(ptr, mask=mask, other=other).to(tl.float32)
+    if temp != 1.0:
+        x = x / temp
+    return x
+
+
 @triton.jit(do_not_specialize=LEVELS_INTS)
 def _levels_kernel(
     logits_ptr,
     k_ptr,
     p_ptr,
+    temp_ptr,
     stride,
     level1_ptr,
     level2_ptr,
@@ -360,6 +399,7 @@ def _levels_kernel(
     supergroups,
     has_k,
     has_p,
+    has_temp,
     splits,
     MAX_SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -369,6 +409,7 @@ def _levels_kernel(
     k, p = _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p)
     if (k >= vocab) & (p >= 1.0):
         return
+    temp = _row_temp(temp_ptr, row, has_temp)
     row_ptr = logits_ptr + row.to(tl.int64) * stride
     level1_row = level1_ptr + row.to(tl.int64) * groups
     level2_row = level2_ptr + row.to(tl.int64) * supergroups
@@ -380,7 +421,7 @@ def _levels_kernel(
     row_sum = (lo * 0).to(tl.float64)
     for start in range(lo, hi, BLOCK):
         idx = start + offs
-        x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        x = _load_scaled_f32(row_ptr + idx, idx < vocab, -float("inf"), temp)
         group_max = tl.max(tl.reshape(x, [BLOCK // 16, 16]), 1)
         group = start // 16 + tl.arange(0, BLOCK // 16)
         tl.store(level1_row + group, group_max, mask=group < groups)
@@ -402,6 +443,7 @@ def _filter_kernel(
     logits_ptr,
     k_ptr,
     p_ptr,
+    temp_ptr,
     stride,
     level1_ptr,
     level2_ptr,
@@ -427,6 +469,7 @@ def _filter_kernel(
     fchunk,
     has_k,
     has_p,
+    has_temp,
     splits,
     MAX_SPLITS: tl.constexpr,
     fsplits,
@@ -464,8 +507,10 @@ def _filter_kernel(
             supergroups,
             k_ptr,
             p_ptr,
+            temp_ptr,
             has_k,
             has_p,
+            has_temp,
             splits,
             MAX_SPLITS,
             SUPERGROUPS_P2,
@@ -492,6 +537,7 @@ def _filter_kernel(
             row = tl.load(queue_ptr + item // hsplits, volatile=True)
             if tl.load(state_ptr + row, volatile=True) == HIST_C:
                 k, _ = _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p)
+                temp = _row_temp(temp_ptr, row, has_temp)
                 _histogram(
                     logits_ptr + row.to(tl.int64) * stride,
                     hist_ptr + row.to(tl.int64) * BINS,
@@ -504,6 +550,7 @@ def _filter_kernel(
                     item % hsplits * hchunk,
                     vocab,
                     hchunk,
+                    temp,
                     BINS,
                     BIN_SCALE,
                     BLOCK,
@@ -546,6 +593,7 @@ def _filter_kernel(
         for item in range(pid, tl.where(cut_rows != 0, queued * hsplits, 0), programs):
             row = tl.load(queue_ptr + item // hsplits, volatile=True)
             if tl.load(state_ptr + row, volatile=True) == GATHER_C:
+                temp = _row_temp(temp_ptr, row, has_temp)
                 _gather_part(
                     logits_ptr + row.to(tl.int64) * stride,
                     scratch_ptr + row.to(tl.int64) * WINDOW,
@@ -558,6 +606,7 @@ def _filter_kernel(
                     item % hsplits * hchunk,
                     vocab,
                     hchunk,
+                    temp,
                     BINS,
                     BIN_SCALE,
                     WINDOW,
@@ -570,6 +619,7 @@ def _filter_kernel(
             state = tl.load(state_ptr + row, volatile=True)
             if (state == ALONE_C) | (state == GATHER_C):
                 k, p = _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p)
+                temp = _row_temp(temp_ptr, row, has_temp)
                 _resolve_row(
                     logits_ptr + tl.cast(row, tl.int64) * stride,
                     hist_ptr + tl.cast(row, tl.int64) * BINS,
@@ -587,6 +637,7 @@ def _filter_kernel(
                     tl.load(found_ptr + row, volatile=True),
                     more_ptr + 2 * row,
                     window_ptr + 4 * row,
+                    temp,
                     BINS,
                     BIN_SCALE,
                     WINDOW,
@@ -634,8 +685,10 @@ def _select_row(
     supergroups,
     k_ptr,
     p_ptr,
+    temp_ptr,
     has_k,
     has_p,
+    has_temp,
     splits,
     MAX_SPLITS: tl.constexpr,
     SUPERGROUPS_P2: tl.constexpr,
@@ -645,6 +698,7 @@ def _select_row(
     WINDOW: tl.constexpr,
 ):
     k, p = _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p)
+    temp = _row_temp(temp_ptr, row, has_temp)
     no_k = k >= vocab
     noop = no_k & (p >= 1.0)
     resolved = noop
@@ -666,6 +720,7 @@ def _select_row(
             row_sum,
             vocab,
             groups,
+            temp,
         )
         # Top-p only rows try one tier: each tier's code is fetched cold, and a second
         # one costs about as much as the fallback saves.
@@ -732,6 +787,7 @@ def _tier(
     row_sum,
     vocab,
     groups,
+    temp,
     C: tl.constexpr,
     SUPERGROUPS_P2: tl.constexpr,
 ):
@@ -761,14 +817,17 @@ def _tier(
     in_row = tl.reshape(
         (rank < count1)[:, None] & (tl.arange(0, 16) >= 0)[None, :], [C * 16]
     ) & (index < vocab)
-    x = tl.load(row_ptr + index, mask=in_row, other=-float("inf"))
+    x = _load_scaled_f32(row_ptr + index, in_row, -float("inf"), temp)
     ok0, top0, count0 = _pick(x, index, in_row, need, row_max, scratch + 2 * C, C)
     ok = ok & ok1 & ok0
     valid = rank < count0
-    xs = tl.load(row_ptr + top0, mask=valid, other=-float("inf"))
-    # Every logit in the picked bins, in exact order (logit descending, then index).
+    xs = tl.load(row_ptr + top0, mask=valid, other=-float("inf")).to(tl.float32)
+    # Keep unscaled raw logits in `kept_row` keys so `_fill` restores bit-exact
+    # original BF16/FP32 values; positive temp is strictly order-preserving.
     top = tl.sort(tl.where(valid, _key(xs, top0), 0x7FFFFFFFFFFFFFFF))
     value = _key_value(top)
+    if temp != 1.0:
+        value = value / temp
     keep = valid & (rank < k)
     if use_p:
         best = tl.max(tl.where(valid, value, -float("inf")))
@@ -844,6 +903,7 @@ def _histogram(
     lo,
     vocab,
     chunk,
+    temp,
     BINS: tl.constexpr,
     BIN_SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -855,18 +915,18 @@ def _histogram(
     offs = tl.arange(0, BLOCK)
     hi = tl.minimum(lo + chunk, vocab)
     counts = tl.zeros([BINS], tl.int32)
-    x_next = tl.load(row_ptr + lo + offs, mask=lo + offs < hi, other=-float("inf"))
+    x_next = _load_scaled_f32(row_ptr + lo + offs, lo + offs < hi, -float("inf"), temp)
     if first:  # the first span: every finite logit is in it
         for start in range(lo, hi, BLOCK):
             idx = start + offs
             x = x_next
-            x_next = tl.load(
-                row_ptr + idx + BLOCK, mask=idx + BLOCK < hi, other=-float("inf")
+            x_next = _load_scaled_f32(
+                row_ptr + idx + BLOCK, idx + BLOCK < hi, -float("inf"), temp
             )
             # Finite as the gather bins them (NaN below the floor, as -inf).
             counts += tl.histogram(_bin(x, top, scale, BINS), BINS, mask=x >= LOWEST)
         if use_k:
-            _track_tail(row_ptr, tail_row, top, scale, lo, hi, BINS, BLOCK)
+            _track_tail(row_ptr, tail_row, top, scale, lo, hi, temp, BINS, BLOCK)
     else:
         n_above = tl.zeros([BLOCK], tl.int32)
         m_above = tl.zeros([BLOCK], tl.float32)
@@ -874,8 +934,8 @@ def _histogram(
         for start in range(lo, hi, BLOCK):
             idx = start + offs
             x = x_next
-            x_next = tl.load(
-                row_ptr + idx + BLOCK, mask=idx + BLOCK < hi, other=-float("inf")
+            x_next = _load_scaled_f32(
+                row_ptr + idx + BLOCK, idx + BLOCK < hi, -float("inf"), temp
             )
             b = _span_bin(x, top, floor, scale, BINS)
             counts += tl.histogram(b, BINS, mask=(idx < hi) & (b >= 0) & (b < BINS))
@@ -900,7 +960,7 @@ def _histogram(
 
 @triton.jit
 def _track_tail(
-    row_ptr, tail_row, top, scale, lo, hi, BINS: tl.constexpr, BLOCK: tl.constexpr
+    row_ptr, tail_row, top, scale, lo, hi, temp, BINS: tl.constexpr, BLOCK: tl.constexpr
 ):
     """Update the best logit in the first span's open last bin and the lowest finite
     logit with the chunk's. A pass of its own, so that the histogram's stays lean."""
@@ -909,7 +969,7 @@ def _track_tail(
     low = tl.full([BLOCK], float("inf"), tl.float32)
     for start in range(lo, hi, BLOCK):
         idx = start + offs
-        x = tl.load(row_ptr + idx, mask=idx < hi, other=-float("inf"))
+        x = _load_scaled_f32(row_ptr + idx, idx < hi, -float("inf"), temp)
         finite = x > -float("inf")
         tail = tl.maximum(
             tail, tl.where(finite & (_bin(x, top, scale, BINS) == BINS - 1), x, tail)
@@ -1274,6 +1334,7 @@ def _gather_part(
     start_at,
     vocab,
     chunk,
+    temp,
     BINS: tl.constexpr,
     BIN_SCALE: tl.constexpr,
     WINDOW: tl.constexpr,
@@ -1290,17 +1351,18 @@ def _gather_part(
     end = tl.minimum(start_at + chunk, vocab)
     above = tl.zeros([BLOCK], tl.float32)
     between = tl.zeros([BLOCK], tl.float32)
+    neg_inf = tl.full([BLOCK], -float("inf"), row_ptr.dtype.element_ty)
     # The next block is loaded before this one is processed: its layout conversions sync
     # the warps, which would otherwise expose the load latency once per block.
-    x_next = tl.load(
-        row_ptr + start_at + offs, mask=start_at + offs < end, other=-float("inf")
+    x_next = _load_scaled_f32(
+        row_ptr + start_at + offs, start_at + offs < end, -float("inf"), temp
     )
     for start in range(start_at, end, BLOCK):
         idx = start + offs
         valid = idx < end
         x = x_next
-        x_next = tl.load(
-            row_ptr + idx + BLOCK, mask=idx + BLOCK < end, other=-float("inf")
+        x_next = _load_scaled_f32(
+            row_ptr + idx + BLOCK, idx + BLOCK < end, -float("inf"), temp
         )
         b = _span_bin(x, top, floor, scale, BINS)
         weight = tl.exp(x - row_max)
@@ -1322,7 +1384,7 @@ def _gather_part(
         # logits keep their values (bin kb's are masked by the cut).
         tl.store(scratch + pos, idx, mask=hit & (pos < WINDOW))
         below = valid & (b > hi) & (b != kb) & (x > -float("inf"))
-        tl.store(row_ptr + idx, -float("inf"), mask=below)
+        tl.store(row_ptr + idx, neg_inf, mask=below)
     tl.atomic_add(more_row, tl.sum(above).to(tl.float64), sem="relaxed", scope="gpu")
     tl.atomic_add(
         more_row + 1, tl.sum(between).to(tl.float64), sem="relaxed", scope="gpu"
@@ -1347,6 +1409,7 @@ def _resolve_row(
     found,
     more_row,
     window_row,
+    temp,
     BINS: tl.constexpr,
     BIN_SCALE: tl.constexpr,
     WINDOW: tl.constexpr,
@@ -1373,6 +1436,7 @@ def _resolve_row(
             row_sum,
             vocab,
             flag == K_FIRST,
+            temp,
         )
         if found <= 512:
             kept = _cut_window(*args, 512, WINDOW)
@@ -1385,7 +1449,7 @@ def _resolve_row(
         tl.store(state_row, SELF_C)
         if (flag == K_FIRST) & (p < 1.0):
             if last:
-                _radix_row(row_ptr, vocab, vocab, p, False, True, BLOCK // 4)
+                _radix_row(row_ptr, vocab, vocab, p, False, True, temp, BLOCK // 4)
             else:
                 tl.store(stats_row + 1, kept)
                 _start_span(
@@ -1402,7 +1466,7 @@ def _resolve_row(
                 tl.store(state_row, HIST_C)
     else:
         k = tl.where(flag == P_AFTER_K, vocab, k)
-        _radix_row(row_ptr, vocab, k, p, k < vocab, p < 1.0, BLOCK // 4)
+        _radix_row(row_ptr, vocab, k, p, k < vocab, p < 1.0, temp, BLOCK // 4)
         tl.store(state_row, SELF_C)
 
 
@@ -1420,6 +1484,7 @@ def _cut_window(
     row_sum,
     vocab,
     want_kept,
+    temp,
     N: tl.constexpr,
     WINDOW: tl.constexpr,
 ):
@@ -1433,7 +1498,7 @@ def _cut_window(
     # Volatile: other programs gathered these, and this program's L1 may hold stale
     # lines of the same scratch (its tier's slots).
     idx = tl.load(scratch + rank, mask=valid, other=0, volatile=True)
-    x = tl.load(row_ptr + idx, mask=valid, other=0.0)
+    x = _load_scaled_f32(row_ptr + idx, valid, 0.0, temp)
     key = tl.sort(tl.where(valid, _key(x, idx), 0x7FFFFFFFFFFFFFFF))
     last = tl.where(use_k, k_at, N)
     if use_p:
@@ -1444,7 +1509,8 @@ def _cut_window(
         reached = valid & (above + tl.cumsum(weight, 0) >= p.to(tl.float64) * total)
         last = tl.minimum(last, tl.min(tl.where(reached, rank, N)))
     index = (key & 0xFFFFFFFF).to(tl.int32)
-    tl.store(row_ptr + index, -float("inf"), mask=valid & (rank > last))
+    neg_inf = tl.full([N], -float("inf"), row_ptr.dtype.element_ty)
+    tl.store(row_ptr + index, neg_inf, mask=valid & (rank > last))
     kept = above * 0.0
     if want_kept:
         weight = tl.exp(_key_value(key) - row_max)
@@ -1459,16 +1525,16 @@ def _cut_window(
 
 
 @triton.jit
-def _radix_row(row_ptr, vocab, k, p, use_k, use_p, BLOCK: tl.constexpr):
+def _radix_row(row_ptr, vocab, k, p, use_k, use_p, temp, BLOCK: tl.constexpr):
     bound_hi = vocab.to(tl.int64) * 0
     bound_lo = vocab.to(tl.int64) * 0
     if use_k:
         bound_hi, bound_lo = _radix_select(
-            row_ptr, vocab, bound_hi, bound_lo, k.to(tl.float64), 0.0, False, BLOCK
+            row_ptr, vocab, bound_hi, bound_lo, k.to(tl.float64), 0.0, temp, False, BLOCK
         )
     if use_p:
-        row_max = _plain_max(row_ptr, vocab, BLOCK)
-        mass = _bounded_mass(row_ptr, vocab, bound_hi, bound_lo, row_max, BLOCK)
+        row_max = _plain_max(row_ptr, vocab, temp, BLOCK)
+        mass = _bounded_mass(row_ptr, vocab, bound_hi, bound_lo, row_max, temp, BLOCK)
         bound_hi, bound_lo = _radix_select(
             row_ptr,
             vocab,
@@ -1476,15 +1542,20 @@ def _radix_row(row_ptr, vocab, k, p, use_k, use_p, BLOCK: tl.constexpr):
             bound_lo,
             p.to(tl.float64) * mass,
             row_max,
+            temp,
             True,
             BLOCK,
         )
     offs = tl.arange(0, BLOCK)
+    neg_inf = tl.full([BLOCK], -float("inf"), row_ptr.dtype.element_ty)
     for start in range(0, vocab, BLOCK):
         idx = start + offs
-        x = tl.load(row_ptr + idx, mask=idx < vocab)
+        x_raw = tl.load(row_ptr + idx, mask=idx < vocab)
+        x = x_raw.to(tl.float32)
+        if temp != 1.0:
+            x = x / temp
         keep = _at_least(_ordered(x), 0xFFFFFFFF - idx.to(tl.int64), bound_hi, bound_lo)
-        tl.store(row_ptr + idx, tl.where(keep, x, -float("inf")), mask=idx < vocab)
+        tl.store(row_ptr + idx, tl.where(keep, x_raw, neg_inf), mask=idx < vocab)
 
 
 @triton.jit
@@ -1495,6 +1566,7 @@ def _radix_select(
     bound_lo,
     target,
     row_max,
+    temp,
     MASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -1518,6 +1590,7 @@ def _radix_select(
             prefix_lo,
             digit,
             row_max,
+            temp,
             MASS,
             BLOCK,
         )
@@ -1558,6 +1631,7 @@ def _digit_histogram(
     prefix_lo,
     digit,
     row_max,
+    temp,
     MASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -1573,7 +1647,7 @@ def _digit_histogram(
     masses = tl.zeros([16], tl.float64)
     for start in range(0, vocab, BLOCK):
         idx = start + offs
-        x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        x = _load_scaled_f32(row_ptr + idx, idx < vocab, -float("inf"), temp)
         hi = _ordered(x)
         lo = 0xFFFFFFFF - idx.to(tl.int64)
         match = ((hi >> match_hi_shift) == prefix_hi) & (
@@ -1597,24 +1671,24 @@ def _at_least(hi, lo, bound_hi, bound_lo):
 
 
 @triton.jit
-def _plain_max(row_ptr, vocab, BLOCK: tl.constexpr):
+def _plain_max(row_ptr, vocab, temp, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     best = tl.full([BLOCK], -float("inf"), tl.float32)
     for start in range(0, vocab, BLOCK):
         idx = start + offs
         best = tl.maximum(
-            best, tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+            best, _load_scaled_f32(row_ptr + idx, idx < vocab, -float("inf"), temp)
         )
     return tl.max(best)
 
 
 @triton.jit
-def _bounded_mass(row_ptr, vocab, bound_hi, bound_lo, row_max, BLOCK: tl.constexpr):
+def _bounded_mass(row_ptr, vocab, bound_hi, bound_lo, row_max, temp, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     total = tl.zeros([BLOCK], tl.float64)
     for start in range(0, vocab, BLOCK):
         idx = start + offs
-        x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        x = _load_scaled_f32(row_ptr + idx, idx < vocab, -float("inf"), temp)
         keep = _at_least(_ordered(x), 0xFFFFFFFF - idx.to(tl.int64), bound_hi, bound_lo)
         total += tl.where(keep, tl.exp(x - row_max), 0.0).to(tl.float64)
     return tl.sum(total)
@@ -1626,14 +1700,17 @@ def _fill(row_ptr, state, kept_row, lo, vocab, chunk, BLOCK: tl.constexpr):
     hi = tl.minimum(lo + chunk, vocab)
     offs = tl.arange(0, BLOCK)
     if state >= 0:
+        neg_inf = tl.full([BLOCK], -float("inf"), row_ptr.dtype.element_ty)
         for start in range(lo, hi, BLOCK):
-            tl.store(row_ptr + start + offs, -float("inf"), mask=start + offs < hi)
+            tl.store(row_ptr + start + offs, neg_inf, mask=start + offs < hi)
         tl.debug_barrier()
         slots = tl.arange(0, 256)
         key = tl.load(kept_row + slots, mask=slots < state, other=0, volatile=True)
         index = (key & 0xFFFFFFFF).to(tl.int32)
         valid = (slots < state) & (index >= lo) & (index < hi)
-        tl.store(row_ptr + index, _key_value(key), mask=valid)
+        tl.store(
+            row_ptr + index, _key_value(key).to(row_ptr.dtype.element_ty), mask=valid
+        )
 
 
 @triton.jit

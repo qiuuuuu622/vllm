@@ -115,3 +115,191 @@ def quantize_mxfp8_rows(
         num_warps=4,
     )
     return codes, scales
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
+def _silu_and_mul_mxfp8_swizzled_kernel(
+    # D18_PREFILL_QUANT_FUSION
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    num_tokens,
+    m_pad,
+    stride_x,
+    N: tl.constexpr,
+    PADDED_N: tl.constexpr,
+    K_TILES: tl.constexpr,
+    CLAMPED: tl.constexpr,
+    LIMIT: tl.constexpr,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Fused `SiluAndMul[WithClamp]` + `b12x` bit-exact MXFP8 quantization +
+    `F8_128x4` swizzled UE8M0 scales + native OPT16 M16 zero-pad.
+
+    Eliminates materializing and re-reading the `[M, N]` BF16 intermediate
+    between `shared_experts.gate_up_proj` and `shared_experts.down_proj`.
+    """
+    pid_m = tl.program_id(0)
+    pid_kt = tl.program_id(1)
+
+    subs_per_tile: tl.constexpr = 128 // BLOCK_M
+    subs_per_r4: tl.constexpr = 32 // BLOCK_M
+    m_tile = pid_m // subs_per_tile
+    sub = pid_m % subs_per_tile
+    r4 = sub // subs_per_r4
+    r32 = (sub % subs_per_r4) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = m_tile * 128 + r4 * 32 + r32
+    valid_row = rows < num_tokens
+    pad_row = rows < m_pad
+
+    cols = pid_kt * 128 + tl.arange(0, 128)
+    valid_col = cols < N
+    load_mask = valid_row[:, None] & valid_col[None, :]
+    rows_i64 = rows.to(tl.int64)
+    row_base = x_ptr + rows_i64[:, None] * stride_x
+    a = tl.load(
+        row_base + cols[None, :],
+        mask=load_mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    b = tl.load(
+        row_base + (N + cols)[None, :],
+        mask=load_mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    if CLAMPED:
+        gate = tl.minimum(a, LIMIT)
+        up = tl.maximum(tl.minimum(b, LIMIT), -LIMIT)
+        # Match `_C.silu_and_mul_with_clamp` / `_silu_and_mul_clamp_kernel`
+        # exact rounding: `div_rn(gate, 1 + exp(-gate * alpha))` rounded to
+        # BF16 before multiplying by `(up + beta)`.
+        sigmoid_denom = 1.0 + tl.extra.cuda.libdevice.exp(-gate * ALPHA)
+        activated = tl.math.div_rn(gate, sigmoid_denom).to(tl.bfloat16).to(tl.float32)
+        out_f32 = activated * (up + BETA)
+    else:
+        out_f32 = (a * tl.sigmoid(a)) * b
+    # Preserve the BF16 rounding boundary of unfused `act_and_mul_kernel`.
+    # Padded columns (`N <= cols < PADDED_N`) stay 0.0 -> FP8 0 and UE8M0 127.
+    val = tl.where(
+        load_mask, out_f32.to(tl.bfloat16).to(tl.float32), 0.0
+    )
+    vals_g = tl.reshape(val, [BLOCK_M, 4, 32])
+    amax = tl.max(tl.abs(vals_g), axis=-1)
+    scaled = amax * (1.0 / 448.0)
+    bits = scaled.to(tl.uint32, bitcast=True)
+    mant = bits & 0x7FFFFF
+    bits = tl.where(mant != 0, (bits + 0x800000) & 0x7F800000, bits)
+    sf = (bits >> 23) & 0xFF
+    sf = tl.where(amax == 0.0, 127, sf)
+    inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
+    inv_scale = inv_bits.to(tl.float32, bitcast=True)
+    codes_g = (
+        (vals_g * inv_scale[:, :, None])
+        .to(tl.float8e4nv)
+        .to(tl.uint8, bitcast=True)
+    )
+    codes = tl.reshape(codes_g, [BLOCK_M, 128])
+    tl.store(
+        codes_ptr + rows_i64[:, None] * PADDED_N + cols[None, :],
+        codes,
+        mask=pad_row[:, None],
+        eviction_policy="evict_first",
+    )
+    scale_u8 = tl.where(pad_row[:, None], sf.to(tl.uint8), 0)
+    k4 = tl.arange(0, 4)
+    scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
+    scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
+    tl.store(scales_ptr + scale_offs, scale_u8)
+
+
+def silu_and_mul_mxfp8_swizzled(
+    x: torch.Tensor,
+    *,
+    clamped: bool = False,
+    limit: float = 0.0,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    padded_width: int = 0,
+):
+    """Fused `SiluAndMul[WithClamp]` + `b12x` MXFP8 quantization with 1D
+    `F8_128x4` swizzled UE8M0 scales (compatible with both `b12x.mm` on Decode
+    and cuBLASLt `_try_cublas_mxfp8_prequantized` + OPT16 M16 zero-pad on Prefill).
+
+    When `padded_width > 0` (e.g. TP8 shared experts `288 -> 384`), outputs
+    zero-padded FP8 codes of width `padded_width` (multiple of 128) and
+    `K_TILES = padded_width // 128` swizzled UE8M0 scales (UE8M0=127 on padded
+    32-element groups) so `down_proj` can run directly on `padded_k_weight`.
+    """
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    assert x.ndim == 2 and x.is_cuda and x.stride(1) == 1
+    assert x.dtype == torch.bfloat16
+    num_tokens, width2 = int(x.shape[0]), int(x.shape[1])
+    assert width2 % 64 == 0
+    n = width2 // 2
+    padded_n = int(padded_width) if padded_width > 0 else n
+    assert n % 32 == 0 and padded_n >= n and padded_n % 128 == 0
+    k_tiles = padded_n // 128
+    m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
+    m_pad = num_tokens
+    if (
+        num_tokens >= 4096
+        and (num_tokens % 16) != 0
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _opt16_m16_zeropad_enabled,
+        )
+
+        if _opt16_m16_zeropad_enabled():
+            m_pad = (num_tokens + 15) & ~15
+    codes_full = torch.empty(
+        (m_pad, padded_n), dtype=MXFP8_VALUE_DTYPE, device=x.device
+    )
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
+    )
+    if num_tokens > 0:
+        block_m = 8
+        _silu_and_mul_mxfp8_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
+            x,
+            codes_full.view(torch.uint8),
+            scales_u8,
+            num_tokens,
+            m_pad,
+            x.stride(0),
+            N=n,
+            PADDED_N=padded_n,
+            K_TILES=k_tiles,
+            CLAMPED=clamped,
+            LIMIT=float(limit),
+            ALPHA=float(alpha),
+            BETA=float(beta),
+            BLOCK_M=block_m,
+            num_warps=4,
+        )
+    if m_pad > num_tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_opt16_padded_2d,
+        )
+
+        codes = codes_full[:num_tokens]
+        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((num_tokens, padded_n)),
+        quant_key=kMxfp8Dynamic,
+    )

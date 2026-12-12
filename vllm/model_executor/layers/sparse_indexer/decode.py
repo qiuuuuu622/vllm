@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Paged decode scoring and deferred DCP aggregation."""
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -126,6 +127,147 @@ def _decode_topk_tp_split(
     topk_dst[: batch_size * next_n, :topk_tokens] = tp_all_gather(local)[
         : batch_size * next_n
     ]
+
+
+def _fused_sm120_decode_topk_tp_split(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    weights: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    topk_rows: torch.Tensor,
+    topk_tokens: int,
+    candidate_rows: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> None:
+    """CUDA-graph-safe TP request-sharded SM120 fused decode top-k.
+
+    Each TP rank scores its contiguous `[start:end]` slice of `[batch_size,
+    next_n]` rows and assembles all rows via one PCIe IPC `tp_all_gather`.
+    For candidate source layers (`candidate_write=True`), top-k indices and
+    candidate blocks are packed along the last dim into a single gather.
+    """
+    from vllm.models.common.ops.sequence_parallel import tp_all_gather
+
+    batch_size, next_n = int(q.shape[0]), int(q.shape[1])
+    tp_size = get_tensor_model_parallel_world_size()
+    tp_rank = get_tensor_model_parallel_rank()
+    per_rank = cdiv(batch_size, tp_size)
+    start = min(tp_rank * per_rank, batch_size)
+    end = min(start + per_rank, batch_size)
+    local_b = end - start
+    local_rows = local_b * next_n
+    per_rank_rows = per_rank * next_n
+    total_rows = batch_size * next_n
+    device = q.device
+
+    if candidate_rows is not None and candidate_write:
+        cand_w = int(candidate_rows.shape[1])
+        if candidate_rows.dtype == topk_rows.dtype:
+            local_packed = torch.empty(
+                (per_rank_rows, topk_tokens + cand_w),
+                dtype=topk_rows.dtype,
+                device=device,
+            )
+            if local_rows < per_rank_rows:
+                local_packed[local_rows:].fill_(-1)
+            if local_rows > 0:
+                # FlashInfer SM120 candidate_out requires contiguous [local_rows, C].
+                local_topk = torch.empty(
+                    (local_rows, topk_tokens),
+                    dtype=topk_rows.dtype,
+                    device=device,
+                )
+                local_cand = torch.empty(
+                    (local_rows, cand_w),
+                    dtype=candidate_rows.dtype,
+                    device=device,
+                )
+                _fused_sm120_decode_topk(
+                    q[start:end],
+                    None if q_scale is None else q_scale[start:end],
+                    weights[start * next_n : end * next_n],
+                    kv_cache,
+                    block_table[start:end],
+                    seq_lens[start:end],
+                    local_topk,
+                    topk_tokens,
+                    local_cand,
+                    candidate_block_size,
+                    True,
+                    None,
+                    next_n,
+                )
+                local_packed[:local_rows, :topk_tokens].copy_(local_topk)
+                local_packed[:local_rows, topk_tokens:].copy_(local_cand)
+            gathered = tp_all_gather(local_packed)
+            topk_rows[:total_rows, :topk_tokens].copy_(
+                gathered[:total_rows, :topk_tokens]
+            )
+            candidate_rows[:total_rows].copy_(gathered[:total_rows, topk_tokens:])
+            return
+        local_topk = torch.empty(
+            (per_rank_rows, topk_tokens), dtype=topk_rows.dtype, device=device
+        )
+        local_cand = torch.empty(
+            (per_rank_rows, cand_w), dtype=candidate_rows.dtype, device=device
+        )
+        if local_rows < per_rank_rows:
+            local_topk[local_rows:].fill_(-1)
+            local_cand[local_rows:].fill_(-1)
+        if local_rows > 0:
+            _fused_sm120_decode_topk(
+                q[start:end],
+                None if q_scale is None else q_scale[start:end],
+                weights[start * next_n : end * next_n],
+                kv_cache,
+                block_table[start:end],
+                seq_lens[start:end],
+                local_topk[:local_rows],
+                topk_tokens,
+                local_cand[:local_rows],
+                candidate_block_size,
+                True,
+                None,
+                next_n,
+            )
+        topk_rows[:total_rows, :topk_tokens].copy_(
+            tp_all_gather(local_topk)[:total_rows]
+        )
+        candidate_rows[:total_rows].copy_(tp_all_gather(local_cand)[:total_rows])
+        return
+
+    local_topk = torch.empty(
+        (per_rank_rows, topk_tokens), dtype=topk_rows.dtype, device=device
+    )
+    if local_rows < per_rank_rows:
+        local_topk[local_rows:].fill_(-1)
+    if local_rows > 0:
+        local_cand = (
+            None
+            if candidate_rows is None
+            else candidate_rows[start * next_n : end * next_n]
+        )
+        _fused_sm120_decode_topk(
+            q[start:end],
+            None if q_scale is None else q_scale[start:end],
+            weights[start * next_n : end * next_n],
+            kv_cache,
+            block_table[start:end],
+            seq_lens[start:end],
+            local_topk[:local_rows],
+            topk_tokens,
+            local_cand,
+            candidate_block_size,
+            False,
+            None,
+            next_n,
+        )
+    topk_rows[:total_rows, :topk_tokens].copy_(
+        tp_all_gather(local_topk)[:total_rows]
+    )
 
 
 @dataclass(slots=True)
@@ -309,33 +451,58 @@ def run_decode_indexer_local(
                 num_decode_tokens,
                 num_padded_tokens,
             )
-            # A request's flattened verify rows score together, reading its
-            # keys once; a candidate consumer's rows read blocks of their own.
+            # D16_INDEXER_OVERLAP_V1: allow grouped (varlen request-level) SM120
+            # decode for candidate consumers too so all speculative tokens of a
+            # request stream shared candidate blocks together in L2 (upr=4) and
+            # unlock FlashInfer D16 kNextN=2 pair-union scoring.
             grouped = decode_metadata.flattened and (
-                candidate_blocks is None or candidate_write
+                candidate_blocks is None
+                or candidate_write
+                or os.environ.get("VLLM_D16_GROUPED_CANDIDATE_DECODE", "0") == "1"
             )
             if dbo_enabled():
                 # Drain any peer collectives queued on comm_stream before the
                 # cooperative SM120 indexer takes the full GPU; no-op for
                 # NIC-driven RDMA backends that never touch comm_stream.
                 dbo_wait_comm_stream()
-            _fused_sm120_decode_topk(
-                padded_q_quant_cast,
-                padded_q_scale,
-                decode_weights,
-                kv_cache,
-                attn_metadata_narrowed.block_table
-                if grouped
-                else decode_metadata.block_table[:batch_size],
-                seq_lens,
-                topk_rows,
-                topk_tokens,
-                candidate_rows,
-                candidate_block_size,
-                candidate_write,
-                decode_metadata.query_start_loc if grouped else None,
-                decode_metadata.write_max_decode_len,
-            )
+            tp_size = get_tensor_model_parallel_world_size()
+            if (
+                envs.VLLM_D19_SM120_INDEXER_TP_SPLIT
+                and envs.VLLM_SPARSE_INDEXER_TP_SPLIT
+                and tp_size > 1
+                and batch_size >= tp_size
+            ):
+                _fused_sm120_decode_topk_tp_split(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    decode_weights,
+                    kv_cache,
+                    decode_metadata.block_table[:batch_size],
+                    seq_lens,
+                    topk_rows,
+                    topk_tokens,
+                    candidate_rows,
+                    candidate_block_size,
+                    candidate_write,
+                )
+            else:
+                _fused_sm120_decode_topk(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    decode_weights,
+                    kv_cache,
+                    attn_metadata_narrowed.block_table
+                    if grouped
+                    else decode_metadata.block_table[:batch_size],
+                    seq_lens,
+                    topk_rows,
+                    topk_tokens,
+                    candidate_rows,
+                    candidate_block_size,
+                    candidate_write,
+                    decode_metadata.query_start_loc if grouped else None,
+                    decode_metadata.write_max_decode_len,
+                )
             _unpack_decode_rows(
                 topk_indices_buffer,
                 topk_rows,

@@ -277,6 +277,7 @@ if TYPE_CHECKING:
         "bf16_local_partial",
         "bf16_local_partial_planned",
         "nvfp4_local_partial",
+        "nvfp4_local_partial_planned",
     ] = "fp32"
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
@@ -288,6 +289,13 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS: int = 64
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
     VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES: int = 2
+    VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS: int | None = None
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX: bool = True
+    VLLM_D15_UNCHAIN_COMBINE: str = "0"
+    VLLM_D15_DRAFT_EXPERT_PIPELINE: str = "0"
+    VLLM_D15_D0_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
     VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM: bool = True
@@ -296,12 +304,40 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX: int = 0
     VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
+    VLLM_D16_L2_PREFETCH_BLOCK_KB: int = 2048
+    VLLM_D16_L2_PREFETCH_STREAM: bool = False
+    VLLM_D16_FAST_QROPE_FOOTER: int = 0
+    VLLM_D16_QROPE_PREFILL_EVICT: bool = False
+    VLLM_D16_LMHEAD_BF16_NN: int = 0
+    VLLM_D16_LMHEAD_AUTOTUNE: bool = False
+    VLLM_D16_LMHEAD_REPLACE_WEIGHT: bool = False
+    VLLM_D18_SM120_GATE_GEMM: str = "0"
+    VLLM_D18_SM120_GATE_MIN_M: int = 0
+    VLLM_D18_SM120_GATE_AUTOTUNE: bool = False
+    VLLM_D18_SM120_GATE_AUX: bool = False
+    VLLM_D18_SM120_GATE_CONFIG: str = ""
+    VLLM_D15_FAST_MASKED_SILU_MXFP8: int = 0
+    VLLM_D15_DECODE_OVERLAP_QKV_COMBINE: int = 0
+    VLLM_D15_BATCH_SWA_METADATA: bool = False
+    VLLM_D17_HUMMING_SM120_TUNE: str = "1"
+    VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8: bool = False
+    VLLM_D18_HUMMING_FUSED_W13_ROUND_BF16: bool = True
+    VLLM_D19_SM120_INDEXER_TP_SPLIT: bool = False
+    VLLM_D19_HUMMING_INDEXED_SM120_TUNE: bool = False
+    VLLM_D19_TP8_MHC_FFN_MXFP8: bool = False
+    VLLM_D19_TP8_SHARED_SILU_MXFP8: bool = False
+    VLLM_D19_BOUNDARY_LOAD_FUSED: bool = False
+    VLLM_D19_TP8_AG_8MB: bool = False
+    VLLM_D19_TP8_WOA_FUSED_MXFP8: bool = False
+    VLLM_D19_SHARDED_FUSED_MARKOV: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
     VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
+    VLLM_DSV41_MHC_INPLACE_RESIDUAL: bool = True
+    VLLM_DSV41_MHC_FUSE_MXFP8: bool = True
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -462,6 +498,12 @@ if TYPE_CHECKING:
     VLLM_DP_SETTLE_KV_LOAD_STEPS: bool = False
     VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS: int = 1
     VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE: int = 0
+    VLLM_DSV41_BOUNDARY_REPLAY_SOFT_MAX_TOKENS: int = 0
+    VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE: int = 3
+    VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_STEP_TOKENS: int = 128
+    VLLM_DSV41_BOUNDARY_REPLAY_WHOLE_REQUEST: bool = False
+    VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES: bool = False
+    VLLM_DSV41_BOUNDARY_DECODER_LOCAL_PAD: bool = False
     VLLM_CPU_OFFLOAD_DEPRIORITIZE_SUPERSEDED_SSM: bool = True
 
 
@@ -2356,6 +2398,59 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if os.environ.get("VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS") not in (None, "")
         else None
     ),
+    # Number of expert waves in VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1
+    # (default 2; set 3 for EP24 18 = 6+6+6 full-duplex D(w+1) || MoE(w) || C(w-1)).
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES": lambda: max(
+        2, int(os.getenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES", "2"))
+    ),
+    # Optional dispatch SM override for expert pipeline waves 0..N-1
+    # (unset defaults to overlap_sms for N=2, or comm_sms // 2 for N>=3).
+    "VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS") not in (None, "")
+        else None
+    ),
+    # Optional combine SM override for overlapped expert pipeline waves 0..N-2
+    # (unset defaults to overlap_sms for N=2, or comm_sms // 2 for N>=3;
+    # final wave C(N-1) always uses VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS).
+    "VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS": lambda: (
+        int(os.environ["VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS"])
+        if os.environ.get("VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS") not in (None, "")
+        else None
+    ),
+    # Partition the expert-pipeline comm Green Context into two strictly
+    # disjoint hardware Green Contexts (disp_ctx + comb_ctx + compute_ctx,
+    # e.g. 16 + 16 + 156 SMs on SM120) when WAVES >= 3 full-duplex is active,
+    # preventing SM120 cooperative-launch serialization between D(w+1) and
+    # C(w-1) that occurs when both streams share one comm Green Context.
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX": lambda: (
+        os.environ.get(
+            "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX", "1"
+        ).lower()
+        in ("true", "1")
+    ),
+    # D15-WaveUnchain: break C0 -> C1 -> C2 output-buffer & stream serialization
+    # by staging unchained combine outputs into persistent per-wave BF16 buffers
+    # (running C(last) on hardware-disjoint compute GreenCtx moe_stream) followed
+    # by a 1-kernel vectorized BF16 FP32-accumulated reduction.
+    # Values: "0"/"off" (default), "1"/"auto", "c_last"/"last", "all"/"full".
+    "VLLM_D15_UNCHAIN_COMBINE": lambda: os.environ.get(
+        "VLLM_D15_UNCHAIN_COMBINE", "0"
+    ).strip().lower(),
+    # D15-WaveUnchain: unlock 2-wave (or 3-wave) expert pipeline for Draft 3L
+    # (DSpark) and non-divisible local expert counts (e.g. E_local=7 -> (4, 3),
+    # E_local=6 -> (3, 3), E_local=8 -> (4, 4)).
+    # Values: "0"/"off" (default), "1"/"2"/"auto" (2 waves), "3" (3 waves).
+    "VLLM_D15_DRAFT_EXPERT_PIPELINE": lambda: os.environ.get(
+        "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0"
+    ).strip().lower(),
+    # D15-WaveUnchain: isolate low-M shared_experts (e.g. Track 1B Fp8Gemv
+    # grid=360 smem=99.7KB) onto hardware-disjoint moe_stream (ctx=3) so it
+    # cannot lock out D0 on disp_stream (ctx=2).
+    # Values: "0"/"off" (default), "1"/"auto" (M<=64), "always" (all M).
+    "VLLM_D15_D0_BEFORE_SHARED": lambda: os.environ.get(
+        "VLLM_D15_D0_BEFORE_SHARED", "0"
+    ).strip().lower(),
     # Enable the cross-chunk double-buffer RDMA MoE pipeline for multi-chunk
     # batches (num_chunks >= 2, e.g. prefill with
     # VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS). Overlaps Dispatch(c+1) and
@@ -2410,6 +2505,144 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": lambda: int(
         os.getenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
     ),
+    # D16 Target 3: Per-CTA TMA L2Prefetch block size in KiB (default
+    # 2048 KiB = 32x64KiB chunks = 2 MiB/CTA, 1 warp: 15.9 us issue, 87.5% DRAM,
+    # 0 regressions across C=22..86 us on M=12..288; 4096 KiB = max Track 1B
+    # +22..27 us/L; 1024 KiB = shortest 9.6 us issue; 0 = legacy 8192 KiB).
+    "VLLM_D16_L2_PREFETCH_BLOCK_KB": lambda: int(
+        os.getenv("VLLM_D16_L2_PREFETCH_BLOCK_KB", "2048")
+    ),
+    # D16 Target 3: Offload Mode-1 TMA L2Prefetch onto a CG-safe side
+    # stream (joins before self.attn) so compute_stream adds 0 us issue stall.
+    "VLLM_D16_L2_PREFETCH_STREAM": lambda: (
+        os.environ.get("VLLM_D16_L2_PREFETCH_STREAM", "0").lower()
+        in ("true", "1")
+    ),
+    # D16 Target 2: Vectorized 2D Q-RoPE + fast IEEE-754 KV MXFP8 footer insert
+    # (0=stock, 1=enabled: 1-CTA fused Prefill + 2D vec in-place Decode + fast pad).
+    "VLLM_D16_FAST_QROPE_FOOTER": lambda: int(
+        os.getenv("VLLM_D16_FAST_QROPE_FOOTER", "0")
+    ),
+    # Use evict_first on streaming Prefill Q (M >= 1024) in D16 Q-RoPE footer kernel.
+    "VLLM_D16_QROPE_PREFILL_EVICT": lambda: (
+        os.environ.get("VLLM_D16_QROPE_PREFILL_EVICT", "0").lower()
+        in ("true", "1")
+    ),
+    # D16 Target 1: Pure-BF16 SM120 Target lm_head escape from SM80 cutlass_80
+    # (0=stock, 1=pre-transposed NN cuBLASLt, 2=SM120 CuTe-DSL Persistent TMA,
+    # 3=auto hybrid). ZERO quantization (100% pure BF16 + FP32 accumulation).
+    "VLLM_D16_LMHEAD_BF16_NN": lambda: int(
+        os.getenv("VLLM_D16_LMHEAD_BF16_NN", "0")
+    ),
+    "VLLM_D16_LMHEAD_AUTOTUNE": lambda: (
+        os.environ.get("VLLM_D16_LMHEAD_AUTOTUNE", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_D16_LMHEAD_REPLACE_WEIGHT": lambda: (
+        os.environ.get("VLLM_D16_LMHEAD_REPLACE_WEIGHT", "0").lower()
+        in ("true", "1")
+    ),
+    # D18 Target 3: SM120 CuTe-DSL Persistent TMA Turnstile Split-K BF16
+    # ffn.gate router GEMM ("0"=stock, "1"/"cute"=SM120 CuTe-DSL TMA Turnstile
+    # Split-K, "cublaslt"=verified cuBLASLt tile=18 sk=12 fallback).
+    "VLLM_D18_SM120_GATE_GEMM": lambda: os.getenv(
+        "VLLM_D18_SM120_GATE_GEMM", "0"
+    ),
+    "VLLM_D18_SM120_GATE_MIN_M": lambda: int(
+        os.getenv("VLLM_D18_SM120_GATE_MIN_M", "0")
+    ),
+    "VLLM_D18_SM120_GATE_AUTOTUNE": lambda: (
+        os.environ.get("VLLM_D18_SM120_GATE_AUTOTUNE", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_D18_SM120_GATE_AUX": lambda: (
+        os.environ.get("VLLM_D18_SM120_GATE_AUX", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_D18_SM120_GATE_CONFIG": lambda: os.getenv(
+        "VLLM_D18_SM120_GATE_CONFIG", ""
+    ),
+    # D15-HeavyOpt Target #6: fast SM120 CuTe-DSL (1) or Triton (2) persistent
+    # exact-row replacement for _masked_gated_activation_mxfp8_kernel.
+    "VLLM_D15_FAST_MASKED_SILU_MXFP8": lambda: int(
+        os.getenv("VLLM_D15_FAST_MASKED_SILU_MXFP8", "0")
+    ),
+    # D15-HeavyOpt Target #10-A: port Prefill C(last) overlap + TMA L2
+    # attention weight prefetch (1) and CG-safe split wq_b (2) to Decode.
+    "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": lambda: int(
+        os.getenv("VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", "0")
+    ),
+    # D15-HeavyOpt Target #10-C: collapse multi-stream SWA metadata & shared
+    # token_to_req_indices into batched 2D Triton kernels.
+    "VLLM_D15_BATCH_SWA_METADATA": lambda: (
+        os.environ.get("VLLM_D15_BATCH_SWA_METADATA", "0").lower()
+        in ("true", "1")
+    ),
+    # D17 SM120 MXFP8xMXFP4 Humming tuning overrides ("1"/"all", "decode",
+    # "prefill", or "0"/"off").
+    "VLLM_D17_HUMMING_SM120_TUNE": lambda: os.environ.get(
+        "VLLM_D17_HUMMING_SM120_TUNE", "1"
+    ).strip().lower(),
+    # D18 Target 1: Fuse gated SiLU*Mul + Group-32 UE8M0 MXFP8 quantization
+    # directly into Humming SM120 MXMMA W13 epilogue (eliminates BF16 HBM
+    # round-trip and standalone _masked_gated_activation_mxfp8 launch).
+    "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8": lambda: (
+        os.environ.get("VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", "0").lower()
+        in ("true", "1")
+    ),
+    # Round W13 FP32 accumulators to BF16 before fused SiLU*Mul (1=bit-exact
+    # parity with unfused W13->BF16->SiLU+MXFP8; 0=direct FP32 higher precision).
+    "VLLM_D18_HUMMING_FUSED_W13_ROUND_BF16": lambda: (
+        os.environ.get("VLLM_D18_HUMMING_FUSED_W13_ROUND_BF16", "1").lower()
+        in ("true", "1")
+    ),
+    # D19-TP8 P1: Shard SM120 fused decode sparse indexer across TP ranks
+    # (with single packed PCIe IPC all-gather for L20 candidate_write=True).
+    "VLLM_D19_SM120_INDEXER_TP_SPLIT": lambda: (
+        os.environ.get("VLLM_D19_SM120_INDEXER_TP_SPLIT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P2: SM120 INDEXED MXFP8xMXFP4 Humming tuning refinement
+    # (TMA-B, evict_weights_first, Stream-K off above 2*SM tiles, tuned stages).
+    "VLLM_D19_HUMMING_INDEXED_SM120_TUNE": lambda: (
+        os.environ.get("VLLM_D19_HUMMING_INDEXED_SM120_TUNE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P3a: Keep mHC inplace_residual and fused FFN MXFP8 active after
+    # boundary_all_reduce on TP8 (reduce_attn_in_boundary + defers_finalize).
+    "VLLM_D19_TP8_MHC_FFN_MXFP8": lambda: (
+        os.environ.get("VLLM_D19_TP8_MHC_FFN_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P3b: Extend fused SiluAndMul+MXFP8 swizzled kernel and b12x
+    # prequantized linear to padded-K shared_experts.down_proj (K=288->384).
+    "VLLM_D19_TP8_SHARED_SILU_MXFP8": lambda: (
+        os.environ.get("VLLM_D19_TP8_SHARED_SILU_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P4: 1-launch Triton boundary cache load + PCIe IPC tp_all_gather
+    # + torch.empty allocation when all rows are overwritten.
+    "VLLM_D19_BOUNDARY_LOAD_FUSED": lambda: (
+        os.environ.get("VLLM_D19_BOUNDARY_LOAD_FUSED", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P6: Raise TP8 PCIe IPC all-gather shard cap from 4 MiB to 8 MiB
+    # so all_gather_w16160 covers M=129..256 without NCCL fallback.
+    "VLLM_D19_TP8_AG_8MB": lambda: (
+        os.environ.get("VLLM_D19_TP8_AG_8MB", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P7: Reserved toggle for single-group wo_a -> wo_b MXFP8 handoff.
+    "VLLM_D19_TP8_WOA_FUSED_MXFP8": lambda: (
+        os.environ.get("VLLM_D19_TP8_WOA_FUSED_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D19-TP8 P8: Fuse SM120 markov_w2 GEMM+sample with row_mapping support in
+    # FusedMarkovChainSampler and pre-allocate sharded owner index tables.
+    "VLLM_D19_SHARDED_FUSED_MARKOV": lambda: (
+        os.environ.get("VLLM_D19_SHARDED_FUSED_MARKOV", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Use the pre-created compute Green Context aux stream for Engram host
     # prefetch inside FULL CUDA Graph capture so _engram_lookup_kernel never
     # occupies comm GreenCtx SMs or locks out cooperative RDMA L00 D0.
@@ -2447,6 +2680,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # run with 100% uncontended SMs.
     "VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE": lambda: (
         os.environ.get("VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE", "1").lower()
+        in ("true", "1")
+    ),
+    # Update the 4-stream mHC residual buffer in place inside CuTe DSL
+    # PostCollapse when post-collapse runs before side-stream CoefficientsMma
+    # (halving L2 residual footprint; never used on external inputs or write_kv).
+    "VLLM_DSV41_MHC_INPLACE_RESIDUAL": lambda: (
+        os.environ.get("VLLM_DSV41_MHC_INPLACE_RESIDUAL", "1").lower()
+        in ("true", "1")
+    ),
+    # Fuse bit-exact MXFP8 quantization (F8_128x4 swizzled for b12x qkv_a_proj
+    # and shared_experts; compact UE8M0 for Humming MoE dispatch) into SM12x
+    # CuTe DSL PostCollapse.
+    "VLLM_DSV41_MHC_FUSE_MXFP8": lambda: (
+        os.environ.get("VLLM_DSV41_MHC_FUSE_MXFP8", "1").lower()
         in ("true", "1")
     ),
     "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": lambda: (
@@ -3108,6 +3355,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (0 disables unilateral per-rank escape so DP ranks stay strictly aligned).
     "VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE": lambda: max(
         0, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE", "0"))
+    ),
+    # Soft per-step boundary replay token cap per DP rank during co-running
+    # decode (0 disables; e.g. 128 limits steady-state replay to 1 req/rank to
+    # bound cross-rank CAKE/Indexer skew and hot-expert bursts while
+    # auto-escalating above VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE).
+    "VLLM_DSV41_BOUNDARY_REPLAY_SOFT_MAX_TOKENS": lambda: max(
+        0, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_SOFT_MAX_TOKENS", "0"))
+    ),
+    # Ready boundary-replay queue watermark at which SOFT_MAX_TOKENS escalates
+    # toward the hard replay budget to preserve steady-state admission rate.
+    "VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE": lambda: max(
+        1, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE", "3"))
+    ),
+    # Incremental replay tokens added per ready request at/above ESCALATE_QUEUE.
+    "VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_STEP_TOKENS": lambda: max(
+        1, int(os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_STEP_TOKENS", "128"))
+    ),
+    # When enabled, avoid splitting a waiting boundary-replay request into
+    # partial chunks across consecutive steps when residual step budget is
+    # smaller than its remaining boundary replay window (and the window fits
+    # within a full step replay budget).
+    "VLLM_DSV41_BOUNDARY_REPLAY_WHOLE_REQUEST": lambda: (
+        os.getenv("VLLM_DSV41_BOUNDARY_REPLAY_WHOLE_REQUEST", "0").lower()
+        in ("true", "1")
+    ),
+    # Merge dense 32/64-token CUDA Graph capture buckets (416..896) into
+    # boundary decoder capture sizes to eliminate coarse over-padding jumps.
+    "VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES": lambda: (
+        os.getenv("VLLM_DSV41_BOUNDARY_DECODER_DENSE_CG_SIZES", "0").lower()
+        in ("true", "1")
+    ),
+    # On TP=1 non-SP FlashInfer RDMA EP, pad each DP rank's L20..39 boundary
+    # decoder subgraph to its local token count rather than DP-max, eliminating
+    # padding compute on low-replay ranks during skewed boundary-replay steps.
+    "VLLM_DSV41_BOUNDARY_DECODER_LOCAL_PAD": lambda: (
+        os.getenv("VLLM_DSV41_BOUNDARY_DECODER_LOCAL_PAD", "0").lower()
+        in ("true", "1")
     ),
     # Deprioritize superseded ancestor SSM states along single-session chains
     # in SimpleCPUOffloadScheduler to avoid evicting active session tails.
