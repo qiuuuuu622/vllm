@@ -16,6 +16,7 @@ K-invariant truncated-geometric MLE ``p_step = sum_i a_i / sum_i min(a_i+1, K_i)
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -34,15 +35,48 @@ DEFAULT_TOK_MS = 0.042
 DEFAULT_KNEE_MS = 0.090
 DEFAULT_KNEE_TOKENS = 136
 
+# Empirical AgentX real-block positional acceptance rates a_j = P(first j drafts
+# accepted) and observed Track C tau=3.348 (geometric MLE p ~= 0.758 at K=5).
+AGENTX_POSITIONAL_ACCEPT_RATES: tuple[float, ...] = (
+    0.808,
+    0.620,
+    0.457,
+    0.335,
+    0.244,
+)
+AGENTX_TRACKC_EMPIRICAL_TAU = 3.348
+AGENTX_TRACKC_INITIAL_P = 0.758
+
 _COST_FLOAT_KEYS = frozenset({"base_ms", "req_ms", "tok_ms", "knee_ms"})
 _COST_INT_KEYS = frozenset({"knee_tokens"})
 _CTRL_FLOAT_KEYS = frozenset(
     {"ema_alpha", "shrink_margin", "expand_margin", "margin", "initial_p"}
 )
 _CTRL_INT_KEYS = frozenset({"dwell_steps", "min_k"})
+_CTRL_BOOL_KEYS = frozenset({"allow_multi_dp_async"})
+_CTRL_STR_KEYS = frozenset({"profile"})
 _ALL_CONFIG_KEYS = (
-    _COST_FLOAT_KEYS | _COST_INT_KEYS | _CTRL_FLOAT_KEYS | _CTRL_INT_KEYS
+    _COST_FLOAT_KEYS
+    | _COST_INT_KEYS
+    | _CTRL_FLOAT_KEYS
+    | _CTRL_INT_KEYS
+    | _CTRL_BOOL_KEYS
+    | _CTRL_STR_KEYS
 )
+
+
+def _parse_bool_flag(raw: Any, key: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f"{key} must be a boolean (0/1/true/false), got {raw!r}.")
 
 
 @dataclass(frozen=True)
@@ -85,8 +119,32 @@ class AdaptiveSpecCostModel:
             return float(k + 1)
         return (1.0 - pc ** (k + 1)) / (1.0 - pc)
 
+    @staticmethod
+    def expected_tokens_positional(
+        k: int, positional_accept_rates: Sequence[float]
+    ) -> float:
+        """Expected emitted tokens ``1 + sum_{j=1..k} a_j`` from empirical
+        per-position acceptance probabilities ``a_j``."""
+        if k <= 0:
+            return 1.0
+        if k > len(positional_accept_rates):
+            raise ValueError(
+                f"k={k} exceeds len(positional_accept_rates)="
+                f"{len(positional_accept_rates)}."
+            )
+        return 1.0 + sum(
+            max(0.0, min(1.0, float(rate))) for rate in positional_accept_rates[:k]
+        )
+
     def expected_tpot(self, batch_size: int, k: int, p: float) -> float:
         return self.step_ms(batch_size, k) / self.expected_tokens(k, p)
+
+    def expected_tpot_positional(
+        self, batch_size: int, k: int, positional_accept_rates: Sequence[float]
+    ) -> float:
+        return self.step_ms(batch_size, k) / self.expected_tokens_positional(
+            k, positional_accept_rates
+        )
 
 
 @dataclass(frozen=True)
@@ -100,6 +158,8 @@ class AdaptiveSpecLadderConfig:
     initial_p: float = 0.75
     min_k: int = 1
     cost_model: AdaptiveSpecCostModel = field(default_factory=AdaptiveSpecCostModel)
+    profile: str = "pure_tp8_sm120"
+    allow_multi_dp_async: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 < self.ema_alpha <= 1.0:
@@ -120,8 +180,228 @@ class AdaptiveSpecLadderConfig:
             raise ValueError(f"min_k must be >= 1, got {self.min_k}.")
 
 
+# Silicon-calibrated SM120 cost-model presets for DeepSeek-V4.1-Flash DSpark
+# (real block verification, zero synthetic spec).
+# - pure_tp8_sm120: 1N TP8 PCIe IPC (B=1 -> ~12.5ms, knee at M=136).
+# - ep24_sm120: c33 3N EP24 8-Rail CX8 RoCEv2, E_local=18 (B=1 -> ~15.0ms,
+#   full-load B=68 K=5 M=408 -> 43.7ms/step, AgentX tau=3.348 -> p~=0.753).
+# - ep16_sm120: c33 2N EP16 8-Rail CX8 RoCEv2, E_local=26 2-wave 13+13
+#   (15 peers -> lower base_ms ~13.8ms, denser local MoE -> knee at M=256).
+ADAPTIVE_SPEC_PROFILES: dict[str, AdaptiveSpecLadderConfig] = {
+    "pure_tp8_sm120": AdaptiveSpecLadderConfig(profile="pure_tp8_sm120"),
+    "ep24_sm120": AdaptiveSpecLadderConfig(
+        ema_alpha=0.12,
+        dwell_steps=8,
+        shrink_margin=0.03,
+        expand_margin=0.01,
+        initial_p=AGENTX_TRACKC_INITIAL_P,
+        min_k=1,
+        cost_model=AdaptiveSpecCostModel(
+            base_ms=14.6,
+            req_ms=0.10,
+            tok_ms=0.044,
+            knee_ms=0.036,
+            knee_tokens=288,
+        ),
+        profile="ep24_sm120",
+    ),
+    "ep16_sm120": AdaptiveSpecLadderConfig(
+        ema_alpha=0.12,
+        dwell_steps=8,
+        shrink_margin=0.03,
+        expand_margin=0.01,
+        initial_p=AGENTX_TRACKC_INITIAL_P,
+        min_k=1,
+        cost_model=AdaptiveSpecCostModel(
+            base_ms=13.8,
+            req_ms=0.10,
+            tok_ms=0.048,
+            knee_ms=0.042,
+            knee_tokens=256,
+        ),
+        profile="ep16_sm120",
+    ),
+}
+
+_PROFILE_ALIASES: dict[str, str] = {
+    "tp8_sm120": "pure_tp8_sm120",
+    "pure_tp8": "pure_tp8_sm120",
+    "ep24": "ep24_sm120",
+    "ep16": "ep16_sm120",
+}
+
+
+def get_adaptive_spec_profile(name: str) -> AdaptiveSpecLadderConfig:
+    """Resolve a named preset profile (with alias support)."""
+    norm = name.strip().lower()
+    canonical = _PROFILE_ALIASES.get(norm, norm)
+    if canonical not in ADAPTIVE_SPEC_PROFILES:
+        raise ValueError(
+            f"Unknown VLLM_D23_ADAPTIVE_SPEC_CONFIG profile {name!r}. "
+            f"Supported profiles: {sorted(ADAPTIVE_SPEC_PROFILES)}."
+        )
+    return ADAPTIVE_SPEC_PROFILES[canonical]
+
+
+def check_multi_dp_adaptive_safety(
+    *,
+    dp_size: int,
+    async_scheduling: bool,
+    varlen_decode: bool = False,
+    allow_multi_dp_async: bool = False,
+) -> tuple[bool, str | None]:
+    """Check whether per-rank ``AdaptiveSpecLadderController`` is CG-safe under
+    ``dp_size``.
+
+    With ``dp_size > 1`` and ``async_scheduling=True``, each DP rank schedules
+    its own ``local_k_r`` placeholders before ``sync_cudagraph_and_dp_padding``
+    runs. While drafting synchronizes on ``max_r(local_k_r)``, each rank
+    truncates reported drafts back to ``local_k_r`` so the next verification
+    step sees heterogeneous ``uniform_token_count = 1 + local_k_r`` across
+    ranks; ``dp_utils`` then clears ``synced_uniform_token_count = None``,
+    evicting ``FULL_DECODE_ONLY`` batches to eager mode across all DP ranks
+    (and under ``varlen_decode=True``, ``max_r(B_r) * (1 + max_r(K_r))`` can
+    still exceed captured graph widths). Under ``async_scheduling=False``,
+    ``dp_utils`` agrees on ``min_r(local_k_r)`` before drafting so step
+    shapes stay uniform, though ``min`` over ``dp_size`` noisy EMAs introduces
+    downward bias.
+    """
+    if dp_size <= 1:
+        return True, None
+    if async_scheduling:
+        msg = (
+            f"Adaptive SPEC_LADDER with dp_size={dp_size} and async_scheduling=True "
+            "can diverge in per-rank K, clearing synced_uniform_token_count in "
+            "dp_utils and evicting FULL_DECODE_ONLY graphs to eager across all DP "
+            f"ranks (varlen_decode={varlen_decode}). "
+        )
+        if allow_multi_dp_async:
+            return (
+                True,
+                msg
+                + "Proceeding because allow_multi_dp_async=1 was explicitly set.",
+            )
+        return (
+            False,
+            msg
+            + "Falling back to static schedule (set allow_multi_dp_async=1 in "
+            "VLLM_D23_ADAPTIVE_SPEC_CONFIG to override, or use a uniform static K "
+            "from recommend_uniform_k()).",
+        )
+    return (
+        True,
+        (
+            f"Adaptive SPEC_LADDER with dp_size={dp_size} and async_scheduling=False "
+            "agrees on min(K) across active DP ranks (CG-safe, no deadlock), but "
+            "min-of-ranks introduces downward bias under per-rank EMA noise; use "
+            "dwell_steps>=8 and shrink_margin>=0.03 (e.g. profile=ep24_sm120 / "
+            "profile=ep16_sm120)."
+        ),
+    )
+
+
+def _resolve_cost_model_and_p(
+    model_or_profile: AdaptiveSpecCostModel | AdaptiveSpecLadderConfig | str,
+    p: float | None,
+) -> tuple[AdaptiveSpecCostModel, float]:
+    if isinstance(model_or_profile, str):
+        cfg = get_adaptive_spec_profile(model_or_profile)
+        return cfg.cost_model, (cfg.initial_p if p is None else float(p))
+    if isinstance(model_or_profile, AdaptiveSpecLadderConfig):
+        return (
+            model_or_profile.cost_model,
+            (model_or_profile.initial_p if p is None else float(p)),
+        )
+    return model_or_profile, (AGENTX_TRACKC_INITIAL_P if p is None else float(p))
+
+
+def compute_optimal_spec_ladder(
+    model_or_profile: AdaptiveSpecCostModel | AdaptiveSpecLadderConfig | str,
+    *,
+    max_batch_size: int = 80,
+    min_k: int = 1,
+    max_k: int = 5,
+    p: float | None = None,
+    positional_accept_rates: Sequence[float] | None = None,
+    tie_margin: float = 0.01,
+) -> list[tuple[int, int, int]]:
+    """Compute a monotone static ``num_speculative_tokens_per_batch_size``
+    ladder ``[(start_b, end_b, k), ...]`` minimizing predicted TPOT.
+
+    Within ``tie_margin`` of the optimal TPOT at a batch size, the deepest ``K``
+    is retained (matching ``SpeculativeDepthModel.DEPTH_MARGIN``) to avoid
+    unnecessary CUDA Graph buckets for sub-1% differences.
+    """
+    if max_batch_size < 1:
+        raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}.")
+    if not 1 <= min_k <= max_k:
+        raise ValueError(f"Expected 1 <= min_k ({min_k}) <= max_k ({max_k}).")
+    if not 0.0 <= tie_margin < 1.0:
+        raise ValueError(f"tie_margin must be in [0, 1), got {tie_margin}.")
+
+    cost_model, resolved_p = _resolve_cost_model_and_p(model_or_profile, p)
+    ranges: list[tuple[int, int, int]] = []
+    upper_k = max_k
+    for bs in range(1, max_batch_size + 1):
+        tpots = {
+            k: (
+                cost_model.expected_tpot_positional(bs, k, positional_accept_rates)
+                if positional_accept_rates is not None
+                else cost_model.expected_tpot(bs, k, resolved_p)
+            )
+            for k in range(min_k, upper_k + 1)
+        }
+        ceiling = min(tpots.values()) * (1.0 + tie_margin)
+        k_best = max(k for k, tpot in tpots.items() if tpot <= ceiling)
+        upper_k = k_best
+        if ranges and ranges[-1][2] == k_best:
+            ranges[-1] = (ranges[-1][0], bs, k_best)
+        else:
+            ranges.append((bs, bs, k_best))
+    return ranges
+
+
+def recommend_uniform_k(
+    model_or_profile: AdaptiveSpecCostModel | AdaptiveSpecLadderConfig | str,
+    *,
+    target_batch_size: int,
+    min_k: int = 1,
+    max_k: int = 5,
+    p: float | None = None,
+    positional_accept_rates: Sequence[float] | None = None,
+    tie_margin: float = 0.01,
+) -> tuple[int, float]:
+    """Recommend a single uniform ``K`` (and its predicted TPOT in ms) for
+    multi-DP async deployments at steady per-GPU concurrency ``target_batch_size``."""
+    if target_batch_size < 1:
+        raise ValueError(f"target_batch_size must be >= 1, got {target_batch_size}.")
+    if not 1 <= min_k <= max_k:
+        raise ValueError(f"Expected 1 <= min_k ({min_k}) <= max_k ({max_k}).")
+    if not 0.0 <= tie_margin < 1.0:
+        raise ValueError(f"tie_margin must be in [0, 1), got {tie_margin}.")
+
+    cost_model, resolved_p = _resolve_cost_model_and_p(model_or_profile, p)
+    tpots = {
+        k: (
+            cost_model.expected_tpot_positional(
+                target_batch_size, k, positional_accept_rates
+            )
+            if positional_accept_rates is not None
+            else cost_model.expected_tpot(target_batch_size, k, resolved_p)
+        )
+        for k in range(min_k, max_k + 1)
+    }
+    ceiling = min(tpots.values()) * (1.0 + tie_margin)
+    best_k = max(k for k, tpot in tpots.items() if tpot <= ceiling)
+    return best_k, tpots[best_k]
+
+
 def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
-    """Parse ``VLLM_D23_ADAPTIVE_SPEC_CONFIG`` from ``key=val,...`` or JSON."""
+    """Parse ``VLLM_D23_ADAPTIVE_SPEC_CONFIG`` from ``key=val,...`` or JSON.
+
+    Supports ``profile=pure_tp8_sm120|ep24_sm120|ep16_sm120`` as a base preset
+    combined with explicit numeric or boolean overrides.
+    """
     text = raw.strip()
     if not text:
         return AdaptiveSpecLadderConfig()
@@ -152,9 +432,16 @@ def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
             f"Supported keys: {sorted(_ALL_CONFIG_KEYS)}."
         )
 
+    base_cfg = (
+        get_adaptive_spec_profile(str(items["profile"]))
+        if "profile" in items
+        else AdaptiveSpecLadderConfig()
+    )
     cost_kw: dict[str, Any] = {}
     ctrl_kw: dict[str, Any] = {}
     for key, val in items.items():
+        if key == "profile":
+            continue
         if key in _COST_FLOAT_KEYS:
             cost_kw[key] = float(val)
         elif key in _COST_INT_KEYS:
@@ -165,12 +452,14 @@ def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
             ctrl_kw.setdefault("expand_margin", m)
         elif key in _CTRL_FLOAT_KEYS:
             ctrl_kw[key] = float(val)
+        elif key in _CTRL_BOOL_KEYS:
+            ctrl_kw[key] = _parse_bool_flag(val, key)
         else:
             ctrl_kw[key] = int(val)
 
     return replace(
-        AdaptiveSpecLadderConfig(),
-        cost_model=replace(AdaptiveSpecCostModel(), **cost_kw),
+        base_cfg,
+        cost_model=replace(base_cfg.cost_model, **cost_kw),
         **ctrl_kw,
     )
 

@@ -211,24 +211,27 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0")
         ).strip().lower()
         draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
+        allow_uneven_target = bool(
+            getattr(envs, "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", False)
+        )
+        is_draft_layer = phy_experts_per_gpu <= 8 and num_logical_experts <= 192
         wave_caps: tuple[int, ...] | None = None
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE and phy_experts_per_gpu >= 2:
-            if (
-                draft_pipe_on
-                and (
-                    phy_experts_per_gpu < num_waves
-                    or phy_experts_per_gpu % num_waves != 0
-                    or (phy_experts_per_gpu <= 8 and num_logical_experts <= 192)
-                )
-            ):
+            uniform_ok = (
+                phy_experts_per_gpu >= num_waves
+                and phy_experts_per_gpu % num_waves == 0
+            )
+            if allow_uneven_target and not is_draft_layer and not uniform_ok:
+                eff_waves = min(num_waves, phy_experts_per_gpu)
+                q, r = divmod(phy_experts_per_gpu, eff_waves)
+                if q >= 1:
+                    wave_caps = tuple(q + (1 if i < r else 0) for i in range(eff_waves))
+            elif draft_pipe_on and (not uniform_ok or is_draft_layer):
                 d_waves = 3 if draft_pipe_mode == "3" else 2
                 d_waves = min(d_waves, phy_experts_per_gpu)
                 q, r = divmod(phy_experts_per_gpu, d_waves)
                 wave_caps = tuple(q + (1 if i < r else 0) for i in range(d_waves))
-            elif (
-                phy_experts_per_gpu >= num_waves
-                and phy_experts_per_gpu % num_waves == 0
-            ):
+            elif uniform_ok:
                 wave_size = phy_experts_per_gpu // num_waves
                 wave_caps = (wave_size,) * num_waves
         if wave_caps is not None:

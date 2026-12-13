@@ -295,6 +295,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX: bool = True
     VLLM_D15_UNCHAIN_COMBINE: str = "0"
     VLLM_D15_DRAFT_EXPERT_PIPELINE: str = "0"
+    VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
     VLLM_D15_D0_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
@@ -347,6 +348,7 @@ if TYPE_CHECKING:
     VLLM_D21_MHC_POST_OPT: bool = False
     VLLM_D22_TP8_FAST_ROUTING: bool = False
     VLLM_D23_MHC_OPT: bool = False
+    VLLM_D24_MHC_POST_CUTE: bool = False
     VLLM_D23_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_D23_ADAPTIVE_SPEC_CONFIG: str = ""
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
@@ -2463,6 +2465,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D15_DRAFT_EXPERT_PIPELINE": lambda: os.environ.get(
         "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0"
     ).strip().lower(),
+    # D24 (#16): Allow target MoE layers whose local expert count is not evenly
+    # divisible by VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES (e.g. EP16 E=26
+    # with WAVES=3 -> (9, 9, 8) or E=27 with WAVES=2 -> (14, 13)) to stay on
+    # the requested target wave count across both RDMA and EPLB LPT packing
+    # instead of silently downgrading to 2-wave or monolithic. Default OFF.
+    "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN": lambda: (
+        os.environ.get("VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D15-WaveUnchain: isolate low-M shared_experts (e.g. Track 1B Fp8Gemv
     # grid=360 smem=99.7KB) onto hardware-disjoint moe_stream (ctx=3) so it
     # cannot lock out D0 on disp_stream (ctx=2).
@@ -2792,6 +2805,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_D23_MHC_OPT", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # D24 (#16): SM120 CuTe DSL PostOnlyV2Prefetch fast path for standalone
+    # mhc_post sites (Engram layers, Target final _collapse, Boundary Encoder
+    # L19->L20, DSpark final layer, and mhc_shifted_post_pre stream fallback)
+    # instead of TileLang mhc_post_tilelang, with fused stream-mean aux output.
+    # Default OFF.
+    "VLLM_D24_MHC_POST_CUTE": lambda: (
+        os.environ.get("VLLM_D24_MHC_POST_CUTE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live
     # CPU-side K-invariant acceptance EMA with dwell/hysteresis). Default OFF.
@@ -2800,7 +2822,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1", "yes", "on")
     ),
     # Optional key=val,... or JSON parameter overrides for
-    # VLLM_D23_ADAPTIVE_SPEC_LADDER (ema_alpha, dwell_steps, shrink_margin,
+    # VLLM_D23_ADAPTIVE_SPEC_LADDER (profile=pure_tp8_sm120|ep24_sm120|
+    # ep16_sm120, allow_multi_dp_async, ema_alpha, dwell_steps, shrink_margin,
     # expand_margin, margin, base_ms, req_ms, tok_ms, knee_ms, knee_tokens,
     # initial_p, min_k).
     "VLLM_D23_ADAPTIVE_SPEC_CONFIG": lambda: os.environ.get(

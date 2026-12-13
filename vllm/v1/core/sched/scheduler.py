@@ -103,6 +103,7 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.adaptive_ladder import (
     AdaptiveSpecLadderController,
+    check_multi_dp_adaptive_safety,
     parse_adaptive_spec_config,
 )
 from vllm.v1.spec_decode.dynamic.controller import DynamicSpeculationController
@@ -449,23 +450,53 @@ class Scheduler(SchedulerInterface):
                     adaptive_cfg = (
                         parse_adaptive_spec_config(raw_cfg) if raw_cfg else None
                     )
-                    self.dynamic_spec_controller = (
-                        AdaptiveSpecLadderController.from_vllm_config(
-                            vllm_config,
-                            max_batch_size=self.scheduler_config.max_num_seqs,
-                            max_k=self.num_spec_tokens,
-                            num_new_sampled_tokens=max(
-                                1, self.num_sampled_tokens_per_step
-                            ),
-                            config=adaptive_cfg,
+                    dp_size = int(
+                        getattr(vllm_config.parallel_config, "data_parallel_size", 1)
+                    )
+                    async_sched = bool(
+                        getattr(self.scheduler_config, "async_scheduling", False)
+                    )
+                    varlen_decode = bool(
+                        getattr(
+                            speculative_config, "enable_adaptive_verification", False
                         )
                     )
-                    logger.info_once(
-                        "Adaptive SPEC_LADDER enabled (VLLM_D23_ADAPTIVE_SPEC_LADDER=1): "
-                        "max_reqs_by_k=%s config=%s",
-                        str(self.dynamic_spec_controller.max_reqs_by_k),
-                        str(self.dynamic_spec_controller.config),
+                    allow_multi_dp_async = bool(
+                        adaptive_cfg is not None and adaptive_cfg.allow_multi_dp_async
                     )
+                    dp_safe, dp_msg = check_multi_dp_adaptive_safety(
+                        dp_size=dp_size,
+                        async_scheduling=async_sched,
+                        varlen_decode=varlen_decode,
+                        allow_multi_dp_async=allow_multi_dp_async,
+                    )
+                    if dp_msg is not None:
+                        logger.warning_once("%s", dp_msg)
+                    if dp_safe:
+                        self.dynamic_spec_controller = (
+                            AdaptiveSpecLadderController.from_vllm_config(
+                                vllm_config,
+                                max_batch_size=self.scheduler_config.max_num_seqs,
+                                max_k=self.num_spec_tokens,
+                                num_new_sampled_tokens=max(
+                                    1, self.num_sampled_tokens_per_step
+                                ),
+                                config=adaptive_cfg,
+                            )
+                        )
+                        logger.info_once(
+                            "Adaptive SPEC_LADDER enabled "
+                            "(VLLM_D23_ADAPTIVE_SPEC_LADDER=1): "
+                            "max_reqs_by_k=%s config=%s",
+                            str(self.dynamic_spec_controller.max_reqs_by_k),
+                            str(self.dynamic_spec_controller.config),
+                        )
+                    else:
+                        self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+                            speculative_config.num_speculative_tokens_per_batch_size,
+                            vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                            vllm_num_speculative_tokens=self.num_spec_tokens,
+                        )
                 else:
                     self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
                         speculative_config.num_speculative_tokens_per_batch_size,

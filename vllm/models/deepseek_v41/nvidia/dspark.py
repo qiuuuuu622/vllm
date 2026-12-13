@@ -88,7 +88,9 @@ from .ops.mhc import (
     boundary_all_reduce,
     hc_expand,
     mhc_all_reduce_ready,
+    mhc_post_cute,
     supports_ampere_mhc_overlap,
+    supports_sm120_mhc_post_cute,
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
@@ -399,7 +401,12 @@ class DSparkDeepseekV4Model(nn.Module):
             )
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
-        hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
+        if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
+            hidden_states, _ = mhc_post_cute(hidden_states, residual, post_mix, res_mix)
+        else:
+            hidden_states = mhc_post_tilelang(
+                hidden_states, residual, post_mix, res_mix
+            )
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference forward_head applies (hc_pre with the
         # last block's ffn pre-mix). Return the PRE-norm head hidden;

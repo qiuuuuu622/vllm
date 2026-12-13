@@ -199,14 +199,21 @@ def _plan_expert_pipeline_waves(
     experts_per_token: int,
     target_waves: int,
     draft_mode: str,
+    allow_uneven_target: bool = False,
 ) -> tuple[int, ...] | None:
     """Plan per-wave local expert counts for FlashInfer RDMA expert pipeline.
 
     - When `draft_mode` is disabled (`"0"`/`"off"`): exact D13 behavior
-      (uniform `target_waves` iff `num_local_experts` divides evenly).
+      (uniform `target_waves` iff `num_local_experts` divides evenly), unless
+      `allow_uneven_target=True` (opt-in
+      `VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN=1`),
+      which partitions non-divisible target counts into balanced `target_waves`
+      (e.g. EP16 `E_local=26` + `WAVES=3` -> `(9, 9, 8)`, `E_local=27` + `WAVES=2`
+      -> `(14, 13)`).
     - When `draft_mode` is enabled (`"1"`/`"2"`/`"auto"` -> 2 waves; `"3"` -> 3 waves):
       keeps Target layers (`num_local_experts > 8` and divisible by `target_waves`)
-      on uniform `target_waves`, while unlocking balanced 2-wave (or 3-wave)
+      on uniform `target_waves` (or balanced `target_waves` when
+      `allow_uneven_target=True`), while unlocking balanced 2-wave (or 3-wave)
       partitions for Draft 3L (`experts_per_token <= 4 and num_local_experts <= 8`)
       and non-divisible local expert counts (e.g. EP24 Draft `E_local=7 -> (4, 3)`,
       `E_local=6 -> (3, 3)`, `E_local=8 -> (4, 4)`).
@@ -219,20 +226,27 @@ def _plan_expert_pipeline_waves(
         return None
     mode = draft_mode.strip().lower()
     draft_enabled = mode not in ("", "0", "false", "no", "off")
+    is_draft_layer = experts_per_token <= 4 and num_local_experts <= 8
     uniform_ok = (
         num_local_experts >= target_waves
         and num_local_experts % target_waves == 0
         and num_experts % target_waves == 0
     )
+    if allow_uneven_target and not is_draft_layer and not uniform_ok:
+        eff_waves = min(target_waves, num_local_experts)
+        if eff_waves < 2:
+            return None
+        q, r = divmod(num_local_experts, eff_waves)
+        if q < 1:
+            return None
+        return tuple(q + (1 if i < r else 0) for i in range(eff_waves))
     if not draft_enabled:
         if not uniform_ok:
             return None
         w = num_local_experts // target_waves
         return (w,) * target_waves
 
-    is_draft_like = (not uniform_ok) or (
-        experts_per_token <= 4 and num_local_experts <= 8
-    )
+    is_draft_like = (not uniform_ok) or is_draft_layer
     if not is_draft_like and uniform_ok:
         w = num_local_experts // target_waves
         return (w,) * target_waves
@@ -653,6 +667,9 @@ def maybe_make_prepare_finalize(
         pipeline_comm_disjoint = False
         pipeline_disp_can_run_combine = True
         draft_pipe_mode = str(getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0"))
+        allow_uneven_target = bool(
+            getattr(envs, "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", False)
+        )
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
             planned_waves = _plan_expert_pipeline_waves(
                 num_local_experts=moe.num_local_experts,
@@ -661,6 +678,7 @@ def maybe_make_prepare_finalize(
                 experts_per_token=moe.experts_per_token,
                 target_waves=num_expert_waves,
                 draft_mode=draft_pipe_mode,
+                allow_uneven_target=allow_uneven_target,
             )
             if use_ubatching:
                 logger.warning_once(

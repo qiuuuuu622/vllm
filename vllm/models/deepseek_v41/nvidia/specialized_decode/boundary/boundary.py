@@ -33,7 +33,11 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.deepseek_v41.common.ops.query_quant import mxfp8_scale_bytes
 
-from ...ops.mhc import mhc_pre_delayed_overlap
+from ...ops.mhc import (
+    mhc_post_cute,
+    mhc_pre_delayed_overlap,
+    supports_sm120_mhc_post_cute,
+)
 
 if TYPE_CHECKING:
     from ...model import DeepseekV4DecoderLayer
@@ -196,6 +200,9 @@ class Boundaries:
             return residual
         assert isinstance(state.pending, torch.Tensor)
         x = tensor_model_parallel_all_reduce(state.pending)
+        if supports_sm120_mhc_post_cute(x, state.residual, state.post, state.comb):
+            residual, _ = mhc_post_cute(x, state.residual, state.post, state.comb)
+            return residual
         return mhc_post_tilelang(x, state.residual, state.post, state.comb)
 
     def join(self) -> None:
