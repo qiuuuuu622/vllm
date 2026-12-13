@@ -126,6 +126,18 @@ COMPILE_FACTORS: dict[str, str] = {
     "in the chunked RDMA MoE pipeline.",
     "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK": "Routes single-chunk batches through "
     "the RDMA chunk pipeline side-stream path.",
+    "VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS": "D26-C adaptive 128-aligned "
+    "balanced chunk splitting in the RDMA chunk pipeline.",
+    "VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS": "Target chunk count for D26-C "
+    "adaptive RDMA chunk splitting.",
+    "VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS": "Minimum DP-max batch tokens "
+    "for D26-C adaptive RDMA chunk splitting.",
+    "VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS": "Minimum per-chunk token floor "
+    "for D26-C adaptive RDMA chunk splitting.",
+    "VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS": "Chunk-size threshold gating "
+    "split_w2 full-SM promotion in the RDMA chunk pipeline.",
+    "VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": "Enables 3-way hardware-disjoint "
+    "GreenCtx (disp + comb + compute) for full-duplex RDMA chunk pipeline.",
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": "Overlaps next-layer mHC and QKV head "
     "projections with the deferred last chunk RDMA combine.",
     "VLLM_D16_L2_PREFETCH_BLOCK_KB": "Per-CTA TMA bulk L2 prefetch block "

@@ -1103,17 +1103,46 @@ def maybe_make_prepare_finalize(
             full_duplex = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX
             num_slots = 3 if full_duplex else 2
             chunk_green_req = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX
+            want_disjoint_green_ctx = (
+                chunk_green_req > 0
+                and full_duplex
+                and envs.VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX
+            )
             chunk_green_ctx = None
+            chunk_disjoint_active = False
             if chunk_green_req > 0 and not full_duplex:
-                # Uses top-level maybe_create_comm_compute_green_ctx (avoid
-                # shadowing local binding before the expert_pipeline branch).
-                chunk_green_ctx = maybe_create_comm_compute_green_ctx(
+                chunk_green_ctx = cuda_green_ctx.maybe_create_comm_compute_green_ctx(
                     comm_sms=chunk_green_req,
                     force_enable=True,
                 )
                 if chunk_green_ctx is not None:
                     dispatch_sms = min(dispatch_sms, chunk_green_ctx.comm_sms)
                     combine_sms = min(combine_sms, chunk_green_ctx.comm_sms)
+            elif want_disjoint_green_ctx:
+                disjoint_req = cuda_green_ctx.resolve_disjoint_comm_group_sms(
+                    chunk_green_req,
+                    disp_sms=envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS,
+                    comb_sms=envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS,
+                )
+                if disjoint_req is not None:
+                    chunk_green_ctx = cuda_green_ctx.maybe_create_comm_compute_green_ctx(
+                        comm_sms=chunk_green_req,
+                        comm_group_sms=disjoint_req,
+                        force_enable=True,
+                    )
+                if chunk_green_ctx is not None and chunk_green_ctx.has_disjoint_comm_ctxs:
+                    disp_ctx_sms, comb_ctx_sms = chunk_green_ctx.disjoint_comm_sms[:2]
+                    dispatch_sms = min(dispatch_sms, disp_ctx_sms)
+                    combine_sms = min(combine_sms, comb_ctx_sms)
+                    chunk_disjoint_active = True
+                else:
+                    logger.warning_once(
+                        "Requested 3-way disjoint GreenCtx for full-duplex chunk "
+                        "pipeline (green_ctx=%d SMs) was unavailable; falling back "
+                        "to high-priority primary comm streams.",
+                        chunk_green_req,
+                    )
+                    chunk_green_ctx = None
             buffers = tuple(
                 all2all_manager.get_handle(
                     {
@@ -1138,10 +1167,51 @@ def maybe_make_prepare_finalize(
                 else combine_sms,
             )
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
-            if chunk_green_ctx is not None:
+            if chunk_green_ctx is not None and chunk_disjoint_active:
+                comm_streams = get_or_create_comm_green_streams(count=2, priority=-1)
+                if comm_streams is None or len(comm_streams) != 2:
+                    comm_streams = chunk_green_ctx.disjoint_comm_streams[:2]
+                disp_ctx_sms, comb_ctx_sms = chunk_green_ctx.disjoint_comm_sms[:2]
+                if (
+                    len(comm_streams) == 2
+                    and chunk_pipeline_comm_sms[0] <= disp_ctx_sms
+                    and chunk_pipeline_comm_sms[1] <= comb_ctx_sms
+                ):
+                    pipeline_comm_stream = comm_streams[0]
+                    pipeline_combine_stream = comm_streams[1]
+                    pipeline_moe_stream = chunk_green_ctx.compute_stream
+                    pipeline_moe_green_sms = chunk_green_ctx.compute_sms
+                    pipeline_comm_green_sms = chunk_green_ctx.comm_sms
+                    pipeline_comm_disjoint = True
+                    logger.info_once(
+                        "Chunk pipeline 3-way disjoint hardware GreenCtx active: "
+                        "disp=%d SMs, comb=%d SMs, moe=%d SMs (lost=%d, backend=%s).",
+                        disp_ctx_sms,
+                        comb_ctx_sms,
+                        chunk_green_ctx.compute_sms,
+                        chunk_green_ctx.lost_sms,
+                        chunk_green_ctx.backend,
+                    )
+                else:
+                    logger.warning_once(
+                        "Post-clamp chunk pipeline comm SMs (D=%d, C=%d) exceed "
+                        "disjoint GreenCtx partitions (%d, %d SMs); falling back "
+                        "to high-priority primary comm streams.",
+                        chunk_pipeline_comm_sms[0],
+                        chunk_pipeline_comm_sms[1],
+                        disp_ctx_sms,
+                        comb_ctx_sms,
+                    )
+                    chunk_green_ctx = None
+                    chunk_disjoint_active = False
+                    if callable(get_stream):
+                        pipeline_comm_stream = get_stream(priority=-1)
+                        pipeline_combine_stream = get_stream(priority=-1, channel=1)
+            elif chunk_green_ctx is not None:
                 pipeline_comm_stream = chunk_green_ctx.comm_stream
                 pipeline_moe_stream = chunk_green_ctx.compute_stream
                 pipeline_moe_green_sms = chunk_green_ctx.compute_sms
+                pipeline_comm_green_sms = chunk_green_ctx.comm_sms
                 if callable(get_stream) and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE <= 0:
                     pipeline_last_combine_stream = get_stream(priority=-1)
                 logger.info_once(
@@ -1164,7 +1234,7 @@ def maybe_make_prepare_finalize(
             logger.info_once(
                 "Enabled FlashInfer RDMA cross-chunk %s pipeline "
                 "(capacity=%d, num_experts=%d, slots=%d, D=%d/C=%d SMs, "
-                "high-priority %s, no static GreenCtx).",
+                "high-priority %s, %s).",
                 "full-duplex 3-slot" if full_duplex else "double-buffer",
                 capacity,
                 moe.num_experts,
@@ -1172,6 +1242,18 @@ def maybe_make_prepare_finalize(
                 chunk_pipeline_comm_sms[0],
                 chunk_pipeline_comm_sms[1],
                 "disp_stream+comb_stream" if full_duplex else "comm_stream",
+                (
+                    f"3-way disjoint GreenCtx disp={chunk_green_ctx.disjoint_comm_sms[0]}/"
+                    f"comb={chunk_green_ctx.disjoint_comm_sms[1]}/"
+                    f"moe={chunk_green_ctx.compute_sms} SMs"
+                    if chunk_green_ctx is not None and chunk_disjoint_active
+                    else (
+                        f"hardware GreenCtx comm={chunk_green_ctx.comm_sms}/"
+                        f"moe={chunk_green_ctx.compute_sms} SMs"
+                        if chunk_green_ctx is not None
+                        else "no static GreenCtx"
+                    )
+                ),
             )
         elif use_ubatching:
             buffers = (

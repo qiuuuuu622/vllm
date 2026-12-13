@@ -1934,7 +1934,7 @@ class FusedMoEKernelModularImpl:
             and self.fused_experts.finalize_weight_and_reduce_impl().is_noop()
         )
 
-    def _num_token_chunks(self, local_num_tokens: int, chunk_cap: int) -> int:
+    def _max_token_count_across_dp(self, local_num_tokens: int) -> int:
         max_tokens = local_num_tokens
         if is_forward_context_available():
             ctx = get_forward_context()
@@ -1946,6 +1946,10 @@ class FusedMoEKernelModularImpl:
                 ubatch_max = max((s.num_tokens for s in ctx.ubatch_slices), default=0)
                 if ubatch_max > max_tokens:
                     max_tokens = ubatch_max
+        return max_tokens
+
+    def _num_token_chunks(self, local_num_tokens: int, chunk_cap: int) -> int:
+        max_tokens = self._max_token_count_across_dp(local_num_tokens)
         if max_tokens <= chunk_cap:
             return 1
         return cdiv(max_tokens, chunk_cap)
@@ -2257,16 +2261,48 @@ class FusedMoEKernelModularImpl:
                 a1_scale=a1_scale,
                 in_dtype=in_dtype,
             )
-        use_single_chunk_pipeline = (
-            num_chunks == 1
-            and chunk_cap is not None
+        pipeline_num_chunks = num_chunks
+        pipeline_chunk_cap = chunk_cap
+        if (
+            chunk_cap is not None
             and chunk_cap > 0
+            and not accumulate_output
+            and envs.VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+            and self.prepare_finalize.supports_chunk_pipeline()
+            and not dbo_enabled()
+            and not apply_router_weight_on_input
+            and (
+                a1_scale is None
+                or self.prepare_finalize.supports_prequantized_input()
+            )
+            and a1_scale2 is None
+            and eplb_state is None
+            and getattr(self.fused_experts, "_lora_context", None) is None
+            and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+                plan_adaptive_rdma_chunks,
+            )
+
+            pipeline_num_chunks, pipeline_chunk_cap = plan_adaptive_rdma_chunks(
+                self._max_token_count_across_dp(a1.size(0)),
+                chunk_cap,
+                adaptive=True,
+                target_chunks=envs.VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS,
+                min_split_tokens=envs.VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS,
+                min_chunk_tokens=envs.VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS,
+            )
+
+        use_single_chunk_pipeline = (
+            pipeline_num_chunks == 1
+            and pipeline_chunk_cap is not None
+            and pipeline_chunk_cap > 0
             and not accumulate_output
             and envs.VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK
         )
-        if num_chunks > 1 or use_single_chunk_pipeline:
-            assert chunk_cap is not None
-            if num_chunks > 1:
+        if pipeline_num_chunks > 1 or use_single_chunk_pipeline:
+            assert chunk_cap is not None and pipeline_chunk_cap is not None
+            if pipeline_num_chunks > 1:
                 assert not accumulate_output, (
                     "Token-chunked modular MoE does not support "
                     "accumulate_output=True."
@@ -2297,8 +2333,8 @@ class FusedMoEKernelModularImpl:
                     local_num_experts=local_num_experts,
                     expert_map=expert_map,
                     fused_experts=self.fused_experts,
-                    chunk_cap=chunk_cap,
-                    num_chunks=num_chunks,
+                    chunk_cap=pipeline_chunk_cap,
+                    num_chunks=pipeline_num_chunks,
                     shared_experts=shared_experts,
                     shared_experts_input=shared_experts_input,
                     a1_scale=a1_scale,
