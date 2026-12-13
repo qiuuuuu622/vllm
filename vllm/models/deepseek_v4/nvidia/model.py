@@ -325,30 +325,21 @@ class DeepseekV4MLP(nn.Module):
         ):
             x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
         else:
-            gate_up, _ = self.gate_up_proj(x)
-            valid_fused_width = (
-                gate_up.ndim == 2
-                and gate_up.shape[1] % 64 == 0
-                and self._down_proj_padded_k >= gate_up.shape[1] // 2
-                and self._down_proj_padded_k % 128 == 0
-                if padded_k_mxfp8
-                else (gate_up.ndim == 2 and gate_up.shape[1] % 256 == 0)
-            )
+            fused_padded_w = self._down_proj_padded_k if padded_k_mxfp8 else 0
+            striped_act: QuantizedActivation | None = None
             if (
-                use_fused_silu_mxfp8
-                and gate_up.is_cuda
-                and gate_up.dtype == torch.bfloat16
-                and gate_up.is_contiguous()
-                and valid_fused_width
+                envs.VLLM_D26_PREFILL_QUANT_OPT
+                and use_fused_silu_mxfp8
+                and num_rows >= 9216
             ):
-                from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-                    silu_and_mul_mxfp8_swizzled,
+                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    try_d26_l2_striped_gate_up_silu_mxfp8,
                 )
 
-                fused_padded_w = self._down_proj_padded_k if padded_k_mxfp8 else 0
                 if isinstance(self.act_fn, SiluAndMulWithClamp):
-                    x = silu_and_mul_mxfp8_swizzled(
-                        gate_up,
+                    striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
+                        self.gate_up_proj,
+                        x,
                         clamped=True,
                         limit=self.act_fn.swiglu_limit,
                         alpha=self.act_fn.alpha,
@@ -356,23 +347,62 @@ class DeepseekV4MLP(nn.Module):
                         padded_width=fused_padded_w,
                     )
                 else:
-                    x = silu_and_mul_mxfp8_swizzled(
-                        gate_up,
+                    striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
+                        self.gate_up_proj,
+                        x,
                         clamped=False,
                         padded_width=fused_padded_w,
                     )
-            elif self._down_proj_padded_k > 0 and isinstance(
-                self.act_fn, SiluAndMulWithClamp
-            ):
-                x = silu_and_mul_with_clamp(
-                    gate_up,
-                    self.act_fn.swiglu_limit,
-                    self.act_fn.alpha,
-                    self.act_fn.beta,
-                    padded_width=self._down_proj_padded_k,
-                )
+            if striped_act is not None:
+                x = striped_act
             else:
-                x = self.act_fn(gate_up)
+                gate_up, _ = self.gate_up_proj(x)
+                valid_fused_width = (
+                    gate_up.ndim == 2
+                    and gate_up.shape[1] % 64 == 0
+                    and self._down_proj_padded_k >= gate_up.shape[1] // 2
+                    and self._down_proj_padded_k % 128 == 0
+                    if padded_k_mxfp8
+                    else (gate_up.ndim == 2 and gate_up.shape[1] % 256 == 0)
+                )
+                if (
+                    use_fused_silu_mxfp8
+                    and gate_up.is_cuda
+                    and gate_up.dtype == torch.bfloat16
+                    and gate_up.is_contiguous()
+                    and valid_fused_width
+                ):
+                    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+                        silu_and_mul_mxfp8_swizzled,
+                    )
+
+                    if isinstance(self.act_fn, SiluAndMulWithClamp):
+                        x = silu_and_mul_mxfp8_swizzled(
+                            gate_up,
+                            clamped=True,
+                            limit=self.act_fn.swiglu_limit,
+                            alpha=self.act_fn.alpha,
+                            beta=self.act_fn.beta,
+                            padded_width=fused_padded_w,
+                        )
+                    else:
+                        x = silu_and_mul_mxfp8_swizzled(
+                            gate_up,
+                            clamped=False,
+                            padded_width=fused_padded_w,
+                        )
+                elif self._down_proj_padded_k > 0 and isinstance(
+                    self.act_fn, SiluAndMulWithClamp
+                ):
+                    x = silu_and_mul_with_clamp(
+                        gate_up,
+                        self.act_fn.swiglu_limit,
+                        self.act_fn.alpha,
+                        self.act_fn.beta,
+                        padded_width=self._down_proj_padded_k,
+                    )
+                else:
+                    x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 

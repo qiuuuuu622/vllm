@@ -14,6 +14,7 @@ through `log2` instead.
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
@@ -115,6 +116,121 @@ def quantize_mxfp8_rows(
         num_warps=4,
     )
     return codes, scales
+
+
+@triton.jit
+def _d26_mxfp8_quantize_b12x_128(vals_f32, N_ROWS: tl.constexpr):
+    """Bit-exact `b12x` MXFP8 quantization for `[N_ROWS, 128]` FP32 values.
+
+    Matches `b12x._lib.intrinsics.pow2_ceil_ue8m0(amax * (1/448))` +
+    `ue8m0_to_output_scale` with `amax == 0 -> sf = 127` bit-for-bit.
+    Returns `(codes [N_ROWS, 128] uint8, sf [N_ROWS, 4] uint32)`.
+    """
+    vals_g = tl.reshape(vals_f32, [N_ROWS, 4, 32])
+    amax = tl.max(tl.abs(vals_g), axis=-1)
+    scaled = amax * (1.0 / 448.0)
+    bits = scaled.to(tl.uint32, bitcast=True)
+    mant = bits & 0x7FFFFF
+    bits = tl.where(mant != 0, (bits + 0x800000) & 0x7F800000, bits)
+    sf = (bits >> 23) & 0xFF
+    sf = tl.where(amax == 0.0, 127, sf)
+    inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
+    inv_scale = inv_bits.to(tl.float32, bitcast=True)
+    codes_g = (
+        (vals_g * inv_scale[:, :, None])
+        .to(tl.float8e4nv)
+        .to(tl.uint8, bitcast=True)
+    )
+    return tl.reshape(codes_g, [N_ROWS, 128]), sf
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
+def _d26_quantize_mxfp8_rows_swizzled_kernel(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    num_tokens,
+    m_pad,
+    stride_x,
+    K: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """D26-B: Contiguous `BLOCK_M=8` BF16 -> MXFP8 `F8_128x4` row quantizer for
+    standalone Prefill cuBLASLt linears.
+
+    Eliminates unused `scale_rows` allocation/writes and separate M16 `zero_()`
+    launches with `evict_first` on streaming BF16 input (0-ULP bit-exact to
+    `b12x` `quantize_mxfp8_rows_cute`).
+    """
+    pid_m = tl.program_id(0)
+    pid_kt = tl.program_id(1)
+
+    subs_per_tile: tl.constexpr = 128 // BLOCK_M
+    subs_per_r4: tl.constexpr = 32 // BLOCK_M
+    m_tile = pid_m // subs_per_tile
+    sub = pid_m % subs_per_tile
+    r4 = sub // subs_per_r4
+    r32 = (sub % subs_per_r4) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = m_tile * 128 + r4 * 32 + r32
+    valid_row = rows < num_tokens
+    pad_row = rows < m_pad
+
+    cols = pid_kt * 128 + tl.arange(0, 128)
+    rows_i64 = rows.to(tl.int64)
+    vals = tl.load(
+        x_ptr + rows_i64[:, None] * stride_x + cols[None, :],
+        mask=valid_row[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    codes, sf = _d26_mxfp8_quantize_b12x_128(vals, BLOCK_M)
+    tl.store(
+        codes_ptr + rows_i64[:, None] * K + cols[None, :],
+        codes,
+        mask=pad_row[:, None],
+        eviction_policy="evict_first",
+    )
+    scale_u8 = tl.where(pad_row[:, None], sf.to(tl.uint8), 127)
+    k4 = tl.arange(0, 4)
+    scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
+    scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
+    tl.store(scales_ptr + scale_offs, scale_u8)
+
+
+def d26_quantize_mxfp8_rows_swizzled(
+    x: torch.Tensor,
+    *,
+    m_pad: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[m, k]` BF16 -> `([m_pad, k] float8_e4m3fn, [m_tiles*k_tiles*512] uint8)`
+    in one contiguous `BLOCK_M=8` pass with zero `scale_rows` and native M16 zero-pad."""
+    assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16 and x.stride(1) == 1
+    m, k = int(x.shape[0]), int(x.shape[1])
+    assert k > 0 and (k % 128) == 0
+    m_out = m if m_pad is None else int(m_pad)
+    assert m_out >= m
+    m_tiles = (m_out + 127) // 128 if m_out > 0 else 0
+    k_tiles = k // 128
+    codes_full = torch.empty((m_out, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
+    scales_u8 = torch.empty((m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device)
+    if m_out > 0:
+        block_m = 8
+        _d26_quantize_mxfp8_rows_swizzled_kernel[
+            (m_tiles * (128 // block_m), k_tiles)
+        ](
+            x,
+            codes_full.view(torch.uint8),
+            scales_u8,
+            m,
+            m_out,
+            x.stride(0),
+            K=k,
+            K_TILES=k_tiles,
+            BLOCK_M=block_m,
+            num_warps=4,
+        )
+    return codes_full, scales_u8
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
@@ -251,8 +367,9 @@ def silu_and_mul_mxfp8_swizzled(
     k_tiles = padded_n // 128
     m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
     m_pad = num_tokens
+    min_pad_tokens = 1024 if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
     if (
-        num_tokens >= 4096
+        num_tokens >= min_pad_tokens
         and (num_tokens % 16) != 0
         and not torch.cuda.is_current_stream_capturing()
     ):

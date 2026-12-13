@@ -958,6 +958,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             qr_total_m_pad = total_rows
             if use_fused_q_quant_split:
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    _d26_opt16_m16_min_tokens,
                     _opt16_m16_zeropad_enabled,
                 )
                 from vllm.models.deepseek_v41.common.ops.query_quant import (
@@ -965,7 +966,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 )
 
                 if (
-                    total_rows >= 4096
+                    total_rows >= _d26_opt16_m16_min_tokens()
                     and (total_rows % 16) != 0
                     and hidden_states.is_cuda
                     and not torch.cuda.is_current_stream_capturing()
@@ -1002,6 +1003,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             if use_split_wq_b:
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                     _attach_opt16_padded_out,
+                    _d26_opt16_m16_min_tokens,
                     _opt16_m16_zeropad_enabled,
                     apply_cublas_mxfp8_packed_linear_out,
                 )
@@ -1010,7 +1012,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 # so unaligned head/tail chunks (e.g. 2703) run in 1 cuBLASLt launch.
                 q_n = int(self.wq_b.output_size_per_partition)
                 if (
-                    total_rows >= 4096
+                    total_rows >= _d26_opt16_m16_min_tokens()
                     and ((ready_rows % 16) != 0 or (tail_rows % 16) != 0)
                     and _opt16_m16_zeropad_enabled()
                 ):
@@ -1483,13 +1485,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
             use_b12x = self._query_quant_is_b12x
+            min_pad = 1024 if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
             qr_quant, kv = fused_q_kv_rmsnorm_quant(
                 qr,
                 kv,
                 self.q_norm.weight.data,
                 self.kv_norm.weight.data,
                 self.eps,
-                pad_m16=use_b12x and int(qr.shape[0]) >= 4096,
+                pad_m16=use_b12x and int(qr.shape[0]) >= min_pad,
                 b12x_zero_scale_127=use_b12x,
             )
             return qr_quant, None, kv

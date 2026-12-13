@@ -697,17 +697,20 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         # while keeping logical `[m, k]` view for routed experts & shared_gu.
         m_rows, k_cols = int(hidden_states.shape[0]), int(hidden_states.shape[1])
         if (
-            m_rows >= 4096
-            and (m_rows % 16) != 0
+            (m_rows % 16) != 0
             and hidden_states.is_cuda
             and not torch.cuda.is_current_stream_capturing()
         ):
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                 _attach_opt16_padded_2d,
+                _d26_opt16_m16_min_tokens,
                 _opt16_m16_zeropad_enabled,
             )
 
-            if _opt16_m16_zeropad_enabled():
+            if (
+                m_rows >= _d26_opt16_m16_min_tokens()
+                and _opt16_m16_zeropad_enabled()
+            ):
                 m_pad = (m_rows + 15) & ~15
                 codes_buf = torch.empty(
                     (m_pad, k_cols),

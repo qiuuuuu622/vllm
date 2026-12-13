@@ -358,6 +358,7 @@ if TYPE_CHECKING:
     VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
     VLLM_D24_SJF_ADAPTIVE_AGED: bool = False
     VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG: str = ""
+    VLLM_D26_PREFILL_QUANT_OPT: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2834,6 +2835,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional row-tile override for D26-A SM120 Prefill mHC kernels (-1 = auto).
     "VLLM_D26_PREFILL_MHC_M_TILES": lambda: int(
         os.environ.get("VLLM_D26_PREFILL_MHC_M_TILES", "-1")
+    ),
+    # D26-B: SM120 Prefill post-GEMM quantization & activation fusion
+    # optimizations (L2-hot 2-stripe shared_experts, unified M16 zero-pad,
+    # single-launch q_kv_norm_quant, contiguous BLOCK_M=8 standalone cuBLASLt
+    # quantizer, and single-pass IEEE-754 inv-RoPE grouped quantizer).
+    # Default OFF.
+    "VLLM_D26_PREFILL_QUANT_OPT": lambda: (
+        os.environ.get("VLLM_D26_PREFILL_QUANT_OPT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live
