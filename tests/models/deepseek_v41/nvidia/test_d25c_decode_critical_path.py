@@ -1266,3 +1266,99 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
     assert captured_handles[0]["combine_num_sms"] == 20
     assert pf_shared._pipeline_comm_disjoint is False  # type: ignore[union-attr]
     assert pf_shared._pipeline_comm_green_sms == 32  # type: ignore[union-attr]
+
+
+def test_wqb4_guards_b12x_splitk_zero_elim_without_per_stream_sem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+    class _DummyAttn:
+        indexer = object()
+        use_pcp = False
+        aux_stream_list = [object(), object()]
+        ln_events = [object(), object(), object(), object(), object()]
+
+    fake_ctx = SimpleNamespace(attn_metadata={"k": object()})
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v41.attention.get_forward_context",
+        lambda: fake_ctx,
+    )
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v41.attention.dbo_should_serialize_comm",
+        lambda: False,
+    )
+    monkeypatch.setenv("VLLM_D16_OVERLAP_INDEXER_WQB", "4")
+    x = torch.empty((16, 64))
+
+    # 1. Default B12X_D21_SPLITK_ZERO_ELIM=off -> allowed regardless of b12x flag.
+    monkeypatch.setenv("B12X_D21_SPLITK_ZERO_ELIM", "off")
+    monkeypatch.setattr(
+        b12x_mod, "_get_b12x_dense_gemm_mod", lambda: SimpleNamespace()
+    )
+    assert DeepseekV4Attention._can_use_d16_overlap_v4(_DummyAttn(), x) is True
+
+    # 2. Active zero-elim with legacy b12x (no per-stream sem) -> safely rejected.
+    monkeypatch.setenv("B12X_D21_SPLITK_ZERO_ELIM", "k0_early_reset")
+    monkeypatch.setattr(
+        b12x_mod, "_get_b12x_dense_gemm_mod", lambda: SimpleNamespace()
+    )
+    assert DeepseekV4Attention._can_use_d16_overlap_v4(_DummyAttn(), x) is False
+
+    # 3. Active zero-elim with patched b12x (_D21_SPLITK_PER_STREAM_SEM=True) -> allowed.
+    monkeypatch.setattr(
+        b12x_mod,
+        "_get_b12x_dense_gemm_mod",
+        lambda: SimpleNamespace(_D21_SPLITK_PER_STREAM_SEM=True),
+    )
+    assert DeepseekV4Attention._can_use_d16_overlap_v4(_DummyAttn(), x) is True
+
+
+def test_d18_gate_gemm_workspace_per_stream_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.kernels.linear.cute_dsl import d18_sm120_gate_gemm as gate
+
+    cur_stream = [1001]
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda dev=None: SimpleNamespace(cuda_stream=cur_stream[0]),
+    )
+    k1 = gate._gate_stream_key(0)
+    cur_stream[0] = 2002
+    k2 = gate._gate_stream_key(0)
+    assert k1 == (0, 1001)
+    assert k2 == (0, 2002)
+    assert k1 != k2
+
+    # Verify _CublasLtGateEngine._workspace_for_stream isolates distinct streams
+    # and never allocates while capturing.
+    eng = object.__new__(gate._CublasLtGateEngine)
+    eng.device = torch.device("cpu")
+    eng.workspace_bytes = 64
+    eng._workspace = torch.empty(64, dtype=torch.uint8)
+    eng._workspaces = {}
+
+    class _NoOpDevice:
+        def __init__(self, dev: Any) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    monkeypatch.setattr(torch.cuda, "device", _NoOpDevice)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    ws1 = eng._workspace_for_stream(1001)
+    assert ws1 is eng._workspace
+    ws2 = eng._workspace_for_stream(2002)
+    assert ws2 is not None and ws2 is not ws1
+    assert eng._workspace_for_stream(2002) is ws2
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert eng._workspace_for_stream(3003) is None
+    assert eng._workspace_for_stream(2002) is ws2

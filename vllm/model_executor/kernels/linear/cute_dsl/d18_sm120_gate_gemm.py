@@ -283,6 +283,7 @@ class _CublasLtGateEngine:
             self._workspace = torch.empty(
                 self.workspace_bytes, dtype=torch.uint8, device=self.device
             )
+            self._workspaces: dict[int, torch.Tensor] = {}
         self._plans: dict[tuple[int, int, int, bool], _CachedGateLtPlan | None] = {}
         self._descs: dict[
             tuple[int, int, int, bool],
@@ -451,6 +452,22 @@ class _CublasLtGateEngine:
             stages=stages,
         )
 
+    def _workspace_for_stream(self, stream_ptr: int) -> torch.Tensor | None:
+        ws = self._workspaces.get(stream_ptr)
+        if ws is not None:
+            return ws
+        if not self._workspaces:
+            self._workspaces[stream_ptr] = self._workspace
+            return self._workspace
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        with torch.cuda.device(self.device):
+            ws = torch.empty(
+                self.workspace_bytes, dtype=torch.uint8, device=self.device
+            )
+        self._workspaces[stream_ptr] = ws
+        return ws
+
     def _exec(
         self,
         op_desc: ctypes.c_void_p,
@@ -464,6 +481,9 @@ class _CublasLtGateEngine:
         out_ptr: int,
         stream_ptr: int,
     ) -> int:
+        ws = self._workspace_for_stream(stream_ptr) if ws_size > 0 else self._workspace
+        if ws is None:
+            return -1
         return int(
             self._lib.cublasLtMatmul(
                 self._handle,
@@ -479,7 +499,7 @@ class _CublasLtGateEngine:
                 ctypes.c_void_p(out_ptr),
                 c_desc,
                 ctypes.byref(algo),
-                ctypes.c_void_p(self._workspace.data_ptr()),
+                ctypes.c_void_p(ws.data_ptr()),
                 ctypes.c_size_t(ws_size),
                 ctypes.c_void_p(stream_ptr),
             )
@@ -2261,8 +2281,13 @@ _cute_gate_compiled_cache: dict[
     tuple[int, int, bool, Sm120GateTileConfig, bool], Any
 ] = {}
 _sm_count_cache: dict[int, int] = {}
-_gate_partials_cache: dict[int, torch.Tensor] = {}
-_gate_counters_cache: dict[int, torch.Tensor] = {}
+_gate_partials_cache: dict[tuple[int, int], torch.Tensor] = {}
+_gate_counters_cache: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _gate_stream_key(device_index: int) -> tuple[int, int]:
+    dev = torch.device("cuda", device_index)
+    return (device_index, int(torch.cuda.current_stream(dev).cuda_stream))
 
 
 def _sm_count(device_index: int) -> int:
@@ -2279,14 +2304,20 @@ def ensure_gate_workspace(
     needed_partials_floats: int = D18_DEFAULT_PARTIALS_FLOATS,
     needed_counters: int = D18_DEFAULT_MAX_COUNTERS,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return persistent per-device `(partials, counters)` tensors (CG-safe).
+    """Return persistent per-(device, stream) `(partials, counters)` tensors (CG-safe).
+
+    Per-stream isolation guarantees concurrent aux-stream gate GEMMs (e.g.
+    compressor + indexer weights under `VLLM_D18_SM120_GATE_AUX=1` /
+    `VLLM_D16_OVERLAP_INDEXER_WQB=4`) never race on shared split-K counters or
+    partial reduction buffers.
 
     Returns `None` if an allocation/resize is needed while a CUDA Graph is
     actively capturing.
     """
     dev = torch.device("cuda", device_index)
-    partials = _gate_partials_cache.get(device_index)
-    counters = _gate_counters_cache.get(device_index)
+    key = _gate_stream_key(device_index)
+    partials = _gate_partials_cache.get(key)
+    counters = _gate_counters_cache.get(key)
     need_p = partials is None or partials.numel() < needed_partials_floats
     need_c = counters is None or counters.numel() < needed_counters
     if need_p or need_c:
@@ -2296,17 +2327,17 @@ def ensure_gate_workspace(
             if need_p:
                 alloc_floats = max(D18_DEFAULT_PARTIALS_FLOATS, needed_partials_floats)
                 partials = torch.empty(alloc_floats, dtype=torch.float32, device=dev)
-                _gate_partials_cache[device_index] = partials
+                _gate_partials_cache[key] = partials
             if need_c:
                 alloc_cnt = max(D18_DEFAULT_MAX_COUNTERS, needed_counters)
                 counters = torch.zeros(alloc_cnt, dtype=torch.int32, device=dev)
-                _gate_counters_cache[device_index] = counters
+                _gate_counters_cache[key] = counters
     assert partials is not None and counters is not None
     return partials, counters
 
 
 def get_gate_counters_tensor(device_index: int) -> torch.Tensor | None:
-    return _gate_counters_cache.get(device_index)
+    return _gate_counters_cache.get(_gate_stream_key(device_index))
 
 
 def _to_cute_tensor(t: torch.Tensor, *, dynamic_m: bool):

@@ -2285,6 +2285,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         ov_mode = int(os.environ.get("VLLM_D16_OVERLAP_INDEXER_WQB", "0") or "0")
         if ov_mode != 4:
             return False
+        # Multi-stream b12x split-K zero-elim (`B12X_D21_SPLITK_ZERO_ELIM != off`)
+        # requires per-stream semaphore isolation in b12x to avoid deadlocking
+        # when main (`wq_b` / `fused_wqa_wkv`) and aux (`indexer.wq_b` / `compressor`)
+        # overlap concurrently.
+        ze_raw = os.environ.get("B12X_D21_SPLITK_ZERO_ELIM", "off").strip().lower()
+        if ze_raw not in ("", "0", "off", "false", "none"):
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                _get_b12x_dense_gemm_mod,
+            )
+
+            dg = _get_b12x_dense_gemm_mod()
+            if not getattr(dg, "_D21_SPLITK_PER_STREAM_SEM", False):
+                return False
         max_tokens = int(
             os.environ.get("VLLM_D16_OVERLAP_MAX_TOKENS", "1024") or "1024"
         )
