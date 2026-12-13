@@ -343,7 +343,9 @@ if TYPE_CHECKING:
     VLLM_D20_MHC_COEFF_SM120: str = "0"
     VLLM_D20_MHC_COEFF_MAX_M_TILES: int = -1
     VLLM_D21_HUMMING_MASKED_TUNE: bool = False
+    VLLM_D22_HUMMING_PREFILL_C2: bool = False
     VLLM_D21_MHC_POST_OPT: bool = False
+    VLLM_D22_TP8_FAST_ROUTING: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2758,11 +2760,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_D21_HUMMING_MASKED_TUNE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # D22: SM120 large-E (E>=32) GROUPED_MASKED Prefill 48x256x128 2-CTA/SM
+    # (ws=False, stg=2, use_tma_c=False): eliminates 3rd-tile quantization cliff
+    # at ~162-169 tok/expert and W2 per-expert dynamic TMA-C tensormap stalls
+    # with 0/0 local spills and zero EP24 Decode (E<=18) impact.
+    "VLLM_D22_HUMMING_PREFILL_C2": lambda: (
+        os.environ.get("VLLM_D22_HUMMING_PREFILL_C2", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D21-2: SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,
     # and Prefill chunk threshold=1536 / chunk_rows=1024.
     "VLLM_D21_MHC_POST_OPT": lambda: (
         os.environ.get("VLLM_D21_MHC_POST_OPT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D22: PDL-chained FastTopk (1-CTA/row, 4-warp CuTe DSL) + FastAlign (1-CTA
+    # SMEM-atomic block alignment) for Pure-TP8 SM120 decode up to 256 rows.
+    "VLLM_D22_TP8_FAST_ROUTING": lambda: (
+        os.environ.get("VLLM_D22_TP8_FAST_ROUTING", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Use the pre-created compute Green Context aux stream for Engram host

@@ -30,6 +30,8 @@ from ..specialized_decode.moe.routed_expert_gemm import (
     _front_config,
     padding_mask,
 )
+import vllm.envs as envs
+from .fast_routing import ALIGN_THREADS, FAST_ROUTING_MAX_ROWS, fast_topk_align
 from .topk_align import MAX_ROWS, topk_align
 
 
@@ -103,7 +105,9 @@ class RoutingFront:
             self._given.routing = None
             return given
         rows = router_logits.shape[0]
-        if not 1 <= rows <= MAX_ROWS or router_logits.dtype != torch.float32:
+        fast_opt = envs.VLLM_D22_TP8_FAST_ROUTING
+        max_rows = FAST_ROUTING_MAX_ROWS if fast_opt else MAX_ROWS
+        if not 1 <= rows <= max_rows or router_logits.dtype != torch.float32:
             return None
         kernel = getattr(runner.routed_experts.quant_method, "moe_kernel", None)
         experts = getattr(kernel, "fused_experts", None)
@@ -114,7 +118,14 @@ class RoutingFront:
         block = block_size(rows, config.top_k)
         if block is None or (config.bias_vl is not None and input_ids is None):
             return None
-        weights, ids, sorted_ids, expert_ids, total = topk_align(
+        use_fast = (
+            fast_opt
+            and rows >= 32
+            and router_logits.shape[1] % 128 == 0
+            and rows * config.top_k <= 2 * ALIGN_THREADS
+        )
+        fn = fast_topk_align if use_fast else topk_align
+        weights, ids, sorted_ids, expert_ids, total = fn(
             router_logits.contiguous(),
             config,
             block,

@@ -568,6 +568,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
 
     num_experts = int(layer_config.num_experts)
     d21_masked_on = bool(getattr(envs, "VLLM_D21_HUMMING_MASKED_TUNE", False))
+    d22_prefill_c2_on = bool(getattr(envs, "VLLM_D22_HUMMING_PREFILL_C2", False))
     enable_decode = mode in ("all", "decode_only") and (
         gemm_type == HummingGemmType.GROUPED_MASKED
     )
@@ -606,20 +607,41 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     # Pre-validate static target overrides once per layer_config.
     prefill_template: dict[str, Any] | None = None
     if enable_prefill:
-        cand_pf = {
-            "mma_type": "mxmma",
-            "block_shape": (80, 256, 128),
-            "warp_shape": (80, 32, 128),
-            "num_stages": 3,
-            "num_ctas_per_sm": 1,
-            "use_stream_k": False,
-            "use_warp_spec": False,
-            "use_tma": True,
-            "smem_reuse_mode": "last_stage",
-            "evict_weights_first": False,
-        }
-        if _d17_validate_sm120_mxfp8_mxfp4_cfg(layer_config, gemm_type, cand_pf):
-            prefill_template = cand_pf
+        if (
+            d22_prefill_c2_on
+            and gemm_type == HummingGemmType.GROUPED_MASKED
+            and num_experts >= 32
+        ):
+            cand_pf_c2 = {
+                "mma_type": "mxmma",
+                "block_shape": (48, 256, 128),
+                "warp_shape": (48, 64, 128),
+                "num_stages": 2,
+                "num_ctas_per_sm": 2,
+                "use_stream_k": False,
+                "use_warp_spec": False,
+                "use_tma": True,
+                "use_tma_c": False,
+                "smem_reuse_mode": "last_stage",
+                "evict_weights_first": False,
+            }
+            if _d17_validate_sm120_mxfp8_mxfp4_cfg(layer_config, gemm_type, cand_pf_c2):
+                prefill_template = cand_pf_c2
+        if prefill_template is None:
+            cand_pf = {
+                "mma_type": "mxmma",
+                "block_shape": (80, 256, 128),
+                "warp_shape": (80, 32, 128),
+                "num_stages": 3,
+                "num_ctas_per_sm": 1,
+                "use_stream_k": False,
+                "use_warp_spec": False,
+                "use_tma": True,
+                "smem_reuse_mode": "last_stage",
+                "evict_weights_first": False,
+            }
+            if _d17_validate_sm120_mxfp8_mxfp4_cfg(layer_config, gemm_type, cand_pf):
+                prefill_template = cand_pf
 
     low_m_template: dict[str, Any] | None = None
     if enable_decode and num_experts <= 8:
@@ -1281,6 +1303,8 @@ def _slice_expert_tensor(
 
 def _disable_pdl_in_tuning_config(
     tuning_config: list[list[Any]],
+    *,
+    only_tma_c: bool = False,
 ) -> list[list[Any]]:
     """Return a copy of a Humming tuning interval table with `use_pdl=False`.
 
@@ -1288,12 +1312,21 @@ def _disable_pdl_in_tuning_config(
     kernels update `tensor_map_buffer[blockIdx.x]` inside `epilogue.seek()`
     before `griddepcontrol.wait()`, while `launcher.cpp` allocates
     `tensor_map_buffer` as a transient per-launch tensor. Back-to-back PDL
-    launches (e.g. Wave 0 `w2` -> Wave 1 `w13` in the 2-wave RDMA pipeline)
-    reuse the same CUDA Graph pool address and overwrite the live 128-byte
-    `CUtensorMap` mid-TMA store (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+    launches (e.g. Wave 0 `w2` -> Wave 1 `w13` in the 2-wave RDMA pipeline,
+    or consecutive unfused `w13`/`w2` TMA-C launches) reuse the same CUDA
+    pool address and overwrite the live 128-byte `CUtensorMap` mid-TMA store
+    (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+
+    When `only_tma_c=True`, only intervals whose effective `use_tma_c` is True
+    have `use_pdl` forced to False, preserving PDL on non-TMA-C paths such as
+    D22 `VLLM_D22_HUMMING_PREFILL_C2` (`use_tma_c=False`) and `use_tma=False`
+    low-M intervals.
     """
     return [
-        [lo, hi, {**cfg, "use_pdl": False}] if isinstance(cfg, dict) else [lo, hi, cfg]
+        [lo, hi, {**cfg, "use_pdl": False}]
+        if isinstance(cfg, dict)
+        and (not only_tma_c or bool(cfg.get("use_tma_c", cfg.get("use_tma", True))))
+        else [lo, hi, cfg]
         for lo, hi, cfg in tuning_config
     ]
 
@@ -1706,6 +1739,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         num_experts: int | None = None,
         *,
         disable_pdl: bool = False,
+        disable_pdl_tma_c: bool = False,
         num_sms: int | None = None,
         fused: bool | None = None,
     ) -> str:
@@ -1724,12 +1758,20 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             default_str = self.w2_tuning_config_str
         if (
             not disable_pdl
+            and not disable_pdl_tma_c
             and num_sms is None
             and (num_experts is None or num_experts == self.num_experts)
         ):
             return default_str
         effective_experts = self.num_experts if num_experts is None else num_experts
-        key = (sublayer_name, effective_experts, disable_pdl, num_sms, use_fused)
+        key = (
+            sublayer_name,
+            effective_experts,
+            disable_pdl,
+            disable_pdl_tma_c,
+            num_sms,
+            use_fused,
+        )
         cached = self._sliced_tuning_config_strs.get(key)
         if cached is not None:
             return cached
@@ -1742,10 +1784,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 )
             else:
                 base_cfg = self.w2_tuning_config
-            if isinstance(base_cfg, list) and (disable_pdl or num_sms is not None):
+            if isinstance(base_cfg, list) and (
+                disable_pdl or disable_pdl_tma_c or num_sms is not None
+            ):
                 updated = base_cfg
                 if disable_pdl:
                     updated = _disable_pdl_in_tuning_config(updated)
+                elif disable_pdl_tma_c:
+                    updated = _disable_pdl_in_tuning_config(updated, only_tma_c=True)
                 if num_sms is not None:
                     updated = _with_num_sms_in_tuning_config(updated, num_sms)
                 tuning_str = json.dumps(updated)
@@ -1781,6 +1827,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             tuning_cfg = _adapt_tuning_config_for_fused_silu_mxfp8(tuning_cfg)
         if disable_pdl:
             tuning_cfg = _disable_pdl_in_tuning_config(tuning_cfg)
+        elif disable_pdl_tma_c:
+            tuning_cfg = _disable_pdl_in_tuning_config(tuning_cfg, only_tma_c=True)
         if num_sms is not None:
             tuning_cfg = _with_num_sms_in_tuning_config(tuning_cfg, num_sms)
         tuning_str = json.dumps(tuning_cfg)
@@ -3532,6 +3580,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                     "w13",
                     slice_experts,
                     disable_pdl=expert_slice is not None,
+                    disable_pdl_tma_c=True,
                     num_sms=num_sms,
                     fused=False,
                 ),
@@ -3563,6 +3612,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 "w2",
                 slice_experts,
                 disable_pdl=expert_slice is not None,
+                disable_pdl_tma_c=True,
                 num_sms=w2_num_sms if w2_num_sms is not None else num_sms,
             ),
             expert_slice=expert_slice,
@@ -3688,6 +3738,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                     "w13",
                     None,
                     disable_pdl=False,
+                    disable_pdl_tma_c=True,
                     num_sms=num_sms,
                     fused=False,
                 ),
@@ -3731,6 +3782,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 "w2",
                 None,
                 disable_pdl=False,
+                disable_pdl_tma_c=True,
                 num_sms=num_sms,
             ),
         )
