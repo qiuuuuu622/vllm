@@ -374,6 +374,7 @@ class GateLinear(ReplicatedLinear):
         from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
             d18_gate_mode,
             ensure_gate_workspace,
+            ensure_zero_pdl_compiled,
             supports_d18_sm120_gate_gemm,
         )
 
@@ -385,7 +386,10 @@ class GateLinear(ReplicatedLinear):
             return
         self.use_d18_sm120_gate_gemm = True
         if mode in ("cute", "atomic") and self.weight.is_cuda:
-            ensure_gate_workspace(self.weight.device.index or 0)
+            dev = self.weight.device.index or 0
+            ensure_gate_workspace(dev)
+            if mode == "atomic":
+                ensure_zero_pdl_compiled(dev)
         logger.info_once(
             "D18 SM120 gate GEMM enabled (mode=%s, shape=%dx%d, out_fp32=%s).",
             mode,

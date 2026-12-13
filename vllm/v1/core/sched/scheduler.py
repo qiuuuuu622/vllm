@@ -463,8 +463,8 @@ class Scheduler(SchedulerInterface):
                     logger.info_once(
                         "Adaptive SPEC_LADDER enabled (VLLM_D23_ADAPTIVE_SPEC_LADDER=1): "
                         "max_reqs_by_k=%s config=%s",
-                        self.dynamic_spec_controller.max_reqs_by_k,
-                        self.dynamic_spec_controller.config,
+                        str(self.dynamic_spec_controller.max_reqs_by_k),
+                        str(self.dynamic_spec_controller.config),
                     )
                 else:
                     self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(

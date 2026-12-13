@@ -14,6 +14,7 @@ the activation (`apply_gated_silu`).
 
 from __future__ import annotations
 
+import os
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -51,6 +52,9 @@ class DecodeGemvPolicy:
     pins: Mapping[tuple[int, int, bool], tuple[Pin[GemvConfig], ...]] = field(
         default_factory=dict
     )
+    tp8_opt_pins: Mapping[tuple[int, int, bool], tuple[Pin[GemvConfig], ...]] = field(
+        default_factory=dict
+    )
 
     def split(
         self, n: int, k: int, rows: int, gated: bool, model: Callable[[], GemvConfig]
@@ -60,7 +64,21 @@ class DecodeGemvPolicy:
         if not 0 < rows <= self.max_rows:
             return False, None
         key = (n, k, gated)
-        return True, pinned("decode GEMV", key, rows, self.pins.get(key, ()), model)
+        pins = self.pins.get(key, ())
+        if self.tp8_opt_pins and _d23_tp8_gemv_opt_enabled():
+            opt = self.tp8_opt_pins.get(key)
+            if opt is not None:
+                pins = opt
+        return True, pinned("decode GEMV", key, rows, pins, model)
+
+
+def _d23_tp8_gemv_opt_enabled() -> bool:
+    return os.getenv("VLLM_D23_TP8_GEMV_OPT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 # RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us
@@ -87,6 +105,22 @@ SM12X_DECODE_GEMV = DecodeGemvPolicy(
             Pin(1, 6, GemvConfig(2, 8, 4)),
             Pin(7, 12, GemvConfig(2, 4, 8)),
         ),
+    },
+    # Opt-in SM120 Pure-TP8 pin table (`VLLM_D23_TP8_GEMV_OPT=1`, default OFF):
+    # - (1792, 5120, False) fused_wqa_wkv: extend 1-wave 5-split (4,2,16) across
+    #   both x_tiles=1..2 (rows 1..16), eliminating the M=13..16 cliff to 560-CTA
+    #   (2,8,2) and cutting L2-hot latency across M=1..16.
+    # - (4096, 1280, False) wq_b & indexer.wq_b: hold 2-split (4,4,5) across all
+    #   of x_tiles=3 (rows 17..24) instead of dropping to 5-split (4,4,2) at 17..23.
+    # - (576, 5120, True) shared_w13_gated: pin the paired gated key (previously
+    #   unpinned; stock pinned gated=False) to 10-split (4,2,8) across rows 1..24.
+    # - (5120, 288, False) shared_w2: pin 1-split 80-CTA (4,1,9) over 160-CTA
+    #   (2,1,9) across rows 1..24 to halve L2 activation reread traffic.
+    tp8_opt_pins={
+        (1792, 5120, False): (Pin(1, 16, GemvConfig(4, 2, 16)),),
+        (4096, 1280, False): (Pin(17, 24, GemvConfig(4, 4, 5)),),
+        (576, 5120, True): (Pin(1, 24, GemvConfig(4, 2, 8)),),
+        (5120, 288, False): (Pin(1, 24, GemvConfig(4, 1, 9)),),
     },
 )
 

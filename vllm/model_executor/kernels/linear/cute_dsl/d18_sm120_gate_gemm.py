@@ -874,9 +874,15 @@ GATE_16x64x32_W1x4_S5_SK10 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 10, 1, Fal
 GATE_16x64x32_W1x4_S5_SK20 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 20, 1, False, False, True)
 GATE_16x64x32_W1x4_S5_SK32 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 32, 1, False, True)
 GATE_16x64x32_W1x4_S5_SK40 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 40, 1, False, True)
-# D23 EP24 decode high-M atomic-FP32 winners (tile_n=128 halves A loads & 3-5x cuts L2 atomic contention):
-#   E=384, K=5120: M=192 -> 3.42us, M=256 -> 4.12us, M=288 -> 4.34us, M=320 -> 4.90us,
-#                  M=384 -> 5.51us, M=448 -> 6.67us, M=512 -> 7.45us (2.0-2.7x vs cutlass_80!)
+# D23 EP24 decode high-M atomic-FP32 winners (true 1-wave serialized cold-L2,
+# 120-180 CTAs on 188 SMs; tile_n=128 halves A loads while keeping full SM occupancy):
+#   E=384, K=5120: M=192 -> 7.68us (vs mm 8.15), M=256 -> 8.86us (vs 11.03),
+#                  M=288 -> 9.59us (vs 11.44), M=384 -> 10.76us (vs 11.85),
+#                  M=448 -> 11.74us (vs 12.90), M=512 -> 12.10us (vs 14.87),
+#                  M=704 -> 14.60us (vs 15.81), M=768 -> 15.60us (vs 16.54).
+GATE_64x128x64_W2x4_S3_SK10 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 10, 1, False, True, True)
+GATE_64x128x64_W2x4_S3_SK8 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 8, 1, False, True, True)
+GATE_64x128x64_W2x4_S3_SK5 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 5, 1, False, True, True)
 GATE_64x128x64_W2x4_S3_SK4 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 4, 1, False, True, True)
 GATE_64x128x64_W2x4_S3_SK2 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 2, 1, False, True, True)
 GATE_96x128x32_W2x4_S5_SK4 = Sm120GateTileConfig(96, 128, 32, 2, 4, 5, 4, 1, False, True, True)
@@ -984,19 +990,24 @@ def select_sm120_gate_config(
     #   M=97..128 -> 64x64x64_w2x2_s4_sk10_uk (120 CTAs, 6.89 us vs 8.98 us)
     #   M=129..160-> 80x64x64_w1x4_s4_sk10_uk (120 CTAs, 7.63 us vs 8.97 us)
     #   M=161..192-> 64x64x64_w2x2_s4_sk10_uk (180 CTAs)
-    if atomic_mode and n == 384 and k == 5120 and 49 <= m <= 160:
+    if atomic_mode and n == 384 and k == 5120 and 1 <= m <= 192:
+        if m <= 16:
+            return GATE_16x64x64_W1x4_S4_SK20
         if m <= 96:
             return GATE_32x64x64_W2x2_S4_SK10
         if m <= 128:
             return GATE_64x64x64_W2x2_S4_SK10
-        return GATE_80x64x64_W1x4_S4_SK10
+        if m <= 160:
+            return GATE_80x64x64_W1x4_S4_SK10
+        return GATE_64x64x64_W2x2_S4_SK10
     if atomic_mode and 256 <= n <= 512 and n % 128 == 0 and k >= 2048 and 161 <= m <= 768:
         if m <= 192:
-            return _clamp_split_k_for_k(GATE_64x128x64_W2x4_S3_SK4, k)
-        pad64 = ((m + 63) // 64) * 64
-        pad96 = ((m + 95) // 96) * 96
-        cfg = GATE_64x128x64_W2x4_S3_SK2 if pad64 < pad96 else GATE_96x128x32_W2x4_S5_SK4
-        return _clamp_split_k_for_k(cfg, k)
+            return _clamp_split_k_for_k(GATE_64x64x64_W2x2_S4_SK10, k)
+        if m <= 256:
+            return _clamp_split_k_for_k(GATE_64x128x64_W2x4_S3_SK10, k)
+        if m <= 448 and n <= 384:
+            return _clamp_split_k_for_k(GATE_64x128x64_W2x4_S3_SK8, k)
+        return _clamp_split_k_for_k(GATE_64x128x64_W2x4_S3_SK5, k)
 
     # Draft DSpark (`N=128`) and narrow aux projections (`N <= 128`)
     if n <= 128:
@@ -1581,8 +1592,6 @@ def _build_sm120_gate_kernel_cls():
             total_tiles = grid_m * Int32(self.n_tiles)
             total_work = total_tiles * Int32(self.split_k)
 
-            if const_expr(self.use_atomic_fp32):
-                cute.arch.griddepcontrol_launch_dependents()
             if warp_idx == 0:
                 cpasync.prefetch_descriptor(tma_atom_A)
                 cpasync.prefetch_descriptor(tma_atom_B)
@@ -1856,6 +1865,8 @@ def _build_sm120_gate_kernel_cls():
                     elif const_expr(self.use_atomic_fp32):
                         # Wait for PDL-overlapped zero kernel to finish before atomic add!
                         cute.arch.griddepcontrol_wait()
+                        if work_idx + num_ctas >= total_work and tidx == Int32(0):
+                            cute.arch.griddepcontrol_launch_dependents()
                         self._atomic_add_output_f32(
                             acc, out_ptr, coordinates, m_tile, n_tile, num_tokens
                         )
@@ -2314,60 +2325,83 @@ def _to_cute_tensor(t: torch.Tensor, *, dynamic_m: bool):
 _zero_pdl_compiled: dict[int, Any] = {}
 
 
-def _run_zero_out_pdl(out: torch.Tensor) -> None:
-    """1-CTA 512-thread int4 zeroing kernel that immediately signals PDL dependents
-    so Gate GEMM TMA+MMA K-loop overlaps 100% with output zeroing."""
+def ensure_zero_pdl_compiled(device_index: int = 0) -> Any | None:
+    """Compile and cache the PDL-safe output-zeroing kernel for `device_index`."""
+    fn = _zero_pdl_compiled.get(device_index)
+    if fn is not None:
+        return fn
+    if (
+        not is_cutedsl_available("d18_sm120_gate_gemm")
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32
     from cutlass._mlir.dialects import llvm
     from cutlass.cute.runtime import make_fake_stream
+    from cutlass.cutlass_dsl import dsl_user_op
+
+    # Python 3.14 `inspect.signature` (`from __future__ import annotations`):
+    # ensure `cutlass` and `Int32` are in module globals before `cute.compile`.
+    globals().setdefault("cutlass", cutlass)
+    globals().setdefault("Int32", Int32)
+
+    @dsl_user_op
+    def _store_zero_v4(addr: cutlass.Int64, *, loc=None, ip=None) -> None:
+        llvm.inline_asm(
+            None,
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "st.global.v4.u32 [$0], {0, 0, 0, 0};",
+            "l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @cute.kernel
+    def _zero_k(base_addr: cutlass.Int64, nv4: Int32):
+        # Wait for the predecessor grid (e.g. mHC writing `x` or reading a
+        # caching-allocator-recycled buffer backing `out`) before zeroing `out`
+        # or releasing the dependent Gate GEMM whose producer TMA-loads `x`.
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        stride = gdim * Int32(256)
+        idx = bid * Int32(256) + tid
+        while idx < nv4:
+            _store_zero_v4(base_addr + cutlass.Int64(idx) * cutlass.Int64(16))
+            idx = idx + stride
+
+    @cute.jit
+    def _zero_launch(base_addr: cutlass.Int64, n_vec4: Int32, ctas: Int32, stream):
+        _zero_k(base_addr, n_vec4).launch(
+            grid=(ctas, 1, 1), block=[256, 1, 1], stream=stream, use_pdl=True
+        )
+
+    with torch.cuda.device(device_index):
+        fn = cute.compile(
+            _zero_launch, cutlass.Int64(16), Int32(1), Int32(1), make_fake_stream()
+        )
+    _zero_pdl_compiled[device_index] = fn
+    return fn
+
+
+def _run_zero_out_pdl(out: torch.Tensor) -> None:
+    """PDL-synchronized int4 zeroing kernel that waits for the predecessor grid
+    before releasing Gate GEMM so TMA+MMA K-loop overlaps 100% with zeroing."""
+    import cutlass
+    from cutlass import Int32
 
     dev = out.device.index or 0
-    fn = _zero_pdl_compiled.get(dev)
+    fn = ensure_zero_pdl_compiled(dev)
     if fn is None:
-        if torch.cuda.is_current_stream_capturing():
-            out.zero_()
-            return
-        from cutlass.cutlass_dsl import dsl_user_op
-
-        @dsl_user_op
-        def _store_zero_v4(addr: cutlass.Int64, *, loc=None, ip=None) -> None:
-            llvm.inline_asm(
-                None,
-                [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
-                "st.global.v4.u32 [$0], {0, 0, 0, 0};",
-                "l",
-                has_side_effects=True,
-                is_align_stack=False,
-                asm_dialect=llvm.AsmDialect.AD_ATT,
-                loc=loc,
-                ip=ip,
-            )
-
-        @cute.kernel
-        def _zero_k(base_addr: cutlass.Int64, nv4: Int32):
-            cute.arch.griddepcontrol_launch_dependents()
-            tid, _, _ = cute.arch.thread_idx()
-            bid, _, _ = cute.arch.block_idx()
-            gdim, _, _ = cute.arch.grid_dim()
-            stride = gdim * Int32(256)
-            idx = bid * Int32(256) + tid
-            while idx < nv4:
-                _store_zero_v4(base_addr + cutlass.Int64(idx) * cutlass.Int64(16))
-                idx = idx + stride
-
-        @cute.jit
-        def _zero_launch(base_addr: cutlass.Int64, n_vec4: Int32, ctas: Int32, stream):
-            _zero_k(base_addr, n_vec4).launch(
-                grid=(ctas, 1, 1), block=[256, 1, 1], stream=stream, use_pdl=True
-            )
-
-        with torch.cuda.device(dev):
-            fn = cute.compile(
-                _zero_launch, cutlass.Int64(16), Int32(1), Int32(1), make_fake_stream()
-            )
-        _zero_pdl_compiled[dev] = fn
+        out.zero_()
+        return
 
     numel = out.numel()
     if numel % 4 == 0:
