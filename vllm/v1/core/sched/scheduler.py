@@ -48,7 +48,13 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.dp_prefill_hold import ROW_SIZE as PREFILL_HOLD_ROW_SIZE
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.dp_prefill_pace import (
+    PACE_ROW_SIZE,
+    DPPrefillPacer,
+    parse_dp_prefill_pace_config,
+)
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.itl_prefill_budget import PrefillItlBudgetController
 from vllm.v1.core.sched.output import (
@@ -67,7 +73,9 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.residual_sjf import (
+    AdaptiveAgedConfig,
     get_prefill_token_limits,
+    parse_adaptive_aged_config,
     residual_sjf_key,
 )
 from vllm.v1.core.sched.utils import check_stop, fair_shares, remove_all
@@ -543,6 +551,57 @@ class Scheduler(SchedulerInterface):
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
+        # D24 (#15): Cross-DP prefill chunk pacer (default OFF).
+        self.dp_prefill_pacer: DPPrefillPacer | None = None
+        if envs.VLLM_D24_DP_PREFILL_PACE:
+            if (
+                self.parallel_config.data_parallel_size > 1
+                and self.scheduler_config.enable_chunked_prefill
+                and vllm_config.model_config.is_moe
+            ):
+                pace_cfg = parse_dp_prefill_pace_config(
+                    envs.VLLM_D24_DP_PREFILL_PACE_CONFIG
+                )
+                self.dp_prefill_pacer = DPPrefillPacer(
+                    self,
+                    chunk_unit=envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS or 2048,
+                    config=pace_cfg,
+                )
+                logger.info_once(
+                    "D24 DP prefill pace enabled (VLLM_D24_DP_PREFILL_PACE=1): "
+                    "max=%d, min=%d, align=%d, skew=%.2f, sat=%.2f, solo_esc=%d",
+                    self.dp_prefill_pacer.policy.max_budget,
+                    self.dp_prefill_pacer.policy.min_tokens,
+                    self.dp_prefill_pacer.policy.align_tokens,
+                    pace_cfg.skew_ratio,
+                    pace_cfg.saturate_ratio,
+                    pace_cfg.solo_escalate_steps,
+                )
+            else:
+                logger.warning_once(
+                    "VLLM_D24_DP_PREFILL_PACE=1 ignored: requires MoE with "
+                    "data_parallel_size > 1 and enable_chunked_prefill=True."
+                )
+        # D24 (#15): Adaptive aged-lane escalation for residual_sjf (default OFF).
+        self._sjf_adaptive_aged_config: AdaptiveAgedConfig | None = None
+        if envs.VLLM_D24_SJF_ADAPTIVE_AGED:
+            if self.scheduler_config.residual_sjf_preempt_prefills:
+                self._sjf_adaptive_aged_config = parse_adaptive_aged_config(
+                    envs.VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG
+                )
+                logger.info_once(
+                    "D24 residual_sjf adaptive aged lane enabled: "
+                    "base=%.2f, max=%.2f, ramp_mult=%.2f, starvation_mult=%.2f",
+                    self.scheduler_config.residual_sjf_aged_budget_fraction,
+                    self._sjf_adaptive_aged_config.max_fraction,
+                    self._sjf_adaptive_aged_config.ramp_mult,
+                    self._sjf_adaptive_aged_config.starvation_mult,
+                )
+            else:
+                logger.warning_once(
+                    "VLLM_D24_SJF_ADAPTIVE_AGED=1 ignored: requires "
+                    "--residual-sjf-preempt-prefills."
+                )
         self.itl_prefill_budget = (
             PrefillItlBudgetController(
                 target_tpot_ms=self.scheduler_config.prefill_target_tpot_ms,
@@ -995,6 +1054,16 @@ class Scheduler(SchedulerInterface):
             token_budget = 0
         if self.pp_microbatch_cap is not None and token_budget > 0:
             token_budget = self.pp_microbatch_cap.apply(token_budget)
+        dp_pace_capped = False
+        if self.dp_prefill_pacer is not None and token_budget > 0:
+            planned_decodes = (
+                self._planned_running_decode_tokens()
+                if any(not r.is_prefill_chunk for r in self.running)
+                else 0
+            )
+            token_budget, dp_pace_capped = self.dp_prefill_pacer.apply_token_budget(
+                token_budget, planned_decode_tokens=planned_decodes
+            )
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
@@ -2607,6 +2676,26 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+        if self.dp_prefill_pacer is not None and dp_pace_capped:
+            has_compute_work = (
+                total_num_scheduled_tokens == 0
+                and not defer_prefills
+                and num_async_kv_loads == 0
+                and (
+                    any(not self._needs_no_more_steps(r) for r in self.running)
+                    or any(
+                        self._can_start_waiting(r)
+                        for r in itertools.islice(
+                            itertools.chain(self.kv_holding_waiting, self.waiting), 8
+                        )
+                    )
+                )
+            )
+            self.dp_prefill_pacer.on_scheduled(
+                total_num_scheduled_tokens,
+                was_capped=dp_pace_capped,
+                has_compute_work=has_compute_work,
+            )
         if itl_budget is not None:
             step_ran_prefill = (
                 prefill_scheduled
@@ -3971,6 +4060,7 @@ class Scheduler(SchedulerInterface):
             draft_slots,
             self.scheduler_config.residual_sjf_aged_budget_fraction,
             is_async_load_fn=self._will_start_async_kv_load,
+            adaptive_aged_config=self._sjf_adaptive_aged_config,
         )
 
     def _waiting_prefill_candidates(self) -> Iterable[Request]:
@@ -4341,13 +4431,41 @@ class Scheduler(SchedulerInterface):
         return max(threshold, max_num_batched_tokens // num_eligible_reqs)
 
     def collect_dp_state(self) -> Sequence[float] | None:
-        return None if self.prefill_hold is None else self.prefill_hold.local_row()
+        hold = self.prefill_hold
+        pacer = self.dp_prefill_pacer
+        if hold is None and pacer is None:
+            return None
+        if pacer is None:
+            assert hold is not None
+            return hold.local_row()
+        if hold is None:
+            return pacer.local_row()
+        return (*hold.local_row(), *pacer.local_row())
 
     def update_dp_state(
         self, scheduler_states: list[list[float]], all_idle: bool
     ) -> None:
-        if self.prefill_hold is not None:
-            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
+        hold = self.prefill_hold
+        pacer = self.dp_prefill_pacer
+        if hold is not None and pacer is not None:
+            expected = PREFILL_HOLD_ROW_SIZE + PACE_ROW_SIZE
+            if all(len(row) == expected for row in scheduler_states):
+                hold.on_dp_sync(
+                    [row[:PREFILL_HOLD_ROW_SIZE] for row in scheduler_states],
+                    idle=all_idle,
+                )
+                pacer.on_dp_sync(
+                    [row[PREFILL_HOLD_ROW_SIZE:] for row in scheduler_states],
+                    idle=all_idle,
+                )
+            else:
+                hold.on_dp_sync([], idle=True)
+                pacer.on_dp_sync([], idle=True)
+            return
+        if hold is not None:
+            hold.on_dp_sync(scheduler_states, idle=all_idle)
+        elif pacer is not None:
+            pacer.on_dp_sync(scheduler_states, idle=all_idle)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

@@ -121,6 +121,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "split of the chunked RDMA MoE pipeline.",
     "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE": "Defers the last chunk's combine "
     "in the chunked RDMA MoE pipeline.",
+    "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK": "Routes single-chunk batches through "
+    "the RDMA chunk pipeline side-stream path.",
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": "Overlaps next-layer mHC and QKV head "
     "projections with the deferred last chunk RDMA combine.",
     "VLLM_D16_L2_PREFETCH_BLOCK_KB": "Per-CTA TMA bulk L2 prefetch block "
@@ -261,6 +263,15 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "compiled graphs, kernels, or weights.",
     "VLLM_D23_ADAPTIVE_SPEC_CONFIG": "Hyperparameter overrides for the "
     "scheduler-only adaptive speculation depth controller.",
+    "VLLM_D24_DP_PREFILL_PACE": "Scheduler-only cross-DP prefill chunk pacing "
+    "over existing DP state sync; does not alter compiled graphs, kernels, or "
+    "weights.",
+    "VLLM_D24_DP_PREFILL_PACE_CONFIG": "Hyperparameter overrides for "
+    "scheduler-only cross-DP prefill chunk pacing.",
+    "VLLM_D24_SJF_ADAPTIVE_AGED": "Scheduler-only adaptive aged-lane budget "
+    "escalation for residual_sjf prefill scheduling.",
+    "VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG": "Hyperparameter overrides for "
+    "scheduler-only residual_sjf adaptive aged-lane escalation.",
     # Transfers, fabrics and timeouts.
     "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
     "all-to-all transport (`RdmaMoeAlltoAllConfig.traffic_class`): network QoS "

@@ -3095,9 +3095,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 f"Hidden size {hidden_size} is not supported by FlashInfer "
                 f"RDMA MoE AlltoAll (supported: {self.SUPPORTED_HIDDEN_SIZES})."
             )
-        if num_chunks < 2:
+        min_chunks = 1 if envs.VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK else 2
+        if num_chunks < min_chunks:
             raise ValueError(
-                f"run_chunk_pipeline requires num_chunks >= 2, got {num_chunks}."
+                f"run_chunk_pipeline requires num_chunks >= {min_chunks}, "
+                f"got {num_chunks}."
             )
         if chunk_cap <= 0 or chunk_cap > self.max_tokens_per_rank:
             raise ValueError(
@@ -3259,9 +3261,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if use_cuda_streams and full_duplex
             else disp_stream
         )
+        # For single-chunk batches (num_chunks == 1), D(0) finishes before
+        # MoE(0) starts and no D(1)/C(-1) overlaps MoE(0), so keep MoE(0) on
+        # compute_stream with full GPU SMs while D(0) overlaps shared_experts
+        # on disp_stream and C(0) runs fused combine on comb_stream.
         moe_stream = (
             self._pipeline_moe_stream
             if use_cuda_streams
+            and num_chunks >= 2
             and self._pipeline_moe_stream is not None
             and not full_duplex
             else compute_stream
@@ -3356,7 +3363,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         # In 3-slot full-duplex mode, also queue D(1) onto disp_stream right
         # after D(0) so disp_stream stays busy while shared_experts + MoE(0) run.
-        if full_duplex:
+        if full_duplex and num_chunks >= 2:
             if use_cuda_streams:
                 assert disp_stream is not None
                 with torch.cuda.stream(disp_stream):
@@ -3523,6 +3530,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if use_moe_green_stream and self._pipeline_moe_green_sms is not None:
                     chunk_w13_sms: int | None = self._pipeline_moe_green_sms
                     chunk_w2_sms: int | None = self._pipeline_moe_green_sms
+                elif num_chunks == 1:
+                    chunk_w13_sms, chunk_w2_sms = None, None
                 else:
                     chunk_w13_sms, chunk_w2_sms = (
                         self._resolve_chunk_w13_w2_sms(

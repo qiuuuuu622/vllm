@@ -349,6 +349,11 @@ if TYPE_CHECKING:
     VLLM_D23_MHC_OPT: bool = False
     VLLM_D23_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_D23_ADAPTIVE_SPEC_CONFIG: str = ""
+    VLLM_D24_DP_PREFILL_PACE: bool = False
+    VLLM_D24_DP_PREFILL_PACE_CONFIG: str = ""
+    VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
+    VLLM_D24_SJF_ADAPTIVE_AGED: bool = False
+    VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG: str = ""
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2805,6 +2810,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # initial_p, min_k).
     "VLLM_D23_ADAPTIVE_SPEC_CONFIG": lambda: os.environ.get(
         "VLLM_D23_ADAPTIVE_SPEC_CONFIG", ""
+    ).strip(),
+    # D24 (#15): EP4-domain DP-aware prefill chunk pacing. Piggybacks compact
+    # per-rank prefill demand onto existing DP state sync to cap straggler
+    # chunks when peer ranks are idle, loading KV, or finishing short tails,
+    # while staying uncapped under saturated balanced load. Default OFF.
+    "VLLM_D24_DP_PREFILL_PACE": lambda: (
+        os.environ.get("VLLM_D24_DP_PREFILL_PACE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Optional key=val,... or JSON overrides for VLLM_D24_DP_PREFILL_PACE
+    # (min_tokens, align_tokens, skew_ratio, saturate_ratio,
+    # solo_escalate_steps, load_wait_tokens).
+    "VLLM_D24_DP_PREFILL_PACE_CONFIG": lambda: os.environ.get(
+        "VLLM_D24_DP_PREFILL_PACE_CONFIG", ""
+    ).strip(),
+    # D24 (#15): Route single-chunk (num_chunks == 1) batches through
+    # FlashInferRdmaPrepareAndFinalize.run_chunk_pipeline when chunk_pipeline
+    # is enabled, eliminating main-stream comm serialization while running
+    # D(0) || shared_experts on comm_stream, full-SM MoE(0), and fused
+    # combine(accumulate=True) on comb_stream. Default OFF.
+    "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK": lambda: (
+        os.environ.get("VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D24 (#15): SLO-aware adaptive aged-lane escalation for residual_sjf
+    # prefill scheduling. Smoothly ramps aged-lane budget share from
+    # residual_sjf_aged_budget_fraction toward max_fraction as the oldest aged
+    # prefill wait approaches starvation_mult * max_wait_ms, preventing cold
+    # long prompts from blowing TTFT P90/P99 while preserving express P50.
+    # Default OFF.
+    "VLLM_D24_SJF_ADAPTIVE_AGED": lambda: (
+        os.environ.get("VLLM_D24_SJF_ADAPTIVE_AGED", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Optional key=val,... or JSON overrides for VLLM_D24_SJF_ADAPTIVE_AGED
+    # (max_fraction, ramp_mult, starvation_mult).
+    "VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG": lambda: os.environ.get(
+        "VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG", ""
     ).strip(),
     # Use the pre-created compute Green Context aux stream for Engram host
     # prefetch inside FULL CUDA Graph capture so _engram_lookup_kernel never

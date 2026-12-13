@@ -1,11 +1,101 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
+import json
+import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
 
 from vllm.v1.request import Request, RequestStatus
+
+_ADAPTIVE_AGED_KEYS = frozenset({"max_fraction", "ramp_mult", "starvation_mult"})
+_ADAPTIVE_AGED_WAIT_SCAN = 16
+
+
+@dataclass(frozen=True)
+class AdaptiveAgedConfig:
+    """Wait-escalating aged-lane budget controls for `residual_sjf`."""
+
+    # Maximum aged-lane budget share at full escalation (leaves 1 - max_fraction
+    # for the express lane so short warm turns never hard-stall).
+    max_fraction: float = 0.80
+    # Wait multiple of `max_wait_ms` at which aged share reaches `max_fraction`.
+    ramp_mult: float = 2.0
+    # Wait multiple of `max_wait_ms` at which aged lane switches from SRPT to
+    # oldest-first FIFO starvation protection (upstream default is 4.0).
+    starvation_mult: float = 2.0
+
+    def __post_init__(self) -> None:
+        if not (0.0 < self.max_fraction <= 1.0) or not math.isfinite(self.max_fraction):
+            raise ValueError(
+                f"max_fraction must be in (0, 1], got {self.max_fraction}."
+            )
+        if self.ramp_mult < 1.0 or not math.isfinite(self.ramp_mult):
+            raise ValueError(f"ramp_mult must be >= 1.0, got {self.ramp_mult}.")
+        if self.starvation_mult < 1.0 or not math.isfinite(self.starvation_mult):
+            raise ValueError(
+                f"starvation_mult must be >= 1.0, got {self.starvation_mult}."
+            )
+
+    def effective_fraction(
+        self,
+        base_fraction: float,
+        max_aged_wait_s: float,
+        max_wait_s: float,
+    ) -> float:
+        """Linearly ramp aged budget share from `base_fraction` to `max_fraction`."""
+        target_max = max(base_fraction, self.max_fraction)
+        if target_max <= base_fraction:
+            return base_fraction
+        if max_wait_s <= 0.0:
+            return target_max
+        ramp_end = max_wait_s * self.ramp_mult
+        if ramp_end <= max_wait_s:
+            return target_max if max_aged_wait_s >= max_wait_s else base_fraction
+        progress = min(
+            1.0,
+            max(0.0, (max_aged_wait_s - max_wait_s) / (ramp_end - max_wait_s)),
+        )
+        return base_fraction + progress * (target_max - base_fraction)
+
+
+def parse_adaptive_aged_config(raw: str) -> AdaptiveAgedConfig:
+    """Parse ``VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG`` from ``key=val,...`` or JSON."""
+    text = raw.strip()
+    if not text:
+        return AdaptiveAgedConfig()
+
+    if text.startswith(("{", "[")):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG JSON must be an object.")
+        items: dict[str, Any] = parsed
+    else:
+        items = {}
+        for part in text.split(","):
+            entry = part.strip()
+            if not entry:
+                continue
+            if "=" not in entry:
+                raise ValueError(
+                    f"Invalid VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG entry {entry!r}; "
+                    "expected key=value."
+                )
+            key, val = entry.split("=", 1)
+            items[key.strip()] = val.strip()
+
+    unknown = sorted(set(items) - _ADAPTIVE_AGED_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG keys: {unknown}. "
+            f"Supported keys: {sorted(_ADAPTIVE_AGED_KEYS)}."
+        )
+
+    return AdaptiveAgedConfig(**{key: float(val) for key, val in items.items()})
 
 
 def _is_recovering(request: Request) -> bool:
@@ -40,6 +130,7 @@ def get_prefill_token_limits(
     aged_budget_fraction: float = 0.25,
     is_async_load_fn: Callable[[Request], bool] | None = None,
     max_concurrent_multi_chunk_prefills: int = 2,
+    adaptive_aged_config: AdaptiveAgedConfig | None = None,
 ) -> tuple[dict[str, int], bool, bool]:
     """Share prefill budget across an aged progress lane and an SJF express lane.
 
@@ -58,7 +149,12 @@ def get_prefill_token_limits(
     prefills = [r for r in running if r.is_prefill_chunk]
     now = time.time()
     max_wait_seconds = max_wait_ms / 1000
-    starvation_wait_seconds = 4.0 * max_wait_seconds
+    starvation_mult = (
+        adaptive_aged_config.starvation_mult
+        if adaptive_aged_config is not None
+        else 4.0
+    )
+    starvation_wait_seconds = starvation_mult * max_wait_seconds
     # Preserve admission phases: KV holders precede ordinary waiting requests.
     # Compare only the head of that stream with resident prefills.
     pending = deque(waiting if free_slots > 0 else ())
@@ -258,7 +354,26 @@ def get_prefill_token_limits(
         and is_aged(pending[0])
     )
     if aged_running or has_aged_waiting:
-        aged_cap = max(1, min(avail, int(avail * aged_budget_fraction)))
+        eff_aged_fraction = aged_budget_fraction
+        if adaptive_aged_config is not None:
+            max_aged_wait = 0.0
+            for r in aged_running:
+                wait_s = now - r.arrival_time
+                if wait_s > max_aged_wait:
+                    max_aged_wait = wait_s
+            if has_aged_waiting:
+                for r in itertools.islice(pending, _ADAPTIVE_AGED_WAIT_SCAN):
+                    if _is_recovering(r) or not is_aged(r):
+                        continue
+                    wait_s = now - r.arrival_time
+                    if wait_s > max_aged_wait:
+                        max_aged_wait = wait_s
+            eff_aged_fraction = adaptive_aged_config.effective_fraction(
+                aged_budget_fraction,
+                max_aged_wait,
+                max_wait_seconds,
+            )
+        aged_cap = max(1, min(avail, int(avail * eff_aged_fraction)))
         serve_aged_lane(aged_running, aged_cap)
 
     # Phase 2: SJF express lane serves fresh short prefills and resident tails
@@ -302,8 +417,13 @@ def get_prefill_token_limits(
             express_running.popleft()
         has_run = bool(express_running)
         step_avail = min(token_budget, input_budget - draft_slots)
+        multi_chunk_cutoff = (
+            min(avail, single_step_cap)
+            if adaptive_aged_config is not None
+            else step_avail
+        )
         wait_is_multi_chunk = (
-            bool(pending) and residual_tokens_fn(pending[0]) > step_avail
+            bool(pending) and residual_tokens_fn(pending[0]) > multi_chunk_cutoff
         )
         has_wait = (
             bool(pending)
