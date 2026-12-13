@@ -78,6 +78,50 @@ _NVFP4_LOCAL_PARTIAL_REDUCTIONS = (
 )
 # Shared-expert prequantized MXFP8 handoff threshold (matches SM12X_DECODE_GEMV).
 _SHARED_EXPERT_PREQUANT_MIN_ROWS = 32
+_ADAPTIVE_CHUNK_ALIGNMENT = 128
+
+
+def plan_adaptive_rdma_chunks(
+    max_tokens: int,
+    chunk_cap: int,
+    *,
+    adaptive: bool,
+    target_chunks: int = 3,
+    min_split_tokens: int = 1536,
+    min_chunk_tokens: int = 512,
+    alignment: int = _ADAPTIVE_CHUNK_ALIGNMENT,
+) -> tuple[int, int]:
+    """Return DP-consistent ``(num_chunks, eff_chunk_cap)`` for RDMA chunk pipeline.
+
+    When ``adaptive`` is False or ``max_tokens < min_split_tokens``, returns the
+    legacy ``(cdiv(max_tokens, chunk_cap), chunk_cap)`` split. When enabled,
+    balances the batch across at least ``target_chunks`` (respecting
+    ``min_chunk_tokens`` and ``chunk_cap``) with 128-row-aligned
+    ``eff_chunk_cap`` so 1-2 chunk and skewed-tail prefill batches overlap
+    dispatch/combine cleanly while keeping ``ready_rows`` 128-aligned for
+    SM12x fused MXFP8 mHC segments.
+    """
+    if chunk_cap <= 0:
+        raise ValueError(f"chunk_cap must be positive, got {chunk_cap}")
+    if max_tokens <= 0:
+        return (1, chunk_cap)
+    min_chunks = (max_tokens + chunk_cap - 1) // chunk_cap
+    if not adaptive or max_tokens < max(1, min_split_tokens):
+        return (max(1, min_chunks), chunk_cap)
+
+    safe_align = max(1, alignment)
+    safe_min_chunk = max(safe_align, min_chunk_tokens)
+    safe_target = max(2, target_chunks)
+    max_chunks_by_floor = max(min_chunks, max_tokens // safe_min_chunk)
+    want_chunks = min(max(min_chunks, safe_target), max_chunks_by_floor)
+    if want_chunks <= 1:
+        return (1, chunk_cap)
+
+    raw_size = (max_tokens + want_chunks - 1) // want_chunks
+    aligned_size = ((raw_size + safe_align - 1) // safe_align) * safe_align
+    eff_cap = min(aligned_size, chunk_cap)
+    eff_chunks = (max_tokens + eff_cap - 1) // eff_cap
+    return (max(1, eff_chunks), eff_cap)
 
 
 @dataclass(slots=True)
@@ -3289,12 +3333,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # MoE(0) starts and no D(1)/C(-1) overlaps MoE(0), so keep MoE(0) on
         # compute_stream with full GPU SMs while D(0) overlaps shared_experts
         # on disp_stream and C(0) runs fused combine on comb_stream.
+        # Under 3-way hardware disjoint GreenCtx (full_duplex + comm_disjoint),
+        # MoE stays on the isolated compute GreenCtx stream concurrently with
+        # disjoint disp_stream and comb_stream.
         moe_stream = (
             self._pipeline_moe_stream
             if use_cuda_streams
             and num_chunks >= 2
             and self._pipeline_moe_stream is not None
-            and not full_duplex
+            and (not full_duplex or self._pipeline_comm_disjoint)
             else compute_stream
         )
         use_moe_green_stream = (
@@ -3463,12 +3510,19 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_w2_fn = getattr(fused_experts, "apply_w2", None)
         has_split_w13_w2 = callable(apply_w13_fn) and callable(apply_w2_fn)
         prefetch_ahead = num_buf_slots - 1 if full_duplex else 1
-        split_w2_first = (
+        split_w2_min_tokens = envs.VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS
+        allow_split_w2 = (
             use_moe_green_stream
             and self._pipeline_moe_green_sms is not None
             and has_split_w13_w2
             and num_chunks >= 2
+            and not full_duplex
+            and (
+                split_w2_min_tokens < 0
+                or (split_w2_min_tokens > 0 and chunk_cap >= split_w2_min_tokens)
+            )
         )
+        split_w2_first = allow_split_w2
 
         # 2. Multi-buffered pipeline loop across chunks 0 .. num_chunks - 1.
         for c in range(num_chunks):
@@ -3639,11 +3693,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if self._ev_moe_entry is None:
                         self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
                     self._ev_moe_entry.record(compute_stream)
-                if (
-                    (c == 0 or c == num_chunks - 1)
-                    and has_split_w13_w2
-                    and self._pipeline_moe_green_sms is not None
-                ):
+                if (c == 0 or c == num_chunks - 1) and allow_split_w2:
                     assert callable(apply_w13_fn) and callable(apply_w2_fn)
                     if c == 0:
                         if self._ev_w13_first is None:

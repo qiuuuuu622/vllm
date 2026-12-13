@@ -356,6 +356,12 @@ if TYPE_CHECKING:
     VLLM_D24_DP_PREFILL_PACE: bool = False
     VLLM_D24_DP_PREFILL_PACE_CONFIG: str = ""
     VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
+    VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS: bool = False
+    VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS: int = 3
+    VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS: int = 1536
+    VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS: int = 512
+    VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS: int = -1
+    VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX: bool = False
     VLLM_D24_SJF_ADAPTIVE_AGED: bool = False
     VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG: str = ""
     VLLM_D26_PREFILL_QUANT_OPT: bool = False
@@ -2881,6 +2887,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # combine(accumulate=True) on comb_stream. Default OFF.
     "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK": lambda: (
         os.environ.get("VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D26-C (#18): Adaptively split and rebalance prefill batches into >=3
+    # 128-row-aligned chunks (computed purely from DP-consistent dp_max) to
+    # eliminate 1-2 chunk and skewed-tail comm exposure while keeping mHC
+    # ready_rows 128-aligned. Default OFF.
+    "VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS": lambda: (
+        os.environ.get("VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Target minimum chunk count when VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS=1.
+    "VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS": lambda: max(
+        2, int(os.getenv("VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS", "3"))
+    ),
+    # Minimum DP-max batch tokens before adaptive splitting engages.
+    "VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS": lambda: max(
+        1, int(os.getenv("VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS", "1536"))
+    ),
+    # Floor on per-chunk tokens (rounded up to 128) for adaptive splitting.
+    "VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS": lambda: max(
+        128, int(os.getenv("VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS", "512"))
+    ),
+    # D26-C (#18): Gate split_w2_first/split_w2_last synchronization in
+    # run_chunk_pipeline. -1 preserves legacy always-split when GreenCtx is
+    # active; 0 disables split_w2; N > 0 splits only when chunk_cap >= N.
+    "VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS", "-1")
+    ),
+    # D26-C (#18): Allow VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX=1
+    # with VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX>0 via a 3-way
+    # hardware-disjoint GreenCtx (disp + comb + compute). Default OFF.
+    "VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": lambda: (
+        os.environ.get("VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX", "0")
+        .strip()
+        .lower()
         in ("true", "1", "yes", "on")
     ),
     # D24 (#15): SLO-aware adaptive aged-lane escalation for residual_sjf
