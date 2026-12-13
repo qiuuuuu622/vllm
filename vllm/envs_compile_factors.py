@@ -158,6 +158,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D23_MHC_OPT": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux Decode dispatch and Prefill Engram in-place residual.",
     "VLLM_D24_MHC_POST_CUTE": "D24 SM120 CuTe DSL PostOnlyV2Prefetch "
     "replacement for standalone mhc_post_tilelang boundaries.",
+    "VLLM_D26_PREFILL_MHC_PRENORM_OPT": "D26-A SM120 Prefill mHC fused "
+    "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
+    "VLLM_D26_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "
+    "SM120 Prefill mHC prenorm kernels.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "

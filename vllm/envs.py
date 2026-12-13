@@ -349,6 +349,8 @@ if TYPE_CHECKING:
     VLLM_D22_TP8_FAST_ROUTING: bool = False
     VLLM_D23_MHC_OPT: bool = False
     VLLM_D24_MHC_POST_CUTE: bool = False
+    VLLM_D26_PREFILL_MHC_PRENORM_OPT: str = "0"
+    VLLM_D26_PREFILL_MHC_M_TILES: int = -1
     VLLM_D23_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_D23_ADAPTIVE_SPEC_CONFIG: str = ""
     VLLM_D24_DP_PREFILL_PACE: bool = False
@@ -2818,6 +2820,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D24_MHC_POST_CUTE": lambda: (
         os.environ.get("VLLM_D24_MHC_POST_CUTE", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # D26-A: SM120 Prefill mHC prenorm & post-collapse optimization.
+    # Modes: 0|off (default, untouched), 1|fused|fused_bf16 (silicon-verified
+    # champion: 2-kernel fused PostPrenormFusedMma(bf16_1x, seq, allcs, mt=16)
+    # + CollapseNormStatsFinish with zero-alloc ctypes dispatch; eliminates the
+    # 41.94 MB residual_out L2 re-read, TF32 prenorm GEMM, and StatsFinishV2),
+    # fused_hilo (explicit dual-BF16 hi+lo precision opt-in), tail_p2 (non-fused
+    # conservative mode: PDL p2_prepack for chunk_rows<=768 tails only).
+    "VLLM_D26_PREFILL_MHC_PRENORM_OPT": lambda: os.environ.get(
+        "VLLM_D26_PREFILL_MHC_PRENORM_OPT", "0"
+    ).strip(),
+    # Optional row-tile override for D26-A SM120 Prefill mHC kernels (-1 = auto).
+    "VLLM_D26_PREFILL_MHC_M_TILES": lambda: int(
+        os.environ.get("VLLM_D26_PREFILL_MHC_M_TILES", "-1")
     ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live

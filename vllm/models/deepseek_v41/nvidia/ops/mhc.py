@@ -301,11 +301,64 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
     from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
-    from ..specialized_decode.ampere.mhc import mhc_post_collapse, mhc_stats_finish
+    from ..specialized_decode.ampere.mhc import (
+        D26_FUSED_MAX_ROWS,
+        D26_TAIL_P2_MAX_ROWS,
+        HC,
+        MMA_SLICE,
+        VEC,
+        _d26_prefill_mhc_prenorm_mode,
+        mhc_post_collapse,
+        mhc_post_pre_fused_d26,
+        mhc_prenorm_mma_pdl,
+        mhc_stats_finish,
+    )
 
     num_tokens, hc_mult, hidden_size = residual_c.shape
     input_size = hc_mult * hidden_size
     mix_size = hc_mult * (hc_mult + 2)
+    d26_mode = _d26_prefill_mhc_prenorm_mode()
+    if (
+        not skip_next_mix
+        and d26_mode in ("fused", "fused_hilo")
+        and 0 < num_tokens <= D26_FUSED_MAX_ROWS
+        and hc_mult == HC
+        and hidden_size % (2 * VEC * 32) == 0
+    ):
+        fused_res = mhc_post_pre_fused_d26(
+            x_c,
+            residual_c,
+            post_c,
+            comb_c,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_c,
+            norm_w,
+            norm_eps,
+            capture_aux,
+            bf16_1x=(d26_mode == "fused"),
+            residual_out=residual_out,
+            post_out=post_out,
+            comb_out=comb_out,
+            layer_out=layer_out,
+            pre_out=pre_out,
+            aux_out=aux_out,
+            mxfp8_mode=mxfp8_mode,
+            mxfp8_out=mxfp8_out,
+            mxfp8_codes_out=mxfp8_codes_out,
+            mxfp8_scales_compact_out=mxfp8_scales_compact_out,
+            mxfp8_scales_swizzled_out=mxfp8_scales_swizzled_out,
+            mxfp8_pad_rows=mxfp8_pad_rows,
+        )
+        if fused_res is not None:
+            return fused_res
+
     residual_cur, layer_input, aux = mhc_post_collapse(
         x_c,
         residual_c,
@@ -331,6 +384,29 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         empty_comb = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
         empty_pre = residual_c.new_empty((0, hc_mult), dtype=torch.float32)
         return residual_cur, empty_post, empty_comb, layer_input, empty_pre, aux
+    if (
+        d26_mode == "tail_p2"
+        and hc_mult == HC
+        and hidden_size % MMA_SLICE == 0
+        and 0 < num_tokens <= D26_TAIL_P2_MAX_ROWS
+    ):
+        pdl_res = mhc_prenorm_mma_pdl(
+            residual_cur,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            post=post_out,
+            comb=comb_out,
+            pre=pre_out,
+        )
+        if pdl_res is not None:
+            post, comb, next_pre = pdl_res
+            return residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux
     n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
     mixes = (
         mixes_buf
@@ -408,17 +484,27 @@ def _sm12x_prefill_shifted_post_pre(
     final-chunk RDMA combine."""
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
 
+    from ..specialized_decode.ampere.mhc import (
+        HC,
+        QUANT_HUMMING_COMPACT,
+        QUANT_NONE,
+        VEC,
+        _d18_flag,
+        _d26_prefill_mhc_prenorm_mode,
+        _mxfp8_scale_bytes,
+        mhc_post_pre_fused_d26_range,
+    )
+
     d21_post_opt = bool(getattr(envs, "VLLM_D21_MHC_POST_OPT", False))
-    chunk_threshold = (
-        SM12X_PREFILL_MHC_CHUNK_THRESHOLD_D21
-        if d21_post_opt
-        else SM12X_PREFILL_MHC_CHUNK_THRESHOLD
-    )
-    chunk = (
-        SM12X_PREFILL_MHC_CHUNK_ROWS_D21
-        if d21_post_opt
-        else SM12X_PREFILL_MHC_CHUNK_ROWS
-    )
+    d26_mode = _d26_prefill_mhc_prenorm_mode()
+    if d21_post_opt or d26_mode != "off":
+        # Respect KB VETO against chunk >= 1408 for multi-chunk Prefill
+        # (chunk = 1024), while keeping single-chunk <= 1536 (M=1408).
+        chunk_threshold = SM12X_PREFILL_MHC_CHUNK_THRESHOLD_D21
+        chunk = SM12X_PREFILL_MHC_CHUNK_ROWS_D21
+    else:
+        chunk_threshold = SM12X_PREFILL_MHC_CHUNK_THRESHOLD
+        chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
 
     num_tokens, hc_mult, hidden_size = residual.shape
     pending = pop_pending_chunk_combine(x)
@@ -431,7 +517,7 @@ def _sm12x_prefill_shifted_post_pre(
     x_c = x.contiguous()
     use_inplace_residual = (
         inplace_residual
-        and d21_post_opt
+        and (d21_post_opt or d26_mode != "off")
         and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
         and residual.is_contiguous()
         and not torch.compiler.is_compiling()
@@ -441,13 +527,6 @@ def _sm12x_prefill_shifted_post_pre(
     comb_c = comb_res_mix.contiguous()
     pre_c = pre_mix.contiguous() if pre_mix is not None else None
     norm_w = norm_weight.contiguous()
-
-    from ..specialized_decode.ampere.mhc import (
-        QUANT_HUMMING_COMPACT,
-        QUANT_NONE,
-        _d18_flag,
-        _mxfp8_scale_bytes,
-    )
 
     emit_mxfp8 = (
         mxfp8_mode != QUANT_NONE
@@ -511,17 +590,21 @@ def _sm12x_prefill_shifted_post_pre(
         )
         input_size = hc_mult * hidden_size
         mix_size = hc_mult * (hc_mult + 2)
-        full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
-        mixes_buf = torch.empty(
-            (full_chunk_splits, chunk, mix_size),
-            dtype=torch.float32,
-            device=residual.device,
-        )
-        sqrsum_buf = torch.empty(
-            (full_chunk_splits, chunk),
-            dtype=torch.float32,
-            device=residual.device,
-        )
+        if d26_mode in ("fused", "fused_hilo"):
+            mixes_buf = None
+            sqrsum_buf = None
+        else:
+            full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
+            mixes_buf = torch.empty(
+                (full_chunk_splits, chunk, mix_size),
+                dtype=torch.float32,
+                device=residual.device,
+            )
+            sqrsum_buf = torch.empty(
+                (full_chunk_splits, chunk),
+                dtype=torch.float32,
+                device=residual.device,
+            )
 
     def _alloc_mxfp8_segment(
         seg_rows: int,
@@ -608,6 +691,47 @@ def _sm12x_prefill_shifted_post_pre(
                 aux_out=aux_out[r_start:r_end] if capture_aux else None,
                 skip_next_mix=True,
             )
+            return
+        if (
+            d26_mode in ("fused", "fused_hilo")
+            and hc_mult == HC
+            and hidden_size % (2 * VEC * 32) == 0
+            and mhc_post_pre_fused_d26_range(
+                x_c,
+                residual_c,
+                post_c,
+                comb_c,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                pre_c,
+                norm_w,
+                norm_eps,
+                capture_aux,
+                r_start=r_start,
+                r_end=r_end,
+                chunk=chunk,
+                bf16_1x=(d26_mode == "fused"),
+                residual_out=residual_out,
+                post_out=post_out,
+                comb_out=comb_out,
+                layer_out=layer_out,
+                pre_out=pre_out,
+                aux_out=aux_out if capture_aux else None,
+                mxfp8_mode=mxfp8_mode,
+                seg_base=seg_base,
+                seg_codes_buf=seg_codes_buf,
+                seg_compact=seg_compact,
+                seg_swiz=seg_swiz,
+                seg_rows=seg_rows,
+                seg_m_pad=seg_m_pad,
+            )
+        ):
             return
         for start in range(r_start, r_end, chunk):
             end = min(start + chunk, r_end)
@@ -734,15 +858,15 @@ def _sm12x_prefill_shifted_post_pre(
 
     pending_waited = pending is None
     try:
-        for start in range(0, num_tokens, chunk):
-            end = min(start + chunk, num_tokens)
-            if not pending_waited and pending is not None and end > pending.ready_rows:
-                wait_pending_chunk_combine(pending)
-                pending_waited = True
+        if (
+            pending is None
+            and d26_mode in ("fused", "fused_hilo")
+            and not skip_next_mix
+        ):
             if full_seg is not None:
                 _run_range(
-                    start,
-                    end,
+                    0,
+                    num_tokens,
                     seg_base=0,
                     seg_codes_buf=full_seg[0],
                     seg_compact=full_seg[2],
@@ -751,7 +875,30 @@ def _sm12x_prefill_shifted_post_pre(
                     seg_m_pad=full_seg[4],
                 )
             else:
-                _run_range(start, end)
+                _run_range(0, num_tokens)
+        else:
+            for start in range(0, num_tokens, chunk):
+                end = min(start + chunk, num_tokens)
+                if (
+                    not pending_waited
+                    and pending is not None
+                    and end > pending.ready_rows
+                ):
+                    wait_pending_chunk_combine(pending)
+                    pending_waited = True
+                if full_seg is not None:
+                    _run_range(
+                        start,
+                        end,
+                        seg_base=0,
+                        seg_codes_buf=full_seg[0],
+                        seg_compact=full_seg[2],
+                        seg_swiz=full_seg[3],
+                        seg_rows=num_tokens,
+                        seg_m_pad=full_seg[4],
+                    )
+                else:
+                    _run_range(start, end)
     finally:
         if not pending_waited and pending is not None:
             wait_pending_chunk_combine(pending)
@@ -823,11 +970,16 @@ def mhc_engram_fused_post_pre(
         fused_mhc_post_engram_collapse_norm,
     )
     from ..specialized_decode.ampere.mhc import (
+        D26_TAIL_P2_MAX_ROWS,
+        MMA_SLICE,
         _d18_flag,
         _d23_mhc_opt_enabled,
+        _d26_prefill_mhc_prenorm_mode,
         _mxfp8_scale_bytes,
+        mhc_prenorm_mma_pdl,
         mhc_stats_finish,
     )
+    d26_mode = _d26_prefill_mhc_prenorm_mode()
 
     num_tokens, hc_mult, hidden_size = residual.shape
     assert hc_mult == 4
@@ -960,6 +1112,27 @@ def mhc_engram_fused_post_pre(
                 mxfp8_total_rows=num_tokens,
                 mxfp8_pad_rows=mxfp8_m_pad if end == num_tokens else 0,
             )
+            if (
+                d26_mode != "off"
+                and hidden_size % MMA_SLICE == 0
+                and 0 < chunk_rows <= D26_TAIL_P2_MAX_ROWS
+            ):
+                pdl_res = mhc_prenorm_mma_pdl(
+                    residual_out[start:end],
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    post=post_out[start:end].squeeze(-1),
+                    comb=comb_out[start:end],
+                    pre=pre_out[start:end],
+                )
+                if pdl_res is not None:
+                    continue
             n_splits = compute_mhc_pre_num_splits(input_size, chunk_rows)
             if chunk_rows == chunk and n_splits == full_chunk_splits:
                 mixes = mixes_buf
