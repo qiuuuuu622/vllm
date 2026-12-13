@@ -42,6 +42,7 @@ D18_GATE_MIN_K = 512
 D18_GATE_MIN_N = 16
 D18_GATE_MAX_N = 1024
 D18_GATE_DEFAULT_MAX_DECODE_M = 384
+D18_GATE_ATOMIC_DEFAULT_MAX_DECODE_M = 768
 D18_GATE_DEFAULT_MIN_PREFILL_M = 3072
 D18_GATE_CUBLASLT_MAX_DECODE_M = 320
 D18_COUNTER_STRIDE_INTS = 64  # 256 B/tile: arr (+0 B) & done (+128 B) on distinct L2 lines
@@ -81,16 +82,25 @@ def _d18_ll_bf16_cutoff(n: int, k: int) -> int:
     return 1
 
 
-def d18_gate_min_m(n: int, k: int) -> int:
+def d18_gate_min_m(n: int, k: int, *, atomic_mode: bool = False) -> int:
     """Minimum M routed to D18 (below this, `GateLinear` keeps `LLBf16SplitK` or `mm`)."""
-    try:
-        from vllm import envs
+    raw_override = os.getenv("VLLM_D18_SM120_GATE_MIN_M")
+    if raw_override is not None and raw_override.strip():
+        override = int(raw_override)
+    else:
+        try:
+            from vllm import envs
 
-        override = int(getattr(envs, "VLLM_D18_SM120_GATE_MIN_M", 0))
-    except Exception:
-        override = int(os.getenv("VLLM_D18_SM120_GATE_MIN_M", "0"))
+            override = int(getattr(envs, "VLLM_D18_SM120_GATE_MIN_M", 0))
+        except Exception:
+            override = 0
     if override > 0:
         return override
+    # D23 silicon-verified: deadlock-free atomic-FP32 split-K beats LLBf16SplitK
+    # across M=1..48 on SM120 (E=384: 2.64-2.72 us vs 3.89-5.92 us; E=256: 1.89 us
+    # vs 3.07-4.72 us; E=128: 0.84-1.59 us vs 1.96-3.74 us).
+    if atomic_mode:
+        return 1
     # On RTX PRO 6000 (SM120, CUDA 13.2):
     #   - Target N=384, K=5120: LLBf16SplitK wins for M<=48 (3.5-5.4 us), then
     #     degrades to 9.54 us at M=64 where D18 COOP runs in 6.64 us (-2.90 us).
@@ -99,8 +109,13 @@ def d18_gate_min_m(n: int, k: int) -> int:
     return _d18_ll_bf16_cutoff(n, k)
 
 
-def d18_gate_max_decode_m() -> int:
-    """Upper Decode M bound for D18 CuTe-DSL COOP Split-K (default 384)."""
+def d18_gate_max_decode_m(*, atomic_mode: bool = False) -> int:
+    """Upper Decode M bound for D18 CuTe-DSL Split-K (384 COOP / 768 atomic)."""
+    raw_override = os.getenv("VLLM_D18_SM120_GATE_MAX_DECODE_M")
+    if raw_override is not None and raw_override.strip():
+        return max(0, int(raw_override))
+    if atomic_mode:
+        return D18_GATE_ATOMIC_DEFAULT_MAX_DECODE_M
     try:
         from vllm import envs
 
@@ -108,12 +123,7 @@ def d18_gate_max_decode_m() -> int:
             getattr(envs, "VLLM_D18_SM120_GATE_MAX_DECODE_M", D18_GATE_DEFAULT_MAX_DECODE_M)
         )
     except Exception:
-        val = int(
-            os.getenv(
-                "VLLM_D18_SM120_GATE_MAX_DECODE_M",
-                str(D18_GATE_DEFAULT_MAX_DECODE_M),
-            )
-        )
+        val = D18_GATE_DEFAULT_MAX_DECODE_M
     return max(0, val)
 
 
@@ -864,6 +874,12 @@ GATE_16x64x32_W1x4_S5_SK10 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 10, 1, Fal
 GATE_16x64x32_W1x4_S5_SK20 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 20, 1, False, False, True)
 GATE_16x64x32_W1x4_S5_SK32 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 32, 1, False, True)
 GATE_16x64x32_W1x4_S5_SK40 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 40, 1, False, True)
+# D23 EP24 decode high-M atomic-FP32 winners (tile_n=128 halves A loads & 3-5x cuts L2 atomic contention):
+#   E=384, K=5120: M=192 -> 3.42us, M=256 -> 4.12us, M=288 -> 4.34us, M=320 -> 4.90us,
+#                  M=384 -> 5.51us, M=448 -> 6.67us, M=512 -> 7.45us (2.0-2.7x vs cutlass_80!)
+GATE_64x128x64_W2x4_S3_SK4 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 4, 1, False, True, True)
+GATE_64x128x64_W2x4_S3_SK2 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 2, 1, False, True, True)
+GATE_96x128x32_W2x4_S5_SK4 = Sm120GateTileConfig(96, 128, 32, 2, 4, 5, 4, 1, False, True, True)
 
 # Prefill (M > 768): Persistent TMA with split_k=1, m_outer L2 swizzle (all n_tiles
 # share each A row-tile concurrently -> 122 MB DRAM instead of 307 MB!) and
@@ -968,14 +984,19 @@ def select_sm120_gate_config(
     #   M=97..128 -> 64x64x64_w2x2_s4_sk10_uk (120 CTAs, 6.89 us vs 8.98 us)
     #   M=129..160-> 80x64x64_w1x4_s4_sk10_uk (120 CTAs, 7.63 us vs 8.97 us)
     #   M=161..192-> 64x64x64_w2x2_s4_sk10_uk (180 CTAs)
-    if atomic_mode and n == 384 and k == 5120 and 49 <= m <= 192:
+    if atomic_mode and n == 384 and k == 5120 and 49 <= m <= 160:
         if m <= 96:
             return GATE_32x64x64_W2x2_S4_SK10
         if m <= 128:
             return GATE_64x64x64_W2x2_S4_SK10
-        if m <= 160:
-            return GATE_80x64x64_W1x4_S4_SK10
-        return GATE_64x64x64_W2x2_S4_SK10
+        return GATE_80x64x64_W1x4_S4_SK10
+    if atomic_mode and 256 <= n <= 512 and n % 128 == 0 and k >= 2048 and 161 <= m <= 768:
+        if m <= 192:
+            return _clamp_split_k_for_k(GATE_64x128x64_W2x4_S3_SK4, k)
+        pad64 = ((m + 63) // 64) * 64
+        pad96 = ((m + 95) // 96) * 96
+        cfg = GATE_64x128x64_W2x4_S3_SK2 if pad64 < pad96 else GATE_96x128x32_W2x4_S5_SK4
+        return _clamp_split_k_for_k(cfg, k)
 
     # Draft DSpark (`N=128`) and narrow aux projections (`N <= 128`)
     if n <= 128:
@@ -2527,6 +2548,25 @@ def d18_sm120_gate_gemm_forward(
     if not x.is_contiguous():
         x = x.contiguous()
 
+    eff_mode = d18_gate_mode() if mode is None else mode
+    if eff_mode == "atomic" and out_is_fp32:
+        if d18_cute_gate_shape_eligible(
+            m,
+            n,
+            k,
+            min_m=d18_gate_min_m(n, k, atomic_mode=True),
+            max_decode_m=d18_gate_max_decode_m(atomic_mode=True),
+        ):
+            out = run_sm120_cute_gate_gemm(
+                x,
+                weight,
+                out_dtype=out_dtype,
+                use_atomic_fp32=True,
+                use_coop_override=False,
+            )
+            if out is not None:
+                return out
+
     # Preserve LLBf16SplitK strictly within its winning low-M cutoff (<=48 / <=64),
     # never routing M > 64 into ll_bf16_gemm when VLLM_D18_SM120_GATE_MIN_M > 64.
     if allow_ll_bf16 and m < _d18_ll_bf16_cutoff(n, k):
@@ -2534,7 +2574,6 @@ def d18_sm120_gate_gemm_forward(
 
         return ll_bf16_gemm(x, weight, output_dtype=out_dtype)
 
-    eff_mode = d18_gate_mode() if mode is None else mode
     if eff_mode == "cute":
         # Route strictly verified Decode COOP (M in [min_m, 384]) and Prefill TMA
         # (N > 128, M >= 3072); bypass Decode boundary M=385..3071 (e.g. M=704).
@@ -2553,7 +2592,7 @@ def d18_sm120_gate_gemm_forward(
                 x,
                 weight,
                 out_dtype=out_dtype,
-                use_atomic_fp32=out_is_fp32,
+                use_atomic_fp32=False,
                 use_coop_override=False,
             )
             if out is not None:

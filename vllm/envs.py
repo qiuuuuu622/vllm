@@ -346,6 +346,7 @@ if TYPE_CHECKING:
     VLLM_D22_HUMMING_PREFILL_C2: bool = False
     VLLM_D21_MHC_POST_OPT: bool = False
     VLLM_D22_TP8_FAST_ROUTING: bool = False
+    VLLM_D23_MHC_OPT: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2779,6 +2780,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SMEM-atomic block alignment) for Pure-TP8 SM120 decode up to 256 rows.
     "VLLM_D22_TP8_FAST_ROUTING": lambda: (
         os.environ.get("VLLM_D22_TP8_FAST_ROUTING", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D23-W1: SM120 mHC PostCollapseV2Prefetch full-M Decode dispatch
+    # (closes 256 < M < 1024 V1 fallback on 156-SM GreenCtx, adds register-mean
+    # write_aux=True for M <= 64 or M >= 160) and in-place residual in
+    # Prefill mhc_engram_fused_post_pre.
+    "VLLM_D23_MHC_OPT": lambda: (
+        os.environ.get("VLLM_D23_MHC_OPT", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Use the pre-created compute Green Context aux stream for Engram host

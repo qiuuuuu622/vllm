@@ -150,6 +150,7 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D22_HUMMING_PREFILL_C2": "D22 SM120 Humming large-E GROUPED_MASKED Prefill 48x256x128 2-CTA/SM tma_c=False override.",
     "VLLM_D21_MHC_POST_OPT": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, Prefill in-place residual and chunk=1024.",
     "VLLM_D22_TP8_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for Pure-TP8 decode up to 256 rows.",
+    "VLLM_D23_MHC_OPT": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux Decode dispatch and Prefill Engram in-place residual.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "

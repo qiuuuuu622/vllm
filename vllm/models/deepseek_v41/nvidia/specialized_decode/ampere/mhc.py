@@ -1906,7 +1906,13 @@ class PostCollapseV2Prefetch:
     prefetches both norm-weight chunks before the RMSNorm epilogue loop.
     """
 
-    def __init__(self, hidden: int, quant_mode: int = QUANT_NONE, min_blocks: int = 2):
+    def __init__(
+        self,
+        hidden: int,
+        quant_mode: int = QUANT_NONE,
+        min_blocks: int = 2,
+        write_aux: bool = False,
+    ):
         assert quant_mode in (QUANT_NONE, QUANT_B12X_SWIZZLED, QUANT_HUMMING_COMPACT)
         assert hidden % (2 * VEC * 32) == 0
         self.hidden = hidden
@@ -1914,6 +1920,7 @@ class PostCollapseV2Prefetch:
         self.warps = self.threads // 32
         self.quant_mode = quant_mode
         self.min_blocks = min_blocks
+        self.write_aux = write_aux
 
     @cute.jit
     def __call__(
@@ -1927,6 +1934,7 @@ class PostCollapseV2Prefetch:
         weight: Int64,
         residual_out: Int64,
         layer_input: Int64,
+        aux: Int64,
         mxfp8_codes: Int64,
         mxfp8_scales_compact: Int64,
         mxfp8_scales_swizzled: Int64,
@@ -1949,6 +1957,7 @@ class PostCollapseV2Prefetch:
             weight,
             residual_out,
             layer_input,
+            aux,
             mxfp8_codes,
             mxfp8_scales_compact,
             mxfp8_scales_swizzled,
@@ -1976,6 +1985,7 @@ class PostCollapseV2Prefetch:
         weight: Int64,
         residual_out: Int64,
         layer_input: Int64,
+        aux: Int64,
         mxfp8_codes: Int64,
         mxfp8_scales_compact: Int64,
         mxfp8_scales_swizzled: Int64,
@@ -2013,10 +2023,12 @@ class PostCollapseV2Prefetch:
         squares = Float32(0.0)
         collapsed_chunks = []
         for chunk in cutlass.range_constexpr(2):
+            col_bytes = col0 if chunk == 0 else col1
             streams = s0 if chunk == 0 else s1
             words = words0 if chunk == 0 else words1
             xs = unpack(xs0_w if chunk == 0 else xs1_w)
             collapsed = [Float32(0.0)] * VEC
+            means = [Float32(0.0)] * VEC
             for j in cutlass.range_constexpr(HC):
                 values = [q[j] * xs[e] for e in range(VEC)]
                 for k in cutlass.range_constexpr(HC):
@@ -2025,12 +2037,20 @@ class PostCollapseV2Prefetch:
                     values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
                 out_words, stream_vals = rounded(values)
                 store_words(residual_out + streams + j * hidden * 2, out_words)
+                if cutlass.const_expr(self.write_aux):
+                    if cutlass.const_expr(j == 0):
+                        means = [stream_vals[e] for e in range(VEC)]
+                    else:
+                        means = [means[e] + stream_vals[e] for e in range(VEC)]
                 if cutlass.const_expr(j == 0):
                     collapsed = [p[0] * stream_vals[e] for e in range(VEC)]
                 else:
                     collapsed = [
                         fma(p[j], stream_vals[e], collapsed[e]) for e in range(VEC)
                     ]
+            if cutlass.const_expr(self.write_aux):
+                means = [means[e] * Float32(1.0 / HC) for e in range(VEC)]
+                store_words(aux + Int64(row) * (hidden * 2) + col_bytes, pack(means))
             c_words, c_vals = rounded(collapsed)
             collapsed_chunks.append(c_words)
             for e in cutlass.range_constexpr(VEC):
@@ -4880,20 +4900,33 @@ def _d21_mhc_post_opt_enabled() -> bool:
     )
 
 
+def _d23_mhc_opt_enabled() -> bool:
+    return bool(
+        getattr(envs, "VLLM_D23_MHC_OPT", False)
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    )
+
+
 @cache
 def _post_collapse_v2_prefetch_kernel(
     device_index: int,
     hidden: int,
     quant_mode: int = QUANT_NONE,
+    write_aux: bool = False,
 ):
-    """D21 SM120 `PostCollapseV2Prefetch` (`has_post=True`, `write_aux=False`,
-    `min_blocks=2`)."""
+    """D21/D23 SM120 `PostCollapseV2Prefetch` (`has_post=True`, `min_blocks=2`)."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            PostCollapseV2Prefetch(hidden, quant_mode=quant_mode, min_blocks=2),
+            PostCollapseV2Prefetch(
+                hidden,
+                quant_mode=quant_mode,
+                min_blocks=2,
+                write_aux=write_aux,
+            ),
             *(Int64(0),) * 5,
             Int32(4),
-            *(Int64(0),) * 6,
+            *(Int64(0),) * 7,
             Int32(1),
             Int32(1),
             Float32(1e-6),
@@ -5412,17 +5445,24 @@ def prepare(device_index: int, hidden: int) -> None:
                         quant_mode=qmode,
                     )
         _stats_finish_kernel(device_index)
-        if _d21_mhc_post_opt_enabled():
+        if _d21_mhc_post_opt_enabled() or _d23_mhc_opt_enabled():
             if hidden % (2 * VEC * 32) == 0:
-                _post_collapse_v2_prefetch_kernel(device_index, hidden, QUANT_NONE)
-                if envs.VLLM_DSV41_MHC_FUSE_MXFP8:
+                write_aux_modes = (
+                    (False, True) if _d23_mhc_opt_enabled() else (False,)
+                )
+                for wa in write_aux_modes:
                     _post_collapse_v2_prefetch_kernel(
-                        device_index, hidden, QUANT_B12X_SWIZZLED
+                        device_index, hidden, QUANT_NONE, wa
                     )
-                    _post_collapse_v2_prefetch_kernel(
-                        device_index, hidden, QUANT_HUMMING_COMPACT
-                    )
-            _stats_finish_v2_kernel(device_index)
+                    if envs.VLLM_DSV41_MHC_FUSE_MXFP8:
+                        _post_collapse_v2_prefetch_kernel(
+                            device_index, hidden, QUANT_B12X_SWIZZLED, wa
+                        )
+                        _post_collapse_v2_prefetch_kernel(
+                            device_index, hidden, QUANT_HUMMING_COMPACT, wa
+                        )
+            if _d21_mhc_post_opt_enabled():
+                _stats_finish_v2_kernel(device_index)
 
 
 def mhc_stats_finish(
@@ -5596,8 +5636,24 @@ def mhc_post_collapse(
             or (vecs_per_thread is None and (rows <= 256 or rows >= 1024))
         )
     )
+    # D23-W1: Close the 256 < M < 1024 V1 fallback hole on 156-SM GreenCtx
+    # (3D EP24 Decode) and enable register-mean write_aux=True for
+    # M <= 64 or M >= 160 (avoiding the 1-wave M=128 warm regression).
+    use_d23_v2_pf = (
+        _d23_mhc_opt_enabled()
+        and has_post
+        and hidden % (2 * VEC * 32) == 0
+        and (
+            vecs_per_thread == 2
+            or (
+                vecs_per_thread is None
+                and (not write_aux or rows <= 64 or rows >= 160)
+            )
+        )
+    )
+    use_v2_pf = use_d21_v2_pf or use_d23_v2_pf
     if vecs_per_thread is None:
-        if use_d21_v2_pf:
+        if use_v2_pf:
             vecs_per_thread = 2
         else:
             use_v2_sm120 = (
@@ -5675,8 +5731,10 @@ def mhc_post_collapse(
             )
     if rows == 0:
         return out, layer_input, aux
-    if use_d21_v2_pf:
-        _post_collapse_v2_prefetch_kernel(device.index, hidden, mxfp8_mode)(
+    if use_v2_pf:
+        _post_collapse_v2_prefetch_kernel(
+            device.index, hidden, mxfp8_mode, write_aux
+        )(
             _address(x),
             Int64(residual.data_ptr()),
             _address(post_mix),
@@ -5686,6 +5744,7 @@ def mhc_post_collapse(
             Int64(norm_weight.data_ptr()),
             Int64(out.data_ptr()),
             Int64(layer_input.data_ptr()),
+            Int64(aux.data_ptr()),
             _address(mxfp8_codes),
             _address(mxfp8_scales_compact),
             _address(mxfp8_scales_swizzled),

@@ -12,6 +12,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
+from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_fused_post_pre_delayed_tilelang,
@@ -762,6 +763,7 @@ def mhc_engram_fused_post_pre(
     )
     from ..specialized_decode.ampere.mhc import (
         _d18_flag,
+        _d23_mhc_opt_enabled,
         _mxfp8_scale_bytes,
         mhc_stats_finish,
     )
@@ -769,7 +771,17 @@ def mhc_engram_fused_post_pre(
     num_tokens, hc_mult, hidden_size = residual.shape
     assert hc_mult == 4
     x_c = x.contiguous()
-    residual_c = residual.contiguous()
+    # D23-W1: In-place residual update in fused post+Engram+collapse+norm
+    # (race-free per row/tile, 0-ULP bit-exact, -457 MB peak VRAM, +30 pp L2 hit).
+    use_inplace_residual = (
+        _d23_mhc_opt_enabled()
+        and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+        and residual.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+        and not in_piecewise_cudagraph()
+    )
+    residual_c = residual if use_inplace_residual else residual.contiguous()
     post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
     comb_c = comb_res_mix.contiguous()
     pre_c = pre_mix.contiguous()
@@ -778,7 +790,9 @@ def mhc_engram_fused_post_pre(
     k_w = engram.k_weight.contiguous()
     mask_c = token_mask.contiguous() if token_mask is not None else None
 
-    residual_out = torch.empty_like(residual_c)
+    residual_out = (
+        residual_c if use_inplace_residual else torch.empty_like(residual_c)
+    )
     post_out = torch.empty(
         (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
     )

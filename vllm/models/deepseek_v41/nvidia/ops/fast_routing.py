@@ -22,9 +22,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
-from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from vllm.utils.torch_utils import current_stream
 
@@ -38,24 +36,6 @@ from .topk_align import _fake, _pointer, max_padded_rows
 
 FAST_ROUTING_MAX_ROWS = 256
 ALIGN_THREADS = 1024
-
-
-@dsl_user_op
-def _smem_atomic_add_i32(pointer: cute.Pointer, *, loc=None, ip=None) -> Int32:
-    """Atomic fetch-add +1 on an Int32 in shared memory."""
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int32(pointer.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
-            "atom.shared.add.s32 $0, [$1], 1;",
-            "=r,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 class FastTopk:
@@ -149,10 +129,12 @@ class FastTopk:
         for j in cutlass.range_constexpr(per_lane):
             logit[j] = logits[row * experts + base + lane + 32 * j]
         if cutlass.const_expr(self.image):
-            token = Int64(input_ids[row])
+            token = Int64(0)
             if ids_are_64bit != 0:
                 low_word = Int64(Uint32(input_ids[2 * row]))
                 token = (Int64(input_ids[2 * row + 1]) << 32) | low_word
+            else:
+                token = Int64(input_ids[row])
             low = Int64(sentinel_lo)
             if token >= low and token < low + 5:
                 for j in cutlass.range_constexpr(per_lane):
@@ -190,6 +172,8 @@ class FastTopk:
             slot_id, slot_weight = merge_row(
                 mkey, mexp, mscore, scale, lane, padding, top_k
             )
+            # FastTopk always feeds FastAlign, which calls griddepcontrol_wait()
+            # before reading topk_ids.
             cute.arch.griddepcontrol_launch_dependents()
             if lane < top_k:
                 topk_ids[row * top_k + lane] = slot_id
@@ -238,7 +222,10 @@ class FastAlign:
         max_padded: Int32,
         max_blocks: Int32,
     ):
-        cute.arch.griddepcontrol_launch_dependents()
+        # Do not call griddepcontrol_launch_dependents(): downstream Humming
+        # GROUPED_INDEXED kernels read total, expert_ids, and sorted_ids in
+        # their scheduler before calling griddepcontrol.wait() (see
+        # HummingExpertsBase.use_pdl and topk_align.py).
         experts, block = self.experts, self.block
 
         @cute.struct
@@ -271,7 +258,9 @@ class FastAlign:
                 e = topk_ids[idx]
                 if e >= 0 and e < experts:
                     e_val = e
-                    r_val = _smem_atomic_add_i32(cnt.iterator + e)
+                    r_val = cute.arch.atomic_add(
+                        cnt.iterator + e, Int32(1), sem="relaxed", scope="cta"
+                    )
             my_e[it] = e_val
             my_r[it] = r_val
         cute.arch.sync_threads()
@@ -307,26 +296,20 @@ class FastAlign:
                 total[0] = start + padded
         cute.arch.sync_threads()
 
+        for i in cutlass.range(thread, max_padded, ALIGN_THREADS):
+            sorted_ids[i] = numel
+        if thread < experts:
+            for b in cutlass.range(offset[thread] // block, offset[thread + 1] // block):
+                expert_ids[b] = thread
+        first_unused = offset[experts] // block
+        for b in cutlass.range(first_unused + thread, max_blocks, ALIGN_THREADS):
+            expert_ids[b] = Int32(-1)
+        cute.arch.sync_threads()
+
         for it in cutlass.range_constexpr(self.max_items):
             e_val = my_e[it]
             if e_val >= 0:
                 sorted_ids[offset[e_val] + my_r[it]] = thread + it * ALIGN_THREADS
-
-        if thread < experts:
-            off_e = offset[thread]
-            off_next = offset[thread + 1]
-            c = cnt[thread]
-            for p in cutlass.range(off_e + c, off_next):
-                sorted_ids[p] = numel
-            for b in cutlass.range(off_e // block, off_next // block):
-                expert_ids[b] = thread
-
-        tot_pad = offset[experts]
-        for i in cutlass.range(tot_pad + thread, max_padded, ALIGN_THREADS):
-            sorted_ids[i] = numel
-        first_unused = tot_pad // block
-        for b in cutlass.range(first_unused + thread, max_blocks, ALIGN_THREADS):
-            expert_ids[b] = Int32(-1)
 
 
 @cache
@@ -378,6 +361,8 @@ def fast_topk_align(
     top_k = config.top_k
     numel = rows * top_k
     assert 1 <= rows <= FAST_ROUTING_MAX_ROWS and logits.dtype == torch.float32
+    assert experts <= ALIGN_THREADS and experts % (32 * MAX_PARTS) == 0
+    assert 1 <= top_k <= 32 // MAX_PARTS
     assert logits.is_contiguous() and numel <= 2 * ALIGN_THREADS
     device = logits.device
     max_padded = max_padded_rows(numel, experts, block)
@@ -388,8 +373,17 @@ def fast_topk_align(
     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=device)
     total = torch.empty(1, dtype=torch.int32, device=device)
     image = config.bias_vl is not None
-    ids = input_ids if image else topk_ids
-    assert ids is not None
+    if image:
+        assert input_ids is not None
+        assert input_ids.dtype in (torch.int32, torch.int64)
+        assert input_ids.numel() >= rows
+        ids = input_ids.contiguous()
+    else:
+        ids = topk_ids
+    if is_padding is not None:
+        assert is_padding.dtype in (torch.bool, torch.uint8)
+        assert is_padding.numel() >= rows
+        is_padding = is_padding.contiguous()
     stream = cuda.CUstream(current_stream().cuda_stream)
     _fast_topk_kernel(device.index, experts, image, top_k)(
         _pointer(cutlass.Float32, logits, 16),

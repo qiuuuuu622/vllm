@@ -121,16 +121,28 @@ class RoutingFront:
         use_fast = (
             fast_opt
             and rows >= 32
+            and router_logits.shape[1] <= ALIGN_THREADS
             and router_logits.shape[1] % 128 == 0
             and rows * config.top_k <= 2 * ALIGN_THREADS
         )
+        if not use_fast and rows > MAX_ROWS:
+            return None
+        is_padding = padding_mask(rows)
+        if (
+            config.bias_vl is not None
+            and (
+                input_ids.numel() < rows
+                or input_ids.dtype not in (torch.int32, torch.int64)
+            )
+        ) or (is_padding is not None and is_padding.numel() < rows):
+            return None
         fn = fast_topk_align if use_fast else topk_align
         weights, ids, sorted_ids, expert_ids, total = fn(
             router_logits.contiguous(),
             config,
             block,
             input_ids=input_ids,
-            is_padding=padding_mask(rows),
+            is_padding=is_padding,
         )
         experts.routing_alignment = RoutingAlignment(
             ids, block, sorted_ids, expert_ids, total

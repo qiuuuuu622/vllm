@@ -703,6 +703,7 @@ def warmup_kernels(
             serving_s = time.perf_counter() - serving_start
     variants_start = time.perf_counter()
     num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
+    num_triton += _warmup_batch_shard_sampler_kernels(model_runner)
     num_gemv = 0
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and decode_gemv is not None:
@@ -725,6 +726,79 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+
+
+def _warmup_batch_shard_sampler_kernels(model_runner: GPUModelRunner) -> int:
+    """Compile batch-sharded sampler pack/unpack Triton kernels for every
+    power-of-two `BLOCK_SIZE` up to `decode_query_len` and stride class.
+
+    Warmup steps only launch `K = num_spec_steps` and `K = 0` (and small steps
+    with `num_reqs < tp_size` skip `_pack_sampler_output_kernel` on higher TP
+    ranks where `local_output` is None), leaving intermediate dynamic
+    speculative decoding tiers (`BLOCK_SIZE` in `2, 4, ...`) or unvisited ranks
+    to cold-JIT during live serving.
+    """
+    if (
+        not HAS_TRITON
+        or getattr(model_runner, "batch_sharder", None) is None
+        or getattr(model_runner, "sampler", None) is None
+    ):
+        return 0
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+    )
+    from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample.batch_shard import (
+        _pack_sampler_output_kernel,
+        _unpack_gathered_output_kernel,
+    )
+
+    max_block = triton.next_power_of_2(max(1, int(model_runner.decode_query_len)))
+    block_sizes: list[int] = []
+    bs = 1
+    while bs <= max_block:
+        block_sizes.append(bs)
+        bs <<= 1
+
+    gather_num_nans = bool(getattr(model_runner.sampler, "compute_nans", False))
+    i64 = TritonWarmupTensor(torch.int64, aligned=True)
+    i32 = TritonWarmupTensor(torch.int32, aligned=True)
+    nan_arg = i32 if gather_num_nans else None
+    cu_arg = i32 if gather_num_nans else None
+
+    compiled = 0
+    for block_size in block_sizes:
+        packed_stride = block_size + 2 + int(gather_num_nans)
+        for stride_rep in (1, 2, 16):
+            _pack_sampler_output_kernel.warmup(
+                i64,
+                packed_stride,
+                i64,
+                stride_rep,
+                i32,
+                i32,
+                nan_arg,
+                cu_arg,
+                block_size,
+                block_size,
+                BLOCK_SIZE=block_size,
+                grid=(1,),
+            )
+            compiled += 1
+        _unpack_gathered_output_kernel.warmup(
+            i64,
+            packed_stride,
+            i64,
+            i64,
+            i32,
+            i32,
+            nan_arg,
+            block_size,
+            BLOCK_SIZE=block_size,
+            grid=(1,),
+        )
+        compiled += 1
+    return compiled
 
 
 def _tp_all_gather() -> Callable[[Any], list[Any]] | None:

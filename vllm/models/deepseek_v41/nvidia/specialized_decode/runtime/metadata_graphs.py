@@ -142,32 +142,62 @@ class AttnMetadataCudaGraphs:
         first.
 
         The graphs are the ones `CudaGraphManager` captures, and a step runs
-        the smallest graph that holds its requests. Under dynamic speculative
-        decoding only the widest query length is recorded; steps of the
-        narrower tiers build their metadata eagerly.
+        the smallest graph that holds its requests. Covers every uniform decode
+        query length from `get_decode_cudagraph_query_lens` (including narrower
+        dynamic speculative decoding tiers) and uniform 1-token steps dispatched
+        to varlen decode FULL graphs.
         """
         config = self._vllm_config.compilation_config
         query_len = self._decode_query_len
-        max_reqs = self._vllm_config.get_decode_cudagraph_query_lens(query_len).get(
-            query_len, 0
+        query_lens = self._vllm_config.get_decode_cudagraph_query_lens(query_len)
+        shapes = decode_cudagraph_capture_shapes(
+            config.decode_cudagraph_capture_request_sizes or (),
+            query_lens,
+            decode_cudagraph_capture_max_tokens(config),
         )
-        graph_reqs = [
-            n
-            for n, _ in decode_cudagraph_capture_shapes(
-                config.decode_cudagraph_capture_request_sizes or (),
-                {query_len: max_reqs},
-                decode_cudagraph_capture_max_tokens(config),
-            )
-        ]
+        reqs_by_query_len: dict[int, list[int]] = {}
+        for padded, q in shapes:
+            reqs_by_query_len.setdefault(q, []).append(padded)
         keys: list[GraphKey] = []
-        num_reqs = 1
-        for padded in graph_reqs:
-            keys += [
-                (n, padded, n * query_len, padded * query_len)
-                for n in range(num_reqs, padded + 1)
-            ]
-            num_reqs = padded + 1
-        return keys[::-1]
+        seen: set[GraphKey] = set()
+        for q, graph_reqs in reqs_by_query_len.items():
+            num_reqs = 1
+            for padded in graph_reqs:
+                for n in range(num_reqs, padded + 1):
+                    key = (n, padded, n * q, padded * q)
+                    if key not in seen:
+                        seen.add(key)
+                        keys.append(key)
+                num_reqs = padded + 1
+        # Uniform q=1 decode steps (e.g. non-spec decode or P/D 1-token prefill
+        # admission) dispatch to varlen FULL decode graphs when 1 is not in
+        # `query_lens`.
+        if (
+            shapes
+            and query_len > 1
+            and 1 not in reqs_by_query_len
+            and getattr(config, "max_decode_cudagraph_capture_requests", None)
+            is not None
+        ):
+            get_varlen_sizes = getattr(
+                self._vllm_config, "get_varlen_decode_cudagraph_token_sizes", None
+            )
+            if callable(get_varlen_sizes):
+                max_num_seqs = self._vllm_config.scheduler_config.max_num_seqs
+                varlen_sizes = get_varlen_sizes(query_len)
+                num_reqs = 1
+                for padded_tokens in varlen_sizes:
+                    if num_reqs > max_num_seqs:
+                        break
+                    padded_reqs = min(padded_tokens, max_num_seqs)
+                    for n in range(num_reqs, padded_reqs + 1):
+                        key = (n, padded_reqs, n, padded_tokens)
+                        if key not in seen:
+                            seen.add(key)
+                            keys.append(key)
+                    num_reqs = padded_reqs + 1
+        keys.sort(key=lambda k: (k[3], k[1], k[0]), reverse=True)
+        return keys
 
     def can_record(self, attn_groups: list[list[AttentionGroup]]) -> bool:
         """Whether every metadata builder of `attn_groups` is recordable."""

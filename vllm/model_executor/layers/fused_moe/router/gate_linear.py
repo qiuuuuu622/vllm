@@ -384,7 +384,7 @@ class GateLinear(ReplicatedLinear):
         if not supports_d18_sm120_gate_gemm(k, n):
             return
         self.use_d18_sm120_gate_gemm = True
-        if mode == "cute" and self.weight.is_cuda:
+        if mode in ("cute", "atomic") and self.weight.is_cuda:
             ensure_gate_workspace(self.weight.device.index or 0)
         logger.info_once(
             "D18 SM120 gate GEMM enabled (mode=%s, shape=%dx%d, out_fp32=%s).",
