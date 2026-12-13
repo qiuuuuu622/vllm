@@ -1758,7 +1758,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 _allow_prefill_engram_ovl = (
                     envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2 and mhc_stream is None
                 )
-                _allow_decode_engram_ovl = _d15_dec_ovl >= 2
+                from vllm.compilation.breakable_cudagraph import (
+                    BreakableCUDAGraphCapture,
+                )
+
+                _allow_decode_engram_ovl = (
+                    _d15_dec_ovl >= 2 and BreakableCUDAGraphCapture.current() is None
+                )
                 if (
                     precomputed_engram is None
                     and has_pending_chunk_combine()
