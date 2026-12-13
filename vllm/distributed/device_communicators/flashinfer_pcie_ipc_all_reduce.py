@@ -12,6 +12,7 @@ hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
 import inspect
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -60,6 +61,11 @@ _DCP_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
 _TP8_AG_WORKSPACE_MAX_SHARD_BYTES = 4 << 20
 _TP8_AG_WORKSPACE_MAX_SHARD_BYTES_8MB = 8 << 20
 _WORKSPACE_MAX_AR_BYTES = 4 << 20
+# Under VLLM_D23_TP8_COMM_OPT=1, TP8 raises the workspace AR cap to 6 MiB so
+# M=448..512 boundary-replay shapes (4.375..5.0 MiB at hidden=5120, 5.25..6.0
+# MiB at hidden=6144) stay eligible for INT8 PCIe IPC hypercube instead of
+# silently falling back to uncompressed BF16 PyNccl.
+_TP8_D23_WORKSPACE_MAX_AR_BYTES = 6 << 20
 # Uncalibrated fallback crossover for ar_codec="auto" when no PyNccl baseline is
 # available (~25 rows at hidden=5120 BF16).
 _AUTO_AR_UNCALIBRATED_INT8_MIN_BYTES = 256 * 1024
@@ -68,6 +74,20 @@ _AUTO_AR_UNCALIBRATED_INT8_MIN_BYTES = 256 * 1024
 _PCIE_IPC_TP8_UNSTAGED_MAX_BYTES = 40 * 1024
 _PCIE_IPC_TP8_STAGED_SCREEN_BYTES = 256 * 1024
 _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES = 480 * 1024
+_PCIE_IPC_TP8_STAGED_INT8_MAX_BYTES = 2 << 20
+
+
+def _d23_tp8_comm_opt_enabled() -> bool:
+    raw = os.environ.get("VLLM_D23_TP8_COMM_OPT", "0").strip().lower()
+    if not raw:
+        return False
+    return raw not in ("0", "false", "no", "off")
+
+
+def _all_reduce_workspace_max_bytes(world_size: int) -> int:
+    if world_size == 8 and _d23_tp8_comm_opt_enabled():
+        return _TP8_D23_WORKSPACE_MAX_AR_BYTES
+    return _WORKSPACE_MAX_AR_BYTES
 
 
 def _log_spaced_anchors(max_rows: int) -> tuple[int, ...]:
@@ -117,11 +137,14 @@ def _select_pcie_ipc_tune_batches(
     selected = set(_select_log_spaced_batches(ordered))
     if world_size == 8 and hidden_dim > 0:
         row_bytes = hidden_dim * dtype.itemsize
-        for threshold_bytes in (
+        thresholds = [
             _PCIE_IPC_TP8_UNSTAGED_MAX_BYTES,
             _PCIE_IPC_TP8_STAGED_SCREEN_BYTES,
             _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES,
-        ):
+        ]
+        if _d23_tp8_comm_opt_enabled():
+            thresholds.append(_PCIE_IPC_TP8_STAGED_INT8_MAX_BYTES)
+        for threshold_bytes in thresholds:
             for batch in ordered:
                 if batch * row_bytes >= threshold_bytes:
                     selected.add(batch)
@@ -705,7 +728,9 @@ class FlashInferPcieIpcAllReduce:
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
         ar_cap_bytes = (
-            _WORKSPACE_MAX_AR_BYTES if max_ar_bytes is None else int(max_ar_bytes)
+            _all_reduce_workspace_max_bytes(self.world_size)
+            if max_ar_bytes is None
+            else int(max_ar_bytes)
         )
         ar_cap_numel = ar_cap_bytes // dtype.itemsize
         ar_batches = tuple(b for b in batches if b * self.hidden_dim <= ar_cap_numel)

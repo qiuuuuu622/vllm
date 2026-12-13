@@ -101,6 +101,10 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.spec_decode.dynamic.adaptive_ladder import (
+    AdaptiveSpecLadderController,
+    parse_adaptive_spec_config,
+)
 from vllm.v1.spec_decode.dynamic.controller import DynamicSpeculationController
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -120,7 +124,9 @@ class _PoolBlocks(NamedTuple):
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
-    dynamic_spec_controller: DynamicSpeculationController | None = None
+    dynamic_spec_controller: (
+        DynamicSpeculationController | AdaptiveSpecLadderController | None
+    ) = None
     is_dsv41_encoder_only_prefill: bool = False
     is_dsv41_cache_only_prefill: bool = False
     itl_prefill_budget: PrefillItlBudgetController | None = None
@@ -438,10 +444,39 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             elif speculative_config.num_speculative_tokens_per_batch_size:
-                self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
-                    speculative_config.num_speculative_tokens_per_batch_size,
-                    vllm_max_batch_size=self.scheduler_config.max_num_seqs,
-                    vllm_num_speculative_tokens=self.num_spec_tokens,
+                if envs.VLLM_D23_ADAPTIVE_SPEC_LADDER:
+                    raw_cfg = envs.VLLM_D23_ADAPTIVE_SPEC_CONFIG
+                    adaptive_cfg = (
+                        parse_adaptive_spec_config(raw_cfg) if raw_cfg else None
+                    )
+                    self.dynamic_spec_controller = (
+                        AdaptiveSpecLadderController.from_vllm_config(
+                            vllm_config,
+                            max_batch_size=self.scheduler_config.max_num_seqs,
+                            max_k=self.num_spec_tokens,
+                            num_new_sampled_tokens=max(
+                                1, self.num_sampled_tokens_per_step
+                            ),
+                            config=adaptive_cfg,
+                        )
+                    )
+                    logger.info_once(
+                        "Adaptive SPEC_LADDER enabled (VLLM_D23_ADAPTIVE_SPEC_LADDER=1): "
+                        "max_reqs_by_k=%s config=%s",
+                        self.dynamic_spec_controller.max_reqs_by_k,
+                        self.dynamic_spec_controller.config,
+                    )
+                else:
+                    self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+                        speculative_config.num_speculative_tokens_per_batch_size,
+                        vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                        vllm_num_speculative_tokens=self.num_spec_tokens,
+                    )
+            elif envs.VLLM_D23_ADAPTIVE_SPEC_LADDER:
+                logger.warning_once(
+                    "VLLM_D23_ADAPTIVE_SPEC_LADDER=1 ignored because "
+                    "num_speculative_tokens_per_batch_size is not configured "
+                    "(multi-K CUDA graphs are required)."
                 )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -2487,9 +2522,16 @@ class Scheduler(SchedulerInterface):
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if len(num_scheduled_tokens) > 0:
             if self.dynamic_spec_controller is not None:
+                active_batch_size = (
+                    max(len(num_scheduled_tokens), len(self.running))
+                    if isinstance(
+                        self.dynamic_spec_controller, AdaptiveSpecLadderController
+                    )
+                    else len(num_scheduled_tokens)
+                )
                 num_spec_tokens_to_schedule = (
                     self.dynamic_spec_controller.select_num_spec_tokens(
-                        len(num_scheduled_tokens)
+                        active_batch_size
                     )
                 )
             elif self.dynamic_sd_lookup is not None:
@@ -3318,6 +3360,7 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
         step_accepted_spec_tokens = 0
         step_verified_spec_tokens = 0
+        step_spec_bernoulli_trials = 0
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -3414,8 +3457,12 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
                     if num_verified > 0:
-                        step_accepted_spec_tokens += min(num_accepted, num_verified)
+                        accepted_verified = min(num_accepted, num_verified)
+                        step_accepted_spec_tokens += accepted_verified
                         step_verified_spec_tokens += num_verified
+                        step_spec_bernoulli_trials += min(
+                            accepted_verified + 1, num_verified
+                        )
 
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
@@ -3640,6 +3687,7 @@ class Scheduler(SchedulerInterface):
             self.dynamic_spec_controller.observe_acceptance(
                 num_accepted=step_accepted_spec_tokens,
                 num_drafted=step_verified_spec_tokens,
+                num_trials=step_spec_bernoulli_trials,
             )
         if itl_budget is not None:
             if itl_decoding_reqs > 0:

@@ -256,6 +256,11 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "overlay, outside the compiled models.",
     "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": "Parameter of the DSpark suffix-copy "
     "overlay, outside the compiled models.",
+    "VLLM_D23_ADAPTIVE_SPEC_LADDER": "Scheduler-only adaptive speculation depth "
+    "selection over the existing CUDA-graph-captured ladder; does not alter "
+    "compiled graphs, kernels, or weights.",
+    "VLLM_D23_ADAPTIVE_SPEC_CONFIG": "Hyperparameter overrides for the "
+    "scheduler-only adaptive speculation depth controller.",
     # Transfers, fabrics and timeouts.
     "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
     "all-to-all transport (`RdmaMoeAlltoAllConfig.traffic_class`): network QoS "

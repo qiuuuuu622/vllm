@@ -347,6 +347,8 @@ if TYPE_CHECKING:
     VLLM_D21_MHC_POST_OPT: bool = False
     VLLM_D22_TP8_FAST_ROUTING: bool = False
     VLLM_D23_MHC_OPT: bool = False
+    VLLM_D23_ADAPTIVE_SPEC_LADDER: bool = False
+    VLLM_D23_ADAPTIVE_SPEC_CONFIG: str = ""
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2790,6 +2792,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_D23_MHC_OPT", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
+    # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live
+    # CPU-side K-invariant acceptance EMA with dwell/hysteresis). Default OFF.
+    "VLLM_D23_ADAPTIVE_SPEC_LADDER": lambda: (
+        os.environ.get("VLLM_D23_ADAPTIVE_SPEC_LADDER", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Optional key=val,... or JSON parameter overrides for
+    # VLLM_D23_ADAPTIVE_SPEC_LADDER (ema_alpha, dwell_steps, shrink_margin,
+    # expand_margin, margin, base_ms, req_ms, tok_ms, knee_ms, knee_tokens,
+    # initial_p, min_k).
+    "VLLM_D23_ADAPTIVE_SPEC_CONFIG": lambda: os.environ.get(
+        "VLLM_D23_ADAPTIVE_SPEC_CONFIG", ""
+    ).strip(),
     # Use the pre-created compute Green Context aux stream for Engram host
     # prefetch inside FULL CUDA Graph capture so _engram_lookup_kernel never
     # occupies comm GreenCtx SMs or locks out cooperative RDMA L00 D0.
