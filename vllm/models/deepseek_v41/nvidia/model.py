@@ -1675,8 +1675,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             and not self.fuse_mhc_all_reduce
             and positions.shape[0] > SM12X_DECODE_GEMV.max_rows
         )
+        d26_prefill_mhc_active = str(
+            getattr(envs, "VLLM_D26_PREFILL_MHC_PRENORM_OPT", "0")
+        ).strip().lower() not in ("", "0", "false", "no", "off")
         can_inplace_residual_prefill = (
-            envs.VLLM_D21_MHC_POST_OPT
+            (envs.VLLM_D21_MHC_POST_OPT or d26_prefill_mhc_active)
             and mhc_stream is None
             and capture is None
             and not in_piecewise_cudagraph()
