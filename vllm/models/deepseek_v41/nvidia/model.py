@@ -202,6 +202,7 @@ from .ops.mhc import (
     mhc_all_reduce_max_tokens,
     mhc_boundary_weight,
     mhc_engram_fused_post_pre,
+    mhc_post_cute,
     mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
     mhc_shifted_post_pre,
@@ -211,6 +212,7 @@ from .ops.mhc import (
     supports_ampere_mhc_overlap,
     supports_mhc_all_reduce,
     supports_mhc_overlap,
+    supports_sm120_mhc_post_cute,
     use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
@@ -1831,9 +1833,20 @@ class DeepseekV4DecoderLayer(nn.Module):
                 if capture_previous_aux:
                     previous_aux = aux
             else:
-                previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
-                if capture_previous_aux:
-                    previous_aux = previous_post.mean(dim=1)
+                if supports_sm120_mhc_post_cute(x, residual, post_mix, res_mix):
+                    previous_post, post_aux = mhc_post_cute(
+                        x,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        write_aux=capture_previous_aux,
+                    )
+                    if capture_previous_aux:
+                        previous_aux = post_aux
+                else:
+                    previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
+                    if capture_previous_aux:
+                        previous_aux = previous_post.mean(dim=1)
                 if precomputed_engram is not None:
                     kv_pre, emb_tail = precomputed_engram
                     precomputed_engram = None
@@ -3395,7 +3408,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         flush_pending_chunk_combine()
         if self.fuse_mhc_all_reduce:
             dec_x = boundary_all_reduce(dec_x)
-        dec_res_20 = mhc_post_tilelang(dec_x, dec_res, dec_post_mix, dec_res_mix)
+        if supports_sm120_mhc_post_cute(dec_x, dec_res, dec_post_mix, dec_res_mix):
+            dec_res_20, _ = mhc_post_cute(dec_x, dec_res, dec_post_mix, dec_res_mix)
+        else:
+            dec_res_20 = mhc_post_tilelang(dec_x, dec_res, dec_post_mix, dec_res_mix)
         return (dec_res_20, dec_pre_mix)
 
     def _run_boundary_decoder_subgraph(
@@ -4003,12 +4019,28 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # The last layer has no successor to fold its post into.
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
-        hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
-        if self.end_layer in self.aux_hidden_state_layers:
-            final_aux = hidden_states.mean(dim=1)
-            if self.use_sequence_parallel:
-                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
-            aux_hidden_by_layer[self.end_layer] = final_aux
+        need_final_aux = self.end_layer in self.aux_hidden_state_layers
+        if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
+            hidden_states, final_aux = mhc_post_cute(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                write_aux=need_final_aux,
+            )
+            if need_final_aux:
+                if self.use_sequence_parallel:
+                    final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+                aux_hidden_by_layer[self.end_layer] = final_aux
+        else:
+            hidden_states = mhc_post_tilelang(
+                hidden_states, residual, post_mix, res_mix
+            )
+            if need_final_aux:
+                final_aux = hidden_states.mean(dim=1)
+                if self.use_sequence_parallel:
+                    final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+                aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
 
     def set_token_parallel_step(self, active: bool) -> None:
@@ -4723,9 +4755,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         flush_pending_chunk_combine()
                         if self.fuse_mhc_all_reduce:
                             dec_x = boundary_all_reduce(dec_x)
-                        dec_res_20 = mhc_post_tilelang(
+                        if supports_sm120_mhc_post_cute(
                             dec_x, dec_res, dec_post_mix, dec_res_mix
-                        )
+                        ):
+                            dec_res_20, _ = mhc_post_cute(
+                                dec_x, dec_res, dec_post_mix, dec_res_mix
+                            )
+                        else:
+                            dec_res_20 = mhc_post_tilelang(
+                                dec_x, dec_res, dec_post_mix, dec_res_mix
+                            )
                         dec_pm_19 = dec_pre_mix
                         if self.use_sequence_parallel:
                             dec_res_20 = sp_all_gather(dec_res_20)[:dec_num_tokens]

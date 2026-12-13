@@ -146,6 +146,67 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
         prepare(torch.accelerator.current_device_index(), hidden_size)
 
 
+def supports_sm120_mhc_post_cute(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> bool:
+    """Whether standalone `mhc_post` should take SM120 CuTe DSL
+    `PostOnlyV2Prefetch` (opt-in via `VLLM_D24_MHC_POST_CUTE=1`) instead of
+    TileLang `mhc_post_tilelang`."""
+    if (
+        not getattr(envs, "VLLM_D24_MHC_POST_CUTE", False)
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        not residual.is_cuda
+        or not x.is_cuda
+        or residual.ndim != 3
+        or x.ndim != 2
+        or residual.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or post_layer_mix.dtype != torch.float32
+        or comb_res_mix.dtype != torch.float32
+    ):
+        return False
+    rows = residual.shape[0]
+    return (
+        rows > 0
+        and residual.shape[1] == 4
+        and rows == x.shape[0]
+        and residual.shape[2] == x.shape[1]
+        and residual.shape[2] % 512 == 0
+        and post_layer_mix.shape in ((rows, 4), (rows, 4, 1))
+        and comb_res_mix.shape == (rows, 4, 4)
+    )
+
+
+def mhc_post_cute(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    *,
+    write_aux: bool = False,
+    residual_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run SM120 CuTe DSL `PostOnlyV2Prefetch` for standalone `mhc_post`."""
+    from ..specialized_decode.ampere.mhc import mhc_post_only
+
+    return mhc_post_only(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        write_aux=write_aux,
+        residual_out=residual_out,
+    )
+
+
 def _ampere_mhc(residual: torch.Tensor, norm_weight: torch.Tensor | None) -> bool:
     """Whether a boundary over `residual` takes the SM80 CuTe DSL kernels."""
     if norm_weight is None or not 0 < residual.shape[0] <= ampere_mhc_max_tokens():
@@ -1777,14 +1838,25 @@ def mhc_shifted_post_pre(
         else:
             x = get_tp_group().all_reduce(x)
     if stream is not None:
+        aux: torch.Tensor | None = None
         if layer_input is None:
             assert isinstance(x, torch.Tensor)
-            residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
-        aux = (
-            residual.mean(dim=1)
-            if capture_aux
-            else residual.new_empty(0, residual.shape[-1])
-        )
+            if supports_sm120_mhc_post_cute(x, residual, post_layer_mix, comb_res_mix):
+                residual, aux = mhc_post_cute(
+                    x,
+                    residual,
+                    post_layer_mix,
+                    comb_res_mix,
+                    write_aux=capture_aux,
+                )
+            else:
+                residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+        if aux is None:
+            aux = (
+                residual.mean(dim=1)
+                if capture_aux
+                else residual.new_empty(0, residual.shape[-1])
+            )
         pre_outputs = mhc_pre_delayed_overlap(
             residual,
             fn,

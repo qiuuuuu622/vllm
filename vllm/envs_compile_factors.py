@@ -108,6 +108,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "with per-wave BF16 staging buffers and 1-kernel reduction.",
     "VLLM_D15_DRAFT_EXPERT_PIPELINE": "Enables uneven/2-wave RDMA expert "
     "pipeline for Draft 3L (DSpark) and non-divisible local expert counts.",
+    "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN": "Allows uneven target-layer "
+    "RDMA expert-pipeline wave partitions (e.g. EP16 E=26 9+9+8 or E=27 14+13) "
+    "matching VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES in RDMA and EPLB.",
     "VLLM_D15_D0_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
@@ -153,6 +156,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D21_MHC_POST_OPT": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, Prefill in-place residual and chunk=1024.",
     "VLLM_D22_TP8_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for Pure-TP8 decode up to 256 rows.",
     "VLLM_D23_MHC_OPT": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux Decode dispatch and Prefill Engram in-place residual.",
+    "VLLM_D24_MHC_POST_CUTE": "D24 SM120 CuTe DSL PostOnlyV2Prefetch "
+    "replacement for standalone mhc_post_tilelang boundaries.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "

@@ -2161,6 +2161,114 @@ class PostCollapseV2Prefetch:
                 word = word + stride_words
 
 
+class PostOnlyV2Prefetch:
+    """D24 SM120 standalone mHC post-mix (`vecs_per_thread=2`, `min_blocks=2`,
+    zero shared memory, optional fused stream-mean `write_aux`).
+
+    Mirrors the post-mix prologue of `PostCollapseV2Prefetch` so Engram
+    layers, Target final `_collapse`, Boundary Encoder L19->L20, DSpark final
+    layer, and `mhc_shifted_post_pre` stream fallback run on CuTe DSL instead
+    of TileLang `mhc_post_tilelang`. Issuing both chunk-0 and chunk-1 loads
+    before any global stores keeps in-place `residual_out=residual` race-free.
+    """
+
+    def __init__(
+        self,
+        hidden: int,
+        min_blocks: int = 2,
+        write_aux: bool = False,
+    ):
+        assert hidden % (2 * VEC * 32) == 0
+        self.hidden = hidden
+        self.threads = hidden // (2 * VEC)
+        self.min_blocks = min_blocks
+        self.write_aux = write_aux
+
+    @cute.jit
+    def __call__(
+        self,
+        x: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        residual_out: Int64,
+        aux: Int64,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            x,
+            residual,
+            post,
+            comb,
+            residual_out,
+            aux,
+            rows,
+        ).launch(
+            grid=(rows, 1, 1),
+            block=[self.threads, 1, 1],
+            min_blocks_per_mp=self.min_blocks,
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        residual_out: Int64,
+        aux: Int64,
+        rows: Int32,
+    ):
+        cute.arch.griddepcontrol_launch_dependents()
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        hidden = self.hidden
+
+        q = load_weights4(post + Int64(row) * (HC * 4))
+        c = [
+            load_weights4(comb + (Int64(row) * HC + k) * (HC * 4)) for k in range(HC)
+        ]
+
+        col0 = Int64(tid) * (VEC * 2)
+        col1 = Int64(tid + Int32(self.threads)) * (VEC * 2)
+        row_res = Int64(row) * (HC * hidden * 2)
+        s0 = row_res + col0
+        s1 = row_res + col1
+
+        words0 = [load_words_nc(residual + s0 + j * hidden * 2, 4) for j in range(HC)]
+        cute.arch.griddepcontrol_wait()
+        xs0_w = issue_words_nc(x + Int64(row) * (hidden * 2) + col0, 4)
+        words1 = [issue_words_nc(residual + s1 + j * hidden * 2, 4) for j in range(HC)]
+        xs1_w = issue_words_nc(x + Int64(row) * (hidden * 2) + col1, 4)
+
+        for chunk in cutlass.range_constexpr(2):
+            col_bytes = col0 if chunk == 0 else col1
+            streams = s0 if chunk == 0 else s1
+            words = words0 if chunk == 0 else words1
+            xs = unpack(xs0_w if chunk == 0 else xs1_w)
+            means = [Float32(0.0)] * VEC
+            for j in cutlass.range_constexpr(HC):
+                values = [q[j] * xs[e] for e in range(VEC)]
+                for k in cutlass.range_constexpr(HC):
+                    rk = unpack(words[k])
+                    ckj = c[k][j]
+                    values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
+                out_words, stream_vals = rounded(values)
+                store_words(residual_out + streams + j * hidden * 2, out_words)
+                if cutlass.const_expr(self.write_aux):
+                    if cutlass.const_expr(j == 0):
+                        means = [stream_vals[e] for e in range(VEC)]
+                    else:
+                        means = [means[e] + stream_vals[e] for e in range(VEC)]
+            if cutlass.const_expr(self.write_aux):
+                means = [means[e] * Float32(1.0 / HC) for e in range(VEC)]
+                store_words(aux + Int64(row) * (hidden * 2) + col_bytes, pack(means))
+
+
 class Coefficients:
     """The next pre-, post- and comb mixes; see the module docstring and
     `reference.mhc_coefficients`.
@@ -4908,6 +5016,34 @@ def _d23_mhc_opt_enabled() -> bool:
     )
 
 
+def _d24_mhc_post_cute_enabled() -> bool:
+    return bool(
+        getattr(envs, "VLLM_D24_MHC_POST_CUTE", False)
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    )
+
+
+@cache
+def _post_only_v2_prefetch_kernel(
+    device_index: int,
+    hidden: int,
+    write_aux: bool = False,
+):
+    """D24 SM120 `PostOnlyV2Prefetch` (`min_blocks=2`, zero smem)."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostOnlyV2Prefetch(
+                hidden,
+                min_blocks=2,
+                write_aux=write_aux,
+            ),
+            *(Int64(0),) * 6,
+            Int32(1),
+            _fake_stream(),
+        )
+
+
 @cache
 def _post_collapse_v2_prefetch_kernel(
     device_index: int,
@@ -5463,6 +5599,9 @@ def prepare(device_index: int, hidden: int) -> None:
                         )
             if _d21_mhc_post_opt_enabled():
                 _stats_finish_v2_kernel(device_index)
+        if _d24_mhc_post_cute_enabled() and hidden % (2 * VEC * 32) == 0:
+            for wa in (False, True):
+                _post_only_v2_prefetch_kernel(device_index, hidden, wa)
 
 
 def mhc_stats_finish(
@@ -5776,6 +5915,65 @@ def mhc_post_collapse(
             current_cu_stream(),
         )
     return out, layer_input, aux
+
+
+def mhc_post_only(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    *,
+    write_aux: bool = False,
+    residual_out: torch.Tensor | None = None,
+    aux: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Standalone CuTe DSL mHC post-mix
+    (`r'[j] = post[j] * x + sum_k comb[k, j] * r[k]`), optionally fusing the
+    `r'.mean(dim=1)` aux stream output on SM120."""
+    rows, hc, hidden = residual.shape
+    assert hc == HC and residual.dtype == torch.bfloat16 and x.dtype == torch.bfloat16
+    assert hidden % (2 * VEC * 32) == 0
+    x_c = x.contiguous()
+    res_c = residual.contiguous()
+    post_c = post_mix.reshape(rows, HC).contiguous()
+    comb_c = comb_mix.contiguous()
+    assert x_c.shape == (rows, hidden)
+    assert post_c.dtype == comb_c.dtype == torch.float32
+    device = res_c.device
+    if residual_out is None:
+        out = torch.empty_like(res_c)
+    else:
+        assert (
+            residual_out.shape == res_c.shape
+            and residual_out.dtype == torch.bfloat16
+            and residual_out.device == device
+            and residual_out.is_contiguous()
+        )
+        out = residual_out
+    if aux is None:
+        aux = torch.empty(
+            (rows if write_aux else 0, hidden), dtype=torch.bfloat16, device=device
+        )
+    else:
+        assert (
+            aux.shape == (rows if write_aux else 0, hidden)
+            and aux.dtype == torch.bfloat16
+            and aux.device == device
+            and aux.is_contiguous()
+        )
+    if rows == 0:
+        return out, aux
+    _post_only_v2_prefetch_kernel(device.index, hidden, write_aux)(
+        Int64(x_c.data_ptr()),
+        Int64(res_c.data_ptr()),
+        Int64(post_c.data_ptr()),
+        Int64(comb_c.data_ptr()),
+        Int64(out.data_ptr()),
+        _address(aux),
+        Int32(rows),
+        current_cu_stream(),
+    )
+    return out, aux
 
 
 def mhc_coefficients(
