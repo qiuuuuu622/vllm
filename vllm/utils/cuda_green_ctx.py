@@ -257,11 +257,30 @@ def plan_disjoint_comm_group_sms(
     c_grp = _ceil_align(comb_sms)
     if d_grp + c_grp <= aligned_total:
         return (d_grp, c_grp)
-    # Clamp combine partition to remaining aligned budget (mirrors shared-ctx clamp).
-    c_clamped = aligned_total - d_grp
-    if c_clamped < min_sm_count:
-        return None
-    return (d_grp, c_clamped)
+    # Ceil-aligning both sides overflowed `aligned_total` (e.g. disp=12, comb=20
+    # within 32 SMs on SM120 where alignment=8 yields ceil 16+24=40 > 32).
+    # Preserve the caller's asymmetry direction rather than blindly clamping
+    # combine down to symmetric (16, 16).
+    max_single = aligned_total - min_sm_count
+    if comb_sms > disp_sms:
+        c_prior = min(c_grp, max_single)
+        d_prior = aligned_total - c_prior
+        if d_prior >= min_sm_count:
+            return (d_prior, c_prior)
+    elif disp_sms > comb_sms:
+        d_prior = min(d_grp, max_single)
+        c_prior = aligned_total - d_prior
+        if c_prior >= min_sm_count:
+            return (d_prior, c_prior)
+    else:
+        half = aligned_total // 2
+        if half >= min_sm_count and half % sm_alignment == 0:
+            return (half, half)
+        c_prior = min(_ceil_align(half), max_single)
+        d_prior = aligned_total - c_prior
+        if d_prior >= min_sm_count:
+            return (d_prior, c_prior)
+    return None
 
 
 def resolve_disjoint_comm_group_sms(

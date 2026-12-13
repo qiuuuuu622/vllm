@@ -101,6 +101,7 @@ from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
     maybe_execute_in_parallel,
 )
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV41IndexerBackend,
@@ -702,10 +703,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
         self.aux_stream_list = aux_stream_list
-        # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
-        # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
-        # before post-GEMM starts.
-        self.ln_events = [torch.cuda.Event() for _ in range(4)]
+        # [0]: GEMM / V4 DAG start event; [1..2]: aux 0/1 done events;
+        # [3]: qr-ready / post-GEMM event; [4]: indexer K-ready event (V4 DAG).
+        self.ln_events = [torch.cuda.Event() for _ in range(5)]
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
         # ---- Attention / KV-cache setup ----
@@ -1249,6 +1249,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         else:
             if pending_mhc_tail is not None:
                 pending_mhc_tail[1]()
+            if (
+                not (self.token_parallel and self.use_pcp)
+                and not q_box
+                and self._can_use_d16_overlap_v4(hidden_states)
+            ):
+                return self._forward_d16_overlap_v4(
+                    hidden_states,
+                    positions,
+                    quantized_hidden_states=quantized_hidden_states,
+                )
             qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
                 hidden_states,
                 quantized_hidden_states=quantized_hidden_states,
@@ -2258,6 +2268,208 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
 
         return qr_kv, kv_score, indexer_weights
+
+    def _can_use_d16_overlap_v4(self, hidden_states: torch.Tensor) -> bool:
+        """Opt-in `VLLM_D16_OVERLAP_INDEXER_WQB=4`: full 3-stream pipelined DAG
+        overlapping `compressor + _produce_k + insert_cache` (aux 0) and
+        `weights_proj + indexer.forward_q + indexer_op` (aux 1) across the
+        entire `fused_wqa_wkv -> _split_qkv_and_norm -> wq_b -> qnorm_rope_kv_insert`
+        critical path on non-PCP Decode (100% FULL CUDA Graph capture safe)."""
+        if (
+            self.indexer is None
+            or self.use_pcp
+            or torch.compiler.is_compiling()
+            or dbo_should_serialize_comm()
+        ):
+            return False
+        ov_mode = int(os.environ.get("VLLM_D16_OVERLAP_INDEXER_WQB", "0") or "0")
+        if ov_mode != 4:
+            return False
+        max_tokens = int(
+            os.environ.get("VLLM_D16_OVERLAP_MAX_TOKENS", "1024") or "1024"
+        )
+        if hidden_states.shape[0] > max_tokens:
+            return False
+        aux_streams = self.aux_stream_list
+        if aux_streams is None or len(aux_streams) < 2 or len(self.ln_events) < 5:
+            return False
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return False
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+        return BreakableCUDAGraphCapture.current() is None
+
+    def _forward_d16_overlap_v4(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        quantized_hidden_states: QuantizedActivation | None = None,
+    ) -> torch.Tensor:
+        """Execute the 3-stream pipelined attention + DSA indexer DAG.
+
+        Stream schedule (all events pre-allocated in `self.ln_events[0..4]`):
+          - `main`:  `fused_wqa_wkv` -> `_split_qkv_and_norm` -> record(`ev_qr`)
+                     -> `_wq_b_proj` -> `_fused_qnorm_rope_kv_insert`
+                     -> wait(`ev_aux0`, `ev_aux1`) -> `forward_mqa` -> `_o_proj`
+          - `aux_0` (when `compressor is not None`):
+                     wait(`ev_start`) -> `compressor.fused_wkv_wgate`
+                     -> `compressor(kv_score, positions)`
+                     -> (if `indexer.owns_k`) `indexer._produce_k(...)`
+                     -> record(`ev_k_ready`)
+                     -> `compressor.insert_cache(...)` -> record(`ev_aux0`)
+          - `aux_1`: wait(`ev_start`) -> `indexer.weights_proj(hidden_states)`
+                     -> wait(`ev_qr`) -> `indexer.forward_q(...)`
+                     -> (if `k_on_aux0`) wait(`ev_k_ready`)
+                     -> `indexer.indexer_op(...)` -> record(`ev_aux1`)
+        """
+        indexer = self.indexer
+        assert indexer is not None
+        compressor = self.compressor
+        aux_streams = self.aux_stream_list
+        assert aux_streams is not None and len(aux_streams) >= 2
+        aux0, aux1 = aux_streams[0], aux_streams[1]
+        ev_start = self.ln_events[0]
+        ev_aux0_done = self.ln_events[1]
+        ev_aux1_done = self.ln_events[2]
+        ev_qr_ready = self.ln_events[3]
+        ev_k_ready = self.ln_events[4]
+
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        main_stream = current_stream()
+
+        # Check short-context fast path identically to `DeepseekV4Indexer.forward`.
+        indexer_metadata = cast(Any, attn_metadata[indexer.k_cache.prefix])
+        short_context = (
+            indexer_metadata.max_seq_len // indexer.compress_ratio
+            <= indexer.topk_tokens
+            and not torch.cuda.is_current_stream_capturing()
+            and not in_cudagraph_capture_warmup()
+        )
+
+        # Keep intermediate tensors referenced on host until both aux streams
+        # join back onto `main_stream` so CUDA caching allocator never reuses
+        # their storage prematurely.
+        kv_score: torch.Tensor | None = None
+        latent: torch.Tensor | None = None
+        indexer_weights: torch.Tensor | None = None
+        idx_q: torch.Tensor | None = None
+        idx_qs: torch.Tensor | None = None
+        idx_w: torch.Tensor | None = None
+
+        ev_start.record(main_stream)
+        ran_aux0 = compressor is not None
+        k_on_aux0 = ran_aux0 and indexer.owns_k
+
+        # 1. Fork `aux_0`: compressor + indexer K production (independent of
+        #    `fused_wqa_wkv`, `qr`, `wq_b`). Move `compressor.insert_cache`
+        #    AFTER `ev_k_ready` so it overlaps `indexer_op` instead of delaying it.
+        if ran_aux0:
+            assert compressor is not None
+            aux0.wait_event(ev_start)
+            with torch.cuda.stream(aux0):
+                kv_score = self._compressor_kv_score(hidden_states)
+                latent = compressor(kv_score, positions)
+                if k_on_aux0:
+                    indexer._produce_k(latent, positions, self.indexer_rotary_emb)
+                    ev_k_ready.record(aux0)
+                compressor.insert_cache(latent, positions, self.rotary_emb)
+                ev_aux0_done.record(aux0)
+
+        # 2. Fork `aux_1` first stage: `indexer.weights_proj` overlaps
+        #    `fused_wqa_wkv_gemm` on `main_stream`.
+        aux1.wait_event(ev_start)
+        if not short_context:
+            with torch.cuda.stream(aux1):
+                indexer_weights, _ = indexer.weights_proj(hidden_states)
+
+        # 3. Main stream Stage A: `fused_wqa_wkv` -> `_split_qkv_and_norm`.
+        qr_kv = self._fused_wqa_wkv_gemm(
+            hidden_states,
+            quantized_hidden_states=quantized_hidden_states,
+        )
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        ev_qr_ready.record(main_stream)
+
+        # 4. Continue `aux_1`: launch `indexer.forward_q` + `indexer_op`
+        #    immediately once `qr` is ready, overlapping main-stream `wq_b` +
+        #    `_fused_qnorm_rope_kv_insert` AND `aux_0`'s `compressor.insert_cache`.
+        with torch.cuda.stream(aux1):
+            if short_context:
+                if k_on_aux0:
+                    aux1.wait_event(ev_k_ready)
+                assert indexer.topk_indices_buffer is not None
+                num_active = (
+                    indexer_metadata.num_decode_tokens
+                    + indexer_metadata.num_prefill_tokens
+                )
+                if num_active > 0:
+                    fill_short_context_topk_indices[(num_active,)](
+                        dbo_token_rows(indexer.topk_indices_buffer),
+                        positions,
+                        TOP_K=indexer.topk_tokens,
+                        COMPRESS_RATIO=indexer.compress_ratio,
+                        PADDED_TOP_K=triton.next_power_of_2(indexer.topk_tokens),
+                        num_warps=8,
+                    )
+            else:
+                aux1.wait_event(ev_qr_ready)
+                assert indexer_weights is not None
+                idx_q, idx_qs, idx_w = indexer.forward_q(
+                    qr,
+                    qr_scale,
+                    indexer_weights,
+                    positions,
+                    self.indexer_rotary_emb,
+                )
+                if k_on_aux0:
+                    aux1.wait_event(ev_k_ready)
+                if idx_q is not None:
+                    assert idx_w is not None
+                    q_quant_d16 = (idx_q, idx_qs) if idx_qs is not None else idx_q
+                    indexer.indexer_op(hidden_states, q_quant_d16, None, idx_w)
+            ev_aux1_done.record(aux1)
+
+        # 5. Main stream Stage B: `wq_b` + `_fused_qnorm_rope_kv_insert`,
+        #    concurrent with `aux_0` (`compressor.insert_cache`) and `aux_1`
+        #    (`indexer.forward_q` + `indexer_op`).
+        q_roped = False
+        if qr_scale is None:
+            q_try = self._try_prefill_wq_b_rope(qr, positions)
+            if q_try is not None:
+                q_proj = q_try
+                q_roped = True
+            else:
+                q_proj = self._wq_b_proj(qr, qr_scale)
+        else:
+            q_proj = self._wq_b_proj(qr, qr_scale)
+        q = q_proj.view(-1, self.n_local_heads, self.head_dim)
+        q = self._fused_qnorm_rope_kv_insert(
+            q, kv, positions, attn_metadata, q_pre_roped=q_roped
+        )
+        attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
+
+        # 6. Join both aux streams before `forward_mqa` reads compressed KV and
+        #    `topk_indices_buffer`.
+        if ran_aux0:
+            main_stream.wait_event(ev_aux0_done)
+        main_stream.wait_event(ev_aux1_done)
+        # Keep cross-stream temporaries alive past the stream joins.
+        del kv_score, latent, indexer_weights, idx_q, idx_qs, idx_w
+
+        self._sparse_indexer_and_attn(
+            hidden_states,
+            None,
+            None,
+            None,
+            q,
+            kv,
+            positions,
+            attn_out,
+        )
+        return self._o_proj(attn_out, positions)
 
     def _compressor_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
         compressor = self.compressor

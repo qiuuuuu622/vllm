@@ -29,6 +29,7 @@ import functools
 import logging
 import os
 import statistics
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -974,6 +975,119 @@ def _build_sm120_bf16_kernel_cls():
 _cute_kernel_cls: Any = None
 _cute_compiled_cache: dict[tuple[int, int, Sm120Bf16TileConfig], Any] = {}
 _sm_count_cache: dict[int, int] = {}
+_d16_lmhead_registered_layers: list[tuple[weakref.ref[torch.nn.Module], int]] = []
+_d16_lmhead_registered_shapes: set[tuple[int, int, int, int]] = set()
+
+
+def d16_bf16_lm_head_tile_configs(
+    n: int, k: int, mode: int
+) -> list[tuple[int, Sm120Bf16TileConfig]]:
+    """Return deduplicated `(rep_m, Sm120Bf16TileConfig)` entries reachable by
+    `d16_bf16_lm_head_forward` for `(n, k, mode)`."""
+    if mode not in (2, 3):
+        return []
+    rep_ms = (
+        (32, 96, 144, 192, 256, 288, 320, 336, 384)
+        if mode == 2
+        else (96, 144, 192, 256, 288, 320, 336, 384)
+    )
+    configs: list[tuple[int, Sm120Bf16TileConfig]] = []
+    seen: set[Sm120Bf16TileConfig] = set()
+    for rep_m in rep_ms:
+        cfg = select_sm120_bf16_tile(rep_m, n, k)
+        if cfg in seen or k % cfg.tile_k != 0:
+            continue
+        seen.add(cfg)
+        configs.append((rep_m, cfg))
+    return configs
+
+
+def register_d16_bf16_lm_head_layer(layer: torch.nn.Module, mode: int) -> None:
+    """Register a prepared LM head layer for startup CuTe-DSL tile warmup."""
+    weight = getattr(layer, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+        return
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    dev_idx = int(weight.device.index or 0) if weight.is_cuda else -1
+    _d16_lmhead_registered_shapes.add((dev_idx, n, k, int(mode)))
+    for ref, existing_mode in _d16_lmhead_registered_layers:
+        if ref() is layer and existing_mode == mode:
+            return
+    _d16_lmhead_registered_layers.append((weakref.ref(layer), int(mode)))
+
+
+def warm_d16_bf16_lm_head() -> int:
+    """Pre-compile every reachable `D16Sm120Bf16LmHeadKernel` tile config so
+    live decode steps never trigger CuTe-DSL JIT compilation."""
+    if os.getenv("VLLM_D25_WARMUP_D16_LMHEAD", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return 0
+    if not is_cutedsl_available("d16_bf16_lmhead"):
+        return 0
+
+    targets: dict[tuple[int, int, int, int], torch.Tensor | None] = {}
+    alive_refs: list[tuple[weakref.ref[torch.nn.Module], int]] = []
+    for ref, mode in _d16_lmhead_registered_layers:
+        layer = ref()
+        if layer is None:
+            continue
+        alive_refs.append((ref, mode))
+        weight = getattr(layer, "weight", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and weight.dtype == torch.bfloat16
+            and weight.is_cuda
+            and weight.is_contiguous()
+        ):
+            key = (
+                int(weight.device.index or 0),
+                int(weight.shape[0]),
+                int(weight.shape[1]),
+                int(mode),
+            )
+            targets[key] = weight
+    _d16_lmhead_registered_layers[:] = alive_refs
+
+    for shape_key in _d16_lmhead_registered_shapes:
+        if shape_key[0] >= 0 and shape_key not in targets:
+            targets[shape_key] = None
+
+    compiled = 0
+    for (dev_idx, n, k, mode), weight in targets.items():
+        configs = d16_bf16_lm_head_tile_configs(n, k, mode)
+        missing = [
+            (rep_m, cfg)
+            for rep_m, cfg in configs
+            if (n, k, cfg) not in _cute_compiled_cache
+        ]
+        if not missing:
+            continue
+        device = torch.device("cuda", dev_idx)
+        max_m = max(rep_m for rep_m, _ in missing)
+        w_buf = (
+            weight
+            if weight is not None
+            else torch.empty((n, k), dtype=torch.bfloat16, device=device)
+        )
+        x_buf = torch.zeros((max_m, k), dtype=torch.bfloat16, device=device)
+        out_buf = torch.empty((max_m, n), dtype=torch.bfloat16, device=device)
+        for rep_m, cfg in missing:
+            if (n, k, cfg) in _cute_compiled_cache:
+                continue
+            res = run_sm120_cute_bf16_lmhead(
+                x_buf[:rep_m], w_buf, out=out_buf[:rep_m], cfg=cfg
+            )
+            if res is not None:
+                compiled += 1
+        del x_buf, out_buf
+        if weight is None:
+            del w_buf
+    return compiled
 
 
 def _sm_count(device_index: int) -> int:
@@ -1153,6 +1267,7 @@ def prepare_d16_bf16_lm_head(layer: torch.nn.Module) -> bool:
     else:
         layer._d16_weight_t = None
 
+    register_d16_bf16_lm_head_layer(layer, mode)
     logger.info_once(
         "D16 pure-BF16 SM120 lm_head enabled (mode=%d, shape=%dx%d, extra_nn=%s).",
         mode,

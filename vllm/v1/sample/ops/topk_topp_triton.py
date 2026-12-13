@@ -28,6 +28,7 @@ every batch size and k/p mix.
 """
 
 import functools
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -175,6 +176,33 @@ def register_warmups() -> None:
     if _supported_device():
         _levels_warmup.register_warmup()
         _filter_warmup.register_warmup()
+
+
+def warmup_capacity(
+    device: torch.device,
+    vocab: int,
+    dtypes: tuple[torch.dtype, ...] = (torch.float32, torch.bfloat16),
+) -> int:
+    """Pre-populate `_CAPACITY` (and compile `_filter_kernel`) for each logit
+    dtype so live BF16/FP32 sampling never runs cooperative occupancy probes."""
+    if not _supported_device() or device.type != "cuda":
+        return 0
+    b = buffers(device, 1, vocab)
+    k = torch.empty(0, device=device, dtype=torch.int32)
+    p = torch.empty(0, device=device, dtype=torch.float32)
+    temp = torch.empty(0, device=device, dtype=torch.float32)
+    sms = num_sms(device)
+    warmed = 0
+    for dtype in dtypes:
+        logits = torch.empty((1, vocab), device=device, dtype=dtype)
+        _, filter_args = kernel_args(
+            logits, k, p, True, True, b, sms, temp=temp, has_temp=True
+        )
+        key = (device, filter_args["SUPERGROUPS_P2"], dtype)
+        if key not in _CAPACITY:
+            capacity(key, filter_args)
+            warmed += 1
+    return warmed
 
 
 def reset_buffer_cache() -> None:
@@ -1786,13 +1814,30 @@ def _key_value(key):
 # each, every batch size and k/p mix share it).
 
 
-def _warmup_inputs(vllm_config: Any) -> dict[str, Any]:
+def _warmup_inputs(vllm_config: Any) -> list[dict[str, Any]]:
     vocab = vllm_config.model_config.get_vocab_size()
-    return dict(
-        logits=TritonWarmupTensor(torch.float32, shape=(1, vocab)),
-        k=TritonWarmupTensor(torch.int32),
-        p=TritonWarmupTensor(torch.float32),
-    )
+    dtypes: list[torch.dtype] = [torch.float32]
+    model_dtype = getattr(vllm_config.model_config, "dtype", None)
+    if (
+        isinstance(model_dtype, torch.dtype)
+        and model_dtype in (torch.bfloat16, torch.float16)
+        and model_dtype not in dtypes
+    ):
+        dtypes.append(model_dtype)
+    if (
+        os.getenv("VLLM_D15_BF16_SAMPLER", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+        and torch.bfloat16 not in dtypes
+    ):
+        dtypes.append(torch.bfloat16)
+    return [
+        dict(
+            logits=TritonWarmupTensor(dtype, shape=(1, vocab)),
+            k=TritonWarmupTensor(torch.int32),
+            p=TritonWarmupTensor(torch.float32),
+        )
+        for dtype in dtypes
+    ]
 
 
 @triton_kernel_dispatcher_with_warmup(
@@ -1815,4 +1860,7 @@ def _warmup_args(logits: Any, k: Any, p: Any) -> tuple[dict, dict]:
     rows, vocab = logits.shape
     device = torch.device(current_platform.device_type)
     b = buffers(device, rows, vocab)
-    return kernel_args(logits, k, p, True, True, b, num_sms(device))
+    temp = TritonWarmupTensor(torch.float32)
+    return kernel_args(
+        logits, k, p, True, True, b, num_sms(device), temp=temp, has_temp=True
+    )

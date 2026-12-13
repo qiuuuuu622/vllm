@@ -19,6 +19,7 @@ stock FlashMLA and indexer builders they keep
 
 from collections.abc import Callable, Sequence
 from functools import cache
+import os
 from typing import Any
 
 import torch
@@ -125,6 +126,7 @@ class AttnMetadataCudaGraphs:
             cudagraph_mode != CUDAGraphMode.FULL
             or not input_batch.decode_graph_eligible
             or input_batch.max_query_len is not None
+            or input_batch.num_reqs <= 0
         ):
             return None
         query_lens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
@@ -141,11 +143,14 @@ class AttnMetadataCudaGraphs:
         """The keys of the decode steps the FULL decode graphs serve, largest
         first.
 
-        The graphs are the ones `CudaGraphManager` captures, and a step runs
-        the smallest graph that holds its requests. Covers every uniform decode
-        query length from `get_decode_cudagraph_query_lens` (including narrower
-        dynamic speculative decoding tiers) and uniform 1-token steps dispatched
-        to varlen decode FULL graphs.
+        The graphs are the ones `CudaGraphManager` captures. Under `DP == 1`, a
+        step runs the smallest graph that holds its requests. Under `DP > 1`,
+        `sync_cudagraph_and_dp_padding` pads every rank to the cluster-wide max
+        request/token count (and drops `uniform_token_count` to `None` whenever
+        any rank disagrees on uniform `q` or mixes query lengths, dispatching
+        uniform ranks onto varlen FULL decode graphs), so every cross-bucket
+        `(n <= padded)` uniform key and uniform-rank varlen key is included up
+        to `VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS` (default 4096).
         """
         config = self._vllm_config.compilation_config
         query_len = self._decode_query_len
@@ -158,24 +163,49 @@ class AttnMetadataCudaGraphs:
         reqs_by_query_len: dict[int, list[int]] = {}
         for padded, q in shapes:
             reqs_by_query_len.setdefault(q, []).append(padded)
+
+        dp_size = int(
+            getattr(
+                getattr(self._vllm_config, "parallel_config", None),
+                "data_parallel_size",
+                1,
+            )
+            or 1
+        )
+        raw_max_dp = os.environ.get(
+            "VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS", "4096"
+        ).strip()
+        try:
+            max_dp_keys = max(0, int(raw_max_dp))
+        except ValueError:
+            max_dp_keys = 4096
+
         keys: list[GraphKey] = []
         seen: set[GraphKey] = set()
+
+        def _add_key(key: GraphKey, *, bounded: bool = False) -> bool:
+            if key in seen:
+                return True
+            if bounded and max_dp_keys > 0 and len(keys) >= max_dp_keys:
+                return False
+            seen.add(key)
+            keys.append(key)
+            return True
+
+        # 1. Exact smallest-bucket uniform decode keys (required for all DP).
         for q, graph_reqs in reqs_by_query_len.items():
             num_reqs = 1
             for padded in graph_reqs:
                 for n in range(num_reqs, padded + 1):
-                    key = (n, padded, n * q, padded * q)
-                    if key not in seen:
-                        seen.add(key)
-                        keys.append(key)
+                    _add_key((n, padded, n * q, padded * q))
                 num_reqs = padded + 1
-        # Uniform q=1 decode steps (e.g. non-spec decode or P/D 1-token prefill
-        # admission) dispatch to varlen FULL decode graphs when 1 is not in
-        # `query_lens`.
+
+        # Resolve varlen FULL decode graph sizes when varlen decode is enabled.
+        max_num_seqs = self._vllm_config.scheduler_config.max_num_seqs
+        varlen_sizes: list[int] = []
         if (
             shapes
             and query_len > 1
-            and 1 not in reqs_by_query_len
             and getattr(config, "max_decode_cudagraph_capture_requests", None)
             is not None
         ):
@@ -183,19 +213,55 @@ class AttnMetadataCudaGraphs:
                 self._vllm_config, "get_varlen_decode_cudagraph_token_sizes", None
             )
             if callable(get_varlen_sizes):
-                max_num_seqs = self._vllm_config.scheduler_config.max_num_seqs
-                varlen_sizes = get_varlen_sizes(query_len)
-                num_reqs = 1
-                for padded_tokens in varlen_sizes:
-                    if num_reqs > max_num_seqs:
-                        break
-                    padded_reqs = min(padded_tokens, max_num_seqs)
-                    for n in range(num_reqs, padded_reqs + 1):
-                        key = (n, padded_reqs, n, padded_tokens)
-                        if key not in seen:
-                            seen.add(key)
-                            keys.append(key)
-                    num_reqs = padded_reqs + 1
+                varlen_sizes = list(get_varlen_sizes(query_len))
+
+        # 2. Smallest-bucket varlen FULL decode keys for uniform steps that have
+        # no uniform graph (e.g. q=1 admission or intermediate q, or n above a
+        # uniform graph's token cap).
+        if varlen_sizes:
+            all_uniform_qs = list(range(1, query_len + 1))
+            for q in all_uniform_qs:
+                max_uniform_n = max(reqs_by_query_len[q]) if q in reqs_by_query_len else 0
+                start_n = max_uniform_n + 1
+                if start_n > max_num_seqs:
+                    continue
+                for n in range(start_n, max_num_seqs + 1):
+                    tok = n * q
+                    for padded_tokens in varlen_sizes:
+                        padded_reqs = min(padded_tokens, max_num_seqs)
+                        if padded_reqs >= n and padded_tokens >= tok:
+                            _add_key((n, padded_reqs, tok, padded_tokens))
+                            break
+
+        # 3. DP > 1 cross-bucket padding: another DP rank can push this rank
+        # into any larger uniform bucket `(padded, padded*q)` or into any varlen
+        # FULL decode bucket `(padded_reqs, padded_tokens)` when ranks disagree
+        # on uniform `q` (e.g. a rank admits a q=1 request or mixes drafts).
+        if dp_size > 1:
+            # 3a. Cross-bucket uniform decode keys: 1 <= n <= padded.
+            for q, graph_reqs in reqs_by_query_len.items():
+                for padded in graph_reqs:
+                    for n in range(1, padded + 1):
+                        if not _add_key((n, padded, n * q, padded * q), bounded=True):
+                            break
+            # 3b. Cross-bucket varlen FULL decode keys: prioritize primary
+            # query lengths (captured uniform `q`s and `q=1`), then any
+            # remaining intermediate `q` in 2..query_len-1.
+            if varlen_sizes:
+                primary_qs = sorted({1, *reqs_by_query_len.keys()})
+                extra_qs = [
+                    q for q in range(2, query_len + 1) if q not in primary_qs
+                ]
+                for q in (*primary_qs, *extra_qs):
+                    for padded_tokens in varlen_sizes:
+                        padded_reqs = min(padded_tokens, max_num_seqs)
+                        max_n = min(padded_reqs, padded_tokens // q)
+                        for n in range(1, max_n + 1):
+                            if not _add_key(
+                                (n, padded_reqs, n * q, padded_tokens), bounded=True
+                            ):
+                                break
+
         keys.sort(key=lambda k: (k[3], k[1], k[0]), reverse=True)
         return keys
 
@@ -237,7 +303,10 @@ class AttnMetadataCudaGraphs:
         if entry is None:
             logger.warning_once(
                 "DeepSeek-V4.1: a FULL decode step has no recorded "
-                "attention-metadata build; building it eagerly."
+                "attention-metadata build (key=%s, recorded=%d); "
+                "building it eagerly.",
+                key,
+                len(self._graphs),
             )
             return None
         graph, attn_metadata = entry

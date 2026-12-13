@@ -659,6 +659,7 @@ def maybe_make_prepare_finalize(
         pipeline_combine_stream = None
         pipeline_moe_stream = None
         pipeline_moe_green_sms: int | None = None
+        pipeline_comm_green_sms: int | None = None
         pipeline_last_combine_stream = None
         pipeline_dispatch_out_cache = None
         chunk_pipeline_comm_sms: tuple[int, int] | None = None
@@ -746,6 +747,12 @@ def maybe_make_prepare_finalize(
                 and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX
             )
             ep_green_ctx = None
+            prefer_exact_asym_shared = (
+                os.environ.get("VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM", "0")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
             if ep_green_req > 0:
                 if want_disjoint_comm_ctx:
                     disjoint_req = cuda_green_ctx.resolve_disjoint_comm_group_sms(
@@ -753,6 +760,31 @@ def maybe_make_prepare_finalize(
                         disp_sms=disp_sms_override,
                         comb_sms=comb_sms_override,
                     )
+                    exact_asym_clamped = (
+                        prefer_exact_asym_shared
+                        and disjoint_req is not None
+                        and disp_sms_override is not None
+                        and comb_sms_override is not None
+                        and disp_sms_override > 0
+                        and comb_sms_override > 0
+                        and disp_sms_override + comb_sms_override <= ep_green_req
+                        and (
+                            disp_sms_override > disjoint_req[0]
+                            or comb_sms_override > disjoint_req[1]
+                        )
+                    )
+                    if exact_asym_clamped:
+                        logger.info_once(
+                            "D25-C: exact asymmetric comm split D=%d/C=%d within "
+                            "%d SMs would clamp under hardware-aligned disjoint "
+                            "partitions %s; using shared %d-SM comm GreenCtx.",
+                            disp_sms_override,
+                            comb_sms_override,
+                            ep_green_req,
+                            disjoint_req,
+                            ep_green_req,
+                        )
+                        disjoint_req = None
                     if disjoint_req is not None:
                         ep_green_ctx = (
                             cuda_green_ctx.maybe_create_comm_compute_green_ctx(
@@ -761,7 +793,7 @@ def maybe_make_prepare_finalize(
                                 force_enable=True,
                             )
                         )
-                    else:
+                    elif not exact_asym_clamped:
                         logger.warning_once(
                             "Cannot partition comm GreenCtx (%d SMs, disp=%s, "
                             "comb=%s) into two hardware-aligned disjoint comm "
@@ -776,6 +808,8 @@ def maybe_make_prepare_finalize(
                         comm_sms=ep_green_req,
                         force_enable=True,
                     )
+            if ep_green_ctx is not None:
+                pipeline_comm_green_sms = ep_green_ctx.comm_sms
             if ep_green_ctx is not None:
                 if "VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS" in os.environ:
                     overlap_sms = min(overlap_sms, ep_green_ctx.comm_sms)
@@ -1175,6 +1209,7 @@ def maybe_make_prepare_finalize(
             pipeline_combine_stream=pipeline_combine_stream,
             pipeline_moe_stream=pipeline_moe_stream,
             pipeline_moe_green_sms=pipeline_moe_green_sms,
+            pipeline_comm_green_sms=pipeline_comm_green_sms,
             pipeline_last_combine_stream=pipeline_last_combine_stream,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,

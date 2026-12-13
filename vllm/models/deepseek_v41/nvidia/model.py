@@ -1752,11 +1752,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             assert isinstance(x, torch.Tensor)
             layer_hash_ids = engram_hashes[:, self.engram.layer_hash_index]
             try:
+                _d15_dec_ovl = int(
+                    getattr(envs, "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", 0)
+                )
+                _allow_prefill_engram_ovl = (
+                    envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2 and mhc_stream is None
+                )
+                _allow_decode_engram_ovl = _d15_dec_ovl >= 2
                 if (
                     precomputed_engram is None
                     and has_pending_chunk_combine()
-                    and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
-                    and mhc_stream is None
+                    and (_allow_prefill_engram_ovl or _allow_decode_engram_ovl)
                     and not self.fuse_mhc_all_reduce
                     and not self.use_sequence_parallel
                     and not self.token_parallel_step
@@ -1764,7 +1770,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                     and hasattr(self.engram, "try_precompute_wkv_cublas")
                 ):
                     precomputed_engram = self.engram.try_precompute_wkv_cublas(
-                        layer_hash_ids
+                        layer_hash_ids,
+                        allow_capture=_allow_decode_engram_ovl,
                     )
             finally:
                 flush_pending_chunk_combine()

@@ -1096,6 +1096,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline_combine_stream: torch.cuda.Stream | None = None,
         pipeline_moe_stream: torch.cuda.Stream | None = None,
         pipeline_moe_green_sms: int | None = None,
+        pipeline_comm_green_sms: int | None = None,
         pipeline_last_combine_stream: torch.cuda.Stream | None = None,
         dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
@@ -1157,6 +1158,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_combine_stream = pipeline_combine_stream
         self._pipeline_moe_stream = pipeline_moe_stream
         self._pipeline_moe_green_sms = pipeline_moe_green_sms
+        self._pipeline_comm_green_sms = pipeline_comm_green_sms
         self._pipeline_last_combine_stream = pipeline_last_combine_stream
         self._chunk_pipeline_comm_sms = chunk_pipeline_comm_sms
         self._pipeline_wave_local_counts = (
@@ -2335,8 +2337,22 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         buf_last_comb_sms = getattr(
             getattr(self.buffers[-1], "config", None), "combine_num_sms", None
         )
+        c_last_stream_mode = (
+            os.environ.get("VLLM_D25_RDMA_C_LAST_STREAM", "auto").strip().lower()
+        )
+        use_comm_stream_for_c_last = (
+            c_last_stream_mode == "comm"
+            and unchain_active
+            and not self._pipeline_comm_disjoint
+            and disp_stream is not None
+            and self._pipeline_comm_green_sms is not None
+            and isinstance(buf_last_comb_sms, int)
+            and buf_last_comb_sms <= self._pipeline_comm_green_sms
+        )
         use_moe_stream_for_c_last = (
-            unchain_active
+            c_last_stream_mode in ("auto", "moe")
+            and not use_comm_stream_for_c_last
+            and unchain_active
             and use_moe_green_stream
             and self._pipeline_moe_green_sms is not None
             and (
@@ -2344,9 +2360,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        effective_c_last_stream = (
-            moe_stream if use_moe_stream_for_c_last else c_last_stream
-        )
+        if use_comm_stream_for_c_last:
+            effective_c_last_stream = disp_stream
+        elif use_moe_stream_for_c_last:
+            effective_c_last_stream = moe_stream
+        else:
+            effective_c_last_stream = c_last_stream
         num_stage_outs = (
             (num_waves - 1) if unchain_c_mid else (1 if unchain_active else 0)
         )
@@ -2788,6 +2807,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 with torch.cuda.stream(target_c_stream):
                     if target_c_stream is not moe_stream:
                         target_c_stream.wait_event(self._ev_wave_moe[w])
+                    # When C(last) borrows the shared comm GreenCtx (e.g. full
+                    # 32 comm SMs), wait for prior wave combines on that same
+                    # comm GreenCtx so cooperative launch cannot oversubscribe.
+                    if is_last and use_comm_stream_for_c_last and w > 0:
+                        target_c_stream.wait_event(self._ev_wave_c[w - 1])
                     c_w = _combine_wave(
                         w,
                         expert_out_w,

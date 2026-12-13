@@ -1023,5 +1023,48 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             residual = res_shard
         return residual, pre_mix
 
+    def warmup_load(self) -> int:
+        """Compile the fused boundary-cache load Triton kernel(s) at startup
+        without reading or mutating any live KV-cache block."""
+        if (
+            self.kv_cache.numel() == 0
+            or not envs.VLLM_D19_BOUNDARY_LOAD_FUSED
+            or not HAS_TRITON
+            or not self.kv_cache.is_cuda
+            or self.kv_cache.ndim != 4
+            or self.kv_cache.dtype != torch.uint8
+            or self.kv_cache.stride(3) != 1
+        ):
+            return 0
+        dev = self.kv_cache.device
+        res_shard = torch.empty(
+            (1, self.hc_mult, self.local_hidden_size),
+            dtype=self.model_dtype,
+            device=dev,
+        )
+        pre_mix = torch.empty(
+            (1, self.hc_mult),
+            dtype=torch.float32,
+            device=dev,
+        )
+        shard_hidden_bytes = self.shard_hidden_size * get_dtype_size(self.model_dtype)
+        compiled = 0
+        for slot_dtype in (torch.int64, torch.int32):
+            dummy_slots = torch.full((1,), -1, dtype=slot_dtype, device=dev)
+            launch_boundary_cache_load(
+                self.kv_cache,
+                res_shard,
+                pre_mix,
+                dummy_slots,
+                block_size=self.block_size,
+                local_shards=self.local_shards,
+                hc_mult=self.hc_mult,
+                shard_hidden_bytes=shard_hidden_bytes,
+                pre_mix_offset=self.pre_mix_offset,
+                pre_mix_bytes=self.pre_mix_bytes,
+            )
+            compiled += 1
+        return compiled
+
     def forward(self, *args: Any, **kwargs: Any) -> None:
         return None
