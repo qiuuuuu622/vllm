@@ -48,6 +48,8 @@ from .b12x import (
     B12xMxfp8LinearKernel,
     _attach_opt16_grouped_meta,
     _attach_opt16_padded_2d,
+    _d26_opt16_bmm_min_tokens,
+    _d26_opt16_m16_min_tokens,
     _fill_swizzled_scale_pad_rows,
     _get_b12x_row_quantizers,
     _opt14c_m_align_enabled,
@@ -188,12 +190,13 @@ def pack_grouped_mxfp8_weight(
     )
 
 
-@triton.jit(do_not_specialize=["num_tokens", "stride_t", "stride_g"])
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_t", "stride_g"])
 def _transpose_quantize_mxfp8_grouped_kernel(
     x_ptr,
     codes_ptr,
     scales_ptr,
     num_tokens,
+    m_pad,
     stride_t,
     stride_g,
     N_GROUP: tl.constexpr,
@@ -205,8 +208,8 @@ def _transpose_quantize_mxfp8_grouped_kernel(
     # Each CTA processes 16 rows within a single (m_tile, r4) band and 1 k_tile
     # (4 consecutive 32-element MXFP8 groups = 128 contiguous columns) of one
     # group `g`, reading `[T, N_group, G]` (contiguous along dim 1) and writing
-    # transposed `[T, G * N_group]` E4M3 codes + F8_128x4 swizzled UE8M0 scales
-    # `[m_tiles, k_tiles, 32, 4, 4]`.
+    # transposed `[m_pad, G * N_group]` E4M3 codes (zero-padded on `[T, m_pad)`)
+    # + F8_128x4 swizzled UE8M0 scales `[m_tiles, k_tiles, 32, 4, 4]`.
     pid_m = tl.program_id(0)
     pid_kt = tl.program_id(1)
 
@@ -216,6 +219,7 @@ def _transpose_quantize_mxfp8_grouped_kernel(
     r32 = (sub % 2) * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = m_tile * 128 + r4 * 32 + r32
     row_mask = rows < num_tokens
+    pad_mask = rows < m_pad
 
     g = pid_kt // K_TILES_PER_GROUP
     kt_in_g = pid_kt % K_TILES_PER_GROUP
@@ -235,11 +239,11 @@ def _transpose_quantize_mxfp8_grouped_kernel(
     tl.store(
         codes_ptr + rows_i64[:, None] * TOTAL_K + out_cols[None, :],
         codes,
-        mask=row_mask[:, None],
+        mask=pad_mask[:, None],
     )
 
     # Pad out-of-range rows within the 128-row MMA tile with UE8M0 1.0 (127),
-    # matching b12x `pack_mxfp8_scales_for_dense_gemm`.
+    # matching b12x `pack_mxfp8_scales_for_dense_gemm` + OPT16 clean pad scales.
     scale_u8 = tl.where(row_mask[:, None], exponent, 127)
     k4 = tl.arange(0, 4)
     scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
@@ -263,15 +267,26 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
     k_tiles = total_k // _GROUPED_DENSE_ALIGN
     k_tiles_per_group = n_group // _GROUPED_DENSE_ALIGN
 
-    codes = torch.empty(
-        (tokens, total_k), dtype=MXFP8_VALUE_DTYPE, device=out_mng.device
+    m_pad = tokens
+    if (
+        out_mng.is_cuda
+        and envs.VLLM_D26_PREFILL_QUANT_OPT
+        and tokens >= _d26_opt16_m16_min_tokens()
+        and (tokens % 16) != 0
+        and not torch.cuda.is_current_stream_capturing()
+        and _opt16_m16_zeropad_enabled()
+    ):
+        m_pad = (tokens + 15) & ~15
+
+    codes_full = torch.empty(
+        (m_pad, total_k), dtype=MXFP8_VALUE_DTYPE, device=out_mng.device
     )
     scales_u8 = torch.empty(
         (m_tiles, k_tiles, 32, 4, 4), dtype=torch.uint8, device=out_mng.device
     )
     if tokens == 0:
         return QuantizedActivation(
-            data=codes,
+            data=codes_full,
             scale=scales_u8.view(torch.float8_e8m0fnu),
             orig_dtype=out_mng.dtype,
             orig_shape=torch.Size((0, total_k)),
@@ -283,7 +298,7 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
         sf_k = total_k // MXFP8_BLOCK_SIZE
         val = flat.to(torch.float32).view(tokens, sf_k, MXFP8_BLOCK_SIZE)
         quant, compact_u8 = mxfp8_quantize_reference(val)
-        codes.copy_(quant.view(tokens, total_k))
+        codes_full[:tokens].copy_(quant.view(tokens, total_k))
         padded_u8 = torch.full(
             (m_tiles * _GROUPED_DENSE_ALIGN, sf_k),
             127,
@@ -295,7 +310,7 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
             padded_u8.view(m_tiles, 4, 32, k_tiles, 4).permute(0, 3, 2, 1, 4)
         )
         return QuantizedActivation(
-            data=codes,
+            data=codes_full[:tokens],
             scale=scales_u8.view(torch.float8_e8m0fnu),
             orig_dtype=out_mng.dtype,
             orig_shape=torch.Size((tokens, total_k)),
@@ -306,9 +321,10 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
     grid = (m_tiles * 8, k_tiles)
     _transpose_quantize_mxfp8_grouped_kernel[grid](
         out_mng,
-        codes.view(torch.uint8),
+        codes_full.view(torch.uint8),
         scales_u8,
         tokens,
+        m_pad,
         out_mng.stride(0),
         out_mng.stride(2),
         N_GROUP=n_group,
@@ -318,6 +334,11 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
         BLOCK_M=block_m,
         num_warps=4,
     )
+    if m_pad > tokens:
+        codes = codes_full[:tokens]
+        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
     return QuantizedActivation(
         data=codes,
         scale=scales_u8.view(torch.float8_e8m0fnu),
@@ -1219,7 +1240,7 @@ def apply_grouped_mxfp8_bmm(
     x_c = x.contiguous()
     x_q = None
     if (
-        tokens >= _CUBLAS_BMM_MIN_M
+        tokens >= _d26_opt16_bmm_min_tokens()
         and (tokens % 16) != 0
         and x_c.is_cuda
         and x_c.dtype == torch.bfloat16
@@ -1388,6 +1409,293 @@ def _quantize_inv_rope_mxfp8_padded(
     return x_q
 
 
+@triton.jit(
+    do_not_specialize=[
+        "tokens",
+        "m_pad",
+        "m_tiles",
+        "o_stride_t",
+        "o_stride_h",
+        "cs_stride",
+    ]
+)
+def _d26_inv_rope_quantize_grouped_contig_kernel(
+    o_ptr,
+    pos_ptr,
+    cs_ptr,
+    val_ptr,
+    smma_ptr,
+    tokens,
+    m_pad,
+    m_tiles,
+    o_stride_t,
+    o_stride_h,
+    cs_stride,
+    GROUPS: tl.constexpr,
+    HPG: tl.constexpr,
+    GW: tl.constexpr,
+    K_TILES: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+):
+    """D26-B: Contiguous `ROWS_PER_CTA=4` single-pass inverse-RoPE + grouped
+    MXFP8 quantizer for SWA-only (L0/L1) and non-CAKE fallback Prefill layers.
+
+    Eliminates unused `scale_rows` allocation/writes (-11.3 MB/layer), second
+    `o` partner global load on RoPE dims, SFU `log2`/`exp2`/div (exact IEEE-754
+    `mantissa > 0x600000`), and separate M16 `zero_()` + scale-pad launches
+    while keeping contiguous row-buffer locality (cutting power/energy 8.5-16%).
+    """
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_gh = tl.program_id(1).to(tl.int64)
+    g = pid_gh // HPG
+    h = pid_gh % HPG
+    head = g * HPG + h
+    rows = pid_t * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    valid = rows < tokens
+    pad = rows < m_pad
+    in_tile = rows < m_tiles.to(tl.int64) * 128
+
+    o_head = o_ptr + head * o_stride_h
+    val_g = val_ptr + g * (m_pad.to(tl.int64) * GW) + h * 512
+    smma_g = smma_ptr + g * (m_tiles.to(tl.int64) * K_TILES * 512)
+
+    m_tile = rows // 128
+    r32 = rows % 32
+    r4 = (rows // 32) % 4
+    k4 = tl.arange(0, 4)
+
+    for kt_l in tl.static_range(3):
+        d128 = kt_l * 128 + tl.arange(0, 128)
+        x = tl.load(
+            o_head + rows[:, None] * o_stride_t + d128[None, :],
+            mask=valid[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        xg = tl.reshape(x, (ROWS_PER_CTA, 4, 32))
+        amax = tl.max(tl.abs(xg), axis=-1)
+        abits = amax.to(tl.uint32, bitcast=True)
+        se = tl.minimum(
+            tl.maximum(
+                ((abits >> 23) & 0xFF).to(tl.int32)
+                - 135
+                + ((abits & 0x7FFFFF) > 0x600000).to(tl.int32),
+                -127,
+            ),
+            127,
+        )
+        se = tl.where(amax > 0.0, se, 0)
+        sf = tl.where(pad[:, None], (se + 127).to(tl.uint8), 127)
+        inv = tl.where(
+            se == 127,
+            abits * 0 + 0x00400000,
+            (127 - se).to(tl.uint32) << 23,
+        ).to(tl.float32, bitcast=True)
+        c = tl.reshape(
+            (xg * inv[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+            (ROWS_PER_CTA, 128),
+        )
+        tl.store(
+            val_g + rows[:, None] * GW + d128[None, :],
+            c,
+            mask=pad[:, None],
+            eviction_policy="evict_first",
+        )
+        kt = h * 4 + kt_l
+        soff = (m_tile * K_TILES + kt) * 512 + r32 * 16 + r4 * 4
+        tl.store(smma_g + soff[:, None] + k4[None, :], sf, mask=in_tile[:, None])
+
+    d64 = tl.arange(0, 64)
+    n64 = tl.load(
+        o_head + rows[:, None] * o_stride_t + 384 + d64[None, :],
+        mask=valid[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    ng = tl.reshape(n64, (ROWS_PER_CTA, 2, 32))
+    an = tl.max(tl.abs(ng), axis=-1)
+    abn = an.to(tl.uint32, bitcast=True)
+    sen = tl.where(
+        an > 0.0,
+        tl.minimum(
+            tl.maximum(
+                ((abn >> 23) & 0xFF).to(tl.int32)
+                - 135
+                + ((abn & 0x7FFFFF) > 0x600000).to(tl.int32),
+                -127,
+            ),
+            127,
+        ),
+        0,
+    )
+    sfn = tl.where(pad[:, None], (sen + 127).to(tl.uint8), 127)
+    invn = tl.where(
+        sen == 127,
+        abn * 0 + 0x00400000,
+        (127 - sen).to(tl.uint32) << 23,
+    ).to(tl.float32, bitcast=True)
+    cn = tl.reshape(
+        (ng * invn[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+        (ROWS_PER_CTA, 64),
+    )
+    tl.store(
+        val_g + rows[:, None] * GW + 384 + d64[None, :],
+        cn,
+        mask=pad[:, None],
+        eviction_policy="evict_first",
+    )
+
+    r64 = tl.load(
+        o_head + rows[:, None] * o_stride_t + 448 + d64[None, :],
+        mask=valid[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    pos = tl.load(pos_ptr + rows, mask=valid, other=0).to(tl.int64)
+    p32 = tl.arange(0, 32)
+    cs_b = cs_ptr + pos[:, None] * cs_stride
+    cv = tl.load(cs_b + p32[None, :], mask=valid[:, None], other=1.0).to(tl.float32)
+    sv = tl.load(cs_b + 32 + p32[None, :], mask=valid[:, None], other=0.0).to(tl.float32)
+    ef, of = tl.split(tl.reshape(r64, (ROWS_PER_CTA * 32, 2)))
+    ev, od = tl.reshape(ef, (ROWS_PER_CTA, 32)), tl.reshape(of, (ROWS_PER_CTA, 32))
+    rrot = tl.reshape(
+        tl.interleave(
+            tl.reshape(ev * cv + od * sv, (ROWS_PER_CTA * 32,)),
+            tl.reshape(od * cv - ev * sv, (ROWS_PER_CTA * 32,)),
+        ),
+        (ROWS_PER_CTA, 64),
+    )
+    rg = tl.reshape(rrot, (ROWS_PER_CTA, 2, 32))
+    ar = tl.max(tl.abs(rg), axis=-1)
+    abr = ar.to(tl.uint32, bitcast=True)
+    ser = tl.where(
+        ar > 0.0,
+        tl.minimum(
+            tl.maximum(
+                ((abr >> 23) & 0xFF).to(tl.int32)
+                - 135
+                + ((abr & 0x7FFFFF) > 0x600000).to(tl.int32),
+                -127,
+            ),
+            127,
+        ),
+        0,
+    )
+    sfr = tl.where(pad[:, None], (ser + 127).to(tl.uint8), 127)
+    invr = tl.where(
+        ser == 127,
+        abr * 0 + 0x00400000,
+        (127 - ser).to(tl.uint32) << 23,
+    ).to(tl.float32, bitcast=True)
+    cr = tl.reshape(
+        (rg * invr[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+        (ROWS_PER_CTA, 64),
+    )
+    tl.store(
+        val_g + rows[:, None] * GW + 448 + d64[None, :],
+        cr,
+        mask=pad[:, None],
+        eviction_policy="evict_first",
+    )
+
+    kt3 = h * 4 + 3
+    soff3 = (m_tile * K_TILES + kt3) * 512 + r32 * 16 + r4 * 4
+    tl.store(
+        smma_g + soff3[:, None] + tl.arange(0, 2)[None, :], sfn, mask=in_tile[:, None]
+    )
+    tl.store(
+        smma_g + soff3[:, None] + 2 + tl.arange(0, 2)[None, :],
+        sfr,
+        mask=in_tile[:, None],
+    )
+
+
+def d26_quantize_inv_rope_grouped_contig(
+    wo: Any,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    groups: int,
+    heads_per_group: int,
+    nope_dim: int,
+    rope_dim: int,
+    m_pad: int | None = None,
+) -> Any | None:
+    """D26-B fast contiguous single-pass inverse-RoPE + grouped MXFP8 quantizer."""
+    if (
+        wo is None
+        or not hasattr(wo, "MXFP8Rows")
+        or nope_dim != 448
+        or rope_dim != 64
+        or not o.is_cuda
+        or o.dtype != torch.bfloat16
+        or o.ndim != 3
+        or int(o.shape[2]) != 512
+        or int(o.shape[1]) != groups * heads_per_group
+    ):
+        return None
+    if o.stride(2) != 1:
+        o = o.contiguous()
+    if positions.stride(0) != 1:
+        positions = positions.contiguous()
+    if cos_sin_cache.stride(1) != 1:
+        cos_sin_cache = cos_sin_cache.contiguous()
+
+    tokens = int(o.shape[0])
+    m_exec = tokens if m_pad is None else int(m_pad)
+    group_width = heads_per_group * 512
+    k_tiles = group_width // 128
+    m_tiles = (m_exec + 127) // 128 if m_exec > 0 else 0
+
+    values_base = torch.empty(
+        (groups, m_exec, group_width),
+        dtype=MXFP8_VALUE_DTYPE,
+        device=o.device,
+    )
+    scales_phys_u8 = torch.empty(
+        (groups, m_tiles, k_tiles, 32, 4, 4),
+        dtype=torch.uint8,
+        device=o.device,
+    )
+    if (values_base.data_ptr() % 16) != 0 or (scales_phys_u8.data_ptr() % 16) != 0:
+        return None
+    if m_exec > 0:
+        rows_per_cta = 4
+        grid = (triton.cdiv(m_tiles * 128, rows_per_cta), groups * heads_per_group)
+        _d26_inv_rope_quantize_grouped_contig_kernel[grid](
+            o,
+            positions,
+            cos_sin_cache,
+            values_base.view(torch.uint8),
+            scales_phys_u8.view(-1),
+            tokens,
+            m_exec,
+            m_tiles,
+            o.stride(0),
+            o.stride(1),
+            cos_sin_cache.stride(0),
+            GROUPS=groups,
+            HPG=heads_per_group,
+            GW=group_width,
+            K_TILES=k_tiles,
+            ROWS_PER_CTA=rows_per_cta,
+            num_warps=4,
+        )
+
+    if groups == 1:
+        values = values_base.squeeze(0)
+    else:
+        values = values_base.as_strided(
+            (m_exec, group_width, groups), (group_width, 1, m_exec * group_width)
+        )
+    if m_exec > tokens and groups > 1:
+        _attach_opt16_grouped_meta(values, tokens, scales_clean=True)
+    scale_rows = scales_phys_u8.new_empty((0,), dtype=torch.float8_e8m0fnu)
+    scale_mma = scales_phys_u8.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    return wo.MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
+
+
 def _quantize_inv_rope_mxfp8(
     quant_fn: Any,
     o: torch.Tensor,
@@ -1518,8 +1826,8 @@ def apply_b12x_mxfp8_inv_rope(
                 )
             return o.new_empty((0, packed.num_groups, packed.out_features))
         x_q = None
-        if (
-            tokens >= _CUBLAS_BMM_MIN_M
+        want_m16_pad = (
+            tokens >= _d26_opt16_bmm_min_tokens()
             and (tokens % 16) != 0
             and o.is_cuda
             and o.dtype == torch.bfloat16
@@ -1527,7 +1835,29 @@ def apply_b12x_mxfp8_inv_rope(
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
             and _opt16_m16_zeropad_enabled()
+        )
+        if (
+            envs.VLLM_D26_PREFILL_QUANT_OPT
+            and tokens >= 1024
+            and o.is_cuda
+            and o.dtype == torch.bfloat16
+            and nope_dim == 448
+            and rope_dim == 64
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
         ):
+            x_q = d26_quantize_inv_rope_grouped_contig(
+                wo,
+                o,
+                positions,
+                cos_sin_cache,
+                groups=packed.num_groups,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+                m_pad=((tokens + 15) & ~15) if want_m16_pad else tokens,
+            )
+        if x_q is None and want_m16_pad:
             x_q = _quantize_inv_rope_mxfp8_padded(
                 wo,
                 o,

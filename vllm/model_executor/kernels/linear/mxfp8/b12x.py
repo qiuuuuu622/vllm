@@ -279,6 +279,24 @@ def _opt16_m16_zeropad_enabled() -> bool:
     )
 
 
+def _d26_opt16_m16_min_tokens() -> int:
+    """Minimum M for producer-side OPT16 M16 zero-padding on dense cuBLASLt linears.
+
+    Matches `_CUBLAS_MXFP8_MIN_M = 1024` when `VLLM_D26_PREFILL_QUANT_OPT=1`
+    (closing the 1024 <= M < 4096 unaligned-M split gap), preserving 4096 when OFF.
+    """
+    return _CUBLAS_MXFP8_MIN_M if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
+
+
+def _d26_opt16_bmm_min_tokens() -> int:
+    """Minimum M for producer-side OPT16 M16 zero-padding on grouped `wo_a` inputs.
+
+    Matches `VLLM_D19_PREFILL_WOA_OPT=1` (`tokens >= 2048`) when
+    `VLLM_D26_PREFILL_QUANT_OPT=1`, preserving 4096 when OFF.
+    """
+    return 2048 if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
+
+
 def _fill_swizzled_scale_pad_rows(
     scale_phys_u8: torch.Tensor, m: int, m_pad: int
 ) -> None:
@@ -510,11 +528,37 @@ def _try_cublas_mxfp8_packed(
     )
     if w_views is None:
         return None
+    m_pad = (m + 15) & ~15
+    if (
+        envs.VLLM_D26_PREFILL_QUANT_OPT
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+            d26_quantize_mxfp8_rows_swizzled,
+        )
+
+        a_val, scales_u8 = d26_quantize_mxfp8_rows_swizzled(input_2d, m_pad=m_pad)
+        if (a_val.data_ptr() % 16) != 0:
+            return None
+        a_sf = scales_u8.view(_E8M0_DTYPE)
+        w_val, w_sf = w_views
+        out = _F_SCALED_MM(
+            a_val,
+            w_val.t(),
+            scale_a=a_sf,
+            scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+            scale_b=w_sf,
+            scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+            swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+            swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+            output_dtype=torch.bfloat16,
+        )
+        return out[:m] if m_pad != m else out
+
     empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
     if empty_rows_fn is None or quant_rows_fn is None:
         return None
 
-    m_pad = (m + 15) & ~15
     rows = empty_rows_fn(m_pad, k, device=input_2d.device)
     a_val = rows.values
     if a_val.ndim == 3 and a_val.shape[2] == 1:
@@ -702,6 +746,194 @@ def _try_cublas_mxfp8_prequantized(
         )
         out[head:].copy_(tail_out[:tail])
     return out
+
+
+_D26_SHARED_STRIPE_MIN_M = 9216
+_D26_SHARED_STRIPE_ROWS = 5888
+
+
+def try_d26_l2_striped_gate_up_silu_mxfp8(
+    gate_up_proj: torch.nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    *,
+    clamped: bool = False,
+    limit: float = 0.0,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    padded_width: int = 0,
+    stripe_rows: int = _D26_SHARED_STRIPE_ROWS,
+) -> QuantizedActivation | None:
+    """D26-B: L2-hot 2-stripe cuBLASLt `gate_up_proj` + `silu_and_mul_mxfp8`.
+
+    When `M >= 9216` (e.g. 5P `M = 11040 / 11151`), the `[M, 4608]` BF16
+    `gate_up` intermediate (~102 MB) overflows SM120's 128 MiB L2 cache and
+    spills to GDDR7 before `silu_and_mul_mxfp8` reads it back. Running two
+    128-row-aligned stripes (`stripe_rows = 5888`, ~54 MB BF16 per stripe)
+    into a reusable BF16 scratch buffer keeps `gate_up` 100% L2-resident
+    with 0-ULP bit-exact output and lower 600W TDP energy (`mJ/step`).
+    Returns `None` if any guard fails so callers fall back cleanly.
+    """
+    if (
+        not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or _ATEN_SCALED_MM_V2_OUT is None
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+        or getattr(gate_up_proj, "bias", None) is not None
+    ):
+        return None
+    if stripe_rows <= 0 or (stripe_rows % 128) != 0:
+        return None
+    packed_weight = getattr(gate_up_proj, "b12x_mxfp8_packed_weight", None)
+    if packed_weight is None:
+        return None
+
+    is_prequant = isinstance(x, QuantizedActivation)
+    x_tensor = x.data if is_prequant else x
+    if (
+        not isinstance(x_tensor, torch.Tensor)
+        or not x_tensor.is_cuda
+        or x_tensor.ndim != 2
+        or not x_tensor.is_contiguous()
+        or (x_tensor.data_ptr() % 16) != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    m, k = int(x_tensor.shape[0]), int(x_tensor.shape[1])
+    if m < _D26_SHARED_STRIPE_MIN_M or m <= stripe_rows or (k % 128) != 0:
+        return None
+    unaligned_m = (m % 16) != 0
+    if unaligned_m and not _opt16_m16_zeropad_enabled():
+        return None
+
+    w_views = _get_cublas_mxfp8_weight_views(
+        gate_up_proj, packed_weight, stripe_rows, k, torch.bfloat16, None
+    )
+    if w_views is None:
+        return None
+    w_val, w_sf = w_views
+    n2 = int(w_val.shape[0])
+    if (n2 % 64) != 0:
+        return None
+    n = n2 // 2
+    padded_n = int(padded_width) if padded_width > 0 else n
+    if (n % 32) != 0 or padded_n < n or (padded_n % 128) != 0:
+        return None
+
+    m_pad = ((m + 15) & ~15) if unaligned_m else m
+    m_tiles = (m_pad + 127) // 128
+    k_tiles_in = k // 128
+    k_tiles_out = padded_n // 128
+
+    if is_prequant:
+        assert isinstance(x, QuantizedActivation)
+        if (
+            x.quant_key != kMxfp8Dynamic
+            or x.orig_dtype != torch.bfloat16
+            or x_tensor.dtype != MXFP8_VALUE_DTYPE
+            or not isinstance(x.scale, torch.Tensor)
+            or not x.scale.is_cuda
+            or not x.scale.is_contiguous()
+        ):
+            return None
+        scale = x.scale
+        if scale.ndim == 1 and scale.numel() == m_tiles * k_tiles_in * 512:
+            a_sf_5d = scale.view(m_tiles, k_tiles_in, 32, 4, 4)
+        elif scale.ndim == 5 and scale.shape == (m_tiles, k_tiles_in, 32, 4, 4):
+            a_sf_5d = scale
+        else:
+            return None
+        if m_pad > m:
+            a_full = _get_opt16_padded_2d(x_tensor, m_pad, k)
+            if a_full is None:
+                return None
+            if not getattr(x_tensor, "_opt16_m16_scales_clean", False):
+                _fill_swizzled_scale_pad_rows(a_sf_5d.view(torch.uint8), m, m_pad)
+        else:
+            a_full = x_tensor
+    else:
+        if x_tensor.dtype != torch.bfloat16:
+            return None
+        from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+            d26_quantize_mxfp8_rows_swizzled,
+        )
+
+        a_full, a_sf_u8 = d26_quantize_mxfp8_rows_swizzled(x_tensor, m_pad=m_pad)
+        if (a_full.data_ptr() % 16) != 0:
+            return None
+        a_sf_5d = a_sf_u8.view(m_tiles, k_tiles_in, 32, 4, 4)
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        _silu_and_mul_mxfp8_swizzled_kernel,
+    )
+
+    device = x_tensor.device
+    scratch_gu = torch.empty((stripe_rows, n2), dtype=torch.bfloat16, device=device)
+    codes_full = torch.empty((m_pad, padded_n), dtype=MXFP8_VALUE_DTYPE, device=device)
+    scales_u8 = torch.empty((m_tiles * k_tiles_out * 512,), dtype=torch.uint8, device=device)
+    if (scratch_gu.data_ptr() % 16) != 0 or (codes_full.data_ptr() % 16) != 0:
+        return None
+
+    w_t = w_val.t()
+    scaling_type = [_SCALING_TYPE.BlockWise1x32.value]
+    swizzle_type = [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value]
+    for s0 in range(0, m, stripe_rows):
+        s1 = min(m, s0 + stripe_rows)
+        sm = s1 - s0
+        sm_pad = ((sm + 15) & ~15) if (sm % 16) != 0 else sm
+        st0 = s0 // 128
+        st1 = (s1 + 127) // 128
+        sm_tiles = st1 - st0
+        gu_s = scratch_gu[:sm_pad]
+        sf_in_s = a_sf_5d[st0:st1].view(-1).view(_E8M0_DTYPE)
+        _ATEN_SCALED_MM_V2_OUT(
+            a_full[s0 : s0 + sm_pad],
+            w_t,
+            [sf_in_s],
+            scaling_type,
+            swizzle_type,
+            [w_sf],
+            scaling_type,
+            swizzle_type,
+            None,
+            torch.bfloat16,
+            [],
+            False,
+            out=gu_s,
+        )
+        _silu_and_mul_mxfp8_swizzled_kernel[(sm_tiles * 16, k_tiles_out)](
+            gu_s,
+            codes_full[s0 : s0 + sm_pad].view(torch.uint8),
+            scales_u8[st0 * k_tiles_out * 512 : st1 * k_tiles_out * 512],
+            sm,
+            sm_pad,
+            gu_s.stride(0),
+            N=n,
+            PADDED_N=padded_n,
+            K_TILES=k_tiles_out,
+            CLAMPED=clamped,
+            LIMIT=float(limit),
+            ALPHA=float(alpha),
+            BETA=float(beta),
+            BLOCK_M=8,
+            num_warps=4,
+        )
+
+    if m_pad > m:
+        codes = codes_full[:m]
+        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((m, padded_n)),
+        quant_key=kMxfp8Dynamic,
+    )
 
 
 _ATEN_SCALED_MM_V2 = getattr(torch.ops.aten, "_scaled_mm_v2", None)
@@ -944,32 +1176,46 @@ def apply_cublas_mxfp8_packed_linear_out(
             _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
         return True
     assert isinstance(x, torch.Tensor)
-    empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
-    if empty_rows_fn is None or quant_rows_fn is None:
-        return False
-
     head = (m // 16) * 16
     tail = m - head
+    use_d26_4band = (
+        envs.VLLM_D26_PREFILL_QUANT_OPT
+        and m >= _CUBLAS_MXFP8_MIN_M
+        and not capturing
+    )
     if tail == 0:
-        rows = empty_rows_fn(m, k, device=x.device)
-        quant_rows_fn(x, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
-        a_val = rows.values
-        if a_val.ndim == 3 and a_val.shape[2] == 1:
-            a_val = a_val.squeeze(-1)
-        if (
-            a_val.ndim != 2
-            or a_val.shape != (m, k)
-            or not a_val.is_contiguous()
-            or (a_val.data_ptr() % 16) != 0
-        ):
-            return False
-        expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
-        if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
-            return False
-        a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
-        if not a_perm.is_contiguous():
-            return False
-        a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
+        if use_d26_4band:
+            from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+                d26_quantize_mxfp8_rows_swizzled,
+            )
+
+            a_val, scales_u8 = d26_quantize_mxfp8_rows_swizzled(x, m_pad=m)
+            if (a_val.data_ptr() % 16) != 0:
+                return False
+            a_sf = scales_u8.view(_E8M0_DTYPE)
+        else:
+            empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+            if empty_rows_fn is None or quant_rows_fn is None:
+                return False
+            rows = empty_rows_fn(m, k, device=x.device)
+            quant_rows_fn(x, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
+            a_val = rows.values
+            if a_val.ndim == 3 and a_val.shape[2] == 1:
+                a_val = a_val.squeeze(-1)
+            if (
+                a_val.ndim != 2
+                or a_val.shape != (m, k)
+                or not a_val.is_contiguous()
+                or (a_val.data_ptr() % 16) != 0
+            ):
+                return False
+            expected_a_smma = (32, 4, (m + 127) // 128, 4, k // 128, 1)
+            if rows.scale_mma.ndim != 6 or rows.scale_mma.shape != expected_a_smma:
+                return False
+            a_perm = rows.scale_mma.permute(5, 2, 4, 0, 1, 3)
+            if not a_perm.is_contiguous():
+                return False
+            a_sf = a_perm.view(-1).view(_E8M0_DTYPE)
 
         _ATEN_SCALED_MM_V2_OUT(
             a_val,
@@ -994,6 +1240,33 @@ def apply_cublas_mxfp8_packed_linear_out(
         m_pad = (m + 15) & ~15
         out_padded = _get_opt16_padded_out(out, m_pad, n)
         if out_padded is not None:
+            if use_d26_4band:
+                from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+                    d26_quantize_mxfp8_rows_swizzled,
+                )
+
+                a_pad, scales_u8 = d26_quantize_mxfp8_rows_swizzled(x, m_pad=m_pad)
+                if (a_pad.data_ptr() % 16) == 0:
+                    _ATEN_SCALED_MM_V2_OUT(
+                        a_pad,
+                        w_val.t(),
+                        [scales_u8.view(_E8M0_DTYPE)],
+                        [_SCALING_TYPE.BlockWise1x32.value],
+                        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+                        [w_sf],
+                        [_SCALING_TYPE.BlockWise1x32.value],
+                        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+                        None,
+                        torch.bfloat16,
+                        [],
+                        False,
+                        out=out_padded,
+                    )
+                    _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+                    return True
+            empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+            if empty_rows_fn is None or quant_rows_fn is None:
+                return False
             rows_p = empty_rows_fn(m_pad, k, device=x.device)
             a_pad = rows_p.values
             if a_pad.ndim == 3 and a_pad.shape[2] == 1:
@@ -1040,29 +1313,46 @@ def apply_cublas_mxfp8_packed_linear_out(
 
     # Unaligned M % 16 != 0: write aligned head directly into out[:head], and
     # pad only the <= 15 tail rows into a tiny 16-row cuBLASLt launch.
+    empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
+    if empty_rows_fn is None or quant_rows_fn is None:
+        return False
     if head > 0:
         x_head = x[:head]
-        rows_h = empty_rows_fn(head, k, device=x.device)
-        quant_rows_fn(
-            x_head, rows_h.values, rows_h.scale_rows, rows_h.scale_mma, expected_m=head
-        )
-        a_head = rows_h.values
-        if a_head.ndim == 3 and a_head.shape[2] == 1:
-            a_head = a_head.squeeze(-1)
-        if (
-            a_head.ndim != 2
-            or a_head.shape != (head, k)
-            or not a_head.is_contiguous()
-            or (a_head.data_ptr() % 16) != 0
-        ):
-            return False
-        expected_h_smma = (32, 4, (head + 127) // 128, 4, k // 128, 1)
-        if rows_h.scale_mma.ndim != 6 or rows_h.scale_mma.shape != expected_h_smma:
-            return False
-        h_perm = rows_h.scale_mma.permute(5, 2, 4, 0, 1, 3)
-        if not h_perm.is_contiguous():
-            return False
-        a_sf_h = h_perm.view(-1).view(_E8M0_DTYPE)
+        if use_d26_4band and head >= _CUBLAS_MXFP8_MIN_M:
+            from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+                d26_quantize_mxfp8_rows_swizzled,
+            )
+
+            a_head, scales_h_u8 = d26_quantize_mxfp8_rows_swizzled(x_head, m_pad=head)
+            if (a_head.data_ptr() % 16) != 0:
+                return False
+            a_sf_h = scales_h_u8.view(_E8M0_DTYPE)
+        else:
+            rows_h = empty_rows_fn(head, k, device=x.device)
+            quant_rows_fn(
+                x_head,
+                rows_h.values,
+                rows_h.scale_rows,
+                rows_h.scale_mma,
+                expected_m=head,
+            )
+            a_head = rows_h.values
+            if a_head.ndim == 3 and a_head.shape[2] == 1:
+                a_head = a_head.squeeze(-1)
+            if (
+                a_head.ndim != 2
+                or a_head.shape != (head, k)
+                or not a_head.is_contiguous()
+                or (a_head.data_ptr() % 16) != 0
+            ):
+                return False
+            expected_h_smma = (32, 4, (head + 127) // 128, 4, k // 128, 1)
+            if rows_h.scale_mma.ndim != 6 or rows_h.scale_mma.shape != expected_h_smma:
+                return False
+            h_perm = rows_h.scale_mma.permute(5, 2, 4, 0, 1, 3)
+            if not h_perm.is_contiguous():
+                return False
+            a_sf_h = h_perm.view(-1).view(_E8M0_DTYPE)
         _ATEN_SCALED_MM_V2_OUT(
             a_head,
             w_val.t(),

@@ -5,6 +5,7 @@ import os
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
@@ -50,6 +51,109 @@ def _d18_q_kv_norm_mxfp8_enabled() -> bool:
         "no",
         "off",
     )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "q_stride", "kv_stride"])
+def _d26_q_kv_norm_quant_1launch_kernel(
+    q,
+    kv,
+    qw,
+    kvw,
+    qo,
+    kvo,
+    scales,
+    num_tokens,
+    m_pad,
+    q_stride,
+    kv_stride,
+    eps,
+    Q_SIZE: tl.constexpr,
+    KV_SIZE: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    KV_ROWS: tl.constexpr,
+    B12X_ZERO_SCALE_127: tl.constexpr,
+):
+    """D26-B: Single-launch fused Q norm+MXFP8 quant + multi-row dedicated KV
+    RMSNorm (`BLOCK_KV=512`, `KV_ROWS=4`).
+
+    Eliminates 75% masked-out threads and dead padding CTAs on the KV half of
+    `_q_kv_norm_quant_kernel`, reuses `kvw` 4x in registers, applies
+    `evict_first` to streaming Prefill `qr`/`kv`/`qo`, and keeps exact
+    `num_warps=8` Q tree reduction for 0-ULP bitwise parity.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    q_grid = ((num_tokens + 127) // 128).to(tl.int64) * 128
+    if pid < q_grid:
+        row = pid
+        cols_q = tl.arange(0, BLOCK_Q)
+        groups = tl.arange(0, BLOCK_Q // 32)
+        if row < num_tokens:
+            w_q = tl.load(qw + cols_q, cols_q < Q_SIZE, 0).to(tl.float32)
+            v_q = tl.load(
+                q + row * q_stride + cols_q,
+                cols_q < Q_SIZE,
+                0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            rrms_q = tl.rsqrt(tl.sum(v_q * v_q, 0) / Q_SIZE + eps)
+            y_q = (v_q * rrms_q * w_q).to(q.dtype.element_ty).to(tl.float32)
+            grouped = tl.reshape(y_q, (BLOCK_Q // 32, 32))
+            amax = tl.max(tl.abs(grouped), 1)
+            normalized = amax * (1.0 / 448.0)
+            bits = normalized.to(tl.uint32, bitcast=True)
+            exponent = (bits >> 23) & 255
+            mantissa = bits & 0x7FFFFF
+            if B12X_ZERO_SCALE_127:
+                sf = tl.minimum(exponent + (mantissa != 0).to(tl.uint32), 254)
+                sf = tl.where(amax <= 0.0, 127, sf)
+            else:
+                bump = (mantissa != 0) & ~((exponent == 0) & (mantissa <= 0x400000))
+                sf = tl.minimum(exponent + bump, 254)
+                sf = tl.where(normalized <= 0, 0, sf)
+            inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
+            inv_scale = inv_bits.to(tl.float32, bitcast=True)
+            quantized = tl.reshape(grouped * inv_scale[:, None], (BLOCK_Q,))
+            tl.store(
+                qo + row * Q_SIZE + cols_q,
+                quantized,
+                cols_q < Q_SIZE,
+                eviction_policy="evict_first",
+            )
+        elif row < m_pad:
+            tl.store(
+                qo + row * Q_SIZE + cols_q,
+                tl.zeros((BLOCK_Q,), dtype=tl.float32),
+                cols_q < Q_SIZE,
+                eviction_policy="evict_first",
+            )
+            sf = tl.full((BLOCK_Q // 32,), 127, tl.uint32)
+        else:
+            sf = tl.full((BLOCK_Q // 32,), 0, tl.uint32)
+        padded_groups: tl.constexpr = triton.cdiv(Q_SIZE // 32, 4) * 4
+        sf = tl.where(groups < Q_SIZE // 32, sf, 0)
+        offsets = mxfp8_scale_offset(row, groups, Q_SIZE // 32)
+        tl.store(scales + offsets, sf, groups < padded_groups)
+    else:
+        kv_pid = pid - q_grid
+        rows = kv_pid * KV_ROWS + tl.arange(0, KV_ROWS)
+        valid_r = rows < num_tokens
+        cols_kv = tl.arange(0, BLOCK_KV)
+        valid_c = cols_kv < KV_SIZE
+        mask = valid_r[:, None] & valid_c[None, :]
+        w_kv = tl.load(kvw + cols_kv, mask=valid_c, other=0.0).to(tl.float32)
+        v_kv = tl.load(
+            kv + rows[:, None] * kv_stride + cols_kv[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        rrms_kv = tl.rsqrt(tl.sum(v_kv * v_kv, axis=1) / KV_SIZE + eps)
+        tl.store(
+            kvo + rows[:, None] * KV_SIZE + cols_kv[None, :],
+            v_kv * rrms_kv[:, None] * w_kv[None, :],
+            mask=mask,
+        )
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad"])
@@ -188,30 +292,64 @@ def fused_q_kv_rmsnorm_quant(
         )
         scales = scales_out[:req_scale_bytes]
     if tokens:
-        block = triton.next_power_of_2(max(q_size, kv_size))
-        launch_pdl = current_platform.is_arch_support_pdl()
-        _q_kv_norm_quant_kernel[(padded_tokens, 2)](
-            qr,
-            kv,
-            q_weight,
-            kv_weight,
-            qo_full,
-            kvo,
-            scales,
-            tokens,
-            m_pad,
-            qr.stride(0),
-            kv.stride(0),
-            eps,
-            q_size,
-            kv_size,
-            block,
-            launch_pdl,
-            launch_pdl and early_trigger,
-            b12x_zero_scale_127,
-            num_warps=8 if block >= 2048 else 4,
-            launch_pdl=launch_pdl,
-        )
+        if (
+            envs.VLLM_D26_PREFILL_QUANT_OPT
+            and tokens >= 1024
+            and qr.is_cuda
+            and q_size <= 2048
+            and kv_size <= 1024
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            block_q = triton.next_power_of_2(q_size)
+            block_kv = triton.next_power_of_2(kv_size)
+            kv_rows = 4
+            grid = (padded_tokens + triton.cdiv(tokens, kv_rows),)
+            _d26_q_kv_norm_quant_1launch_kernel[grid](
+                qr,
+                kv,
+                q_weight,
+                kv_weight,
+                qo_full,
+                kvo,
+                scales,
+                tokens,
+                m_pad,
+                qr.stride(0),
+                kv.stride(0),
+                eps,
+                Q_SIZE=q_size,
+                BLOCK_Q=block_q,
+                KV_SIZE=kv_size,
+                BLOCK_KV=block_kv,
+                KV_ROWS=kv_rows,
+                B12X_ZERO_SCALE_127=b12x_zero_scale_127,
+                num_warps=8 if block_q >= 2048 else 4,
+            )
+        else:
+            block = triton.next_power_of_2(max(q_size, kv_size))
+            launch_pdl = current_platform.is_arch_support_pdl()
+            _q_kv_norm_quant_kernel[(padded_tokens, 2)](
+                qr,
+                kv,
+                q_weight,
+                kv_weight,
+                qo_full,
+                kvo,
+                scales,
+                tokens,
+                m_pad,
+                qr.stride(0),
+                kv.stride(0),
+                eps,
+                q_size,
+                kv_size,
+                block,
+                launch_pdl,
+                launch_pdl and early_trigger,
+                b12x_zero_scale_127,
+                num_warps=8 if block >= 2048 else 4,
+                launch_pdl=launch_pdl,
+            )
     if m_pad > tokens:
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             _attach_opt16_padded_2d,

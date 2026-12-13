@@ -290,18 +290,21 @@ def _opt14b_alloc_mxfp8_rows(
     # so downstream wo_a runs 8 aligned cuBLASLt launches instead of 16.
     alloc_tokens = num_tokens
     if (
-        num_tokens >= 4096
-        and (num_tokens % 16) != 0
+        (num_tokens % 16) != 0
         and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             _attach_opt16_grouped_meta,
+            _d26_opt16_bmm_min_tokens,
             _fill_swizzled_scale_pad_rows,
             _opt16_m16_zeropad_enabled,
         )
 
-        if _opt16_m16_zeropad_enabled():
+        if (
+            num_tokens >= _d26_opt16_bmm_min_tokens()
+            and _opt16_m16_zeropad_enabled()
+        ):
             alloc_tokens = (num_tokens + 15) & ~15
     m_tiles = (alloc_tokens + 127) // 128
     values_base = torch.empty(
