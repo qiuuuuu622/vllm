@@ -518,12 +518,14 @@ class _SimCompactAwareExperts(mk.FusedMoEExpertsModular):
         max_tokens_per_rank: int,
         num_dispatchers: int,
         expert_multipliers: torch.Tensor,
+        on_before_apply: Any = None,
     ):
         self._local_experts = local_experts
         self._hidden_size = hidden_size
         self._max_tokens = max_tokens_per_rank
         self._num_dispatchers = num_dispatchers
         self._expert_multipliers = expert_multipliers
+        self._on_before_apply = on_before_apply
         self._compact_max_rows: int | None = None
         self.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
         self.apply_calls: list[dict[str, Any]] = []
@@ -624,6 +626,8 @@ class _SimCompactAwareExperts(mk.FusedMoEExpertsModular):
         apply_router_weight_on_input,
     ):
         assert expert_tokens_meta is not None
+        if self._on_before_apply is not None:
+            self._on_before_apply(len(self.apply_calls))
         self.apply_calls.append(
             dict(
                 input_shape=tuple(hidden_states.shape),
@@ -822,15 +826,16 @@ def test_compact_vs_legacy_bit_exact_scenarios(top_k: int, scenario: str):
 def test_compact_chunk_pipeline_2slot_and_3slot_reuse(num_slots: int):
     """Verify 2-slot (FULL_DUPLEX=0) and 3-slot (FULL_DUPLEX=1) continuous reuse
     with deferred combine, non-multiple tail chunks, and bit-exact equality vs
-    legacy padded chunk pipeline."""
+    both legacy padded chunk pipeline and independent serial ground truth."""
     torch.manual_seed(42 + num_slots)
     hidden = 4096
     num_experts = 16
     capacity = 16
     top_k = 6
-    # 4 chunks with non-multiple tail: 16 + 16 + 16 + 11 = 59 tokens
-    total_tokens = 59
-    num_chunks = 4
+    # 5 chunks wrapping all 2-slot & 3-slot buffers with non-multiple tail:
+    # 16 + 16 + 16 + 16 + 11 = 75 tokens
+    total_tokens = 75
+    num_chunks = 5
 
     a1 = torch.randn((total_tokens, hidden), dtype=torch.bfloat16)
     topk_ids = torch.stack(
@@ -844,6 +849,16 @@ def test_compact_chunk_pipeline_2slot_and_3slot_reuse(num_slots: int):
     )
     expert_mults = torch.linspace(0.6, 1.4, num_experts, dtype=torch.float32)
     dummy_w = torch.empty((num_experts, 1), dtype=torch.bfloat16)
+
+    # Independent serial reference (zero pipelining / zero slot reuse).
+    out_ref = torch.empty_like(a1)
+    for tok in range(total_tokens):
+        acc = torch.zeros((hidden,), dtype=torch.float32)
+        for k in range(top_k):
+            e = int(topk_ids[tok, k].item())
+            leaf = (a1[tok].to(torch.float32) * expert_mults[e]).to(torch.bfloat16)
+            acc += leaf.to(torch.float32) * float(topk_weights[tok, k].item())
+        out_ref[tok] = acc.to(torch.bfloat16)
 
     def _run(
         compact: bool,
@@ -871,12 +886,20 @@ def test_compact_chunk_pipeline_2slot_and_3slot_reuse(num_slots: int):
             compact_dispatch=compact,
             experts_per_token=top_k,
         )
+
+        # Model GPU `moe_stream.wait_event(ev_c[c - 2])` before MoE(c) reuses
+        # `expert_out_slots[c % 2]`, while keeping C(c - 1) deferred in flight.
+        def _wait_ev_c_minus_2(chunk_idx: int) -> None:
+            if chunk_idx >= 2:
+                bufs[(chunk_idx - 2) % num_slots].flush_pending_combine()
+
         experts = _SimCompactAwareExperts(
             local_experts=num_experts,
             hidden_size=hidden,
             max_tokens_per_rank=capacity,
             num_dispatchers=1,
             expert_multipliers=expert_mults,
+            on_before_apply=_wait_ev_c_minus_2,
         )
         pf.post_init_setup(experts)
         out = torch.empty_like(a1)
@@ -902,6 +925,8 @@ def test_compact_chunk_pipeline_2slot_and_3slot_reuse(num_slots: int):
     out_legacy, legacy_bufs, legacy_experts = _run(compact=False)
     out_compact, compact_bufs, compact_experts = _run(compact=True)
 
+    assert torch.equal(out_legacy, out_ref)
+    assert torch.equal(out_compact, out_ref)
     assert torch.equal(out_compact, out_legacy)
     # Verify compact dispatch used persistent 6-tensor out= and compact 2D shapes.
     expected_rows = min(num_experts * capacity, capacity * top_k)
