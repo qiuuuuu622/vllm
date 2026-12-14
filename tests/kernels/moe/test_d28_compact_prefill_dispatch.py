@@ -526,7 +526,6 @@ class _SimCompactAwareExperts(mk.FusedMoEExpertsModular):
         self._expert_multipliers = expert_multipliers
         self._compact_max_rows: int | None = None
         self.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
-        self.a2_scale = None
         self.apply_calls: list[dict[str, Any]] = []
 
     @staticmethod
