@@ -47,8 +47,15 @@ def resolve_vocab_shard_layout(
     model: Any, vocab_size: int, tp_rank: int, tp_size: int
 ) -> VocabShardLayout | None:
     """Resolve uniform vocab-shard layout from `model.lm_head`, or None."""
+    if not hasattr(model, "compute_logits_local"):
+        return None
     lm_head = getattr(model, "lm_head", None)
-    if lm_head is None or not hasattr(model, "compute_logits_local"):
+    if lm_head is None:
+        lang_model = getattr(model, "language_model", None)
+        lm_head = (
+            getattr(lang_model, "lm_head", None) if lang_model is not None else None
+        )
+    if lm_head is None:
         return None
     if getattr(lm_head, "tp_size", None) != tp_size:
         return None

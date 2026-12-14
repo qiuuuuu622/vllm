@@ -1102,6 +1102,17 @@ def test_vocab_sharded_single_token_sample_and_gating(monkeypatch) -> None:
     )
     assert lay is not None and lay.shard_width == 16160
 
+    # Multimodal VL wrapper (e.g. DeepseekV41ForConditionalGeneration) stores
+    # lm_head on `model.language_model.lm_head` while exposing compute_logits_local.
+    fake_vl_model = SimpleNamespace(
+        language_model=SimpleNamespace(lm_head=fake_lm_head),
+        compute_logits_local=lambda x: x,
+    )
+    lay_vl = resolve_dspark_vocab_shard_layout(
+        fake_vllm_cfg, fake_vl_model, None, tp_rank=0, tp_size=8
+    )
+    assert lay_vl == lay
+
     # can_verify_step must reject grammar/logprobs/penalties/min_p/top_k.
     verifier = VocabShardedVerifier(
         lay, collective=SimpleNamespace(tp_rank=0, tp_size=8)
