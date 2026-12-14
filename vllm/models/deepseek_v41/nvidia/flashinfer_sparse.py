@@ -13,10 +13,12 @@ from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
+    _require_flashinfer_dsv4_workspace_bytes,
     get_flashinfer_dsv4_workspace,
     packed_block_span,
     pad_to_supported_q_heads,
     required_sm120_sparse_topk,
+    sm120_splitk_workspace_bytes,
 )
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
@@ -997,6 +999,17 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 "Install a FlashInfer build containing "
                 "flashinfer-ai/flashinfer#4380."
             )
+        extra_topk = (
+            vllm_config.model_config.hf_config.index_topk
+            if self.compress_ratio > 0
+            else 0
+        )
+        # Split-K decode needs bf16 partials and fp32 LSEs for up to 64 tokens.
+        _require_flashinfer_dsv4_workspace_bytes(
+            sm120_splitk_workspace_bytes(
+                self.padded_heads, required_topk, extra_topk
+            )
+        )
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
