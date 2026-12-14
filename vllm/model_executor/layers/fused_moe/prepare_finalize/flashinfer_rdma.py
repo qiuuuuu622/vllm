@@ -3496,6 +3496,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             for c in range(num_chunks)
         ]
+        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+            from vllm.distributed.eplb.diag import record_step_actual_chunks
+
+            record_step_actual_chunks([end - start for start, end in chunk_ranges])
 
         # Quantize chunk 0 first so D(0) can launch immediately; chunks 1..N-1
         # quantize on compute_stream while D(0) is in flight over RDMA.

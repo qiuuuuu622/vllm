@@ -297,6 +297,8 @@ if TYPE_CHECKING:
     VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE: int = 0
     VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL: int = 1
     VLLM_EPLB_MIN_MIGRATION_MATCH: bool = False
+    VLLM_D28_EPLB_GEMM_DIAG_INTERVAL: int = 0
+    VLLM_D28_EPLB_GEMM_DIAG_PATH: str = ""
     VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX: bool = True
@@ -2497,6 +2499,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .lower()
         in ("true", "1", "yes", "on")
     ),
+    # Step interval for opt-in D28 EPLB + Grouped GEMM + CG padding JSONL
+    # diagnostics (0 = disabled with zero sync/hot-path overhead).
+    "VLLM_D28_EPLB_GEMM_DIAG_INTERVAL": lambda: max(
+        0, int(os.getenv("VLLM_D28_EPLB_GEMM_DIAG_INTERVAL", "0"))
+    ),
+    # Optional JSONL output path template for D28 EPLB/GEMM diagnostics
+    # (default: /tmp/vllm_eplb_gemm_diag_rank{rank}.jsonl).
+    "VLLM_D28_EPLB_GEMM_DIAG_PATH": lambda: os.getenv(
+        "VLLM_D28_EPLB_GEMM_DIAG_PATH", ""
+    ).strip(),
     # Optional dispatch SM override for expert pipeline waves 0..N-1
     # (unset defaults to overlap_sms for N=2, or comm_sms // 2 for N>=3).
     "VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS": lambda: (

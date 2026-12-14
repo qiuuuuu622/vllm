@@ -130,7 +130,7 @@ def _restart_policy_process(state: "EplbState") -> None:
 _MAX_LAYERS_BYPASS_IMBALANCE = 1.5
 
 
-def _select_layers_to_migrate(
+def _select_layers_to_migrate_with_meta(
     old_physical_to_logical_map: torch.Tensor,
     new_physical_to_logical_map: torch.Tensor,
     logical_loads: torch.Tensor,
@@ -141,8 +141,8 @@ def _select_layers_to_migrate(
     model_name: str = "",
     log_rank0: bool = False,
     max_layers_bypass_imbalance: float = _MAX_LAYERS_BYPASS_IMBALANCE,
-) -> list[int]:
-    """Deterministically select MoE layers to migrate in this async EPLB cycle.
+) -> tuple[list[int], bool]:
+    """Deterministically select MoE layers to migrate and report cap bypass.
 
     Applies:
     1. Post-policy aggregate actual gain gate against `min_rearrange_gain`.
@@ -154,7 +154,7 @@ def _select_layers_to_migrate(
     """
     num_layers = old_physical_to_logical_map.shape[0]
     if ep_size <= 1 or not bool((old_physical_to_logical_map >= 0).all()):
-        return list(range(num_layers))
+        return list(range(num_layers)), False
 
     from .eplb_state import per_layer_rank_load_imbalance_stats
 
@@ -178,7 +178,7 @@ def _select_layers_to_migrate(
                 100 * actual_gain,
                 100 * min_rearrange_gain,
             )
-        return []
+        return [], False
 
     candidates: list[tuple[float, int]] = []
     for layer_idx in range(num_layers):
@@ -245,6 +245,34 @@ def _select_layers_to_migrate(
                 max_layers_per_cycle,
             )
 
+    return selected, cap_bypassed
+
+
+def _select_layers_to_migrate(
+    old_physical_to_logical_map: torch.Tensor,
+    new_physical_to_logical_map: torch.Tensor,
+    logical_loads: torch.Tensor,
+    ep_size: int,
+    min_rearrange_gain: float,
+    min_layer_gain: float,
+    max_layers_per_cycle: int,
+    model_name: str = "",
+    log_rank0: bool = False,
+    max_layers_bypass_imbalance: float = _MAX_LAYERS_BYPASS_IMBALANCE,
+) -> list[int]:
+    """Deterministically select MoE layers to migrate in this async EPLB cycle."""
+    selected, _ = _select_layers_to_migrate_with_meta(
+        old_physical_to_logical_map=old_physical_to_logical_map,
+        new_physical_to_logical_map=new_physical_to_logical_map,
+        logical_loads=logical_loads,
+        ep_size=ep_size,
+        min_rearrange_gain=min_rearrange_gain,
+        min_layer_gain=min_layer_gain,
+        max_layers_per_cycle=max_layers_per_cycle,
+        model_name=model_name,
+        log_rank0=log_rank0,
+        max_layers_bypass_imbalance=max_layers_bypass_imbalance,
+    )
     return selected
 
 
@@ -361,6 +389,7 @@ def _transfer_cycle(
                 policy_error = exc
 
         selected_layers: list[int] = []
+        cap_bypassed = False
         if (
             policy_error is None
             and new_physical_to_logical_map is not None
@@ -371,7 +400,7 @@ def _transfer_cycle(
             if is_profile or model_state.eplb_stats is None:
                 selected_layers = list(range(num_layers))
             else:
-                selected_layers = _select_layers_to_migrate(
+                selected_layers, cap_bypassed = _select_layers_to_migrate_with_meta(
                     old_physical_to_logical_map=physical_to_logical_map_cpu,
                     new_physical_to_logical_map=new_physical_to_logical_map,
                     logical_loads=model_state.eplb_stats.global_expert_load_window,
@@ -382,6 +411,18 @@ def _transfer_cycle(
                     model_name=model_state.model_name,
                     log_rank0=(ep_rank == 0),
                 )
+                if selected_layers and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+                    state._diag_collector.record_migration(
+                        model_name=model_state.model_name,
+                        old_physical_to_logical_map=physical_to_logical_map_cpu,
+                        new_physical_to_logical_map=new_physical_to_logical_map,
+                        logical_loads=model_state.eplb_stats.global_expert_load_window,
+                        ep_size=ep_size,
+                        selected_layers=selected_layers,
+                        bypassed_max_layers=cap_bypassed,
+                        dp_rank=ep_rank,
+                        step=state._diag_step,
+                    )
 
         if not selected_layers:
             # Always join peers in the coordinated-stop collective first so a
