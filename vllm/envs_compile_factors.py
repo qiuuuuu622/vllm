@@ -293,6 +293,19 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "escalation for residual_sjf prefill scheduling.",
     "VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG": "Hyperparameter overrides for "
     "scheduler-only residual_sjf adaptive aged-lane escalation.",
+    # EPLB runtime scheduling and migration policies.
+    "VLLM_EPLB_ASYNC_MIN_LAYER_GAIN": "Per-layer gain threshold for skipping "
+    "Async EPLB layer weight migrations at runtime; does not alter compiled "
+    "graphs, kernels, or processed weights.",
+    "VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE": "Top-K per-cycle layer cap for "
+    "Async EPLB weight migrations at runtime; does not alter compiled graphs, "
+    "kernels, or processed weights.",
+    "VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL": "Step-pacing interval for Async "
+    "EPLB commit polling; does not alter compiled graphs, kernels, or "
+    "processed weights.",
+    "VLLM_EPLB_MIN_MIGRATION_MATCH": "Lossless Hungarian bin matching during "
+    "dynamic EPLB rebalancing; does not alter compiled graphs, kernels, or "
+    "processed weights.",
     # Transfers, fabrics and timeouts.
     "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
     "all-to-all transport (`RdmaMoeAlltoAllConfig.traffic_class`): network QoS "
