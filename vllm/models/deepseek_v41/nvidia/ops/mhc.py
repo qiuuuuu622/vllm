@@ -207,6 +207,83 @@ def mhc_post_cute(
     )
 
 
+def supports_sm120_mhc_post_collapse_norm_final(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+) -> bool:
+    """Whether final-layer `mhc_post + hc_collapse + RMSNorm` should run in a
+    single SM120 CuTe DSL `PostCollapseV2Prefetch(write_residual=False)` kernel
+    (opt-in via `VLLM_D28_FUSED_FINAL_MHC_NORM=1`)."""
+    if (
+        not getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        pre_mix is None
+        or norm_weight is None
+        or not residual.is_cuda
+        or not x.is_cuda
+        or not norm_weight.is_cuda
+        or residual.ndim != 3
+        or x.ndim != 2
+        or norm_weight.ndim != 1
+        or residual.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or norm_weight.dtype != torch.bfloat16
+        or post_layer_mix.dtype != torch.float32
+        or comb_res_mix.dtype != torch.float32
+        or pre_mix.dtype != torch.float32
+    ):
+        return False
+    rows = residual.shape[0]
+    hidden = residual.shape[2]
+    return (
+        rows > 0
+        and residual.shape[1] == 4
+        and rows == x.shape[0]
+        and hidden == x.shape[1]
+        and hidden == norm_weight.shape[0]
+        and hidden % 512 == 0
+        and post_layer_mix.shape in ((rows, 4), (rows, 4, 1))
+        and comb_res_mix.shape == (rows, 4, 4)
+        and pre_mix.shape in ((rows, 4), (rows, 4, 1))
+    )
+
+
+def mhc_post_collapse_norm_final_cute(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    write_aux: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run SM120 CuTe DSL fused final `mhc_post + hc_collapse + RMSNorm`
+    without writing the dead `[rows, 4, hidden]` residual stream tensor."""
+    from ..specialized_decode.ampere.mhc import mhc_post_collapse_norm_final
+
+    return mhc_post_collapse_norm_final(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        write_aux=write_aux,
+    )
+
+
 def _ampere_mhc(residual: torch.Tensor, norm_weight: torch.Tensor | None) -> bool:
     """Whether a boundary over `residual` takes the SM80 CuTe DSL kernels."""
     if norm_weight is None or not 0 < residual.shape[0] <= ampere_mhc_max_tokens():

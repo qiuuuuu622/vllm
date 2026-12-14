@@ -202,6 +202,7 @@ from .ops.mhc import (
     mhc_all_reduce_max_tokens,
     mhc_boundary_weight,
     mhc_engram_fused_post_pre,
+    mhc_post_collapse_norm_final_cute,
     mhc_post_cute,
     mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
@@ -212,6 +213,7 @@ from .ops.mhc import (
     supports_ampere_mhc_overlap,
     supports_mhc_all_reduce,
     supports_mhc_overlap,
+    supports_sm120_mhc_post_collapse_norm_final,
     supports_sm120_mhc_post_cute,
     use_ampere_mhc,
 )
@@ -3491,6 +3493,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             res_mix,
             aux_hidden_by_layer,
             positions.shape[0],
+            pre_mix=pre_mix,
+            fuse_final_norm=self._can_fuse_final_mhc_norm(),
         )
         aux_outputs = [
             aux_hidden_by_layer[layer_id]
@@ -3801,6 +3805,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 res_mix,
                 aux_hidden_by_layer,
                 full_num_tokens,
+                pre_mix=pre_mix,
+                fuse_final_norm=self._can_fuse_final_mhc_norm(),
             )
 
         aux_hidden_states = [
@@ -3840,9 +3846,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
-        assert pre_mix is not None
-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
-        hidden_states = self.norm(hidden_states)
+        if hidden_states.ndim == 3:
+            assert pre_mix is not None
+            hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+            hidden_states = self.norm(hidden_states)
         if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
             # Without MTP, gather only the collapsed and normalized hidden states.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
@@ -4050,6 +4057,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
 
+    def _can_fuse_final_mhc_norm(self) -> bool:
+        return (
+            bool(getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False))
+            and get_pp_group().is_last_rank
+            and self._mtp_hidden_buffer is None
+            and isinstance(self.norm, RMSNorm)
+        )
+
     def _collapse(
         self,
         hidden_states: torch.Tensor | MoEOutput,
@@ -4058,6 +4073,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         res_mix: torch.Tensor,
         aux_hidden_by_layer: dict[int, torch.Tensor],
         full_num_tokens: int,
+        *,
+        pre_mix: torch.Tensor | None = None,
+        fuse_final_norm: bool = False,
     ) -> torch.Tensor:
         # Without a successor boundary, the last layer finalized its own MoE.
         assert isinstance(hidden_states, torch.Tensor)
@@ -4066,6 +4084,34 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
         need_final_aux = self.end_layer in self.aux_hidden_state_layers
+        if (
+            fuse_final_norm
+            and isinstance(self.norm, RMSNorm)
+            and supports_sm120_mhc_post_collapse_norm_final(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self.norm.weight,
+            )
+        ):
+            assert pre_mix is not None
+            normed, final_aux = mhc_post_collapse_norm_final_cute(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+                write_aux=need_final_aux,
+            )
+            if need_final_aux:
+                if self.use_sequence_parallel:
+                    final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+                aux_hidden_by_layer[self.end_layer] = final_aux
+            return normed
         if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
             hidden_states, final_aux = mhc_post_cute(
                 hidden_states,
@@ -4275,6 +4321,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             res_mix,
             aux_hidden_by_layer,
             positions.shape[0],
+            pre_mix=pre_mix,
+            fuse_final_norm=self._can_fuse_final_mhc_norm(),
         )
         return (
             hidden_states,
@@ -4916,9 +4964,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             start = dbo_current_ubatch_token_offset()
             end = start + hidden_states.shape[0]
             self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
-        assert pre_mix is not None
-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
-        hidden_states = self.norm(hidden_states)
+        if hidden_states.ndim == 3:
+            assert pre_mix is not None
+            hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+            hidden_states = self.norm(hidden_states)
         if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         if len(aux_hidden_states) > 0:

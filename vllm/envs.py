@@ -304,6 +304,7 @@ if TYPE_CHECKING:
     VLLM_D15_DRAFT_EXPERT_PIPELINE: str = "0"
     VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
     VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP: bool = False
+    VLLM_D28_C_LAST_SPLIT_SMS: int = 0
     VLLM_D15_D0_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
@@ -357,6 +358,7 @@ if TYPE_CHECKING:
     VLLM_D22_TP8_FAST_ROUTING: bool = False
     VLLM_D23_MHC_OPT: bool = False
     VLLM_D24_MHC_POST_CUTE: bool = False
+    VLLM_D28_FUSED_FINAL_MHC_NORM: bool = False
     VLLM_D26_PREFILL_MHC_PRENORM_OPT: str = "0"
     VLLM_D26_PREFILL_MHC_M_TILES: int = -1
     VLLM_D23_ADAPTIVE_SPEC_LADDER: bool = False
@@ -2559,6 +2561,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .lower()
         in ("true", "1", "yes", "on")
     ),
+    # D28-B (#23): When > 0 together with VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP=1,
+    # runs tail-wave C(last) RDMA combine on primary-context c_last_stream with
+    # this SM budget (e.g. 64 or 80) while preserving DISJOINT_COMM_GREEN_CTX=1
+    # for earlier waves and overlapping shared_experts.w2 on compute/moe stream.
+    # Default 0 (disabled; preserves exact D27-B behavior).
+    "VLLM_D28_C_LAST_SPLIT_SMS": lambda: max(
+        0, int(os.getenv("VLLM_D28_C_LAST_SPLIT_SMS", "0"))
+    ),
     # D15-WaveUnchain: isolate low-M shared_experts (e.g. Track 1B Fp8Gemv
     # grid=360 smem=99.7KB) onto hardware-disjoint moe_stream (ctx=3) so it
     # cannot lock out D0 on disp_stream (ctx=2).
@@ -2895,6 +2905,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default OFF.
     "VLLM_D24_MHC_POST_CUTE": lambda: (
         os.environ.get("VLLM_D24_MHC_POST_CUTE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D28-B (#23): SM120 CuTe DSL single-kernel fusion of final-layer
+    # mhc_post + hc_collapse + RMSNorm (PostCollapseV2Prefetch with
+    # write_residual=False) for Target (PP last rank, no _mtp_hidden_buffer)
+    # and DSpark (use_confidence_head=False), skipping dead [T, 4, H] DRAM
+    # round-trip. Default OFF.
+    "VLLM_D28_FUSED_FINAL_MHC_NORM": lambda: (
+        os.environ.get("VLLM_D28_FUSED_FINAL_MHC_NORM", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # D26-A: SM120 Prefill mHC prenorm & post-collapse optimization.

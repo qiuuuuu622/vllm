@@ -1954,6 +1954,7 @@ class PostCollapseV2Prefetch:
         quant_mode: int = QUANT_NONE,
         min_blocks: int = 2,
         write_aux: bool = False,
+        write_residual: bool = True,
     ):
         assert quant_mode in (QUANT_NONE, QUANT_B12X_SWIZZLED, QUANT_HUMMING_COMPACT)
         assert hidden % (2 * VEC * 32) == 0
@@ -1963,6 +1964,7 @@ class PostCollapseV2Prefetch:
         self.quant_mode = quant_mode
         self.min_blocks = min_blocks
         self.write_aux = write_aux
+        self.write_residual = write_residual
 
     @cute.jit
     def __call__(
@@ -2078,7 +2080,8 @@ class PostCollapseV2Prefetch:
                     ckj = c[k][j]
                     values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
                 out_words, stream_vals = rounded(values)
-                store_words(residual_out + streams + j * hidden * 2, out_words)
+                if cutlass.const_expr(self.write_residual):
+                    store_words(residual_out + streams + j * hidden * 2, out_words)
                 if cutlass.const_expr(self.write_aux):
                     if cutlass.const_expr(j == 0):
                         means = [stream_vals[e] for e in range(VEC)]
@@ -5999,8 +6002,9 @@ def _post_collapse_v2_prefetch_kernel(
     hidden: int,
     quant_mode: int = QUANT_NONE,
     write_aux: bool = False,
+    write_residual: bool = True,
 ):
-    """D21/D23 SM120 `PostCollapseV2Prefetch` (`has_post=True`, `min_blocks=2`)."""
+    """D21/D23/D28 SM120 `PostCollapseV2Prefetch` (`has_post=True`, `min_blocks=2`)."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
             PostCollapseV2Prefetch(
@@ -6008,6 +6012,7 @@ def _post_collapse_v2_prefetch_kernel(
                 quant_mode=quant_mode,
                 min_blocks=2,
                 write_aux=write_aux,
+                write_residual=write_residual,
             ),
             *(Int64(0),) * 5,
             Int32(4),
@@ -6942,6 +6947,18 @@ def prepare(device_index: int, hidden: int) -> None:
         if _d24_mhc_post_cute_enabled() and hidden % (2 * VEC * 32) == 0:
             for wa in (False, True):
                 _post_only_v2_prefetch_kernel(device_index, hidden, wa)
+        if (
+            getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+            and hidden % (2 * VEC * 32) == 0
+        ):
+            for wa in (False, True):
+                _post_collapse_v2_prefetch_kernel(
+                    device_index,
+                    hidden,
+                    QUANT_NONE,
+                    wa,
+                    write_residual=False,
+                )
         d26_mode = _d26_prefill_mhc_prenorm_mode()
         if d26_mode != "off" and hidden % (2 * VEC * 32) == 0:
             if d26_mode in ("fused", "fused_hilo"):
@@ -7334,6 +7351,90 @@ def mhc_post_only(
         Int64(out.data_ptr()),
         _address(aux),
         Int32(rows),
+        current_cu_stream(),
+    )
+    return out, aux
+
+
+def mhc_post_collapse_norm_final(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    write_aux: bool = False,
+    out: torch.Tensor | None = None,
+    aux: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """D28-B SM120 single-kernel final `mhc_post + hc_collapse + RMSNorm`
+    (`PostCollapseV2Prefetch(write_residual=False)`).
+
+    Skips allocating and writing the dead `[rows, 4, hidden]` post-mixed
+    residual tensor and eliminates the separate `hc_collapse_triton` and
+    `RMSNorm` launches (~100 KiB/token DRAM saved). Optionally emits the
+    `r'.mean(dim=1)` aux stream in the same pass when `write_aux=True`.
+    """
+    rows, hc, hidden = residual.shape
+    assert hc == HC and residual.dtype == torch.bfloat16 and x.dtype == torch.bfloat16
+    assert norm_weight.dtype == torch.bfloat16 and norm_weight.shape == (hidden,)
+    assert hidden % (2 * VEC * 32) == 0
+    x_c = x.contiguous()
+    res_c = residual.contiguous()
+    post_c = post_mix.reshape(rows, HC).contiguous()
+    comb_c = comb_mix.contiguous()
+    pre_c = pre_mix.reshape(rows, HC).contiguous()
+    w_c = norm_weight.contiguous()
+    assert x_c.shape == (rows, hidden)
+    assert post_c.dtype == comb_c.dtype == pre_c.dtype == torch.float32
+    device = res_c.device
+    if out is None:
+        out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    else:
+        assert (
+            out.shape == (rows, hidden)
+            and out.dtype == torch.bfloat16
+            and out.device == device
+            and out.is_contiguous()
+        )
+    if aux is None:
+        aux = torch.empty(
+            (rows if write_aux else 0, hidden), dtype=torch.bfloat16, device=device
+        )
+    else:
+        assert (
+            aux.shape == (rows if write_aux else 0, hidden)
+            and aux.dtype == torch.bfloat16
+            and aux.device == device
+            and aux.is_contiguous()
+        )
+    if rows == 0:
+        return out, aux
+    _post_collapse_v2_prefetch_kernel(
+        device.index,
+        hidden,
+        QUANT_NONE,
+        write_aux,
+        write_residual=False,
+    )(
+        Int64(x_c.data_ptr()),
+        Int64(res_c.data_ptr()),
+        Int64(post_c.data_ptr()),
+        Int64(comb_c.data_ptr()),
+        Int64(pre_c.data_ptr()),
+        Int32(HC),
+        Int64(w_c.data_ptr()),
+        Int64(0),
+        Int64(out.data_ptr()),
+        _address(aux),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int32(rows),
+        Int32(rows),
+        Float32(norm_eps),
         current_cu_stream(),
     )
     return out, aux

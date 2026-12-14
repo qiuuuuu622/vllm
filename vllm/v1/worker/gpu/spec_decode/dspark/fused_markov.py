@@ -255,6 +255,17 @@ def _markov_select_kernel(
         )
 
 
+def _sm120_fused_markov_tile_config(num_rows: int) -> tuple[int, int, int, int]:
+    """Return `(block_m, m_subs, num_warps, grid_m)` for
+    `_sm120_fused_markov_w2_sample_kernel` (keeps `grid_m == 1` up to 128 rows
+    via 2 sequential L1-reusing 64-row sub-tiles without register spills)."""
+    block_m = 16 if num_rows <= 16 else (32 if num_rows <= 32 else 64)
+    m_subs = 2 if num_rows > 64 else 1
+    num_warps = 8 if block_m == 64 else 4
+    grid_m = cdiv(num_rows, block_m * m_subs)
+    return block_m, m_subs, num_warps, grid_m
+
+
 @triton.jit(do_not_specialize=["step", "num_rows"])
 def _sm120_fused_markov_w2_sample_kernel(
     embed_ptr,  # [num_rows, RANK] bf16
@@ -282,99 +293,108 @@ def _sm120_fused_markov_w2_sample_kernel(
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    M_SUBS: tl.constexpr = 1,
 ):
     """Single-pass SM120 Tensor-Core `markov_w2` GEMM + bias-add + cache write +
     block reduction with `row_mapping` (batch-sharded) support.
 
     Eliminates materializing `[num_rows, VOCAB]` bias per Markov step so the
-    66.2 MB `markov_w2` weight stays L2-resident across all draft steps.
+    66.2 MB `markov_w2` weight stays L2-resident across all draft steps; for
+    `64 < num_rows <= 128`, `M_SUBS=2` covers 128 rows per CTA (`grid_m == 1`)
+    with L1 reuse of `w2` and zero register spills.
     """
     pid_v = tl.program_id(0)
     pid_m = tl.program_id(1)
     step_i64 = tl.cast(step, tl.int64)
 
-    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    m_mask = rm < num_rows
     v_base = pid_v * BLOCK_V
     rv = v_base + tl.arange(0, BLOCK_V)
     v_mask = rv < VOCAB
-
-    acc = tl.zeros((BLOCK_M, BLOCK_V), dtype=tl.float32)
     rk_base = tl.arange(0, BLOCK_K)
-    for k0 in tl.static_range(0, RANK, BLOCK_K):
-        rk = k0 + rk_base
-        e_tile = tl.load(
-            embed_ptr + rm[:, None].to(tl.int64) * embed_stride + rk[None, :],
-            mask=m_mask[:, None],
-            other=0.0,
-        )
-        w_tile = tl.load(
-            w2_ptr + rv[:, None].to(tl.int64) * w2_stride + rk[None, :],
-            mask=v_mask[:, None],
-            other=0.0,
-        )
-        acc = tl.dot(e_tile, tl.trans(w_tile), acc)
 
-    bias = acc.to(tl.bfloat16).to(tl.float32)
-    base_tile = tl.load(
-        base_logits_ptr
-        + rm[:, None].to(tl.int64) * base_stride_req
-        + step_i64 * base_stride_step
-        + rv[None, :],
-        mask=m_mask[:, None] & v_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    logits = (base_tile + bias).to(cache_ptr.dtype.element_ty)
+    for m_sub in range(M_SUBS):
+        row_base = (pid_m * M_SUBS + m_sub) * BLOCK_M
+        if row_base < num_rows:
+            rm = row_base + tl.arange(0, BLOCK_M)
+            m_mask = rm < num_rows
 
-    req_state_idx = tl.load(
-        idx_map_ptr
-        + rm.to(tl.int64) * idx_map_stride_req
-        + step_i64 * idx_map_stride_step,
-        mask=m_mask,
-        other=-1,
-    ).to(tl.int64)
-    is_valid = m_mask & (req_state_idx >= 0)
-    safe_req = tl.maximum(req_state_idx, 0)
-    cache_row_idx = draft_logits_row(req_state_idx, row_mapping_ptr)
-    write_cache = is_valid & (cache_row_idx >= 0)
-    safe_cache_row = tl.maximum(cache_row_idx, 0)
-    cache_ptrs = (
-        cache_ptr
-        + safe_cache_row[:, None] * cache_stride_row
-        + step_i64 * cache_stride_step
-        + rv[None, :]
-    )
-    tl.store(cache_ptrs, logits, mask=write_cache[:, None] & v_mask[None, :])
+            acc = tl.zeros((BLOCK_M, BLOCK_V), dtype=tl.float32)
+            for k0 in tl.static_range(0, RANK, BLOCK_K):
+                rk = k0 + rk_base
+                e_tile = tl.load(
+                    embed_ptr + rm[:, None].to(tl.int64) * embed_stride + rk[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                )
+                w_tile = tl.load(
+                    w2_ptr + rv[:, None].to(tl.int64) * w2_stride + rk[None, :],
+                    mask=v_mask[:, None],
+                    other=0.0,
+                )
+                acc = tl.dot(e_tile, tl.trans(w_tile), acc)
 
-    logits_f32 = tl.where(v_mask[None, :], logits.to(tl.float32), -float("inf"))
-    temp = tl.load(temp_ptr + safe_req, mask=is_valid, other=0.0).to(tl.float32)
-    is_stoch = temp != 0.0
-    safe_temp = tl.where(is_stoch, temp, 1.0)
+            bias = acc.to(tl.bfloat16).to(tl.float32)
+            base_tile = tl.load(
+                base_logits_ptr
+                + rm[:, None].to(tl.int64) * base_stride_req
+                + step_i64 * base_stride_step
+                + rv[None, :],
+                mask=m_mask[:, None] & v_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            logits = (base_tile + bias).to(cache_ptr.dtype.element_ty)
 
-    g_val, g_idx = tl.max(
-        logits_f32,
-        axis=1,
-        return_indices=True,
-        return_indices_tie_break_left=True,
-    )
-    scaled = tl.where(
-        v_mask[None, :],
-        logits_f32 * (_LOG2E / safe_temp[:, None]),
-        -float("inf"),
-    )
-    s_max = tl.max(scaled, axis=1)
-    shifted = tl.where(
-        v_mask[None, :] & (scaled > -float("inf")),
-        scaled - s_max[:, None],
-        -float("inf"),
-    )
-    s_sum = tl.sum(tl.exp2(shifted), axis=1)
+            req_state_idx = tl.load(
+                idx_map_ptr
+                + rm.to(tl.int64) * idx_map_stride_req
+                + step_i64 * idx_map_stride_step,
+                mask=m_mask,
+                other=-1,
+            ).to(tl.int64)
+            is_valid = m_mask & (req_state_idx >= 0)
+            safe_req = tl.maximum(req_state_idx, 0)
+            cache_row_idx = draft_logits_row(req_state_idx, row_mapping_ptr)
+            write_cache = is_valid & (cache_row_idx >= 0)
+            safe_cache_row = tl.maximum(cache_row_idx, 0)
+            cache_ptrs = (
+                cache_ptr
+                + safe_cache_row[:, None] * cache_stride_row
+                + step_i64 * cache_stride_step
+                + rv[None, :]
+            )
+            tl.store(cache_ptrs, logits, mask=write_cache[:, None] & v_mask[None, :])
 
-    out_max = tl.where(is_stoch, s_max, g_val)
-    out_sum = tl.where(is_stoch, s_sum, (v_base + g_idx).to(tl.float32))
-    out_offs = rm.to(tl.int64) * BLOCK_P + pid_v
-    tl.store(partial_max_ptr + out_offs, out_max, mask=m_mask)
-    tl.store(partial_sum_ptr + out_offs, out_sum, mask=m_mask)
+            logits_f32 = tl.where(v_mask[None, :], logits.to(tl.float32), -float("inf"))
+            temp = tl.load(temp_ptr + safe_req, mask=is_valid, other=0.0).to(
+                tl.float32
+            )
+            is_stoch = temp != 0.0
+            safe_temp = tl.where(is_stoch, temp, 1.0)
+
+            g_val, g_idx = tl.max(
+                logits_f32,
+                axis=1,
+                return_indices=True,
+                return_indices_tie_break_left=True,
+            )
+            scaled = tl.where(
+                v_mask[None, :],
+                logits_f32 * (_LOG2E / safe_temp[:, None]),
+                -float("inf"),
+            )
+            s_max = tl.max(scaled, axis=1)
+            shifted = tl.where(
+                v_mask[None, :] & (scaled > -float("inf")),
+                scaled - s_max[:, None],
+                -float("inf"),
+            )
+            s_sum = tl.sum(tl.exp2(shifted), axis=1)
+
+            out_max = tl.where(is_stoch, s_max, g_val)
+            out_sum = tl.where(is_stoch, s_sum, (v_base + g_idx).to(tl.float32))
+            out_offs = rm.to(tl.int64) * BLOCK_P + pid_v
+            tl.store(partial_max_ptr + out_offs, out_max, mask=m_mask)
+            tl.store(partial_sum_ptr + out_offs, out_sum, mask=m_mask)
 
 
 @triton.jit(do_not_specialize=["step"])
@@ -730,9 +750,9 @@ class FusedMarkovChainSampler:
             and markov_embed.stride(-1) == 1
         )
         if use_sm120_fused_w2:
-            block_m = 16 if num_rows <= 16 else (32 if num_rows <= 32 else 64)
-            num_warps_w2 = 8 if block_m == 64 else 4
-            grid_m = cdiv(num_rows, block_m)
+            block_m, m_subs, num_warps_w2, grid_m = _sm120_fused_markov_tile_config(
+                num_rows
+            )
 
         dummy_embed = markov_embed
         for step in range(n_spec):
@@ -789,6 +809,7 @@ class FusedMarkovChainSampler:
                     BLOCK_V=_SM120_BLOCK_V,
                     BLOCK_K=_SM120_BLOCK_K,
                     BLOCK_P=self.sm120_block_p,
+                    M_SUBS=m_subs,
                     num_warps=num_warps_w2,
                     num_stages=3,
                 )

@@ -88,8 +88,10 @@ from .ops.mhc import (
     boundary_all_reduce,
     hc_expand,
     mhc_all_reduce_ready,
+    mhc_post_collapse_norm_final_cute,
     mhc_post_cute,
     supports_ampere_mhc_overlap,
+    supports_sm120_mhc_post_collapse_norm_final,
     supports_sm120_mhc_post_cute,
 )
 from .specialized_decode import decode_backend, register_draft
@@ -248,6 +250,26 @@ class DSparkDeepseekV4Model(nn.Module):
                 config.hidden_size + config.dspark_markov_rank,
                 prefix=maybe_prefix(prefix, "confidence_head"),
             )
+        spec_config = vllm_config.speculative_config
+        self._use_confidence_head = bool(
+            spec_config is not None
+            and getattr(spec_config, "enable_adaptive_verification", False)
+            and self.confidence_head is not None
+        )
+        # D28-B: Static contract — when enabled and confidence_head is unused
+        # (no consumer needs pre-norm head_hidden), forward() emits post-norm
+        # hidden states via single-kernel mhc_post + hc_collapse + RMSNorm and
+        # compute_logits skips redundant self.model.norm().
+        self.fuse_final_mhc_norm = bool(
+            getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+            and not self._use_confidence_head
+            and decode_backend(vllm_config) != "latency_specialized"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.hc_mult == 4
+            and config.hidden_size % 512 == 0
+            and self.norm.weight.dtype == torch.bfloat16
+        )
 
     def process_weights_after_loading(self) -> None:
         """Materialize plain tensor buffers created under meta init so all
@@ -401,18 +423,53 @@ class DSparkDeepseekV4Model(nn.Module):
             )
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
-        if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
-            hidden_states, _ = mhc_post_cute(hidden_states, residual, post_mix, res_mix)
-        else:
-            hidden_states = mhc_post_tilelang(
-                hidden_states, residual, post_mix, res_mix
-            )
-        # Collapse the hc copies with the pre-mix from the last layer's FFN
-        # mixes — the mix the reference forward_head applies (hc_pre with the
-        # last block's ffn pre-mix). Return the PRE-norm head hidden;
-        # compute_logits applies self.norm.
         assert pre_mix is not None
-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+        if self.fuse_final_mhc_norm:
+            if supports_sm120_mhc_post_collapse_norm_final(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self.norm.weight,
+            ):
+                hidden_states, _ = mhc_post_collapse_norm_final_cute(
+                    hidden_states,
+                    residual,
+                    post_mix,
+                    res_mix,
+                    pre_mix,
+                    self.norm.weight,
+                    self.norm.variance_epsilon,
+                    write_aux=False,
+                )
+            else:
+                if supports_sm120_mhc_post_cute(
+                    hidden_states, residual, post_mix, res_mix
+                ):
+                    hidden_states, _ = mhc_post_cute(
+                        hidden_states, residual, post_mix, res_mix
+                    )
+                else:
+                    hidden_states = mhc_post_tilelang(
+                        hidden_states, residual, post_mix, res_mix
+                    )
+                hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+                hidden_states = self.norm(hidden_states)
+        else:
+            if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
+                hidden_states, _ = mhc_post_cute(
+                    hidden_states, residual, post_mix, res_mix
+                )
+            else:
+                hidden_states = mhc_post_tilelang(
+                    hidden_states, residual, post_mix, res_mix
+                )
+            # Collapse the hc copies with the pre-mix from the last layer's FFN
+            # mixes — the mix the reference forward_head applies (hc_pre with the
+            # last block's ffn pre-mix). Return the PRE-norm head hidden;
+            # compute_logits applies self.norm.
+            hidden_states = hc_collapse_triton(hidden_states, pre_mix)
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         return hidden_states
@@ -590,6 +647,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         from .specialized_decode.logits.logits import SpecializedDecodeLogitsProcessor
 
         self.specialized_decode = target.for_draft(self.model)
+        self.model.fuse_final_mhc_norm = False
         self.logits_processor = SpecializedDecodeLogitsProcessor(self.config.vocab_size)
         fused = getattr(self, "sample_sequential", None)
         if isinstance(fused, FusedMarkovSampler):
@@ -649,7 +707,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
-        return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
+        normed = (
+            hidden_states
+            if self.model.fuse_final_mhc_norm
+            else self.model.norm(hidden_states)
+        )
+        return self.logits_processor(self.lm_head, normed)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Full-vocab draft: base logits, no d2t scatter.
@@ -657,9 +720,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This TP rank's vocab shard of compute_logits, not gathered."""
-        return self.logits_processor(
-            self.lm_head, self.model.norm(hidden_states), skip_gather=True
+        normed = (
+            hidden_states
+            if self.model.fuse_final_mhc_norm
+            else self.model.norm(hidden_states)
         )
+        return self.logits_processor(self.lm_head, normed, skip_gather=True)
 
     def draft_logits_shard(self) -> tuple[int, int] | None:
         """`(first column, width)` of `compute_logits_local` within
@@ -709,6 +775,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     ) -> torch.Tensor:
         """Per-position acceptance probability for each drafted token."""
         assert self.model.confidence_head is not None
+        assert not self.model.fuse_final_mhc_norm
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
     # --- Weight loading ----------------------------------------------------

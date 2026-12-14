@@ -2465,52 +2465,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or (unchain_mode == "auto" and self._pipeline_comm_disjoint)
             )
         )
-        buf_last_comb_sms = getattr(
-            getattr(self.buffers[-1], "config", None), "combine_num_sms", None
-        )
-        c_last_stream_mode = (
-            os.environ.get("VLLM_D25_RDMA_C_LAST_STREAM", "auto").strip().lower()
-        )
-        comm_c_last_eligible = (
-            c_last_stream_mode == "comm"
-            and use_cuda_streams
-            and num_waves >= 2
-            and not _has_post_moe1_ovl
-            and not self._pipeline_comm_disjoint
-            and disp_stream is not None
-            and self._pipeline_comm_green_sms is not None
-            and isinstance(buf_last_comb_sms, int)
-            and buf_last_comb_sms <= self._pipeline_comm_green_sms
-        )
-        use_comm_stream_for_c_last = comm_c_last_eligible and unchain_active
-        use_moe_stream_for_c_last = (
-            c_last_stream_mode in ("auto", "moe")
-            and not use_comm_stream_for_c_last
-            and unchain_active
-            and use_moe_green_stream
-            and self._pipeline_moe_green_sms is not None
-            and (
-                not isinstance(buf_last_comb_sms, int)
-                or buf_last_comb_sms <= self._pipeline_moe_green_sms
-            )
-        )
-        if use_comm_stream_for_c_last:
-            effective_c_last_stream = disp_stream
-        elif use_moe_stream_for_c_last:
-            effective_c_last_stream = moe_stream
-        else:
-            effective_c_last_stream = c_last_stream
-        num_stage_outs = (
-            (num_waves - 1) if unchain_c_mid else (1 if unchain_active else 0)
-        )
-        stage_outs = self._get_combine_stage_outs(
-            num_stages=num_stage_outs,
-            num_tokens=a1.size(0),
-            hidden_size=hidden_size,
-            dtype=output.dtype,
-            device=output.device,
-        )
-
         se_input: SharedExpertsInput | None = None
         if shared_experts is not None:
             assert shared_experts_input is not None
@@ -2542,10 +2496,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if isinstance(se_input, QuantizedActivation)
             else (int(se_input.shape[0]) if se_input is not None else -1)
         )
-        split_shared_overlap = (
+        can_split_shared_experts = (
             bool(getattr(envs, "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", False))
             and allow_split_shared_experts
-            and comm_c_last_eligible
             and not torch.compiler.is_compiling()
             and shared_experts is not None
             and se_input is not None
@@ -2553,8 +2506,87 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and hasattr(shared_experts, "supports_split_forward")
             and shared_experts.supports_split_forward(se_input)
         )
+
+        buf_last_comb_sms = getattr(
+            getattr(self.buffers[-1], "config", None), "combine_num_sms", None
+        )
+        c_last_stream_mode = (
+            os.environ.get("VLLM_D25_RDMA_C_LAST_STREAM", "auto").strip().lower()
+        )
+        comm_c_last_eligible = (
+            c_last_stream_mode == "comm"
+            and use_cuda_streams
+            and num_waves >= 2
+            and not _has_post_moe1_ovl
+            and not self._pipeline_comm_disjoint
+            and disp_stream is not None
+            and self._pipeline_comm_green_sms is not None
+            and isinstance(buf_last_comb_sms, int)
+            and buf_last_comb_sms <= self._pipeline_comm_green_sms
+        )
+        # D28-B: Relax D27-B split shared_experts overlap so C(last) can run on
+        # primary-context `c_last_stream` with `VLLM_D28_C_LAST_SPLIT_SMS` SMs
+        # (e.g. 64 or 80) while keeping DISJOINT_COMM_GREEN_CTX=1 intact for
+        # earlier waves and overlapping shared_experts.w2 on compute/moe stream.
+        c_last_split_sms = int(getattr(envs, "VLLM_D28_C_LAST_SPLIT_SMS", 0))
+        c_last_split_eligible = (
+            can_split_shared_experts
+            and c_last_split_sms > 0
+            and not comm_c_last_eligible
+            and c_last_stream_mode in ("auto", "primary", "comm")
+            and use_cuda_streams
+            and num_waves >= 2
+            and not _has_post_moe1_ovl
+            and self._pipeline_last_combine_stream is not None
+            and c_last_stream is not None
+            and c_last_stream is not compute_stream
+            and c_last_stream is not moe_stream
+            and c_last_stream is not disp_stream
+            and c_last_stream is not comb_stream
+            and isinstance(buf_last_comb_sms, int)
+            and 0 < buf_last_comb_sms <= c_last_split_sms
+            and (
+                self._pipeline_moe_green_sms is None
+                or buf_last_comb_sms <= self._pipeline_moe_green_sms
+            )
+        )
+        split_shared_overlap = can_split_shared_experts and (
+            comm_c_last_eligible or c_last_split_eligible
+        )
+        use_comm_stream_for_c_last = comm_c_last_eligible and unchain_active
         use_comm_stream_for_c_last_chained = (
-            split_shared_overlap and not unchain_active
+            split_shared_overlap and comm_c_last_eligible and not unchain_active
+        )
+        c_last_split_needs_prev_sync = (
+            c_last_split_eligible and self._pipeline_moe_green_sms is None
+        )
+        use_moe_stream_for_c_last = (
+            c_last_stream_mode in ("auto", "moe")
+            and not use_comm_stream_for_c_last
+            and not c_last_split_eligible
+            and unchain_active
+            and use_moe_green_stream
+            and self._pipeline_moe_green_sms is not None
+            and (
+                not isinstance(buf_last_comb_sms, int)
+                or buf_last_comb_sms <= self._pipeline_moe_green_sms
+            )
+        )
+        if use_comm_stream_for_c_last:
+            effective_c_last_stream = disp_stream
+        elif use_moe_stream_for_c_last:
+            effective_c_last_stream = moe_stream
+        else:
+            effective_c_last_stream = c_last_stream
+        num_stage_outs = (
+            (num_waves - 1) if unchain_c_mid else (1 if unchain_active else 0)
+        )
+        stage_outs = self._get_combine_stage_outs(
+            num_stages=num_stage_outs,
+            num_tokens=a1.size(0),
+            hidden_size=hidden_size,
+            dtype=output.dtype,
+            device=output.device,
         )
 
         d0_first_mode = _d15_d0_before_shared_mode()
@@ -2992,10 +3024,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if target_c_stream is not moe_stream:
                         target_c_stream.wait_event(self._ev_wave_moe[w])
                     # When C(last) borrows the shared comm GreenCtx (e.g. full
-                    # 32 comm SMs), wait for ALL prior wave combines (0..w-1)
-                    # across comb_stream/disp_stream so cooperative launch
+                    # 32 comm SMs) or runs on primary c_last_stream without a
+                    # compute GreenCtx bounding prior wave SM budgets, wait for
+                    # ALL prior wave combines (0..w-1) so cooperative launch
                     # cannot oversubscribe or race with an earlier wave.
-                    if is_last and use_comm_stream_for_c_last and w > 0:
+                    if (
+                        is_last
+                        and (use_comm_stream_for_c_last or c_last_split_needs_prev_sync)
+                        and w > 0
+                    ):
                         for prev_w in range(w):
                             target_c_stream.wait_event(self._ev_wave_c[prev_w])
                     c_w = _combine_wave(

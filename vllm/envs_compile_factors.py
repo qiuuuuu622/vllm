@@ -114,6 +114,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP": "Splits shared_experts into "
     "w13 (W0 dispatch overlap) and w2 (tail-wave C_last combine overlap) "
     "inside the RDMA expert pipeline.",
+    "VLLM_D28_C_LAST_SPLIT_SMS": "D28-B SM budget for tail-wave C(last) RDMA "
+    "combine on primary c_last_stream when overlapping shared_experts.w2 "
+    "under DISJOINT_COMM_GREEN_CTX=1.",
     "VLLM_D15_D0_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
@@ -182,6 +185,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D23_MHC_OPT": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux Decode dispatch and Prefill Engram in-place residual.",
     "VLLM_D24_MHC_POST_CUTE": "D24 SM120 CuTe DSL PostOnlyV2Prefetch "
     "replacement for standalone mhc_post_tilelang boundaries.",
+    "VLLM_D28_FUSED_FINAL_MHC_NORM": "D28-B SM120 CuTe DSL single-kernel "
+    "final mhc_post + hc_collapse + RMSNorm fusion without residual_out write.",
     "VLLM_D26_PREFILL_MHC_PRENORM_OPT": "D26-A SM120 Prefill mHC fused "
     "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
     "VLLM_D26_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "

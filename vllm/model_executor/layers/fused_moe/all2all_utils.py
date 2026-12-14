@@ -737,6 +737,12 @@ def maybe_make_prepare_finalize(
                 c * all2all_manager.world_size for c in pipeline_wave_local_counts
             )
             full_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
+            c_last_split_sms = envs.VLLM_D28_C_LAST_SPLIT_SMS
+            use_c_last_split_sms = (
+                envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP and c_last_split_sms > 0
+            )
+            if use_c_last_split_sms:
+                full_sms = c_last_split_sms
             overlap_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS
             ep_green_req = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX
             disp_sms_override = envs.VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS
@@ -1036,7 +1042,7 @@ def maybe_make_prepare_finalize(
                     pipeline_comm_stream = get_stream(priority=-1, slot=0)
                     pipeline_comm_stream_wave1 = get_stream(priority=-1, slot=1)
                     pipeline_combine_stream = pipeline_comm_stream_wave1
-                    if num_expert_waves >= 3:
+                    if num_expert_waves >= 3 or use_c_last_split_sms:
                         pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
                     full_duplex_comm = (
                         pipeline_combine_stream is not pipeline_comm_stream
