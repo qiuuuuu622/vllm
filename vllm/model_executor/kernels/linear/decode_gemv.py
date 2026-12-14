@@ -439,10 +439,21 @@ def apply_gated_silu(
     limit: float,
     alpha: float = 1.0,
     beta: float = 0.0,
+    *,
+    padded_width: int = 0,
 ) -> torch.Tensor:
     """`SiluAndMulWithClamp(limit, alpha, beta)` of `x . W^T` for a layer
     `pair_gate_up` accepted."""
     gemv: _DecodeGemv = layer.decode_gemv
+    if padded_width > 0:
+        from .cute_dsl.fp8_gemv import GatedSilu
+
+        out = gemv.gated_silu(
+            x.reshape(-1, x.shape[-1]),
+            GatedSilu(limit, alpha, beta),
+            padded_width=padded_width,
+        )
+        return out.view(*x.shape[:-1], out.shape[-1])
     out = _decode_gemv_gated(x.reshape(-1, x.shape[-1]), gemv.index, limit, alpha, beta)
     return out.view(*x.shape[:-1], out.shape[-1])
 

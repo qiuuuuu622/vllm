@@ -111,6 +111,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN": "Allows uneven target-layer "
     "RDMA expert-pipeline wave partitions (e.g. EP16 E=26 9+9+8 or E=27 14+13) "
     "matching VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES in RDMA and EPLB.",
+    "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP": "Splits shared_experts into "
+    "w13 (W0 dispatch overlap) and w2 (tail-wave C_last combine overlap) "
+    "inside the RDMA expert pipeline.",
     "VLLM_D15_D0_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",

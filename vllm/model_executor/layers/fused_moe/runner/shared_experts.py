@@ -259,6 +259,50 @@ class SharedExperts(torch.nn.Module):
         assert self._output[idx] is None
         self._output[idx] = output
 
+    def supports_split_forward(
+        self, shared_experts_input: SharedExpertsInput
+    ) -> bool:
+        """Whether this wrapper can split `MK_INTERNAL_OVERLAPPED` execution
+        into Phase 1 (`forward_gate_up_act`) and Phase 2 (`forward_down_proj`)."""
+        if not self.uses_mk_internal_overlap(shared_experts_input):
+            return False
+        if self._output[self._output_idx] is not None:
+            return False
+        layer = self._layer
+        if not (
+            callable(getattr(layer, "forward_gate_up_act", None))
+            and callable(getattr(layer, "forward_down_proj", None))
+        ):
+            return False
+        supports_fn = getattr(layer, "supports_split_forward", None)
+        return not callable(supports_fn) or bool(supports_fn())
+
+    def forward_gate_up_act(
+        self,
+        shared_experts_input: SharedExpertsInput,
+        order: SharedExpertsOrder,
+    ) -> SharedExpertsInput | None:
+        """Phase 1 of split shared-expert overlap (`w13 + act`)."""
+        experts_order = self._determine_shared_experts_order(shared_experts_input)
+        if order != experts_order:
+            return None
+        assert self._output[self._output_idx] is None
+        return self._layer.forward_gate_up_act(shared_experts_input)
+
+    def forward_down_proj(
+        self,
+        intermediate: SharedExpertsInput,
+        *,
+        store_output: bool = True,
+    ) -> torch.Tensor:
+        """Phase 2 of split shared-expert overlap (`w2`)."""
+        out = self._layer.forward_down_proj(intermediate)
+        if store_output:
+            idx = self._output_idx
+            assert self._output[idx] is None
+            self._output[idx] = out
+        return out
+
     def forward(
         self,
         shared_experts_input: SharedExpertsInput,
