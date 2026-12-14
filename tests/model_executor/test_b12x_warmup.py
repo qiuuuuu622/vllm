@@ -243,13 +243,39 @@ def test_b12x_mxfp8_warmup_unit_with_prequantized_rows(monkeypatch) -> None:
     unit = kernel.get_b12x_warmup_unit(layer, (8,), torch.bfloat16)
     unit.compile()
 
-    (plain, _), (rows, kwargs) = calls
-    codes, scales = rows[0]
+    (
+        (plain, _),
+        (compact_rows, compact_kwargs),
+        (flat_swizzled_rows, flat_swizzled_kwargs),
+        (swizzled_rows, swizzled_kwargs),
+    ) = calls
+    codes, scales = compact_rows[0]
+    flat_codes, flat_scales = flat_swizzled_rows[0]
+    swizzled_codes, swizzled_scales = swizzled_rows[0]
     assert plain[0].dtype == torch.bfloat16
     assert codes.dtype == torch.float8_e4m3fn and codes.shape == (8, 128)
     assert scales.dtype == torch.uint8 and scales.shape == (8, 4)
-    assert kwargs["out_dtype"] == torch.bfloat16 and kwargs["expected_m"] == 8
-    assert cast(tuple, unit.key)[-1] is True
+    assert flat_codes.dtype == torch.float8_e4m3fn and flat_codes.shape == (8, 128)
+    assert flat_scales.dtype == torch.uint8 and flat_scales.shape == (512,)
+    assert swizzled_codes.dtype == torch.float8_e4m3fn and swizzled_codes.shape == (
+        8,
+        128,
+    )
+    assert swizzled_scales.dtype == torch.uint8 and swizzled_scales.shape == (
+        1,
+        1,
+        32,
+        4,
+        4,
+    )
+    assert compact_kwargs["out_dtype"] == torch.bfloat16
+    assert compact_kwargs["expected_m"] == 8
+    assert flat_swizzled_kwargs["out_dtype"] == torch.bfloat16
+    assert flat_swizzled_kwargs["expected_m"] == 8
+    assert swizzled_kwargs["out_dtype"] == torch.bfloat16
+    assert swizzled_kwargs["expected_m"] == 8
+    assert cast(tuple, unit.key)[-2] is True
+    assert cast(tuple, unit.key)[-1] is False
 
 
 def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
@@ -494,5 +520,78 @@ def test_b12x_warmup_merges_inner_cudagraph_capture_sizes(monkeypatch) -> None:
     b12x_warmup(cast(Any, worker), [1, 2, 4])
 
     assert len(seen_counts) == 1
-    for expected in (1, 2, 4, 160, 288, 352, 512):
+    for expected in (1, 2, 4, 160, 288, 320, 352, 384, 512):
         assert expected in seen_counts[0]
+
+
+def test_b12x_warmup_merges_prefill_capture_sizes_and_bounds_d135_sizes(
+    monkeypatch,
+) -> None:
+    import vllm.model_executor.warmup.b12x_warmup as warmup_mod
+
+    seen_counts: list[tuple[int, ...]] = []
+
+    class Provider:
+        def get_b12x_warmup_unit(self, layer, token_counts, output_dtype):
+            seen_counts.append(token_counts)
+            return B12xWarmupUnit(
+                name="fake",
+                key=(type(self), layer.name, output_dtype),
+                compile=lambda: None,
+            )
+
+    layer = SimpleNamespace(name="wo_b", b12x_warmup_provider=Provider())
+    model = SimpleNamespace(modules=lambda: iter([layer]))
+    monkeypatch.setattr(
+        warmup_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda family: family == 120,
+        ),
+    )
+    monkeypatch.setattr(warmup_mod.torch.accelerator, "synchronize", lambda: None)
+
+    worker_large = SimpleNamespace(
+        get_model=lambda: model,
+        get_draft_model=lambda: None,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=2048,
+            max_num_scheduled_tokens=None,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model_runner=SimpleNamespace(model_state=None),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                compile_sizes=None,
+                prefill_cudagraph_capture_token_sizes=[768, 2048],
+            )
+        ),
+    )
+    b12x_warmup(cast(Any, worker_large), [1, 8])
+    assert len(seen_counts) == 1
+    for expected in (1, 8, 320, 384, 768, 2048):
+        assert expected in seen_counts[0]
+
+    seen_counts.clear()
+    worker_small = SimpleNamespace(
+        get_model=lambda: model,
+        get_draft_model=lambda: None,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=350,
+            max_num_scheduled_tokens=None,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model_runner=SimpleNamespace(model_state=None),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                compile_sizes=None,
+                prefill_cudagraph_capture_token_sizes=[128],
+            )
+        ),
+    )
+    b12x_warmup(cast(Any, worker_small), [1, 8])
+    assert len(seen_counts) == 1
+    assert 320 in seen_counts[0]
+    assert 384 not in seen_counts[0]
+    assert 128 in seen_counts[0]

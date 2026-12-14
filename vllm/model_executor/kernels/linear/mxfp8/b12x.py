@@ -2038,6 +2038,22 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                         out_dtype=output_dtype,
                         stream=current_stream().cuda_stream,
                     )
+                    m_tiles = (tokens + 127) // 128
+                    k_tiles = (int(packed_weight.padded_in_features) + 127) // 128
+                    mxfp8.mm(
+                        (
+                            prequant_values,
+                            torch.zeros(
+                                (m_tiles, k_tiles, 32, 4, 4),
+                                dtype=torch.uint8,
+                                device=device,
+                            ),
+                        ),
+                        packed_weight,
+                        expected_m=max(1, int(tokens)),
+                        out_dtype=output_dtype,
+                        stream=current_stream().cuda_stream,
+                    )
                     if (
                         envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
                         and padded_k_weight is not None
