@@ -1096,11 +1096,28 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                         stream=current_stream().cuda_stream,
                     )
                 if prequantized:
+                    codes = source.to(MXFP8_VALUE_DTYPE)
                     mxfp8.mm(
                         (
-                            source.to(MXFP8_VALUE_DTYPE),
+                            codes,
                             torch.zeros(
                                 (tokens, in_features // MXFP8_BLOCK_SIZE),
+                                dtype=torch.uint8,
+                                device=device,
+                            ),
+                        ),
+                        packed_weight,
+                        expected_m=max(1, int(tokens)),
+                        out_dtype=output_dtype,
+                        stream=current_stream().cuda_stream,
+                    )
+                    m_tiles = (tokens + 127) // 128
+                    k_tiles = (int(packed_weight.padded_in_features) + 127) // 128
+                    mxfp8.mm(
+                        (
+                            codes,
+                            torch.zeros(
+                                (m_tiles, k_tiles, 32, 4, 4),
                                 dtype=torch.uint8,
                                 device=device,
                             ),

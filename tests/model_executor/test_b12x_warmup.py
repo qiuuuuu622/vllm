@@ -243,12 +243,27 @@ def test_b12x_mxfp8_warmup_unit_with_prequantized_rows(monkeypatch) -> None:
     unit = kernel.get_b12x_warmup_unit(layer, (8,), torch.bfloat16)
     unit.compile()
 
-    (plain, _), (rows, kwargs) = calls
-    codes, scales = rows[0]
+    (plain, _), (compact_rows, compact_kwargs), (swizzled_rows, swizzled_kwargs) = calls
+    codes, scales = compact_rows[0]
+    swizzled_codes, swizzled_scales = swizzled_rows[0]
     assert plain[0].dtype == torch.bfloat16
     assert codes.dtype == torch.float8_e4m3fn and codes.shape == (8, 128)
     assert scales.dtype == torch.uint8 and scales.shape == (8, 4)
-    assert kwargs["out_dtype"] == torch.bfloat16 and kwargs["expected_m"] == 8
+    assert swizzled_codes.dtype == torch.float8_e4m3fn and swizzled_codes.shape == (
+        8,
+        128,
+    )
+    assert swizzled_scales.dtype == torch.uint8 and swizzled_scales.shape == (
+        1,
+        1,
+        32,
+        4,
+        4,
+    )
+    assert compact_kwargs["out_dtype"] == torch.bfloat16
+    assert compact_kwargs["expected_m"] == 8
+    assert swizzled_kwargs["out_dtype"] == torch.bfloat16
+    assert swizzled_kwargs["expected_m"] == 8
     assert cast(tuple, unit.key)[-1] is True
 
 
@@ -494,5 +509,5 @@ def test_b12x_warmup_merges_inner_cudagraph_capture_sizes(monkeypatch) -> None:
     b12x_warmup(cast(Any, worker), [1, 2, 4])
 
     assert len(seen_counts) == 1
-    for expected in (1, 2, 4, 160, 288, 352, 512):
+    for expected in (1, 2, 4, 160, 288, 320, 352, 384, 512):
         assert expected in seen_counts[0]
