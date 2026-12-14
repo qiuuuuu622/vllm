@@ -52,6 +52,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
+from .diag import EplbGemmDiagCollector, consume_step_extras
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
@@ -689,6 +690,8 @@ class EplbState:
         ] = deque()
         """Balancedness stats whose copies to the host are in flight, oldest
         first."""
+        self._diag_step: int = 0
+        self._diag_collector = EplbGemmDiagCollector()
         self.is_async: bool = False
         """
         The flag indicates whether the EPLB is running in async mode.
@@ -1117,15 +1120,24 @@ class EplbState:
 
         if log_stats:
             self._maybe_log_balancedness()
-        if (
+        diag_interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+        if diag_interval > 0:
+            self._diag_collector.poll_and_write()
+        log_due = (
             log_stats
             and self.expert_rearrangement_step
             % self.parallel_config.eplb_config.log_balancedness_interval
             == 0
-        ):
+        )
+        diag_due = diag_interval > 0 and (self._diag_step + 1) % diag_interval == 0
+        synced_load_pass_list: list[torch.Tensor] | None = None
+        if log_due or diag_due:
             # Sync the expert load pass for each model (main and drafter).
             # expert_load_pass: (num_moe_layers, num_physical_experts)
-            expert_load_pass_list = self._sync_load_pass()
+            synced_load_pass_list = self._sync_load_pass()
+        if log_due:
+            assert synced_load_pass_list is not None
+            expert_load_pass_list = synced_load_pass_list
             ep_group = get_ep_group().device_group
             if ep_group.rank() == 0:
                 in_progress = self._async_rearrangement_in_progress()
@@ -1177,15 +1189,38 @@ class EplbState:
                 self._pending_balancedness.append(
                     (self.expert_rearrangement_step, copied, stats)
                 )
+        if diag_due:
+            assert synced_load_pass_list is not None
+            ep_group = get_ep_group().device_group
+            self._diag_collector.enqueue_step(
+                step=self._diag_step + 1,
+                ep_rank=ep_group.rank(),
+                ep_size=ep_group.size(),
+                model_entries=[
+                    (
+                        ms.model_name,
+                        lp,
+                        ms.physical_to_logical_map,
+                        int(ms.logical_to_physical_map.shape[1]),
+                    )
+                    for lp, ms in zip(
+                        synced_load_pass_list, self.model_states.values()
+                    )
+                ],
+            )
+        elif diag_interval > 0:
+            consume_step_extras()
 
         # Update the expert load sliding window
         if not is_dummy:
-            should_record = self._should_record_current_step(log_stats=log_stats)
+            should_record = self._should_record_for_window(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
                 if should_record:
                     eplb_model_state.expert_load_window[
                         self.expert_load_window_step
                     ].copy_(eplb_model_state.expert_load_pass)
+                    eplb_model_state.expert_load_pass.zero_()
+                elif diag_due:
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:
@@ -1200,6 +1235,7 @@ class EplbState:
         # rearrangement step and perform rearrangement to ensure all ranks are
         # performing collective communication.
         self.expert_rearrangement_step += 1
+        self._diag_step += 1
 
         if self.is_async:
             poll_interval = max(1, envs.VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL)
@@ -1323,13 +1359,8 @@ class EplbState:
                     rearrangement_status,
                 )
 
-    def _should_record_current_step(self, log_stats: bool = False) -> bool:
-        """Return whether expert-load recording should be enabled this step.
-
-        Recording is enabled when we are close to either:
-        1) The next rearrangement step, so the sliding window is ready.
-        2) The next balancedness logging step, when log_stats is enabled.
-        """
+    def _should_record_for_window(self, log_stats: bool = False) -> bool:
+        """Whether expert load should enter the EPLB sliding window this step."""
         steps_remaining = self._current_step_interval() - self.expert_rearrangement_step
         should_record_for_rearrange = (
             self.parallel_config.eplb_config.rebalance
@@ -1345,6 +1376,19 @@ class EplbState:
         ) % log_interval
         should_record_for_log = steps_until_next_log <= self.expert_load_window_size
         return should_record_for_rearrange or should_record_for_log
+
+    def _should_record_current_step(self, log_stats: bool = False) -> bool:
+        """Return whether expert-load recording should be enabled this step.
+
+        Recording is enabled when we are close to:
+        1) The next rearrangement step, so the sliding window is ready.
+        2) The next balancedness logging step, when log_stats is enabled.
+        3) The next opt-in D28 diag step, when VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0.
+        """
+        if self._should_record_for_window(log_stats=log_stats):
+            return True
+        diag_interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+        return diag_interval > 0 and (self._diag_step + 1) % diag_interval == 0
 
     def _update_layer_should_record(self, log_stats: bool = False) -> None:
         """Update the shared `should_record_tensor` for all layers."""
@@ -1590,6 +1634,20 @@ class EplbState:
                         eplb_model_state._commit_eplb_maps(
                             new_physical_to_logical_map=new_physical_to_logical_map,
                         )
+                        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+                            self._diag_collector.record_migration(
+                                model_name=eplb_model_state.model_name,
+                                old_physical_to_logical_map=old_physical_to_logical_map,
+                                new_physical_to_logical_map=new_physical_to_logical_map,
+                                logical_loads=load_window_cpu,
+                                ep_size=ep_group.size(),
+                                selected_layers=range(
+                                    eplb_model_state.model.num_moe_layers
+                                ),
+                                bypassed_max_layers=False,
+                                dp_rank=ep_rank,
+                                step=self._diag_step,
+                            )
 
                     if is_main_rank:
                         assert start_event is not None
@@ -1710,6 +1768,8 @@ class EplbState:
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
+        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+            self._diag_collector.poll_and_write(block=True)
         worker = self.async_worker
         self.async_worker_stop.set()
         if self.policy_process is not None:

@@ -341,6 +341,12 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS": "CPU-side EPLB placement quota for "
     "Top-K hot experts per node; does not alter compiled graphs, kernels, or "
     "processed weights.",
+    "VLLM_D28_EPLB_GEMM_DIAG_INTERVAL": "Opt-in diagnostic sampling interval "
+    "for per-layer EPLB/GEMM/CG-padding JSONL telemetry; does not alter "
+    "compiled graphs, kernels, or processed weights.",
+    "VLLM_D28_EPLB_GEMM_DIAG_PATH": "Output JSONL path template for D28 "
+    "EPLB/GEMM/CG-padding diagnostic telemetry; does not alter compiled "
+    "graphs, kernels, or processed weights.",
     # Transfers, fabrics and timeouts.
     "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
     "all-to-all transport (`RdmaMoeAlltoAllConfig.traffic_class`): network QoS "

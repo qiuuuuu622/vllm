@@ -2269,6 +2269,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
+        if not is_profile and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+            from vllm.distributed.eplb.diag import record_step_context
+
+            is_prefill_step = (
+                self.is_dsv41_encoder_only_prefill
+                or self.is_dsv41_cache_only_prefill
+                or (
+                    batch_req_state is not None
+                    and not batch_req_state.decode_graph_eligible
+                )
+            )
+            record_step_context(
+                phase="prefill" if is_prefill_step else "decode",
+                dp_rank=self.dp_rank,
+            )
+
         cudagraph_stats = None
         if not dummy_run:
             assert batch_req_state is not None
@@ -2550,6 +2566,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if (
+            not is_profile
+            and self.eplb.state is None
+            and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0
+        ):
+            from vllm.distributed.eplb.diag import maybe_emit_standalone_step_diag
+
+            step = getattr(self, "_d28_diag_step", 0) + 1
+            self._d28_diag_step = step
+            maybe_emit_standalone_step_diag(
+                step=step, dp_rank=self.dp_rank, ep_size=self.dp_size
+            )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
