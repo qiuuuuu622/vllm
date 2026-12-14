@@ -958,6 +958,21 @@ class MoERunner(MoERunnerInterface):
                                 if eplb_state is not None
                                 else None
                             ),
+                            local_logical_to_physical_map=(
+                                eplb_state.local_logical_to_physical_map
+                                if eplb_state is not None
+                                else None
+                            ),
+                            local_replica_count=(
+                                eplb_state.local_replica_count
+                                if eplb_state is not None
+                                else None
+                            ),
+                            local_spillover_pct=(
+                                eplb_state.local_spillover_pct
+                                if eplb_state is not None
+                                else 0
+                            ),
                             expert_load_view=(
                                 eplb_state.expert_load_view
                                 if eplb_state is not None

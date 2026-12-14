@@ -94,6 +94,9 @@ def _store_topk(
     num_logical,
     map_stride,
     num_physical,
+    local_logical_to_physical,
+    local_replica_count,
+    local_map_stride,
     topk_ids_stride_m: tl.constexpr,
     topk_ids_stride_k: tl.constexpr,
     topk_weights_stride_m: tl.constexpr,
@@ -106,6 +109,7 @@ def _store_topk(
     top_k: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    LOCAL_SPILLOVER_PCT: tl.constexpr,
 ) -> None:
     """Repack top-k routing as int64 ids and fp32 weights; padding is unrouted."""
     topk_offsets = tl.arange(0, BLOCK_TOPK)
@@ -139,6 +143,10 @@ def _store_topk(
             num_physical,
             record_enabled,
             num_unpadded_tokens,
+            local_logical_to_physical,
+            local_replica_count,
+            local_map_stride,
+            LOCAL_SPILLOVER_PCT,
         )
     tl.store(
         topk_idx_out
@@ -184,6 +192,9 @@ def _prepare_megamoe_inputs_kernel(
     num_logical,
     map_stride,
     num_physical,
+    local_logical_to_physical,
+    local_replica_count,
+    local_map_stride,
     hidden_stride_m: tl.constexpr,
     hidden_stride_k: tl.constexpr,
     x_stride_m: tl.constexpr,
@@ -211,6 +222,7 @@ def _prepare_megamoe_inputs_kernel(
     SHARED_BLOCK_M: tl.constexpr,
     QUANTIZE: tl.constexpr,
     USE_UE8M0: tl.constexpr,
+    LOCAL_SPILLOVER_PCT: tl.constexpr,
 ) -> None:
     token_id = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     token_mask = token_id < num_tokens
@@ -297,6 +309,9 @@ def _prepare_megamoe_inputs_kernel(
             num_logical,
             map_stride,
             num_physical,
+            local_logical_to_physical,
+            local_replica_count,
+            local_map_stride,
             topk_ids_stride_m,
             topk_ids_stride_k,
             topk_weights_stride_m,
@@ -309,6 +324,7 @@ def _prepare_megamoe_inputs_kernel(
             top_k,
             BLOCK_M,
             BLOCK_TOPK,
+            LOCAL_SPILLOVER_PCT,
         )
 
 
@@ -333,6 +349,9 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
     num_logical,
     map_stride,
     num_physical,
+    local_logical_to_physical,
+    local_replica_count,
+    local_map_stride,
     w2_global_scale,
     l2_alpha,
     hidden_stride_m: tl.constexpr,
@@ -363,6 +382,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
     BLOCK_E: tl.constexpr,
     SHARED_BLOCK_M: tl.constexpr,
     SHARED_MXFP8: tl.constexpr,
+    LOCAL_SPILLOVER_PCT: tl.constexpr,
 ) -> None:
     # Grid (token, split): each program quantizes the BLOCK_K chunks split,
     # split + NUM_SPLITS, ... of one token's row.
@@ -394,6 +414,9 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             num_logical,
             map_stride,
             num_physical,
+            local_logical_to_physical,
+            local_replica_count,
+            local_map_stride,
             topk_ids_stride_m,
             topk_ids_stride_k,
             topk_weights_stride_m,
@@ -406,6 +429,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             top_k,
             1,
             BLOCK_TOPK,
+            LOCAL_SPILLOVER_PCT,
         )
 
     # Every program reads the whole row for the token scale.
@@ -510,7 +534,7 @@ def _resolve_hidden_quant(hidden_quant: QuantKey, block_k: int) -> tuple[int, bo
 def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
     """Replica-map and load-recording kernel args; inert without EPLB."""
     if eplb_state is None or eplb_state.logical_to_physical_map is None:
-        return (None,) * 5 + (0,) * 3
+        return (None,) * 5 + (0,) * 3 + (None, None, 0)
     mapping = eplb_state.logical_to_physical_map
     replicas = eplb_state.logical_replica_count
     load = eplb_state.expert_load_view
@@ -518,6 +542,11 @@ def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
     unpadded = eplb_state.num_unpadded_tokens_tensors
     assert replicas is not None and load is not None and record is not None
     assert unpadded is not None
+    local_mapping = eplb_state.local_logical_to_physical_map
+    local_replicas = (
+        eplb_state.local_replica_count if local_mapping is not None else None
+    )
+    local_map_stride = local_mapping.stride(0) if local_mapping is not None else 0
     return (
         mapping,
         replicas,
@@ -527,7 +556,20 @@ def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
         mapping.shape[0],
         mapping.stride(0),
         load.numel(),
+        local_mapping,
+        local_replicas,
+        local_map_stride,
     )
+
+
+def _eplb_local_spillover_pct(eplb_state: EplbLayerState | None) -> int:
+    if (
+        eplb_state is None
+        or eplb_state.logical_to_physical_map is None
+        or eplb_state.local_logical_to_physical_map is None
+    ):
+        return 0
+    return max(0, min(100, int(eplb_state.local_spillover_pct)))
 
 
 def prepare_megamoe_inputs(
@@ -658,6 +700,7 @@ def prepare_megamoe_inputs(
         SHARED_BLOCK_M=shared_block_m or 1,
         QUANTIZE=quantize,
         USE_UE8M0=use_ue8m0,
+        LOCAL_SPILLOVER_PCT=_eplb_local_spillover_pct(eplb_state),
         num_warps=4,
     )
 
@@ -788,5 +831,6 @@ def prepare_megamoe_nvfp4_inputs(
         BLOCK_E=triton.next_power_of_2(max(num_local_experts, 1)),
         SHARED_BLOCK_M=shared_block_m or 1,
         SHARED_MXFP8=shared_mxfp8,
+        LOCAL_SPILLOVER_PCT=_eplb_local_spillover_pct(eplb_state),
         num_warps=4,
     )

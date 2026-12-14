@@ -174,6 +174,11 @@ COMPILE_FACTORS: dict[str, str] = {
     "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
     "VLLM_D26_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "
     "SM120 Prefill mHC prenorm kernels.",
+    "VLLM_D27_EPLB_NODE_LOCALITY": "D27-A node-locality-aware multi-node EPLB "
+    "placement and static per-node local replica lookup tables in fused EPLB "
+    "routing kernels.",
+    "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT": "D27-A constexpr spillover percentage "
+    "compiled into node-local EPLB Triton routing kernels.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "
@@ -293,6 +298,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "escalation for residual_sjf prefill scheduling.",
     "VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG": "Hyperparameter overrides for "
     "scheduler-only residual_sjf adaptive aged-lane escalation.",
+    "VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS": "CPU-side EPLB placement quota for "
+    "Top-K hot experts per node; does not alter compiled graphs, kernels, or "
+    "processed weights.",
     # Transfers, fabrics and timeouts.
     "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
     "all-to-all transport (`RdmaMoeAlltoAllConfig.traffic_class`): network QoS "

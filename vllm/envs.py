@@ -365,6 +365,9 @@ if TYPE_CHECKING:
     VLLM_D24_SJF_ADAPTIVE_AGED: bool = False
     VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG: str = ""
     VLLM_D26_PREFILL_QUANT_OPT: bool = False
+    VLLM_D27_EPLB_NODE_LOCALITY: bool = False
+    VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS: int = 0
+    VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT: int = 0
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2850,6 +2853,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D26_PREFILL_QUANT_OPT": lambda: (
         os.environ.get("VLLM_D26_PREFILL_QUANT_OPT", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # D27-A (#21): Node-Locality-Aware EPLB for multi-node EP decode (2n EP16 /
+    # 3n EP24). Places Top-K hot logical experts on every node and prefers
+    # intra-node physical replicas via static in-place-updated GPU tables
+    # (FULL CUDA Graph safe). Strict opt-in, default OFF.
+    "VLLM_D27_EPLB_NODE_LOCALITY": lambda: (
+        os.environ.get("VLLM_D27_EPLB_NODE_LOCALITY", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D27-A (#21): Optional explicit Top-K hot expert quota guaranteed >= 1
+    # physical replica per node (0 = auto from redundancy budget).
+    "VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS": lambda: max(
+        0, int(os.environ.get("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "0"))
+    ),
+    # D27-A (#21): Percentage (0..100) of local-expert tokens allowed to spill
+    # over to global replica selection to guard against single-node overload.
+    "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT": lambda: max(
+        0, min(100, int(os.environ.get("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "0")))
     ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live
