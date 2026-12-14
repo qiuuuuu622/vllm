@@ -1,9 +1,325 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cross-rank stats reduction and block residual-mass kernels."""
+"""Triton kernels for Pure-TP vocab-sharded verify and 2-launch split-row top-p."""
+
+import functools
+
+import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import _is_bonus_logit
+
+_SPLIT_BLOCK = 2048
+_HIST_BINS = 64
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def split_for_rows(rows: int, valid_width: int, device: torch.device) -> int:
+    """Choose a power-of-two row split count that fills SMs on small batches."""
+    if valid_width <= _SPLIT_BLOCK or rows <= 0:
+        return 1
+    max_splits = min(16, triton.cdiv(valid_width, _SPLIT_BLOCK))
+    index = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    sms = _sm_count(index)
+    split = 1
+    while split * 2 <= max_splits and rows * split < 4 * sms:
+        split *= 2
+    return split
+
+
+@triton.jit(do_not_specialize=["num_logits", "valid_width", "vocab_start"])
+def _split_row_stats_part_kernel(
+    target_logits_ptr,
+    target_logits_stride,
+    draft_logits_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    temp_ptr,
+    draft_temp_ptr,
+    part_t_max_ptr,
+    part_t_argmax_ptr,
+    part_t_sumexp_ptr,
+    part_d_max_ptr,
+    part_d_sumexp_ptr,
+    vocab_start,
+    valid_width,
+    num_logits,
+    chunk,
+    SPLIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_DRAFT_LOGITS: tl.constexpr,
+    COMPUTE_BONUS_STATS: tl.constexpr,
+):
+    """Launch 1 of 2-launch split-row target/draft local shard statistics."""
+    logit_idx = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    is_bonus = _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits)
+    out_off = logit_idx * SPLIT + part
+    if is_bonus and not COMPUTE_BONUS_STATS:
+        tl.store(part_t_max_ptr + out_off, -float("inf"))
+        tl.store(part_t_argmax_ptr + out_off, 0)
+        tl.store(part_t_sumexp_ptr + out_off, 0.0)
+        if HAS_DRAFT_LOGITS:
+            tl.store(part_d_max_ptr + out_off, -float("inf"))
+            tl.store(part_d_sumexp_ptr + out_off, 0.0)
+        return
+
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
+    draft_step = tl.load(expanded_local_pos_ptr + logit_idx)
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+
+    start = part * chunk
+    t_row = target_logits_ptr + logit_idx * target_logits_stride
+    t_max = tl.full((), -float("inf"), tl.float32)
+    t_arg = tl.zeros((), tl.int32)
+    t_sum = tl.zeros((), tl.float32)
+    d_max = tl.full((), -float("inf"), tl.float32)
+    d_sum = tl.zeros((), tl.float32)
+
+    for off in range(0, chunk, BLOCK):
+        lane = off + tl.arange(0, BLOCK)
+        cols = start + lane
+        mask = (lane < chunk) & (cols < valid_width)
+        tx = tl.load(t_row + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        tx = tl.where(tx != tx, -float("inf"), tx)
+        if temp != 0.0 and temp != 1.0:
+            tx = tx / temp
+        b_max, b_idx = tl.max(
+            tx, axis=0, return_indices=True, return_indices_tie_break_left=True
+        )
+        new_max = tl.maximum(t_max, b_max)
+        if b_max > t_max:
+            t_arg = (start + off + b_idx).to(tl.int32)
+        if temp != 0.0:
+            scale_old = tl.where(t_max > -float("inf"), tl.exp(t_max - new_max), 0.0)
+            b_sum = tl.where(
+                new_max > -float("inf"),
+                tl.sum(
+                    tl.where(mask & (tx > -float("inf")), tl.exp(tx - new_max), 0.0)
+                ),
+                0.0,
+            )
+            t_sum = t_sum * scale_old + b_sum
+        t_max = new_max
+
+        if HAS_DRAFT_LOGITS and not is_bonus and temp != 0.0:
+            d_row = (
+                draft_logits_ptr
+                + req_state_idx * draft_logits_stride_0
+                + draft_step * draft_logits_stride_1
+            )
+            dx = (
+                tl.load(d_row + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                / draft_temp
+            )
+            dx = tl.where(dx != dx, -float("inf"), dx)
+            bd_max = tl.max(dx, axis=0)
+            new_dmax = tl.maximum(d_max, bd_max)
+            d_old = tl.where(d_max > -float("inf"), tl.exp(d_max - new_dmax), 0.0)
+            bd_sum = tl.where(
+                new_dmax > -float("inf"),
+                tl.sum(
+                    tl.where(mask & (dx > -float("inf")), tl.exp(dx - new_dmax), 0.0)
+                ),
+                0.0,
+            )
+            d_sum = d_sum * d_old + bd_sum
+            d_max = new_dmax
+
+    tl.store(part_t_max_ptr + out_off, t_max)
+    tl.store(part_t_argmax_ptr + out_off, vocab_start + t_arg)
+    tl.store(part_t_sumexp_ptr + out_off, t_sum)
+    if HAS_DRAFT_LOGITS:
+        tl.store(part_d_max_ptr + out_off, d_max)
+        tl.store(part_d_sumexp_ptr + out_off, d_sum)
+
+
+@triton.jit(do_not_specialize=["num_logits", "valid_width", "vocab_start"])
+def _split_row_stats_finish_kernel(
+    part_t_max_ptr,
+    part_t_argmax_ptr,
+    part_t_sumexp_ptr,
+    part_d_max_ptr,
+    part_d_sumexp_ptr,
+    target_logits_ptr,
+    target_logits_stride,
+    draft_logits_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    draft_sampled_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    temp_ptr,
+    draft_temp_ptr,
+    out_stats_ptr,
+    vocab_start,
+    valid_width,
+    num_logits,
+    SPLIT: tl.constexpr,
+    HAS_DRAFT_LOGITS: tl.constexpr,
+):
+    """Launch 2 of 2-launch split-row stats: emit 7 fp32 scalars per row."""
+    logit_idx = tl.program_id(0).to(tl.int64)
+    p = tl.arange(0, SPLIT)
+    off = logit_idx * SPLIT + p
+    tm = tl.load(part_t_max_ptr + off)
+    ta = tl.load(part_t_argmax_ptr + off)
+    ts = tl.load(part_t_sumexp_ptr + off)
+    t_gm = tl.max(tm, axis=0)
+    winner = tl.min(tl.where(tm == t_gm, p, SPLIT), axis=0)
+    win_id = tl.sum(tl.where(p == winner, ta, 0), axis=0).to(tl.int32)
+    t_gs = tl.sum(tl.where(tm > -float("inf"), ts * tl.exp(tm - t_gm), 0.0), axis=0)
+
+    d_gm = tl.full((), -float("inf"), tl.float32)
+    d_gs = tl.zeros((), tl.float32)
+    if HAS_DRAFT_LOGITS:
+        dm = tl.load(part_d_max_ptr + off)
+        ds = tl.load(part_d_sumexp_ptr + off)
+        d_gm = tl.max(dm, axis=0)
+        d_gs = tl.sum(tl.where(dm > -float("inf"), ds * tl.exp(dm - d_gm), 0.0), axis=0)
+
+    is_bonus = _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits)
+    t_dl = tl.full((), -float("inf"), tl.float32)
+    d_dl = tl.full((), -float("inf"), tl.float32)
+    if not is_bonus:
+        draft_tok = tl.load(
+            draft_sampled_ptr + logit_idx + 1,
+            mask=logit_idx + 1 < num_logits,
+            other=-1,
+        ).to(tl.int64)
+        local_col = draft_tok - vocab_start
+        if (draft_tok >= 0) & (local_col >= 0) & (local_col < valid_width):
+            req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
+            temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+            raw_t = tl.load(
+                target_logits_ptr + logit_idx * target_logits_stride + local_col
+            ).to(tl.float32)
+            t_dl = raw_t / temp if (temp != 0.0 and temp != 1.0) else raw_t
+            if HAS_DRAFT_LOGITS:
+                draft_step = tl.load(expanded_local_pos_ptr + logit_idx)
+                draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+                raw_d = tl.load(
+                    draft_logits_ptr
+                    + req_state_idx * draft_logits_stride_0
+                    + draft_step * draft_logits_stride_1
+                    + local_col
+                ).to(tl.float32)
+                d_dl = raw_d / draft_temp if draft_temp != 0.0 else raw_d
+
+    base = out_stats_ptr + logit_idx * 7
+    tl.store(base + 0, t_gm)
+    tl.store(base + 1, win_id.to(tl.float32, bitcast=True))
+    tl.store(base + 2, t_gs)
+    tl.store(base + 3, d_gm)
+    tl.store(base + 4, d_gs)
+    tl.store(base + 5, t_dl)
+    tl.store(base + 6, d_dl)
+
+
+@triton.jit(do_not_specialize=["valid_width", "vocab_start"])
+def _split_row_masked_mass_part_kernel(
+    logits_ptr,
+    logits_stride,
+    row_indices_ptr,
+    row_temp_ptr,
+    global_max_ptr,
+    tau_val_ptr,
+    tau_id_ptr,
+    part_mass_ptr,
+    vocab_start,
+    valid_width,
+    chunk,
+    SPLIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Launch 1 of 2-launch split-row post-top-p kept-mass summation."""
+    u = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    row = tl.load(row_indices_ptr + u).to(tl.int64)
+    temp = tl.load(row_temp_ptr + u).to(tl.float32)
+    gmax = tl.load(global_max_ptr + u).to(tl.float32)
+    tval = tl.load(tau_val_ptr + u).to(tl.float32)
+    tid = tl.load(tau_id_ptr + u).to(tl.int64)
+    start = part * chunk
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for off in range(0, chunk, BLOCK):
+        lane = off + tl.arange(0, BLOCK)
+        cols = start + lane
+        mask = (lane < chunk) & (cols < valid_width)
+        tx = tl.load(
+            logits_ptr + row * logits_stride + cols, mask=mask, other=-float("inf")
+        ).to(tl.float32)
+        if temp != 0.0 and temp != 1.0:
+            tx = tx / temp
+        gids = vocab_start + cols.to(tl.int64)
+        keep = (
+            mask & (tx > -float("inf")) & ((tx > tval) | ((tx == tval) & (gids <= tid)))
+        )
+        acc += tl.where(keep, tl.exp(tx - gmax), 0.0)
+    tl.store(part_mass_ptr + u * SPLIT + part, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def _split_row_masked_mass_finish_kernel(
+    part_mass_ptr,
+    out_mass_ptr,
+    SPLIT: tl.constexpr,
+):
+    """Launch 2 of 2-launch split-row post-top-p kept-mass summation."""
+    u = tl.program_id(0).to(tl.int64)
+    p = tl.arange(0, SPLIT)
+    total = tl.sum(tl.load(part_mass_ptr + u * SPLIT + p), axis=0)
+    tl.store(out_mass_ptr + u, total)
+
+
+def compute_split_row_masked_mass_triton(
+    logits: torch.Tensor,
+    row_indices: torch.Tensor,
+    row_temp: torch.Tensor,
+    global_max: torch.Tensor,
+    tau_val: torch.Tensor,
+    tau_id: torch.Tensor,
+    vocab_start: int,
+    valid_width: int,
+) -> torch.Tensor:
+    """2-launch split-row Triton post-top-p kept mass over the local shard."""
+    num_u = int(row_indices.shape[0])
+    out = torch.empty(num_u, dtype=torch.float32, device=logits.device)
+    if num_u == 0:
+        return out
+    split = split_for_rows(num_u, valid_width, logits.device)
+    chunk = triton.cdiv(triton.cdiv(valid_width, split), _SPLIT_BLOCK) * _SPLIT_BLOCK
+    part = torch.empty((num_u, split), dtype=torch.float32, device=logits.device)
+    _split_row_masked_mass_part_kernel[(num_u, split)](
+        logits,
+        logits.stride(0),
+        row_indices,
+        row_temp,
+        global_max,
+        tau_val,
+        tau_id,
+        part,
+        vocab_start,
+        valid_width,
+        chunk,
+        SPLIT=split,
+        BLOCK=_SPLIT_BLOCK,
+        num_warps=4,
+    )
+    _split_row_masked_mass_finish_kernel[(num_u,)](part, out, SPLIT=split, num_warps=1)
+    return out
 
 
 @triton.jit
@@ -38,21 +354,17 @@ def _sharded_reduce_stats_and_cum_logp_kernel(
     log_p = tl.zeros((), tl.float32)
     for step in range(num_draft_tokens):
         logit_idx = start_idx + step
-        base = gathered_stats_ptr + ranks * stats_rank_stride + logit_idx * 6
-        if temp == 0.0:
-            m_s = tl.load(base + 0, mask=rmask, other=-float("inf"))
-            m_s = tl.where(m_s != m_s, -float("inf"), m_s)
-            raw_ids = tl.load(base + 1, mask=rmask, other=0.0).to(
-                tl.int32, bitcast=True
-            )
-            gm = tl.max(m_s, axis=0)
-            winner = tl.min(tl.where(rmask & (m_s == gm), ranks, PADDED_TP), axis=0)
-            win_id = tl.sum(tl.where(ranks == winner, raw_ids, 0), axis=0)
-            tl.store(out_target_argmax_ptr + logit_idx, win_id.to(tl.int64))
-        else:
-            t_m = tl.load(base + 0, mask=rmask, other=-float("inf"))
-            t_s = tl.load(base + 1, mask=rmask, other=0.0)
-            t_gm = tl.max(t_m, axis=0)
+        base = gathered_stats_ptr + ranks * stats_rank_stride + logit_idx * 7
+        t_m = tl.load(base + 0, mask=rmask, other=-float("inf"))
+        t_m = tl.where(t_m != t_m, -float("inf"), t_m)
+        raw_ids = tl.load(base + 1, mask=rmask, other=0.0).to(tl.int32, bitcast=True)
+        t_gm = tl.max(t_m, axis=0)
+        winner = tl.min(tl.where(rmask & (t_m == t_gm), ranks, PADDED_TP), axis=0)
+        win_id = tl.sum(tl.where(ranks == winner, raw_ids, 0), axis=0)
+        tl.store(out_target_argmax_ptr + logit_idx, win_id.to(tl.int64))
+
+        if temp != 0.0:
+            t_s = tl.load(base + 2, mask=rmask, other=0.0)
             t_w = tl.where(rmask & (t_m > -float("inf")), tl.exp(t_m - t_gm), 0.0)
             t_lse = tl.where(
                 t_gm > -float("inf"),
@@ -63,8 +375,8 @@ def _sharded_reduce_stats_and_cum_logp_kernel(
 
             d_lse = 0.0
             if HAS_DRAFT_LOGITS:
-                d_m = tl.load(base + 2, mask=rmask, other=-float("inf"))
-                d_s = tl.load(base + 3, mask=rmask, other=0.0)
+                d_m = tl.load(base + 3, mask=rmask, other=-float("inf"))
+                d_s = tl.load(base + 4, mask=rmask, other=0.0)
                 d_gm = tl.max(d_m, axis=0)
                 d_w = tl.where(rmask & (d_m > -float("inf")), tl.exp(d_m - d_gm), 0.0)
                 d_lse = tl.where(
@@ -79,11 +391,11 @@ def _sharded_reduce_stats_and_cum_logp_kernel(
             if draft_tok >= 0:
                 owner = tl.minimum(draft_tok // shard_width, tp_size - 1)
                 owner_base = (
-                    gathered_stats_ptr + owner * stats_rank_stride + logit_idx * 6
+                    gathered_stats_ptr + owner * stats_rank_stride + logit_idx * 7
                 )
-                t_lp = tl.load(owner_base + 4) - t_lse
+                t_lp = tl.load(owner_base + 5) - t_lse
                 if HAS_DRAFT_LOGITS:
-                    d_lp = tl.load(owner_base + 5) - d_lse
+                    d_lp = tl.load(owner_base + 6) - d_lse
                 if USE_BLOCK_VERIFICATION:
                     log_p = tl.minimum(log_p + (t_lp - d_lp), 0.0)
             tl.store(out_target_logprob_ptr + logit_idx, t_lp)
@@ -92,7 +404,7 @@ def _sharded_reduce_stats_and_cum_logp_kernel(
                 tl.store(out_cum_log_p_ptr + logit_idx, log_p)
 
 
-@triton.jit(do_not_specialize=["num_logits"])
+@triton.jit(do_not_specialize=["num_logits", "valid_width", "vocab_start"])
 def _sharded_block_residual_mass_kernel(
     out_blk_rm_ptr,
     blk_stride,
@@ -108,9 +420,14 @@ def _sharded_block_residual_mass_kernel(
     expanded_idx_mapping_ptr,
     expanded_local_pos_ptr,
     temp_ptr,
+    draft_temp_ptr,
+    tau_val_ptr,
+    tau_id_ptr,
+    vocab_start,
     valid_width,
     num_logits,
     BLOCK: tl.constexpr,
+    HAS_TOP_P: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -121,9 +438,6 @@ def _sharded_block_residual_mass_kernel(
     ):
         tl.store(out_blk_rm_ptr + out_off, 0.0)
         return
-    # Keep the lookahead load in a separate branch after the bonus-logit return:
-    # Triton's BoolOp does not short-circuit dynamic scalars, so combining this
-    # load into the `or` above would read draft_sampled[num_logits] OOB.
     if (
         tl.load(
             draft_sampled_ptr + logit_idx + 1,
@@ -139,6 +453,7 @@ def _sharded_block_residual_mass_kernel(
     if temp == 0.0:
         tl.store(out_blk_rm_ptr + out_off, 0.0)
         return
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     cols = block_idx * BLOCK + tl.arange(0, BLOCK)
     mask = cols < valid_width
@@ -147,6 +462,14 @@ def _sharded_block_residual_mass_kernel(
         mask=mask,
         other=-float("inf"),
     ).to(tl.float32)
+    if temp != 1.0:
+        tx = tx / temp
+    if HAS_TOP_P:
+        tv = tl.load(tau_val_ptr + logit_idx)
+        tid = tl.load(tau_id_ptr + logit_idx).to(tl.int64)
+        gids = vocab_start + cols.to(tl.int64)
+        keep = (tx > tv) | ((tx == tv) & (gids <= tid))
+        tx = tl.where(keep, tx, -float("inf"))
     dx = (
         tl.load(
             draft_logits_ptr
@@ -156,7 +479,7 @@ def _sharded_block_residual_mass_kernel(
             mask=mask,
             other=-float("inf"),
         ).to(tl.float32)
-        / temp
+        / draft_temp
     )
     p = tl.exp(tl.load(cum_log_p_ptr + logit_idx - 1).to(tl.float32))
     t_lse = tl.load(target_lse_ptr + logit_idx)
@@ -164,3 +487,249 @@ def _sharded_block_residual_mass_kernel(
     m_b = tl.where(mask & (tx > -float("inf")), tl.exp(tx - t_lse), 0.0)
     m_s = tl.where(mask & (dx > -float("inf")), tl.exp(dx - d_lse), 0.0)
     tl.store(out_blk_rm_ptr + out_off, tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0))
+
+
+@triton.jit(do_not_specialize=["valid_width", "vocab_start"])
+def _sharded_gumbel_argmax_kernel(
+    logits_ptr,
+    logits_stride,
+    row_indices_ptr,
+    req_state_ptr,
+    pos_ptr,
+    temp_ptr,
+    seed_ptr,
+    tau_val_ptr,
+    tau_id_ptr,
+    out_blk_max_ptr,
+    out_blk_argmax_ptr,
+    blk_stride,
+    vocab_start,
+    valid_width,
+    BLOCK: tl.constexpr,
+    HAS_TOP_P: tl.constexpr,
+    IS_DRAFTING: tl.constexpr,
+    USE_FP64: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+):
+    """Per-block Gumbel-max over a local vocab shard using global token IDs."""
+    r = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    row = tl.load(row_indices_ptr + r).to(tl.int64)
+    req_state_idx = tl.load(req_state_ptr + r).to(tl.int64)
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    seed = tl.load(seed_ptr + req_state_idx)
+    pos = tl.load(pos_ptr + r)
+
+    cols = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < valid_width
+    gids = vocab_start + cols
+    tx = tl.load(
+        logits_ptr + row * logits_stride + cols, mask=mask, other=-float("inf")
+    ).to(tl.float32)
+    if APPLY_TEMPERATURE and temp != 0.0 and temp != 1.0:
+        tx = tx / temp
+    if HAS_TOP_P:
+        tv = tl.load(tau_val_ptr + row)
+        tid = tl.load(tau_id_ptr + row).to(tl.int64)
+        keep = (tx > tv) | ((tx == tv) & (gids.to(tl.int64) <= tid))
+        tx = tl.where(keep, tx, -float("inf"))
+    val, local_idx = gumbel_noised_argmax(
+        tx,
+        gids,
+        mask,
+        seed,
+        pos,
+        temp,
+        IS_DRAFTING=IS_DRAFTING,
+        USE_FP64=USE_FP64,
+        APPLY_TEMPERATURE=False,
+    )
+    tl.store(out_blk_max_ptr + r * blk_stride + blk, val)
+    tl.store(
+        out_blk_argmax_ptr + r * blk_stride + blk,
+        (vocab_start + blk * BLOCK + local_idx).to(tl.int64),
+    )
+
+
+@triton.jit(do_not_specialize=["step", "valid_width", "vocab_start"])
+def _sharded_markov_step_kernel(
+    base_ptr,
+    base_stride,
+    bias_ptr,
+    bias_stride,
+    idx_map_ptr,
+    sample_pos_ptr,
+    temp_ptr,
+    seeds_ptr,
+    cache_ptr,
+    cache_stride_row,
+    cache_stride_step,
+    out_blk_max_ptr,
+    out_blk_argmax_ptr,
+    blk_stride,
+    step,
+    vocab_start,
+    valid_width,
+    shard_width,
+    BLOCK: tl.constexpr,
+    HAS_CACHE: tl.constexpr,
+    USE_FP64: tl.constexpr,
+):
+    """Fused vocab-sharded DSpark Markov step: bias add + cache write + Gumbel max."""
+    req = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    step_i64 = tl.cast(step, tl.int64)
+    cols = blk * BLOCK + tl.arange(0, BLOCK)
+    v_mask = cols < valid_width
+    s_mask = cols < shard_width
+    gids = vocab_start + cols
+
+    base = tl.load(
+        base_ptr + req * base_stride + cols, mask=v_mask, other=-float("inf")
+    )
+    bias = tl.load(bias_ptr + req * bias_stride + cols, mask=v_mask, other=0.0)
+    combined = (base.to(tl.float32) + bias.to(tl.float32)).to(
+        cache_ptr.dtype.element_ty if HAS_CACHE else base_ptr.dtype.element_ty
+    )
+
+    req_state_idx = tl.load(idx_map_ptr + req).to(tl.int64)
+    valid_req = req_state_idx >= 0
+    if HAS_CACHE:
+        safe_row = tl.maximum(req_state_idx, 0)
+        cache_val = tl.where(
+            v_mask, combined, tl.full([BLOCK], -float("inf"), combined.dtype)
+        )
+        tl.store(
+            cache_ptr
+            + safe_row * cache_stride_row
+            + step_i64 * cache_stride_step
+            + cols,
+            cache_val,
+            mask=s_mask & valid_req,
+        )
+
+    safe_idx = tl.maximum(req_state_idx, 0)
+    temp = tl.load(temp_ptr + safe_idx, mask=valid_req, other=0.0).to(tl.float32)
+    seed = tl.load(seeds_ptr + safe_idx, mask=valid_req, other=0)
+    pos = tl.load(sample_pos_ptr + req).to(tl.int64) - 1
+    if HAS_CACHE:
+        seed = seed ^ (step_i64 << 32)
+        val, local_idx = gumbel_noised_argmax(
+            combined.to(tl.float32),
+            gids,
+            v_mask,
+            seed,
+            pos,
+            temp,
+            IS_DRAFTING=True,
+            USE_FP64=USE_FP64,
+            APPLY_TEMPERATURE=True,
+        )
+    else:
+        logits_f32 = tl.where(v_mask, combined.to(tl.float32), -float("inf"))
+        if USE_FP64:
+            logits_f32 = logits_f32.to(tl.float64)
+        val, local_idx = tl.max(
+            logits_f32,
+            axis=0,
+            return_indices=True,
+            return_indices_tie_break_left=True,
+        )
+    tl.store(out_blk_max_ptr + req * blk_stride + blk, val)
+    tl.store(
+        out_blk_argmax_ptr + req * blk_stride + blk,
+        (vocab_start + blk * BLOCK + local_idx).to(tl.int64),
+    )
+
+
+@triton.jit
+def _sharded_block_argmax_reduce_kernel(
+    blk_max_ptr,
+    blk_argmax_ptr,
+    blk_stride,
+    out_max_ptr,
+    out_argmax_ptr,
+    num_blocks,
+    vocab_size,
+    PADDED_BLOCKS: tl.constexpr,
+):
+    """Reduce per-block `(max_score, global_id)` to one pair per row."""
+    row = tl.program_id(0).to(tl.int64)
+    b = tl.arange(0, PADDED_BLOCKS)
+    mask = b < num_blocks
+    vals = tl.load(blk_max_ptr + row * blk_stride + b, mask=mask, other=-float("inf"))
+    vals = tl.where(vals != vals, -float("inf"), vals)
+    gmax = tl.max(vals, axis=0)
+    winner = tl.min(tl.where(mask & (vals == gmax), b, PADDED_BLOCKS), axis=0)
+    win_id = tl.load(blk_argmax_ptr + row * blk_stride + winner)
+    win_id = tl.where(gmax > -float("inf"), win_id, vocab_size)
+    tl.store(out_max_ptr + row, gmax)
+    tl.store(out_argmax_ptr + row, win_id)
+
+
+def launch_sharded_markov_step_triton(
+    base_logits_shard: torch.Tensor,
+    bias_shard: torch.Tensor,
+    idx_map: torch.Tensor,
+    sample_pos: torch.Tensor,
+    step: int,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    cache_values: torch.Tensor | None,
+    vocab_start: int,
+    valid_width: int,
+    vocab_size: int,
+    use_fp64: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-graph-safe fused vocab-sharded DSpark Markov step -> local (score, id)."""
+    num_reqs, shard_width = base_logits_shard.shape
+    device = base_logits_shard.device
+    score_dtype = torch.float64 if use_fp64 else torch.float32
+    if num_reqs == 0 or valid_width == 0:
+        return (
+            torch.full((num_reqs,), -float("inf"), dtype=score_dtype, device=device),
+            torch.full((num_reqs,), vocab_size, dtype=torch.int64, device=device),
+        )
+    block = 1024
+    num_blocks = triton.cdiv(shard_width, block)
+    blk_max = torch.empty((num_reqs, num_blocks), dtype=score_dtype, device=device)
+    blk_arg = torch.empty((num_reqs, num_blocks), dtype=torch.int64, device=device)
+    has_cache = cache_values is not None
+    _sharded_markov_step_kernel[(num_reqs, num_blocks)](
+        base_logits_shard,
+        base_logits_shard.stride(0),
+        bias_shard,
+        bias_shard.stride(0),
+        idx_map,
+        sample_pos,
+        temperature,
+        seeds,
+        cache_values if has_cache else base_logits_shard,
+        cache_values.stride(0) if has_cache else 0,
+        cache_values.stride(1) if has_cache else 0,
+        blk_max,
+        blk_arg,
+        blk_max.stride(0),
+        step,
+        vocab_start,
+        valid_width,
+        shard_width,
+        BLOCK=block,
+        HAS_CACHE=has_cache,
+        USE_FP64=use_fp64,
+        num_warps=4,
+    )
+    out_max = torch.empty((num_reqs,), dtype=score_dtype, device=device)
+    out_arg = torch.empty((num_reqs,), dtype=torch.int64, device=device)
+    _sharded_block_argmax_reduce_kernel[(num_reqs,)](
+        blk_max,
+        blk_arg,
+        blk_max.stride(0),
+        out_max,
+        out_arg,
+        num_blocks,
+        vocab_size,
+        PADDED_BLOCKS=triton.next_power_of_2(num_blocks),
+        num_warps=1,
+    )
+    return out_max, out_arg

@@ -174,6 +174,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
     "VLLM_D26_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "
     "SM120 Prefill mHC prenorm kernels.",
+    "VLLM_D27_TP8_SHARDED_VERIFY": "Pure-TP8 DSpark vocab-sharded verification, "
+    "2-launch split-row top-p, and vocab-sharded DraftLogitsCache/Markov "
+    "drafting: changes DraftLogitsCache layout and draft/target sampling paths.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "

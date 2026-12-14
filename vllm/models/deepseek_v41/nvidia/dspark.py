@@ -500,6 +500,7 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
         and not vllm_config.model_config.use_fp64_gumbel
         and getattr(vllm_config, "watermark_config", None) is None
         and not parallel_config.enable_batch_sharded_sampling
+        and not envs.VLLM_D27_TP8_SHARDED_VERIFY
     )
 
 
