@@ -62,6 +62,7 @@ from vllm.v1.worker.gpu.cudagraph_regimes import (
     full_warmup_regime_key,
     normalize_breakpoints,
 )
+from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -105,6 +106,9 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+
+    def dummy_num_reqs(self, max_num_reqs: int) -> int:
+        return self.num_reqs or min(self.num_tokens, max_num_reqs)
 
 
 def make_cudagraph_stats(
@@ -553,9 +557,9 @@ class CudaGraphManager:
 
         Args:
             create_forward_fn: Factory that prepares inputs (OUTSIDE graph) and
-                returns a forward_fn. For FULL and breakable PIECEWISE modes,
-                it is called again after warmup to prepare fresh attention
-                metadata for capture.
+                returns a forward_fn. For warmed FULL and breakable PIECEWISE
+                descriptors, it is called again after warmup to prepare fresh
+                attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
             model: Optional model whose modules/layers provide kernel dispatch
@@ -593,10 +597,21 @@ class CudaGraphManager:
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
                     descs = descs[: self._max_full_descs_to_capture]
+                to_warm: set[BatchExecutionDescriptor] | None = (
+                    descs_to_warm(descs, self.compilation_config, self.max_num_reqs)
+                    if envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME
+                    and not envs.VLLM_CUDAGRAPH_WARMUP_ALL
+                    else None
+                )
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
-                    if self._should_warmup_for_capture(desc):
+                    should_warmup = (
+                        desc in to_warm
+                        if to_warm is not None
+                        else self._should_warmup_for_capture(desc)
+                    )
+                    if should_warmup:
                         # Prepare inputs and get forward function
                         forward_fn = create_forward_fn(desc)
                         self._pending_pre_capture_metadatas = ()
@@ -919,7 +934,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
-            num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+            num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:

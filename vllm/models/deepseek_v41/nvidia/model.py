@@ -17,7 +17,7 @@ from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphCapture,
     eager_break_during_capture,
 )
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
 from vllm.distributed import (
@@ -1454,12 +1454,20 @@ class DeepseekV4DecoderLayer(nn.Module):
         self._maybe_enable_b12x_wo_b_prequantized()
         self._maybe_enable_b12x_wqa_prequantized()
         self._maybe_enable_b12x_wqb_prequantized()
-        if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
+        if self.hc_attn_boundary_weight is None:
             return
-        from .ops.mhc_boundary import prepare_boundary_weight
+        from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
-        self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
-        self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        if not is_weights_pre_processed():
+            self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+            self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
+            warmup_mhc_boundary(
+                self.hidden_size,
+                self.hc_sinkhorn_iters,
+                vllm_config.compilation_config.cudagraph_capture_sizes or [],
+            )
 
 
     def _d16_collect_attn_prefetch_tensors(
@@ -2560,11 +2568,19 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
         self.register_buffer("hc_attn_boundary_weight", weight, persistent=False)
 
     def process_weights_after_loading(self) -> None:
-        if is_weights_pre_processed() or self.hc_attn_boundary_weight is None:
+        if self.hc_attn_boundary_weight is None:
             return
-        from .ops.mhc_boundary import prepare_boundary_weight
+        from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
-        self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+        if not is_weights_pre_processed():
+            self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
+            warmup_mhc_boundary(
+                self.hidden_size,
+                self.hc_sinkhorn_iters,
+                vllm_config.compilation_config.cudagraph_capture_sizes or [],
+            )
 
     def write_global_cache(
         self,
