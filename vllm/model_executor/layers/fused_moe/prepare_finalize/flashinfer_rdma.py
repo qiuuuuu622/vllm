@@ -695,6 +695,80 @@ def _d15_d0_before_shared_mode() -> str:
     return "off"
 
 
+def apply_rdma_combine_micro_and_lsa_env(
+    env: dict[str, str] | os._Environ[str] | None = None,
+    *,
+    combine_micro_opt: str | None = None,
+    lsa_p2p: str | None = None,
+    lsa_fast_copy: bool | None = None,
+    lsa_max_local_peers: int | None = None,
+) -> dict[str, str]:
+    """Bridge opt-in vLLM D26/D27 RDMA combine micro & LSA P2P selectors to
+    FlashInfer env vars before ``RdmaMoeAlltoAll`` construction.
+
+    Explicit ``FLASHINFER_*`` env vars already set in ``env`` always take
+    precedence. When all vLLM selectors are at their default OFF values, this
+    helper performs no mutations and returns an empty dict.
+    """
+    target: Any = os.environ if env is None else env
+    micro_val = (
+        str(envs.VLLM_D26_RDMA_COMBINE_MICRO_OPT)
+        if combine_micro_opt is None
+        else str(combine_micro_opt)
+    ).strip().lower()
+    lsa_val = (
+        str(envs.VLLM_D26_RDMA_LSA_P2P)
+        if lsa_p2p is None
+        else str(lsa_p2p)
+    ).strip().lower()
+    fast_copy_val = (
+        bool(envs.VLLM_D27_RDMA_LSA_FAST_COPY)
+        if lsa_fast_copy is None
+        else bool(lsa_fast_copy)
+    )
+    max_local_peers_val = (
+        int(envs.VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS)
+        if lsa_max_local_peers is None
+        else int(lsa_max_local_peers)
+    )
+
+    desired: dict[str, str] = {}
+    if micro_val in ("1", "true", "on", "yes", "auto"):
+        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "auto"
+    elif micro_val in ("all", "w01"):
+        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "all"
+        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "1"
+    elif micro_val in ("chunk4", "4", "force_chunk4"):
+        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "chunk4"
+        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "chunk4"
+    elif micro_val in ("w01_chunk8", "chunk8", "8"):
+        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "auto"
+        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "w01_chunk8"
+    elif micro_val == "force_chunk8":
+        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "force_chunk8"
+
+    if lsa_val in ("1", "true", "on", "yes", "intra", "intra_node"):
+        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "intra"
+    elif lsa_val in ("same_numa", "numa", "local_numa"):
+        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "same_numa"
+    elif lsa_val in ("same_switch", "switch", "pix"):
+        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "same_switch"
+    elif lsa_val in ("all", "hybrid"):
+        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "all"
+
+    if fast_copy_val:
+        desired["FLASHINFER_D27_RDMA_LSA_FAST_COPY"] = "1"
+    if max_local_peers_val > 0:
+        desired["FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS"] = str(max_local_peers_val)
+
+    applied: dict[str, str] = {}
+    for key, value in desired.items():
+        if not target.get(key):
+            target[key] = value
+            applied[key] = value
+    return applied
+
+
 def _record_shared_experts_input_stream(
     record_fn: Any, se_input: Any, stream: Any
 ) -> None:
@@ -1079,6 +1153,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         allow_mxfp8_opaque: bool = True,
     ) -> str:
         """Dispatch wire codec; "auto" keeps the experts' input precision."""
+        apply_rdma_combine_micro_and_lsa_env()
         takes_mxfp8 = allow_mxfp8_opaque and _takes_humming_mxfp8_input(quant_config)
         if requested == "auto":
             if _takes_fp8_block_input(quant_config):
@@ -1163,6 +1238,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline_disp_can_run_combine: bool = True,
     ):
         super().__init__()
+        apply_rdma_combine_micro_and_lsa_env()
 
         if expert_pipeline and chunk_pipeline:
             raise ValueError(
