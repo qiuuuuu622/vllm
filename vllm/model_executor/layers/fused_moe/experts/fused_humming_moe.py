@@ -1412,6 +1412,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     # before its dependency wait, so only routing kernels that never trigger
     # their dependents early may feed a PDL launch.
     use_pdl: bool | None = None
+    _compact_grouped_contiguous: bool = False
+    _compact_max_rows: int | None = None
+    skip_w13_input_quant_workspace: bool = False
 
     @staticmethod
     def prepare_fp8_weights(

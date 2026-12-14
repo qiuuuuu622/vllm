@@ -529,6 +529,30 @@ class _SimCompactAwareExperts(mk.FusedMoEExpertsModular):
         self.a2_scale = None
         self.apply_calls: list[dict[str, Any]] = []
 
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.BatchedExperts
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return True
+
+    @staticmethod
+    def _supports_parallel_config(moe_parallel_config) -> bool:
+        return True
+
+    @staticmethod
+    def _supports_quant_scheme(weight_key, activation_key) -> bool:
+        return True
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -1066,6 +1090,9 @@ def test_batched_humming_compact_grouped_contiguous_wiring():
     inst._w13_fused_activation = MoEActivation.SILU
     inst._w13_fused_compute_config_str = '{"gemm_type":"grouped_contiguous"}'
     inst.compute_config_str = '{"gemm_type":"grouped_contiguous"}'
+    inst.w13_fused_tuning_config = []
+    inst.w13_unfused_tuning_config = []
+    inst.w2_tuning_config = []
     inst.w13_fused_tuning_config_str = "[]"
     inst.w13_unfused_tuning_config_str = "[]"
     inst.w2_tuning_config_str = "[]"
