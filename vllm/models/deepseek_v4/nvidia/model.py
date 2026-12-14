@@ -286,7 +286,18 @@ class DeepseekV4MLP(nn.Module):
                 setattr(self.down_proj, "prequantized_input", True)
                 self._can_fuse_down_proj_mxfp8 = True
 
-    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+    def supports_split_forward(self) -> bool:
+        """Whether this MLP can split into `forward_gate_up_act` (w13 + act)
+        and `forward_down_proj` (w2) with identical kernels, 1.0x weight reads,
+        and no cross-rank TP collective inside `forward_down_proj`."""
+        return not (
+            getattr(self.down_proj, "reduce_results", False)
+            and getattr(self.down_proj, "tp_size", 1) > 1
+        )
+
+    def _resolve_mxfp8_act_flags(
+        self, x: torch.Tensor | QuantizedActivation
+    ) -> tuple[int, bool, bool]:
         from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 
         num_rows = (
@@ -305,7 +316,142 @@ class DeepseekV4MLP(nn.Module):
             and not torch.compiler.is_compiling()
             and not envs.VLLM_BATCH_INVARIANT
         )
-        if self._fused_gated_mlp and isinstance(x, torch.Tensor) and not use_fused_silu_mxfp8:
+        return num_rows, padded_k_mxfp8, use_fused_silu_mxfp8
+
+    def _forward_gate_up_act_core(
+        self,
+        x: torch.Tensor | QuantizedActivation,
+        *,
+        num_rows: int,
+        padded_k_mxfp8: bool,
+        use_fused_silu_mxfp8: bool,
+    ) -> torch.Tensor | QuantizedActivation:
+        # The decode GEMV takes BF16 rows; MXFP8 rows go to the GEMM.
+        if (
+            self.gated_silu is not None
+            and isinstance(x, torch.Tensor)
+            and not use_fused_silu_mxfp8
+        ):
+            return apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
+        fused_padded_w = self._down_proj_padded_k if padded_k_mxfp8 else 0
+        striped_act: QuantizedActivation | None = None
+        if (
+            envs.VLLM_D26_PREFILL_QUANT_OPT
+            and use_fused_silu_mxfp8
+            and num_rows >= 9216
+        ):
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                try_d26_l2_striped_gate_up_silu_mxfp8,
+            )
+
+            if isinstance(self.act_fn, SiluAndMulWithClamp):
+                striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
+                    self.gate_up_proj,
+                    x,
+                    clamped=True,
+                    limit=self.act_fn.swiglu_limit,
+                    alpha=self.act_fn.alpha,
+                    beta=self.act_fn.beta,
+                    padded_width=fused_padded_w,
+                )
+            else:
+                striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
+                    self.gate_up_proj,
+                    x,
+                    clamped=False,
+                    padded_width=fused_padded_w,
+                )
+        if striped_act is not None:
+            return striped_act
+        gate_up, _ = self.gate_up_proj(x)
+        valid_fused_width = (
+            gate_up.ndim == 2
+            and gate_up.shape[1] % 64 == 0
+            and self._down_proj_padded_k >= gate_up.shape[1] // 2
+            and self._down_proj_padded_k % 128 == 0
+            if padded_k_mxfp8
+            else (gate_up.ndim == 2 and gate_up.shape[1] % 256 == 0)
+        )
+        if (
+            use_fused_silu_mxfp8
+            and gate_up.is_cuda
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and valid_fused_width
+        ):
+            from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+                silu_and_mul_mxfp8_swizzled,
+            )
+
+            if isinstance(self.act_fn, SiluAndMulWithClamp):
+                return silu_and_mul_mxfp8_swizzled(
+                    gate_up,
+                    clamped=True,
+                    limit=self.act_fn.swiglu_limit,
+                    alpha=self.act_fn.alpha,
+                    beta=self.act_fn.beta,
+                    padded_width=fused_padded_w,
+                )
+            return silu_and_mul_mxfp8_swizzled(
+                gate_up,
+                clamped=False,
+                padded_width=fused_padded_w,
+            )
+        if self._down_proj_padded_k > 0 and isinstance(
+            self.act_fn, SiluAndMulWithClamp
+        ):
+            return silu_and_mul_with_clamp(
+                gate_up,
+                self.act_fn.swiglu_limit,
+                self.act_fn.alpha,
+                self.act_fn.beta,
+                padded_width=self._down_proj_padded_k,
+            )
+        return self.act_fn(gate_up)
+
+    def forward_gate_up_act(
+        self, x: torch.Tensor | QuantizedActivation
+    ) -> torch.Tensor | QuantizedActivation:
+        """Phase 1 of split shared-expert overlap: `gate_up_proj` + activation
+        (+ fused MXFP8 pre-quantization when eligible)."""
+        num_rows, padded_k_mxfp8, use_fused_silu_mxfp8 = self._resolve_mxfp8_act_flags(
+            x
+        )
+        if (
+            self._fused_gated_mlp
+            and isinstance(x, torch.Tensor)
+            and not use_fused_silu_mxfp8
+        ):
+            assert self.gated_silu is not None
+            return apply_gated_silu(
+                self.gate_up_proj,
+                x,
+                *self.gated_silu,
+                padded_width=self._down_proj_padded_k,
+            )
+        return self._forward_gate_up_act_core(
+            x,
+            num_rows=num_rows,
+            padded_k_mxfp8=padded_k_mxfp8,
+            use_fused_silu_mxfp8=use_fused_silu_mxfp8,
+        )
+
+    def forward_down_proj(
+        self, x: torch.Tensor | QuantizedActivation
+    ) -> torch.Tensor:
+        """Phase 2 of split shared-expert overlap: `down_proj` (w2)."""
+        out, _ = self.down_proj(x)
+        return out
+
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        num_rows, padded_k_mxfp8, use_fused_silu_mxfp8 = self._resolve_mxfp8_act_flags(
+            x
+        )
+        if (
+            self._fused_gated_mlp
+            and isinstance(x, torch.Tensor)
+            and not use_fused_silu_mxfp8
+        ):
             assert self.gated_silu is not None
             out = apply_gated_silu_mlp(
                 self.gate_up_proj,
@@ -317,94 +463,13 @@ class DeepseekV4MLP(nn.Module):
             if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
                 out = tensor_model_parallel_all_reduce(out)
             return out
-        # The decode GEMV takes BF16 rows; MXFP8 rows go to the GEMM.
-        if (
-            self.gated_silu is not None
-            and isinstance(x, torch.Tensor)
-            and not use_fused_silu_mxfp8
-        ):
-            x = apply_gated_silu(self.gate_up_proj, x, *self.gated_silu)
-        else:
-            fused_padded_w = self._down_proj_padded_k if padded_k_mxfp8 else 0
-            striped_act: QuantizedActivation | None = None
-            if (
-                envs.VLLM_D26_PREFILL_QUANT_OPT
-                and use_fused_silu_mxfp8
-                and num_rows >= 9216
-            ):
-                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    try_d26_l2_striped_gate_up_silu_mxfp8,
-                )
-
-                if isinstance(self.act_fn, SiluAndMulWithClamp):
-                    striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
-                        self.gate_up_proj,
-                        x,
-                        clamped=True,
-                        limit=self.act_fn.swiglu_limit,
-                        alpha=self.act_fn.alpha,
-                        beta=self.act_fn.beta,
-                        padded_width=fused_padded_w,
-                    )
-                else:
-                    striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
-                        self.gate_up_proj,
-                        x,
-                        clamped=False,
-                        padded_width=fused_padded_w,
-                    )
-            if striped_act is not None:
-                x = striped_act
-            else:
-                gate_up, _ = self.gate_up_proj(x)
-                valid_fused_width = (
-                    gate_up.ndim == 2
-                    and gate_up.shape[1] % 64 == 0
-                    and self._down_proj_padded_k >= gate_up.shape[1] // 2
-                    and self._down_proj_padded_k % 128 == 0
-                    if padded_k_mxfp8
-                    else (gate_up.ndim == 2 and gate_up.shape[1] % 256 == 0)
-                )
-                if (
-                    use_fused_silu_mxfp8
-                    and gate_up.is_cuda
-                    and gate_up.dtype == torch.bfloat16
-                    and gate_up.is_contiguous()
-                    and valid_fused_width
-                ):
-                    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-                        silu_and_mul_mxfp8_swizzled,
-                    )
-
-                    if isinstance(self.act_fn, SiluAndMulWithClamp):
-                        x = silu_and_mul_mxfp8_swizzled(
-                            gate_up,
-                            clamped=True,
-                            limit=self.act_fn.swiglu_limit,
-                            alpha=self.act_fn.alpha,
-                            beta=self.act_fn.beta,
-                            padded_width=fused_padded_w,
-                        )
-                    else:
-                        x = silu_and_mul_mxfp8_swizzled(
-                            gate_up,
-                            clamped=False,
-                            padded_width=fused_padded_w,
-                        )
-                elif self._down_proj_padded_k > 0 and isinstance(
-                    self.act_fn, SiluAndMulWithClamp
-                ):
-                    x = silu_and_mul_with_clamp(
-                        gate_up,
-                        self.act_fn.swiglu_limit,
-                        self.act_fn.alpha,
-                        self.act_fn.beta,
-                        padded_width=self._down_proj_padded_k,
-                    )
-                else:
-                    x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        mid = self._forward_gate_up_act_core(
+            x,
+            num_rows=num_rows,
+            padded_k_mxfp8=padded_k_mxfp8,
+            use_fused_silu_mxfp8=use_fused_silu_mxfp8,
+        )
+        return self.forward_down_proj(mid)
 
 
 def make_deepseek_v4_expert_params_mapping(

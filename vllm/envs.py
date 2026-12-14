@@ -296,6 +296,7 @@ if TYPE_CHECKING:
     VLLM_D15_UNCHAIN_COMBINE: str = "0"
     VLLM_D15_DRAFT_EXPERT_PIPELINE: str = "0"
     VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
+    VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP: bool = False
     VLLM_D15_D0_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
@@ -2486,6 +2487,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of silently downgrading to 2-wave or monolithic. Default OFF.
     "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN": lambda: (
         os.environ.get("VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D27-B (#22): Split shared_experts into Phase 1 (w13: gate_up_proj +
+    # silu_and_mul / fused MXFP8 quant) overlapped with Wave 0 dispatch and
+    # Phase 2 (w2: down_proj) overlapped with tail-wave C(last) RDMA combine
+    # when VLLM_D25_RDMA_C_LAST_STREAM=comm is active on a shared comm GreenCtx.
+    # Strictly opt-in (default OFF) with 1.0x weight reads and FULL CUDA Graph
+    # compatibility.
+    "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP": lambda: (
+        os.environ.get("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "0")
         .strip()
         .lower()
         in ("true", "1", "yes", "on")

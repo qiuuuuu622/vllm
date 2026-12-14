@@ -570,6 +570,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         shared_experts_input: SharedExpertsInput | None = None,
         l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
+        allow_split_shared_experts: bool = True,
         a1_scale: torch.Tensor | None = None,
         in_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
@@ -2239,6 +2240,7 @@ class FusedMoEKernelModularImpl:
                         ),
                         l2_prefetcher=pipeline_l2_prefetcher,
                         accumulate_shared_output=False,
+                        allow_split_shared_experts=False,
                         a1_scale=None if a1_scale is None else a1_scale[start:end],
                         in_dtype=in_dtype,
                     )
