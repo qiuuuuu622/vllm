@@ -49,14 +49,14 @@ class AsyncEplbLayerResult:
     """The result of one completed async EPLB layer transfer."""
 
     layer_idx: int
-    """Index of the MoE layer that was transferred."""
-    new_physical_to_logical_map: torch.Tensor
+    """Index of the MoE layer that was transferred, or -1 for a no-op abort."""
+    new_physical_to_logical_map: torch.Tensor | None
     """
-    New physical→logical mapping for layers_idx, on CPU.
-    Shape: (num_physical_experts)
+    New physical→logical mapping for layer_idx, on CPU.
+    Shape: (num_physical_experts,). None for a no-op cycle abort sentinel.
     """
-    transfer_metadata: TransferMetadata
-    """Metadata describing what was received during transfer_layer."""
+    transfer_metadata: TransferMetadata | None
+    """Metadata describing what was received during transfer_layer, or None on abort."""
     consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls
@@ -64,6 +64,15 @@ class AsyncEplbLayerResult:
     thread calls record() after it finishes transferring weights out of the intermediate
     buffer in _move_to_workspace()
     """
+    is_last_layer: bool | None = None
+    """
+    Whether this result ends the current async EPLB cycle for this model.
+    When None (legacy callers), falls back to `layer_idx == num_moe_layers - 1`.
+    """
+    new_logical_to_physical_map: torch.Tensor | None = None
+    """Optional precomputed logical→physical mapping for layer_idx on CPU."""
+    new_logical_replica_count: torch.Tensor | None = None
+    """Optional precomputed logical replica counts for layer_idx on CPU."""
 
 
 def get_ep_ranks_with_experts_batch(

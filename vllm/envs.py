@@ -292,6 +292,10 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_PIPELINE_OVERLAP_SMS: int = 24
     VLLM_FLASHINFER_RDMA_PIPELINE_MOE_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES: int = 2
+    VLLM_EPLB_ASYNC_MIN_LAYER_GAIN: float = 0.0
+    VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE: int = 0
+    VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL: int = 1
+    VLLM_EPLB_MIN_MIGRATION_MATCH: bool = False
     VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX: bool = True
@@ -2449,6 +2453,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (default 2; set 3 for EP24 18 = 6+6+6 full-duplex D(w+1) || MoE(w) || C(w-1)).
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES": lambda: max(
         2, int(os.getenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES", "2"))
+    ),
+    # Minimum relative per-layer imbalance reduction
+    # (old_imb - new_imb) / old_imb required for Async EPLB to migrate a layer.
+    "VLLM_EPLB_ASYNC_MIN_LAYER_GAIN": lambda: float(
+        os.getenv("VLLM_EPLB_ASYNC_MIN_LAYER_GAIN", "0.0")
+    ),
+    # Maximum number of MoE layers migrated per Async EPLB cycle (0 = all
+    # qualifying layers). When > 0, selects the top-K layers sorted descending
+    # by (old_imb - new_imb) with deterministic layer-index tie-breaking.
+    "VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE": lambda: max(
+        0, int(os.getenv("VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE", "0"))
+    ),
+    # Step pacing interval for Async EPLB commit polling (`_all_ranks_result_ready`).
+    # Default 1 polls every step; higher values (e.g. 8 or 16) reduce cross-node
+    # Gloo barriers and insert inter-layer quiet windows.
+    "VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL": lambda: max(
+        1, int(os.getenv("VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL", "1"))
+    ),
+    # Enable lossless Hungarian bin matching (node-to-node and within-node
+    # GPU-to-GPU) in DefaultEplbPolicy to maximize expert-slot overlap against
+    # the previous placement while keeping per-GPU load balance identical.
+    "VLLM_EPLB_MIN_MIGRATION_MATCH": lambda: (
+        os.environ.get("VLLM_EPLB_MIN_MIGRATION_MATCH", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
     ),
     # Optional dispatch SM override for expert pipeline waves 0..N-1
     # (unset defaults to overlap_sms for N=2, or comm_sms // 2 for N>=3).

@@ -134,6 +134,186 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             logcnt[arangen, redundant_indices] += 1
         return phy2log, logcnt
 
+    @staticmethod
+    def _greedy_max_weight_assignment(score: np.ndarray) -> np.ndarray:
+        """Deterministic greedy fallback when SciPy is unavailable."""
+        n = score.shape[0]
+        if n <= 1:
+            return np.arange(n, dtype=np.int64)
+        order = sorted(
+            ((int(score[i, j]), -i, -j, i, j) for i in range(n) for j in range(n)),
+            reverse=True,
+        )
+        perm = np.full(n, -1, dtype=np.int64)
+        used_new = np.zeros(n, dtype=bool)
+        assigned = 0
+        for _, _, _, old_i, new_j in order:
+            if perm[old_i] == -1 and not used_new[new_j]:
+                perm[old_i] = new_j
+                used_new[new_j] = True
+                assigned += 1
+                if assigned == n:
+                    break
+        return perm
+
+    @classmethod
+    def _solve_max_weight_assignment(cls, score: np.ndarray) -> np.ndarray:
+        """Return `perm` where `perm[old_idx] = new_idx` maximizes total score."""
+        n = score.shape[0]
+        if n <= 1:
+            return np.arange(n, dtype=np.int64)
+        try:
+            from scipy.optimize import linear_sum_assignment
+        except ImportError:
+            return cls._greedy_max_weight_assignment(score)
+        row_ind, col_ind = linear_sum_assignment(-score)
+        perm = np.empty(n, dtype=np.int64)
+        perm[row_ind] = col_ind
+        return perm
+
+    @staticmethod
+    def _overlap_score_matrix(
+        old_bins: np.ndarray,
+        new_bins: np.ndarray,
+        *,
+        prefer_unique: bool,
+    ) -> np.ndarray:
+        """Compute `(n, n)` overlap score between `old_bins[i]` and `new_bins[j]`.
+
+        Each bin holds logical expert IDs (`< 0` ignored). When `prefer_unique`
+        is True, maximizes unique-expert overlap first (minimizing remote P2P
+        receives) and breaks ties with multiset slot overlap (minimizing local
+        HBM copies). Otherwise maximizes multiset expert-replica overlap.
+        """
+        n = old_bins.shape[0]
+        if old_bins.size == 0 or new_bins.size == 0:
+            return np.zeros((n, n), dtype=np.int64)
+        max_id = max(int(old_bins.max()), int(new_bins.max()))
+        if max_id < 0:
+            return np.zeros((n, n), dtype=np.int64)
+
+        num_experts = max_id + 1
+        old_cnt = np.zeros((n, num_experts), dtype=np.int64)
+        new_cnt = np.zeros((n, num_experts), dtype=np.int64)
+        for i in range(n):
+            valid_old = old_bins[i][old_bins[i] >= 0]
+            if valid_old.size:
+                old_cnt[i] = np.bincount(valid_old, minlength=num_experts)
+            valid_new = new_bins[i][new_bins[i] >= 0]
+            if valid_new.size:
+                new_cnt[i] = np.bincount(valid_new, minlength=num_experts)
+
+        multiset = np.empty((n, n), dtype=np.int64)
+        for i in range(n):
+            multiset[i] = np.minimum(old_cnt[i], new_cnt).sum(axis=-1)
+
+        if not prefer_unique:
+            return multiset
+
+        old_has = (old_cnt > 0).astype(np.int64)
+        new_has = (new_cnt > 0).astype(np.int64)
+        unique_overlap = old_has @ new_has.T
+        slot_tie_scale = int(new_bins.shape[1]) + 1
+        return unique_overlap * slot_tie_scale + multiset
+
+    @classmethod
+    def match_bins_min_migration(
+        cls,
+        phy2log: np.ndarray,
+        old_phy2log: np.ndarray,
+        num_nodes: int,
+        num_gpus: int,
+    ) -> np.ndarray:
+        """Losslessly permute new node bins and within-node GPU bins to
+        maximize expert-slot overlap against `old_phy2log`.
+
+        Preserves per-node group locality, every GPU's exact expert multiset
+        and wave layout, and the global per-GPU load balance.
+        """
+        if (
+            old_phy2log.shape != phy2log.shape
+            or num_gpus <= 1
+            or num_nodes <= 0
+            or num_gpus % num_nodes != 0
+            or phy2log.shape[1] % num_gpus != 0
+        ):
+            return phy2log
+
+        num_layers, num_phy = phy2log.shape
+        gpus_per_node = num_gpus // num_nodes
+        slots_per_gpu = num_phy // num_gpus
+        slots_per_node = gpus_per_node * slots_per_gpu
+
+        matched = np.empty_like(phy2log)
+        for layer_idx in range(num_layers):
+            old_nodes = old_phy2log[layer_idx].reshape(num_nodes, slots_per_node)
+            new_nodes = phy2log[layer_idx].reshape(num_nodes, slots_per_node)
+            if num_nodes > 1:
+                node_score = cls._overlap_score_matrix(
+                    old_nodes, new_nodes, prefer_unique=False
+                )
+                node_perm = cls._solve_max_weight_assignment(node_score)
+                new_nodes = new_nodes[node_perm]
+
+            out_layer = matched[layer_idx].reshape(
+                num_nodes, gpus_per_node, slots_per_gpu
+            )
+            old_gpus_by_node = old_nodes.reshape(
+                num_nodes, gpus_per_node, slots_per_gpu
+            )
+            new_gpus_by_node = new_nodes.reshape(
+                num_nodes, gpus_per_node, slots_per_gpu
+            )
+            for node_idx in range(num_nodes):
+                if gpus_per_node > 1:
+                    gpu_score = cls._overlap_score_matrix(
+                        old_gpus_by_node[node_idx],
+                        new_gpus_by_node[node_idx],
+                        prefer_unique=True,
+                    )
+                    gpu_perm = cls._solve_max_weight_assignment(gpu_score)
+                    out_layer[node_idx] = new_gpus_by_node[node_idx][gpu_perm]
+                else:
+                    out_layer[node_idx] = new_gpus_by_node[node_idx]
+
+        return matched
+
+    @classmethod
+    def _compute_wave_caps(
+        cls,
+        phy_experts_per_gpu: int,
+        num_logical_experts: int,
+    ) -> tuple[int, ...] | None:
+        """Compute per-wave slot capacities when RDMA expert pipeline is active."""
+        if not envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE or phy_experts_per_gpu < 2:
+            return None
+        num_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
+        draft_pipe_mode = (
+            str(getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0")).strip().lower()
+        )
+        draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
+        allow_uneven_target = bool(
+            getattr(envs, "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", False)
+        )
+        is_draft_layer = phy_experts_per_gpu <= 8 and num_logical_experts <= 192
+        uniform_ok = (
+            phy_experts_per_gpu >= num_waves and phy_experts_per_gpu % num_waves == 0
+        )
+        if allow_uneven_target and not is_draft_layer and not uniform_ok:
+            eff_waves = min(num_waves, phy_experts_per_gpu)
+            q, r = divmod(phy_experts_per_gpu, eff_waves)
+            if q >= 1:
+                return tuple(q + (1 if i < r else 0) for i in range(eff_waves))
+        elif draft_pipe_on and (not uniform_ok or is_draft_layer):
+            d_waves = 3 if draft_pipe_mode == "3" else 2
+            d_waves = min(d_waves, phy_experts_per_gpu)
+            q, r = divmod(phy_experts_per_gpu, d_waves)
+            return tuple(q + (1 if i < r else 0) for i in range(d_waves))
+        elif uniform_ok:
+            wave_size = phy_experts_per_gpu // num_waves
+            return (wave_size,) * num_waves
+        return None
+
     @classmethod
     def rebalance_experts_hierarchical(
         cls,
@@ -142,6 +322,7 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         num_groups: int,
         num_nodes: int,
         num_gpus: int,
+        old_phy2log: np.ndarray | None = None,
     ) -> np.ndarray:
         """Parameters
             weight: [num_moe_layers, num_logical_experts]
@@ -206,34 +387,7 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         )
         phy2pphy = pack_index * phy_experts_per_gpu + rank_in_pack
         pphy2phy = inverse(phy2pphy)
-        num_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
-        draft_pipe_mode = str(
-            getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0")
-        ).strip().lower()
-        draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
-        allow_uneven_target = bool(
-            getattr(envs, "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", False)
-        )
-        is_draft_layer = phy_experts_per_gpu <= 8 and num_logical_experts <= 192
-        wave_caps: tuple[int, ...] | None = None
-        if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE and phy_experts_per_gpu >= 2:
-            uniform_ok = (
-                phy_experts_per_gpu >= num_waves
-                and phy_experts_per_gpu % num_waves == 0
-            )
-            if allow_uneven_target and not is_draft_layer and not uniform_ok:
-                eff_waves = min(num_waves, phy_experts_per_gpu)
-                q, r = divmod(phy_experts_per_gpu, eff_waves)
-                if q >= 1:
-                    wave_caps = tuple(q + (1 if i < r else 0) for i in range(eff_waves))
-            elif draft_pipe_on and (not uniform_ok or is_draft_layer):
-                d_waves = 3 if draft_pipe_mode == "3" else 2
-                d_waves = min(d_waves, phy_experts_per_gpu)
-                q, r = divmod(phy_experts_per_gpu, d_waves)
-                wave_caps = tuple(q + (1 if i < r else 0) for i in range(d_waves))
-            elif uniform_ok:
-                wave_size = phy_experts_per_gpu // num_waves
-                wave_caps = (wave_size,) * num_waves
+        wave_caps = cls._compute_wave_caps(phy_experts_per_gpu, num_logical_experts)
         if wave_caps is not None:
             # Capacity-aware N-bin LPT wave balancing: supports both uniform
             # waves (e.g. 6+6+6) and D15 Draft uneven/2-wave (e.g. 4+3, 3+3).
@@ -265,6 +419,10 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         ).reshape(num_layers, -1)
         # Map node-local logical indices back to global logical expert ids.
         pphy2log = np.take_along_axis(mlog2log, pphy2mlog, axis=1)
+        if old_phy2log is not None and envs.VLLM_EPLB_MIN_MIGRATION_MATCH:
+            pphy2log = cls.match_bins_min_migration(
+                pphy2log, old_phy2log, num_nodes, num_gpus
+            )
         return pphy2log
 
     @classmethod
@@ -349,6 +507,46 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
 
         return post_phy2log
 
+    @classmethod
+    def preserve_intragpu_slots_by_wave(
+        cls,
+        phy2log: np.ndarray,
+        num_ranks: int,
+        old_phy2log: np.ndarray,
+        wave_caps: tuple[int, ...],
+    ) -> np.ndarray:
+        """Run `preserve_intragpu_slots` independently within each wave slice
+        of every GPU so inter-wave load balance is preserved while avoiding
+        unnecessary intra-wave HBM copies."""
+        num_phy_experts = phy2log.shape[1]
+        if (
+            old_phy2log.shape != phy2log.shape
+            or num_ranks <= 0
+            or num_phy_experts % num_ranks != 0
+        ):
+            return phy2log
+        slots_per_gpu = num_phy_experts // num_ranks
+        if sum(wave_caps) != slots_per_gpu:
+            return phy2log
+
+        num_layers = phy2log.shape[0]
+        old_view = old_phy2log.reshape(num_layers, num_ranks, slots_per_gpu)
+        new_view = phy2log.reshape(num_layers, num_ranks, slots_per_gpu)
+        out_view = np.empty_like(new_view)
+
+        offset = 0
+        for cap in wave_caps:
+            end = offset + cap
+            old_wave = old_view[:, :, offset:end].reshape(num_layers, num_ranks * cap)
+            new_wave = new_view[:, :, offset:end].reshape(num_layers, num_ranks * cap)
+            preserved_wave = cls.preserve_intragpu_slots(new_wave, num_ranks, old_wave)
+            out_view[:, :, offset:end] = preserved_wave.reshape(
+                num_layers, num_ranks, cap
+            )
+            offset = end
+
+        return out_view.reshape(num_layers, num_phy_experts)
+
     def rebalance_experts(
         self,
         stats: EplbStats,
@@ -369,26 +567,40 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         if num_groups % num_nodes == 0:
             # use hierarchical load-balance policy
             phy2log_np = self.rebalance_experts_hierarchical(
-                weight_np, num_replicas, num_groups, num_nodes, num_ranks
+                weight_np,
+                num_replicas,
+                num_groups,
+                num_nodes,
+                num_ranks,
+                old_phy2log=old_phy2log_np,
             )
         else:
             # use global load-balance policy
             phy2log_np = self.rebalance_experts_hierarchical(
-                weight_np, num_replicas, 1, 1, num_ranks
+                weight_np,
+                num_replicas,
+                1,
+                1,
+                num_ranks,
+                old_phy2log=old_phy2log_np,
             )
 
         # Optional postprocessing to preserve slots for experts moving
-        # within the same GPU
-        # Only apply when the number of GPUs and slots per GPU remain unchanged.
-        # Helps to avoid unnecessary weight copying when experts move
-        # within the same GPU.
-        if (
-            old_phy2log_np is not None
-            and not envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE
-        ):
-            phy2log_np = self.preserve_intragpu_slots(
-                phy2log_np, num_ranks, old_phy2log_np
-            )
+        # within the same GPU. When RDMA expert pipeline is active, run
+        # slot preservation independently within each wave slice so wave
+        # load balance is preserved while slashing intra-GPU HBM copies.
+        if old_phy2log_np is not None and old_phy2log_np.shape == phy2log_np.shape:
+            if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
+                slots_per_gpu = num_replicas // num_ranks if num_ranks > 0 else 0
+                wave_caps = self._compute_wave_caps(slots_per_gpu, weight_np.shape[1])
+                if wave_caps is not None:
+                    phy2log_np = self.preserve_intragpu_slots_by_wave(
+                        phy2log_np, num_ranks, old_phy2log_np, wave_caps
+                    )
+            else:
+                phy2log_np = self.preserve_intragpu_slots(
+                    phy2log_np, num_ranks, old_phy2log_np
+                )
 
         phy2log = torch.from_numpy(phy2log_np)
         return phy2log
