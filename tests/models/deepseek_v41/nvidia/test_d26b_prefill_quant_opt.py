@@ -268,3 +268,103 @@ def test_cpu_fallback_parity_with_flag_toggle(monkeypatch: pytest.MonkeyPatch) -
     q1 = quantize_grouped_mxfp8_to_mma(out_mng)
     assert torch.equal(q0.data.view(torch.uint8), q1.data.view(torch.uint8))
     assert torch.equal(q0.scale.view(torch.uint8), q1.scale.view(torch.uint8))
+
+
+def test_d26_prefill_quant_opt_registered_in_compile_factors() -> None:
+    from vllm.envs_compile_factors import COMPILE_FACTORS, NOT_COMPILE_FACTORS
+
+    assert "VLLM_D26_PREFILL_QUANT_OPT" in COMPILE_FACTORS
+    assert "VLLM_D26_PREFILL_QUANT_OPT" not in NOT_COMPILE_FACTORS
+
+
+def test_d26b_mlp_and_is_compiling_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear.mxfp8 import b12x, b12x_bmm
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils import mxfp8_activation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+    from vllm.models.deepseek_v41.common.ops import query_quant
+
+    class _CudaLikeTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _cuda_like(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_CudaLikeTensor)
+
+    # Enable cublas/e8m0 availability flags to test downstream guards on CPU.
+    monkeypatch.setattr(b12x, "_CUBLAS_MXFP8_AVAILABLE", True)
+    monkeypatch.setattr(b12x, "_E8M0_DTYPE", torch.uint8)
+    monkeypatch.setattr(b12x, "_SCALING_TYPE", SimpleNamespace(BlockWise1x32=1))
+    monkeypatch.setattr(b12x, "_SWIZZLE_TYPE", SimpleNamespace(SWIZZLE_32_4_4=1))
+    monkeypatch.setattr(b12x, "_ATEN_SCALED_MM_V2_OUT", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    x_fp8 = _cuda_like(torch.zeros((9216, 128), dtype=torch.float8_e4m3fn))
+    bad_scale = _cuda_like(torch.zeros((72 * 1 * 512,), dtype=torch.int16))
+    qa_bad_scale = QuantizedActivation(
+        data=x_fp8,
+        scale=bad_scale,
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((9216, 128)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+    # 1. requires_unquantized_input=True -> must decline.
+    layer_unq = SimpleNamespace(
+        bias=None,
+        requires_unquantized_input=True,
+        gather_output=False,
+        b12x_mxfp8_packed_weight=object(),
+    )
+    assert b12x.try_d26_l2_striped_gate_up_silu_mxfp8(layer_unq, qa_bad_scale) is None
+
+    # 2. gather_output=True -> must decline.
+    layer_gather = SimpleNamespace(
+        bias=None,
+        requires_unquantized_input=False,
+        gather_output=True,
+        b12x_mxfp8_packed_weight=object(),
+    )
+    assert (
+        b12x.try_d26_l2_striped_gate_up_silu_mxfp8(layer_gather, qa_bad_scale) is None
+    )
+
+    # 3. Pre-quantized scale with element_size() != 1 -> must decline before view().
+    layer_ok = SimpleNamespace(
+        bias=None,
+        requires_unquantized_input=False,
+        gather_output=False,
+        b12x_mxfp8_packed_weight=object(),
+    )
+    fake_w = torch.zeros((256, 128), dtype=torch.float8_e4m3fn)
+    monkeypatch.setattr(
+        b12x, "_get_cublas_mxfp8_weight_views", lambda *a, **k: (fake_w, fake_w)
+    )
+    assert b12x.try_d26_l2_striped_gate_up_silu_mxfp8(layer_ok, qa_bad_scale) is None
+
+    # 4. torch.compiler.is_compiling() guards present on D26-B dispatch paths.
+    assert "torch.compiler.is_compiling()" in inspect.getsource(
+        query_quant.fused_q_kv_rmsnorm_quant
+    )
+    assert "torch.compiler.is_compiling()" in inspect.getsource(
+        mxfp8_activation.silu_and_mul_mxfp8_swizzled
+    )
+    assert "torch.compiler.is_compiling()" in inspect.getsource(
+        b12x._try_cublas_mxfp8_packed
+    )
+    assert "torch.compiler.is_compiling()" in inspect.getsource(
+        b12x.try_d26_l2_striped_gate_up_silu_mxfp8
+    )
+    assert "torch.compiler.is_compiling()" in inspect.getsource(
+        b12x_bmm.quantize_grouped_mxfp8_to_mma
+    )

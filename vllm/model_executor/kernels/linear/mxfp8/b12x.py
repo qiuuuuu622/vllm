@@ -531,6 +531,7 @@ def _try_cublas_mxfp8_packed(
     m_pad = (m + 15) & ~15
     if (
         envs.VLLM_D26_PREFILL_QUANT_OPT
+        and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
@@ -782,6 +783,8 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
         or torch.compiler.is_compiling()
         or envs.VLLM_BATCH_INVARIANT
         or getattr(gate_up_proj, "bias", None) is not None
+        or getattr(gate_up_proj, "requires_unquantized_input", False)
+        or getattr(gate_up_proj, "gather_output", False)
     ):
         return None
     if stripe_rows <= 0 or (stripe_rows % 128) != 0:
@@ -837,6 +840,7 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
             or not isinstance(x.scale, torch.Tensor)
             or not x.scale.is_cuda
             or not x.scale.is_contiguous()
+            or x.scale.element_size() != 1
         ):
             return None
         scale = x.scale
@@ -1181,6 +1185,7 @@ def apply_cublas_mxfp8_packed_linear_out(
     use_d26_4band = (
         envs.VLLM_D26_PREFILL_QUANT_OPT
         and m >= _CUBLAS_MXFP8_MIN_M
+        and not torch.compiler.is_compiling()
         and not capturing
     )
     if tail == 0:

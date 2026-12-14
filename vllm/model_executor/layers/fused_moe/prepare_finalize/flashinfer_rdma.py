@@ -2852,10 +2852,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if target_c_stream is not moe_stream:
                         target_c_stream.wait_event(self._ev_wave_moe[w])
                     # When C(last) borrows the shared comm GreenCtx (e.g. full
-                    # 32 comm SMs), wait for prior wave combines on that same
-                    # comm GreenCtx so cooperative launch cannot oversubscribe.
+                    # 32 comm SMs), wait for ALL prior wave combines (which
+                    # alternate across comb_stream and disp_stream under
+                    # 3-wave unchain_c_mid) so cooperative launch cannot
+                    # oversubscribe the shared comm GreenCtx.
                     if is_last and use_comm_stream_for_c_last and w > 0:
-                        target_c_stream.wait_event(self._ev_wave_c[w - 1])
+                        for prev in range(w):
+                            target_c_stream.wait_event(self._ev_wave_c[prev])
                     c_w = _combine_wave(
                         w,
                         expert_out_w,

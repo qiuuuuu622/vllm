@@ -331,6 +331,10 @@ class DeepseekV4MLP(nn.Module):
                 envs.VLLM_D26_PREFILL_QUANT_OPT
                 and use_fused_silu_mxfp8
                 and num_rows >= 9216
+                and not getattr(
+                    self.gate_up_proj, "requires_unquantized_input", False
+                )
+                and not getattr(self.gate_up_proj, "gather_output", False)
             ):
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                     try_d26_l2_striped_gate_up_silu_mxfp8,

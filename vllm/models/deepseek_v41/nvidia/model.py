@@ -699,6 +699,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         if (
             (m_rows % 16) != 0
             and hidden_states.is_cuda
+            and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
         ):
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
@@ -1678,9 +1679,19 @@ class DeepseekV4DecoderLayer(nn.Module):
             and not self.fuse_mhc_all_reduce
             and positions.shape[0] > SM12X_DECODE_GEMV.max_rows
         )
-        d26_prefill_mhc_active = str(
-            getattr(envs, "VLLM_D26_PREFILL_MHC_PRENORM_OPT", "0")
-        ).strip().lower() not in ("", "0", "false", "no", "off")
+        from .specialized_decode.ampere.mhc import (
+            D26_FUSED_MIN_ROWS_SINGLE_CHUNK,
+            _d26_prefill_mhc_prenorm_mode,
+        )
+
+        d26_prefill_mhc_active = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and not torch.compiler.is_compiling()
+            and not dbo_enabled()
+            and positions.shape[0] >= D26_FUSED_MIN_ROWS_SINGLE_CHUNK
+            and _d26_prefill_mhc_prenorm_mode() in ("fused", "fused_hilo")
+        )
         can_inplace_residual_prefill = (
             (envs.VLLM_D21_MHC_POST_OPT or d26_prefill_mhc_active)
             and mhc_stream is None

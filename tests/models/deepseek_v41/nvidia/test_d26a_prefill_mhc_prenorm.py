@@ -128,7 +128,7 @@ def _load_ops_mhc(monkeypatch: pytest.MonkeyPatch):
         importlib.import_module("vllm.model_executor.kernels.mhc.warmup")
         importlib.import_module("vllm.models.deepseek_v41.common.engram")
         return mod, ampere_mhc
-    except ModuleNotFoundError:
+    except ImportError:
         pass
 
     pkg_paths = {
@@ -208,6 +208,10 @@ def _load_ops_mhc(monkeypatch: pytest.MonkeyPatch):
     ]
     for mod in stubs:
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
+        parent_name, _, attr = mod.__name__.rpartition(".")
+        parent_mod = sys.modules.get(parent_name)
+        if parent_mod is not None:
+            monkeypatch.setattr(parent_mod, attr, mod, raising=False)
     sys.modules.pop(name, None)
     return importlib.import_module(name), ampere_mhc
 
@@ -956,6 +960,237 @@ def test_engram_fused_post_pre_routes_small_tail_chunks_to_pdl_mma(
         ("stats_finish", 1408),
         ("pdl_mma", 512),
     ]
+
+
+def test_d26a_pdl_load_pinning_oob_and_stream_device_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+
+    ampere_mhc = _load_ampere_mhc(monkeypatch)
+
+    # 1. PostPrenormFusedMma._stage_post_group must use side-effecting
+    # issue_weights4 (never load_weights4) to prevent LLVM speculating OOB reads
+    # outside `if raw_row < rows:` or hoisting above griddepcontrol_wait().
+    stage_post_src = inspect.getsource(
+        ampere_mhc.PostPrenormFusedMma._stage_post_group
+    )
+    assert "load_weights4(" not in stage_post_src
+    assert stage_post_src.count("issue_weights4(") >= 3
+
+    # 2. PDL-capable CoefficientsMmaP2 staging helpers must pin loads with
+    # issue_words_nc / issue_weights4 when use_pdl=True.
+    for fn in (
+        ampere_mhc.Coefficients.stream_words,
+        ampere_mhc.CoefficientsMma.stream_words8,
+        ampere_mhc.CoefficientsMmaP2.stage_group,
+    ):
+        src = inspect.getsource(fn)
+        assert "issue_words_nc(" in src
+    assert "issue_weights4(" in inspect.getsource(ampere_mhc.Coefficients.stream_words)
+    assert "issue_weights4(" in inspect.getsource(
+        ampere_mhc.CoefficientsMma.stream_words8
+    )
+
+    # 3. D26-A launchers must bind torch.cuda.current_stream(device).cuda_stream.
+    for fn in (
+        ampere_mhc.mhc_prenorm_mma_pdl,
+        ampere_mhc.mhc_post_pre_fused_d26,
+        ampere_mhc.mhc_post_pre_fused_d26_range,
+    ):
+        src = inspect.getsource(fn)
+        assert "torch.cuda.current_stream(device).cuda_stream" in src
+        assert "torch.cuda.current_stream().cuda_stream" not in src
+
+
+def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops_mhc, ampere_mhc = _load_ops_mhc(monkeypatch)
+    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
+    monkeypatch.setenv("VLLM_D21_MHC_POST_OPT", "0")
+    monkeypatch.setenv("VLLM_D23_MHC_OPT", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_INPLACE_RESIDUAL", "1")
+    monkeypatch.setattr(ampere_mhc.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        ampere_mhc.current_platform,
+        "is_device_capability_family",
+        lambda fam: fam == 120,
+    )
+
+    x, res, post, comb, fn, hc_s, hc_b, pre, norm_w = _make_prefill_tensors(256)
+
+    # 1. Under DBO, all D26-A global-scratch entry points must decline cleanly.
+    monkeypatch.setattr(ampere_mhc, "_d26_dbo_enabled", lambda: True)
+    assert (
+        ampere_mhc.mhc_prenorm_mma_pdl(
+            res, fn, hc_s, hc_b, 1e-20, 1e-6, 1e-6, 2.0, 20
+        )
+        is None
+    )
+    assert (
+        ampere_mhc.mhc_post_pre_fused_d26(
+            x,
+            res,
+            post,
+            comb,
+            fn,
+            hc_s,
+            hc_b,
+            1e-20,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+            pre,
+            norm_w,
+            1e-6,
+        )
+        is None
+    )
+    assert (
+        ampere_mhc.mhc_post_pre_fused_d26_range(
+            x,
+            res,
+            post,
+            comb,
+            fn,
+            hc_s,
+            hc_b,
+            1e-20,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+            pre,
+            norm_w,
+            1e-6,
+            False,
+            r_start=0,
+            r_end=256,
+            chunk=256,
+            bf16_1x=True,
+            residual_out=res,
+            post_out=torch.zeros(256, 4),
+            comb_out=torch.zeros(256, 4, 4),
+            layer_out=torch.zeros(256, 5120, dtype=torch.bfloat16),
+            pre_out=torch.zeros(256, 4),
+            aux_out=None,
+        )
+        is False
+    )
+
+    # 2. mhc_post_pre bounds (rows > D26_FUSED_MAX_ROWS) and non-aliasing fallback
+    # into mhc_post_collapse when D21/D23 are OFF.
+    monkeypatch.setattr(ampere_mhc, "_d26_dbo_enabled", lambda: False)
+    seen_fused: list[int] = []
+    seen_collapse_res_out: list[Any] = []
+
+    def fake_fused(*a, **k):
+        seen_fused.append(a[1].shape[0])
+        return None  # force fallback to mhc_post_collapse
+
+    def fake_collapse(x_in, res_in, *a, residual_out=None, **k):
+        seen_collapse_res_out.append(residual_out)
+        r = res_in.shape[0]
+        return (
+            torch.zeros_like(res_in),
+            torch.zeros(r, res_in.shape[-1], dtype=torch.bfloat16),
+            torch.zeros(0, res_in.shape[-1], dtype=torch.bfloat16),
+        )
+
+    def fake_coeff(_x, streams, *a, **k):
+        r = streams.shape[0]
+        return torch.zeros(r, 4), torch.zeros(r, 4, 4), torch.zeros(r, 4)
+
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", fake_fused)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_collapse", fake_collapse)
+    monkeypatch.setattr(ampere_mhc, "mhc_coefficients", fake_coeff)
+
+    # rows=256: tries fused, falls back to collapse with residual_out=None (D21=D23=0).
+    ampere_mhc.mhc_post_pre(
+        x,
+        res,
+        post,
+        comb,
+        fn,
+        hc_s,
+        hc_b,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre,
+        norm_w,
+        1e-6,
+        inplace_residual=True,
+    )
+    assert seen_fused == [256]
+    assert seen_collapse_res_out == [None]
+
+    # rows=1600 (> D26_FUSED_MAX_ROWS=1536): skips fused completely!
+    seen_fused.clear()
+    seen_collapse_res_out.clear()
+    x_big, res_big, post_big, comb_big, fn_b, hc_sb, hc_bb, pre_b, nw_b = (
+        _make_prefill_tensors(1600)
+    )
+    ampere_mhc.mhc_post_pre(
+        x_big,
+        res_big,
+        post_big,
+        comb_big,
+        fn_b,
+        hc_sb,
+        hc_bb,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre_b,
+        nw_b,
+        1e-6,
+        inplace_residual=True,
+    )
+    assert seen_fused == []
+    assert seen_collapse_res_out == [None]
+
+    # 3. _sm12x_prefill_shifted_post_pre_chunk never passes aliasing residual_out
+    # into mhc_post_collapse when D21=0 and D23=0.
+    seen_collapse_res_out.clear()
+    import vllm.utils.deep_gemm as dg_mod
+
+    monkeypatch.setattr(dg_mod, "tf32_hc_prenorm_gemm", lambda *a, **k: None)
+    monkeypatch.setattr(
+        ampere_mhc,
+        "mhc_stats_finish",
+        lambda mixes, *a, **k: (
+            torch.zeros(mixes.shape[1], 4),
+            torch.zeros(mixes.shape[1], 4, 4),
+            torch.zeros(mixes.shape[1], 4),
+        ),
+    )
+    ops_mhc._sm12x_prefill_shifted_post_pre_chunk(
+        x,
+        res,
+        post.squeeze(-1),
+        comb,
+        fn,
+        hc_s,
+        hc_b,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre,
+        norm_w,
+        1e-6,
+        False,
+        residual_out=res,
+    )
+    assert seen_collapse_res_out == [None]
 
 
 # ---------------------------------------------------------------------------

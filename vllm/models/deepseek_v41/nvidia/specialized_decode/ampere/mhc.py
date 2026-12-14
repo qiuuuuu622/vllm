@@ -2550,19 +2550,39 @@ class Coefficients:
         each, post-mixed and rounded with `has_post`."""
         hidden = self.hidden
         streams = self.streams
-        words = [
-            load_words_nc(
-                residual + ((Int64(row) * streams + j) * hidden + column) * 2, 2
-            )
-            for j in range(streams)
-        ]
-        if cutlass.const_expr(self.has_post):
-            xs = unpack(load_words_nc(x + (Int64(row) * hidden + column) * 2, 2))
-            q = load_weights4(post + Int64(row) * (HC * 4))
-            c = [
-                load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
-                for k in range(HC)
+        if cutlass.const_expr(getattr(self, "use_pdl", False)):
+            words = [
+                issue_words_nc(
+                    residual + ((Int64(row) * streams + j) * hidden + column) * 2, 2
+                )
+                for j in range(streams)
             ]
+        else:
+            words = [
+                load_words_nc(
+                    residual + ((Int64(row) * streams + j) * hidden + column) * 2, 2
+                )
+                for j in range(streams)
+            ]
+        if cutlass.const_expr(self.has_post):
+            if cutlass.const_expr(getattr(self, "use_pdl", False)):
+                xs = unpack(
+                    issue_words_nc(x + (Int64(row) * hidden + column) * 2, 2)
+                )
+                q = issue_weights4(post + Int64(row) * (HC * 4))
+                c = [
+                    issue_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                    for k in range(HC)
+                ]
+            else:
+                xs = unpack(
+                    load_words_nc(x + (Int64(row) * hidden + column) * 2, 2)
+                )
+                q = load_weights4(post + Int64(row) * (HC * 4))
+                c = [
+                    load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                    for k in range(HC)
+                ]
             mixed = []
             for j in cutlass.range_constexpr(HC):
                 values = [q[j] * xs[e] for e in range(4)]
@@ -3506,17 +3526,39 @@ class CoefficientsMma(Coefficients):
         """Eight columns of every stream of a row as four words (128-bit
         coalesced loads), post-mixed and rounded with `has_post`."""
         hidden = self.hidden
-        words = [
-            load_words_nc(residual + ((Int64(row) * HC + j) * hidden + column) * 2, 4)
-            for j in range(HC)
-        ]
-        if cutlass.const_expr(self.has_post):
-            xs = unpack(load_words_nc(x + (Int64(row) * hidden + column) * 2, 4))
-            q = load_weights4(post + Int64(row) * (HC * 4))
-            c = [
-                load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
-                for k in range(HC)
+        if cutlass.const_expr(getattr(self, "use_pdl", False)):
+            words = [
+                issue_words_nc(
+                    residual + ((Int64(row) * HC + j) * hidden + column) * 2, 4
+                )
+                for j in range(HC)
             ]
+        else:
+            words = [
+                load_words_nc(
+                    residual + ((Int64(row) * HC + j) * hidden + column) * 2, 4
+                )
+                for j in range(HC)
+            ]
+        if cutlass.const_expr(self.has_post):
+            if cutlass.const_expr(getattr(self, "use_pdl", False)):
+                xs = unpack(
+                    issue_words_nc(x + (Int64(row) * hidden + column) * 2, 4)
+                )
+                q = issue_weights4(post + Int64(row) * (HC * 4))
+                c = [
+                    issue_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                    for k in range(HC)
+                ]
+            else:
+                xs = unpack(
+                    load_words_nc(x + (Int64(row) * hidden + column) * 2, 4)
+                )
+                q = load_weights4(post + Int64(row) * (HC * 4))
+                c = [
+                    load_weights4(comb + (Int64(row) * HC + k) * (HC * 4))
+                    for k in range(HC)
+                ]
             mixed = []
             for j in cutlass.range_constexpr(HC):
                 values = [q[j] * xs[e] for e in range(VEC)]
@@ -3568,9 +3610,14 @@ class CoefficientsMma(Coefficients):
             col = cta * self.slice_cols + VEC * vec
             for sj in cutlass.range_constexpr(2):
                 j = s_half * 2 + sj
-                words = load_words_nc(
-                    residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
-                )
+                if cutlass.const_expr(getattr(self, "use_pdl", False)):
+                    words = issue_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
+                else:
+                    words = load_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
                 for w in cutlass.range_constexpr(4):
                     sValues[
                         local * self.row_words
@@ -3974,9 +4021,14 @@ class CoefficientsMmaAtomic(CoefficientsMma):
             col = cta * self.slice_cols + VEC * vec
             for sj in cutlass.range_constexpr(2):
                 j = s_half * 2 + sj
-                words = load_words_nc(
-                    residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
-                )
+                if cutlass.const_expr(getattr(self, "use_pdl", False)):
+                    words = issue_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
+                else:
+                    words = load_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
                 for w in cutlass.range_constexpr(4):
                     sValues[
                         local * self.row_words
@@ -4861,9 +4913,14 @@ class CoefficientsMmaP2(CoefficientsMma):
             col = cta * self.slice_cols + VEC * vec
             for sj in cutlass.range_constexpr(2):
                 j = s_half * 2 + sj
-                words = load_words_nc(
-                    residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
-                )
+                if cutlass.const_expr(getattr(self, "use_pdl", False)):
+                    words = issue_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
+                else:
+                    words = load_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
                 for w in cutlass.range_constexpr(4):
                     sValues[
                         local * self.row_words
@@ -5110,10 +5167,10 @@ class PostPrenormFusedMma:
                 for j in range(HC)
             ]
             xs_w = issue_words_cs(x + (Int64(raw_row) * hidden + col) * 2, 4)
-            p = load_weights4(pre + Int64(raw_row) * Int64(pre_stride) * 4)
-            q = load_weights4(post + Int64(raw_row) * (HC * 4))
+            p = issue_weights4(pre + Int64(raw_row) * Int64(pre_stride) * 4)
+            q = issue_weights4(post + Int64(raw_row) * (HC * 4))
             c = [
-                load_weights4(comb + (Int64(raw_row) * HC + k) * (HC * 4))
+                issue_weights4(comb + (Int64(raw_row) * HC + k) * (HC * 4))
                 for k in range(HC)
             ]
             xs = unpack(xs_w)
@@ -6226,6 +6283,20 @@ def _d26_prefill_mhc_prenorm_mode() -> str:
         f"Unknown VLLM_D26_PREFILL_MHC_PRENORM_OPT={raw!r}; expected "
         "0|off|1|fused|fused_bf16|fused_hilo|tail_p2"
     )
+
+
+def _d26_dbo_enabled() -> bool:
+    """Return True when dual-batch overlap (DBO) is active on this thread.
+
+    D26-A kernels share per-device global scratch buffers
+    (`_collapsed_scratch_buf`, `_accum_buf_d26`, `_accum_buf_p2`,
+    `_counters_p2`) that are unsafe for concurrent DBO microbatch streams.
+    """
+    try:
+        from vllm.v1.worker.ubatching import dbo_enabled
+    except Exception:
+        return False
+    return bool(dbo_enabled())
 
 
 def _d26_prefill_m_tiles(
@@ -7519,9 +7590,11 @@ def mhc_prenorm_mma_pdl(
     """D26-A standalone PDL `CoefficientsMmaP2(has_post=False, prepacked=True)`.
 
     Returns `(post, comb, pre)` (`[rows, 4]`, `[rows, 4, 4]`, `[rows, 4]`), or
-    `None` on a CUDA-graph capture-time cache miss so the caller falls back
-    without allocating.
+    `None` on a CUDA-graph capture-time cache miss (or under DBO) so the caller
+    falls back without allocating or racing on shared scratch buffers.
     """
+    if _d26_dbo_enabled():
+        return None
     rows, streams, hidden = residual.shape
     assert (
         streams == HC
@@ -7592,7 +7665,7 @@ def mhc_prenorm_mma_pdl(
         hc_sinkhorn_eps,
         hc_post_mult_value,
         sinkhorn_repeat,
-        torch.cuda.current_stream().cuda_stream,
+        torch.cuda.current_stream(device).cuda_stream,
     )
     return post, comb, pre
 
@@ -7638,8 +7711,11 @@ def mhc_post_pre_fused_d26(
     `CollapseNormStatsFinish`, up to `D26_FUSED_MAX_ROWS = 1536`).
 
     Returns `(residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux)`,
-    or `None` on a capture-time weight-pack miss so the caller falls back cleanly.
+    or `None` on a capture-time weight-pack miss (or under DBO) so the caller
+    falls back cleanly.
     """
+    if _d26_dbo_enabled():
+        return None
     rows, hc, hidden = residual.shape
     assert hc == HC and residual.dtype == torch.bfloat16 and residual.is_contiguous()
     assert hidden % (2 * VEC * 32) == 0 and rows <= D26_FUSED_MAX_ROWS
@@ -7797,7 +7873,7 @@ def mhc_post_pre_fused_d26(
     )
     collapsed = _collapsed_scratch_buf(device.index, hidden)
     accum = _accum_buf_d26(device.index)
-    st_ptr = torch.cuda.current_stream().cuda_stream
+    st_ptr = torch.cuda.current_stream(device).cuda_stream
     _post_prenorm_fused_mma_launcher(
         device.index, hidden, capture_aux, MMA_SLICE, bf16_1x
     ).launch(
@@ -7886,6 +7962,8 @@ def mhc_post_pre_fused_d26_range(
     """
     if r_start >= r_end:
         return True
+    if _d26_dbo_enabled():
+        return False
     _, hc, hidden = residual.shape
     assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= D26_FUSED_MAX_ROWS
     device = residual.device
@@ -7909,7 +7987,7 @@ def mhc_post_pre_fused_d26_range(
     l2 = _collapse_norm_stats_finish_launcher(dev_idx, hidden, eff_qmode)
     collapsed_ptr = _collapsed_scratch_buf(dev_idx, hidden).data_ptr()
     accum_ptr = _accum_buf_d26(dev_idx).data_ptr()
-    st_ptr = torch.cuda.current_stream().cuda_stream
+    st_ptr = torch.cuda.current_stream(device).cuda_stream
 
     x_base = x.data_ptr()
     res_in_base = residual.data_ptr()
@@ -8066,6 +8144,7 @@ def mhc_post_pre(
         use_inplace = (
             inplace_residual
             and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+            and residual.is_contiguous()
             and not torch.compiler.is_compiling()
         )
         d26_mode = (
@@ -8074,6 +8153,7 @@ def mhc_post_pre(
                 stream is None
                 and defer_coefficients_out is None
                 and rows > 0
+                and not _d26_dbo_enabled()
                 and current_platform.is_cuda()
                 and current_platform.is_device_capability_family(120)
             )
@@ -8081,7 +8161,9 @@ def mhc_post_pre(
         )
         if (
             d26_mode in ("fused", "fused_hilo")
-            and rows >= D26_FUSED_MIN_ROWS_SINGLE_CHUNK
+            and D26_FUSED_MIN_ROWS_SINGLE_CHUNK <= rows <= D26_FUSED_MAX_ROWS
+            and residual.ndim == 3
+            and residual.shape[1] == HC
             and residual.shape[-1] % (2 * VEC * 32) == 0
         ):
             fused_res = mhc_post_pre_fused_d26(
@@ -8108,6 +8190,11 @@ def mhc_post_pre(
             )
             if fused_res is not None:
                 return fused_res
+        fallback_inplace = use_inplace and (
+            stream is not None
+            or _d21_mhc_post_opt_enabled()
+            or _d23_mhc_opt_enabled()
+        )
         streams, layer_input, aux = mhc_post_collapse(
             x,
             residual,
@@ -8117,13 +8204,15 @@ def mhc_post_pre(
             norm_weight,
             norm_eps,
             capture_aux,
-            residual_out=residual if use_inplace else None,
+            residual_out=residual if fallback_inplace else None,
             mxfp8_mode=mxfp8_mode,
             mxfp8_out=mxfp8_out,
         )
         if (
             d26_mode == "tail_p2"
             and rows <= D26_TAIL_P2_MAX_ROWS
+            and streams.ndim == 3
+            and streams.shape[1] == HC
             and streams.shape[-1] % MMA_SLICE == 0
         ):
             pdl_res = mhc_prenorm_mma_pdl(

@@ -273,6 +273,7 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
         and envs.VLLM_D26_PREFILL_QUANT_OPT
         and tokens >= _d26_opt16_m16_min_tokens()
         and (tokens % 16) != 0
+        and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
         and _opt16_m16_zeropad_enabled()
     ):

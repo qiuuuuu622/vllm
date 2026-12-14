@@ -255,6 +255,7 @@ def fused_q_kv_rmsnorm_quant(
         and tokens > 0
         and (tokens % 16) != 0
         and qr.is_cuda
+        and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
@@ -298,6 +299,7 @@ def fused_q_kv_rmsnorm_quant(
             and qr.is_cuda
             and q_size <= 2048
             and kv_size <= 1024
+            and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
         ):
             block_q = triton.next_power_of_2(q_size)

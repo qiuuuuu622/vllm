@@ -10,7 +10,11 @@ import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    in_cudagraph_capture_warmup,
+    in_piecewise_cudagraph_capture_warmup,
+)
 from vllm.logger import init_logger
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     get_flashinfer_dsv4_workspace,
@@ -171,10 +175,12 @@ def _d25_cake_fused_mxfp8_splits_ok(
     )
     if splits == 1:
         return True
+    if allow_small_for_min_tokens:
+        return True
     min_tokens = _d25_cake_fused_mxfp8_min_tokens()
     if min_tokens > 0:
         return num_tokens >= min_tokens
-    return allow_small_for_min_tokens
+    return False
 
 
 def _fill_swizzled_scale_tail_rows(
@@ -1427,6 +1433,13 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         """
         if not _d25_cake_fused_mxfp8_mixed_enabled():
             return False
+        # Reject non-PIECEWISE CG warmup (e.g. FULL decode warmup runs with
+        # cudagraph_runtime_mode=NONE and is_current_stream_capturing()=False;
+        # warming MXFP8 here would diverge from FULL capture falling back to
+        # BF16 when `_can_use_cake_fused_mxfp8_decode` rejects small T).
+        is_piecewise_warmup = in_piecewise_cudagraph_capture_warmup()
+        if in_cudagraph_capture_warmup() and not is_piecewise_warmup:
+            return False
         static = self._can_use_cake_fused_mxfp8_static(num_tokens, hidden_states)
         if static is None:
             return False
@@ -1458,11 +1471,17 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         )
 
         max_chunks = _d25_cake_fused_mxfp8_max_chunks()
-        # PIECEWISE capture (e.g. Boundary Decoder L20..39): freezes `MXFP8Rows`
-        # into captured segments, so require static guarantees that EVERY
-        # future replay (decode, prefill, mixed, or empty DP dummy) fits.
-        if torch.cuda.is_current_stream_capturing():
-            if get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE:
+        # PIECEWISE capture and PIECEWISE warmup (e.g. Boundary Decoder
+        # L20..39): freeze `MXFP8Rows` into captured segments, so require
+        # static guarantees that EVERY future replay (decode, prefill, mixed,
+        # or empty DP dummy) fits.
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        if is_capturing or is_piecewise_warmup:
+            if (
+                is_capturing
+                and get_forward_context().cudagraph_runtime_mode
+                != CUDAGraphMode.PIECEWISE
+            ):
                 return False
             swa_width = int(self.window_size)
             if not _d25_cake_fused_mxfp8_width_ok(swa_width, extra_width, max_chunks):
@@ -1503,6 +1522,14 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             return False
         num_decode_tokens = swa_metadata.num_decode_tokens
         num_prefill_tokens = swa_metadata.num_prefill_tokens
+        # Outside PIECEWISE capture/replay, only handle batches with prefill
+        # tokens (mixed Boundary Replay / prefill); pure-decode batches follow
+        # `_can_use_cake_fused_mxfp8_decode`'s MIN_TOKENS policy.
+        if (
+            get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+            and num_prefill_tokens <= 0
+        ):
+            return False
         active_tokens = num_decode_tokens + num_prefill_tokens
         if active_tokens <= 0 or active_tokens > num_tokens:
             return False

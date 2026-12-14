@@ -307,6 +307,9 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         HC,
         MMA_SLICE,
         VEC,
+        _d21_mhc_post_opt_enabled,
+        _d23_mhc_opt_enabled,
+        _d26_dbo_enabled,
         _d26_prefill_mhc_prenorm_mode,
         mhc_post_collapse,
         mhc_post_pre_fused_d26,
@@ -317,7 +320,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     num_tokens, hc_mult, hidden_size = residual_c.shape
     input_size = hc_mult * hidden_size
     mix_size = hc_mult * (hc_mult + 2)
-    d26_mode = _d26_prefill_mhc_prenorm_mode()
+    d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
     if (
         not skip_next_mix
         and d26_mode in ("fused", "fused_hilo")
@@ -359,6 +362,14 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         if fused_res is not None:
             return fused_res
 
+    safe_residual_out = residual_out
+    needs_alias_copy = (
+        residual_out is not None
+        and residual_out.data_ptr() == residual_c.data_ptr()
+        and not (_d21_mhc_post_opt_enabled() or _d23_mhc_opt_enabled())
+    )
+    if needs_alias_copy:
+        safe_residual_out = None
     residual_cur, layer_input, aux = mhc_post_collapse(
         x_c,
         residual_c,
@@ -369,7 +380,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         norm_eps,
         write_aux=capture_aux,
         vecs_per_thread=2,
-        residual_out=residual_out,
+        residual_out=safe_residual_out,
         layer_input=layer_out,
         aux=aux_out,
         mxfp8_mode=mxfp8_mode,
@@ -379,6 +390,10 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         mxfp8_scales_swizzled_out=mxfp8_scales_swizzled_out,
         mxfp8_pad_rows=mxfp8_pad_rows,
     )
+    if needs_alias_copy:
+        assert residual_out is not None
+        residual_out.copy_(residual_cur)
+        residual_cur = residual_out
     if skip_next_mix:
         empty_post = residual_c.new_empty((0, hc_mult, 1), dtype=torch.float32)
         empty_comb = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
@@ -490,13 +505,14 @@ def _sm12x_prefill_shifted_post_pre(
         QUANT_NONE,
         VEC,
         _d18_flag,
+        _d26_dbo_enabled,
         _d26_prefill_mhc_prenorm_mode,
         _mxfp8_scale_bytes,
         mhc_post_pre_fused_d26_range,
     )
 
     d21_post_opt = bool(getattr(envs, "VLLM_D21_MHC_POST_OPT", False))
-    d26_mode = _d26_prefill_mhc_prenorm_mode()
+    d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
     if d21_post_opt or d26_mode != "off":
         # Respect KB VETO against chunk >= 1408 for multi-chunk Prefill
         # (chunk = 1024), while keeping single-chunk <= 1536 (M=1408).
@@ -515,9 +531,17 @@ def _sm12x_prefill_shifted_post_pre(
         pending = None
 
     x_c = x.contiguous()
+    d26_can_inplace = (
+        d26_mode in ("fused", "fused_hilo")
+        and not skip_next_mix
+        and hc_mult == HC
+        and hidden_size % (2 * VEC * 32) == 0
+        and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
+        and not in_piecewise_cudagraph()
+    )
     use_inplace_residual = (
         inplace_residual
-        and (d21_post_opt or d26_mode != "off")
+        and (d21_post_opt or d26_can_inplace)
         and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
         and residual.is_contiguous()
         and not torch.compiler.is_compiling()
@@ -974,12 +998,13 @@ def mhc_engram_fused_post_pre(
         MMA_SLICE,
         _d18_flag,
         _d23_mhc_opt_enabled,
+        _d26_dbo_enabled,
         _d26_prefill_mhc_prenorm_mode,
         _mxfp8_scale_bytes,
         mhc_prenorm_mma_pdl,
         mhc_stats_finish,
     )
-    d26_mode = _d26_prefill_mhc_prenorm_mode()
+    d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
 
     num_tokens, hc_mult, hidden_size = residual.shape
     assert hc_mult == 4

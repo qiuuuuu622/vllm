@@ -371,6 +371,7 @@ def silu_and_mul_mxfp8_swizzled(
     if (
         num_tokens >= min_pad_tokens
         and (num_tokens % 16) != 0
+        and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (

@@ -104,6 +104,18 @@ def test_cake_splits_ok_respects_min_tokens_override(
     assert not fs_mod._d25_cake_fused_mxfp8_splits_ok(
         32, 128, 512, 188, False, _fake_plan_splits, max_chunks=16
     )
+    # allow_small_for_min_tokens=True must override MIN_TOKENS=64 so PIECEWISE /
+    # mixed small batches are not silently blocked by MIN_TOKENS.
+    assert fs_mod._d25_cake_fused_mxfp8_splits_ok(
+        32,
+        128,
+        512,
+        188,
+        False,
+        _fake_plan_splits,
+        max_chunks=16,
+        allow_small_for_min_tokens=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -937,6 +949,106 @@ def test_cake_mixed_piecewise_vl_guard_and_d25b_expansion(
     assert layer._can_use_cake_fused_mxfp8_mixed(256, h)
 
 
+def test_cake_mixed_rejects_full_warmup_and_matches_piecewise_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.forward_context import cudagraph_capture_warmup
+
+    monkeypatch.setenv("VLLM_OPT14B_CAKE_FUSED_MXFP8", "1")
+    monkeypatch.setenv("VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE", "1")
+    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIXED", "1")
+    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
+
+    layer = object.__new__(fs_mod.DeepseekV4FlashInferSM120Attention)
+    torch.nn.Module.__init__(layer)
+    layer.window_size = 128
+    layer.swa_cache_layer = SimpleNamespace(prefix="swa")
+    layer.compressed_cache_prefix = "mla"
+
+    # Emulate splits=2 for small T=32 so allow_small_for_min_tokens is exercised.
+    fake_fns = (
+        lambda: True,
+        lambda **kw: None,
+        lambda **kw: (2, 5),
+        lambda *a, **kw: (1, 64, 1),
+    )
+    monkeypatch.setattr(
+        layer, "_can_use_cake_fused_mxfp8_static", lambda n, h: (fake_fns, 512)
+    )
+    monkeypatch.setattr(fs_mod, "_opt14b_get_device_facts", lambda _dev: (188, False))
+    monkeypatch.setattr(fs_mod, "_d25_cake_fused_mxfp8_max_chunks", lambda: 16)
+    monkeypatch.setattr(
+        fs_mod,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(vision_n_layers=0))
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    pure_decode_swa = SimpleNamespace(
+        num_decode_tokens=32,
+        num_prefill_tokens=0,
+        num_decodes=32,
+        num_prefills=0,
+        decode_swa_indices=torch.zeros((32, 128), dtype=torch.int32),
+        decode_swa_lens=torch.ones((32,), dtype=torch.int32),
+        prefill_swa_indices=None,
+        prefill_swa_lens=None,
+        query_start_loc_cpu=None,
+        token_to_req_indices=None,
+        is_valid_token=torch.ones((32,), dtype=torch.bool),
+    )
+    mixed_swa = SimpleNamespace(
+        num_decode_tokens=16,
+        num_prefill_tokens=16,
+        num_decodes=16,
+        num_prefills=1,
+        decode_swa_indices=torch.zeros((16, 128), dtype=torch.int32),
+        decode_swa_lens=torch.ones((16,), dtype=torch.int32),
+        prefill_swa_indices=torch.zeros((16, 128), dtype=torch.int32),
+        prefill_swa_lens=torch.ones((16,), dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 16], dtype=torch.int32),
+        token_to_req_indices=torch.zeros((16,), dtype=torch.int32),
+        is_valid_token=torch.ones((32,), dtype=torch.bool),
+    )
+    meta_pure_decode = {"swa": pure_decode_swa, "mla": SimpleNamespace()}
+    meta_mixed = {"swa": mixed_swa, "mla": SimpleNamespace()}
+    h = torch.zeros((32, 512), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        fs_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            attn_metadata=meta_pure_decode,
+        ),
+    )
+    # 1. FULL CG warmup must reject mixed path (never warm MXFP8 before BF16
+    # FULL capture).
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        assert not layer._can_use_cake_fused_mxfp8_mixed(32, h)
+
+    # 2. PIECEWISE CG warmup must match PIECEWISE capture even for T=32 < MIN_TOKENS=64.
+    with cudagraph_capture_warmup(CUDAGraphMode.PIECEWISE):
+        assert layer._can_use_cake_fused_mxfp8_mixed(32, h)
+
+    # 3. Eager pure-decode outside PIECEWISE must not hijack decode MIN_TOKENS policy.
+    assert not layer._can_use_cake_fused_mxfp8_mixed(32, h)
+
+    # 4. Eager mixed batch (prefill_tokens > 0) stays eligible even at
+    # T=32 < MIN_TOKENS=64.
+    monkeypatch.setattr(
+        fs_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            attn_metadata=meta_mixed,
+        ),
+    )
+    assert layer._can_use_cake_fused_mxfp8_mixed(32, h)
+
+
 def test_rdma_c_last_stream_mode_selection_and_comm_sync(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1111,11 +1223,14 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
     tl_primary = _run_mode("primary")
     assert ("c_last", "C2") in tl_primary
 
-    # "comm": C2 borrows shared 32-SM disp_stream AND waits on c1 before launching!
+    # "comm": C2 borrows shared 32-SM disp_stream AND waits on ALL prior wave
+    # combines (c0 on comb_stream AND c1 on disp_stream) before launching!
     tl_comm = _run_mode("comm")
     assert ("disp", "C2") in tl_comm
     c2_idx = tl_comm.index(("disp", "C2"))
+    wait_c0_idx = tl_comm.index(("disp", "wait:c0"))
     wait_c1_idx = tl_comm.index(("disp", "wait:c1"))
+    assert wait_c0_idx < c2_idx
     assert wait_c1_idx < c2_idx
 
 

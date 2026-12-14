@@ -174,6 +174,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
     "VLLM_D26_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "
     "SM120 Prefill mHC prenorm kernels.",
+    "VLLM_D26_PREFILL_QUANT_OPT": "D26-B SM120 Prefill post-GEMM quantization "
+    "and activation fusion (1-launch Q/KV norm+quant, contiguous inv-RoPE "
+    "grouped quant, swizzled row quant, L2-striped shared gate_up+SiLU, and "
+    "lowered OPT16 M16 zero-pad thresholds).",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "
