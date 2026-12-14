@@ -14,6 +14,7 @@ from vllm.forward_context import (
     get_forward_context,
     in_cudagraph_capture_warmup,
     in_piecewise_cudagraph_capture_warmup,
+    is_forward_context_available,
 )
 from vllm.logger import init_logger
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
@@ -1371,7 +1372,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if not _opt14b_cake_fused_mxfp8_decode_enabled():
             return False
         if torch.cuda.is_current_stream_capturing():
-            if get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL:
+            if (
+                not is_forward_context_available()
+                or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+            ):
                 return False
         static = self._can_use_cake_fused_mxfp8_static(num_tokens, hidden_states)
         if static is None:
@@ -1381,7 +1385,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         meta = (
             attn_metadata
             if attn_metadata is not None
-            else get_forward_context().attn_metadata
+            else (
+                get_forward_context().attn_metadata
+                if is_forward_context_available()
+                else None
+            )
         )
         if not isinstance(meta, Mapping):
             return False
@@ -1462,7 +1470,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         meta = (
             attn_metadata
             if attn_metadata is not None
-            else get_forward_context().attn_metadata
+            else (
+                get_forward_context().attn_metadata
+                if is_forward_context_available()
+                else None
+            )
         )
         swa_metadata = (
             cast(
@@ -1490,9 +1502,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         # or empty DP dummy) fits.
         is_capturing = torch.cuda.is_current_stream_capturing()
         if is_capturing or is_piecewise_warmup:
-            if (
-                is_capturing
-                and get_forward_context().cudagraph_runtime_mode
+            if is_capturing and (
+                not is_forward_context_available()
+                or get_forward_context().cudagraph_runtime_mode
                 != CUDAGraphMode.PIECEWISE
             ):
                 return False
@@ -1538,10 +1550,12 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         # Outside PIECEWISE capture/replay, only handle batches with prefill
         # tokens (mixed Boundary Replay / prefill); pure-decode batches follow
         # `_can_use_cake_fused_mxfp8_decode`'s MIN_TOKENS policy.
-        if (
-            get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
-            and num_prefill_tokens <= 0
-        ):
+        cg_mode = (
+            get_forward_context().cudagraph_runtime_mode
+            if is_forward_context_available()
+            else CUDAGraphMode.NONE
+        )
+        if cg_mode != CUDAGraphMode.PIECEWISE and num_prefill_tokens <= 0:
             return False
         active_tokens = num_decode_tokens + num_prefill_tokens
         if active_tokens <= 0 or active_tokens > num_tokens:

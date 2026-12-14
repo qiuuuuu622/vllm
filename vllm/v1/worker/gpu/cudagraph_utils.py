@@ -500,14 +500,22 @@ class CudaGraphManager:
     ) -> None:
         self._pending_pre_capture_metadatas = attn_metadatas
 
-    def _prepare_for_skipped_warmup(self) -> None:
+    def _prepare_for_skipped_warmup(
+        self, cg_mode: CUDAGraphMode = CUDAGraphMode.FULL
+    ) -> None:
         metadatas = self._pending_pre_capture_metadatas
         self._pending_pre_capture_metadatas = ()
         if not self._pre_capture_planners or not metadatas:
             return
         for num_tokens, attn_metadata in metadatas:
-            for planner in self._pre_capture_planners:
-                planner.prepare_for_cudagraph_capture(num_tokens, attn_metadata)
+            with set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                cudagraph_runtime_mode=cg_mode,
+            ):
+                for planner in self._pre_capture_planners:
+                    planner.prepare_for_cudagraph_capture(num_tokens, attn_metadata)
 
     def _warmup_regime_key(self, desc: BatchExecutionDescriptor) -> tuple[Any, ...]:
         """Equivalence-class key for FULL capture eager warmup deduplication."""
@@ -626,7 +634,7 @@ class CudaGraphManager:
                             self._pending_pre_capture_metadatas = ()
                     else:
                         forward_fn = create_forward_fn(desc)
-                        self._prepare_for_skipped_warmup()
+                        self._prepare_for_skipped_warmup(desc.cg_mode)
 
                     # Capture
                     logger.debug(
