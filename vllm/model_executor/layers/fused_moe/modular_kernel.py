@@ -172,6 +172,9 @@ class ExpertTokensMetadata:
     rank_expert_offset: int | None = None
     expert_input_alignment: int | None = None
     """Alignment of input rows already grouped by expert, including padding."""
+    expert_offsets: torch.Tensor | None = None
+    """Optional CSR exclusive prefix offsets `[num_local_experts + 1]` (int32)
+    for compact 2D grouped-contiguous dispatch layouts."""
 
     @staticmethod
     def make_from_list(

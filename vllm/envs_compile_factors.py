@@ -144,6 +144,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "split_w2 full-SM promotion in the RDMA chunk pipeline.",
     "VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": "Enables 3-way hardware-disjoint "
     "GreenCtx (disp + comb + compute) for full-duplex RDMA chunk pipeline.",
+    "VLLM_D28_COMPACT_PREFILL_DISPATCH": "Enables compact 2D RDMA dispatch "
+    "outputs and Humming GROUPED_CONTIGUOUS workspaces for chunk-pipelined "
+    "EP prefill.",
     "VLLM_D26_RDMA_COMBINE_MICRO_OPT": "Selects FlashInfer SM120 planned NVFP4 "
     "combine micro-kernel mode (off, auto, all/w01, chunk4, w01_chunk8, "
     "force_chunk8) captured in RDMA MoE graphs.",

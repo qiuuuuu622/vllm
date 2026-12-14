@@ -1283,6 +1283,32 @@ def maybe_make_prepare_finalize(
         prealloc_output_dtype = FlashInferRdmaPrepareAndFinalize.resolve_output_dtype(
             dispatch_dtype, quant_config
         )
+        use_compact_dispatch = False
+        if envs.VLLM_D28_COMPACT_PREFILL_DISPATCH:
+            if not use_chunk_pipeline:
+                logger.warning_once(
+                    "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 requires "
+                    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE=1; ignoring."
+                )
+            elif not FlashInferRdmaPrepareAndFinalize.supports_compact_dispatch():
+                logger.warning_once(
+                    "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 requires FlashInfer "
+                    "RdmaMoeAlltoAll.dispatch(..., compact=True); falling back "
+                    "to padded dispatch layout."
+                )
+            elif prealloc_output_dtype == "bf16" and dispatch_dtype in (
+                "fp8",
+                "nvfp4",
+            ):
+                logger.warning_once(
+                    "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 requires wire-format "
+                    "or BF16 dispatch (got dispatch_dtype=%s, output_dtype=%s); "
+                    "falling back to padded dispatch layout.",
+                    dispatch_dtype,
+                    prealloc_output_dtype,
+                )
+            else:
+                use_compact_dispatch = True
 
         prepare_finalize = FlashInferRdmaPrepareAndFinalize(
             buffers=buffers,
@@ -1305,6 +1331,8 @@ def maybe_make_prepare_finalize(
             pipeline_wave_local_counts=pipeline_wave_local_counts,
             pipeline_comm_disjoint=pipeline_comm_disjoint,
             pipeline_disp_can_run_combine=pipeline_disp_can_run_combine,
+            compact_dispatch=use_compact_dispatch,
+            experts_per_token=moe.experts_per_token,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

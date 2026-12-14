@@ -1208,6 +1208,57 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
+    @staticmethod
+    def supports_compact_dispatch() -> bool:
+        """Whether installed FlashInfer `RdmaMoeAlltoAll.dispatch` accepts
+        `compact=True` (2D compact outputs + `expert_offsets`)."""
+        try:
+            from flashinfer.comm import RdmaMoeAlltoAll
+        except Exception:
+            return False
+        dispatch_fn = getattr(RdmaMoeAlltoAll, "dispatch", None)
+        if dispatch_fn is None:
+            return False
+        try:
+            params = inspect.signature(dispatch_fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "compact" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    @staticmethod
+    def compact_output_rows(
+        *,
+        num_experts: int,
+        world_size: int,
+        capacity: int,
+        top_k: int,
+    ) -> int:
+        """Exact worst-case 2D row count for compact EP dispatch outputs.
+
+        Every rank sends at most ``capacity`` tokens with at most ``top_k``
+        distinct expert picks each, so across all ``world_size`` ranks a single
+        destination rank receives at most
+        ``min(local_experts * world_size * capacity, world_size * capacity * top_k)``
+        rows — even under 100% single-expert or single-rank hotspot skew.
+        """
+        if (
+            world_size <= 0
+            or num_experts <= 0
+            or num_experts % world_size != 0
+            or capacity <= 0
+            or not 1 <= top_k <= 8
+        ):
+            raise ValueError(
+                "Invalid compact_output_rows arguments: "
+                f"num_experts={num_experts}, world_size={world_size}, "
+                f"capacity={capacity}, top_k={top_k}."
+            )
+        local_experts = num_experts // world_size
+        cap = world_size * capacity
+        return min(local_experts * cap, cap * top_k)
+
     def __init__(
         self,
         buffers: Any | tuple[Any, ...],
@@ -1236,6 +1287,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline_wave_local_counts: tuple[int, ...] | None = None,
         pipeline_comm_disjoint: bool = False,
         pipeline_disp_can_run_combine: bool = True,
+        compact_dispatch: bool = False,
+        experts_per_token: int | None = None,
     ):
         super().__init__()
         apply_rdma_combine_micro_and_lsa_env()
@@ -1313,8 +1366,44 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             tuple[Any, ...], tuple[torch.Tensor, ...]
         ] = {}
         self._dispatch_out_supported_cache: dict[type, bool] = {}
+        self._compact_dispatch_supported_cache: dict[type, bool] = {}
         self._combine_accumulate_supported_cache: dict[type, bool] = {}
         self._expert_slice_num_sms_supported_cache: dict[type, bool] = {}
+        self._prealloc_output_dtype = prealloc_output_dtype
+        self._experts_per_token = (
+            int(experts_per_token)
+            if isinstance(experts_per_token, int)
+            and not isinstance(experts_per_token, bool)
+            and experts_per_token > 0
+            else None
+        )
+        self._compact_dispatch = False
+        self._compact_prealloc_entries: list[
+            tuple[dict[tuple[Any, ...], tuple[torch.Tensor, ...]], tuple[Any, ...]]
+        ] = []
+        if compact_dispatch:
+            if not chunk_pipeline:
+                logger.warning_once(
+                    "compact_dispatch=True requires chunk_pipeline=True; "
+                    "falling back to padded dispatch layout."
+                )
+            elif self._experts_per_token is None or not (
+                1 <= self._experts_per_token <= 8
+            ):
+                logger.warning_once(
+                    "compact_dispatch=True requires experts_per_token in [1, 8] "
+                    "(got %s); falling back to padded dispatch layout.",
+                    self._experts_per_token,
+                )
+            elif not all(
+                self._buf_supports_compact_dispatch(b) for b in self.buffers
+            ):
+                logger.warning_once(
+                    "compact_dispatch=True requires RDMA buffers supporting "
+                    "dispatch(..., compact=True); falling back to padded layout."
+                )
+            else:
+                self._compact_dispatch = True
         self._ev_prep_done: torch.cuda.Event | None = None
         self._ev_moe_entry: torch.cuda.Event | None = None
         self._ev_shared_w2_done: torch.cuda.Event | None = None
@@ -1454,9 +1543,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if device.type == "cuda" and _is_current_stream_capturing():
             return
         local_experts = num_experts // num_ranks
-        cap = num_ranks * self._resolve_buf_capacity(buf0)
+        if self._compact_dispatch:
+            compact_rows = self._compact_rows_for_buf(buf0)
+            if compact_rows is None:
+                return
+            scale_shape: tuple[int, ...] = (compact_rows, 1)
+        else:
+            cap = num_ranks * self._resolve_buf_capacity(buf0)
+            scale_shape = (local_experts, cap, 1)
         self._combine_global_scale = torch.full(
-            (local_experts, cap, 1),
+            scale_shape,
             self.nvfp4_global_scale,
             dtype=torch.float32,
             device=device,
@@ -1511,7 +1607,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 allocated_buffers += 1
                 total_bytes += sum(t.numel() * t.element_size() for t in outputs)
         if allocated_buffers > 0:
-            mode_label = "chunk-pipeline" if self._chunk_pipeline else "DBO"
+            mode_label = (
+                "compact chunk-pipeline"
+                if self._compact_dispatch
+                else ("chunk-pipeline" if self._chunk_pipeline else "DBO")
+            )
             logger.info_once(
                 "Pre-allocated %d persistent FlashInfer RDMA %s dispatch "
                 "output buffer(s) (%.2f GiB total) before KV cache profiling.",
@@ -1546,6 +1646,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         scales: torch.Tensor | None = None,
         weights: torch.Tensor | None = None,
         recv_hook: bool = False,
+        compact: bool | None = None,
     ) -> Any:
         """Send the rows `x` to their experts' ranks: raw MXFP8 codes with
         their `scales`, or BF16 rows FlashInfer packs into the buffer's wire
@@ -1564,6 +1665,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         kwargs["return_recv_hook"] = recv_hook
         if out is not None:
             kwargs["out"] = out
+        use_compact = self._compact_dispatch if compact is None else bool(compact)
+        if use_compact:
+            kwargs["compact"] = True
         return buf.dispatch(x, topk_ids, **kwargs)
 
     @staticmethod
@@ -1627,20 +1731,58 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_token_chunking(self) -> bool:
         return True
 
+    def _disable_compact_dispatch_fallback(self, reason: str) -> None:
+        logger.warning_once(
+            "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 %s; falling back to padded "
+            "dispatch layout.",
+            reason,
+        )
+        self._compact_dispatch = False
+        for cache, key in self._compact_prealloc_entries:
+            cache.pop(key, None)
+        self._compact_prealloc_entries.clear()
+        self._combine_global_scale = None
+        self._maybe_preallocate_combine_global_scale()
+        self._maybe_preallocate_dispatch_out(self._prealloc_output_dtype)
+
     def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
             BatchedHummingGroupedExperts,
         )
 
+        buf0 = self._buffer(0)
+        wire_modes = self._wire_modes(
+            buf0,
+            fused_experts.quant_config,
+            fused_experts.expects_unquantized_inputs,
+        )
+        if self._compact_dispatch:
+            enable_fn = getattr(
+                fused_experts, "enable_compact_grouped_contiguous", None
+            )
+            bf16_deferred_ok = (
+                getattr(buf0, "dispatch_dtype", None) == "bf16"
+                and fused_experts.expects_unquantized_inputs
+            )
+            compact_rows = self._compact_rows_for_buf(buf0)
+            if not callable(enable_fn):
+                self._disable_compact_dispatch_fallback(
+                    f"is unsupported by experts class {type(fused_experts).__name__}"
+                )
+            elif not (any(wire_modes) or bf16_deferred_ok):
+                self._disable_compact_dispatch_fallback(
+                    "requires wire-format or deferred-quant BF16 dispatch"
+                )
+            elif compact_rows is None:
+                self._disable_compact_dispatch_fallback(
+                    "could not resolve compact row capacity from RDMA buffer"
+                )
+            else:
+                enable_fn(compact_rows)
+
         if not isinstance(fused_experts, BatchedHummingGroupedExperts):
             return
-        if any(
-            self._wire_modes(
-                self._buffer(0),
-                fused_experts.quant_config,
-                fused_experts.expects_unquantized_inputs,
-            )
-        ):
+        if any(wire_modes):
             fused_experts.skip_w13_input_quant_workspace = True
 
     def supports_expert_pipeline(self) -> bool:
@@ -1861,6 +2003,49 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and not torch.cuda.is_current_stream_capturing()
         )
 
+    def _buf_supports_compact_dispatch(self, buf: Any) -> bool:
+        buf_type = type(buf)
+        cached = self._compact_dispatch_supported_cache.get(buf_type)
+        if cached is not None:
+            return cached
+        dispatch_fn = getattr(buf, "dispatch", None)
+        if dispatch_fn is None:
+            supported = False
+        else:
+            try:
+                params = inspect.signature(dispatch_fn).parameters
+                supported = "compact" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supported = False
+        self._compact_dispatch_supported_cache[buf_type] = supported
+        return supported
+
+    def _compact_rows_for_buf(
+        self, buf: Any, *, top_k: int | None = None
+    ) -> int | None:
+        num_experts = getattr(buf, "num_experts", None)
+        num_ranks = getattr(buf, "num_ranks", self.num_dispatchers_)
+        eff_top_k = max(self._experts_per_token or 0, top_k or 0)
+        if (
+            not isinstance(num_experts, int)
+            or isinstance(num_experts, bool)
+            or not isinstance(num_ranks, int)
+            or isinstance(num_ranks, bool)
+            or num_experts <= 0
+            or num_ranks <= 0
+            or num_experts % num_ranks != 0
+            or not (1 <= eff_top_k <= 8)
+        ):
+            return None
+        return self.compact_output_rows(
+            num_experts=num_experts,
+            world_size=num_ranks,
+            capacity=self._resolve_buf_capacity(buf),
+            top_k=eff_top_k,
+        )
+
     def _supports_dispatch_out(self, buf: Any) -> bool:
         buf_type = type(buf)
         cached = self._dispatch_out_supported_cache.get(buf_type)
@@ -1937,8 +2122,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         device: torch.device,
         raw_x: torch.Tensor | None = None,
         raw_scales: torch.Tensor | None = None,
+        compact: bool | None = None,
+        top_k: int | None = None,
     ) -> tuple[torch.Tensor, ...] | None:
-        """Return persistent 5-tensor dispatch output buffers for `buf`.
+        """Return persistent 5-tensor (padded) or 6-tensor (compact) dispatch
+        output buffers for `buf`.
 
         Allocated on `compute_stream` and shared across all MoE layers using
         the same RDMA buffer handle, sized strictly from `buf`'s fixed
@@ -1955,7 +2143,20 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         capacity = self._resolve_buf_capacity(buf)
         hidden = int(getattr(buf, "hidden", hidden_size))
         cap = num_ranks * capacity
-        prefix = (local_experts, cap)
+        use_compact = self._compact_dispatch if compact is None else bool(compact)
+        if use_compact:
+            eff_top_k = max(self._experts_per_token or 0, top_k or 0)
+            if not (1 <= eff_top_k <= 8):
+                return None
+            compact_rows = self.compact_output_rows(
+                num_experts=local_experts * num_ranks,
+                world_size=num_ranks,
+                capacity=capacity,
+                top_k=eff_top_k,
+            )
+            prefix: tuple[int, ...] = (compact_rows,)
+        else:
+            prefix = (local_experts, cap)
 
         if is_raw:
             data_bytes = getattr(layout, "data_bytes", None)
@@ -1997,6 +2198,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 scale_dtype = torch.uint8
         elif layout is None and precision in ("bf16", "fp8", "nvfp4"):
             dequantize = output_dtype == "bf16" and precision != "bf16"
+            if use_compact and dequantize:
+                return None
             width = hidden // 2 if precision == "nvfp4" else hidden
             scale_width = {
                 "bf16": 0,
@@ -2009,20 +2212,25 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             scale_shape = (scale_width,)
         else:
             return None
-        shapes = (
+        shapes_list: list[tuple[int, ...]] = [
             (*prefix, hidden) if dequantize else (*prefix, *data_shape),
             (*prefix, 0) if dequantize else (*prefix, *scale_shape),
             (local_experts,),
             prefix,
             (local_experts, self.num_dispatchers_),
-        )
-        dtypes = (
+        ]
+        dtypes_list: list[torch.dtype] = [
             torch.bfloat16 if dequantize else dtype,
             torch.uint8 if dequantize else scale_dtype,
             torch.int32,
             torch.int32,
             torch.int64,
-        )
+        ]
+        if use_compact:
+            shapes_list.append((local_experts + 1,))
+            dtypes_list.append(torch.int32)
+        shapes = tuple(shapes_list)
+        dtypes = tuple(dtypes_list)
         buf_device = getattr(buf, "device", None)
         target_device = buf_device if isinstance(buf_device, torch.device) else device
         cache = self._resolve_dispatch_out_cache(buf)
@@ -2037,6 +2245,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         if not (target_device.type == "cuda" and _is_current_stream_capturing()):
             cache[key] = outputs
+            if use_compact:
+                self._compact_prealloc_entries.append((cache, key))
         return outputs
 
     def _allocate_pipeline_buffers(
@@ -3561,6 +3771,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         # Pre-resolve persistent dispatch output tuples and NVFP4 combine
         # global scales on compute_stream before forking comm streams.
+        run_top_k = int(topk_ids.size(1))
         dispatch_outs = tuple(
             self._get_wave_dispatch_out(
                 b,
@@ -3570,12 +3781,23 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 device=a1.device,
                 raw_x=x_mxfp8 if wire_mxfp8[s] else None,
                 raw_scales=x_mxfp8_scales if wire_mxfp8[s] else None,
+                top_k=run_top_k,
             )
             for s, b in enumerate(self.buffers)
         )
         global_scales = tuple(
             self._get_combine_global_scale_for_shape(
                 (
+                    self.compact_output_rows(
+                        num_experts=local_num_experts * self.num_dispatchers_,
+                        world_size=self.num_dispatchers_,
+                        capacity=self._resolve_buf_capacity(b),
+                        top_k=max(self._experts_per_token or 0, run_top_k),
+                    ),
+                    1,
+                )
+                if self._compact_dispatch
+                else (
                     local_num_experts,
                     self.num_dispatchers_ * self._resolve_buf_capacity(b),
                     1,
@@ -3826,9 +4048,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             start_c, end_c = chunk_ranges[c]
             topk_ids_c = topk_ids[start_c:end_c]
             topk_weights_c = topk_weights[start_c:end_c]
+            expert_offsets_c = (
+                getattr(d_c.handle, "expert_offsets", None)
+                if self._compact_dispatch
+                else None
+            )
             expert_tokens_meta_c = mk.ExpertTokensMetadata(
                 expert_num_tokens=d_c.counts,
                 expert_num_tokens_cpu=None,
+                expert_offsets=expert_offsets_c,
             )
 
             def _run_chunk_moe() -> torch.Tensor:
@@ -3847,6 +4075,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     self._record_stream(d_c.data, moe_stream)
                     self._record_stream(d_c.scales, moe_stream)
                     self._record_stream(d_c.counts, moe_stream)
+                    self._record_stream(expert_offsets_c, moe_stream)
                 a1q_c, a1q_scale_c = self._postprocess_recv(
                     d_c.data,
                     d_c.scales,
@@ -3985,6 +4214,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             self._record_stream(d_c.data, moe_stream)
                             self._record_stream(d_c.scales, moe_stream)
                             self._record_stream(d_c.counts, moe_stream)
+                            self._record_stream(expert_offsets_c, moe_stream)
                         a1q_c, a1q_scale_c = self._postprocess_recv(
                             d_c.data,
                             d_c.scales,
@@ -4048,6 +4278,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     self._record_stream(expert_out_c, compute_stream)
                     if dispatch_outs[buf_slot] is None:
                         self._record_stream(d_c.counts, compute_stream)
+                        self._record_stream(expert_offsets_c, compute_stream)
                     apply_w2_fn(
                         output=expert_out_c,
                         w2_inputs=w2_in,
@@ -4093,6 +4324,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if plan_obj is not None:
                     for _pt in getattr(plan_obj, "tensors", ()):
                         self._record_stream(_pt, c_stream)
+                if dispatch_outs[buf_slot] is None and expert_offsets_c is not None:
+                    self._record_stream(expert_offsets_c, c_stream)
             else:
                 _combine_chunk(
                     c,
@@ -4166,7 +4399,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
 
     def _get_combine_global_scale_for_shape(
-        self, expected_shape: tuple[int, int, int], device: torch.device
+        self, expected_shape: tuple[int, ...], device: torch.device
     ) -> torch.Tensor:
         if (
             self._combine_global_scale is not None
@@ -4189,11 +4422,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def _get_combine_global_scale(
         self, fused_expert_output: torch.Tensor
     ) -> torch.Tensor:
-        expected_shape = (
-            fused_expert_output.shape[0],
-            fused_expert_output.shape[1],
-            1,
-        )
+        if fused_expert_output.ndim == 2:
+            expected_shape: tuple[int, ...] = (fused_expert_output.shape[0], 1)
+        else:
+            expected_shape = (
+                fused_expert_output.shape[0],
+                fused_expert_output.shape[1],
+                1,
+            )
         return self._get_combine_global_scale_for_shape(
             expected_shape, fused_expert_output.device
         )
@@ -4352,6 +4588,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     device=a1.device,
                     raw_x=x_q,
                     raw_scales=x_scales,
+                    top_k=int(topk_ids.size(1)),
                 )
                 if use_persistent_dispatch_out
                 else None
@@ -4397,6 +4634,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     hidden_size=hidden_size,
                     output_dtype="wire",
                     device=a1.device,
+                    top_k=int(topk_ids.size(1)),
                 )
                 if use_persistent_dispatch_out
                 else None
@@ -4424,6 +4662,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.handles[a2a_idx] = result.handle
 
         def _receiver() -> mk.PrepareResultType:
+            expert_offsets = (
+                getattr(result.handle, "expert_offsets", None)
+                if self._compact_dispatch
+                else None
+            )
             if use_comm_stream:
                 # Pin cross-stream dispatch inputs until compute_stream waits on
                 # comm_stream's completion event so CUDA Graph capture cannot
@@ -4441,6 +4684,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(result.data, comp_s)
                 self._record_stream(result.scales, comp_s)
                 self._record_stream(result.counts, comp_s)
+                self._record_stream(expert_offsets, comp_s)
             expert_x, expert_x_scale = self._postprocess_recv(
                 result.data,
                 result.scales,
@@ -4454,6 +4698,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_tokens_meta = mk.ExpertTokensMetadata(
                 expert_num_tokens=result.counts,
                 expert_num_tokens_cpu=None,
+                expert_offsets=expert_offsets,
             )
             return expert_x, expert_x_scale, expert_tokens_meta, None, None
 

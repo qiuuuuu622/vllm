@@ -609,7 +609,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     if enable_prefill:
         if (
             d22_prefill_c2_on
-            and gemm_type == HummingGemmType.GROUPED_MASKED
+            and gemm_type
+            in (HummingGemmType.GROUPED_MASKED, HummingGemmType.GROUPED_CONTIGUOUS)
             and num_experts >= 32
         ):
             cand_pf_c2 = {
@@ -1475,6 +1476,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self._w13_fused_can_bypass: bool = False
         self._w13_fused_activation: MoEActivation | None = None
         self._w13_fused_compute_config_str: str = "{}"
+        self._compact_grouped_contiguous: bool = False
+        self._compact_max_rows: int | None = None
+        self.skip_w13_input_quant_workspace: bool = False
         self._init_w13_fused_silu_mxfp8(moe_config, humming_quant_config)
         self.init_humming_moe()
 
@@ -1580,8 +1584,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     def init_humming_moe(self):
         from vllm.utils.humming import get_heuristics_config
 
+        self._sliced_tuning_config_strs.clear()
         self._init_buffer_layout()
-        gemm_type = self.humming_gemm_type()
+        gemm_type = self.effective_humming_gemm_type()
         use_f16_accum = envs.VLLM_HUMMING_USE_F16_ACCUM
         use_batch_invariant = envs.VLLM_BATCH_INVARIANT
         if self.locks.is_cuda:
@@ -1686,7 +1691,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self._gate_up_dim = gate_up_dim
         self._intermediate_dim = intermediate_dim
         self._hidden_dim = hidden_dim
-        self._indexed_input = self.humming_gemm_type() == _hm.GemmType.INDEXED
+        self._indexed_input = self.effective_humming_gemm_type() == _hm.GemmType.INDEXED
         self._gate_up_input_width = packed_width(
             "quanted_gate_up_input", hidden_dim, w13_config.a_dtype.num_bits
         )
@@ -1714,7 +1719,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         # Set via prepare_finalize.post_init_setup() when wire-quantized inputs
         # always reach w13 directly (`a1q_scale is not None`), so the batched
         # w13 quantization workspace is never written.
-        self.skip_w13_input_quant_workspace: bool = False
+        self.skip_w13_input_quant_workspace = bool(
+            getattr(self, "skip_w13_input_quant_workspace", False)
+        )
 
     def output_hidden_dim(self, hidden_dim: int) -> int:
         return self._hidden_dim
@@ -1802,7 +1809,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         from vllm.utils.humming import get_heuristics_config
 
         cfg = self._get_humming_config(sublayer_name, effective_experts)
-        gemm_type = self.humming_gemm_type()
+        gemm_type = self.effective_humming_gemm_type()
         use_f16_accum = envs.VLLM_HUMMING_USE_F16_ACCUM
         use_batch_invariant = envs.VLLM_BATCH_INVARIANT
         l2_cache_size = (
@@ -1899,7 +1906,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             start, end = expert_slice
             scale = _slice_expert_tensor(scale, start, end, self.num_experts)
             scale2 = _slice_expert_tensor(scale2, start, end, self.num_experts)
-        layout = "grouped_mask" if self.is_batched() else "normal"
+        layout = (
+            "grouped_mask"
+            if (self.is_batched() and not self._compact_grouped_contiguous)
+            else "normal"
+        )
         if scatter_idx is not None:
             layout = "scatter"
 
@@ -2097,6 +2108,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     def humming_gemm_type() -> "HummingGemmType":
         raise NotImplementedError
 
+    def effective_humming_gemm_type(self) -> "HummingGemmType":
+        return self.humming_gemm_type()
+
     @classmethod
     def is_batched(cls) -> bool:
         return cls.activation_format().is_batched
@@ -2265,6 +2279,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         if not self.is_batched():
             num_tokens = a1.size(0)
             assert topk_ids.size(0) == num_tokens
+        elif self._compact_grouped_contiguous:
+            assert a1.dim() == 2
+            num_tokens = a1.size(0)
         else:
             assert a1.dim() == 3
             assert a1.size(0) == num_experts
@@ -2301,7 +2318,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         output_shape: tuple[int, ...]
         down_output_shape: tuple[int, ...]
         is_batched = self.is_batched()
-        if is_batched:
+        if is_batched and self._compact_grouped_contiguous:
+            assert self._compact_max_rows is not None
+            real_shape_m = self._compact_max_rows
+            input_shape_m = real_shape_m
+            output_shape = (real_shape_m, K)
+            down_output_shape = output_shape
+        elif is_batched:
             max_num_tokens = self.max_num_tokens
             num_dispatchers = self.num_dispatchers
             assert max_num_tokens is not None and num_dispatchers is not None
@@ -3458,6 +3481,36 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
 
         return HummingGemmType.GROUPED_MASKED
 
+    def effective_humming_gemm_type(self) -> "HummingGemmType":
+        from vllm.utils.humming import GemmType as HummingGemmType
+
+        if self._compact_grouped_contiguous:
+            return HummingGemmType.GROUPED_CONTIGUOUS
+        return HummingGemmType.GROUPED_MASKED
+
+    def enable_compact_grouped_contiguous(self, compact_max_rows: int) -> None:
+        """Switch batched grouped experts from 3D `GROUPED_MASKED` to compact 2D
+        `GROUPED_CONTIGUOUS` consuming `[compact_max_rows, K]` and int32
+        `expert_offsets[num_local_experts + 1]`."""
+        if compact_max_rows <= 0:
+            raise ValueError(
+                f"compact_max_rows must be positive, got {compact_max_rows}."
+            )
+        if (
+            self._compact_grouped_contiguous
+            and self._compact_max_rows == compact_max_rows
+        ):
+            return
+        self._compact_grouped_contiguous = True
+        self._compact_max_rows = int(compact_max_rows)
+        self.init_humming_moe()
+        logger.info_once(
+            "Enabled D28 compact GROUPED_CONTIGUOUS mode on "
+            "BatchedHummingGroupedExperts (compact_max_rows=%d, local_experts=%d).",
+            self._compact_max_rows,
+            self.num_experts,
+        )
+
     def supports_expert_slice(self) -> bool:
         return True
 
@@ -3517,7 +3570,22 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         valid_shape_m = self.estimate_local_valid_shape_m(
             topk_ids, num_experts=slice_experts
         )
-        expert_num_tokens = expert_tokens_meta.expert_num_tokens
+        if self._compact_grouped_contiguous:
+            if expert_slice is not None:
+                raise ValueError(
+                    "expert_slice is not supported in compact GROUPED_CONTIGUOUS mode."
+                )
+            expert_layout = expert_tokens_meta.expert_offsets
+            assert expert_layout is not None, (
+                "BatchedHummingGroupedExperts compact GROUPED_CONTIGUOUS mode "
+                "requires expert_tokens_meta.expert_offsets."
+            )
+            proc_expert_tokens = None
+            proc_num_valid_tokens = expert_layout[-1:]
+        else:
+            expert_layout = expert_tokens_meta.expert_num_tokens
+            proc_expert_tokens = expert_layout
+            proc_num_valid_tokens = None
 
         buffers = self.prepare_buffers(
             workspace13,
@@ -3534,7 +3602,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             input_scale=a1q_scale,
             quanted_input=buffers.get("quanted_gate_up_input", None),
             group_scales=buffers.get("w13_group_scales", None),
-            expert_tokens=expert_num_tokens,
+            expert_tokens=proc_expert_tokens,
+            num_valid_tokens=proc_num_valid_tokens,
             expert_slice=expert_slice,
         )
 
@@ -3551,7 +3620,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 outputs=buffers["quanted_down_input"],
                 output_scale=w2_scales,
                 valid_shape_m=valid_shape_m,
-                expert_layout=expert_num_tokens,
+                expert_layout=expert_layout,
                 compute_config=self._w13_fused_compute_config_str,
                 tuning_config=self._get_tuning_config_str(
                     "w13",
@@ -3574,7 +3643,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 input_scale_2=input_scale_2,
                 outputs=buffers["gate_up_output"],
                 valid_shape_m=valid_shape_m,
-                expert_layout=expert_num_tokens,
+                expert_layout=expert_layout,
                 compute_config=self.compute_config_str,
                 tuning_config=self._get_tuning_config_str(
                     "w13",
@@ -3592,7 +3661,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 inputs=buffers["gate_up_output"],
                 quanted_input=buffers["quanted_down_input"],
                 group_scales=buffers.get("w2_group_scales", None),
-                expert_tokens=expert_num_tokens,
+                expert_tokens=proc_expert_tokens,
+                num_valid_tokens=proc_num_valid_tokens,
                 activation=activation,
                 expert_slice=expert_slice,
                 paired_gate_up=self._w13_fused_silu_mxfp8,
@@ -3606,7 +3676,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             input_scale_2=input_scale_2,
             outputs=output.view(-1, hidden_states.size(-1)),
             valid_shape_m=valid_shape_m,
-            expert_layout=expert_num_tokens,
+            expert_layout=expert_layout,
             compute_config=self.compute_config_str,
             tuning_config=self._get_tuning_config_str(
                 "w2",
@@ -3682,7 +3752,18 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         if a1q_scale is not None and a1q_scale.element_size() == 1:
             a1q_scale = a1q_scale.contiguous().view(torch.uint8).view(torch.int32)
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
-        expert_num_tokens = expert_tokens_meta.expert_num_tokens
+        if self._compact_grouped_contiguous:
+            expert_layout = expert_tokens_meta.expert_offsets
+            assert expert_layout is not None, (
+                "BatchedHummingGroupedExperts compact GROUPED_CONTIGUOUS mode "
+                "requires expert_tokens_meta.expert_offsets."
+            )
+            proc_expert_tokens = None
+            proc_num_valid_tokens = expert_layout[-1:]
+        else:
+            expert_layout = expert_tokens_meta.expert_num_tokens
+            proc_expert_tokens = expert_layout
+            proc_num_valid_tokens = None
         buffers = self.prepare_buffers(
             workspace13,
             workspace2,
@@ -3696,7 +3777,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             input_scale=a1q_scale,
             quanted_input=buffers.get("quanted_gate_up_input", None),
             group_scales=buffers.get("w13_group_scales", None),
-            expert_tokens=expert_num_tokens,
+            expert_tokens=proc_expert_tokens,
+            num_valid_tokens=proc_num_valid_tokens,
         )
         use_fused_w13 = self._should_use_w13_fused_silu_mxfp8(valid_shape_m)
         if use_fused_w13:
@@ -3713,7 +3795,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 outputs=w2_in,
                 output_scale=w2_scale,
                 valid_shape_m=valid_shape_m,
-                expert_layout=expert_num_tokens,
+                expert_layout=expert_layout,
                 compute_config=self._w13_fused_compute_config_str,
                 tuning_config=self._get_tuning_config_str(
                     "w13",
@@ -3732,7 +3814,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 input_scale_2=input_scale_2,
                 outputs=buffers["gate_up_output"],
                 valid_shape_m=valid_shape_m,
-                expert_layout=expert_num_tokens,
+                expert_layout=expert_layout,
                 compute_config=self.compute_config_str,
                 tuning_config=self._get_tuning_config_str(
                     "w13",
@@ -3748,7 +3830,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 inputs=buffers["gate_up_output"],
                 quanted_input=buffers["quanted_down_input"],
                 group_scales=buffers.get("w2_group_scales", None),
-                expert_tokens=expert_num_tokens,
+                expert_tokens=proc_expert_tokens,
+                num_valid_tokens=proc_num_valid_tokens,
                 activation=activation,
                 paired_gate_up=self._w13_fused_silu_mxfp8,
             )
@@ -3768,6 +3851,14 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         num_sms: int | None = None,
     ) -> None:
         assert expert_tokens_meta is not None
+        if self._compact_grouped_contiguous:
+            expert_layout = expert_tokens_meta.expert_offsets
+            assert expert_layout is not None, (
+                "BatchedHummingGroupedExperts compact GROUPED_CONTIGUOUS mode "
+                "requires expert_tokens_meta.expert_offsets."
+            )
+        else:
+            expert_layout = expert_tokens_meta.expert_num_tokens
         self.humming_forward(
             "w2",
             inputs=w2_inputs,
@@ -3776,7 +3867,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             input_scale_2=w2_input_scale_2,
             outputs=output.view(-1, hidden_dim),
             valid_shape_m=valid_shape_m,
-            expert_layout=expert_tokens_meta.expert_num_tokens,
+            expert_layout=expert_layout,
             compute_config=self.compute_config_str,
             tuning_config=self._get_tuning_config_str(
                 "w2",

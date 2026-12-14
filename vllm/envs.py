@@ -372,6 +372,7 @@ if TYPE_CHECKING:
     VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS: int = 512
     VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS: int = -1
     VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX: bool = False
+    VLLM_D28_COMPACT_PREFILL_DISPATCH: bool = False
     VLLM_D26_RDMA_COMBINE_MICRO_OPT: str = "0"
     VLLM_D26_RDMA_LSA_P2P: str = "0"
     VLLM_D27_RDMA_LSA_FAST_COPY: bool = False
@@ -3033,6 +3034,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # hardware-disjoint GreenCtx (disp + comb + compute). Default OFF.
     "VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": lambda: (
         os.environ.get("VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # D28 (#24): Compact 2D RDMA dispatch output + GROUPED_CONTIGUOUS Humming
+    # MoE workspaces for chunk-pipelined EP prefill (sizes buffers to exact
+    # worst-case min(E_local*W*C, W*C*top_k) rows instead of E_local*W*C,
+    # unlocking 3840x3 3-chunk overlap and FULL_DUPLEX=1 3-slot overlap on
+    # 96 GiB SM120 GPUs). Default OFF.
+    "VLLM_D28_COMPACT_PREFILL_DISPATCH": lambda: (
+        os.environ.get("VLLM_D28_COMPACT_PREFILL_DISPATCH", "0")
         .strip()
         .lower()
         in ("true", "1", "yes", "on")
