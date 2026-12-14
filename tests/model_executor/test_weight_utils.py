@@ -456,6 +456,7 @@ def test_drop_checkpoint_cache_releases_local_weight_files(
         (tmp_path / name).touch()
     (tmp_path / "model.safetensors.index.json").write_text(index)
     fadvise = Mock(side_effect=OSError("cache eviction failed") if fails else None)
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setattr("os.posix_fadvise", fadvise)
     drop_checkpoint_cache(str(tmp_path))
     assert fadvise.call_count == calls
@@ -471,6 +472,7 @@ def test_drop_checkpoint_cache_keeps_shards_with_wanted_weights(tmp_path, monkey
         tmp_path / "shared.safetensors",
     )
     released = []
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setattr(
         "os.posix_fadvise",
         lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
@@ -486,6 +488,7 @@ def test_drop_checkpoint_cache_evicts_once_per_node(tmp_path, monkeypatch, node_
     (tmp_path / "weights.safetensors").touch()
     events = []
     world = Mock(barrier=lambda: events.append("barrier"))
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(weight_utils, "get_world_group", lambda: world)
     monkeypatch.setattr(weight_utils, "_node_rank", lambda: (node_rank, 8))
@@ -523,6 +526,7 @@ def test_drop_checkpoint_cache_only_weights_indexed(tmp_path, monkeypatch):
     )
 
     released: list[str] = []
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setattr(
         "os.posix_fadvise",
         lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
@@ -551,6 +555,7 @@ def test_drop_checkpoint_cache_only_weights_unindexed(tmp_path, monkeypatch):
     save_file({"mtp.1.w": torch.zeros(2)}, tmp_path / "draft.safetensors")
 
     released: list[str] = []
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setattr(
         "os.posix_fadvise",
         lambda fd, *_: released.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name),
@@ -595,10 +600,66 @@ def test_drop_checkpoint_cache_parallel_fadvise(tmp_path, monkeypatch):
         with lock:
             released.append(name)
 
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setattr("os.posix_fadvise", fake_fadvise)
     drop_checkpoint_cache(str(tmp_path))
     assert sorted(released) == shard_names
     assert len(thread_ids) >= 4
+
+
+@pytest.mark.parametrize(
+    ("mode", "avail_gib", "min_gib", "expected_evict"),
+    [
+        ("auto", 600.0, "512", False),
+        ("auto", 256.0, "512", True),
+        ("auto", 300.0, "256", False),
+        ("1", 64.0, "512", False),
+        ("force", 64.0, "512", False),
+        ("0", 1024.0, "512", True),
+        ("false", 1024.0, "512", True),
+    ],
+)
+def test_drop_checkpoint_cache_smart_page_cache_retention(
+    tmp_path, monkeypatch, mode, avail_gib, min_gib, expected_evict
+):
+    """`VLLM_KEEP_CHECKPOINT_PAGE_CACHE` auto mode skips eviction when host
+    `MemAvailable >= VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB`, and under
+    torch.distributed still synchronizes both world barriers across nodes."""
+    from vllm.envs_compile_factors import NOT_COMPILE_FACTORS
+
+    assert "VLLM_KEEP_CHECKPOINT_PAGE_CACHE" in NOT_COMPILE_FACTORS
+    assert "VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB" in NOT_COMPILE_FACTORS
+
+    (tmp_path / "weights.safetensors").touch()
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", mode)
+    monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB", min_gib)
+    monkeypatch.setattr(weight_utils.sys, "platform", "linux")
+    monkeypatch.setattr(weight_utils, "_read_mem_available_gib", lambda: avail_gib)
+    monkeypatch.setattr("os.POSIX_FADV_DONTNEED", 4, raising=False)
+    fadvise = Mock()
+    monkeypatch.setattr("os.posix_fadvise", fadvise, raising=False)
+
+    drop_checkpoint_cache(str(tmp_path))
+    assert fadvise.call_count == (1 if expected_evict else 0)
+
+    # Distributed auto mode keeps world barriers balanced even when skipping
+    # eviction on high-RAM nodes.
+    if mode == "auto":
+        events: list[str] = []
+        world = Mock(barrier=lambda: events.append("barrier"))
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(weight_utils, "get_world_group", lambda: world)
+        monkeypatch.setattr(weight_utils, "_node_rank", lambda: (0, 8))
+        monkeypatch.setattr(
+            "os.posix_fadvise", lambda *_: events.append("evict"), raising=False
+        )
+        drop_checkpoint_cache(str(tmp_path))
+        expected_events = (
+            ["barrier", "evict", "barrier"]
+            if expected_evict
+            else ["barrier", "barrier"]
+        )
+        assert events == expected_events
 
 
 def test_drop_checkpoint_cache_if_needed_generic_and_snapshot_subdir(

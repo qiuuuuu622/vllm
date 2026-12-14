@@ -181,6 +181,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
     VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
+    VLLM_KEEP_CHECKPOINT_PAGE_CACHE: str = "auto"
+    VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB: float = 512.0
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
@@ -1739,6 +1741,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 skips synchronous MADV_COLLAPSE; negative disables the time budget.
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": lambda: float(
         os.getenv("VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S", "5.0")
+    ),
+    # Control checkpoint page-cache eviction in drop_checkpoint_cache():
+    # "auto" (default) keeps the Linux page cache when host MemAvailable >=
+    # VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB; "1"/"true"/"force" always
+    # keeps it; "0"/"false" always runs POSIX_FADV_DONTNEED eviction.
+    "VLLM_KEEP_CHECKPOINT_PAGE_CACHE": lambda: (
+        os.environ.get("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", "auto").strip().lower()
+    ),
+    "VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB": lambda: float(
+        os.environ.get("VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB", "512")
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
