@@ -404,12 +404,37 @@ class DraftModelSpeculator(BaseSpeculator):
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
+        Under `VLLM_D27_TP8_SHARDED_VERIFY=1` (vocab-sharded verification), each
+        TP rank caches only its local `[vocab_start, vocab_start + shard_width)`
+        columns for every request (`[max_num_reqs, num_steps, shard_width]`),
+        avoiding both draft and target `all_to_all_vocab_shards` transfers.
+
         Under batch-sharded sampling, the rank that verifies a request is the
         only one that reads its draft logits, so each TP rank keeps just the
         rows of the requests it owns. See DraftLogitsCache.
         """
+        from vllm.v1.worker.gpu.spec_decode.vocab_shard_runner import (
+            resolve_dspark_vocab_shard_layout,
+        )
+
         parallel_config = self.vllm_config.parallel_config
         dtype, fill = self.draft_logits_spec(self.vllm_config)
+        vocab_layout = resolve_dspark_vocab_shard_layout(
+            self.vllm_config, target_model, self, vocab_size=self.vocab_size
+        )
+        if vocab_layout is not None:
+            self.draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                vocab_layout.shard_width,
+                dtype=dtype,
+                fill=fill,
+                device=self.device,
+                vocab_sharded=True,
+                vocab_start=vocab_layout.vocab_start,
+                valid_vocab_width=vocab_layout.valid_width,
+            )
+            return
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
             self.num_speculative_steps,

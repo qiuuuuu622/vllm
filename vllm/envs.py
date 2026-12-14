@@ -380,6 +380,7 @@ if TYPE_CHECKING:
     VLLM_D27_EPLB_NODE_LOCALITY: bool = False
     VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS: int = 0
     VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT: int = 0
+    VLLM_D27_TP8_SHARDED_VERIFY: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2936,6 +2937,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over to global replica selection to guard against single-node overload.
     "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT": lambda: max(
         0, min(100, int(os.environ.get("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "0")))
+    ),
+    # D27: Pure-TP8 DSpark vocab-sharded verification + 2-launch split-row
+    # top-p and vocab-sharded DraftLogitsCache / Markov drafting. Eliminates
+    # cross-socket SYS PCIe all_to_all_vocab_shards transfers. Default OFF.
+    "VLLM_D27_TP8_SHARDED_VERIFY": lambda: (
+        os.environ.get("VLLM_D27_TP8_SHARDED_VERIFY", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live

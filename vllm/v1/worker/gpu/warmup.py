@@ -836,6 +836,10 @@ def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> 
             draft_logits = getattr(
                 getattr(model_runner, "speculator", None), "draft_logits", None
             )
+            if draft_logits is not None and getattr(
+                draft_logits, "is_vocab_sharded", False
+            ):
+                draft_logits = None
             max_reqs = int(model_runner.scheduler_config.max_num_seqs)
             if draft_logits is not None and getattr(draft_logits, "values", None) is not None:
                 max_reqs = min(max_reqs, int(draft_logits.values.shape[0]))

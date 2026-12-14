@@ -195,6 +195,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "routing kernels.",
     "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT": "D27-A constexpr spillover percentage "
     "compiled into node-local EPLB Triton routing kernels.",
+    "VLLM_D27_TP8_SHARDED_VERIFY": "Pure-TP8 DSpark vocab-sharded verification, "
+    "2-launch split-row top-p, and vocab-sharded DraftLogitsCache/Markov "
+    "drafting: changes DraftLogitsCache layout and draft/target sampling paths.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "
