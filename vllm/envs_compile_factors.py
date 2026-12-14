@@ -320,6 +320,10 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WEIGHT_SNAPSHOT_DIR": "Where processed-weight snapshots live.",
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": "Time budget for collapsing Engram "
     "host tables into huge pages.",
+    "VLLM_KEEP_CHECKPOINT_PAGE_CACHE": "Controls Linux page-cache eviction of "
+    "checkpoint shards during model loading; does not affect graphs or weights.",
+    "VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB": "Host MemAvailable GiB "
+    "threshold for auto checkpoint page-cache retention during loading.",
     "VLLM_CUTE_DSL_COMPILE_CACHE": "Whether CuTe DSL compile results are "
     "cached; the kernels are the same.",
     "VLLM_CUTE_DSL_AOT_CACHE": "Whether CuTe DSL AOT results are cached; the "

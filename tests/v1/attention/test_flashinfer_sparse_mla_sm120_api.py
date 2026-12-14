@@ -513,3 +513,139 @@ def test_sm120_sparse_dcp(tmp_path):
     import torch.multiprocessing as mp
 
     mp.spawn(_sm120_dcp_worker, args=(2, f"file://{tmp_path / 'dist'}"), nprocs=2)
+
+
+def test_sm120_dsv4_splitk_workspace_sizing_and_cg_guard(monkeypatch) -> None:
+    """SM120 split-K workspace grows for 1M C128 extra_topk=8192 before first
+    allocation and refuses reallocation once allocated (CUDA graph safety)."""
+    from vllm.models.deepseek_v4.nvidia import flashinfer_sparse as v4_fi
+    from vllm.models.deepseek_v41.nvidia import flashinfer_sparse as v41_fi
+
+    default_bytes = v4_fi._FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE
+    assert default_bytes == 128 * 1024 * 1024
+
+    # 1M context C128: cdiv(1_048_576, 128) = 8192, rounded to 128 = 8192.
+    # splits = cdiv(128, 64) + cdiv(8192, 64) = 2 + 128 = 130.
+    c128_1m_64h = v4_fi.sm120_splitk_workspace_bytes(
+        padded_heads=64, required_topk=128, extra_topk=8192
+    )
+    assert c128_1m_64h == 64 * 64 * (130 * (512 * 2 + 4) + 4)
+    assert c128_1m_64h > default_bytes
+
+    c128_1m_128h = v4_fi.sm120_splitk_workspace_bytes(
+        padded_heads=128, required_topk=128, extra_topk=8192
+    )
+    assert c128_1m_128h == 2 * c128_1m_64h
+
+    # Small decode stays below the 128 MiB floor.
+    small_bytes = v4_fi.sm120_splitk_workspace_bytes(
+        padded_heads=64, required_topk=128, extra_topk=512
+    )
+    assert small_bytes == 64 * 64 * (10 * (512 * 2 + 4) + 4)
+    assert small_bytes < default_bytes
+
+    # Isolate module globals and avoid allocating hundreds of MiB on CPU.
+    monkeypatch.setattr(v4_fi, "_flashinfer_dsv4_workspace_bytes", default_bytes)
+    monkeypatch.setattr(v4_fi, "_flashinfer_dsv4_workspace_by_device", {})
+    allocated_sizes: list[int] = []
+
+    def fake_zeros(size, *, dtype, device):
+        allocated_sizes.append(int(size))
+        return torch.empty(1, dtype=dtype, device=device)
+
+    monkeypatch.setattr(v4_fi.torch, "zeros", fake_zeros)
+
+    # Raising before first get updates size monotonically.
+    v4_fi._require_flashinfer_dsv4_workspace_bytes(small_bytes)
+    assert v4_fi._flashinfer_dsv4_workspace_bytes == default_bytes
+    v4_fi._require_flashinfer_dsv4_workspace_bytes(c128_1m_64h)
+    assert v4_fi._flashinfer_dsv4_workspace_bytes == c128_1m_64h
+    v4_fi._require_flashinfer_dsv4_workspace_bytes(small_bytes)
+    assert v4_fi._flashinfer_dsv4_workspace_bytes == c128_1m_64h
+
+    # First get allocates using the raised size; subsequent calls reuse it.
+    ws0 = v4_fi.get_flashinfer_dsv4_workspace(torch.device("cpu"))
+    ws1 = v4_fi.get_flashinfer_dsv4_workspace(torch.device("cpu"))
+    assert ws0 is ws1
+    assert allocated_sizes == [c128_1m_64h]
+
+    # Requests <= current size remain allowed after allocation; growth asserts.
+    v4_fi._require_flashinfer_dsv4_workspace_bytes(c128_1m_64h)
+    with pytest.raises(AssertionError):
+        v4_fi._require_flashinfer_dsv4_workspace_bytes(c128_1m_128h)
+
+    # Verify both DSv4 (C128 1M) and DSv4.1 (large index_topk) __init__ paths
+    # request the exact split-K workspace bytes.
+    monkeypatch.setattr(
+        fi_utils, "has_flashinfer_sparse_mla_sm120_config", lambda *_: True
+    )
+    monkeypatch.setattr(
+        v4_fi, "compute_fp8_einsum_recipe", lambda *_: ("recipe", False)
+    )
+    monkeypatch.setattr(
+        v41_fi, "compute_fp8_einsum_recipe", lambda *_: ("recipe", False)
+    )
+
+    v4_recorded: list[int] = []
+    monkeypatch.setattr(
+        v4_fi, "_require_flashinfer_dsv4_workspace_bytes", v4_recorded.append
+    )
+    monkeypatch.setattr(
+        v41_fi, "_require_flashinfer_dsv4_workspace_bytes", v4_recorded.append
+    )
+
+    def fake_v4_super_init(self, vllm_config, *args, **kwargs):
+        self.window_size = 128
+        self.padded_heads = 64
+        self.compress_ratio = kwargs["compress_ratio"]
+        self.kv_cache_torch_dtype = torch.bfloat16
+
+    monkeypatch.setattr(v4_fi.DeepseekV4Attention, "__init__", fake_v4_super_init)
+    v4_cfg = SimpleNamespace(
+        attention_config=SimpleNamespace(use_non_causal=False),
+        speculative_config=None,
+        model_config=SimpleNamespace(
+            max_model_len=1_048_576,
+            hf_config=SimpleNamespace(index_topk=2048),
+        ),
+    )
+    v4_fi.DeepseekV4FlashInferSM120Attention(v4_cfg, compress_ratio=128)
+    v4_fi.DeepseekV4FlashInferSM120Attention(v4_cfg, compress_ratio=4)
+    v4_fi.DeepseekV4FlashInferSM120Attention(v4_cfg, compress_ratio=1)
+    assert v4_recorded == [
+        v4_fi.sm120_splitk_workspace_bytes(64, 128, 8192),
+        v4_fi.sm120_splitk_workspace_bytes(64, 128, 2048),
+        v4_fi.sm120_splitk_workspace_bytes(64, 128, 0),
+    ]
+
+    v4_recorded.clear()
+
+    def fake_v41_super_init(self, vllm_config, *args, **kwargs):
+        self.window_size = 128
+        self.padded_heads = 128
+        self.compress_ratio = kwargs["compress_ratio"]
+        self.kv_cache_torch_dtype = torch.bfloat16
+        self.kv_footer_scales = False
+        self.kv_mxfp8 = False
+        self.kv_cache_dtype = "fp8_ds_mla"
+        self.prefix = "layer.0.attn"
+        self._o_proj_block_size = 64
+        self.swa_cache_layer = SimpleNamespace(index_rows=False)
+
+    monkeypatch.setattr(v41_fi.DeepseekV4Attention, "__init__", fake_v41_super_init)
+    v41_cfg = SimpleNamespace(
+        kernel_config=SimpleNamespace(flashinfer_sparse_mla_kernel="auto"),
+        cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
+        attention_config=SimpleNamespace(use_non_causal=False),
+        speculative_config=None,
+        model_config=SimpleNamespace(
+            max_model_len=131_072,
+            hf_config=SimpleNamespace(index_topk=4096),
+        ),
+    )
+    v41_fi.DeepseekV4FlashInferSM120Attention(v41_cfg, compress_ratio=2)
+    v41_fi.DeepseekV4FlashInferSM120Attention(v41_cfg, compress_ratio=0)
+    assert v4_recorded == [
+        v4_fi.sm120_splitk_workspace_bytes(128, 128, 4096),
+        v4_fi.sm120_splitk_workspace_bytes(128, 128, 0),
+    ]
