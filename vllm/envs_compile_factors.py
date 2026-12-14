@@ -138,6 +138,15 @@ COMPILE_FACTORS: dict[str, str] = {
     "split_w2 full-SM promotion in the RDMA chunk pipeline.",
     "VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": "Enables 3-way hardware-disjoint "
     "GreenCtx (disp + comb + compute) for full-duplex RDMA chunk pipeline.",
+    "VLLM_D26_RDMA_COMBINE_MICRO_OPT": "Selects FlashInfer SM120 planned NVFP4 "
+    "combine micro-kernel mode (off, auto, all/w01, chunk4, w01_chunk8, "
+    "force_chunk8) captured in RDMA MoE graphs.",
+    "VLLM_D26_RDMA_LSA_P2P": "Selects FlashInfer SM120 NCCL LSA P2P transport "
+    "domain (off, intra, same_numa, same_switch, all/hybrid) for RDMA MoE buffers.",
+    "VLLM_D27_RDMA_LSA_FAST_COPY": "Enables FlashInfer D27 full-CTA LSA P2P "
+    "copy and RDMA-first hybrid EP16/EP24 combine scheduling.",
+    "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS": "Symmetric degree cap on local LSA P2P "
+    "peers per rank in FlashInfer RDMA buffers to guard against cross-switch cliffs.",
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": "Overlaps next-layer mHC and QKV head "
     "projections with the deferred last chunk RDMA combine.",
     "VLLM_D16_L2_PREFETCH_BLOCK_KB": "Per-CTA TMA bulk L2 prefetch block "

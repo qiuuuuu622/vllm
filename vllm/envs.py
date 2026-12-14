@@ -362,6 +362,10 @@ if TYPE_CHECKING:
     VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS: int = 512
     VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS: int = -1
     VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX: bool = False
+    VLLM_D26_RDMA_COMBINE_MICRO_OPT: str = "0"
+    VLLM_D26_RDMA_LSA_P2P: str = "0"
+    VLLM_D27_RDMA_LSA_FAST_COPY: bool = False
+    VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS: int = 0
     VLLM_D24_SJF_ADAPTIVE_AGED: bool = False
     VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG: str = ""
     VLLM_D26_PREFILL_QUANT_OPT: bool = False
@@ -2923,6 +2927,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .strip()
         .lower()
         in ("true", "1", "yes", "on")
+    ),
+    # D26-C / D27-C (flashinfer#7): Opt-in selector bridging SM120 planned
+    # NVFP4 combine micro-kernel modes ("0"/off, "auto" [W2 >=48 SMs],
+    # "all"/"w01" [W0/W1 + W2], "chunk4", "w01_chunk8", "force_chunk8") to
+    # FlashInfer RDMA buffers before construction. Default OFF.
+    "VLLM_D26_RDMA_COMBINE_MICRO_OPT": lambda: os.environ.get(
+        "VLLM_D26_RDMA_COMBINE_MICRO_OPT", "0"
+    )
+    .strip()
+    .lower(),
+    # D26-C / D27-C (flashinfer#7): Opt-in selector bridging SM120 NCCL LSA
+    # P2P modes ("0"/off, "intra", "same_numa", "same_switch"/"switch"/"pix",
+    # "all"/"hybrid") to FlashInfer RDMA buffers before construction.
+    # On dual-socket Turin + 8xCX8, prefer "same_switch" (or NCCL_P2P_LEVEL=PXB)
+    # to avoid the 40x cross-switch SM-store P2P cliff. Default OFF.
+    "VLLM_D26_RDMA_LSA_P2P": lambda: os.environ.get("VLLM_D26_RDMA_LSA_P2P", "0")
+    .strip()
+    .lower(),
+    # D27-C (flashinfer#7): Opt-in fast full-CTA LSA P2P copy and collision-free
+    # RDMA-first hybrid EP16/EP24 scheduling in FlashInfer RDMA combine.
+    # Default OFF.
+    "VLLM_D27_RDMA_LSA_FAST_COPY": lambda: (
+        os.environ.get("VLLM_D27_RDMA_LSA_FAST_COPY", "0").strip().lower()
+        in ("true", "1", "yes", "on", "cta", "all")
+    ),
+    # D27-C (flashinfer#7): Symmetric hard cap on per-rank local LSA P2P peers
+    # (0 = mode default, e.g. <=2 for same_switch). Setting 2 prevents the
+    # Turin cross-switch 40x P2P cliff even if NCCL_P2P_LEVEL=SYS. Default 0.
+    "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS": lambda: max(
+        0, int(os.getenv("VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS", "0"))
     ),
     # D24 (#15): SLO-aware adaptive aged-lane escalation for residual_sjf
     # prefill scheduling. Smoothly ramps aged-lane budget share from
