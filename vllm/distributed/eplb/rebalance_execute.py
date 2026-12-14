@@ -304,6 +304,18 @@ def _get_migration_row(
     raise RuntimeError(message)
 
 
+def _as_eplb_transfer_view(tensor: torch.Tensor) -> torch.Tensor:
+    """View 1-byte non-uint8 tensors (e.g. float8_e8m0fnu, float4_e2m1fn_x2)
+    as uint8 without copying.
+
+    EPLB moves raw bytes; NCCL P2P/collectives, CUDA copy_, and Triton row
+    copies do not support dtypes such as float8_e8m0fnu.
+    """
+    if tensor.element_size() == 1 and tensor.dtype != torch.uint8:
+        return tensor.view(torch.uint8)
+    return tensor
+
+
 def move_to_buffer(
     num_local_experts: int,
     old_indices: np.ndarray,
@@ -340,6 +352,10 @@ def move_to_buffer(
 
     """
     assert old_indices.shape == new_indices.shape
+    expert_weights = [_as_eplb_transfer_view(w) for w in expert_weights]
+    expert_weights_buffers = [
+        _as_eplb_transfer_view(b) for b in expert_weights_buffers
+    ]
     recv_primary_mask = np.zeros((num_local_experts,), dtype=np.bool_)
     send_expert_ids = np.full((num_local_experts,), -1, dtype=np.int64)
     send_src_rows = np.full((num_local_experts,), -1, dtype=np.int32)
@@ -591,6 +607,8 @@ def copy_rows(
 ) -> None:
     """`d[i].copy_(s[j])` for every tensor pair `(d, s)` and row pair `(i, j)`,
     in one launch per tensor on CUDA (expert weights are contiguous)."""
+    dst = [_as_eplb_transfer_view(d) for d in dst]
+    src = [_as_eplb_transfer_view(s) for s in src]
     if not dst[0].is_cuda:
         for d, s in zip(dst, src):
             for i, j in zip(dst_rows, src_rows):
@@ -764,11 +782,13 @@ def rearrange_expert_weights_inplace(
             # the pre-allocated expert_buffer to avoid a duplicate full-layer
             # allocation during profiling.
             for weight, buffer in zip(first_layer_weights, expert_buffer):
-                dummy_recv_buffer = [buffer for _ in range(ep_size)]
+                weight_view = _as_eplb_transfer_view(weight)
+                buffer_view = _as_eplb_transfer_view(buffer)
+                dummy_recv_buffer = [buffer_view for _ in range(ep_size)]
                 torch.distributed.barrier(group=ep_group)
                 all_gather(
                     dummy_recv_buffer,
-                    weight,
+                    weight_view,
                     group=ep_group,
                 )
         return

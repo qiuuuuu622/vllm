@@ -1064,3 +1064,161 @@ def test_eplb_communicator_pipeline_parallel(world_size, backend):
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     distributed_run(_test_eplb_communicator_pipeline_parallel, world_size, backend)
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e8m0fnu, torch.float4_e2m1fn_x2])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_eplb_transfer_view_aliases_storage_for_byte_dtypes(dtype, transposed):
+    """_as_eplb_transfer_view exposes E8M0/FP4x2 as zero-copy uint8 views."""
+    raw = torch.arange(24, dtype=torch.uint8).reshape(2, 3, 4)
+    raw[0, 0, 0] = 0xFF
+    tensor = raw.view(dtype)
+    if transposed:
+        tensor = tensor.transpose(-1, -2)
+
+    view = rebalance_exec._as_eplb_transfer_view(tensor)
+    assert view.dtype == torch.uint8
+    assert view.shape == tensor.shape
+    assert view.stride() == tensor.stride()
+    assert view.storage_offset() == tensor.storage_offset()
+    assert view.data_ptr() == tensor.data_ptr()
+    assert torch.equal(view, tensor.view(torch.uint8))
+
+    view.fill_(0x7F)
+    assert torch.all(tensor.view(torch.uint8) == 0x7F)
+
+    # Already-uint8 and multi-byte dtypes pass through unchanged.
+    u8 = torch.zeros(2, 4, dtype=torch.uint8)
+    bf16 = torch.zeros(2, 4, dtype=torch.bfloat16)
+    assert rebalance_exec._as_eplb_transfer_view(u8) is u8
+    assert rebalance_exec._as_eplb_transfer_view(bf16) is bf16
+
+
+@pytest.mark.parametrize("enable_migration_batching", [False, True])
+def test_eplb_rebalance_e8m0_scales_p2p_uses_uint8_views(enable_migration_batching):
+    """Direct EPLB transfers of raw float8_e8m0fnu scales must pass uint8 views
+    to P2P communicators and preserve exact bytes across local/remote moves."""
+    import numpy as np
+
+    # 2 ranks, 2 local physical experts per rank (4 physical slots total).
+    # Initial: rank 0 holds [0, 1], rank 1 holds [2, 3].
+    # Target:  rank 0 holds [2, 2] (remote + duplicate), rank 1 holds [3, 0]
+    #          (local move + remote recv).
+    old_indices = np.array([0, 1, 2, 3], dtype=np.int64)
+    new_indices = np.array([2, 2, 3, 0], dtype=np.int64)
+
+    # Distinct byte patterns per logical expert, including 0xFF (E8M0 NaN).
+    logical_bytes = {
+        eid: torch.tensor(
+            [[(eid * 53 + c * 17) & 0xFF for c in range(8)]], dtype=torch.uint8
+        )
+        for eid in range(4)
+    }
+    logical_bytes[2][0, 0] = 0xFF
+    logical_bytes[0][0, -1] = 0xFF
+
+    weights_by_rank = [
+        [
+            torch.cat([logical_bytes[0], logical_bytes[1]], dim=0)
+            .clone()
+            .view(torch.float8_e8m0fnu)
+        ],
+        [
+            torch.cat([logical_bytes[2], logical_bytes[3]], dim=0)
+            .clone()
+            .view(torch.float8_e8m0fnu)
+        ],
+    ]
+    buffers_by_rank = [
+        [torch.empty_like(w) for w in weights_by_rank[0]],
+        [torch.empty_like(w) for w in weights_by_rank[1]],
+    ]
+
+    # Shared in-memory fabric modeling NCCL's rejection of float8_e8m0fnu.
+    sends: dict[tuple[int, int, int], list[torch.Tensor]] = {}
+    recvs: list[tuple[int, int, int, list[torch.Tensor]]] = []
+
+    class _NcclDtypeCheckingComm(eplb_comm.EplbCommunicator):
+        def __init__(self, rank: int) -> None:
+            self._rank = rank
+
+        def add_send(self, tensors, dst_rank, expert_id):
+            for t in tensors:
+                if t.dtype == torch.float8_e8m0fnu:
+                    raise TypeError("NCCL P2P does not support float8_e8m0fnu")
+                assert t.dtype == torch.uint8
+            sends[(self._rank, dst_rank, expert_id)] = [t.clone() for t in tensors]
+
+        def add_recv(self, tensors, src_rank, expert_id):
+            for t in tensors:
+                if t.dtype == torch.float8_e8m0fnu:
+                    raise TypeError("NCCL P2P does not support float8_e8m0fnu")
+                assert t.dtype == torch.uint8
+            recvs.append((src_rank, self._rank, expert_id, tensors))
+
+        def execute(self):
+            pass
+
+    metas = []
+    for rank in (0, 1):
+        comm = _NcclDtypeCheckingComm(rank)
+        meta = rebalance_exec.move_to_buffer(
+            num_local_experts=2,
+            old_indices=old_indices,
+            new_indices=new_indices,
+            expert_weights=weights_by_rank[rank],
+            expert_weights_buffers=buffers_by_rank[rank],
+            stream=None,
+            ep_rank=rank,
+            communicator=comm,
+            layer_idx=0,
+            enable_migration_batching=enable_migration_batching,
+        )
+        metas.append(meta)
+
+    assert sends and recvs
+    for src_rank, dst_rank, expert_id, recv_tensors in recvs:
+        sent_tensors = sends[(src_rank, dst_rank, expert_id)]
+        for dst_t, src_t in zip(recv_tensors, sent_tensors):
+            dst_t.copy_(src_t)
+
+    for rank in (0, 1):
+        move_from_buffer(
+            expert_weights=weights_by_rank[rank],
+            expert_weights_buffers=buffers_by_rank[rank],
+            transfer_metadata=metas[rank],
+            new_indices=new_indices,
+            ep_rank=rank,
+        )
+
+    assert weights_by_rank[0][0].dtype == torch.float8_e8m0fnu
+    assert weights_by_rank[1][0].dtype == torch.float8_e8m0fnu
+    expected_r0 = torch.cat([logical_bytes[2], logical_bytes[2]], dim=0)
+    expected_r1 = torch.cat([logical_bytes[3], logical_bytes[0]], dim=0)
+    assert torch.equal(weights_by_rank[0][0].view(torch.uint8), expected_r0)
+    assert torch.equal(weights_by_rank[1][0].view(torch.uint8), expected_r1)
+
+
+def test_profile_buffer_reservation_views_e8m0_as_uint8(monkeypatch):
+    """Profile-mode all_gather must pass uint8 views for float8_e8m0fnu scales."""
+    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
+    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    indices = torch.tensor([[0, 1, 2, 3]])
+    scale = torch.zeros(2, 4, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    buf = torch.empty_like(scale)
+
+    seen_dtypes: list[tuple[torch.dtype, list[torch.dtype]]] = []
+
+    def fake_all_gather(tensor_list, tensor, group=None):
+        seen_dtypes.append((tensor.dtype, [t.dtype for t in tensor_list]))
+        assert tensor.data_ptr() == scale.data_ptr()
+        assert all(t.data_ptr() == buf.data_ptr() for t in tensor_list)
+
+    monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **kw: None)
+    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
+
+    nccl = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
+    rearrange_expert_weights_inplace(
+        indices, indices, [[scale]], [buf], fake_group, nccl, is_profile=True
+    )
+    assert seen_dtypes == [(torch.uint8, [torch.uint8, torch.uint8])]
