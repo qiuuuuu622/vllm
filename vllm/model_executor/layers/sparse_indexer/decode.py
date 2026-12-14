@@ -46,11 +46,11 @@ from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_paged_mqa_logits,
+    get_num_sms,
     get_paged_mqa_logits_metadata,
     mqa_logits_mx_inputs,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
 )
@@ -98,7 +98,7 @@ def _decode_topk_tp_split(
     if end > start:
         local_seq_lens = seq_lens[start:end]
         schedule = get_paged_mqa_logits_metadata(
-            local_seq_lens, kv_cache.shape[1], num_compute_units(q_values.device.index)
+            local_seq_lens, kv_cache.shape[1], get_num_sms()
         )
         logits = fp8_fp4_paged_mqa_logits(
             (q_values[start:end], None if q_scale is None else q_scale[start:end]),
