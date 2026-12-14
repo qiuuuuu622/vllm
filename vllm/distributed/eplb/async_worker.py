@@ -127,6 +127,9 @@ def _restart_policy_process(state: "EplbState") -> None:
         state.policy_process = None
 
 
+_MAX_LAYERS_BYPASS_IMBALANCE = 1.5
+
+
 def _select_layers_to_migrate(
     old_physical_to_logical_map: torch.Tensor,
     new_physical_to_logical_map: torch.Tensor,
@@ -137,6 +140,7 @@ def _select_layers_to_migrate(
     max_layers_per_cycle: int,
     model_name: str = "",
     log_rank0: bool = False,
+    max_layers_bypass_imbalance: float = _MAX_LAYERS_BYPASS_IMBALANCE,
 ) -> list[int]:
     """Deterministically select MoE layers to migrate in this async EPLB cycle.
 
@@ -145,6 +149,8 @@ def _select_layers_to_migrate(
     2. Per-layer gain filter (`min_layer_gain`) and unchanged-layer skip.
     3. Optional top-K selection (`max_layers_per_cycle`), sorted descending by
        `old_imb[l] - new_imb[l]` with deterministic layer-index tie-breaking.
+       Bypassed when aggregate imbalance `cur_imb >= max_layers_bypass_imbalance`
+       (cold-start or major regime shift) so all skewed layers heal in one cycle.
     """
     num_layers = old_physical_to_logical_map.shape[0]
     if ep_size <= 1 or not bool((old_physical_to_logical_map >= 0).all()):
@@ -188,7 +194,12 @@ def _select_layers_to_migrate(
             continue
         candidates.append((old_i - new_i, layer_idx))
 
-    if max_layers_per_cycle > 0:
+    cap_bypassed = (
+        max_layers_per_cycle > 0
+        and max_layers_bypass_imbalance > 0
+        and cur_imb >= max_layers_bypass_imbalance
+    )
+    if max_layers_per_cycle > 0 and not cap_bypassed:
         candidates.sort(key=lambda item: (-item[0], item[1]))
         selected = [layer_idx for _, layer_idx in candidates[:max_layers_per_cycle]]
     else:
@@ -204,6 +215,20 @@ def _select_layers_to_migrate(
                 cur_imb,
                 prop_imb,
                 100 * min_layer_gain,
+            )
+        elif cap_bypassed:
+            logger.info(
+                "[EPLB] Async rearrange %s: migrating %d/%d layers "
+                "(imbalance %.4f -> %.4f, actual gain %.1f%%, "
+                "bypassed max_layers=%d because cur_imb >= %.2f)",
+                model_name,
+                len(selected),
+                num_layers,
+                cur_imb,
+                prop_imb,
+                100 * actual_gain,
+                max_layers_per_cycle,
+                max_layers_bypass_imbalance,
             )
         elif len(selected) < num_layers:
             logger.info(

@@ -338,6 +338,46 @@ def test_select_layers_per_layer_gain_filter_and_top_k_tie_break():
     ) == []
 
 
+def test_select_layers_bypasses_top_k_cap_on_high_imbalance():
+    """Cold-start / major regime shifts (cur_imb >= 1.5) bypass
+    `max_layers_per_cycle` so all skewed layers heal in one cycle, while
+    steady-state drift (cur_imb < 1.5) remains capped."""
+    old_map = torch.tensor([[0, 1, 2, 3]] * 4, dtype=torch.long)
+    new_map = torch.tensor([[0, 2, 1, 3]] * 4, dtype=torch.long)
+
+    # Severe skew on all 4 layers: rank loads [18, 2] -> imb = 1.80 >= 1.5.
+    high_skew = torch.tensor([[9, 9, 1, 1]] * 4, dtype=torch.float32)
+    assert _select_layers_to_migrate(
+        old_map,
+        new_map,
+        high_skew,
+        ep_size=2,
+        min_rearrange_gain=0.05,
+        min_layer_gain=0.08,
+        max_layers_per_cycle=2,
+    ) == [0, 1, 2, 3]
+
+    # Mild steady-state drift: rank loads [13, 7] -> imb = 1.30 < 1.5 -> capped at 2.
+    mild_skew = torch.tensor(
+        [
+            [6, 7, 4, 3],  # imb 1.30 -> 1.00 (diff 0.30)
+            [6, 6, 4, 4],  # imb 1.20 -> 1.00 (diff 0.20)
+            [7, 7, 3, 3],  # imb 1.40 -> 1.00 (diff 0.40)
+            [6, 7, 4, 3],  # imb 1.30 -> 1.00 (diff 0.30)
+        ],
+        dtype=torch.float32,
+    )
+    assert _select_layers_to_migrate(
+        old_map,
+        new_map,
+        mild_skew,
+        ep_size=2,
+        min_rearrange_gain=0.05,
+        min_layer_gain=0.08,
+        max_layers_per_cycle=2,
+    ) == [2, 0]
+
+
 def test_async_cycle_post_policy_abort_skips_transfers_and_resets_step(
     monkeypatch: pytest.MonkeyPatch,
 ):
