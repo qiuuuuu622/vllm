@@ -564,7 +564,17 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             else None
         )
 
-        if num_groups % num_nodes == 0:
+        if (
+            envs.VLLM_D27_EPLB_NODE_LOCALITY
+            and num_nodes > 1
+            and num_ranks % num_nodes == 0
+        ):
+            from ..node_locality import rebalance_experts_node_locality
+
+            phy2log_np = rebalance_experts_node_locality(
+                weight_np, num_replicas, num_nodes, num_ranks
+            )
+        elif num_groups % num_nodes == 0:
             # use hierarchical load-balance policy
             phy2log_np = self.rebalance_experts_hierarchical(
                 weight_np,

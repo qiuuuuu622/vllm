@@ -375,6 +375,60 @@ class EplbModelState:
             pin,
         )
 
+    local_logical_to_physical_map: torch.Tensor | None = None
+    """
+    D27-A static per-node local replica lookup table, updated in-place on
+    EPLB commits for CUDA-graph safety. None when node locality is disabled.
+    """
+    local_replica_count: torch.Tensor | None = None
+    """D27-A per-node local replica count per logical expert."""
+    locality_ep_rank: int = -1
+    locality_ep_size: int = 1
+    locality_num_nodes: int = 1
+    locality_same_node_ep_ranks: tuple[int, ...] | None = None
+
+    def _commit_local_eplb_maps(
+        self,
+        new_physical_to_logical_map: torch.Tensor,
+        layer: int | None = None,
+    ) -> None:
+        """In-place refresh of static node-local routing tables (CG-safe)."""
+        if (
+            self.local_logical_to_physical_map is None
+            or self.local_replica_count is None
+        ):
+            return
+        from .node_locality import compute_local_logical_maps
+
+        src_cpu = (
+            new_physical_to_logical_map
+            if new_physical_to_logical_map.is_cpu
+            else new_physical_to_logical_map.cpu()
+        )
+        num_logical_experts = self.logical_to_physical_map.shape[1]
+        new_local_l2p, new_local_rc = compute_local_logical_maps(
+            src_cpu,
+            num_logical_experts,
+            ep_rank=self.locality_ep_rank,
+            ep_size=self.locality_ep_size,
+            num_nodes=self.locality_num_nodes,
+            same_node_ep_ranks=self.locality_same_node_ep_ranks,
+        )
+        dst_l2p = (
+            self.local_logical_to_physical_map[layer]
+            if layer is not None
+            else self.local_logical_to_physical_map
+        )
+        dst_rc = (
+            self.local_replica_count[layer]
+            if layer is not None
+            else self.local_replica_count
+        )
+        _pad_out_tensor(src=new_local_l2p, dst=dst_l2p)
+        if PIN_MEMORY:
+            new_local_rc = new_local_rc.pin_memory()
+        dst_rc.copy_(new_local_rc, non_blocking=True)
+
     def _commit_eplb_maps_for_layer(
         self,
         new_physical_to_logical_map: torch.Tensor,
@@ -452,6 +506,7 @@ class EplbModelState:
             dst_cnt.copy_(cnt_buf, non_blocking=True)
         else:
             dst_cnt.copy_(new_logical_replica_count, non_blocking=True)
+        self._commit_local_eplb_maps(src_phy, layer=layer)
 
     def _commit_eplb_maps(
         self,
@@ -489,6 +544,7 @@ class EplbModelState:
         if PIN_MEMORY:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
+        self._commit_local_eplb_maps(new_physical_to_logical_map)
 
     def _move_to_workspace(
         self,
@@ -881,6 +937,58 @@ class EplbState:
             logical_replica_count,
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+
+        local_logical_to_physical_map: torch.Tensor | None = None
+        local_replica_count: torch.Tensor | None = None
+        locality_ep_rank = -1
+        locality_ep_size = 1
+        locality_num_nodes = 1
+        locality_same_node_ep_ranks: tuple[int, ...] | None = None
+        if envs.VLLM_D27_EPLB_NODE_LOCALITY:
+            from .node_locality import (
+                compute_local_logical_maps,
+                propagate_locality_layer_state,
+                resolve_ep_node_topology,
+            )
+
+            topo = resolve_ep_node_topology()
+            if topo is not None:
+                init_p2l_cpu = (
+                    initial_map
+                    if initial_map is not None
+                    else torch.tensor(
+                        physical_to_logical_map_list, dtype=torch.long
+                    )
+                    .unsqueeze(0)
+                    .expand(model.num_moe_layers, -1)
+                )
+                local_l2p_cpu, local_rc_cpu = compute_local_logical_maps(
+                    init_p2l_cpu,
+                    model.num_logical_experts,
+                    ep_rank=topo.ep_rank,
+                    ep_size=topo.ep_size,
+                    num_nodes=topo.num_nodes,
+                    same_node_ep_ranks=topo.same_node_ep_ranks,
+                )
+                local_logical_to_physical_map = torch.nn.functional.pad(
+                    local_l2p_cpu,
+                    (0, max_slots_per_logical_expert - local_l2p_cpu.shape[-1]),
+                    value=-1,
+                ).to(device=self.device, dtype=logical_to_physical_map.dtype)
+                local_replica_count = local_rc_cpu.to(
+                    device=self.device, dtype=logical_replica_count.dtype
+                )
+                locality_ep_rank = topo.ep_rank
+                locality_ep_size = topo.ep_size
+                locality_num_nodes = topo.num_nodes
+                locality_same_node_ep_ranks = topo.same_node_ep_ranks
+                propagate_locality_layer_state(
+                    model,
+                    local_logical_to_physical_map,
+                    local_replica_count,
+                    envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT,
+                )
+
         self._update_layer_should_record(log_stats=eplb_config.log_balancedness)
 
         communicator: EplbCommunicator | None = None
@@ -926,6 +1034,12 @@ class EplbState:
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
+            local_logical_to_physical_map=local_logical_to_physical_map,
+            local_replica_count=local_replica_count,
+            locality_ep_rank=locality_ep_rank,
+            locality_ep_size=locality_ep_size,
+            locality_num_nodes=locality_num_nodes,
+            locality_same_node_ep_ranks=locality_same_node_ep_ranks,
         )
         if self.is_async:
             model_state._init_layer_staging_buffers()
@@ -1419,6 +1533,20 @@ class EplbState:
                     ) / current_imbalance
                     min_gain = self.parallel_config.eplb_config.min_rearrange_gain
                     skip_rearrange = relative_improvement < min_gain
+                    if skip_rearrange and envs.VLLM_D27_EPLB_NODE_LOCALITY:
+                        from .node_locality import should_rearrange_for_locality
+
+                        if should_rearrange_for_locality(
+                            old_physical_to_logical_map,
+                            load_window_cpu,
+                            num_nodes,
+                            ep_size,
+                            min_gain,
+                            proposed_physical_to_logical_map=(
+                                new_physical_to_logical_map
+                            ),
+                        ):
+                            skip_rearrange = False
                     if is_main_rank:
                         if skip_rearrange:
                             logger.info(
@@ -1480,7 +1608,10 @@ class EplbState:
                     and rank_mapping is None
                     and not use_last_expert_load
                     and self._async_gain_too_small(
-                        eplb_model_state, global_expert_load_window, ep_group.size()
+                        eplb_model_state,
+                        global_expert_load_window,
+                        ep_group.size(),
+                        num_nodes=num_nodes,
                     )
                 ):
                     continue
@@ -1513,6 +1644,7 @@ class EplbState:
         model_state: EplbModelState,
         global_expert_load_window: torch.Tensor,
         ep_size: int,
+        num_nodes: int = 1,
     ) -> bool:
         """Whether even a perfectly balanced placement misses the minimum gain.
 
@@ -1527,7 +1659,20 @@ class EplbState:
                 mapping, global_expert_load_window, ep_size
             )
         best_gain = (imbalance - 1.0) / imbalance
-        skip = best_gain < self.parallel_config.eplb_config.min_rearrange_gain
+        min_gain = self.parallel_config.eplb_config.min_rearrange_gain
+        skip = best_gain < min_gain
+        if skip and envs.VLLM_D27_EPLB_NODE_LOCALITY and num_nodes > 1:
+            from .node_locality import should_rearrange_for_locality
+
+            with gpu_sync_allowed():
+                if should_rearrange_for_locality(
+                    mapping,
+                    global_expert_load_window,
+                    num_nodes,
+                    ep_size,
+                    min_gain,
+                ):
+                    skip = False
         if get_ep_group().device_group.rank() == 0:
             if skip:
                 logger.info(
@@ -1725,6 +1870,7 @@ class EplbState:
 
         eplb_model_state.logical_to_physical_map.copy_(logical_to_physical_map)
         eplb_model_state.logical_replica_count.copy_(logical_replica_count)
+        eplb_model_state._commit_local_eplb_maps(physical_to_logical_map.cpu())
 
     def reconfigure_physical_expert_slots(
         self,
@@ -1796,6 +1942,12 @@ class EplbLayerState:
     Reference to the parent `EplbModelState`'s tensor list so the
     router can read the correct per-[u]batch unpadded token count.
     """
+    local_logical_to_physical_map: torch.Tensor | None = None
+    """D27-A static view into this layer's per-node local replica map."""
+    local_replica_count: torch.Tensor | None = None
+    """D27-A static view into this layer's per-node local replica counts."""
+    local_spillover_pct: int = 0
+    """D27-A spillover percentage (0..100) to global replicas."""
 
     def set_layer_state(
         self,

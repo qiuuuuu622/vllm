@@ -218,6 +218,9 @@ if dsv4_topk_platform_supported():
         num_logical_experts,
         map_slots,
         num_physical_experts,
+        local_replica_count_ptr,
+        local_logical_to_physical_ptr,
+        local_map_slots,
         # N-wave split pointers (unused when NUM_WAVES < 2)
         g2p_ptr,
         wave_out_ptr,
@@ -230,6 +233,8 @@ if dsv4_topk_platform_supported():
         HAS_VL: tl.constexpr,
         HAS_EPLB: tl.constexpr,
         HAS_NUM_UNPADDED: tl.constexpr,
+        HAS_LOCAL_EPLB: tl.constexpr,
+        LOCAL_SPILLOVER_PCT: tl.constexpr,
         NUM_WAVES: tl.constexpr,
         HAS_G2P: tl.constexpr,
         launch_pdl: tl.constexpr,
@@ -303,6 +308,10 @@ if dsv4_topk_platform_supported():
                 num_physical_experts,
                 record_enabled_ptr,
                 num_unpadded_tokens_ptr if HAS_NUM_UNPADDED else None,
+                local_logical_to_physical_ptr if HAS_LOCAL_EPLB else None,
+                local_replica_count_ptr if HAS_LOCAL_EPLB else None,
+                local_map_slots if HAS_LOCAL_EPLB else 0,
+                LOCAL_SPILLOVER_PCT,
             ).to(tl.int32)
         else:
             phys_ids = selected_ids
@@ -356,6 +365,9 @@ def dsv4_topk_eplb_split(
     image_sentinel_lo: int = 0,
     logical_to_physical_map: torch.Tensor | None = None,
     logical_replica_count: torch.Tensor | None = None,
+    local_logical_to_physical_map: torch.Tensor | None = None,
+    local_replica_count: torch.Tensor | None = None,
+    local_spillover_pct: int = 0,
     expert_load_view: torch.Tensor | None = None,
     record_enabled: torch.Tensor | None = None,
     num_unpadded_tokens: torch.Tensor | None = None,
@@ -368,6 +380,8 @@ def dsv4_topk_eplb_split(
     num_tokens, num_experts = gating_output.shape
     has_vl = bias_vl is not None and image_sentinel_lo > 0
     has_eplb = logical_to_physical_map is not None
+    has_local_eplb = False
+    spill_pct = 0
     if has_eplb:
         assert logical_replica_count is not None
         assert expert_load_view is not None and expert_load_view.is_contiguous()
@@ -377,9 +391,21 @@ def dsv4_topk_eplb_split(
         num_logical = int(lrc.shape[0])
         map_slots = int(l2p.shape[1])
         num_physical = int(expert_load_view.shape[0])
+        if local_logical_to_physical_map is not None:
+            assert local_replica_count is not None
+            local_l2p = local_logical_to_physical_map.contiguous()
+            local_lrc = local_replica_count.contiguous()
+            local_map_slots = int(local_l2p.shape[1])
+            has_local_eplb = True
+            spill_pct = max(0, min(100, int(local_spillover_pct)))
+        else:
+            local_l2p = l2p
+            local_lrc = lrc
+            local_map_slots = 1
     else:
         l2p = lrc = expert_load_view = record_enabled = gating_output
-        num_logical = map_slots = num_physical = 1
+        local_l2p = local_lrc = gating_output
+        num_logical = map_slots = num_physical = local_map_slots = 1
 
     shape = (num_tokens, _TOPK)
     topk_weights = gating_output.new_empty(shape, dtype=torch.float32)
@@ -422,6 +448,9 @@ def dsv4_topk_eplb_split(
             num_logical,
             map_slots,
             num_physical,
+            local_lrc,
+            local_l2p,
+            local_map_slots,
             g2p,
             waves_buf if waves_buf is not None else topk_ids,
             num_tokens * _TOPK,
@@ -433,6 +462,8 @@ def dsv4_topk_eplb_split(
             HAS_VL=has_vl,
             HAS_EPLB=has_eplb,
             HAS_NUM_UNPADDED=has_eplb and (num_unpadded_tokens is not None),
+            HAS_LOCAL_EPLB=has_local_eplb,
+            LOCAL_SPILLOVER_PCT=spill_pct,
             NUM_WAVES=num_waves,
             HAS_G2P=num_waves >= 2 and (global_to_physical is not None),
             num_warps=1,

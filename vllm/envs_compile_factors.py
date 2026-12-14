@@ -178,6 +178,11 @@ COMPILE_FACTORS: dict[str, str] = {
     "and activation fusion (1-launch Q/KV norm+quant, contiguous inv-RoPE "
     "grouped quant, swizzled row quant, L2-striped shared gate_up+SiLU, and "
     "lowered OPT16 M16 zero-pad thresholds).",
+    "VLLM_D27_EPLB_NODE_LOCALITY": "D27-A node-locality-aware multi-node EPLB "
+    "placement and static per-node local replica lookup tables in fused EPLB "
+    "routing kernels.",
+    "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT": "D27-A constexpr spillover percentage "
+    "compiled into node-local EPLB Triton routing kernels.",
     "VLLM_D15_FAST_MASKED_SILU_MXFP8": "Persistent exact-row SM120 CuTe-DSL / "
     "Triton replacement for masked gated activation + MXFP8 quantization.",
     "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE": "Decode C(last) deferral with TMA L2 "
@@ -309,6 +314,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "processed weights.",
     "VLLM_EPLB_MIN_MIGRATION_MATCH": "Lossless Hungarian bin matching during "
     "dynamic EPLB rebalancing; does not alter compiled graphs, kernels, or "
+    "processed weights.",
+    "VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS": "CPU-side EPLB placement quota for "
+    "Top-K hot experts per node; does not alter compiled graphs, kernels, or "
     "processed weights.",
     # Transfers, fabrics and timeouts.
     "VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS": "InfiniBand traffic class of the RDMA "
