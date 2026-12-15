@@ -595,3 +595,74 @@ def test_b12x_warmup_merges_prefill_capture_sizes_and_bounds_d135_sizes(
     assert 320 in seen_counts[0]
     assert 384 not in seen_counts[0]
     assert 128 in seen_counts[0]
+
+
+def test_retain_b12x_programs_and_triton_kernels(monkeypatch) -> None:
+    import contextlib
+
+    import vllm.utils.b12x as b12x_utils
+
+    recorded: list[tuple[str, object]] = []
+    scopes: list[object] = []
+
+    @contextlib.contextmanager
+    def _fake_retain_compiled_programs():
+        scope = SimpleNamespace(owners={})
+        scopes.append(scope)
+        yield scope
+
+    def _fake_program_keys(value):
+        if isinstance(value, SimpleNamespace) and hasattr(value, "program_key"):
+            return (value.program_key,)
+        raise TypeError("unsupported")
+
+    def _fake_record_program(program, owner=None):
+        recorded.append((program, owner))
+
+    fake_compile_plan = SimpleNamespace(
+        retain_compiled_programs=_fake_retain_compiled_programs,
+        program_keys=_fake_program_keys,
+        record_program=_fake_record_program,
+    )
+    saved_scopes: list[object] = []
+    monkeypatch.setattr(b12x_utils, "_CUDAGRAPH_PROGRAMS", saved_scopes)
+    monkeypatch.setattr(
+        b12x_utils,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda family: family == 120,
+        ),
+    )
+    monkeypatch.setattr(
+        b12x_utils,
+        "_get_submodule",
+        lambda name: fake_compile_plan if name == "b12x._lib.compile_plan" else None,
+    )
+
+    with b12x_utils.retain_b12x_programs():
+        pass
+    assert len(saved_scopes) == 1 and saved_scopes[0] is scopes[0]
+
+    # Retain only b12x.* Triton kernels, resolving FutureKernel-like entries.
+    k_compiled = SimpleNamespace(program_key="triton:a")
+    k_resolved = SimpleNamespace(program_key="triton:b")
+    k_future = SimpleNamespace(result=lambda wait=True: k_resolved)
+    k_invalid = object()
+    b12x_fn = SimpleNamespace(
+        fn=SimpleNamespace(__module__="b12x.gemm._shared.wo_mxfp8"),
+        device_caches={
+            0: ({"a": k_compiled, "b": k_future, "c": k_invalid}, {}),
+        },
+    )
+    vllm_fn = SimpleNamespace(
+        fn=SimpleNamespace(__module__="vllm.model_executor.ops"),
+        device_caches={0: ({"x": SimpleNamespace(program_key="triton:x")}, {})},
+    )
+
+    count = b12x_utils.retain_b12x_triton_kernels(
+        [b12x_fn, vllm_fn], torch.device("cuda:0")
+    )
+    assert count == 2
+    assert recorded == [("triton:a", k_compiled), ("triton:b", k_resolved)]
+    assert len(saved_scopes) == 2 and saved_scopes[1] is scopes[1]

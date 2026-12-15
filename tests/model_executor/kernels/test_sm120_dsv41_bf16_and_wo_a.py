@@ -542,8 +542,10 @@ def test_b12x_mxfp8_bmm_warmup_unit_covers_inv_rope_single_and_grouped(
     )
     unit_grouped = kernel.get_b12x_warmup_unit(layer_grouped, (16,), torch.bfloat16)
     unit_grouped.compile()
-    assert len(grouped_mm_calls) == 2
-    assert len(inv_rope_calls) == 1 and inv_rope_calls[0]["shape"] == (16, 8, 64)
+    assert len(grouped_mm_calls) == 3
+    assert len(inv_rope_calls) == 2 and all(
+        c["shape"] == (16, 8, 64) for c in inv_rope_calls
+    )
     assert isinstance(unit_grouped.key, tuple) and unit_grouped.key[-1] == (2, 48, 16)
 
 
@@ -1005,3 +1007,124 @@ def test_try_cublas_grouped_dense_gemm_guards_and_mock_paths(
     assert len(quant_seen) == 1
     for g in range(4):
         assert torch.all(quant_seen[0][:, g * 128 : (g + 1) * 128] == float(g + 1))
+
+
+def test_b12x_mxfp8_bmm_warmup_prepares_fallback_buckets_and_retains_fast_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`compile_grouped` prepares every fallback `DenseGemmQuery(max_rows=bucket_m)`
+    outside retention even when D19/cuBLASLt intercepts `tokens >= 2048`/`4096`,
+    and warms/retains fast paths for both `return_mxfp8_mma=False` and `True`."""
+    import contextlib
+
+    fake_gemm, fake_wo, plan_queries, grouped_mm_calls, _, _ = (
+        _fake_grouped_b12x_modules()
+    )
+    b12x_bmm_mod._GROUPED_PLAN_CACHE.clear()
+
+    retain_active = [False]
+    plan_in_retain: list[tuple[int, bool]] = []
+    orig_plan = fake_gemm.plan
+
+    def _tracking_plan(query):
+        plan_in_retain.append((query.max_rows, retain_active[0]))
+        return orig_plan(query)
+
+    fake_gemm.plan = _tracking_plan
+
+    @contextlib.contextmanager
+    def _fake_retain():
+        retain_active[0] = True
+        try:
+            yield
+        finally:
+            retain_active[0] = False
+
+    d19_calls: list[tuple[int, bool, bool]] = []
+    cublas_calls: list[tuple[int, bool, bool]] = []
+
+    def _fake_d19(
+        x_q, packed, *, tokens, out_dtype, stream=None, return_mxfp8_mma=False
+    ):
+        del x_q, stream
+        if not b12x_bmm_mod._d19_prefill_woa_opt_enabled() or tokens < 2048:
+            return None
+        d19_calls.append((tokens, return_mxfp8_mma, retain_active[0]))
+        return torch.zeros(
+            (tokens, packed.num_groups, packed.out_features), dtype=out_dtype
+        )
+
+    def _fake_cublas(
+        x_q, packed, *, tokens, out_dtype, stream=None, return_mxfp8_mma=False
+    ):
+        del x_q, stream
+        if tokens < 4096:
+            return None
+        cublas_calls.append((tokens, return_mxfp8_mma, retain_active[0]))
+        return torch.zeros(
+            (tokens, packed.num_groups, packed.out_features), dtype=out_dtype
+        )
+
+    monkeypatch.setattr(b12x_bmm_mod, "get_b12x_gemm", lambda: fake_gemm)
+    monkeypatch.setattr(b12x_bmm_mod, "get_b12x_wo_mxfp8", lambda: fake_wo)
+    monkeypatch.setattr(b12x_bmm_mod, "retain_b12x_programs", _fake_retain)
+    monkeypatch.setattr(b12x_bmm_mod, "_try_b12x_prefill_wo_a_opt", _fake_d19)
+    monkeypatch.setattr(b12x_bmm_mod, "_try_cublas_grouped_dense_gemm", _fake_cublas)
+    monkeypatch.setattr(
+        b12x_bmm_mod, "current_stream", lambda: SimpleNamespace(cuda_stream=object())
+    )
+
+    packed = b12x_bmm_mod.PackedGroupedMxfp8Weight(
+        values=torch.zeros((128, 128, 4), dtype=torch.float8_e4m3fn),
+        scale_mma=torch.zeros((32, 4, 1, 4, 1, 4), dtype=torch.uint8),
+        num_groups=4,
+        out_features=128,
+        in_features=128,
+    )
+    layer = SimpleNamespace(
+        b12x_mxfp8_packed_weight=packed,
+        wo_a_inv_rope_spec=(2, 48, 16),
+    )
+    kernel = object.__new__(B12xMxfp8BmmLinearKernel)
+
+    # 1. D19 enabled: fallback buckets 16/2048/4096 all prepared outside retention,
+    #    while D19 (both mma=False and mma=True) is warmed inside retention.
+    monkeypatch.setenv("VLLM_D19_PREFILL_WOA_OPT", "1")
+    unit = kernel.get_b12x_warmup_unit(layer, (16, 2048, 3000, 4096), torch.bfloat16)
+    unit.compile()
+
+    assert [p.query.max_rows for p in plan_queries] == [16, 2048, 4096]
+    assert plan_in_retain == [(16, False), (2048, False), (4096, False)]
+    assert d19_calls == [
+        (2048, False, True),
+        (3000, False, True),
+        (2048, False, True),
+        (2048, True, True),
+        (3000, False, True),
+        (3000, True, True),
+        (4096, False, True),
+    ]
+    assert cublas_calls == []
+    # Fallback gemm.mm runs once per unique bucket (3) + inv-rope t=16 (mma=False/True).
+    assert len(grouped_mm_calls) == 5
+
+    # 2. D19 disabled: cuBLASLt intercepts >= 4096, yet bucket 4096 is still prepared
+    #    outside retention and cuBLASLt (mma=False & True) is warmed inside retention.
+    b12x_bmm_mod._GROUPED_PLAN_CACHE.clear()
+    plan_queries.clear()
+    plan_in_retain.clear()
+    grouped_mm_calls.clear()
+    d19_calls.clear()
+    cublas_calls.clear()
+    monkeypatch.setenv("VLLM_D19_PREFILL_WOA_OPT", "0")
+    unit_cublas = kernel.get_b12x_warmup_unit(layer, (16, 2048, 4096), torch.bfloat16)
+    unit_cublas.compile()
+
+    assert [p.query.max_rows for p in plan_queries] == [16, 2048, 4096]
+    assert plan_in_retain == [(16, False), (2048, False), (4096, False)]
+    assert d19_calls == []
+    assert cublas_calls == [
+        (4096, False, True),
+        (4096, False, True),
+        (4096, True, True),
+    ]

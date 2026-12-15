@@ -33,6 +33,7 @@ from vllm.utils.b12x import (
     get_b12x_gemm,
     get_b12x_mxfp8_linear,
     get_b12x_wo_mxfp8,
+    retain_b12x_programs,
     reuse_packed_weight_storage,
 )
 from vllm.utils.math_utils import cdiv
@@ -58,6 +59,7 @@ from .b12x import (
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _GROUPED_DENSE_ALIGN = 128
+_D19_PREFILL_WOA_MIN_M = 2048
 _CUBLAS_BMM_MIN_M = 4096
 _CUBLAS_BMM_AUX_STREAMS: dict[int, torch.cuda.Stream] = {}
 _GROUPED_PLAN_CACHE: dict[tuple[object, ...], Any] = {}
@@ -415,7 +417,7 @@ def _try_b12x_prefill_wo_a_opt(
     """
     if not _d19_prefill_woa_opt_enabled():
         return None
-    if tokens < 2048:
+    if tokens < _D19_PREFILL_WOA_MIN_M:
         return None
     g_count = packed.num_groups
     k_dim = packed.in_features
@@ -1161,6 +1163,41 @@ def _run_grouped_dense_gemm(
 ) -> torch.Tensor | QuantizedActivation: ...
 
 
+def _run_grouped_dense_gemm_b12x(
+    x_q: Any,
+    packed: PackedGroupedMxfp8Weight,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    return_mxfp8_mma: bool = False,
+) -> torch.Tensor | QuantizedActivation:
+    gemm = get_b12x_gemm()
+    assert gemm is not None
+    m_in = int(x_q.values.shape[0])
+    plan = _get_grouped_dense_plan(
+        x_q.values.device,
+        tokens=m_in,
+        out_features=packed.out_features,
+        in_features=packed.in_features,
+        num_groups=packed.num_groups,
+        output_dtype=out_dtype,
+    )
+    out_mng = gemm.mm(
+        (x_q.values, x_q.scale_mma),
+        (packed.values, packed.scale_mma),
+        plan=plan,
+        out_dtype=out_dtype,
+        stream=stream,
+    )
+    if m_in != tokens:
+        out_mng = out_mng[:tokens]
+    if return_mxfp8_mma and out_mng.stride(1) == 1:
+        return quantize_grouped_mxfp8_to_mma(out_mng)
+    # `[T, N_group, G]` -> `[T, G, N_group]`.
+    return out_mng.transpose(1, 2).contiguous()
+
+
 def _run_grouped_dense_gemm(
     x_q: Any,
     packed: PackedGroupedMxfp8Weight,
@@ -1190,30 +1227,14 @@ def _run_grouped_dense_gemm(
     )
     if cublas_out is not None:
         return cublas_out
-    gemm = get_b12x_gemm()
-    assert gemm is not None
-    m_in = int(x_q.values.shape[0])
-    plan = _get_grouped_dense_plan(
-        x_q.values.device,
-        tokens=m_in,
-        out_features=packed.out_features,
-        in_features=packed.in_features,
-        num_groups=packed.num_groups,
-        output_dtype=out_dtype,
-    )
-    out_mng = gemm.mm(
-        (x_q.values, x_q.scale_mma),
-        (packed.values, packed.scale_mma),
-        plan=plan,
+    return _run_grouped_dense_gemm_b12x(
+        x_q,
+        packed,
+        tokens=tokens,
         out_dtype=out_dtype,
         stream=stream,
+        return_mxfp8_mma=return_mxfp8_mma,
     )
-    if m_in != tokens:
-        out_mng = out_mng[:tokens]
-    if return_mxfp8_mma and out_mng.stride(1) == 1:
-        return quantize_grouped_mxfp8_to_mma(out_mng)
-    # `[T, N_group, G]` -> `[T, G, N_group]`.
-    return out_mng.transpose(1, 2).contiguous()
 
 
 def apply_grouped_mxfp8_bmm(
@@ -1411,7 +1432,8 @@ def _quantize_inv_rope_mxfp8_padded(
         "o_stride_t",
         "o_stride_h",
         "cs_stride",
-    ]
+    ],
+    do_not_specialize_on_alignment=["pos_ptr"],
 )
 def _d26_inv_rope_quantize_grouped_contig_kernel(
     o_ptr,
@@ -1914,6 +1936,73 @@ def apply_b12x_mxfp8_inv_rope(
     )
 
 
+def _warm_grouped_quantizer_classes(
+    wo: Any,
+    packed: PackedGroupedMxfp8Weight,
+    *,
+    max_tokens: int,
+    output_dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Warm and retain `tokens` classes of `b12x` grouped WO-A quantization."""
+    if device.type != "cuda" or max_tokens <= 0:
+        return
+    rep_tokens = tuple(t for t in (1, 2, 16) if t <= max_tokens) or (1,)
+    src_buf = torch.zeros(
+        (max(rep_tokens), packed.num_groups, packed.in_features),
+        dtype=output_dtype,
+        device=device,
+    )
+    for tokens in rep_tokens:
+        wo.quantize_wo_a_input_mxfp8(src_buf[:tokens])
+
+
+def _warm_inv_rope_quantizer_classes(
+    *,
+    groups: int,
+    inv_rope_spec: tuple[int, int, int],
+    max_tokens: int,
+    output_dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Warm and retain `tokens` and `positions`-alignment classes of `b12x`
+    inverse-RoPE quantization (`1`, `other`, `16` [`num_warps=2`], `32`)."""
+    if device.type != "cuda" or max_tokens <= 0:
+        return
+    wo = get_b12x_wo_mxfp8()
+    quant_fn = (
+        getattr(wo, "quantize_wo_a_input_inv_rope_mxfp8", None)
+        if wo is not None
+        else None
+    )
+    if quant_fn is None:
+        return
+    heads_per_group, nope_dim, rope_dim = inv_rope_spec
+    head_dim = nope_dim + rope_dim
+    rep_tokens = tuple(t for t in (1, 2, 16, 32) if t <= max_tokens) or (1,)
+    max_rep = max(rep_tokens)
+    o_buf = torch.zeros(
+        (max_rep, groups * heads_per_group, head_dim),
+        dtype=output_dtype,
+        device=device,
+    )
+    pos_buf = torch.zeros((max_rep + 1,), dtype=torch.int64, device=device)
+    cos_sin_cache = torch.zeros((1, rope_dim), dtype=torch.float32, device=device)
+    for tokens in rep_tokens:
+        o = o_buf[:tokens]
+        for offset in (0, 1):
+            _quantize_inv_rope_mxfp8(
+                quant_fn,
+                o,
+                pos_buf[offset : offset + tokens],
+                cos_sin_cache,
+                groups=groups,
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+            )
+
+
 def _warm_inv_rope_mxfp8(
     packed: Any,
     *,
@@ -1927,7 +2016,15 @@ def _warm_inv_rope_mxfp8(
     heads_per_group, nope_dim, rope_dim = inv_rope_spec
     head_dim = nope_dim + rope_dim
     cos_sin_cache = torch.zeros((1, rope_dim), dtype=torch.float32, device=device)
-    warmed_mma_quant = False
+    d19_enabled = _d19_prefill_woa_opt_enabled()
+    can_mma_quant = (
+        isinstance(packed, PackedGroupedMxfp8Weight)
+        and groups > 1
+        and packed.out_features % _GROUPED_DENSE_ALIGN == 0
+    )
+    warmed_fallback_mma = False
+    warmed_cublas_mma = False
+    warmed_d19_mma_buckets: set[int] = set()
     for tokens in token_counts:
         o = torch.zeros(
             (tokens, groups * heads_per_group, head_dim),
@@ -1945,13 +2042,22 @@ def _warm_inv_rope_mxfp8(
             rope_dim=rope_dim,
             stream=stream,
         )
-        if (
-            not warmed_mma_quant
-            and isinstance(packed, PackedGroupedMxfp8Weight)
-            and groups > 1
-            and tokens > 0
-            and packed.out_features % _GROUPED_DENSE_ALIGN == 0
-        ):
+        if not can_mma_quant or tokens <= 0:
+            continue
+        warm_mma = False
+        if d19_enabled and tokens >= _D19_PREFILL_WOA_MIN_M:
+            bucket_m = _next_power_of_two(tokens)
+            if bucket_m not in warmed_d19_mma_buckets:
+                warmed_d19_mma_buckets.add(bucket_m)
+                warm_mma = True
+        elif not d19_enabled and tokens >= _CUBLAS_BMM_MIN_M:
+            if not warmed_cublas_mma:
+                warmed_cublas_mma = True
+                warm_mma = True
+        elif not warmed_fallback_mma:
+            warmed_fallback_mma = True
+            warm_mma = True
+        if warm_mma:
             apply_b12x_mxfp8_inv_rope(
                 packed,
                 o,
@@ -1963,7 +2069,6 @@ def _warm_inv_rope_mxfp8(
                 stream=stream,
                 return_mxfp8_mma=True,
             )
-            warmed_mma_quant = True
 
 
 class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
@@ -2082,6 +2187,14 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
                     device=device,
                     stream=current_stream().cuda_stream,
                 )
+                with retain_b12x_programs():
+                    _warm_inv_rope_quantizer_classes(
+                        groups=1,
+                        inv_rope_spec=inv_rope_spec,
+                        max_tokens=max(token_counts, default=0),
+                        output_dtype=output_dtype,
+                        device=device,
+                    )
 
             return B12xWarmupUnit(
                 name=base_unit.name,
@@ -2093,23 +2206,89 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
 
         def compile_grouped() -> None:
             stream = current_stream().cuda_stream
+            wo = get_b12x_wo_mxfp8()
+            assert wo is not None
+            # Phase 1: prepare every `DenseGemmQuery(max_rows=bucket_m)` outside
+            # `retain_b12x_programs()` so fast paths (D19 / cuBLASLt) cannot skip
+            # fallback buckets such as `1025..2047 -> max_rows=2048` and losing
+            # autotune candidates are still evicted cleanly.
+            prepared_buckets: set[int] = set()
             for tokens in token_counts:
+                if tokens <= 0:
+                    continue
+                bucket_m = _next_power_of_two(tokens)
+                if bucket_m in prepared_buckets:
+                    continue
+                prepared_buckets.add(bucket_m)
                 source = torch.zeros(
                     (tokens, packed.num_groups, packed.in_features),
                     dtype=output_dtype,
                     device=device,
                 )
-                apply_grouped_mxfp8_bmm(packed, source, stream=stream)
-            if inv_rope_spec is not None:
-                _warm_inv_rope_mxfp8(
+                x_q = wo.quantize_wo_a_input_mxfp8(source)
+                _run_grouped_dense_gemm_b12x(
+                    x_q,
                     packed,
-                    groups=packed.num_groups,
-                    inv_rope_spec=inv_rope_spec,
-                    token_counts=token_counts,
-                    output_dtype=output_dtype,
-                    device=device,
+                    tokens=tokens,
+                    out_dtype=output_dtype,
                     stream=stream,
                 )
+
+            # Phase 2: warm and retain non-prepared `b12x` kernels (quantizers
+            # and D19 raw `dense_gemm`) so later `b12x.preparation` units cannot
+            # evict them via `evict_unretained`.
+            max_tokens = max(token_counts, default=0)
+            d19_enabled = _d19_prefill_woa_opt_enabled()
+            with retain_b12x_programs():
+                _warm_grouped_quantizer_classes(
+                    wo,
+                    packed,
+                    max_tokens=max_tokens,
+                    output_dtype=output_dtype,
+                    device=device,
+                )
+                warmed_fast_buckets: set[int] = set()
+                warmed_cublas = False
+                for tokens in token_counts:
+                    if tokens <= 0:
+                        continue
+                    run_fast = False
+                    if d19_enabled and tokens >= _D19_PREFILL_WOA_MIN_M:
+                        bucket_m = _next_power_of_two(tokens)
+                        if bucket_m not in warmed_fast_buckets:
+                            warmed_fast_buckets.add(bucket_m)
+                            run_fast = True
+                    elif (
+                        not d19_enabled
+                        and not warmed_cublas
+                        and tokens >= _CUBLAS_BMM_MIN_M
+                    ):
+                        warmed_cublas = True
+                        run_fast = True
+                    if run_fast:
+                        source = torch.zeros(
+                            (tokens, packed.num_groups, packed.in_features),
+                            dtype=output_dtype,
+                            device=device,
+                        )
+                        apply_grouped_mxfp8_bmm(packed, source, stream=stream)
+                if inv_rope_spec is not None:
+                    _warm_inv_rope_mxfp8(
+                        packed,
+                        groups=packed.num_groups,
+                        inv_rope_spec=inv_rope_spec,
+                        token_counts=token_counts,
+                        output_dtype=output_dtype,
+                        device=device,
+                        stream=stream,
+                    )
+                    _warm_inv_rope_quantizer_classes(
+                        groups=packed.num_groups,
+                        inv_rope_spec=inv_rope_spec,
+                        max_tokens=max_tokens,
+                        output_dtype=output_dtype,
+                        device=device,
+                    )
 
         return B12xWarmupUnit(
             name="MXFP8-BMM",
