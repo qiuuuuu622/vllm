@@ -401,6 +401,7 @@ if TYPE_CHECKING:
     VLLM_EPLB_NODE_LOCALITY: bool = False
     VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS: int = 0
     VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT: int = 0
+    VLLM_EPLB_REPLICA_ROUTING: str = "legacy"
     VLLM_DSPARK_VOCAB_SHARDED_VERIFY: bool = False
     VLLM_BF16_SAMPLER: bool = False
     VLLM_FAST_DP_SYNC_IFNAME: str = ""
@@ -3096,6 +3097,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over to global replica selection to guard against single-node overload.
     "VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT": lambda: max(
         0, min(100, int(os.environ.get("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "0")))
+    ),
+    # EPLB replica routing strategy across redundant physical experts:
+    # - "legacy": original token_idx * Knuth % replicas mapping (default).
+    # - "rank_hash": mixes token_idx, ep_rank, and logical_id with Lemire
+    #   fast-range ((h * replicas) >> 32); zero extra state, CUDA Graph safe.
+    # - "atomic_rr": persistent per-layer [num_logical] int32 rolling cursor
+    #   with rank-staggered init and atomic_add only where valid & replicas > 1.
+    "VLLM_EPLB_REPLICA_ROUTING": env_with_choices(
+        "VLLM_EPLB_REPLICA_ROUTING",
+        "legacy",
+        ["legacy", "rank_hash", "atomic_rr"],
+        case_sensitive=False,
     ),
     # D27: Pure-TP8 DSpark vocab-sharded verification + 2-launch split-row
     # top-p and vocab-sharded DraftLogitsCache / Markov drafting. Eliminates

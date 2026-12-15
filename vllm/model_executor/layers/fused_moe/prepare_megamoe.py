@@ -11,7 +11,12 @@ EPLB layer state, routing ids are mapped to physical replicas on the way.
 import torch
 
 from vllm.distributed.eplb.eplb_state import EplbLayerState
-from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fused_moe.eplb_triton import (
+    REPLICA_ROUTING_ATOMIC_RR,
+    REPLICA_ROUTING_LEGACY,
+    eplb_map_and_record,
+    parse_replica_routing_mode,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP8_DTYPE,
     QuantKey,
@@ -97,6 +102,8 @@ def _store_topk(
     local_logical_to_physical,
     local_replica_count,
     local_map_stride,
+    ep_rank,
+    rr_cursor,
     topk_ids_stride_m: tl.constexpr,
     topk_ids_stride_k: tl.constexpr,
     topk_weights_stride_m: tl.constexpr,
@@ -110,6 +117,7 @@ def _store_topk(
     BLOCK_M: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     LOCAL_SPILLOVER_PCT: tl.constexpr,
+    REPLICA_ROUTING_MODE: tl.constexpr = 0,
 ) -> None:
     """Repack top-k routing as int64 ids and fp32 weights; padding is unrouted."""
     topk_offsets = tl.arange(0, BLOCK_TOPK)
@@ -147,6 +155,9 @@ def _store_topk(
             local_replica_count,
             local_map_stride,
             LOCAL_SPILLOVER_PCT,
+            ep_rank,
+            rr_cursor,
+            REPLICA_ROUTING_MODE,
         )
     tl.store(
         topk_idx_out
@@ -173,7 +184,7 @@ def _store_topk(
     )
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit(do_not_specialize=["num_tokens", "ep_rank"])
 def _prepare_megamoe_inputs_kernel(
     hidden_states,
     x_out,
@@ -195,6 +206,8 @@ def _prepare_megamoe_inputs_kernel(
     local_logical_to_physical,
     local_replica_count,
     local_map_stride,
+    ep_rank,
+    rr_cursor,
     hidden_stride_m: tl.constexpr,
     hidden_stride_k: tl.constexpr,
     x_stride_m: tl.constexpr,
@@ -223,6 +236,7 @@ def _prepare_megamoe_inputs_kernel(
     QUANTIZE: tl.constexpr,
     USE_UE8M0: tl.constexpr,
     LOCAL_SPILLOVER_PCT: tl.constexpr,
+    REPLICA_ROUTING_MODE: tl.constexpr = 0,
 ) -> None:
     token_id = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     token_mask = token_id < num_tokens
@@ -312,6 +326,8 @@ def _prepare_megamoe_inputs_kernel(
             local_logical_to_physical,
             local_replica_count,
             local_map_stride,
+            ep_rank,
+            rr_cursor,
             topk_ids_stride_m,
             topk_ids_stride_k,
             topk_weights_stride_m,
@@ -325,10 +341,11 @@ def _prepare_megamoe_inputs_kernel(
             BLOCK_M,
             BLOCK_TOPK,
             LOCAL_SPILLOVER_PCT,
+            REPLICA_ROUTING_MODE,
         )
 
 
-@triton.jit(do_not_specialize=["num_tokens", "l2_activation_scale"])
+@triton.jit(do_not_specialize=["num_tokens", "l2_activation_scale", "ep_rank"])
 def _prepare_megamoe_nvfp4_inputs_kernel(
     hidden_states,
     x_out,
@@ -352,6 +369,8 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
     local_logical_to_physical,
     local_replica_count,
     local_map_stride,
+    ep_rank,
+    rr_cursor,
     w2_global_scale,
     l2_alpha,
     hidden_stride_m: tl.constexpr,
@@ -383,6 +402,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
     SHARED_BLOCK_M: tl.constexpr,
     SHARED_MXFP8: tl.constexpr,
     LOCAL_SPILLOVER_PCT: tl.constexpr,
+    REPLICA_ROUTING_MODE: tl.constexpr = 0,
 ) -> None:
     # Grid (token, split): each program quantizes the BLOCK_K chunks split,
     # split + NUM_SPLITS, ... of one token's row.
@@ -417,6 +437,8 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             local_logical_to_physical,
             local_replica_count,
             local_map_stride,
+            ep_rank,
+            rr_cursor,
             topk_ids_stride_m,
             topk_ids_stride_k,
             topk_weights_stride_m,
@@ -430,6 +452,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             1,
             BLOCK_TOPK,
             LOCAL_SPILLOVER_PCT,
+            REPLICA_ROUTING_MODE,
         )
 
     # Every program reads the whole row for the token scale.
@@ -534,7 +557,7 @@ def _resolve_hidden_quant(hidden_quant: QuantKey, block_k: int) -> tuple[int, bo
 def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
     """Replica-map and load-recording kernel args; inert without EPLB."""
     if eplb_state is None or eplb_state.logical_to_physical_map is None:
-        return (None,) * 5 + (0,) * 3 + (None, None, 0)
+        return (None,) * 5 + (0,) * 3 + (None, None, 0, 0, None)
     mapping = eplb_state.logical_to_physical_map
     replicas = eplb_state.logical_replica_count
     load = eplb_state.expert_load_view
@@ -547,6 +570,16 @@ def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
         eplb_state.local_replica_count if local_mapping is not None else None
     )
     local_map_stride = local_mapping.stride(0) if local_mapping is not None else 0
+    routing_mode = parse_replica_routing_mode(eplb_state.replica_routing_mode)
+    rr_cursor = (
+        eplb_state.replica_rr_cursor
+        if routing_mode == REPLICA_ROUTING_ATOMIC_RR
+        else None
+    )
+    if rr_cursor is not None:
+        assert rr_cursor.ndim == 1 and rr_cursor.is_contiguous()
+        assert rr_cursor.dtype == torch.int32
+        assert rr_cursor.shape[0] == mapping.shape[0]
     return (
         mapping,
         replicas,
@@ -559,7 +592,15 @@ def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
         local_mapping,
         local_replicas,
         local_map_stride,
+        int(eplb_state.ep_rank),
+        rr_cursor,
     )
+
+
+def _eplb_replica_routing_mode(eplb_state: EplbLayerState | None) -> int:
+    if eplb_state is None or eplb_state.logical_to_physical_map is None:
+        return REPLICA_ROUTING_LEGACY
+    return parse_replica_routing_mode(eplb_state.replica_routing_mode)
 
 
 def _eplb_local_spillover_pct(eplb_state: EplbLayerState | None) -> int:
@@ -701,6 +742,7 @@ def prepare_megamoe_inputs(
         QUANTIZE=quantize,
         USE_UE8M0=use_ue8m0,
         LOCAL_SPILLOVER_PCT=_eplb_local_spillover_pct(eplb_state),
+        REPLICA_ROUTING_MODE=_eplb_replica_routing_mode(eplb_state),
         num_warps=4,
     )
 
@@ -832,5 +874,6 @@ def prepare_megamoe_nvfp4_inputs(
         SHARED_BLOCK_M=shared_block_m or 1,
         SHARED_MXFP8=shared_mxfp8,
         LOCAL_SPILLOVER_PCT=_eplb_local_spillover_pct(eplb_state),
+        REPLICA_ROUTING_MODE=_eplb_replica_routing_mode(eplb_state),
         num_warps=4,
     )

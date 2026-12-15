@@ -8,7 +8,12 @@ import torch
 import vllm.envs as envs
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fused_moe.eplb_triton import (
+    REPLICA_ROUTING_ATOMIC_RR,
+    REPLICA_ROUTING_LEGACY,
+    eplb_map_and_record,
+    parse_replica_routing_mode,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
@@ -18,13 +23,14 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if current_platform.is_cuda_alike() or current_platform.is_xpu():
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["ep_rank"])
     def _eplb_map_and_record_i32_kernel(
         topk_ids_ptr,
         logical_replica_count_ptr,
         logical_to_physical_ptr,
         local_replica_count_ptr,
         local_logical_to_physical_ptr,
+        rr_cursor_ptr,
         out_ids_ptr,
         out_ptr,
         record_enabled_ptr,
@@ -32,10 +38,12 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         num_logical_experts,
         map_slots,
         local_map_slots,
+        ep_rank,
         out_size,
         numel,
         num_active_experts,
         LOCAL_SPILLOVER_PCT: tl.constexpr,
+        REPLICA_ROUTING_MODE: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         pid = tl.program_id(0)
@@ -71,6 +79,9 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
             local_replica_count_ptr,
             local_map_slots,
             LOCAL_SPILLOVER_PCT,
+            ep_rank,
+            rr_cursor_ptr,
+            REPLICA_ROUTING_MODE,
         )
         tl.store(out_ids_ptr + offs, physical_id, mask=mask)
 
@@ -84,6 +95,9 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         local_logical_to_physical_map: torch.Tensor | None = None,
         local_replica_count: torch.Tensor | None = None,
         local_spillover_pct: int = 0,
+        ep_rank: int = 0,
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
+        replica_rr_cursor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         topk_ids_in = topk_ids.contiguous().to(dtype=torch.int32)
         numel = topk_ids_in.numel()
@@ -107,12 +121,24 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         spill_pct = (
             max(0, min(100, int(local_spillover_pct))) if local_l2p is not None else 0
         )
+        routing_mode = parse_replica_routing_mode(replica_routing_mode)
+        rr_cursor = (
+            replica_rr_cursor
+            if routing_mode == REPLICA_ROUTING_ATOMIC_RR
+            and replica_rr_cursor is not None
+            else None
+        )
+        if rr_cursor is not None:
+            assert rr_cursor.ndim == 1 and rr_cursor.is_contiguous()
+            assert rr_cursor.dtype == torch.int32
+            assert rr_cursor.shape[0] == logical_replica_count.shape[0]
         _eplb_map_and_record_i32_kernel[grid](
             topk_ids_in,
             logical_replica_count.contiguous(),
             logical_to_physical_map.contiguous(),
             local_lrc,
             local_l2p,
+            rr_cursor,
             out_flat,
             expert_load_view,
             record_enabled,
@@ -120,10 +146,12 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
             logical_replica_count.shape[0],
             logical_to_physical_map.shape[1],
             local_map_slots,
+            int(ep_rank),
             expert_load_view.shape[0],
             numel,
             num_active_experts,
             LOCAL_SPILLOVER_PCT=spill_pct,
+            REPLICA_ROUTING_MODE=routing_mode,
             BLOCK_SIZE=256,
         )
         return out_flat.reshape(topk_ids.shape)
@@ -138,6 +166,9 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         local_logical_to_physical_map: torch.Tensor | None = None,
         local_replica_count: torch.Tensor | None = None,
         local_spillover_pct: int = 0,
+        ep_rank: int = 0,
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
+        replica_rr_cursor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Fused triton implementation: mapping + optional recording in one kernel.
         return _eplb_map_and_record_triton(
@@ -150,6 +181,9 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
             local_logical_to_physical_map=local_logical_to_physical_map,
             local_replica_count=local_replica_count,
             local_spillover_pct=local_spillover_pct,
+            ep_rank=ep_rank,
+            replica_routing_mode=replica_routing_mode,
+            replica_rr_cursor=replica_rr_cursor,
         )
 else:
 
@@ -163,6 +197,9 @@ else:
         local_logical_to_physical_map: torch.Tensor | None = None,
         local_replica_count: torch.Tensor | None = None,
         local_spillover_pct: int = 0,
+        ep_rank: int = 0,
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
+        replica_rr_cursor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return topk_ids
 
@@ -247,6 +284,9 @@ class BaseRouter(FusedMoERouter):
                 local_logical_to_physical_map=eplb_state.local_logical_to_physical_map,
                 local_replica_count=eplb_state.local_replica_count,
                 local_spillover_pct=eplb_state.local_spillover_pct,
+                ep_rank=eplb_state.ep_rank,
+                replica_routing_mode=eplb_state.replica_routing_mode,
+                replica_rr_cursor=eplb_state.replica_rr_cursor,
             )
         return topk_ids
 

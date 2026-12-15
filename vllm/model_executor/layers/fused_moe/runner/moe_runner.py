@@ -976,6 +976,19 @@ class MoERunner(MoERunnerInterface):
                                 if eplb_state is not None
                                 else 0
                             ),
+                            ep_rank=(
+                                eplb_state.ep_rank if eplb_state is not None else 0
+                            ),
+                            replica_routing_mode=(
+                                eplb_state.replica_routing_mode
+                                if eplb_state is not None
+                                else 0
+                            ),
+                            replica_rr_cursor=(
+                                eplb_state.replica_rr_cursor
+                                if eplb_state is not None
+                                else None
+                            ),
                             expert_load_view=(
                                 eplb_state.expert_load_view
                                 if eplb_state is not None

@@ -216,6 +216,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "routing kernels.",
     "VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT": "D27-A constexpr spillover percentage "
     "compiled into node-local EPLB Triton routing kernels.",
+    "VLLM_EPLB_REPLICA_ROUTING": "Replica routing mode compiled into fused "
+    "EPLB Triton routing kernels (legacy, rank_hash, atomic_rr).",
     "VLLM_DSPARK_VOCAB_SHARDED_VERIFY": "Pure-TP8 DSpark vocab-sharded verification, "
     "2-launch split-row top-p, and vocab-sharded DraftLogitsCache/Markov "
     "drafting: changes DraftLogitsCache layout and draft/target sampling paths.",

@@ -12,7 +12,12 @@ import torch
 from vllm import envs
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.distributed.eplb.node_locality import map_logical_to_physical_cpu
-from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fused_moe.eplb_triton import (
+    REPLICA_ROUTING_ATOMIC_RR,
+    REPLICA_ROUTING_LEGACY,
+    eplb_map_and_record,
+    parse_replica_routing_mode,
+)
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
@@ -75,6 +80,9 @@ def _eplb_kernel_args(
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
+    torch.Tensor | None,
+    int,
+    int,
     int,
     int,
     int,
@@ -83,7 +91,23 @@ def _eplb_kernel_args(
 ]:
     """Replica-map and load-recording kernel args; inert without EPLB."""
     if eplb_state is None or eplb_state.logical_to_physical_map is None:
-        return None, None, None, None, None, None, None, 0, 0, 0, 0, 0
+        return (
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            REPLICA_ROUTING_LEGACY,
+        )
     mapping = eplb_state.logical_to_physical_map
     replicas = eplb_state.logical_replica_count
     load = eplb_state.expert_load_view
@@ -105,6 +129,17 @@ def _eplb_kernel_args(
         local_replicas = None
         local_map_stride = 0
         local_spillover_pct = 0
+    routing_mode = parse_replica_routing_mode(eplb_state.replica_routing_mode)
+    ep_rank = int(eplb_state.ep_rank)
+    rr_cursor = (
+        eplb_state.replica_rr_cursor
+        if routing_mode == REPLICA_ROUTING_ATOMIC_RR
+        else None
+    )
+    if rr_cursor is not None:
+        assert rr_cursor.ndim == 1 and rr_cursor.is_contiguous()
+        assert rr_cursor.dtype == torch.int32
+        assert rr_cursor.shape[0] == mapping.shape[0]
     unpadded_tensor = (
         unpadded[dbo_current_ubatch_id()] if unpadded is not None else None
     )
@@ -116,11 +151,14 @@ def _eplb_kernel_args(
         unpadded_tensor,
         local_mapping,
         local_replicas,
+        rr_cursor,
         mapping.shape[0],
         mapping.stride(0),
         load.numel(),
         local_map_stride,
         local_spillover_pct,
+        ep_rank,
+        routing_mode,
     )
 
 
@@ -134,6 +172,9 @@ def _eplb_map_and_record_cpu(
     local_logical_to_physical: torch.Tensor | None = None,
     local_replica_count: torch.Tensor | None = None,
     local_spillover_pct: int = 0,
+    ep_rank: int = 0,
+    rr_cursor: torch.Tensor | None = None,
+    routing_mode: int = REPLICA_ROUTING_LEGACY,
 ) -> torch.Tensor:
     """Exact CPU reference matching `eplb_triton.eplb_map_and_record`."""
     return map_logical_to_physical_cpu(
@@ -146,6 +187,9 @@ def _eplb_map_and_record_cpu(
         local_logical_to_physical=local_logical_to_physical,
         local_replica_count=local_replica_count,
         local_spillover_pct=local_spillover_pct,
+        ep_rank=ep_rank,
+        rr_cursor=rr_cursor,
+        routing_mode=routing_mode,
     )
 
 
@@ -162,6 +206,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         enable_eplb: bool = False
         enable_local_eplb: bool = False
         local_spillover_pct: int = 0
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY
 
     @staticmethod
     @triton.jit(
@@ -176,6 +221,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             "map_stride",
             "num_physical",
             "local_map_stride",
+            "ep_rank",
         ],
         do_not_specialize_on_alignment=[
             "src_ids",
@@ -187,6 +233,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             "num_unpadded_tokens",
             "local_logical_to_physical",
             "local_replica_count",
+            "rr_cursor",
         ],
     )
     def kernel(
@@ -215,6 +262,9 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         local_replica_count=None,
         local_map_stride=0,
         LOCAL_SPILLOVER_PCT: tl.constexpr = 0,
+        ep_rank=0,
+        rr_cursor=None,
+        REPLICA_ROUTING_MODE: tl.constexpr = 0,
     ):
         pid = tl.program_id(0)
         idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -254,6 +304,9 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
                 local_replica_count,
                 local_map_stride,
                 LOCAL_SPILLOVER_PCT,
+                ep_rank,
+                rr_cursor,
+                REPLICA_ROUTING_MODE,
             ).to(tl.int64)
 
         tl.store(dst_ids + dst_off, ids, mask=in_dst)
@@ -273,6 +326,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         enable_eplb: bool = False,
         enable_local_eplb: bool = False,
         local_spillover_pct: int = 0,
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
     ) -> CompileKey:
         return self.CompileKey(
             ids_dtype=ids_dtype,
@@ -283,6 +337,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             enable_eplb=enable_eplb,
             enable_local_eplb=enable_local_eplb,
             local_spillover_pct=local_spillover_pct,
+            replica_routing_mode=replica_routing_mode,
         )
 
     def get_warmup_keys(
@@ -300,11 +355,13 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             if enable_eplb is not None
             else _resolve_enable_eplb(vllm_config)
         )
+        routing_mode = parse_replica_routing_mode(envs.VLLM_EPLB_REPLICA_ROUTING)
         mode_entries: list[dict[str, Any]] = [
             {
                 "enable_eplb": False,
                 "enable_local_eplb": False,
                 "local_spillover_pct": 0,
+                "replica_routing_mode": REPLICA_ROUTING_LEGACY,
                 "block_size": _DEFAULT_BLOCK_SIZE,
             }
         ]
@@ -314,15 +371,18 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
                     "enable_eplb": True,
                     "enable_local_eplb": False,
                     "local_spillover_pct": 0,
+                    "replica_routing_mode": routing_mode,
                     "block_size": _EPLB_BLOCK_SIZE,
                 }
             )
             if envs.VLLM_EPLB_NODE_LOCALITY:
+                spill_pct = envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT
                 mode_entries.append(
                     {
                         "enable_eplb": True,
                         "enable_local_eplb": True,
-                        "local_spillover_pct": envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT,
+                        "local_spillover_pct": spill_pct,
+                        "replica_routing_mode": routing_mode,
                         "block_size": _EPLB_BLOCK_SIZE,
                     }
                 )
@@ -357,7 +417,11 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
                 num_logical=1,
                 map_stride=1,
                 num_physical=1,
+                ep_rank=0,
+                replica_routing_mode=key.replica_routing_mode,
             )
+            if key.replica_routing_mode == REPLICA_ROUTING_ATOMIC_RR:
+                inputs["rr_cursor"] = TritonWarmupTensor(torch.int32, shape=(1,))
             if key.enable_local_eplb:
                 inputs.update(
                     local_logical_to_physical=TritonWarmupTensor(
@@ -383,6 +447,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         num_unpadded_tokens: torch.Tensor | None = None,
         local_logical_to_physical: torch.Tensor | None = None,
         local_replica_count: torch.Tensor | None = None,
+        rr_cursor: torch.Tensor | None = None,
         *,
         num_tokens: int,
         dst_tokens: int,
@@ -391,6 +456,8 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         num_physical: int = 0,
         local_map_stride: int = 0,
         local_spillover_pct: int = 0,
+        ep_rank: int = 0,
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
         top_k: int,
         block_size: int = _DEFAULT_BLOCK_SIZE,
         launch_pdl: bool = False,
@@ -401,6 +468,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             TOP_K=top_k,
             BLOCK_SIZE=block_size,
             LOCAL_SPILLOVER_PCT=local_spillover_pct,
+            REPLICA_ROUTING_MODE=replica_routing_mode,
             launch_pdl=launch_pdl,
             num_warps=_DEFAULT_NUM_WARPS,
         )
@@ -447,11 +515,14 @@ def stage_ep_ll_routing(
         num_unpadded_tokens,
         local_logical_to_physical,
         local_replica_count,
+        rr_cursor,
         num_logical,
         map_stride,
         num_physical,
         local_map_stride,
         local_spillover_pct,
+        ep_rank,
+        replica_routing_mode,
     ) = _eplb_kernel_args(eplb_state)
 
     if not (
@@ -479,6 +550,9 @@ def stage_ep_ll_routing(
                         local_logical_to_physical=local_logical_to_physical,
                         local_replica_count=local_replica_count,
                         local_spillover_pct=local_spillover_pct,
+                        ep_rank=ep_rank,
+                        rr_cursor=rr_cursor,
+                        routing_mode=replica_routing_mode,
                     )
                 )
             else:
@@ -506,6 +580,7 @@ def stage_ep_ll_routing(
         num_unpadded_tokens,
         local_logical_to_physical,
         local_replica_count,
+        rr_cursor,
         num_tokens=num_tokens,
         dst_tokens=dst_tokens,
         num_logical=num_logical,
@@ -513,6 +588,8 @@ def stage_ep_ll_routing(
         num_physical=num_physical,
         local_map_stride=local_map_stride,
         local_spillover_pct=local_spillover_pct,
+        ep_rank=ep_rank,
+        replica_routing_mode=replica_routing_mode,
         top_k=top_k,
         block_size=block_size,
         launch_pdl=launch_pdl,
