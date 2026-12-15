@@ -324,7 +324,7 @@ class DPPrefillPacer:
                 )
             else:
                 # Under PAUSED_NEW, only KV holders can be admitted.
-                queues = iter(sched.kv_holding_waiting)
+                queues = itertools.chain(sched.kv_holding_waiting)
             waiting_stream = itertools.islice(queues, _MAX_QUEUE_SCAN)
             slots_used = 0
             for req in waiting_stream:

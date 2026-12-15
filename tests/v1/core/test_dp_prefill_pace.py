@@ -90,12 +90,15 @@ def _import_rsjf() -> tuple[Any, Any]:
 
 dpp = _import_dpp()
 rsjf, RequestStatus = _import_rsjf()
+PauseState: Any
 try:
-    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.core.sched.interface import PauseState as _ImportedPauseState
+
+    PauseState = _ImportedPauseState
 except ModuleNotFoundError:
-    PauseState = sys.modules.get("vllm.v1.core.sched.interface")
+    _iface_mod = sys.modules.get("vllm.v1.core.sched.interface")
     PauseState = (
-        PauseState.PauseState if PauseState is not None else _FallbackPauseState
+        _iface_mod.PauseState if _iface_mod is not None else _FallbackPauseState
     )
 
 

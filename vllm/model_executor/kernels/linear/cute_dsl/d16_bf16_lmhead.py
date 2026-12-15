@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: ignore-errors
 """D16 Pure-BF16 SM120 Target `lm_head` Acceleration (ZERO Quantization).
 
 Marker: D16_SM120_PURE_BF16_LM_HEAD_V1
@@ -26,7 +27,6 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import logging
 import os
 import statistics
 import weakref
@@ -35,11 +35,12 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from ._ll_router_common import current_cuda_stream, is_cutedsl_available
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 D16_LM_HEAD_MIN_N = 8192
 D16_LM_HEAD_MIN_K = 2048

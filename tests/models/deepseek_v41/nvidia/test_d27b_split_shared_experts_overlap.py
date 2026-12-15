@@ -63,7 +63,7 @@ class _CudaLikeTensor(torch.Tensor):
     """CPU tensor subclass reporting ``is_cuda=True`` for mock-stream tests."""
 
     @property
-    def is_cuda(self) -> bool:
+    def is_cuda(self) -> bool:  # type: ignore[override]
         return True
 
 
@@ -354,9 +354,12 @@ def _build_mock_pipeline(
     pf._ev_prep_done = _FakeEvent("prep")  # type: ignore[assignment]
     pf._ev_moe_entry = _FakeEvent("moe_entry")  # type: ignore[assignment]
     pf._ev_shared_w2_done = _FakeEvent("shared_w2_done")  # type: ignore[assignment]
-    pf._ev_wave_d = [_FakeEvent(f"d{i}") for i in range(num_waves)]  # type: ignore[assignment]
-    pf._ev_wave_moe = [_FakeEvent(f"m{i}") for i in range(num_waves)]  # type: ignore[assignment]
-    pf._ev_wave_c = [_FakeEvent(f"c{i}") for i in range(num_waves)]  # type: ignore[assignment]
+    ev_wave_d: list[Any] = [_FakeEvent(f"d{i}") for i in range(num_waves)]
+    ev_wave_moe: list[Any] = [_FakeEvent(f"m{i}") for i in range(num_waves)]
+    ev_wave_c: list[Any] = [_FakeEvent(f"c{i}") for i in range(num_waves)]
+    pf._ev_wave_d = ev_wave_d
+    pf._ev_wave_moe = ev_wave_moe
+    pf._ev_wave_c = ev_wave_c
     monkeypatch.setattr(pf, "_ensure_wave_events", lambda _n: None)
     monkeypatch.setattr(pf, "_get_wave_dispatch_out", lambda *a, **kw: None)
     monkeypatch.setattr(
@@ -462,7 +465,8 @@ def test_deepseek_v4_mlp_split_preserves_fused_mxfp8_and_decode_gemv_kernels(
     #    -> down_proj(QuantizedActivation) with strictly 1x calls.
     mlp = dsv4_mod.DeepseekV4MLP.__new__(dsv4_mod.DeepseekV4MLP)
     nn.Module.__init__(mlp)
-    mlp.gate_up_proj = _MockLinear(256, 512, dtype=torch.bfloat16)
+    gate_up = _MockLinear(256, 512, dtype=torch.bfloat16)
+    mlp.gate_up_proj = gate_up
     mlp.down_proj = _MockLinear(256, 256, dtype=torch.bfloat16)
     mlp.act_fn = SiluAndMulWithClamp(7.0)
     mlp.gated_silu = (7.0, 1.0, 0.0)
@@ -471,11 +475,11 @@ def test_deepseek_v4_mlp_split_preserves_fused_mxfp8_and_decode_gemv_kernels(
     mlp._can_fuse_down_proj_mxfp8 = True
 
     def _cuda_gate_up(inp):
-        mlp.gate_up_proj.call_count += 1
+        gate_up.call_count += 1
         out = torch.ones((inp.shape[0], 512), dtype=torch.bfloat16)
         return _as_cuda_like(out), None
 
-    mlp.gate_up_proj.forward = _cuda_gate_up  # type: ignore[method-assign]
+    gate_up.forward = _cuda_gate_up  # type: ignore[method-assign]
 
     fused_quant_calls: list[dict[str, Any]] = []
     sentinel_qa = QuantizedActivation(
@@ -643,12 +647,12 @@ def test_3wave_split_shared_experts_timeline_and_numerical_equivalence(
     se_split = _make_shared_experts_wrapper(mlp_split)
 
     mhc_anchor_events: list[Any] = []
-    rdma_mod.register_pending_mhc_coefficients(
-        lambda ev: (
-            mhc_anchor_events.append(ev),
-            env.timeline.append(("mhc_side", f"launch_after:{ev.name}")),
-        )
-    )
+
+    def _on_mhc(ev: Any) -> None:
+        mhc_anchor_events.append(ev)
+        env.timeline.append(("mhc_side", f"launch_after:{ev.name}"))
+
+    rdma_mod.register_pending_mhc_coefficients(_on_mhc)
 
     out_split = env.pf.run_expert_pipeline(
         fused_experts=env.experts,  # type: ignore[arg-type]

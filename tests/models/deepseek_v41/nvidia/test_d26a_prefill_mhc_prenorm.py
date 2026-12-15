@@ -607,31 +607,25 @@ def test_skip_next_mix_and_decode_side_stream_unaffected(
     monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
 
     called: list[str] = []
-    monkeypatch.setattr(
-        ampere_mhc,
-        "mhc_post_pre_fused_d26",
-        lambda *a, **k: called.append("fused") or None,
-    )
-    monkeypatch.setattr(
-        ampere_mhc,
-        "mhc_post_collapse",
-        lambda x_c, res_c, *a, **k: (
-            called.append("post_collapse"),
-            (
-                res_c,
-                torch.zeros(res_c.shape[0], 5120, dtype=torch.bfloat16),
-                torch.zeros(0, 5120, dtype=torch.bfloat16),
-            ),
-        )[1],
-    )
-    monkeypatch.setattr(
-        ampere_mhc,
-        "mhc_coefficients",
-        lambda *a, **k: (
-            called.append("coefficients"),
-            (torch.zeros(256, 4), torch.zeros(256, 4, 4), torch.zeros(256, 4)),
-        )[1],
-    )
+
+    def _fake_fused(*a: Any, **k: Any) -> None:
+        called.append("fused")
+
+    def _fake_post_collapse(x_c: Any, res_c: Any, *a: Any, **k: Any) -> tuple[Any, ...]:
+        called.append("post_collapse")
+        return (
+            res_c,
+            torch.zeros(res_c.shape[0], 5120, dtype=torch.bfloat16),
+            torch.zeros(0, 5120, dtype=torch.bfloat16),
+        )
+
+    def _fake_coefficients(*a: Any, **k: Any) -> tuple[Any, ...]:
+        called.append("coefficients")
+        return (torch.zeros(256, 4), torch.zeros(256, 4, 4), torch.zeros(256, 4))
+
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", _fake_fused)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_collapse", _fake_post_collapse)
+    monkeypatch.setattr(ampere_mhc, "mhc_coefficients", _fake_coefficients)
     monkeypatch.setattr(
         ampere_mhc,
         "current_platform",
@@ -817,33 +811,36 @@ def test_prepare_d26_gating_zero_overhead_when_off(
     monkeypatch.setattr(ampere_mhc, "_counters", lambda d: None)
     monkeypatch.setattr(ampere_mhc, "_counters_p2", lambda d: None)
     monkeypatch.setattr(ampere_mhc, "_accum_buf_p2", lambda d: None)
-    monkeypatch.setattr(
-        ampere_mhc, "_accum_buf_d26", lambda d: compiled.append("accum_d26")
-    )
-    monkeypatch.setattr(
-        ampere_mhc,
-        "_collapsed_scratch_buf",
-        lambda d, h: compiled.append(f"collapsed_{h}"),
-    )
+    def _rec_accum_d26(d: Any) -> None:
+        compiled.append("accum_d26")
+
+    def _rec_collapsed(d: Any, h: Any) -> None:
+        compiled.append(f"collapsed_{h}")
+
+    def _rec_fused_mma(d: Any, h: Any, wa: Any, sc: Any, b1x: Any) -> None:
+        compiled.append(f"fused_mma_{wa}_{b1x}")
+
+    def _rec_norm_sf(d: Any, h: Any, qm: Any) -> None:
+        compiled.append(f"norm_sf_{qm}")
+
+    def _rec_p2_pdl(d: Any, h: Any, sc: Any) -> None:
+        compiled.append(f"p2_pdl_{sc}")
+
+    monkeypatch.setattr(ampere_mhc, "_accum_buf_d26", _rec_accum_d26)
+    monkeypatch.setattr(ampere_mhc, "_collapsed_scratch_buf", _rec_collapsed)
     monkeypatch.setattr(ampere_mhc, "_select_first_stream", lambda d: None)
     monkeypatch.setattr(ampere_mhc, "_post_collapse_kernel", lambda *a, **k: None)
     monkeypatch.setattr(ampere_mhc, "_coefficients_kernel", lambda *a, **k: None)
     monkeypatch.setattr(ampere_mhc, "_coefficients_mma_kernel", lambda *a, **k: None)
     monkeypatch.setattr(ampere_mhc, "_stats_finish_kernel", lambda *a, **k: None)
     monkeypatch.setattr(
-        ampere_mhc,
-        "_post_prenorm_fused_mma_launcher",
-        lambda d, h, wa, sc, b1x: compiled.append(f"fused_mma_{wa}_{b1x}"),
+        ampere_mhc, "_post_prenorm_fused_mma_launcher", _rec_fused_mma
     )
     monkeypatch.setattr(
-        ampere_mhc,
-        "_collapse_norm_stats_finish_launcher",
-        lambda d, h, qm: compiled.append(f"norm_sf_{qm}"),
+        ampere_mhc, "_collapse_norm_stats_finish_launcher", _rec_norm_sf
     )
     monkeypatch.setattr(
-        ampere_mhc,
-        "_coefficients_mma_p2_pdl_launcher",
-        lambda d, h, sc: compiled.append(f"p2_pdl_{sc}"),
+        ampere_mhc, "_coefficients_mma_p2_pdl_launcher", _rec_p2_pdl
     )
     monkeypatch.setattr(ampere_mhc, "_mma_slice", lambda d, h: 128)
     monkeypatch.setenv("VLLM_D20_MHC_COEFF_SM120", "0")
@@ -903,24 +900,26 @@ def test_engram_fused_post_pre_routes_small_tail_chunks_to_pdl_mma(
     monkeypatch.setattr(
         engram_mod, "fused_mhc_post_engram_collapse_norm", lambda *a, **k: None
     )
-    monkeypatch.setattr(
-        dg_mod,
-        "tf32_hc_prenorm_gemm",
-        lambda res_2d, *a, **k: events.append(("deep_gemm", res_2d.shape[0])),
-    )
-    monkeypatch.setattr(
-        ampere_mhc,
-        "mhc_stats_finish",
-        lambda mixes, *a, **k: events.append(("stats_finish", mixes.shape[1])),
-    )
-    monkeypatch.setattr(
-        ampere_mhc,
-        "mhc_prenorm_mma_pdl",
-        lambda res_c, *a, post=None, comb=None, pre=None, **k: (
-            events.append(("pdl_mma", res_c.shape[0])),
-            (post, comb, pre),
-        )[1],
-    )
+    def _fake_deep_gemm(res_2d: Any, *a: Any, **k: Any) -> None:
+        events.append(("deep_gemm", res_2d.shape[0]))
+
+    def _fake_stats_finish(mixes: Any, *a: Any, **k: Any) -> None:
+        events.append(("stats_finish", mixes.shape[1]))
+
+    monkeypatch.setattr(dg_mod, "tf32_hc_prenorm_gemm", _fake_deep_gemm)
+    monkeypatch.setattr(ampere_mhc, "mhc_stats_finish", _fake_stats_finish)
+    def _fake_pdl_mma(
+        res_c: Any,
+        *a: Any,
+        post: Any = None,
+        comb: Any = None,
+        pre: Any = None,
+        **k: Any,
+    ) -> tuple[Any, Any, Any]:
+        events.append(("pdl_mma", res_c.shape[0]))
+        return (post, comb, pre)
+
+    monkeypatch.setattr(ampere_mhc, "mhc_prenorm_mma_pdl", _fake_pdl_mma)
 
     # 3328 = 1408 + 1408 + 512 -> full 1408 chunks stay on DeepGEMM,
     # 512 tail chunk routes to PDL p2_prepack!

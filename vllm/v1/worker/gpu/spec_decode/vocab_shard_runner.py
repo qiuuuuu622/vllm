@@ -145,6 +145,9 @@ class VocabShardedVerifier:
         idx_np = input_batch.idx_mapping_np
         if sampler.get_logprobs_dims(idx_np) is not None:
             return False
+        logit_bias_state: Any
+        penalties_state: Any
+        bad_words_state: Any
         logit_bias_state, penalties_state, bad_words_state = sampler.logits_processors
         if (
             np.any(penalties_state.use_penalty[idx_np])

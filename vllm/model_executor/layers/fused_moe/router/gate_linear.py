@@ -367,7 +367,8 @@ class GateLinear(ReplicatedLinear):
         self._d18_out_is_fp32 = self.out_dtype == torch.float32
         if envs.VLLM_BATCH_INVARIANT or not self._router_gemm_no_bias:
             return
-        if self.weight.dtype != torch.bfloat16:
+        weight = self.weight
+        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
             return
         if self.out_dtype not in (torch.float32, torch.bfloat16, None):
             return
@@ -381,12 +382,12 @@ class GateLinear(ReplicatedLinear):
         mode = d18_gate_mode()
         if mode == "off":
             return
-        n, k = int(self.weight.shape[0]), int(self.weight.shape[1])
+        n, k = int(weight.shape[0]), int(weight.shape[1])
         if not supports_d18_sm120_gate_gemm(k, n):
             return
         self.use_d18_sm120_gate_gemm = True
-        if mode in ("cute", "atomic") and self.weight.is_cuda:
-            dev = self.weight.device.index or 0
+        if mode in ("cute", "atomic") and weight.is_cuda:
+            dev = int(weight.device.index or 0)
             ensure_gate_workspace(dev)
             if mode == "atomic":
                 ensure_zero_pdl_compiled(dev)
@@ -499,6 +500,7 @@ class GateLinear(ReplicatedLinear):
 
                 output = b12x_bf16_prefill_gemm(x, self.weight, torch.float32)
                 if output is None:
+                    assert isinstance(self.weight, torch.Tensor)
                     output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
             return self._return(output)
 

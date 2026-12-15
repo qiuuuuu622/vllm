@@ -1063,6 +1063,8 @@ def _resolve_layer_mhc_stream(
 
 
 class DeepseekV4DecoderLayer(nn.Module):
+    _d16_shared_pf_streams: typing.ClassVar[dict[int, torch.cuda.Stream]] = {}
+
     def __init__(
         self,
         vllm_config,
@@ -1580,10 +1582,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     return None
                 dev = table._addrs.device
                 dev_idx = dev.index or 0
-                cls_streams = getattr(type(self), "_d16_shared_pf_streams", None)
-                if cls_streams is None:
-                    cls_streams = {}
-                    type(self)._d16_shared_pf_streams = cls_streams
+                cls_streams = type(self)._d16_shared_pf_streams
                 side_stream = cls_streams.get(dev_idx)
                 if side_stream is None:
                     side_stream = torch.cuda.Stream(dev)
@@ -1777,6 +1776,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             # the post out of the pre-norm GEMM's fused prologue. The layer
             # before an engram layer finalizes its own MoE.
             assert isinstance(x, torch.Tensor)
+            assert post_mix is not None and res_mix is not None
             layer_hash_ids = engram_hashes[:, self.engram.layer_hash_index]
             try:
                 _d15_dec_ovl = int(
@@ -2024,6 +2024,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             if self.use_sequence_parallel and self.attn.gemm_rs is None:
                 x = sp_reduce_scatter(x)
 
+        assert isinstance(x, torch.Tensor)
         if mhc_stream is not None:
             if capture is not None:
                 capture.join_pending_stream(mhc_stream)

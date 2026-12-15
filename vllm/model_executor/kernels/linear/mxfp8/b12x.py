@@ -793,8 +793,12 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
     if packed_weight is None:
         return None
 
-    is_prequant = isinstance(x, QuantizedActivation)
-    x_tensor = x.data if is_prequant else x
+    if isinstance(x, QuantizedActivation):
+        is_prequant = True
+        x_tensor = x.data
+    else:
+        is_prequant = False
+        x_tensor = x
     if (
         not isinstance(x_tensor, torch.Tensor)
         or not x_tensor.is_cuda
@@ -973,8 +977,14 @@ def apply_cublas_mxfp8_packed_linear_out(
         or envs.VLLM_BATCH_INVARIANT
     ):
         return False
-    is_prequant = isinstance(x, QuantizedActivation)
-    x_tensor = x.data if is_prequant else x
+    if isinstance(x, QuantizedActivation):
+        is_prequant = True
+        if x.quant_key != kMxfp8Dynamic:
+            return False
+        x_tensor = x.data
+    else:
+        is_prequant = False
+        x_tensor = x
     if (
         not x_tensor.is_cuda
         or x_tensor.ndim != 2
@@ -983,7 +993,6 @@ def apply_cublas_mxfp8_packed_linear_out(
             if is_prequant
             else x_tensor.dtype != torch.bfloat16
         )
-        or (is_prequant and x.quant_key != kMxfp8Dynamic)
         or not x_tensor.is_contiguous()
         or (x_tensor.data_ptr() % 16) != 0
         or not out.is_cuda
@@ -1440,8 +1449,14 @@ def apply_b12x_mxfp8_wqb_rope_out(
         dense_mod, "_d19_prefill_wqb_rope_supported", lambda: False
     )():
         return False
-    is_prequant = isinstance(x, QuantizedActivation)
-    x_tensor = x.data if is_prequant else x
+    if isinstance(x, QuantizedActivation):
+        is_prequant = True
+        if x.quant_key != kMxfp8Dynamic:
+            return False
+        x_tensor = x.data
+    else:
+        is_prequant = False
+        x_tensor = x
     if (
         not isinstance(x_tensor, torch.Tensor)
         or not x_tensor.is_cuda
@@ -1451,7 +1466,6 @@ def apply_b12x_mxfp8_wqb_rope_out(
             if is_prequant
             else x_tensor.dtype != torch.bfloat16
         )
-        or (is_prequant and x.quant_key != kMxfp8Dynamic)
         or not x_tensor.is_contiguous()
         or (x_tensor.data_ptr() % 16) != 0
         or not out.is_cuda
@@ -1606,8 +1620,14 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
         or envs.VLLM_BATCH_INVARIANT
     ):
         return False
-    is_prequant = isinstance(x, QuantizedActivation)
-    x_tensor = x.data if is_prequant else x
+    if isinstance(x, QuantizedActivation):
+        is_prequant = True
+        if x.quant_key != kMxfp8Dynamic:
+            return False
+        x_tensor = x.data
+    else:
+        is_prequant = False
+        x_tensor = x
     if (
         not isinstance(x_tensor, torch.Tensor)
         or not x_tensor.is_cuda
@@ -1617,7 +1637,6 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
             if is_prequant
             else x_tensor.dtype != torch.bfloat16
         )
-        or (is_prequant and x.quant_key != kMxfp8Dynamic)
         or not x_tensor.is_contiguous()
         or (x_tensor.data_ptr() % 16) != 0
         or not out.is_cuda

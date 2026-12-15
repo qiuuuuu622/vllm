@@ -503,6 +503,7 @@ def test_d26_modular_kernel_adaptive_chunks_dp_lockstep(monkeypatch):
         def __init__(self):
             super().__init__()
 
+        @property
         def activation_format(self):
             return mk.FusedMoEActivationFormat.Standard
 
@@ -577,7 +578,8 @@ def test_d26_modular_kernel_adaptive_chunks_dp_lockstep(monkeypatch):
         def activation_formats(self):
             return (mk.FusedMoEActivationFormat.Standard,)
 
-        def activation_format(self):
+        @staticmethod
+        def activation_format():
             return mk.FusedMoEActivationFormat.Standard
 
         @staticmethod

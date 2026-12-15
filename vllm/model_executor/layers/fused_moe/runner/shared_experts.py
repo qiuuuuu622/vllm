@@ -287,7 +287,8 @@ class SharedExperts(torch.nn.Module):
         if order != experts_order:
             return None
         assert self._output[self._output_idx] is None
-        return self._layer.forward_gate_up_act(shared_experts_input)
+        layer: Any = self._layer
+        return layer.forward_gate_up_act(shared_experts_input)
 
     def forward_down_proj(
         self,
@@ -296,7 +297,8 @@ class SharedExperts(torch.nn.Module):
         store_output: bool = True,
     ) -> torch.Tensor:
         """Phase 2 of split shared-expert overlap (`w2`)."""
-        out = self._layer.forward_down_proj(intermediate)
+        layer: Any = self._layer
+        out = layer.forward_down_proj(intermediate)
         if store_output:
             idx = self._output_idx
             assert self._output[idx] is None

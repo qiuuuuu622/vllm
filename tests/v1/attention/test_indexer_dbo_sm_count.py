@@ -7,6 +7,7 @@ import importlib
 import sys
 import types
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -29,46 +30,49 @@ def _noop_decorator(fn=None, **_kwargs):
     return lambda inner: inner
 
 
+def _mk_module(mod_name: str, **attrs: Any) -> types.ModuleType:
+    mod = types.ModuleType(mod_name)
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    return mod
+
+
 def _import_mhc_boundary(monkeypatch):
     """Import mhc_boundary on CPU, stubbing cutlass only if absent."""
     mod_name = "vllm.models.deepseek_v41.nvidia.ops.mhc_boundary"
     if importlib.util.find_spec("cutlass") is not None:
         return importlib.import_module(mod_name)
 
-    fake_cutlass = types.ModuleType("cutlass")
-    fake_cutlass.Float32 = float
-    fake_cutlass.Int32 = int
-    fake_cutlass.Int64 = int
-    fake_cutlass.Uint32 = int
-    fake_cutlass.const_expr = lambda x: x
-
-    fake_cute = types.ModuleType("cutlass.cute")
-    fake_cute.jit = _noop_decorator
-    fake_cute.kernel = _noop_decorator
-    fake_cute.Tensor = object
-    fake_cute.Pointer = object
-    fake_cute.struct = _noop_decorator
-    fake_cute.runtime = types.SimpleNamespace(
-        make_fake_stream=lambda **_k: None,
+    fake_cute = _mk_module(
+        "cutlass.cute",
+        jit=_noop_decorator,
+        kernel=_noop_decorator,
+        Tensor=object,
+        Pointer=object,
+        struct=_noop_decorator,
+        runtime=types.SimpleNamespace(make_fake_stream=lambda **_k: None),
     )
-    fake_cutlass.cute = fake_cute
-
-    fake_mlir = types.ModuleType("cutlass._mlir")
-    fake_dialects = types.ModuleType("cutlass._mlir.dialects")
-    fake_dialects.llvm = types.SimpleNamespace(
-        AsmDialect=types.SimpleNamespace(AD_ATT=0)
+    fake_cutlass = _mk_module(
+        "cutlass",
+        Float32=float,
+        Int32=int,
+        Int64=int,
+        Uint32=int,
+        const_expr=lambda x: x,
+        cute=fake_cute,
     )
-    fake_mlir.dialects = fake_dialects
-
-    fake_dsl = types.ModuleType("cutlass.cutlass_dsl")
-    fake_dsl.T = types.SimpleNamespace()
-    fake_dsl.dsl_user_op = _noop_decorator
-
-    fake_mem = types.ModuleType("cutlass.memory")
-    fake_mem.SmemAllocator = object
-
-    fake_cvt = types.ModuleType("vllm.cute_utils.cvt")
-    fake_cvt.fp32x2_to_bf16x2 = lambda *a, **k: None
+    fake_dialects = _mk_module(
+        "cutlass._mlir.dialects",
+        llvm=types.SimpleNamespace(AsmDialect=types.SimpleNamespace(AD_ATT=0)),
+    )
+    fake_mlir = _mk_module("cutlass._mlir", dialects=fake_dialects)
+    fake_dsl = _mk_module(
+        "cutlass.cutlass_dsl",
+        T=types.SimpleNamespace(),
+        dsl_user_op=_noop_decorator,
+    )
+    fake_mem = _mk_module("cutlass.memory", SmemAllocator=object)
+    fake_cvt = _mk_module("vllm.cute_utils.cvt", fp32x2_to_bf16x2=lambda *a, **k: None)
 
     for name, mod in (
         ("cutlass", fake_cutlass),
@@ -380,12 +384,11 @@ def test_warmup_mhc_boundary_precompiles_unique_tiles_within_max_tokens(monkeypa
     mhc_boundary = _import_mhc_boundary(monkeypatch)
     compiled_keys: list[tuple[int, int, int]] = []
     monkeypatch.setattr(mhc_boundary, "_KERNELS", {})
-    monkeypatch.setattr(
-        mhc_boundary,
-        "_compile",
-        lambda hidden, iters, tile: compiled_keys.append((hidden, iters, tile))
-        or (lambda *_a: None),
-    )
+    def _fake_compile(hidden: int, iters: int, tile: int):
+        compiled_keys.append((hidden, iters, tile))
+        return lambda *_a: None
+
+    monkeypatch.setattr(mhc_boundary, "_compile", _fake_compile)
 
     sizes = [
         0,
@@ -426,16 +429,19 @@ def test_dsv41_process_weights_after_loading_triggers_mhc_boundary_warmup(
     prepared: list[torch.Tensor] = []
     warmed: list[tuple[int, int, list[int]]] = []
 
+    def _fake_prepare_boundary_weight(fn: torch.Tensor) -> torch.Tensor:
+        prepared.append(fn)
+        return torch.ones(4)
+
     monkeypatch.setattr(
         mhc_boundary,
         "prepare_boundary_weight",
-        lambda fn: prepared.append(fn) or torch.ones(4),
+        _fake_prepare_boundary_weight,
     )
-    monkeypatch.setattr(
-        mhc_boundary,
-        "warmup_mhc_boundary",
-        lambda h, iters, sizes: warmed.append((h, iters, list(sizes))),
-    )
+    def _fake_warmup(h: int, iters: int, sizes: Any) -> None:
+        warmed.append((h, iters, list(sizes)))
+
+    monkeypatch.setattr(mhc_boundary, "warmup_mhc_boundary", _fake_warmup)
     monkeypatch.setattr(dsv41_model, "is_weights_pre_processed", lambda: pre_processed)
     cfg = SimpleNamespace(
         kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit_warmup),

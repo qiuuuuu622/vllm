@@ -383,6 +383,7 @@ def dsv4_topk_eplb_split(
     has_local_eplb = False
     spill_pct = 0
     if has_eplb:
+        assert logical_to_physical_map is not None
         assert logical_replica_count is not None
         assert expert_load_view is not None and expert_load_view.is_contiguous()
         assert record_enabled is not None

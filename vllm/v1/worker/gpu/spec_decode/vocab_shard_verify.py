@@ -521,7 +521,7 @@ def vocab_sharded_rejection_sample(
                 cum_vals[li] = log_p
         cum_log_p = torch.tensor(cum_vals, dtype=torch.float32, device=device)
 
-        if has_draft_logits:
+        if draft_logits is not None:
             local_rm = torch.zeros(num_logits, dtype=torch.float32, device=device)
             if layout.valid_width > 0:
                 rm_rows = (
@@ -576,9 +576,9 @@ def vocab_sharded_rejection_sample(
                     or next_draft_list[li] < 0
                 ):
                     continue
-                p_prev = float(np.exp(cum_vals[li - 1]))
-                m_b = float(np.exp(t_lp_list[li])) if t_lp_list[li] > -1e30 else 0.0
-                rm_vals[li] = p_prev * (1.0 - m_b)
+                p_prev_val = float(np.exp(cum_vals[li - 1]))
+                m_b_val = float(np.exp(t_lp_list[li])) if t_lp_list[li] > -1e30 else 0.0
+                rm_vals[li] = p_prev_val * (1.0 - m_b_val)
             residual_mass = torch.tensor(rm_vals, dtype=torch.float32, device=device)
 
     rm_list = (

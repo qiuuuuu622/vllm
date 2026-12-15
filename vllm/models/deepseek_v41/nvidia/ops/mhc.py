@@ -2113,11 +2113,11 @@ def mhc_shifted_post_pre(
         else:
             x = get_tp_group().all_reduce(x)
     if stream is not None:
-        aux: torch.Tensor | None = None
+        stream_aux: torch.Tensor | None = None
         if layer_input is None:
             assert isinstance(x, torch.Tensor)
             if supports_sm120_mhc_post_cute(x, residual, post_layer_mix, comb_res_mix):
-                residual, aux = mhc_post_cute(
+                residual, stream_aux = mhc_post_cute(
                     x,
                     residual,
                     post_layer_mix,
@@ -2126,8 +2126,8 @@ def mhc_shifted_post_pre(
                 )
             else:
                 residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
-        if aux is None:
-            aux = (
+        if stream_aux is None:
+            stream_aux = (
                 residual.mean(dim=1)
                 if capture_aux
                 else residual.new_empty(0, residual.shape[-1])
@@ -2148,7 +2148,7 @@ def mhc_shifted_post_pre(
             stream=stream,
             layer_input=layer_input,
         )
-        return residual, *pre_outputs, aux
+        return residual, *pre_outputs, stream_aux
 
     assert isinstance(x, torch.Tensor)
     if _split_projection(residual, residual.shape[1] * residual.shape[2], norm_weight):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: ignore-errors
 """The mHC layer boundary of DeepSeek-V4.1 on SM80, in CuTe DSL.
 
 DeepSeek-V4.1 carries `hc = 4` residual streams per token (manifold

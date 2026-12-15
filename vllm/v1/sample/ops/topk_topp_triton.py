@@ -1860,7 +1860,7 @@ def _warmup_args(logits: Any, k: Any, p: Any) -> tuple[dict, dict]:
     rows, vocab = logits.shape
     device = torch.device(current_platform.device_type)
     b = buffers(device, rows, vocab)
-    temp = TritonWarmupTensor(torch.float32)
+    temp: Any = TritonWarmupTensor(torch.float32)
     return kernel_args(
         logits, k, p, True, True, b, num_sms(device), temp=temp, has_temp=True
     )

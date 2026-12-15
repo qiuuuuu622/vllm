@@ -1352,6 +1352,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._expert_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
+        self._expert_pipeline_defer_last_combine = False
         self._device_sm_count: dict[int, int] = {}
         shared_dispatch_out_cache = (
             dispatch_out_cache
@@ -3075,11 +3076,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 moe_kwargs["num_sms"] = moe_sms
             else:
                 eff_overlap_sms = overlap_sms + engram_sms_reserve
-                moe_sms = self._resolve_expert_pipeline_moe_sms(
+                resolved_moe_sms = self._resolve_expert_pipeline_moe_sms(
                     eff_overlap_sms, a1.device
                 )
-                if moe_sms is not None:
-                    moe_kwargs["num_sms"] = moe_sms
+                if resolved_moe_sms is not None:
+                    moe_kwargs["num_sms"] = resolved_moe_sms
 
         # D10 deferred Attn->FFN mHC hook (runs in post-shared_experts D0 window).
         _pop_mhc = globals().get("pop_pending_mhc_coefficients")

@@ -267,19 +267,38 @@ def _opt14b_get_cake_fused_fns() -> tuple[Any, Any, Any, Any] | None:
     global _OPT14B_CAKE_FUSED_FNS, _OPT14B_CAKE_FUSED_RESOLVED
     if not _OPT14B_CAKE_FUSED_RESOLVED:
         try:
-            from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
-                cache_page_geometry,
-                cake_sparse_mla_sm120_dsv41_mixed_decode_mxfp8_inv_rope,
-                cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_available,
-                cake_sparse_mla_sm120_dsv41_mixed_plan_splits,
-            )
+            from flashinfer.mla._sparse_mla_sm120 import cake_dsv41_mixed
 
-            _OPT14B_CAKE_FUSED_FNS = (
-                cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_available,
-                cake_sparse_mla_sm120_dsv41_mixed_decode_mxfp8_inv_rope,
-                cake_sparse_mla_sm120_dsv41_mixed_plan_splits,
-                cache_page_geometry,
+            fused_avail = getattr(
+                cake_dsv41_mixed,
+                "cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_available",
+                None,
             )
+            fused_decode = getattr(
+                cake_dsv41_mixed,
+                "cake_sparse_mla_sm120_dsv41_mixed_decode_mxfp8_inv_rope",
+                None,
+            )
+            plan_splits = getattr(
+                cake_dsv41_mixed,
+                "cake_sparse_mla_sm120_dsv41_mixed_plan_splits",
+                None,
+            )
+            page_geom = getattr(cake_dsv41_mixed, "cache_page_geometry", None)
+            if (
+                fused_avail is not None
+                and fused_decode is not None
+                and plan_splits is not None
+                and page_geom is not None
+            ):
+                _OPT14B_CAKE_FUSED_FNS = (
+                    fused_avail,
+                    fused_decode,
+                    plan_splits,
+                    page_geom,
+                )
+            else:
+                _OPT14B_CAKE_FUSED_FNS = None
         except ImportError:
             _OPT14B_CAKE_FUSED_FNS = None
         _OPT14B_CAKE_FUSED_RESOLVED = True
@@ -1779,13 +1798,14 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     ) -> None:
         if _is_b12x_mxfp8_rows(output):
             assert positions is not None
+            mxfp8_rows: Any = output
             num_decode_tokens = swa_metadata.num_decode_tokens
             num_prefill_tokens = swa_metadata.num_prefill_tokens
             active_tokens = num_decode_tokens + num_prefill_tokens
-            total_tokens = int(output.values.shape[0])
+            total_tokens = int(mxfp8_rows.values.shape[0])
             if active_tokens == 0:
-                output.values.zero_()
-                output.scale_mma.view(torch.uint8).fill_(127)
+                mxfp8_rows.values.zero_()
+                mxfp8_rows.scale_mma.view(torch.uint8).fill_(127)
                 return
             if num_decode_tokens > 0:
                 self._forward_decode(
@@ -1810,9 +1830,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     ],
                 )
             if active_tokens < total_tokens:
-                fp8_values_base = output.values.permute(2, 0, 1)
+                fp8_values_base = mxfp8_rows.values.permute(2, 0, 1)
                 fp8_values_base[:, active_tokens:, :].zero_()
-                fp8_scale_phys = output.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
+                fp8_scale_phys = mxfp8_rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
                     torch.uint8
                 )
                 _fill_swizzled_scale_tail_rows(
@@ -1851,6 +1871,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         output: torch.Tensor | Any,
     ) -> None:
         is_fused_mxfp8 = _is_b12x_mxfp8_rows(output)
+        mxfp8_rows: Any = output
         if is_fused_mxfp8:
             assert q.dtype == torch.bfloat16 and q.ndim == 3, (
                 f"fused MXFP8 CAKE requires BF16 3D q, got {q.shape} {q.dtype}"
@@ -1858,12 +1879,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             assert q.shape[1] == 64 and q.shape[2] == 512, (
                 f"fused MXFP8 CAKE requires [T, 64, 512] q, got {q.shape}"
             )
-            assert output.values.shape[1:] == (4096, 8) and output.values.shape[0] in (
+            rows_val_shape = mxfp8_rows.values.shape
+            assert rows_val_shape[1:] == (4096, 8) and rows_val_shape[0] in (
                 q.shape[0],
                 (q.shape[0] + 15) & ~15,
-            ), (
-                f"MXFP8Rows values shape {output.values.shape} incompatible with q {q.shape}"
-            )
+            ), f"MXFP8Rows values shape {rows_val_shape} incompatible with q {q.shape}"
         else:
             # Output may be padded to backend-supported head counts.
             assert output.shape[0] == q.shape[0] and output.shape[-1] == q.shape[-1], (
@@ -1886,8 +1906,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if attn_metadata is None:
             self._reserve_empty_forward_workspace()
             if is_fused_mxfp8:
-                output.values.zero_()
-                output.scale_mma.view(torch.uint8).fill_(127)
+                mxfp8_rows.values.zero_()
+                mxfp8_rows.scale_mma.view(torch.uint8).fill_(127)
             else:
                 output.zero_()
             return
@@ -2019,9 +2039,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             assert extra_cache is not None
             assert extra_sparse_indices is not None
             assert positions is not None
+            mxfp8_rows: Any = output
             q = q.contiguous()
-            fp8_values_base = output.values.permute(2, 0, 1)
-            fp8_scale_mma_base = output.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
+            fp8_values_base = mxfp8_rows.values.permute(2, 0, 1)
+            fp8_scale_mma_base = mxfp8_rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
                 torch.uint8
             )
             fns = _opt14b_get_cake_fused_fns()
@@ -2045,7 +2066,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 ),
                 attn_sink=self.attn_sink,
                 token_offset=0,
-                total_tokens=int(output.values.shape[0]),
+                total_tokens=int(mxfp8_rows.values.shape[0]),
             )
             return
         q = self._prepare_query(q, output)
@@ -2171,12 +2192,13 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         is_fused_mxfp8 = _is_b12x_mxfp8_rows(output)
         if is_fused_mxfp8:
             assert positions is not None
+            mxfp8_rows: Any = output
             q = q.contiguous()
-            fp8_values_base = output.values.permute(2, 0, 1)
-            fp8_scale_mma_base = output.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
+            fp8_values_base = mxfp8_rows.values.permute(2, 0, 1)
+            fp8_scale_mma_base = mxfp8_rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
                 torch.uint8
             )
-            total_tokens = int(output.values.shape[0])
+            total_tokens = int(mxfp8_rows.values.shape[0])
             cos_sin_cache = self.rotary_emb.cos_sin_cache
             fns = _opt14b_get_cake_fused_fns()
             assert fns is not None

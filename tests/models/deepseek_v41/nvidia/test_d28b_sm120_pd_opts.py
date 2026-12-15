@@ -1160,9 +1160,8 @@ def test_d28b_dspark_fused_final_norm_and_compute_logits_contract(
         inner._use_confidence_head = False
         inner.fuse_final_mhc_norm = fuse_final
 
-        outer = dspark_mod.DSparkDeepseekV4ForCausalLM.__new__(
-            dspark_mod.DSparkDeepseekV4ForCausalLM
-        )
+        dspark_cls: Any = dspark_mod.DSparkDeepseekV4ForCausalLM
+        outer = dspark_cls.__new__(dspark_cls)
         nn.Module.__init__(outer)
         outer.model = inner
         outer.specialized_decode = None

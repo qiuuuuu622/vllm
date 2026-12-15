@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """V4.1 state saving/compression and independently schedulable cache insertion."""
 
+from collections.abc import Mapping
+
 import torch
 
 from vllm.models.deepseek_v4.common.ops.fused_indexer_q import _fp32x2_to_fp4x2
@@ -1393,7 +1395,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
     q_head_padded: int,
-    launch_kwargs: dict[str, object],
+    launch_kwargs: Mapping[str, object],
     *,
     force_mode: str | None = None,
     heads_per_cta: int | None = None,

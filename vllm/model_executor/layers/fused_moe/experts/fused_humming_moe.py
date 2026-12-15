@@ -1472,7 +1472,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.quant_config = humming_quant_config
         self._sliced_humming_configs: dict[tuple[str, int], Any] = {}
         self._sliced_tuning_config_strs: dict[
-            tuple[str, int, bool, int | None, bool], str
+            tuple[str, int, bool, bool, int | None, bool], str
         ] = {}
         self._w13_fused_silu_mxfp8: bool = False
         self._w13_fused_auto_gate: bool = False
@@ -3784,6 +3784,8 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             num_valid_tokens=proc_num_valid_tokens,
         )
         use_fused_w13 = self._should_use_w13_fused_silu_mxfp8(valid_shape_m)
+        w2_scale: torch.Tensor | None
+        w2_scale_2: torch.Tensor | None
         if use_fused_w13:
             assert activation == self._w13_fused_activation
             w2_in = buffers["quanted_down_input"]

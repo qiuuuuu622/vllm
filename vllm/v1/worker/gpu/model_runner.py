@@ -1967,7 +1967,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if self.speculator is not None
                 else None
             )
-            sampler_output = self.vocab_sharded_verifier.sample(
+            sharded_output = self.vocab_sharded_verifier.sample(
                 model=self.model,
                 hidden_states=hidden_states,
                 input_batch=input_batch,
@@ -1979,9 +1979,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 draft_logits=draft_logits,
             )
             return (
-                sampler_output,
-                sampler_output.num_sampled,
-                sampler_output.num_rejected,
+                sharded_output,
+                sharded_output.num_sampled,
+                sharded_output.num_rejected,
             )
         shard_metadata = None
         global_input_batch = input_batch

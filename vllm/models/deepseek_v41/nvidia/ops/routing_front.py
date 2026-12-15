@@ -131,7 +131,8 @@ class RoutingFront:
         if (
             config.bias_vl is not None
             and (
-                input_ids.numel() < rows
+                input_ids is None
+                or input_ids.numel() < rows
                 or input_ids.dtype not in (torch.int32, torch.int64)
             )
         ) or (is_padding is not None and is_padding.numel() < rows):

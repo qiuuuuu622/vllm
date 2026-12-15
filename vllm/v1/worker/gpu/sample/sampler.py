@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Sequence
-
 import os
+from collections.abc import Sequence
+from typing import cast
 
 import numpy as np
 import torch
@@ -249,7 +249,9 @@ class Sampler:
             or len(self.logits_processors) != 3
         ):
             return False
-        logit_bias_state, penalties_state, bad_words_state = self.logits_processors
+        logit_bias_state = cast(LogitBiasState, self.logits_processors[0])
+        penalties_state = cast(PenaltiesState, self.logits_processors[1])
+        bad_words_state = cast(BadWordsState, self.logits_processors[2])
         if (
             np.any(penalties_state.use_penalty[idx_mapping_np])
             or np.any(logit_bias_state.use_logit_bias[idx_mapping_np])

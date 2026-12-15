@@ -1044,6 +1044,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     hidden_states[:ready_rows],
                     quantized_hidden_states=head_quant,
                 )
+                qr_h: torch.Tensor | QuantizedActivation
+                qr_scale_h: torch.Tensor | None
                 if (
                     qo_buf_full is not None
                     and qr_scales_buf is not None
@@ -1070,7 +1072,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                         pad_m16=False,
                         b12x_zero_scale_127=True,
                     )
-                    qr_scale_h: torch.Tensor | None = None
+                    qr_scale_h = None
                 elif qr_buf is not None and kv_buf is not None:
                     qr_raw_h, kv_raw_h = qr_kv_h.split(
                         [self.q_lora_rank, self.head_dim], dim=-1
@@ -1084,7 +1086,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                         qr_out=qr_buf[:ready_rows],
                         kv_out=kv_buf[:ready_rows],
                     )
-                    qr_h: torch.Tensor | QuantizedActivation = qr_h_t
+                    qr_h = qr_h_t
                     qr_scale_h = None
                 else:
                     qr_h, qr_scale_h, kv_h = self._split_qkv_and_norm(qr_kv_h)
@@ -1123,6 +1125,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 hidden_states[ready_rows:],
                 quantized_hidden_states=tail_quant,
             )
+            qr_t: torch.Tensor | QuantizedActivation
+            qr_scale_t: torch.Tensor | None
             if (
                 qo_buf_full is not None
                 and qr_scales_buf is not None
@@ -1152,7 +1156,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     pad_m16=qr_total_m_pad > total_rows,
                     b12x_zero_scale_127=True,
                 )
-                qr_scale_t: torch.Tensor | None = None
+                qr_scale_t = None
                 qo_full_view = qo_buf_full[:total_rows]
                 if qr_total_m_pad > total_rows:
                     _attach_opt16_padded_2d(
@@ -1442,7 +1446,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             can_fuse_query_quant,
         )
 
-        linears = [self.wq_b]
+        linears: list[nn.Module] = [self.wq_b]
         if self.indexer is not None:
             linears.append(self.indexer.wq_b)
         return can_fuse_query_quant(linears)
@@ -1453,7 +1457,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             is_b12x_query_quant_consumer,
         )
 
-        linears = [self.wq_b]
+        linears: list[nn.Module] = [self.wq_b]
         if self.indexer is not None:
             linears.append(self.indexer.wq_b)
         return is_b12x_query_quant_consumer(linears)
@@ -2033,9 +2037,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return None
         if mode == "engram" and not getattr(self, "_opt13c_engram_in_flight", False):
             return None
-        is_prequant = isinstance(qr, QuantizedActivation)
-        qr_t = qr.data if is_prequant else qr
-        qr_out_dtype = qr.orig_dtype if is_prequant else qr.dtype
+        if isinstance(qr, QuantizedActivation):
+            qr_t: torch.Tensor = qr.data
+            qr_out_dtype = qr.orig_dtype
+            is_prequant = True
+        else:
+            qr_t = qr
+            qr_out_dtype = qr.dtype
+            is_prequant = False
         if (
             not qr_t.is_cuda
             or qr_t.ndim != 2
@@ -2079,7 +2088,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return None
 
         qr_c: torch.Tensor | QuantizedActivation = (
-            qr if is_prequant else (qr if qr.is_contiguous() else qr.contiguous())
+            qr
+            if isinstance(qr, QuantizedActivation)
+            else (qr if qr.is_contiguous() else qr.contiguous())
         )
         m = int(qr_t.shape[0])
         if (m % 16) != 0 and _opt16_m16_zeropad_enabled():
@@ -2198,8 +2209,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return None
         if mode == "rope" and getattr(self, "_opt13c_engram_in_flight", False):
             return None
-        is_prequant = isinstance(qr, QuantizedActivation)
-        qr_t = qr.data if is_prequant else qr
+        qr_t = qr.data if isinstance(qr, QuantizedActivation) else qr
         if not isinstance(qr_t, torch.Tensor) or not qr_t.is_cuda or qr_t.ndim != 2:
             return None
         m = int(qr_t.shape[0])

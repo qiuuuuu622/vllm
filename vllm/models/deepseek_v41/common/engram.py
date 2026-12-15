@@ -2273,7 +2273,7 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
         if mxfp8_pad_rows > 0:
             if tok == 0:
                 padded_rows = ((mxfp8_total_rows + 127) // 128) * 128
-                k_tiles: tl.constexpr = (DIM // 32 + 3) // 4
+                pad_k_tiles: tl.constexpr = (DIM // 32 + 3) // 4
                 zero_i64 = tl.full((), 0, dtype=tl.int64)
                 sf_127 = tl.full([BLOCK_D // 32], 127, dtype=tl.uint8)
                 sf_0 = tl.zeros([BLOCK_D // 32], dtype=tl.uint8)
@@ -2291,7 +2291,7 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                             )
                         g_blk = (d_start // 32) + tl.arange(0, BLOCK_D // 32)
                         sf_off = (
-                            ((pr64 // 128) * k_tiles + (g_blk // 4)) * 512
+                            ((pr64 // 128) * pad_k_tiles + (g_blk // 4)) * 512
                             + (pr64 % 32) * 16
                             + ((pr64 // 32) % 4) * 4
                             + (g_blk % 4)

@@ -3174,12 +3174,13 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
     chunk_cap = 8
     num_tokens = 6
     hidden = 256
+    inter = 32
     num_experts = 4
     top_k = 2
     torch.manual_seed(24 + int(full_duplex))
     a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
-    w1 = torch.empty((num_experts, 1, 1), dtype=torch.bfloat16)
-    w2 = torch.empty((num_experts, 1, 1), dtype=torch.bfloat16)
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
     topk_ids = torch.stack(
         [
             torch.randperm(num_experts, dtype=torch.int32)[:top_k]
@@ -3191,7 +3192,13 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
         torch.randn((num_tokens, top_k), dtype=torch.float32), dim=-1
     )
 
-    moe_cfg = _make_moe_config(num_experts, hidden, top_k, chunk_cap)
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden=hidden,
+        inter=inter,
+        max_num_tokens=chunk_cap,
+    )
     active_stream = ["compute"]
     event_log: list[tuple[Any, ...]] = []
     timeline: list[tuple[str, ...]] = []
@@ -3249,16 +3256,19 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
     )
     pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
     pf._ev_rest_quant_done = _FakeEvent("ev_rest_q")  # type: ignore[assignment]
-    pf._ev_chunk_d = [_FakeEvent("ev_d0")]  # type: ignore[assignment]
-    pf._ev_chunk_moe = [_FakeEvent("ev_moe0")]  # type: ignore[assignment]
-    pf._ev_chunk_c = [_FakeEvent("ev_c0")]  # type: ignore[assignment]
+    ev_d: list[Any] = [_FakeEvent("ev_d0")]
+    ev_moe: list[Any] = [_FakeEvent("ev_moe0")]
+    ev_c: list[Any] = [_FakeEvent("ev_c0")]
+    pf._ev_chunk_d = ev_d
+    pf._ev_chunk_moe = ev_moe
+    pf._ev_chunk_c = ev_c
 
     moe_calls: list[tuple[str, int | None]] = []
 
-    class _RecordExperts(_SimBatchedExperts):
+    class _RecordExperts(_TrackingBatchedExperts):
         def apply_with_num_sms(self, *args: Any, num_sms: int | None = None, **kw: Any):
             moe_calls.append((active_stream[0], num_sms))
-            return self.apply(*args, **kw)
+            return super().apply(*args, **kw)
 
         def apply(self, *args: Any, **kw: Any):
             moe_calls.append((active_stream[0], None))
@@ -3280,6 +3290,8 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
             topk_weights=topk_weights,
             activation=MoEActivation.SILU,
             global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
         )
         assert spy.call_count == 0
 
@@ -3307,9 +3319,12 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
             topk_weights=topk_weights,
             activation=MoEActivation.SILU,
             global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
         )
         assert spy.call_count == 1
 
+    assert isinstance(ref_out, torch.Tensor) and isinstance(opt_out, torch.Tensor)
     assert torch.equal(opt_out, ref_out)
     assert moe_calls == [("compute", None)]
     assert timeline == [

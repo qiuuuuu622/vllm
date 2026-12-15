@@ -69,7 +69,7 @@ def _asm(result, operands, text, constraints, side_effects, loc, ip):
 @dsl_user_op
 def _ld_v4_nc(address: Int64, *, loc=None, ip=None) -> list:
     loaded = _asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
+        llvm.StructType.get_literal([T.i32()] * 4),  # type: ignore[attr-defined]
         [Int64(address).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
@@ -86,7 +86,7 @@ def _ld_v4_nc(address: Int64, *, loc=None, ip=None) -> list:
 @dsl_user_op
 def _ld_v4_global(address: Int64, *, loc=None, ip=None) -> list:
     loaded = _asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
+        llvm.StructType.get_literal([T.i32()] * 4),  # type: ignore[attr-defined]
         [Int64(address).ir_value(loc=loc, ip=ip)],
         "ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
@@ -509,11 +509,10 @@ class PcieIpcVocabAllToAll:
             return
 
         try:
-            from flashinfer.comm.cuda_ipc import (
-                barrier as ipc_barrier,
-                create_shared_buffer,
-                cudart,
-            )
+            from flashinfer.comm import cuda_ipc
+            from flashinfer.comm.cuda_ipc import create_shared_buffer, cudart
+
+            ipc_barrier = cuda_ipc.barrier  # type: ignore[attr-defined]
         except Exception as exc:
             logger.warning_once(
                 "D20 PCIe-IPC vocab all-to-all unavailable (flashinfer.comm.cuda_ipc): %s",

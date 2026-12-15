@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -876,7 +876,7 @@ class MoERunner(MoERunnerInterface):
                 and prepare_finalize is not None
                 and prepare_finalize.supports_fused_eplb()
             )
-            d15_wave_pf = None
+            d15_wave_pf: Any = None
             d15_waves_buf = None
             if routed is None:
                 # D15_FUSED_TOPK_EPLB_SPLIT: fuse dsv4_topk + EPLB + N-wave split
@@ -918,25 +918,27 @@ class MoERunner(MoERunnerInterface):
                     pf_waves = 0
                     pf_local_e = int(self.moe_config.num_local_experts)
                     pf_g2p = None
+                    pf_buffers = getattr(prepare_finalize, "buffers", None)
+                    pf_wave_counts = getattr(
+                        prepare_finalize, "_pipeline_wave_local_counts", None
+                    )
                     if (
                         prepare_finalize is not None
                         and getattr(prepare_finalize, "expert_pipeline", False)
                         and not getattr(prepare_finalize, "chunk_pipeline", False)
-                        and isinstance(getattr(prepare_finalize, "buffers", None), tuple)
-                        and len(prepare_finalize.buffers) >= 2
-                        and pf_local_e % len(prepare_finalize.buffers) == 0
-                        and int(self.moe_config.num_experts) % len(prepare_finalize.buffers) == 0
-                        and (
-                            getattr(prepare_finalize, "_pipeline_wave_local_counts", None) is None
-                            or len(set(prepare_finalize._pipeline_wave_local_counts)) == 1
-                        )
+                        and isinstance(pf_buffers, tuple)
+                        and len(pf_buffers) >= 2
+                        and pf_local_e % len(pf_buffers) == 0
+                        and int(self.moe_config.num_experts) % len(pf_buffers) == 0
+                        and (pf_wave_counts is None or len(set(pf_wave_counts)) == 1)
                     ):
-                        pf_waves = len(prepare_finalize.buffers)
+                        pf_waves = len(pf_buffers)
                         pf_g2p = getattr(prepare_finalize, "global_to_physical", None)
                         d15_wave_pf = prepare_finalize
                     if eplb_state is not None or pf_waves >= 2:
                         from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+                        assert self.router.e_score_correction_bias is not None
                         tw, ti, d15_waves_buf = dsv4_topk_eplb_split(
                             router_logits,
                             self.router.e_score_correction_bias,
@@ -988,6 +990,7 @@ class MoERunner(MoERunnerInterface):
                                     dbo_current_ubatch_id()
                                 ]
                                 if eplb_state is not None
+                                and eplb_state.num_unpadded_tokens_tensors is not None
                                 else None
                             ),
                             num_waves=pf_waves,

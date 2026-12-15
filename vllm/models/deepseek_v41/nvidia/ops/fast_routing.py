@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: ignore-errors
 """PDL-chained multi-CTA DSv4 top-k (`FastTopk`) and 1-CTA SMEM-atomic block
 alignment (`FastAlign`) in CuTe DSL for Pure-TP8 SM120 decode (`VLLM_D22_TP8_FAST_ROUTING=1`).
 

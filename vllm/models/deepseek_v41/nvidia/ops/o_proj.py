@@ -144,28 +144,32 @@ def dsv41_o_proj(
     use_default_wo_b = wo_b_proj is None
     wo_b_proj = wo_b_proj or layer._wo_b_proj
     if _is_b12x_mxfp8_rows(attn_out):
-        # OPT14B_CAKE_FUSED_MXFP8: fused CAKE epilogue already applied inv-RoPE and quantized
-        # directly into grouped MXFP8Rows; skip `_quantize_attention_inv_rope_to_tdg`.
+        # OPT14B_CAKE_FUSED_MXFP8: fused CAKE epilogue already applied inv-RoPE and
+        # quantized directly into grouped MXFP8Rows; skip
+        # `_quantize_attention_inv_rope_to_tdg`.
         attn_layer: Any = layer
+        mxfp8_rows: Any = attn_out
+        rows_values: torch.Tensor = mxfp8_rows.values
         packed_a = attn_layer.wo_a.b12x_mxfp8_packed_weight
-        # OPT16_M16_ZEROPAD: recover logical token count when OPT14-B allocated m_pad rows.
-        tokens = int(
-            getattr(attn_out.values, "_opt16_m16_logical_m", attn_out.values.shape[0])
-        )
+        # OPT16_M16_ZEROPAD: recover logical token count when OPT14-B allocated
+        # m_pad rows.
+        tokens = int(getattr(rows_values, "_opt16_m16_logical_m", rows_values.shape[0]))
         if tokens == 0:
-            z_empty = attn_out.values.new_empty(
+            z_empty = rows_values.new_empty(
                 (0, packed_a.num_groups * packed_a.out_features),
                 dtype=torch.bfloat16,
             )
             return wo_b_proj(z_empty)
         use_mma_out = use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, tokens)
         z_out = _run_grouped_dense_gemm(
-            attn_out,
+            mxfp8_rows,
             packed_a,
             tokens=tokens,
             out_dtype=torch.bfloat16,
             return_mxfp8_mma=use_mma_out,
         )
+        if isinstance(z_out, QuantizedActivation):
+            return wo_b_proj(z_out)
         if use_mma_out:
             return wo_b_proj(z_out)
         return wo_b_proj(z_out.flatten(1))
@@ -186,15 +190,15 @@ def dsv41_o_proj(
             QuantizedActivation(q, scales, o.dtype, q.shape, kMxfp8Dynamic)
         )
     if use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, int(o.shape[0])):
-        attn_layer: Any = layer
+        b12x_layer: Any = layer
         z_q = apply_b12x_mxfp8_inv_rope(
-            attn_layer.wo_a.b12x_mxfp8_packed_weight,
+            b12x_layer.wo_a.b12x_mxfp8_packed_weight,
             o,
             positions,
-            attn_layer.rotary_emb.cos_sin_cache,
-            heads_per_group=attn_layer.n_local_heads // attn_layer.n_local_groups,
-            nope_dim=attn_layer.nope_head_dim,
-            rope_dim=attn_layer.rope_head_dim,
+            b12x_layer.rotary_emb.cos_sin_cache,
+            heads_per_group=b12x_layer.n_local_heads // b12x_layer.n_local_groups,
+            nope_dim=b12x_layer.nope_head_dim,
+            rope_dim=b12x_layer.rope_head_dim,
             return_mxfp8_mma=True,
         )
         if z_q is not None:

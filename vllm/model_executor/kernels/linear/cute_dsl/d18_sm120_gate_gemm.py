@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# mypy: ignore-errors
 """D18 Target 3: SM120 CuTe-DSL Persistent TMA Turnstile Split-K BF16 Router GEMM.
 
 Marker: D18_SM120_TMA_STREAMK_GATE_GEMM_V1
@@ -22,7 +23,6 @@ Backends controlled by `VLLM_D18_SM120_GATE_GEMM`:
 from __future__ import annotations
 
 import ctypes
-import logging
 import os
 import re
 import statistics
@@ -31,11 +31,12 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from ._ll_router_common import current_cuda_stream, is_cutedsl_available
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 # D19_P1_D18_UNIFIED_GATES_V1
 D18_GATE_MIN_K = 512
@@ -2278,7 +2279,7 @@ def _build_sm120_gate_kernel_cls():
 
 _cute_gate_kernel_cls: Any = None
 _cute_gate_compiled_cache: dict[
-    tuple[int, int, bool, Sm120GateTileConfig, bool], Any
+    tuple[int, int, bool, Sm120GateTileConfig, bool, bool], Any
 ] = {}
 _sm_count_cache: dict[int, int] = {}
 _gate_partials_cache: dict[tuple[int, int], torch.Tensor] = {}

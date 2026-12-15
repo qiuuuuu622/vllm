@@ -423,7 +423,12 @@ class DSparkDeepseekV4Model(nn.Module):
             )
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
-        assert pre_mix is not None
+        assert (
+            residual is not None
+            and post_mix is not None
+            and res_mix is not None
+            and pre_mix is not None
+        )
         if self.fuse_final_mhc_norm:
             if supports_sm120_mhc_post_collapse_norm_final(
                 hidden_states,

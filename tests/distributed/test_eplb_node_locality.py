@@ -4,6 +4,7 @@
 
 from contextlib import closing
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -371,7 +372,7 @@ def test_wave_balancing_preserved_with_node_locality(
             exps = p2l_wave[0, s + off : s + off + c].numpy()
             w_loads.append(float(np.sum(w_np[exps] / cnt_np[exps])))
             off += c
-        wave_spreads.append(max(w_loads) / max(np.mean(w_loads), 1e-9))
+        wave_spreads.append(max(w_loads) / max(float(np.mean(w_loads)), 1e-9))
     assert float(np.mean(wave_spreads)) <= 1.15
 
 
@@ -691,7 +692,7 @@ def test_eplb_state_add_model_and_update_mapping_lifecycle(monkeypatch):
 
         def __init__(self) -> None:
             self.moe_layers = [_FakeLayer(), _FakeLayer()]
-            self.expert_weights = []
+            self.expert_weights: list[Any] = []
 
         def set_eplb_state(self, load_view, l2p, lrc) -> None:
             for i, layer in enumerate(self.moe_layers):

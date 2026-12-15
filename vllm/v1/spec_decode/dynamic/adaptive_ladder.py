@@ -581,8 +581,10 @@ class AdaptiveSpecLadderController:
             explicit = getattr(comp_cfg, "max_decode_cudagraph_capture_tokens", None)
             if recorded and explicit:
                 max_decode_tokens = min(int(recorded), int(explicit))
-            elif recorded or explicit:
-                max_decode_tokens = int(recorded or explicit)
+            elif recorded:
+                max_decode_tokens = int(recorded)
+            elif explicit:
+                max_decode_tokens = int(explicit)
 
         max_reqs_by_k = _resolve_cg_max_reqs_by_k(
             query_lens,

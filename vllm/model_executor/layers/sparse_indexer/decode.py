@@ -245,7 +245,7 @@ def _fused_sm120_decode_topk_tp_split(
     if local_rows < per_rank_rows:
         local_topk[local_rows:].fill_(-1)
     if local_rows > 0:
-        local_cand = (
+        cand_slice = (
             None
             if candidate_rows is None
             else candidate_rows[start * next_n : end * next_n]
@@ -259,7 +259,7 @@ def _fused_sm120_decode_topk_tp_split(
             seq_lens[start:end],
             local_topk[:local_rows],
             topk_tokens,
-            local_cand,
+            cand_slice,
             candidate_block_size,
             False,
             None,

@@ -545,6 +545,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         raise NotImplementedError
 
     _expert_pipeline_accumulate_shared_output: bool = False
+    _expert_pipeline_defer_last_combine: bool = False
 
     def supports_expert_pipeline(self) -> bool:
         """Whether `run_expert_pipeline` can execute partitioned expert waves."""
@@ -611,6 +612,8 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         shared_experts_input: SharedExpertsInput | None = None,
         accumulate_shared_output: bool | None = None,
         defer_last_combine: bool | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 

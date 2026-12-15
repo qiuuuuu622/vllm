@@ -2182,10 +2182,12 @@ def batch_update_draft_decode_swa_metadata(
     # shared-buffer case; zero stale captured pointers if any draft group holds
     # a separate buffer).
     t2r = first_md.token_to_req_indices
+    assert t2r is not None
     compute_token_to_req_indices(qsl, t2r, num_tokens, num_tokens)
     seen_t2r_ptrs = {t2r.data_ptr()}
     for _, md in entries[1:]:
         md_t2r = md.token_to_req_indices
+        assert md_t2r is not None
         ptr = md_t2r.data_ptr()
         if ptr not in seen_t2r_ptrs:
             compute_token_to_req_indices(qsl, md_t2r, num_tokens, num_tokens)
@@ -2225,8 +2227,11 @@ def batch_update_draft_decode_swa_metadata(
 
     for b, md in entries:
         if has_fi_lens:
-            md.flashinfer_decode_topk_lens = b._decode_topk_lens[:num_tokens]
-            md.flashinfer_decode_seq_lens = b._decode_seq_lens[:num_tokens]
+            tk = getattr(b, "_decode_topk_lens", None)
+            sq = getattr(b, "_decode_seq_lens", None)
+            assert tk is not None and sq is not None
+            md.flashinfer_decode_topk_lens = tk[:num_tokens]
+            md.flashinfer_decode_seq_lens = sq[:num_tokens]
         tile_sched = b.build_tile_scheduler(num_tokens)
         md.tile_sched_swaonly = tile_sched[_LAYER_TYPE_SWAONLY]
         md.tile_sched_c4a = tile_sched[_LAYER_TYPE_C4A]

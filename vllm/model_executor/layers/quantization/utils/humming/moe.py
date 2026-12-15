@@ -4,7 +4,7 @@
 
 import dataclasses
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -592,7 +592,7 @@ def _prepare_and_transform_sublayer(
             source_tensors["weight_scale"] = _pair_interleave_gate_up_n(
                 source_tensors["weight_scale"]
             )
-            layer._humming_w13_paired_gate_up = True
+            cast(Any, layer)._humming_w13_paired_gate_up = True
             logger.info_once(
                 "D18 Humming W13 fused SiLU*Mul+MXFP8: pair-interleaved w13 gate/up "
                 "weights along N (shape_n=%d, shape_k=%d, num_experts=%d).",
@@ -601,7 +601,7 @@ def _prepare_and_transform_sublayer(
                 num_experts,
             )
         else:
-            layer._humming_w13_paired_gate_up = False
+            cast(Any, layer)._humming_w13_paired_gate_up = False
     pad_n, pad_k = _pad_multiples(
         input_schema,
         sublayer_name=sublayer_name,
@@ -846,8 +846,10 @@ def prepare_humming_moe_configs_for_pre_processed(
         )
     )
 
-    layer.weight_schemas = {}
-    layer.input_schemas = {}
+    weight_schemas: dict[str, Any] = {}
+    input_schemas: dict[str, Any] = {}
+    cast(Any, layer).weight_schemas = weight_schemas
+    cast(Any, layer).input_schemas = input_schemas
     humming_configs: dict[str, LayerConfig] = {}
 
     for sublayer_name, configs in sublayer_configs.items():
@@ -899,8 +901,8 @@ def prepare_humming_moe_configs_for_pre_processed(
             layer_config=config,
             prefix=f"{sublayer_name}_",
         )
-        layer.weight_schemas[sublayer_name] = final_weight_schema
-        layer.input_schemas[sublayer_name] = final_input_schema
+        weight_schemas[sublayer_name] = final_weight_schema
+        input_schemas[sublayer_name] = final_input_schema
         humming_configs[sublayer_name] = config
 
     from vllm.model_executor.utils import is_pre_processed_w13_paired_gate_up
@@ -910,14 +912,14 @@ def prepare_humming_moe_configs_for_pre_processed(
     if paired_from_cache:
         can_pair = (
             w13_cfg_dict is not None
-            and "w13" in layer.weight_schemas
-            and "w13" in layer.input_schemas
+            and "w13" in weight_schemas
+            and "w13" in input_schemas
             and _should_pair_interleave_humming_w13(
                 layer,
                 "w13",
                 w13_cfg_dict["shape_n"],
-                layer.weight_schemas["w13"],
-                layer.input_schemas["w13"],
+                weight_schemas["w13"],
+                input_schemas["w13"],
                 has_bias,
             )
         )
@@ -928,7 +930,8 @@ def prepare_humming_moe_configs_for_pre_processed(
                 "disabled or unsupported in this worker. Ensure "
                 "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8 matches the preload daemon."
             )
-        layer._humming_w13_paired_gate_up = True
+        assert w13_cfg_dict is not None
+        cast(Any, layer)._humming_w13_paired_gate_up = True
         logger.info_once(
             "D20-1a Humming W13 fused SiLU*Mul+MXFP8: enabled for pre-processed "
             "IPC weights (shape_n=%d, shape_k=%d, num_experts=%d).",
@@ -937,7 +940,7 @@ def prepare_humming_moe_configs_for_pre_processed(
             num_experts,
         )
     else:
-        layer._humming_w13_paired_gate_up = False
+        cast(Any, layer)._humming_w13_paired_gate_up = False
         if envs.VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8:
             logger.warning_once(
                 "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8=1 is disabled for pre-processed "

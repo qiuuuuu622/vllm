@@ -295,7 +295,7 @@ def test_d26b_mlp_and_is_compiling_guards(
 
     class _CudaLikeTensor(torch.Tensor):
         @property
-        def is_cuda(self) -> bool:
+        def is_cuda(self) -> bool:  # type: ignore[override]
             return True
 
     def _cuda_like(t: torch.Tensor) -> torch.Tensor:

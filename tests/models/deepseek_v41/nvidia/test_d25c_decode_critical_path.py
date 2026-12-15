@@ -450,15 +450,13 @@ def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> 
     # Keep tiny shape so CPU allocation is instant.
     d16_bf16_lmhead._d16_lmhead_registered_shapes.clear()
     d16_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 256, 64, 2))
-    monkeypatch.setattr(
-        d16_bf16_lmhead,
-        "run_sm120_cute_bf16_lmhead",
-        lambda x, w, *, cfg=None, out=None: (
-            launched_cfgs.append(cfg),
-            d16_bf16_lmhead._cute_compiled_cache.__setitem__((256, 64, cfg), object()),
-            out,
-        )[-1],
-    )
+
+    def _fake_run_small(x: Any, w: Any, *, cfg: Any = None, out: Any = None) -> Any:
+        launched_cfgs.append(cfg)
+        d16_bf16_lmhead._cute_compiled_cache[(256, 64, cfg)] = object()
+        return out
+
+    monkeypatch.setattr(d16_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run_small)
     compiled = d16_bf16_lmhead.warm_d16_bf16_lm_head()
     assert compiled == len(d16_bf16_lmhead.d16_bf16_lm_head_tile_configs(256, 64, 2))
     assert len(launched_cfgs) == compiled
@@ -551,34 +549,52 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
     topk_calls: list[tuple[torch.dtype, bool]] = []
     rej_calls: list[dict[str, Any]] = []
 
+    def _fake_warmup_capacity(
+        dev: Any, vocab: int, dtypes: tuple[torch.dtype, ...]
+    ) -> int:
+        cap_calls.append((dev, vocab, dtypes))
+        return 2
+
+    def _fake_apply_topk_topp(
+        logits: torch.Tensor, k: Any, p: Any, temperature: Any = None
+    ) -> torch.Tensor:
+        topk_calls.append((logits.dtype, temperature is not None))
+        return logits
+
+    def _fake_rejection_sample(
+        target_logits: torch.Tensor,
+        draft_logits: Any,
+        draft_sampled: torch.Tensor,
+        cu_num_logits: Any,
+        pos: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        exp_idx: Any,
+        exp_pos: Any,
+        temp: Any,
+        seeds: Any,
+        num_spec: Any,
+        *a: Any,
+        **kw: Any,
+    ) -> tuple[None, None]:
+        rej_calls.append(
+            {
+                "logits_dtype": target_logits.dtype,
+                "draft_sampled_dtype": draft_sampled.dtype,
+                "idx_mapping_dtype": idx_mapping.dtype,
+                "pos_dtype": pos.dtype,
+                "apply_target_temp": kw["apply_target_temp"],
+                "skip_masked_vocab_blocks": kw["skip_masked_vocab_blocks"],
+            }
+        )
+        return (None, None)
+
+    monkeypatch.setattr(topk_topp_triton, "warmup_capacity", _fake_warmup_capacity)
     monkeypatch.setattr(
-        topk_topp_triton,
-        "warmup_capacity",
-        lambda dev, vocab, dtypes: cap_calls.append((dev, vocab, dtypes)) or 2,
-    )
-    monkeypatch.setattr(
-        topk_topp_triton,
-        "apply_top_k_top_p_triton",
-        lambda logits, k, p, temperature=None: (
-            topk_calls.append((logits.dtype, temperature is not None)),
-            logits,
-        )[-1],
+        topk_topp_triton, "apply_top_k_top_p_triton", _fake_apply_topk_topp
     )
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample",
-        lambda target_logits, draft_logits, draft_sampled, cu_num_logits, pos, idx_mapping, exp_idx, exp_pos, temp, seeds, num_spec, *a, **kw: (
-            rej_calls.append(
-                {
-                    "logits_dtype": target_logits.dtype,
-                    "draft_sampled_dtype": draft_sampled.dtype,
-                    "idx_mapping_dtype": idx_mapping.dtype,
-                    "pos_dtype": pos.dtype,
-                    "apply_target_temp": kw["apply_target_temp"],
-                    "skip_masked_vocab_blocks": kw["skip_masked_vocab_blocks"],
-                }
-            ),
-            (None, None),
-        )[-1],
+        _fake_rejection_sample,
     )
 
     # Mock device.type == "cuda" while keeping real CPU tensor allocation.
@@ -722,7 +738,7 @@ def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
     main_s = _FakeStream("main")
     aux0_s = _FakeStream("aux0")
     aux1_s = _FakeStream("aux1")
-    events = [_FakeEvent(f"ev{i}") for i in range(5)]
+    events: list[Any] = [_FakeEvent(f"ev{i}") for i in range(5)]
 
     monkeypatch.setattr(attn_mod, "current_stream", lambda: main_s)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
@@ -751,15 +767,17 @@ def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
         def forward_mqa(self, q, kv, positions, output):
             raise NotImplementedError
 
-        def get_padded_num_q_heads(self, num_heads):
+        @classmethod
+        def get_padded_num_q_heads(cls, num_heads: int) -> int:
             return num_heads
 
     layer = object.__new__(_ConcreteAttn)
     layer.use_pcp = False
     layer.n_local_heads = 64
     layer.head_dim = 512
-    layer.aux_stream_list = [aux0_s, aux1_s]  # type: ignore[assignment]
-    layer.ln_events = events  # type: ignore[assignment]
+    aux_streams: list[Any] = [aux0_s, aux1_s]
+    layer.aux_stream_list = aux_streams
+    layer.ln_events = events
     layer.rotary_emb = object()
     layer.indexer_rotary_emb = object()
 
@@ -1159,9 +1177,12 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
     )
     pf._ev_prep_done = _FakeEvent("prep")  # type: ignore[assignment]
     pf._ev_moe_entry = _FakeEvent("moe_entry")  # type: ignore[assignment]
-    pf._ev_wave_d = [_FakeEvent(f"d{i}") for i in range(3)]  # type: ignore[assignment]
-    pf._ev_wave_moe = [_FakeEvent(f"m{i}") for i in range(3)]  # type: ignore[assignment]
-    pf._ev_wave_c = [_FakeEvent(f"c{i}") for i in range(3)]  # type: ignore[assignment]
+    ev_wave_d: list[Any] = [_FakeEvent(f"d{i}") for i in range(3)]
+    ev_wave_moe: list[Any] = [_FakeEvent(f"m{i}") for i in range(3)]
+    ev_wave_c: list[Any] = [_FakeEvent(f"c{i}") for i in range(3)]
+    pf._ev_wave_d = ev_wave_d
+    pf._ev_wave_moe = ev_wave_moe
+    pf._ev_wave_c = ev_wave_c
     monkeypatch.setattr(pf, "_ensure_wave_events", lambda _n: None)
     monkeypatch.setattr(pf, "_get_wave_dispatch_out", lambda *a, **kw: None)
     monkeypatch.setattr(
@@ -1189,7 +1210,7 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
 
     class _CudaLikeTensor(torch.Tensor):
         @property
-        def is_cuda(self) -> bool:
+        def is_cuda(self) -> bool:  # type: ignore[override]
             return True
 
     a1 = torch.zeros((4, 4096), dtype=torch.bfloat16).as_subclass(_CudaLikeTensor)
