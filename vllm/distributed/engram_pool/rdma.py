@@ -133,11 +133,23 @@ def node_id() -> str:
 
 
 def pick_device() -> str:
-    """This GPU's RDMA device: the active one closest to it (see `_nearest`).
-    GPUs with the same closest devices take them round-robin."""
+    """This GPU's RDMA device: honor explicit HCA pinning (`VLLM_ENGRAM_RDMA_HCA`
+    or `NCCL_IB_HCA`), else pick the active mlx5 device closest to this GPU."""
     devices = verbs.active_devices()
     if not devices:
         raise RuntimeError("Engram pool RDMA transport found no active RDMA device")
+    hca_env = os.environ.get("VLLM_ENGRAM_RDMA_HCA") or os.environ.get("NCCL_IB_HCA")
+    if hca_env:
+        wanted = [
+            tok.strip().lstrip("=").split(":", 1)[0]
+            for tok in hca_env.split(",")
+            if tok.strip() and not tok.strip().startswith("^")
+        ]
+        matched = [d for d in wanted if d in devices]
+        if len(matched) == 1:
+            return matched[0]
+        if matched:
+            devices = matched
     nearest = [
         _nearest(devices, gpu) for gpu in range(torch.accelerator.device_count())
     ]

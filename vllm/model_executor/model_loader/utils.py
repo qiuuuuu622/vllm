@@ -450,7 +450,11 @@ def build_model_from_processed_weights(
         # embed_tokens / lm_head); the source ran it, this process did not.
         for name, value in attrs.items():
             setattr(model, name, value)
-        with weights_already_processed():
+        with weights_already_processed(
+            w13_paired_gate_up=bool(
+                attrs.get("_humming_w13_paired_gate_up", False)
+            )
+        ):
             process_weights_after_loading(model, model_config, target_device)
         _materialize_remaining_meta_tensors(
             model, torch.device(target_device.type, device_index)

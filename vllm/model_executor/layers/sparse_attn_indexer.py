@@ -1481,10 +1481,23 @@ class SparseAttnIndexer(CustomOp):
             and parallel_config.tensor_parallel_size > 1
             and self.dcp_world_size == 1
         ):
-            # The TP-split decode all-gathers each rank's int32 top-k rows;
-            # declare them so the PCIe IPC all-gather tunes their width.
-            self.tp_all_gather_width = topk_tokens
+            # The TP-split decode all-gathers each rank's int32 top-k rows
+            # (and packed top-k + candidate blocks on candidate source layers);
+            # declare them so the PCIe IPC all-gather tunes their widths.
             self.tp_all_gather_dtype = torch.int32
+            if (
+                envs.VLLM_D19_SM120_INDEXER_TP_SPLIT
+                and self.candidate_write
+                and self.candidate_blocks is not None
+            ):
+                packed_w = topk_tokens + int(self.candidate_blocks.shape[1])
+                self.tp_all_gather_width = packed_w
+                self.tp_all_gather_widths = [
+                    (topk_tokens, torch.int32),
+                    (packed_w, torch.int32),
+                ]
+            else:
+                self.tp_all_gather_width = topk_tokens
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         self.cp_group_name: str | None = None

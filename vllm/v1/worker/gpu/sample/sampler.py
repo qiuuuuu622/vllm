@@ -3,6 +3,8 @@
 
 from collections.abc import Sequence
 
+import os
+
 import numpy as np
 import torch
 
@@ -222,7 +224,48 @@ class Sampler:
         )
         return sampler_output
 
-    def apply_sampling_params(
+    @staticmethod
+    def _d15_bf16_sampler_enabled() -> bool:
+        return os.environ.get("VLLM_D15_BF16_SAMPLER", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    def _can_use_d15_bf16_inplace(
+        self,
+        logits: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        skip_top_k_top_p: bool,
+    ) -> bool:
+        # D15_BF16_SAMPLER: keep BF16 logits in place with FP32-register math
+        # and deferred temperature whenever no value-mutating processor is active.
+        if (
+            not self._d15_bf16_sampler_enabled()
+            or not logits.is_cuda
+            or logits.dtype != torch.bfloat16
+            or self.return_sampling_mask
+            or len(self.logits_processors) != 3
+        ):
+            return False
+        logit_bias_state, penalties_state, bad_words_state = self.logits_processors
+        if (
+            np.any(penalties_state.use_penalty[idx_mapping_np])
+            or np.any(logit_bias_state.use_logit_bias[idx_mapping_np])
+            or np.any(bad_words_state.num_bad_words.np[idx_mapping_np] > 0)
+            or np.any(self.thinking_budget_state.use_thinking_budget[idx_mapping_np])
+        ):
+            return False
+        if not skip_top_k_top_p:
+            from vllm.triton_utils import HAS_TRITON
+            from vllm.v1.sample.ops import topk_topp_triton
+
+            if not (HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1])):
+                return False
+        return True
+
+    def apply_sampling_params_with_deferred_temp(
         self,
         logits: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
@@ -233,9 +276,26 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
-    ) -> torch.Tensor:
+        allow_bf16_inplace: bool = False,
+    ) -> tuple[torch.Tensor, bool]:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
-            return logits
+            return logits, False
+
+        if allow_bf16_inplace and self._can_use_d15_bf16_inplace(
+            logits, idx_mapping_np, skip_top_k_top_p
+        ):
+            # Keep original BF16 logits in-place; skip 70MB->140MB FP32 copy and
+            # defer temperature division into FP32 registers of downstream kernels.
+            self.sampling_states.apply_min_p(
+                logits, expanded_idx_mapping, idx_mapping_np, defer_temperature=True
+            )
+            if not skip_top_k_top_p:
+                logits = self.sampling_states.apply_top_k_top_p(
+                    logits, expanded_idx_mapping, idx_mapping_np, defer_temperature=True
+                )
+            temp_np = self.sampling_states.temperature.np[idx_mapping_np]
+            deferred_temp = bool(np.any((temp_np != 0.0) & (temp_np != 1.0)))
+            return logits, deferred_temp
 
         # Copy logits to a new FP32 tensor.
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
@@ -267,12 +327,41 @@ class Sampler:
         self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
 
         if skip_top_k_top_p:
-            return logits
+            return logits, False
 
         # Apply top_k and/or top_p. This might or might not return a new tensor.
-        return self.sampling_states.apply_top_k_top_p(
-            logits, expanded_idx_mapping, idx_mapping_np
+        return (
+            self.sampling_states.apply_top_k_top_p(
+                logits, expanded_idx_mapping, idx_mapping_np
+            ),
+            False,
         )
+
+    def apply_sampling_params(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        input_ids: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        seq_lens_upper_bound_np: np.ndarray,
+        skip_top_k_top_p: bool = False,
+    ) -> torch.Tensor:
+        logits, _ = self.apply_sampling_params_with_deferred_temp(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=skip_top_k_top_p,
+            allow_bf16_inplace=False,
+        )
+        return logits
 
     def sample(
         self,
@@ -286,17 +375,6 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        processed_logits = self.apply_sampling_params(
-            logits,
-            expanded_idx_mapping,
-            idx_mapping,
-            idx_mapping_np,
-            pos,
-            input_ids,
-            expanded_local_pos,
-            seq_lens_upper_bound_np,
-            skip_top_k_top_p=True,
-        )
         top_k, top_p = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np
         )
@@ -313,6 +391,24 @@ class Sampler:
             self.use_flashinfer or self.use_xpu_sampler
         ) and fused_sampler_eligible
 
+        # Allow in-place BF16 only when raw logprobs won't be read after and
+        # fused FlashInfer/XPU sampler won't require pre-scaled FP32 logits.
+        allow_bf16 = (not return_logprobs) and (not use_fused_sampler)
+        processed_logits, deferred_temp = (
+            self.apply_sampling_params_with_deferred_temp(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                skip_top_k_top_p=True,
+                allow_bf16_inplace=allow_bf16,
+            )
+        )
+
         return self._sample_random(
             processed_logits,
             expanded_idx_mapping,
@@ -321,6 +417,7 @@ class Sampler:
             top_k,
             top_p,
             use_fused_sampler,
+            deferred_temp=deferred_temp,
         )
 
     def _sample_random(
@@ -332,6 +429,7 @@ class Sampler:
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
         use_fused_sampler: bool,
+        deferred_temp: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
             if self.use_flashinfer:
@@ -341,14 +439,23 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+            row_temp = (
+                self.sampling_states.get_deferred_row_temperature(
+                    expanded_idx_mapping, idx_mapping_np
+                )
+                if deferred_temp
+                else None
+            )
+            processed_logits = apply_top_k_top_p(
+                processed_logits, top_k, top_p, temperature=row_temp
+            )
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,
                 self.sampling_states.temperature.gpu,
                 self.sampling_states.seeds.gpu,
                 pos,
-                apply_temperature=False,
+                apply_temperature=deferred_temp,
                 is_drafting=False,
                 use_fp64=self.use_fp64_gumbel,
             )

@@ -48,7 +48,13 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.dp_prefill_hold import ROW_SIZE as PREFILL_HOLD_ROW_SIZE
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.dp_prefill_pace import (
+    PACE_ROW_SIZE,
+    DPPrefillPacer,
+    parse_dp_prefill_pace_config,
+)
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.itl_prefill_budget import PrefillItlBudgetController
 from vllm.v1.core.sched.output import (
@@ -67,7 +73,9 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.residual_sjf import (
+    AdaptiveAgedConfig,
     get_prefill_token_limits,
+    parse_adaptive_aged_config,
     residual_sjf_key,
 )
 from vllm.v1.core.sched.utils import check_stop, fair_shares, remove_all
@@ -101,6 +109,11 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.spec_decode.dynamic.adaptive_ladder import (
+    AdaptiveSpecLadderController,
+    check_multi_dp_adaptive_safety,
+    parse_adaptive_spec_config,
+)
 from vllm.v1.spec_decode.dynamic.controller import DynamicSpeculationController
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -120,7 +133,9 @@ class _PoolBlocks(NamedTuple):
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
-    dynamic_spec_controller: DynamicSpeculationController | None = None
+    dynamic_spec_controller: (
+        DynamicSpeculationController | AdaptiveSpecLadderController | None
+    ) = None
     is_dsv41_encoder_only_prefill: bool = False
     is_dsv41_cache_only_prefill: bool = False
     itl_prefill_budget: PrefillItlBudgetController | None = None
@@ -438,10 +453,69 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             elif speculative_config.num_speculative_tokens_per_batch_size:
-                self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
-                    speculative_config.num_speculative_tokens_per_batch_size,
-                    vllm_max_batch_size=self.scheduler_config.max_num_seqs,
-                    vllm_num_speculative_tokens=self.num_spec_tokens,
+                if envs.VLLM_D23_ADAPTIVE_SPEC_LADDER:
+                    raw_cfg = envs.VLLM_D23_ADAPTIVE_SPEC_CONFIG
+                    adaptive_cfg = (
+                        parse_adaptive_spec_config(raw_cfg) if raw_cfg else None
+                    )
+                    dp_size = int(
+                        getattr(vllm_config.parallel_config, "data_parallel_size", 1)
+                    )
+                    async_sched = bool(
+                        getattr(self.scheduler_config, "async_scheduling", False)
+                    )
+                    varlen_decode = bool(
+                        getattr(
+                            speculative_config, "enable_adaptive_verification", False
+                        )
+                    )
+                    allow_multi_dp_async = bool(
+                        adaptive_cfg is not None and adaptive_cfg.allow_multi_dp_async
+                    )
+                    dp_safe, dp_msg = check_multi_dp_adaptive_safety(
+                        dp_size=dp_size,
+                        async_scheduling=async_sched,
+                        varlen_decode=varlen_decode,
+                        allow_multi_dp_async=allow_multi_dp_async,
+                    )
+                    if dp_msg is not None:
+                        logger.warning_once("%s", dp_msg)
+                    if dp_safe:
+                        self.dynamic_spec_controller = (
+                            AdaptiveSpecLadderController.from_vllm_config(
+                                vllm_config,
+                                max_batch_size=self.scheduler_config.max_num_seqs,
+                                max_k=self.num_spec_tokens,
+                                num_new_sampled_tokens=max(
+                                    1, self.num_sampled_tokens_per_step
+                                ),
+                                config=adaptive_cfg,
+                            )
+                        )
+                        logger.info_once(
+                            "Adaptive SPEC_LADDER enabled "
+                            "(VLLM_D23_ADAPTIVE_SPEC_LADDER=1): "
+                            "max_reqs_by_k=%s config=%s",
+                            str(self.dynamic_spec_controller.max_reqs_by_k),
+                            str(self.dynamic_spec_controller.config),
+                        )
+                    else:
+                        self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+                            speculative_config.num_speculative_tokens_per_batch_size,
+                            vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                            vllm_num_speculative_tokens=self.num_spec_tokens,
+                        )
+                else:
+                    self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+                        speculative_config.num_speculative_tokens_per_batch_size,
+                        vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                        vllm_num_speculative_tokens=self.num_spec_tokens,
+                    )
+            elif envs.VLLM_D23_ADAPTIVE_SPEC_LADDER:
+                logger.warning_once(
+                    "VLLM_D23_ADAPTIVE_SPEC_LADDER=1 ignored because "
+                    "num_speculative_tokens_per_batch_size is not configured "
+                    "(multi-K CUDA graphs are required)."
                 )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -508,6 +582,57 @@ class Scheduler(SchedulerInterface):
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
+        # D24 (#15): Cross-DP prefill chunk pacer (default OFF).
+        self.dp_prefill_pacer: DPPrefillPacer | None = None
+        if envs.VLLM_D24_DP_PREFILL_PACE:
+            if (
+                self.parallel_config.data_parallel_size > 1
+                and self.scheduler_config.enable_chunked_prefill
+                and vllm_config.model_config.is_moe
+            ):
+                pace_cfg = parse_dp_prefill_pace_config(
+                    envs.VLLM_D24_DP_PREFILL_PACE_CONFIG
+                )
+                self.dp_prefill_pacer = DPPrefillPacer(
+                    self,
+                    chunk_unit=envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS or 2048,
+                    config=pace_cfg,
+                )
+                logger.info_once(
+                    "D24 DP prefill pace enabled (VLLM_D24_DP_PREFILL_PACE=1): "
+                    "max=%d, min=%d, align=%d, skew=%.2f, sat=%.2f, solo_esc=%d",
+                    self.dp_prefill_pacer.policy.max_budget,
+                    self.dp_prefill_pacer.policy.min_tokens,
+                    self.dp_prefill_pacer.policy.align_tokens,
+                    pace_cfg.skew_ratio,
+                    pace_cfg.saturate_ratio,
+                    pace_cfg.solo_escalate_steps,
+                )
+            else:
+                logger.warning_once(
+                    "VLLM_D24_DP_PREFILL_PACE=1 ignored: requires MoE with "
+                    "data_parallel_size > 1 and enable_chunked_prefill=True."
+                )
+        # D24 (#15): Adaptive aged-lane escalation for residual_sjf (default OFF).
+        self._sjf_adaptive_aged_config: AdaptiveAgedConfig | None = None
+        if envs.VLLM_D24_SJF_ADAPTIVE_AGED:
+            if self.scheduler_config.residual_sjf_preempt_prefills:
+                self._sjf_adaptive_aged_config = parse_adaptive_aged_config(
+                    envs.VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG
+                )
+                logger.info_once(
+                    "D24 residual_sjf adaptive aged lane enabled: "
+                    "base=%.2f, max=%.2f, ramp_mult=%.2f, starvation_mult=%.2f",
+                    self.scheduler_config.residual_sjf_aged_budget_fraction,
+                    self._sjf_adaptive_aged_config.max_fraction,
+                    self._sjf_adaptive_aged_config.ramp_mult,
+                    self._sjf_adaptive_aged_config.starvation_mult,
+                )
+            else:
+                logger.warning_once(
+                    "VLLM_D24_SJF_ADAPTIVE_AGED=1 ignored: requires "
+                    "--residual-sjf-preempt-prefills."
+                )
         self.itl_prefill_budget = (
             PrefillItlBudgetController(
                 target_tpot_ms=self.scheduler_config.prefill_target_tpot_ms,
@@ -529,6 +654,22 @@ class Scheduler(SchedulerInterface):
             max(0, envs.VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_MAX_QUEUE)
             if self.boundary_replay_coalesce_steps > 1
             else 0
+        )
+        self.boundary_replay_soft_max_tokens = (
+            max(0, envs.VLLM_DSV41_BOUNDARY_REPLAY_SOFT_MAX_TOKENS)
+            if is_dsv41_boundary_decode
+            else 0
+        )
+        self.boundary_replay_escalate_queue = max(
+            1, envs.VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_QUEUE
+        )
+        self.boundary_replay_escalate_step_tokens = max(
+            1, envs.VLLM_DSV41_BOUNDARY_REPLAY_ESCALATE_STEP_TOKENS
+        )
+        self.boundary_replay_whole_request = (
+            bool(envs.VLLM_DSV41_BOUNDARY_REPLAY_WHOLE_REQUEST)
+            if is_dsv41_boundary_decode
+            else False
         )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
@@ -944,6 +1085,16 @@ class Scheduler(SchedulerInterface):
             token_budget = 0
         if self.pp_microbatch_cap is not None and token_budget > 0:
             token_budget = self.pp_microbatch_cap.apply(token_budget)
+        dp_pace_capped = False
+        if self.dp_prefill_pacer is not None and token_budget > 0:
+            planned_decodes = (
+                self._planned_running_decode_tokens()
+                if any(not r.is_prefill_chunk for r in self.running)
+                else 0
+            )
+            token_budget, dp_pace_capped = self.dp_prefill_pacer.apply_token_budget(
+                token_budget, planned_decode_tokens=planned_decodes
+            )
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
@@ -1414,8 +1565,10 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        step_replay_budget_initial: int | None = None
         if self.replay_budget is not None:
             exact_budget = self._step_replay_token_budget(scheduled_decode_tokens)
+            step_replay_budget_initial = exact_budget
             replay_token_budget = (
                 max(0, exact_budget - scheduled_running_replay_tokens)
                 if exact_budget is not None
@@ -1874,6 +2027,26 @@ class Scheduler(SchedulerInterface):
                         )
                     )
                 )
+                waiting_boundary_end = (
+                    num_computed_tokens
+                    if (did_prefix_cache_lookup and boundary_loaded)
+                    else request.boundary_replay_end
+                )
+                waiting_boundary_rem = (
+                    max(0, waiting_boundary_end - effective_computed_tokens)
+                    if waiting_boundary_end > effective_computed_tokens
+                    else 0
+                )
+                defer_partial_boundary = (
+                    self.boundary_replay_whole_request
+                    and replay_token_budget is not None
+                    and is_waiting_replay
+                    and waiting_boundary_rem > replay_token_budget
+                    and (
+                        step_replay_budget_initial is None
+                        or waiting_boundary_rem <= step_replay_budget_initial
+                    )
+                )
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert (
@@ -1888,7 +2061,7 @@ class Scheduler(SchedulerInterface):
                     or (
                         replay_token_budget is not None
                         and is_waiting_replay
-                        and replay_token_budget <= 0
+                        and (replay_token_budget <= 0 or defer_partial_boundary)
                     )
                 ):
                     if request_queue is self.async_kv_waiting:
@@ -2449,9 +2622,16 @@ class Scheduler(SchedulerInterface):
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if len(num_scheduled_tokens) > 0:
             if self.dynamic_spec_controller is not None:
+                active_batch_size = (
+                    max(len(num_scheduled_tokens), len(self.running))
+                    if isinstance(
+                        self.dynamic_spec_controller, AdaptiveSpecLadderController
+                    )
+                    else len(num_scheduled_tokens)
+                )
                 num_spec_tokens_to_schedule = (
                     self.dynamic_spec_controller.select_num_spec_tokens(
-                        len(num_scheduled_tokens)
+                        active_batch_size
                     )
                 )
             elif self.dynamic_sd_lookup is not None:
@@ -2527,6 +2707,26 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+        if self.dp_prefill_pacer is not None and dp_pace_capped:
+            has_compute_work = (
+                total_num_scheduled_tokens == 0
+                and not defer_prefills
+                and num_async_kv_loads == 0
+                and (
+                    any(not self._needs_no_more_steps(r) for r in self.running)
+                    or any(
+                        self._can_start_waiting(r)
+                        for r in itertools.islice(
+                            itertools.chain(self.kv_holding_waiting, self.waiting), 8
+                        )
+                    )
+                )
+            )
+            self.dp_prefill_pacer.on_scheduled(
+                total_num_scheduled_tokens,
+                was_capped=dp_pace_capped,
+                has_compute_work=has_compute_work,
+            )
         if itl_budget is not None:
             step_ran_prefill = (
                 prefill_scheduled
@@ -3280,6 +3480,7 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
         step_accepted_spec_tokens = 0
         step_verified_spec_tokens = 0
+        step_spec_bernoulli_trials = 0
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -3376,8 +3577,12 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
                     if num_verified > 0:
-                        step_accepted_spec_tokens += min(num_accepted, num_verified)
+                        accepted_verified = min(num_accepted, num_verified)
+                        step_accepted_spec_tokens += accepted_verified
                         step_verified_spec_tokens += num_verified
+                        step_spec_bernoulli_trials += min(
+                            accepted_verified + 1, num_verified
+                        )
 
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
@@ -3602,6 +3807,7 @@ class Scheduler(SchedulerInterface):
             self.dynamic_spec_controller.observe_acceptance(
                 num_accepted=step_accepted_spec_tokens,
                 num_drafted=step_verified_spec_tokens,
+                num_trials=step_spec_bernoulli_trials,
             )
         if itl_budget is not None:
             if itl_decoding_reqs > 0:
@@ -3885,6 +4091,7 @@ class Scheduler(SchedulerInterface):
             draft_slots,
             self.scheduler_config.residual_sjf_aged_budget_fraction,
             is_async_load_fn=self._will_start_async_kv_load,
+            adaptive_aged_config=self._sjf_adaptive_aged_config,
         )
 
     def _waiting_prefill_candidates(self) -> Iterable[Request]:
@@ -4255,13 +4462,41 @@ class Scheduler(SchedulerInterface):
         return max(threshold, max_num_batched_tokens // num_eligible_reqs)
 
     def collect_dp_state(self) -> Sequence[float] | None:
-        return None if self.prefill_hold is None else self.prefill_hold.local_row()
+        hold = self.prefill_hold
+        pacer = self.dp_prefill_pacer
+        if hold is None and pacer is None:
+            return None
+        if pacer is None:
+            assert hold is not None
+            return hold.local_row()
+        if hold is None:
+            return pacer.local_row()
+        return (*hold.local_row(), *pacer.local_row())
 
     def update_dp_state(
         self, scheduler_states: list[list[float]], all_idle: bool
     ) -> None:
-        if self.prefill_hold is not None:
-            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
+        hold = self.prefill_hold
+        pacer = self.dp_prefill_pacer
+        if hold is not None and pacer is not None:
+            expected = PREFILL_HOLD_ROW_SIZE + PACE_ROW_SIZE
+            if all(len(row) == expected for row in scheduler_states):
+                hold.on_dp_sync(
+                    [row[:PREFILL_HOLD_ROW_SIZE] for row in scheduler_states],
+                    idle=all_idle,
+                )
+                pacer.on_dp_sync(
+                    [row[PREFILL_HOLD_ROW_SIZE:] for row in scheduler_states],
+                    idle=all_idle,
+                )
+            else:
+                hold.on_dp_sync([], idle=True)
+                pacer.on_dp_sync([], idle=True)
+            return
+        if hold is not None:
+            hold.on_dp_sync(scheduler_states, idle=all_idle)
+        elif pacer is not None:
+            pacer.on_dp_sync(scheduler_states, idle=all_idle)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -4530,7 +4765,24 @@ class Scheduler(SchedulerInterface):
             and any(not req.is_prefill_chunk for req in self.running)
         ):
             decode_tokens = 1
-        return self.replay_budget.step_budget(decode_tokens)
+        budget = self.replay_budget.step_budget(decode_tokens)
+        soft_max = self.boundary_replay_soft_max_tokens
+        if budget is not None and soft_max > 0 and decode_tokens > 0:
+            # Pace steady-state boundary replay to `soft_max` per rank so all
+            # 24 DP ranks stay tight in L20..39 CUDA graph buckets (<=448/512)
+            # with bounded cross-rank skew and 3x smaller hot-expert bursts.
+            # Escalate smoothly when ready backlog reaches `escalate_queue` so
+            # sustained 72K+ admission never stalls.
+            escalate_q = self.boundary_replay_escalate_queue
+            step_tok = self.boundary_replay_escalate_step_tokens
+            max_extra_steps = max(0, (budget - soft_max + step_tok - 1) // step_tok)
+            ready = self._count_ready_boundary_replays(escalate_q + max_extra_steps)
+            if ready < escalate_q:
+                paced = soft_max
+            else:
+                paced = soft_max + (ready - escalate_q + 1) * step_tok
+            budget = min(budget, paced)
+        return budget
 
     def _planned_running_decode_tokens(self) -> int:
         """Estimate decode tokens eligible to schedule from `self.running`."""

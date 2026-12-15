@@ -141,8 +141,14 @@ class DynamicSpeculationController:
             cap = min(cap, threshold_cap)
         return self._snap_depth(max(self.min_k, min(self.max_k, cap)))
 
-    def observe_acceptance(self, num_accepted: int, num_drafted: int) -> float:
+    def observe_acceptance(
+        self,
+        num_accepted: int,
+        num_drafted: int,
+        num_trials: int | None = None,
+    ) -> float:
         """Update the acceptance-rate EMA from a verified step."""
+        del num_trials
         if num_drafted <= 0:
             return self._acceptance_ema
         rate = max(0.0, min(1.0, num_accepted / num_drafted))

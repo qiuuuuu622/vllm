@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import torch
 import torch.distributed as dist
 
+from vllm import envs
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
@@ -148,6 +149,23 @@ def sync_cudagraph_and_dp_padding(
         )
         return synced_desc, None
 
+    diag_enabled = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0
+    raw_dp_max = int(num_tokens_across_dp.max()) if diag_enabled else 0
+    raw_dp_sum = int(num_tokens_across_dp.sum()) if diag_enabled else 0
+    raw_dp_ranks = int(num_tokens_across_dp.numel()) if diag_enabled else 1
+
+    def _record_cg_diag(desc: BatchExecutionDescriptor) -> None:
+        if diag_enabled:
+            from vllm.distributed.eplb.diag import record_step_cg_padding
+
+            record_step_cg_padding(
+                raw_num_tokens=num_tokens,
+                cg_padded_tokens=desc.num_tokens,
+                dp_max_tokens=raw_dp_max,
+                dp_raw_sum=raw_dp_sum,
+                dp_size=raw_dp_ranks,
+            )
+
     synced_num_reqs = int(num_reqs_across_dp.max())
     if torch.all(allow_ubatching_across_dp == 1):
         # This rank voted too, so its caller passed a config.
@@ -196,6 +214,7 @@ def sync_cudagraph_and_dp_padding(
                 )
             # Refresh the token count to include CUDA graph padding.
             ubatch_num_tokens = ubatch_desc.num_tokens
+            _record_cg_diag(ubatch_desc)
             is_piecewise = ubatch_desc.cg_mode == CUDAGraphMode.PIECEWISE
             return ubatch_desc, DPSyncState(
                 num_tokens_across_dp=torch.full_like(
@@ -249,6 +268,7 @@ def sync_cudagraph_and_dp_padding(
             )
         if synced_desc.cg_mode != CUDAGraphMode.NONE:
             num_tokens_across_dp_full[:] = synced_desc.num_tokens
+            _record_cg_diag(synced_desc)
             # PIECEWISE graphs have no uniform/varlen decode contract; clear
             # decode-only hints so idle ranks (`InputBatch.make_dummy`) and
             # speculators reusing `dp_sync_state` stay on PIECEWISE as well.
@@ -266,13 +286,15 @@ def sync_cudagraph_and_dp_padding(
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
+    eager_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE,
+        num_tokens=num_tokens,
+        num_reqs=num_reqs,
+        num_active_loras=desired_batch_desc.num_active_loras,
+    )
+    _record_cg_diag(eager_desc)
     return (
-        BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.NONE,
-            num_tokens=num_tokens,
-            num_reqs=num_reqs,
-            num_active_loras=desired_batch_desc.num_active_loras,
-        ),
+        eager_desc,
         DPSyncState(
             num_tokens_across_dp=num_tokens_across_dp_full,
             uniform_token_count=synced_uniform_token_count,
@@ -394,6 +416,16 @@ def dispatch_cg_and_sync_dp(
         ):
             batch_desc = replace(
                 batch_desc, num_ubatches=get_num_ubatches(parallel_config)
+            )
+        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0 and num_tokens > 0:
+            from vllm.distributed.eplb.diag import record_step_cg_padding
+
+            record_step_cg_padding(
+                raw_num_tokens=num_tokens,
+                cg_padded_tokens=batch_desc.num_tokens,
+                dp_max_tokens=num_tokens,
+                dp_raw_sum=num_tokens,
+                dp_size=1,
             )
         return batch_desc, None
 

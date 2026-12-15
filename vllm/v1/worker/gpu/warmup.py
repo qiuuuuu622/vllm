@@ -701,21 +701,26 @@ def warmup_kernels(
             serving_start = time.perf_counter()
             run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
             serving_s = time.perf_counter() - serving_start
+        _warmup_bf16_sampler_and_rejection_kernels(model_runner)
+        _warmup_boundary_cache_loaders(model_runner)
     variants_start = time.perf_counter()
     num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
+    num_triton += _warmup_batch_shard_sampler_kernels(model_runner)
     num_gemv = 0
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
+    num_lmhead = _warmup_d16_bf16_lm_head_kernels()
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
-        "specializations %.2f s (%d Triton, %d GEMV compiled)",
+        "specializations %.2f s (%d Triton, %d GEMV, %d D16-LMHead compiled)",
         sampling_s,
         greedy_s,
         serving_s,
         time.perf_counter() - variants_start,
         num_triton,
         num_gemv,
+        num_lmhead,
     )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
@@ -725,6 +730,249 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+
+
+def _warmup_d16_bf16_lm_head_kernels() -> int:
+    """Pre-compile reachable `D16Sm120Bf16LmHeadKernel` CuTe-DSL tiles."""
+    d16_lmhead = sys.modules.get(
+        "vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead"
+    )
+    if d16_lmhead is None:
+        return 0
+    warm_fn = getattr(d16_lmhead, "warm_d16_bf16_lm_head", None)
+    if not callable(warm_fn):
+        return 0
+    return int(warm_fn())
+
+
+def _warmup_boundary_cache_loaders(model_runner: GPUModelRunner) -> int:
+    """Compile `_load_boundary_cache_split_kernel` / `_load_boundary_cache_kernel`
+    on bound boundary caches so first P->D Boundary Replay has zero Triton JIT."""
+    caches: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _collect(obj: Any) -> None:
+        if obj is not None and id(obj) not in seen_ids and hasattr(obj, "warmup_load"):
+            seen_ids.add(id(obj))
+            caches.append(obj)
+
+    model_state = getattr(model_runner, "model_state", None)
+    if model_state is not None:
+        _collect(getattr(model_state, "_boundary_cache", None))
+    model = getattr(model_runner, "model", None)
+    if model is not None and hasattr(model, "modules"):
+        for mod in model.modules():
+            _collect(mod)
+
+    compiled = 0
+    for cache in caches:
+        compiled += int(cache.warmup_load())
+    return compiled
+
+
+def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> int:
+    """Warm BF16 top-k/top-p (`_levels_kernel`, `_filter_kernel`, `_CAPACITY`)
+    and BF16 speculative rejection/resampling (`_resample_kernel`, etc.) paths.
+
+    Standard warmup runs `SamplingParams.for_sampler_warmup()` (which carries
+    penalties/logit_bias -> FP32 logits) and `greedy=True` (`APPLY_TARGET_TEMP=
+    False`, `SKIP_MASKED_BLOCKS=False`), leaving live `VLLM_D15_BF16_SAMPLER=1`
+    clean-sampling paths uncompiled until scoring.
+    """
+    if (
+        not HAS_TRITON
+        or not getattr(model_runner, "is_last_pp_rank", False)
+        or getattr(model_runner, "is_pooling_model", False)
+        or getattr(model_runner, "sampler", None) is None
+        or getattr(model_runner, "device", None) is None
+        or model_runner.device.type != "cuda"
+    ):
+        return 0
+
+    model_dtype = model_runner.model_config.dtype
+    if model_dtype not in (torch.bfloat16, torch.float16):
+        return 0
+
+    vocab_size = int(model_runner.model_config.get_vocab_size())
+    device = model_runner.device
+    compiled = 0
+
+    # 1. Warm Triton top-k/top-p kernels + cooperative capacity for model_dtype.
+    from vllm.v1.sample.ops import topk_topp_triton
+
+    if topk_topp_triton._supported_device():
+        topk_topp_triton.warmup_capacity(device, vocab_size, (torch.float32, model_dtype))
+        warm_rows = 2
+        dummy_logits = torch.zeros((warm_rows, vocab_size), dtype=model_dtype, device=device)
+        k_t = torch.full((warm_rows,), min(50, vocab_size), dtype=torch.int32, device=device)
+        p_t = torch.full((warm_rows,), 0.95, dtype=torch.float32, device=device)
+        temp_t = torch.full((warm_rows,), 0.6, dtype=torch.float32, device=device)
+        topk_topp_triton.apply_top_k_top_p_triton(
+            dummy_logits.clone(), k_t, p_t, temperature=temp_t
+        )
+        topk_topp_triton.apply_top_k_top_p_triton(
+            dummy_logits.clone(), k_t, p_t, temperature=None
+        )
+        compiled += 2
+
+    # 2. Warm BF16 rejection_sample (`_compute_local_logits_stats_kernel`,
+    #    `_rejection_kernel`, `_resample_kernel`, `_insert_resampled_kernel`)
+    #    across APPLY_TARGET_TEMP x SKIP_MASKED_BLOCKS variants.
+    spec_cfg = getattr(model_runner, "speculative_config", None)
+    rs = getattr(model_runner, "rejection_sampler", None)
+    if (
+        spec_cfg is not None
+        and not getattr(spec_cfg, "prefill_context_kv_only", False)
+        and rs is not None
+        and getattr(rs, "watermark_key", None) is None
+    ):
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+            rejection_sample,
+        )
+
+        num_spec = int(rs.num_speculative_steps)
+        if num_spec > 0:
+            q_len = num_spec + 1
+            draft_logits = getattr(
+                getattr(model_runner, "speculator", None), "draft_logits", None
+            )
+            if draft_logits is not None and getattr(
+                draft_logits, "is_vocab_sharded", False
+            ):
+                draft_logits = None
+            max_reqs = int(model_runner.scheduler_config.max_num_seqs)
+            if draft_logits is not None and getattr(draft_logits, "values", None) is not None:
+                max_reqs = min(max_reqs, int(draft_logits.values.shape[0]))
+            num_reqs = min(2, max(1, max_reqs))
+            num_logits = num_reqs * q_len
+            target_logits = torch.zeros(
+                (num_logits, vocab_size), dtype=model_dtype, device=device
+            )
+            draft_sampled = torch.zeros(num_logits, dtype=torch.int32, device=device)
+            cu_num_logits = torch.arange(
+                0, num_logits + 1, q_len, dtype=torch.int32, device=device
+            )
+            pos = torch.arange(num_logits, dtype=torch.int64, device=device)
+            idx_mapping = torch.arange(num_reqs, dtype=torch.int64, device=device)
+            expanded_idx_mapping = idx_mapping.repeat_interleave(q_len)
+            expanded_local_pos = torch.arange(
+                q_len, dtype=torch.int32, device=device
+            ).repeat(num_reqs)
+            temp_buf = torch.full((num_reqs,), 0.6, dtype=torch.float32, device=device)
+            draft_temp_buf = torch.full(
+                (num_reqs,), 1.0, dtype=torch.float32, device=device
+            )
+            seeds_buf = torch.zeros((num_reqs,), dtype=torch.int64, device=device)
+            synth_rates = getattr(rs, "synthetic_conditional_rates", None)
+            synth_allowed = (
+                torch.ones(num_logits, dtype=torch.bool, device=device)
+                if synth_rates is not None
+                else None
+            )
+            for apply_target_temp, skip_masked_blocks in (
+                (True, True),
+                (False, True),
+                (True, False),
+            ):
+                rejection_sample(
+                    target_logits,
+                    draft_logits,
+                    draft_sampled,
+                    cu_num_logits,
+                    pos,
+                    idx_mapping,
+                    expanded_idx_mapping,
+                    expanded_local_pos,
+                    temp_buf,
+                    seeds_buf,
+                    num_spec,
+                    synth_rates,
+                    synthetic_draft_allowed=synth_allowed,
+                    draft_temperature=draft_temp_buf,
+                    use_fp64=bool(rs.sampler.use_fp64_gumbel),
+                    use_block_verification=bool(rs.use_block_verification),
+                    fly_window_size=int(rs.fly_window_size),
+                    fly_entropy_threshold=float(rs.fly_entropy_threshold),
+                    fly_entropy_top_k=int(rs.fly_entropy_top_k),
+                    skip_masked_vocab_blocks=skip_masked_blocks,
+                    apply_target_temp=apply_target_temp,
+                )
+                compiled += 1
+
+    return compiled
+
+
+def _warmup_batch_shard_sampler_kernels(model_runner: GPUModelRunner) -> int:
+    """Compile batch-sharded sampler pack/unpack Triton kernels for every
+    power-of-two `BLOCK_SIZE` up to `decode_query_len` and stride class.
+
+    Warmup steps only launch `K = num_spec_steps` and `K = 0` (and small steps
+    with `num_reqs < tp_size` skip `_pack_sampler_output_kernel` on higher TP
+    ranks where `local_output` is None), leaving intermediate dynamic
+    speculative decoding tiers (`BLOCK_SIZE` in `2, 4, ...`) or unvisited ranks
+    to cold-JIT during live serving.
+    """
+    if (
+        not HAS_TRITON
+        or getattr(model_runner, "batch_sharder", None) is None
+        or getattr(model_runner, "sampler", None) is None
+    ):
+        return 0
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+    )
+    from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample.batch_shard import (
+        _pack_sampler_output_kernel,
+        _unpack_gathered_output_kernel,
+    )
+
+    max_block = triton.next_power_of_2(max(1, int(model_runner.decode_query_len)))
+    block_sizes: list[int] = []
+    bs = 1
+    while bs <= max_block:
+        block_sizes.append(bs)
+        bs <<= 1
+
+    gather_num_nans = bool(getattr(model_runner.sampler, "compute_nans", False))
+    i64 = TritonWarmupTensor(torch.int64, aligned=True)
+    i32 = TritonWarmupTensor(torch.int32, aligned=True)
+    nan_arg = i32 if gather_num_nans else None
+    cu_arg = i32 if gather_num_nans else None
+
+    compiled = 0
+    for block_size in block_sizes:
+        packed_stride = block_size + 2 + int(gather_num_nans)
+        for stride_rep in (1, 2, 16):
+            _pack_sampler_output_kernel.warmup(
+                i64,
+                packed_stride,
+                i64,
+                stride_rep,
+                i32,
+                i32,
+                nan_arg,
+                cu_arg,
+                block_size,
+                block_size,
+                BLOCK_SIZE=block_size,
+                grid=(1,),
+            )
+            compiled += 1
+        _unpack_gathered_output_kernel.warmup(
+            i64,
+            packed_stride,
+            i64,
+            i64,
+            i32,
+            i32,
+            nan_arg,
+            block_size,
+            BLOCK_SIZE=block_size,
+            grid=(1,),
+        )
+        compiled += 1
+    return compiled
 
 
 def _tp_all_gather() -> Callable[[Any], list[Any]] | None:

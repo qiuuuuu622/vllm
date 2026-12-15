@@ -46,6 +46,9 @@ _SIZING_FIELDS = (
     "model_config.enforce_eager",
     # Each data-parallel rank profiles its own device, so it keeps its own plan.
     "parallel_config.data_parallel_index",
+    # --- STARTUP_PLAN_KV_EXTRA_SIZING ---
+    # DeepSeek-V4.1 boundary decoder CG sizes / replay budgets live here.
+    "kv_transfer_config.kv_connector_extra_config",
 )
 
 # Free memory at startup moves by a few 2 MiB driver pages between otherwise
@@ -124,15 +127,43 @@ def agree_on_plan(
     return None
 
 
+# --- STARTUP_PLAN_DP_LOCKSTEP_START ---
 def _gather_votes(vote: list[int]) -> tuple[int, list[list[int]]]:
-    """This rank's index and the vote of every rank in the world group."""
-    world = get_world_group() if torch.distributed.is_initialized() else None
-    if world is None or world.world_size == 1:
+    """This rank's index and the vote of every rank across TP*PP*DP.
+
+    Under DP > 1 (e.g. c33 Decode TP=1, DP=24, EP=24), `profile_run()` runs
+    DP/EP collectives (`sync_cudagraph_and_dp_padding` + EP all2all). Every DP
+    rank must therefore vote in lockstep with `world_group` so partial plan
+    hits across DP ranks cannot deadlock.
+    """
+    if not torch.distributed.is_initialized():
         return 0, [vote]
-    votes = torch.zeros(world.world_size, len(vote), dtype=torch.int64)
-    votes[world.rank_in_group] = torch.tensor(vote, dtype=torch.int64)
-    torch.distributed.all_reduce(votes, group=world.cpu_group)
-    return world.rank_in_group, votes.tolist()
+
+    from vllm.distributed.parallel_state import get_dp_group
+
+    world = get_world_group()
+    w_size = world.world_size if world is not None else 1
+    w_rank = world.rank_in_group if world is not None else 0
+
+    world_votes = torch.zeros(w_size, len(vote), dtype=torch.int64)
+    world_votes[w_rank] = torch.tensor(vote, dtype=torch.int64)
+    if world is not None and w_size > 1:
+        torch.distributed.all_reduce(world_votes, group=world.cpu_group)
+
+    dp = None
+    try:
+        dp = get_dp_group()
+    except Exception:
+        dp = None
+    if dp is None or dp.world_size <= 1:
+        return w_rank, world_votes.tolist()
+
+    all_votes = torch.zeros(dp.world_size, w_size, len(vote), dtype=torch.int64)
+    all_votes[dp.rank_in_group] = world_votes
+    torch.distributed.all_reduce(all_votes, group=dp.cpu_group)
+    global_rank = dp.rank_in_group * w_size + w_rank
+    return global_rank, all_votes.reshape(-1, len(vote)).tolist()
+# --- STARTUP_PLAN_DP_LOCKSTEP_END ---
 
 
 def _describe(rank: int, vote: list[int]) -> str:

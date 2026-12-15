@@ -350,6 +350,11 @@ def local_cpus(device: str) -> set[int]:
 
 def _pick_gid_index(device: str) -> int:
     """RoCE v2 with an IPv4-mapped address if present, else index 0 (IB)."""
+    gid_env = os.environ.get("VLLM_ENGRAM_RDMA_GID_INDEX") or os.environ.get(
+        "NCCL_IB_GID_INDEX"
+    )
+    if gid_env is not None and gid_env.strip() != "":
+        return int(gid_env)
     best = 0
     for index in range(16):
         try:
@@ -397,6 +402,13 @@ class Device:
         self.mtu, self.lid = port.active_mtu, port.lid
         self.is_ib = port.link_layer == IBV_LINK_LAYER_INFINIBAND
         self.gid_index = _pick_gid_index(name)
+        tc_env = (
+            os.environ.get("VLLM_ENGRAM_RDMA_TC")
+            or os.environ.get("NCCL_IB_TC")
+            or os.environ.get("UCX_IB_TRAFFIC_CLASS")
+            or "0"
+        )
+        self.traffic_class = int(tc_env)
         self.gid = ibv_gid()
         if lib.ibv_query_gid(self.context, 1, self.gid_index, self.gid):
             raise RuntimeError(f"ibv_query_gid({name}) failed")
@@ -415,7 +427,11 @@ class Device:
         return 128 << self.mtu
 
     def describe(self) -> str:
-        kind = "InfiniBand" if self.is_ib else f"RoCE, GID index {self.gid_index}"
+        kind = (
+            "InfiniBand"
+            if self.is_ib
+            else f"RoCE, GID index {self.gid_index}, TC {self.traffic_class}"
+        )
         return f"{self.name} ({kind}, MTU {self.mtu_bytes})"
 
     def address(self) -> tuple[bytes, int]:
@@ -507,6 +523,7 @@ class Device:
             rtr.ah_attr.grh.dgid.raw[:] = gid
             rtr.ah_attr.grh.sgid_index = self.gid_index
             rtr.ah_attr.grh.hop_limit = 64
+            rtr.ah_attr.grh.traffic_class = self.traffic_class
         rts = ibv_qp_attr(
             qp_state=IBV_QPS_RTS,
             max_rd_atomic=self.rd_atomic,

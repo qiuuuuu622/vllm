@@ -23,12 +23,14 @@ from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     rope_quant_unsupported_reason,
 )
 from vllm.models.deepseek_v4.sparse_mla import (
+    _C128A_TOPK_ALIGNMENT,
     DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
     DeepseekV4SparseMLAMetadataBuilder,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_dspark_swa_index_width,
@@ -44,14 +46,34 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE = 128 * 1024 * 1024
+_flashinfer_dsv4_workspace_bytes = _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE
 _flashinfer_dsv4_workspace_by_device: dict[torch.device, torch.Tensor] = {}
+
+
+def sm120_splitk_workspace_bytes(
+    padded_heads: int,
+    required_topk: int,
+    extra_topk: int,
+) -> int:
+    """Split-K decode workspace bytes (bf16 partials + fp32 LSEs, <=64 tokens)."""
+    splits = cdiv(required_topk, 64) + cdiv(extra_topk, 64)
+    return 64 * padded_heads * (splits * (512 * 2 + 4) + 4)
+
+
+def _require_flashinfer_dsv4_workspace_bytes(num_bytes: int) -> None:
+    """Raise the shared workspace size. Call before the first get."""
+    global _flashinfer_dsv4_workspace_bytes
+    if num_bytes > _flashinfer_dsv4_workspace_bytes:
+        # Never reallocate: captured CUDA graphs hold the buffer's address.
+        assert not _flashinfer_dsv4_workspace_by_device
+        _flashinfer_dsv4_workspace_bytes = num_bytes
 
 
 def get_flashinfer_dsv4_workspace(device: torch.device) -> torch.Tensor:
     workspace = _flashinfer_dsv4_workspace_by_device.get(device)
     if workspace is None:
         workspace = torch.zeros(
-            _FLASHINFER_DSV4_WORKSPACE_BUFFER_SIZE,
+            _flashinfer_dsv4_workspace_bytes,
             dtype=torch.uint8,
             device=device,
         )
@@ -666,6 +688,19 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 "Install a FlashInfer build containing "
                 "flashinfer-ai/flashinfer#4380."
             )
+        extra_topk = {
+            4: vllm_config.model_config.hf_config.index_topk,
+            128: round_up(
+                cdiv(vllm_config.model_config.max_model_len, 128),
+                _C128A_TOPK_ALIGNMENT,
+            ),
+        }.get(self.compress_ratio, 0)
+        # Split-K decode needs bf16 partials and fp32 LSEs for up to 64 tokens.
+        _require_flashinfer_dsv4_workspace_bytes(
+            sm120_splitk_workspace_bytes(
+                self.padded_heads, required_topk, extra_topk
+            )
+        )
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
         # Per-tensor FP8 cache path scales.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:

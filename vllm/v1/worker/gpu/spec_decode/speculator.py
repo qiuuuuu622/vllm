@@ -404,12 +404,37 @@ class DraftModelSpeculator(BaseSpeculator):
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
+        Under `VLLM_D27_TP8_SHARDED_VERIFY=1` (vocab-sharded verification), each
+        TP rank caches only its local `[vocab_start, vocab_start + shard_width)`
+        columns for every request (`[max_num_reqs, num_steps, shard_width]`),
+        avoiding both draft and target `all_to_all_vocab_shards` transfers.
+
         Under batch-sharded sampling, the rank that verifies a request is the
         only one that reads its draft logits, so each TP rank keeps just the
         rows of the requests it owns. See DraftLogitsCache.
         """
+        from vllm.v1.worker.gpu.spec_decode.vocab_shard_runner import (
+            resolve_dspark_vocab_shard_layout,
+        )
+
         parallel_config = self.vllm_config.parallel_config
         dtype, fill = self.draft_logits_spec(self.vllm_config)
+        vocab_layout = resolve_dspark_vocab_shard_layout(
+            self.vllm_config, target_model, self, vocab_size=self.vocab_size
+        )
+        if vocab_layout is not None:
+            self.draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                vocab_layout.shard_width,
+                dtype=dtype,
+                fill=fill,
+                device=self.device,
+                vocab_sharded=True,
+                vocab_start=vocab_layout.vocab_start,
+                valid_vocab_width=vocab_layout.valid_width,
+            )
+            return
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
             self.num_speculative_steps,
@@ -611,7 +636,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 if dcp_local_seq_lens is None
                 else dcp_local_seq_lens[:num_reqs_padded]
             ),
-            max_seq_len=min(self.draft_max_seq_len, self.max_model_len),
+            # A FULL replay runs kernels captured with max_model_len (see
+            # capture), so its metadata must be built for the same length.
+            max_seq_len=self.max_model_len
+            if batch_desc.cg_mode == CUDAGraphMode.FULL
+            else min(self.draft_max_seq_len, self.max_model_len),
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=self.kv_cache_config,
@@ -857,9 +886,41 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
-        for groups in self.attn_groups:
-            for group in groups:
-                group.update_draft_decode_metadata(attn_metadata)
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            DeepseekSparseSWAMetadataBuilder,
+            batch_update_draft_decode_swa_metadata,
+            d15_batch_swa_metadata_enabled,
+        )
+
+        if d15_batch_swa_metadata_enabled():
+            swa_entries = []
+            other_groups = []
+            for groups in self.attn_groups:
+                for group in groups:
+                    if not group.metadata_builders:
+                        continue
+                    builder = group.get_metadata_builder()
+                    md = attn_metadata.get(group.layer_names[0])
+                    if (
+                        isinstance(builder, DeepseekSparseSWAMetadataBuilder)
+                        and md is not None
+                    ):
+                        swa_entries.append((group, builder, md))
+                    else:
+                        other_groups.append(group)
+            if len(swa_entries) >= 2 and batch_update_draft_decode_swa_metadata(
+                [(b, md) for _, b, md in swa_entries]
+            ):
+                for group in other_groups:
+                    group.update_draft_decode_metadata(attn_metadata)
+            else:
+                for groups in self.attn_groups:
+                    for group in groups:
+                        group.update_draft_decode_metadata(attn_metadata)
+        else:
+            for groups in self.attn_groups:
+                for group in groups:
+                    group.update_draft_decode_metadata(attn_metadata)
 
     def _map_kernel_block_tables(self) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""

@@ -527,7 +527,24 @@ def build_attn_metadata(
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
-    token_to_req_indices: torch.Tensor | None = None
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+        batch_build_decode_swa_metadata,
+        d15_batch_swa_metadata_enabled,
+        d15_get_shared_token_to_req,
+        d15_set_shared_token_to_req,
+    )
+
+    _d15_batch_swa = d15_batch_swa_metadata_enabled() and not for_cudagraph_capture
+    _d15_qsl_ptr = int(query_start_loc_gpu.data_ptr())
+    token_to_req_indices: torch.Tensor | None = (
+        d15_get_shared_token_to_req(_d15_qsl_ptr, num_tokens)
+        if _d15_batch_swa
+        else None
+    )
+    _d15_pending_swa: list[
+        tuple[Any, Any, CommonAttentionMetadata, dict[str, Any]]
+    ] = []
     # Mamba groups with the same spec and builder differ only in their state
     # indices (when no detached prefill checkpoints are attached), so later
     # groups re-gather those from the first group's metadata. Also at capture,
@@ -610,6 +627,34 @@ def build_attn_metadata(
                     if model_specific_attn_metadata is not None
                     else {}
                 )
+                if (
+                    _d15_batch_swa
+                    and isinstance(
+                        attn_metadata_builder, DeepseekSparseSWAMetadataBuilder
+                    )
+                    and set(attn_metadata_extra_kwargs.keys()).issubset(
+                        {"replay_start"}
+                    )
+                ):
+                    if common_attn_metadata._token_to_req_indices_cache is None:
+                        # Serial-first producer invariant: if this SWA group
+                        # precedes any non-SWA token_to_req producer (matching
+                        # `for_cudagraph_capture=True`), populate ITS OWN
+                        # persistent `token_to_req_indices` buffer right now so
+                        # later non-SWA builders reuse the exact capture-time
+                        # buffer address instead of writing a different buffer.
+                        common_attn_metadata.token_to_req_indices(
+                            attn_metadata_builder.token_to_req_indices
+                        )
+                    _d15_pending_swa.append(
+                        (
+                            attn_group,
+                            attn_metadata_builder,
+                            common_attn_metadata,
+                            attn_metadata_extra_kwargs,
+                        )
+                    )
+                    continue
                 metadata = attn_group.build_metadata(
                     common_attn_metadata, ubatch_idx, **attn_metadata_extra_kwargs
                 )
@@ -618,4 +663,29 @@ def build_attn_metadata(
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+    if _d15_pending_swa:
+        if token_to_req_indices is not None:
+            _d15_pending_swa[0][2]._token_to_req_indices_cache = token_to_req_indices
+        batched = batch_build_decode_swa_metadata(
+            [
+                (b, c, kw.get("replay_start"))
+                for _, b, c, kw in _d15_pending_swa
+            ]
+        )
+        if batched is not None:
+            for (ag, _, _, _), md in zip(_d15_pending_swa, batched):
+                for layer_name in ag.layer_names:
+                    attn_metadata[layer_name] = md
+            token_to_req_indices = _d15_pending_swa[0][2]._token_to_req_indices_cache
+        else:
+            for ag, _, c, kw in _d15_pending_swa:
+                if token_to_req_indices is not None:
+                    c._token_to_req_indices_cache = token_to_req_indices
+                md = ag.build_metadata(c, ubatch_idx, **kw)
+                token_to_req_indices = c._token_to_req_indices_cache
+                for layer_name in ag.layer_names:
+                    attn_metadata[layer_name] = md
+    if _d15_batch_swa and token_to_req_indices is not None:
+        if d15_get_shared_token_to_req(_d15_qsl_ptr, num_tokens) is None:
+            d15_set_shared_token_to_req(token_to_req_indices, _d15_qsl_ptr)
     return attn_metadata

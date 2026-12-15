@@ -3162,3 +3162,160 @@ def test_chunk_pipeline_green_ctx_split_first_last_w2_full_sm():
     assert ("wait", "compute", "ev_w13_last") in event_log
     assert ("wait", "compute", "ev_c2") in event_log
     assert ("record", "compute", "ev_moe3") in event_log
+
+
+@pytest.mark.parametrize("full_duplex", [False, True])
+def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
+    """D24 (#15): VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK=1 routes num_chunks==1
+    through run_chunk_pipeline with D(0) on disp_stream, full-SM MoE(0) on
+    compute_stream (no GreenCtx SM cap), and C(0) on comb_stream."""
+    import vllm.envs as envs
+
+    chunk_cap = 8
+    num_tokens = 6
+    hidden = 256
+    num_experts = 4
+    top_k = 2
+    torch.manual_seed(24 + int(full_duplex))
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16)
+    w1 = torch.empty((num_experts, 1, 1), dtype=torch.bfloat16)
+    w2 = torch.empty((num_experts, 1, 1), dtype=torch.bfloat16)
+    topk_ids = torch.stack(
+        [
+            torch.randperm(num_experts, dtype=torch.int32)[:top_k]
+            for _ in range(num_tokens)
+        ],
+        dim=0,
+    )
+    topk_weights = torch.softmax(
+        torch.randn((num_tokens, top_k), dtype=torch.float32), dim=-1
+    )
+
+    moe_cfg = _make_moe_config(num_experts, hidden, top_k, chunk_cap)
+    active_stream = ["compute"]
+    event_log: list[tuple[Any, ...]] = []
+    timeline: list[tuple[str, ...]] = []
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_event(self, ev: Any) -> None:
+            event_log.append(("wait", self.name, ev.tag))
+
+    class _FakeEvent:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def record(self, stream: Any) -> None:
+            event_log.append(("record", stream.name, self.tag))
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(stream: Any):
+        prev = active_stream[0]
+        active_stream[0] = stream.name
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    comp_s = _FakeStream("compute")
+    disp_s = _FakeStream("disp")
+    comb_s = _FakeStream("comb")
+    moe_s = _FakeStream("moe_green")
+
+    num_slots = 3 if full_duplex else 2
+    bufs = tuple(
+        _SimRdmaMoeAlltoAll(
+            capacity=chunk_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            timeline=timeline,
+            slot_name=f"s{i}",
+            active_stream_getter=lambda: active_stream[0],
+        )
+        for i in range(num_slots)
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=bufs,
+        max_tokens_per_rank=chunk_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+        pipeline_comm_stream=disp_s,  # type: ignore[arg-type]
+        pipeline_combine_stream=comb_s if full_duplex else None,  # type: ignore[arg-type]
+        pipeline_moe_stream=None if full_duplex else moe_s,  # type: ignore[arg-type]
+        pipeline_moe_green_sms=None if full_duplex else 156,
+        chunk_pipeline_comm_sms=(32, 32),
+    )
+    pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
+    pf._ev_rest_quant_done = _FakeEvent("ev_rest_q")  # type: ignore[assignment]
+    pf._ev_chunk_d = [_FakeEvent("ev_d0")]  # type: ignore[assignment]
+    pf._ev_chunk_moe = [_FakeEvent("ev_moe0")]  # type: ignore[assignment]
+    pf._ev_chunk_c = [_FakeEvent("ev_c0")]  # type: ignore[assignment]
+
+    moe_calls: list[tuple[str, int | None]] = []
+
+    class _RecordExperts(_SimBatchedExperts):
+        def apply_with_num_sms(self, *args: Any, num_sms: int | None = None, **kw: Any):
+            moe_calls.append((active_stream[0], num_sms))
+            return self.apply(*args, **kw)
+
+        def apply(self, *args: Any, **kw: Any):
+            moe_calls.append((active_stream[0], None))
+            return super().apply(*args, **kw)
+
+    experts = _RecordExperts(
+        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1
+    )
+    kernel = mk.FusedMoEKernel(pf, experts)
+
+    # Default OFF: num_chunks==1 bypasses run_chunk_pipeline.
+    monkeypatch.setattr(envs, "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", False)
+    with mock.patch.object(pf, "run_chunk_pipeline", wraps=pf.run_chunk_pipeline) as spy:
+        ref_out = kernel.apply(
+            hidden_states=a1,
+            w1=w1,
+            w2=w2,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+        )
+        assert spy.call_count == 0
+
+    # Opt-in ON: num_chunks==1 enters run_chunk_pipeline with side-stream comm
+    # and uncontended full-SM MoE(0) on compute_stream.
+    timeline.clear()
+    event_log.clear()
+    moe_calls.clear()
+    monkeypatch.setattr(envs, "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", True)
+    with (
+        mock.patch.object(pf, "_use_pipeline_cuda_streams", return_value=True),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma."
+            "current_stream",
+            return_value=comp_s,
+        ),
+        mock.patch("torch.cuda.stream", side_effect=_fake_stream_ctx),
+        mock.patch.object(pf, "run_chunk_pipeline", wraps=pf.run_chunk_pipeline) as spy,
+    ):
+        opt_out = kernel.apply(
+            hidden_states=a1,
+            w1=w1,
+            w2=w2,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+        )
+        assert spy.call_count == 1
+
+    assert torch.equal(opt_out, ref_out)
+    assert moe_calls == [("compute", None)]
+    assert timeline == [
+        ("dispatch", "disp", "s0", str(num_tokens)),
+        ("combine", "comb" if full_duplex else "disp", "s0", str(num_tokens)),
+    ]
+    assert ("wait", "compute", "ev_d0") in event_log
+    assert ("record", "compute", "ev_moe0") in event_log
+    assert ("wait", "compute", "ev_c0") in event_log

@@ -172,6 +172,9 @@ class ExpertTokensMetadata:
     rank_expert_offset: int | None = None
     expert_input_alignment: int | None = None
     """Alignment of input rows already grouped by expert, including padding."""
+    expert_offsets: torch.Tensor | None = None
+    """Optional CSR exclusive prefix offsets `[num_local_experts + 1]` (int32)
+    for compact 2D grouped-contiguous dispatch layouts."""
 
     @staticmethod
     def make_from_list(
@@ -570,6 +573,9 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         shared_experts_input: SharedExpertsInput | None = None,
         l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
+        allow_split_shared_experts: bool = True,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -1932,7 +1938,7 @@ class FusedMoEKernelModularImpl:
             and self.fused_experts.finalize_weight_and_reduce_impl().is_noop()
         )
 
-    def _num_token_chunks(self, local_num_tokens: int, chunk_cap: int) -> int:
+    def _max_token_count_across_dp(self, local_num_tokens: int) -> int:
         max_tokens = local_num_tokens
         if is_forward_context_available():
             ctx = get_forward_context()
@@ -1944,6 +1950,10 @@ class FusedMoEKernelModularImpl:
                 ubatch_max = max((s.num_tokens for s in ctx.ubatch_slices), default=0)
                 if ubatch_max > max_tokens:
                     max_tokens = ubatch_max
+        return max_tokens
+
+    def _num_token_chunks(self, local_num_tokens: int, chunk_cap: int) -> int:
+        max_tokens = self._max_token_count_across_dp(local_num_tokens)
         if max_tokens <= chunk_cap:
             return 1
         return cdiv(max_tokens, chunk_cap)
@@ -2181,9 +2191,21 @@ class FusedMoEKernelModularImpl:
                 unsupported_reasons.append("LoRA is active")
             if eplb_state is not None:
                 unsupported_reasons.append("fused EPLB state was passed")
-            if a1_scale is not None:
+            if a1_scale is not None and (
+                not self.prepare_finalize.supports_prequantized_input()
+                or a1_scale2 is not None
+            ):
                 unsupported_reasons.append("pre-quantized a1_scale was passed")
-            if local_num_experts < 2 or local_num_experts % 2 != 0:
+            # --- D17_UNEVEN_WAVE_GUARD_FIX ---
+            _pf_waves = getattr(
+                self.prepare_finalize, "_pipeline_wave_local_counts", None
+            )
+            if _pf_waves is not None:
+                if len(_pf_waves) < 2 or sum(_pf_waves) != local_num_experts:
+                    unsupported_reasons.append(
+                        f"local_num_experts={local_num_experts} != sum(wave_local_counts={_pf_waves})"
+                    )
+            elif local_num_experts < 2 or local_num_experts % 2 != 0:
                 unsupported_reasons.append(
                     f"local_num_experts={local_num_experts} is not even >= 2"
                 )
@@ -2221,6 +2243,9 @@ class FusedMoEKernelModularImpl:
                         ),
                         l2_prefetcher=pipeline_l2_prefetcher,
                         accumulate_shared_output=False,
+                        allow_split_shared_experts=False,
+                        a1_scale=None if a1_scale is None else a1_scale[start:end],
+                        in_dtype=in_dtype,
                     )
                 return output
             return self.prepare_finalize.run_expert_pipeline(
@@ -2238,17 +2263,64 @@ class FusedMoEKernelModularImpl:
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
                 l2_prefetcher=pipeline_l2_prefetcher,
+                a1_scale=a1_scale,
+                in_dtype=in_dtype,
             )
-        if num_chunks > 1:
-            assert chunk_cap is not None
-            assert not accumulate_output, (
-                "Token-chunked modular MoE does not support accumulate_output=True."
+        pipeline_num_chunks = num_chunks
+        pipeline_chunk_cap = chunk_cap
+        if (
+            chunk_cap is not None
+            and chunk_cap > 0
+            and not accumulate_output
+            and envs.VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+            and self.prepare_finalize.supports_chunk_pipeline()
+            and not dbo_enabled()
+            and not apply_router_weight_on_input
+            and (
+                a1_scale is None
+                or self.prepare_finalize.supports_prequantized_input()
             )
+            and a1_scale2 is None
+            and eplb_state is None
+            and getattr(self.fused_experts, "_lora_context", None) is None
+            and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+                plan_adaptive_rdma_chunks,
+            )
+
+            pipeline_num_chunks, pipeline_chunk_cap = plan_adaptive_rdma_chunks(
+                self._max_token_count_across_dp(a1.size(0)),
+                chunk_cap,
+                adaptive=True,
+                target_chunks=envs.VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS,
+                min_split_tokens=envs.VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS,
+                min_chunk_tokens=envs.VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS,
+            )
+
+        use_single_chunk_pipeline = (
+            pipeline_num_chunks == 1
+            and pipeline_chunk_cap is not None
+            and pipeline_chunk_cap > 0
+            and not accumulate_output
+            and envs.VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK
+        )
+        if pipeline_num_chunks > 1 or use_single_chunk_pipeline:
+            assert chunk_cap is not None and pipeline_chunk_cap is not None
+            if pipeline_num_chunks > 1:
+                assert not accumulate_output, (
+                    "Token-chunked modular MoE does not support "
+                    "accumulate_output=True."
+                )
+            # D18_PREFILL_QUANT_FUSION: allow pre-quantized MXFP8 input in chunk_pipeline
             if (
                 self.prepare_finalize.supports_chunk_pipeline()
                 and not dbo_enabled()
                 and not apply_router_weight_on_input
-                and a1_scale is None
+                and (
+                    a1_scale is None
+                    or self.prepare_finalize.supports_prequantized_input()
+                )
                 and a1_scale2 is None
                 and eplb_state is None
                 and getattr(self.fused_experts, "_lora_context", None) is None
@@ -2266,43 +2338,46 @@ class FusedMoEKernelModularImpl:
                     local_num_experts=local_num_experts,
                     expert_map=expert_map,
                     fused_experts=self.fused_experts,
-                    chunk_cap=chunk_cap,
-                    num_chunks=num_chunks,
+                    chunk_cap=pipeline_chunk_cap,
+                    num_chunks=pipeline_num_chunks,
                     shared_experts=shared_experts,
                     shared_experts_input=shared_experts_input,
-                )
-            num_local_tokens = a1.size(0)
-            for chunk_idx in range(num_chunks):
-                start = min(chunk_idx * chunk_cap, num_local_tokens)
-                end = min((chunk_idx + 1) * chunk_cap, num_local_tokens)
-                is_last_chunk = chunk_idx == num_chunks - 1
-                chunk_out = self._run_chunk(
-                    a1=a1[start:end],
-                    a1_scale=None if a1_scale is None else a1_scale[start:end],
-                    a1_scale2=None if a1_scale2 is None else a1_scale2[start:end],
+                    a1_scale=a1_scale,
                     in_dtype=in_dtype,
-                    w1=w1,
-                    w2=w2,
-                    topk_ids=topk_ids[start:end],
-                    topk_weights=topk_weights[start:end],
-                    activation=activation,
-                    global_num_experts=global_num_experts,
-                    local_num_experts=local_num_experts,
-                    expert_map=expert_map,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    apply_router_weight_in_prepare=apply_router_weight_in_prepare,
-                    shared_experts=shared_experts if is_last_chunk else None,
-                    shared_experts_input=(
-                        shared_experts_input if is_last_chunk else None
-                    ),
-                    eplb_state=eplb_state,
-                    output=output[start:end],
-                    accumulate_output=False,
                 )
-                assert not isinstance(chunk_out, UnfinalizedMoEOutput), (
-                    "Token-chunked modular MoE cannot return UnfinalizedMoEOutput."
-                )
-            return output
+            if num_chunks > 1:
+                num_local_tokens = a1.size(0)
+                for chunk_idx in range(num_chunks):
+                    start = min(chunk_idx * chunk_cap, num_local_tokens)
+                    end = min((chunk_idx + 1) * chunk_cap, num_local_tokens)
+                    is_last_chunk = chunk_idx == num_chunks - 1
+                    chunk_out = self._run_chunk(
+                        a1=a1[start:end],
+                        a1_scale=None if a1_scale is None else a1_scale[start:end],
+                        a1_scale2=None if a1_scale2 is None else a1_scale2[start:end],
+                        in_dtype=in_dtype,
+                        w1=w1,
+                        w2=w2,
+                        topk_ids=topk_ids[start:end],
+                        topk_weights=topk_weights[start:end],
+                        activation=activation,
+                        global_num_experts=global_num_experts,
+                        local_num_experts=local_num_experts,
+                        expert_map=expert_map,
+                        apply_router_weight_on_input=apply_router_weight_on_input,
+                        apply_router_weight_in_prepare=apply_router_weight_in_prepare,
+                        shared_experts=shared_experts if is_last_chunk else None,
+                        shared_experts_input=(
+                            shared_experts_input if is_last_chunk else None
+                        ),
+                        eplb_state=eplb_state,
+                        output=output[start:end],
+                        accumulate_output=False,
+                    )
+                    assert not isinstance(chunk_out, UnfinalizedMoEOutput), (
+                        "Token-chunked modular MoE cannot return UnfinalizedMoEOutput."
+                    )
+                return output
 
         return self._run_chunk(
             a1=a1,

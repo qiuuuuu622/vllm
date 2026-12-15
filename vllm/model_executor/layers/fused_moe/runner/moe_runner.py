@@ -876,6 +876,125 @@ class MoERunner(MoERunnerInterface):
                 and prepare_finalize is not None
                 and prepare_finalize.supports_fused_eplb()
             )
+            d15_wave_pf = None
+            d15_waves_buf = None
+            if routed is None:
+                # D15_FUSED_TOPK_EPLB_SPLIT: fuse dsv4_topk + EPLB + N-wave split
+                from vllm.model_executor.layers.fused_moe.router.base_router import (
+                    get_moe_padding_mask,
+                )
+                from vllm.model_executor.layers.fused_moe.router.dsv4_topk import (
+                    can_use_dsv4_topk,
+                    d15_fused_topk_eplb_split_enabled,
+                    dsv4_topk_eplb_split,
+                )
+                from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (  # noqa: E501
+                    FusedTopKBiasRouter,
+                )
+
+                out_idx_dtype = (
+                    torch.int32
+                    if self._quant_method.topk_indices_dtype is None
+                    else self._quant_method.topk_indices_dtype
+                )
+                if (
+                    d15_fused_topk_eplb_split_enabled()
+                    and not fuse_eplb
+                    and isinstance(self.router, FusedTopKBiasRouter)
+                    and self.router.capture_fn is None
+                    and self.router._routing_replay_out is None
+                    and getattr(self.routed_experts, "expert_substitution", None) is None
+                    and self.router.scoring_func == "sqrtsoftplus"
+                    and getattr(self.router, "hash_indices_table", None) is None
+                    and can_use_dsv4_topk(
+                        router_logits,
+                        self.router.e_score_correction_bias,
+                        self.router.top_k,
+                        self.router.renormalize,
+                        out_idx_dtype,
+                    )
+                ):
+                    self.router._validate_eplb_state()
+                    pf_waves = 0
+                    pf_local_e = int(self.moe_config.num_local_experts)
+                    pf_g2p = None
+                    if (
+                        prepare_finalize is not None
+                        and getattr(prepare_finalize, "expert_pipeline", False)
+                        and not getattr(prepare_finalize, "chunk_pipeline", False)
+                        and isinstance(getattr(prepare_finalize, "buffers", None), tuple)
+                        and len(prepare_finalize.buffers) >= 2
+                        and pf_local_e % len(prepare_finalize.buffers) == 0
+                        and int(self.moe_config.num_experts) % len(prepare_finalize.buffers) == 0
+                        and (
+                            getattr(prepare_finalize, "_pipeline_wave_local_counts", None) is None
+                            or len(set(prepare_finalize._pipeline_wave_local_counts)) == 1
+                        )
+                    ):
+                        pf_waves = len(prepare_finalize.buffers)
+                        pf_g2p = getattr(prepare_finalize, "global_to_physical", None)
+                        d15_wave_pf = prepare_finalize
+                    if eplb_state is not None or pf_waves >= 2:
+                        from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+                        tw, ti, d15_waves_buf = dsv4_topk_eplb_split(
+                            router_logits,
+                            self.router.e_score_correction_bias,
+                            out_idx_dtype,
+                            self.router.routed_scaling_factor,
+                            is_padding=get_moe_padding_mask(router_logits.shape[0]),
+                            input_ids=input_ids,
+                            bias_vl=getattr(self.router, "bias_vl", None),
+                            image_sentinel_lo=getattr(
+                                self.router, "image_sentinel_lo", 0
+                            ),
+                            logical_to_physical_map=(
+                                eplb_state.logical_to_physical_map
+                                if eplb_state is not None
+                                else None
+                            ),
+                            logical_replica_count=(
+                                eplb_state.logical_replica_count
+                                if eplb_state is not None
+                                else None
+                            ),
+                            local_logical_to_physical_map=(
+                                eplb_state.local_logical_to_physical_map
+                                if eplb_state is not None
+                                else None
+                            ),
+                            local_replica_count=(
+                                eplb_state.local_replica_count
+                                if eplb_state is not None
+                                else None
+                            ),
+                            local_spillover_pct=(
+                                eplb_state.local_spillover_pct
+                                if eplb_state is not None
+                                else 0
+                            ),
+                            expert_load_view=(
+                                eplb_state.expert_load_view
+                                if eplb_state is not None
+                                else None
+                            ),
+                            record_enabled=(
+                                eplb_state.should_record_tensor
+                                if eplb_state is not None
+                                else None
+                            ),
+                            num_unpadded_tokens=(
+                                eplb_state.num_unpadded_tokens_tensors[
+                                    dbo_current_ubatch_id()
+                                ]
+                                if eplb_state is not None
+                                else None
+                            ),
+                            num_waves=pf_waves,
+                            num_local_experts=pf_local_e,
+                            global_to_physical=pf_g2p,
+                        )
+                        routed = (tw, ti)
             if routed is None:
                 if fuse_eplb:
                     routed = self.router.select_experts(
@@ -990,13 +1109,25 @@ class MoERunner(MoERunnerInterface):
                 and self._supports_expert_pipeline_accumulate_shared_output()
                 else None
             )
+            expert_defer_pf = (
+                modular_impl.prepare_finalize
+                if modular_impl is not None
+                and modular_impl.prepare_finalize.supports_expert_pipeline()
+                else None
+            )
             if chunk_pipe_pf is not None:
                 chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = True
                 chunk_pipe_pf._chunk_pipeline_defer_last_combine = (
                     self._defer_last_combine_to_next_mhc
                 )
+            if expert_defer_pf is not None:
+                expert_defer_pf._expert_pipeline_defer_last_combine = (
+                    self._defer_last_combine_to_next_mhc
+                )
             if expert_pipe_pf is not None:
                 expert_pipe_pf._expert_pipeline_accumulate_shared_output = True
+            if d15_wave_pf is not None and d15_waves_buf is not None:
+                d15_wave_pf._d15_precomputed_wave_ids = (topk_ids, d15_waves_buf)
             try:
                 fused_out = self.routed_experts.forward_modular(
                     x=hidden_states,
@@ -1014,8 +1145,12 @@ class MoERunner(MoERunnerInterface):
                 if chunk_pipe_pf is not None:
                     chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = False
                     chunk_pipe_pf._chunk_pipeline_defer_last_combine = False
+                if expert_defer_pf is not None:
+                    expert_defer_pf._expert_pipeline_defer_last_combine = False
                 if expert_pipe_pf is not None:
                     expert_pipe_pf._expert_pipeline_accumulate_shared_output = False
+                if d15_wave_pf is not None:
+                    d15_wave_pf._d15_precomputed_wave_ids = None
             if output_container is not None:
                 assert isinstance(fused_out, torch.Tensor)
                 assert routed_output_buf is not None

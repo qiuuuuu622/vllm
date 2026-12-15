@@ -910,8 +910,9 @@ def test_eplb_2wave_lpt_wave_balancing_and_preserve_skip(monkeypatch):
             assert base_imbalance > 1000.0
             assert wave_imbalance < base_imbalance * 0.1
 
-    # Full rebalance_experts: preserve_intragpu_slots is skipped when 2-wave
-    # expert pipeline is active so old_map cannot undo wave balancing.
+    # Full rebalance_experts: when 2-wave expert pipeline is active,
+    # preserve_intragpu_slots runs independently within each wave half so
+    # old_map preserves same-wave HBM slots without undoing wave load balance.
     stats = EplbStats(
         torch.from_numpy(weight_np), num_replicas, num_groups, num_nodes, num_gpus
     )
@@ -928,8 +929,21 @@ def test_eplb_2wave_lpt_wave_balancing_and_preserve_skip(monkeypatch):
     out_wave_no_old = policy.rebalance_experts(stats, None)
     out_wave_with_old = policy.rebalance_experts(stats, old_map)
     assert torch.equal(out_wave_no_old, torch.from_numpy(wave_map))
-    assert torch.equal(out_wave_with_old, out_wave_no_old)
     assert not torch.equal(out_wave_with_old, out_default_with_old)
+    for layer in range(num_layers):
+        for gpu in range(num_gpus):
+            start = gpu * slots_per_gpu
+            mid = start + half
+            end = start + slots_per_gpu
+            assert sorted(out_wave_with_old[layer, start:mid].tolist()) == sorted(
+                out_wave_no_old[layer, start:mid].tolist()
+            )
+            assert sorted(out_wave_with_old[layer, mid:end].tolist()) == sorted(
+                out_wave_no_old[layer, mid:end].tolist()
+            )
+    assert int((out_wave_with_old == old_map).sum().item()) > int(
+        (out_wave_no_old == old_map).sum().item()
+    )
 
     # Odd experts-per-GPU skips 2-bin wave permutation safely.
     odd_weight = np.array([[100, 90, 80, 10, 5, 1]], dtype=np.float32)

@@ -945,6 +945,22 @@ class UBatchRunner:
         """Minimum scheduled tokens in a request before splitting inside it."""
         return _DCP_INTRA_REQ_MIN_TOKENS if self.dcp_size > 1 else 0
 
+    def _use_sm_control(
+        self, *, for_capture: bool, cg_mode: CUDAGraphMode | None = None
+    ) -> bool:
+        """Whether microbatches run under `self.sm_control`.
+
+        Matches `begin_capturable_run`: when `green_ctx` is disabled for
+        capture (e.g. non-overlapping FlashInfer RDMA), captured graphs and
+        their FULL replays run on the full GPU instead of the partitioned
+        compute Green Context, so metadata must be planned for the full GPU
+        too. Eager microbatches always run under `self.sm_control`.
+        """
+        green_ctx = getattr(self, "green_ctx", None)
+        if green_ctx is None or getattr(self, "_use_green_ctx_for_capture", False):
+            return True
+        return not for_capture and cg_mode != CUDAGraphMode.FULL
+
     def prepare(
         self,
         input_batch: InputBatch,
@@ -982,6 +998,11 @@ class UBatchRunner:
         attn_metadata = []
         slot_mappings_by_layer = []
         is_padding = []
+        sm_control_ctx = (
+            self.sm_control
+            if self._use_sm_control(for_capture=for_capture, cg_mode=cg_mode)
+            else contextlib.nullcontext()
+        )
         for i, ubatch_slice in enumerate(ubatch_slices):
             ubatch = _slice_input_batch(
                 input_batch,
@@ -997,18 +1018,20 @@ class UBatchRunner:
             ubatch_block_tables = tuple(
                 block_table[ubatch_slice.request_slice] for block_table in block_tables
             )
-            attn_metadata.append(
-                self.model_state.prepare_attn(
-                    ubatch,
-                    cg_mode,
-                    ubatch_block_tables,
-                    ubatch_slot_mappings,
-                    self.attn_groups,
-                    self.kv_cache_config,
-                    ubatch_idx=i,
-                    for_capture=for_capture,
+            # Builders that plan DeepGEMM work must see the microbatch's SM count.
+            with sm_control_ctx:
+                attn_metadata.append(
+                    self.model_state.prepare_attn(
+                        ubatch,
+                        cg_mode,
+                        ubatch_block_tables,
+                        ubatch_slot_mappings,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        ubatch_idx=i,
+                        for_capture=for_capture,
+                    )
                 )
-            )
             slot_mappings_by_layer.append(
                 build_slot_mappings_by_layer(ubatch_slot_mappings, self.kv_cache_config)
             )
