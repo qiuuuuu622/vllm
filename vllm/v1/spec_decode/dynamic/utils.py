@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -8,6 +10,7 @@ if TYPE_CHECKING:
 
 DynamicSDSchedule = list[tuple[int, int, int]]
 MAX_DEFAULT_CUDAGRAPH_BUCKETS = 6
+DP_DYNAMIC_SD_ROW_SIZE = 1
 
 
 def build_candidate_depths(
@@ -277,3 +280,25 @@ def get_dynamic_sd_candidate_depths(
         num_new_sampled_tokens=0,
     )
     return sorted(k for k in query_lens if k > 0)
+
+
+def resolve_dp_synced_dynamic_sd_tokens(
+    dynamic_sd_lookup: Sequence[int],
+    running_counts: Sequence[float],
+) -> int | None:
+    """Resolve one DP-uniform speculative depth from per-rank running counts.
+
+    Uses the global maximum running batch size so every DP rank selects the
+    same `K` and stays within the captured uniform decode graph request cap
+    for `q = 1 + K`. Returns `None` when no rank has running requests or the
+    gathered values are malformed (fail-open).
+    """
+    if not dynamic_sd_lookup or not running_counts:
+        return None
+    if any(not math.isfinite(v) or v < 0.0 for v in running_counts):
+        return None
+    max_running = int(max(running_counts))
+    if max_running <= 0:
+        return None
+    idx = min(max_running, len(dynamic_sd_lookup) - 1)
+    return int(dynamic_sd_lookup[idx])

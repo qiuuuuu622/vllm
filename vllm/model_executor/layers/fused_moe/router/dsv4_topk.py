@@ -4,6 +4,14 @@
 import torch
 
 import vllm.envs as envs
+from vllm.model_executor.layers.fused_moe.eplb_triton import (
+    REPLICA_ROUTING_ATOMIC_RR,
+    REPLICA_ROUTING_LEGACY,
+    parse_replica_routing_mode,
+)
+from vllm.model_executor.layers.fused_moe.eplb_triton import (
+    eplb_map_and_record as _eplb_map_and_record,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -182,9 +190,6 @@ def dsv4_topk(
 
 
 # --- VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT ---
-from vllm.model_executor.layers.fused_moe.eplb_triton import (
-    eplb_map_and_record as _eplb_map_and_record,
-)
 
 
 def fused_topk_eplb_split_enabled() -> bool:
@@ -193,7 +198,7 @@ def fused_topk_eplb_split_enabled() -> bool:
 
 if dsv4_topk_platform_supported():
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["ep_rank"])
     def _dsv4_topk_eplb_split_kernel(
         gating_output_ptr,
         correction_bias_ptr,
@@ -216,6 +221,8 @@ if dsv4_topk_platform_supported():
         local_replica_count_ptr,
         local_logical_to_physical_ptr,
         local_map_slots,
+        ep_rank,
+        rr_cursor_ptr,
         # N-wave split pointers (unused when NUM_WAVES < 2)
         g2p_ptr,
         wave_out_ptr,
@@ -230,6 +237,8 @@ if dsv4_topk_platform_supported():
         HAS_NUM_UNPADDED: tl.constexpr,
         HAS_LOCAL_EPLB: tl.constexpr,
         LOCAL_SPILLOVER_PCT: tl.constexpr,
+        HAS_RR_CURSOR: tl.constexpr,
+        REPLICA_ROUTING_MODE: tl.constexpr,
         NUM_WAVES: tl.constexpr,
         HAS_G2P: tl.constexpr,
         launch_pdl: tl.constexpr,
@@ -307,6 +316,9 @@ if dsv4_topk_platform_supported():
                 local_replica_count_ptr if HAS_LOCAL_EPLB else None,
                 local_map_slots if HAS_LOCAL_EPLB else 0,
                 LOCAL_SPILLOVER_PCT,
+                ep_rank,
+                rr_cursor_ptr if HAS_RR_CURSOR else None,
+                REPLICA_ROUTING_MODE,
             ).to(tl.int32)
         else:
             phys_ids = selected_ids
@@ -363,6 +375,9 @@ def dsv4_topk_eplb_split(
     local_logical_to_physical_map: torch.Tensor | None = None,
     local_replica_count: torch.Tensor | None = None,
     local_spillover_pct: int = 0,
+    ep_rank: int = 0,
+    replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
+    replica_rr_cursor: torch.Tensor | None = None,
     expert_load_view: torch.Tensor | None = None,
     record_enabled: torch.Tensor | None = None,
     num_unpadded_tokens: torch.Tensor | None = None,
@@ -376,7 +391,13 @@ def dsv4_topk_eplb_split(
     has_vl = bias_vl is not None and image_sentinel_lo > 0
     has_eplb = logical_to_physical_map is not None
     has_local_eplb = False
+    has_rr_cursor = False
     spill_pct = 0
+    routing_mode = (
+        parse_replica_routing_mode(replica_routing_mode)
+        if has_eplb
+        else REPLICA_ROUTING_LEGACY
+    )
     if has_eplb:
         assert logical_to_physical_map is not None
         assert logical_replica_count is not None
@@ -398,9 +419,17 @@ def dsv4_topk_eplb_split(
             local_l2p = l2p
             local_lrc = lrc
             local_map_slots = 1
+        if routing_mode == REPLICA_ROUTING_ATOMIC_RR and replica_rr_cursor is not None:
+            assert replica_rr_cursor.ndim == 1 and replica_rr_cursor.is_contiguous()
+            assert replica_rr_cursor.dtype == torch.int32
+            assert replica_rr_cursor.shape[0] == num_logical
+            rr_cur = replica_rr_cursor
+            has_rr_cursor = True
+        else:
+            rr_cur = expert_load_view
     else:
         l2p = lrc = expert_load_view = record_enabled = gating_output
-        local_l2p = local_lrc = gating_output
+        local_l2p = local_lrc = rr_cur = gating_output
         num_logical = map_slots = num_physical = local_map_slots = 1
 
     shape = (num_tokens, _TOPK)
@@ -447,6 +476,8 @@ def dsv4_topk_eplb_split(
             local_lrc,
             local_l2p,
             local_map_slots,
+            int(ep_rank) if has_eplb else 0,
+            rr_cur,
             g2p,
             waves_buf if waves_buf is not None else topk_ids,
             num_tokens * _TOPK,
@@ -460,6 +491,8 @@ def dsv4_topk_eplb_split(
             HAS_NUM_UNPADDED=has_eplb and (num_unpadded_tokens is not None),
             HAS_LOCAL_EPLB=has_local_eplb,
             LOCAL_SPILLOVER_PCT=spill_pct,
+            HAS_RR_CURSOR=has_rr_cursor,
+            REPLICA_ROUTING_MODE=routing_mode,
             NUM_WAVES=num_waves,
             HAS_G2P=num_waves >= 2 and (global_to_physical is not None),
             num_warps=1,

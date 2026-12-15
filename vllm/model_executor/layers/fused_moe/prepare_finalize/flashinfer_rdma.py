@@ -124,6 +124,156 @@ def plan_adaptive_rdma_chunks(
     return (max(1, eff_chunks), eff_cap)
 
 
+def plan_rdma_chunk_sizes(
+    max_tokens: int,
+    chunk_cap: int,
+    *,
+    adaptive: bool = False,
+    target_chunks: int = 3,
+    min_split_tokens: int = 1536,
+    min_chunk_tokens: int = 512,
+    first_chunk_ratio: float = 0.0,
+    first_chunk_max_tokens: int = 0,
+    alignment: int = _ADAPTIVE_CHUNK_ALIGNMENT,
+) -> tuple[int, ...]:
+    """Return DP-consistent per-chunk token capacities for the RDMA pipeline.
+
+    Pure function of ``max_tokens`` (DP-wide max) and ``chunk_cap`` (the RDMA
+    buffer capacity ``max_tokens_per_rank``), guaranteeing DP lockstep across
+    all ranks. When both ``first_chunk_ratio`` and ``first_chunk_max_tokens``
+    are zero (default), reproduces the exact uniform split of
+    ``plan_adaptive_rdma_chunks``. When either is enabled on a multi-chunk
+    plan, shrinks chunk 0 (128-row aligned) to reduce unoverlapped ``D(0)``
+    exposure while guaranteeing:
+    - every chunk ``<= chunk_cap`` (never overflows RDMA / compact buffers),
+    - every non-final chunk boundary (including ``ready_rows``) is aligned to
+      ``alignment`` (128) whenever ``chunk_cap`` is aligned,
+    - chunk 0 never drops below ``min_chunk_tokens`` or the capacity floor
+      ``max_tokens - (num_chunks - 1) * chunk_cap``.
+    """
+    if math.isnan(first_chunk_ratio) or not (0.0 <= first_chunk_ratio < 1.0):
+        raise ValueError(
+            "first_chunk_ratio must be in [0.0, 1.0), got "
+            f"{first_chunk_ratio!r}"
+        )
+    if first_chunk_max_tokens < 0:
+        raise ValueError(
+            "first_chunk_max_tokens must be >= 0, got "
+            f"{first_chunk_max_tokens}"
+        )
+
+    num_chunks, eff_cap = plan_adaptive_rdma_chunks(
+        max_tokens,
+        chunk_cap,
+        adaptive=adaptive,
+        target_chunks=target_chunks,
+        min_split_tokens=min_split_tokens,
+        min_chunk_tokens=min_chunk_tokens,
+        alignment=alignment,
+    )
+    if max_tokens <= 0:
+        return (chunk_cap,)
+    if num_chunks <= 1 or (first_chunk_ratio == 0.0 and first_chunk_max_tokens == 0):
+        return tuple(
+            min((c + 1) * eff_cap, max_tokens) - min(c * eff_cap, max_tokens)
+            for c in range(num_chunks)
+        )
+
+    safe_align = max(1, alignment)
+    safe_min_chunk = max(safe_align, min_chunk_tokens)
+    rem_chunks = num_chunks - 1
+
+    # Capacity-safe lower bound so the remaining (num_chunks - 1) chunks
+    # never exceed the allocated RDMA buffer capacity `chunk_cap`.
+    min_c0_for_cap = max(0, max_tokens - rem_chunks * chunk_cap)
+    if min_c0_for_cap == 0:
+        aligned_cap_floor = safe_align
+    else:
+        aligned_cap_floor = min(
+            chunk_cap,
+            ((min_c0_for_cap + safe_align - 1) // safe_align) * safe_align,
+        )
+    min_c0 = min(eff_cap, max(aligned_cap_floor, min(safe_min_chunk, eff_cap)))
+
+    desired_c0 = eff_cap
+    if first_chunk_ratio > 0.0:
+        ratio_aligned = (int(eff_cap * first_chunk_ratio) // safe_align) * safe_align
+        desired_c0 = min(desired_c0, ratio_aligned)
+    if first_chunk_max_tokens > 0:
+        cap_aligned = (first_chunk_max_tokens // safe_align) * safe_align
+        desired_c0 = min(desired_c0, cap_aligned)
+    c0 = max(min_c0, min(eff_cap, desired_c0))
+
+    rem_tokens = max_tokens - c0
+    if rem_tokens <= 0:
+        return (max_tokens,)
+    raw_rest = (rem_tokens + rem_chunks - 1) // rem_chunks
+    rest_cap = min(
+        chunk_cap,
+        ((raw_rest + safe_align - 1) // safe_align) * safe_align,
+    )
+    sizes = [c0]
+    while rem_tokens > 0:
+        take = min(rest_cap, rem_tokens)
+        sizes.append(take)
+        rem_tokens -= take
+    return tuple(sizes)
+
+
+def _resolve_chunk_pipeline_ranges(
+    num_local_tokens: int,
+    num_chunks: int,
+    chunk_cap: int,
+    max_tokens_per_rank: int,
+    chunk_sizes: tuple[int, ...] | None = None,
+) -> list[tuple[int, int]]:
+    """Validate chunk capacities against RDMA buffer limits and slice local rows."""
+    if chunk_cap <= 0 or chunk_cap > max_tokens_per_rank:
+        raise ValueError(
+            f"Invalid chunk_cap={chunk_cap} for FlashInfer RDMA capacity "
+            f"{max_tokens_per_rank}."
+        )
+    if chunk_sizes is None:
+        if num_local_tokens > num_chunks * chunk_cap:
+            raise ValueError(
+                f"Token count {num_local_tokens} exceeds "
+                f"num_chunks * chunk_cap ({num_chunks} * {chunk_cap})."
+            )
+        return [
+            (
+                min(c * chunk_cap, num_local_tokens),
+                min((c + 1) * chunk_cap, num_local_tokens),
+            )
+            for c in range(num_chunks)
+        ]
+
+    if len(chunk_sizes) != num_chunks:
+        raise ValueError(
+            f"chunk_sizes length ({len(chunk_sizes)}) must match "
+            f"num_chunks ({num_chunks})."
+        )
+    for idx, sz in enumerate(chunk_sizes):
+        if sz <= 0 or sz > max_tokens_per_rank:
+            raise ValueError(
+                f"Invalid chunk_sizes[{idx}]={sz} for FlashInfer RDMA capacity "
+                f"{max_tokens_per_rank}."
+            )
+    total_cap = sum(chunk_sizes)
+    if num_local_tokens > total_cap:
+        raise ValueError(
+            f"Token count {num_local_tokens} exceeds "
+            f"sum(chunk_sizes) ({total_cap})."
+        )
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    for sz in chunk_sizes:
+        start = min(offset, num_local_tokens)
+        end = min(offset + sz, num_local_tokens)
+        ranges.append((start, end))
+        offset += sz
+    return ranges
+
+
 @dataclass(slots=True)
 class PendingChunkCombine:
     """In-flight final-chunk RDMA combine whose completion is deferred to the
@@ -1281,6 +1431,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline_moe_stream: torch.cuda.Stream | None = None,
         pipeline_moe_green_sms: int | None = None,
         pipeline_comm_green_sms: int | None = None,
+        pipeline_comb_green_sms: int | None = None,
+        pipeline_comm_last_buffer: Any = None,
         pipeline_last_combine_stream: torch.cuda.Stream | None = None,
         dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
@@ -1346,6 +1498,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_moe_stream = pipeline_moe_stream
         self._pipeline_moe_green_sms = pipeline_moe_green_sms
         self._pipeline_comm_green_sms = pipeline_comm_green_sms
+        self._pipeline_comb_green_sms = (
+            pipeline_comb_green_sms
+            if pipeline_comb_green_sms is not None
+            else (pipeline_comm_green_sms if not pipeline_comm_disjoint else None)
+        )
+        self._pipeline_comm_last_buffer = pipeline_comm_last_buffer
         self._pipeline_last_combine_stream = pipeline_last_combine_stream
         self._chunk_pipeline_comm_sms = chunk_pipeline_comm_sms
         self._pipeline_wave_local_counts = (
@@ -1356,6 +1514,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_comm_disjoint = bool(pipeline_comm_disjoint)
         self._pipeline_disp_can_run_combine = bool(pipeline_disp_can_run_combine)
         self._expert_pipeline_accumulate_shared_output = False
+        self._expert_pipeline_pre_engram_layer = False
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
         self._expert_pipeline_defer_last_combine = False
@@ -1840,8 +1999,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_expert_pipeline_combine_accumulate(self) -> bool:
         """Whether every expert-pipeline RDMA buffer supports ``combine(...,
         accumulate=True)`` so shared_experts output can be accumulated in place."""
+        all_bufs = (
+            (*self.buffers, self._pipeline_comm_last_buffer)
+            if self._pipeline_comm_last_buffer is not None
+            else self.buffers
+        )
         return self._expert_pipeline and all(
-            self._buffer_supports_combine_accumulate(b) for b in self.buffers
+            self._buffer_supports_combine_accumulate(b) for b in all_bufs
         )
 
     def supports_chunk_pipeline_combine_accumulate(self) -> bool:
@@ -2590,29 +2754,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
         weights_f32 = topk_weights.to(torch.float32).contiguous()
 
-        dispatch_dtypes = tuple(b.dispatch_dtype for b in self.buffers)
-        wire_mxfp8, wire_fp8 = zip(
-            *(
-                self._wire_modes(b, quant_config, defer_input_quant)
-                for b in self.buffers
-            ),
-            strict=True,
-        )
-        x_mxfp8: torch.Tensor | None = None
-        x_mxfp8_scales: torch.Tensor | None = None
-        if prequantized_mxfp8:
-            if not all(wire_mxfp8):
-                raise ValueError(
-                    "Pre-quantized MXFP8 input requires raw MXFP8 RDMA dispatch "
-                    "on all expert-pipeline waves."
-                )
-            assert a1_scale is not None
-            x_mxfp8 = x_in
-            x_mxfp8_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
-        elif any(wire_mxfp8):
-            x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
-        planned = tuple(self._is_planned_reduction(b) for b in self.buffers)
-
         use_cuda_streams = a1.is_cuda and self._pipeline_comm_stream is not None
         compute_stream = current_stream() if use_cuda_streams else None
         disp_stream = self._pipeline_comm_stream if use_cuda_streams else None
@@ -2629,10 +2770,74 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and moe_stream is not None
             and moe_stream is not compute_stream
         )
+
+        # Resolve unchain / Pre-Engram C(last) plan on compute_stream before
+        # forking any side streams. Skip unchained C(last)-on-moe_stream on
+        # Engram layers that have a pending compute-stream post-MoE1 callback
+        # (engram.wkv), preventing cross-stream SM contention / deadlock.
+        _has_post_moe1_ovl = (
+            getattr(_PENDING_POST_MOE1_OVERLAP, "pending", None) is not None
+        )
+        is_pre_engram_layer = (
+            bool(getattr(self, "_expert_pipeline_pre_engram_layer", False))
+            or _has_post_moe1_ovl
+        )
+        pre_engram_comm_buf = self._pipeline_comm_last_buffer
+        pre_engram_comm_buf_sms = getattr(
+            getattr(pre_engram_comm_buf, "config", None), "combine_num_sms", None
+        )
+        use_pre_engram_comm_c_last = (
+            envs.VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX
+            and is_pre_engram_layer
+            and use_cuda_streams
+            and num_waves >= 2
+            and comb_stream is not None
+            and comb_stream is not compute_stream
+            and comb_stream is not moe_stream
+            and pre_engram_comm_buf is not None
+            and self._pipeline_comb_green_sms is not None
+            and (
+                not isinstance(pre_engram_comm_buf_sms, int)
+                or pre_engram_comm_buf_sms <= self._pipeline_comb_green_sms
+            )
+        )
+        active_buffers = (
+            (*self.buffers[:-1], pre_engram_comm_buf)
+            if use_pre_engram_comm_c_last
+            else self.buffers
+        )
+
+        dispatch_dtypes = tuple(b.dispatch_dtype for b in active_buffers)
+        wire_mxfp8, wire_fp8 = zip(
+            *(
+                self._wire_modes(b, quant_config, defer_input_quant)
+                for b in active_buffers
+            ),
+            strict=True,
+        )
+        x_mxfp8: torch.Tensor | None = None
+        x_mxfp8_scales: torch.Tensor | None = None
+        if prequantized_mxfp8:
+            if not all(wire_mxfp8):
+                raise ValueError(
+                    "Pre-quantized MXFP8 input requires raw MXFP8 RDMA dispatch "
+                    "on all expert-pipeline waves."
+                )
+            assert a1_scale is not None
+            x_mxfp8 = x_in
+            x_mxfp8_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
+        elif any(wire_mxfp8):
+            x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
+        planned = tuple(self._is_planned_reduction(b) for b in active_buffers)
+
         c_last_stream = (
-            self._pipeline_last_combine_stream
-            if use_cuda_streams and self._pipeline_last_combine_stream is not None
-            else comb_stream
+            comb_stream
+            if use_pre_engram_comm_c_last
+            else (
+                self._pipeline_last_combine_stream
+                if use_cuda_streams and self._pipeline_last_combine_stream is not None
+                else comb_stream
+            )
         )
         need_c_prev_sync = (
             use_cuda_streams
@@ -2644,14 +2849,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         c_mid_return_recv_hook = split_c_last or not use_moe_green_stream
 
-        # D15-WaveUnchain plan (all pre-resolved on compute_stream before forking)
-        # --- D17_UNCHAIN_POST_MOE1_OVL_GUARD ---
-        # Skip unchained C(last)-on-moe_stream on the 2 Engram layers that have a
-        # pending compute-stream post-MoE1 callback (engram.wkv), preventing
-        # 24-rank cross-stream SM contention / deadlock between C(last) and wkv.
-        _has_post_moe1_ovl = (
-            getattr(_PENDING_POST_MOE1_OVERLAP, "pending", None) is not None
-        )
         unchain_mode = _unchain_combine_mode()
         unchain_active = (
             use_cuda_streams
@@ -2715,11 +2912,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
 
         buf_last_comb_sms = getattr(
-            getattr(self.buffers[-1], "config", None), "combine_num_sms", None
+            getattr(active_buffers[-1], "config", None), "combine_num_sms", None
         )
         c_last_stream_mode = envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM
         comm_c_last_eligible = (
-            c_last_stream_mode == "comm"
+            not use_pre_engram_comm_c_last
+            and c_last_stream_mode == "comm"
             and use_cuda_streams
             and num_waves >= 2
             and not _has_post_moe1_ovl
@@ -2729,13 +2927,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and isinstance(buf_last_comb_sms, int)
             and buf_last_comb_sms <= self._pipeline_comm_green_sms
         )
-        # D28-B: Relax D27-B split shared_experts overlap so C(last) can run on
-        # primary-context `c_last_stream` with `VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS` SMs
-        # (e.g. 64 or 80) while keeping DISJOINT_COMM_GREEN_CTX=1 intact for
-        # earlier waves and overlapping shared_experts.w2 on compute/moe stream.
+        # Relax split shared_experts overlap so C(last) can run on
+        # primary-context `c_last_stream` with `VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS`
+        # SMs while keeping DISJOINT_COMM_GREEN_CTX=1 intact for earlier waves
+        # and overlapping shared_experts.w2 on compute/moe stream.
         c_last_split_sms = envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS
         c_last_split_eligible = (
-            can_split_shared_experts
+            not use_pre_engram_comm_c_last
+            and can_split_shared_experts
             and c_last_split_sms > 0
             and not comm_c_last_eligible
             and c_last_stream_mode in ("auto", "primary", "comm")
@@ -2766,7 +2965,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             c_last_split_eligible and self._pipeline_moe_green_sms is None
         )
         use_moe_stream_for_c_last = (
-            c_last_stream_mode in ("auto", "moe")
+            not use_pre_engram_comm_c_last
+            and c_last_stream_mode in ("auto", "moe")
             and not use_comm_stream_for_c_last
             and not c_last_split_eligible
             and unchain_active
@@ -2777,7 +2977,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        if use_comm_stream_for_c_last:
+        if use_pre_engram_comm_c_last:
+            effective_c_last_stream = comb_stream
+        elif use_comm_stream_for_c_last:
             effective_c_last_stream = disp_stream
         elif use_moe_stream_for_c_last:
             effective_c_last_stream = moe_stream
@@ -2821,7 +3023,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 raw_x=x_mxfp8 if wire_mxfp8[w] else None,
                 raw_scales=x_mxfp8_scales if wire_mxfp8[w] else None,
             )
-            for w, b in enumerate(self.buffers)
+            for w, b in enumerate(active_buffers)
         )
         global_scales = tuple(
             self._get_combine_global_scale_for_shape(
@@ -2834,7 +3036,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             if not planned[w] and self._needs_combine_global_scale(b)
             else None
-            for w, b in enumerate(self.buffers)
+            for w, b in enumerate(active_buffers)
         )
 
         if use_cuda_streams:
@@ -2860,7 +3062,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(_t, disp_stream)
 
         def _dispatch_wave(w: int) -> Any:
-            buf = self.buffers[w]
+            buf = active_buffers[w]
             w_weights = weights_f32 if planned[w] else None
             if wire_mxfp8[w]:
                 assert x_mxfp8 is not None and x_mxfp8_scales is not None
@@ -2885,7 +3087,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         ) -> Any:
             routing = (wave_ids[w], weights_f32, global_scales[w])
             return self._combine(
-                self.buffers[w],
+                active_buffers[w],
                 expert_out,
                 handle,
                 dest,
@@ -3227,7 +3429,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     # cannot oversubscribe or race with an earlier wave.
                     if (
                         is_last
-                        and (use_comm_stream_for_c_last or c_last_split_needs_prev_sync)
+                        and (
+                            use_comm_stream_for_c_last
+                            or c_last_split_needs_prev_sync
+                            or (
+                                use_pre_engram_comm_c_last
+                                and not self._pipeline_comm_disjoint
+                            )
+                        )
                         and w > 0
                     ):
                         for prev_w in range(w):
@@ -3578,6 +3787,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         fused_experts: mk.FusedMoEExpertsModular,
         chunk_cap: int,
         num_chunks: int,
+        chunk_sizes: tuple[int, ...] | None = None,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         accumulate_shared_output: bool | None = None,
@@ -3635,17 +3845,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 f"run_chunk_pipeline requires num_chunks >= {min_chunks}, "
                 f"got {num_chunks}."
             )
-        if chunk_cap <= 0 or chunk_cap > self.max_tokens_per_rank:
-            raise ValueError(
-                f"Invalid chunk_cap={chunk_cap} for FlashInfer RDMA capacity "
-                f"{self.max_tokens_per_rank}."
-            )
         num_local_tokens = a1.size(0)
-        if num_local_tokens > num_chunks * chunk_cap:
-            raise ValueError(
-                f"Token count {num_local_tokens} exceeds "
-                f"num_chunks * chunk_cap ({num_chunks} * {chunk_cap})."
-            )
+        chunk_ranges = _resolve_chunk_pipeline_ranges(
+            num_local_tokens,
+            num_chunks,
+            chunk_cap,
+            self.max_tokens_per_rank,
+            chunk_sizes=chunk_sizes,
+        )
+        max_local_chunk = max((end - start for start, end in chunk_ranges), default=0)
+        topk_ids_alloc = topk_ids[:max_local_chunk]
         if not isinstance(
             fused_experts.finalize_weight_and_reduce_impl(),
             TopKWeightAndReduceDelegate,
@@ -3686,13 +3895,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         planned = tuple(self._is_planned_reduction(b) for b in self.buffers)
 
-        chunk_ranges = [
-            (
-                min(c * chunk_cap, num_local_tokens),
-                min((c + 1) * chunk_cap, num_local_tokens),
-            )
-            for c in range(num_chunks)
-        ]
         if envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
             from vllm.distributed.eplb.diag import record_step_actual_chunks
 
@@ -4087,7 +4289,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             a1q=a1q_c,
                             w1=w1,
                             w2=w2,
-                            topk_ids=topk_ids_c,
+                            topk_ids=topk_ids_alloc,
                             activation=activation,
                             global_num_experts=global_num_experts,
                             local_num_experts=local_num_experts,
@@ -4172,7 +4374,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                                 a1q=d_c.data,
                                 w1=w1,
                                 w2=w2,
-                                topk_ids=topk_ids_c,
+                                topk_ids=topk_ids_alloc,
                                 activation=activation,
                                 global_num_experts=global_num_experts,
                                 local_num_experts=local_num_experts,
@@ -4226,7 +4428,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                                     a1q=a1q_c,
                                     w1=w1,
                                     w2=w2,
-                                    topk_ids=topk_ids_c,
+                                    topk_ids=topk_ids_alloc,
                                     activation=activation,
                                     global_num_experts=global_num_experts,
                                     local_num_experts=local_num_experts,

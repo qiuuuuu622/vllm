@@ -121,6 +121,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": "D28-B SM budget for tail-wave C(last) RDMA "
     "combine on primary c_last_stream when overlapping shared_experts.w2 "
     "under DISJOINT_COMM_GREEN_CTX=1.",
+    "VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX": "Hardware-isolated comm "
+    "GreenCtx routing for Pre-Engram layers' (L0/L13) tail-wave C(last) RDMA "
+    "combine using a matching <=comb_ctx_sms handle.",
     "VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
@@ -148,6 +151,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "split_w2 full-SM promotion in the RDMA chunk pipeline.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": "Enables 3-way hardware-disjoint "
     "GreenCtx (disp + comb + compute) for full-duplex RDMA chunk pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO": "Opt-in asymmetric "
+    "chunk-0 shrink ratio (fraction of uniform chunk size) in the RDMA chunk "
+    "pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS": "Opt-in "
+    "asymmetric chunk-0 token upper bound (128-aligned) in the RDMA chunk "
+    "pipeline.",
     "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH": "Enables compact 2D RDMA dispatch "
     "outputs and Humming GROUPED_CONTIGUOUS workspaces for chunk-pipelined "
     "EP prefill.",
@@ -216,6 +225,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "routing kernels.",
     "VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT": "D27-A constexpr spillover percentage "
     "compiled into node-local EPLB Triton routing kernels.",
+    "VLLM_EPLB_REPLICA_ROUTING": "Replica routing mode compiled into fused "
+    "EPLB Triton routing kernels (legacy, rank_hash, atomic_rr).",
     "VLLM_DSPARK_VOCAB_SHARDED_VERIFY": "Pure-TP8 DSpark vocab-sharded verification, "
     "2-launch split-row top-p, and vocab-sharded DraftLogitsCache/Markov "
     "drafting: changes DraftLogitsCache layout and draft/target sampling paths.",
@@ -407,6 +418,12 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "compiled graphs, kernels, or weights.",
     "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG": "Hyperparameter overrides for the "
     "scheduler-only adaptive speculation depth controller.",
+    "VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS": "Runtime per-rank verify "
+    "token budget cap for adaptive verification over existing varlen CUDA "
+    "graphs; does not alter compiled graphs, kernels, or weights.",
+    "VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH": "Scheduler-only cross-DP synchronization "
+    "of dynamic speculative depth lookup over existing DP state sync; does not "
+    "alter compiled graphs, kernels, or weights.",
     "VLLM_DP_PREFILL_PACE": "Scheduler-only cross-DP prefill chunk pacing "
     "over existing DP state sync; does not alter compiled graphs, kernels, or "
     "weights.",
@@ -429,6 +446,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_EPLB_MIN_MIGRATION_MATCH": "Lossless Hungarian bin matching during "
     "dynamic EPLB rebalancing; does not alter compiled graphs, kernels, or "
     "processed weights.",
+    "VLLM_EPLB_WAVE_MINMAX": "Cross-GPU wave-level min-max EPLB and "
+    "Reverse-LPT wave shaping during dynamic rebalancing; does not alter "
+    "compiled graphs, kernels, or processed weights.",
     "VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS": "CPU-side EPLB placement quota for "
     "Top-K hot experts per node; does not alter compiled graphs, kernels, or "
     "processed weights.",

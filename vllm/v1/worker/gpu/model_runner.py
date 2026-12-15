@@ -919,6 +919,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config,
                 self.decode_query_len,
                 additional_attn_cg_support,
+                checked_layer_names=(
+                    None
+                    if self.speculator is not None
+                    and self.speculator.uses_target_varlen_graphs
+                    else target_attn_layer_names
+                ),
             )
         )
         self.cudagraph_manager = ModelCudaGraphManager(
@@ -2007,7 +2013,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logits = logits[:, : self.vocab_size]
         elif (
             token_logits is not None
-            and int(input_batch.cu_num_logits_np[-1]) == input_batch.num_tokens
+            and input_batch.logits_indices.shape[0] == input_batch.num_tokens
         ):
             # Every token is sampled, in order: the graph computed their logits.
             logits = token_logits[: input_batch.num_tokens]

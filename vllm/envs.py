@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS: int = 0
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -314,6 +315,7 @@ if TYPE_CHECKING:
     VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE: int = 0
     VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL: int = 1
     VLLM_EPLB_MIN_MIGRATION_MATCH: bool = False
+    VLLM_EPLB_WAVE_MINMAX: bool = False
     VLLM_EPLB_GEMM_DIAG_INTERVAL: int = 0
     VLLM_EPLB_GEMM_DIAG_PATH: str = ""
     VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS: int | None = None
@@ -324,6 +326,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS: bool = False
     VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS: int = 0
+    VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX: bool = False
     VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
@@ -331,6 +334,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX: int = 0
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO: float = 0.0
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
     VLLM_L2_PREFETCH_BLOCK_KB: int = 2048
@@ -381,6 +386,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER_CONFIG: str = ""
+    VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
     VLLM_DP_PREFILL_PACE: bool = False
     VLLM_DP_PREFILL_PACE_CONFIG: str = ""
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
@@ -401,6 +407,7 @@ if TYPE_CHECKING:
     VLLM_EPLB_NODE_LOCALITY: bool = False
     VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS: int = 0
     VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT: int = 0
+    VLLM_EPLB_REPLICA_ROUTING: str = "legacy"
     VLLM_DSPARK_VOCAB_SHARDED_VERIFY: bool = False
     VLLM_BF16_SAMPLER: bool = False
     VLLM_FAST_DP_SYNC_IFNAME: str = ""
@@ -1489,6 +1496,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Clamped to max_model_len - query_len. Default: 8192 tokens
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
+    ),
+    # Optional hard cap on total verify tokens per rank chosen by adaptive
+    # verification (`get_num_tokens` / `refill_draft_budget`). Keeps DP ranks
+    # locked inside a target varlen FULL CUDA graph bucket (e.g. 240 or 256)
+    # instead of being dragged into a wider bucket. 0 disables capping.
+    "VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS": lambda: max(
+        0,
+        int(os.getenv("VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS", "0")),
     ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
@@ -2656,6 +2671,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_EPLB_MIN_MIGRATION_MATCH", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Cross-GPU Wave-Level Min-Max EPLB + Reverse-LPT wave shaping
+    # (Cold-W0 / Hot-W1 / Cool-W2 for uniform 3-wave pipelines). Preserves node
+    # locality, wave slot layout, and per-GPU max load while cutting per-wave
+    # straggler max/mean and W0/W2 exposed comm load. Strictly opt-in.
+    "VLLM_EPLB_WAVE_MINMAX": lambda: (
+        os.environ.get("VLLM_EPLB_WAVE_MINMAX", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Step interval for opt-in D28 EPLB + Grouped GEMM + CG padding JSONL
     # diagnostics (0 = disabled with zero sync/hot-path overhead).
     "VLLM_EPLB_GEMM_DIAG_INTERVAL": lambda: max(
@@ -2739,6 +2762,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": lambda: max(
         0, int(os.getenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "0"))
     ),
+    # Route Pre-Engram layers' (e.g. L0/L13) tail-wave C(last) RDMA combine
+    # onto the hardware-isolated comm GreenCtx stream (`comb_stream`, e.g.
+    # 16 SMs) using a matching <=comb_ctx_sms handle so Engram wkv / next layer
+    # pre-mHC compute overlaps cleanly with zero SM contention, while leaving
+    # all other layers' full-SM (e.g. 108-SM) C(last) untouched.
+    "VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D15-WaveUnchain: isolate low-M shared_experts (e.g. Track 1B Fp8Gemv
     # grid=360 smem=99.7KB) onto hardware-disjoint moe_stream (ctx=3) so it
     # cannot lock out D0 on disp_stream (ctx=2).
@@ -2798,6 +2832,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # C(last). Set to 0 to disable.
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX", "0")
+    ),
+    # Asymmetric chunk-0 scaling for the RDMA chunk pipeline (engine/vllm#30):
+    # shrink chunk 0 to reduce unoverlapped D(0) exposure while keeping every
+    # chunk <= VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS, 128-row-aligned prefixes,
+    # and DP lockstep. Default 0.0 / 0 (disabled).
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO": lambda: float(
+        os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO", "0.0")
+    ),
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS", "0")
     ),
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": lambda: int(
         os.getenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
@@ -3097,6 +3141,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT": lambda: max(
         0, min(100, int(os.environ.get("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "0")))
     ),
+    # EPLB replica routing strategy across redundant physical experts:
+    # - "legacy": original token_idx * Knuth % replicas mapping (default).
+    # - "rank_hash": mixes token_idx, ep_rank, and logical_id with Lemire
+    #   fast-range ((h * replicas) >> 32); zero extra state, CUDA Graph safe.
+    # - "atomic_rr": persistent per-layer [num_logical] int32 rolling cursor
+    #   with rank-staggered init and atomic_add only where valid & replicas > 1.
+    "VLLM_EPLB_REPLICA_ROUTING": env_with_choices(
+        "VLLM_EPLB_REPLICA_ROUTING",
+        "legacy",
+        ["legacy", "rank_hash", "atomic_rr"],
+        case_sensitive=False,
+    ),
     # D27: Pure-TP8 DSpark vocab-sharded verification + 2-launch split-row
     # top-p and vocab-sharded DraftLogitsCache / Markov drafting. Eliminates
     # cross-socket SYS PCIe all_to_all_vocab_shards transfers. Default OFF.
@@ -3286,6 +3342,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG": lambda: os.environ.get(
         "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG", ""
     ).strip(),
+    # Synchronize num_speculative_tokens_per_batch_size across DP ranks using
+    # the global max running batch size via sync_dp_state, keeping decode
+    # uniform_token_count aligned across ranks for FULL CUDA graph hits.
+    "VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH": lambda: (
+        os.environ.get("VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH", "1").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D24 (#15): EP4-domain DP-aware prefill chunk pacing. Piggybacks compact
     # per-rank prefill demand onto existing DP state sync to cap straggler
     # chunks when peer ranks are idle, loading KV, or finishing short tails,

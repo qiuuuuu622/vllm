@@ -12,7 +12,11 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fused_moe.eplb_triton import (
+    REPLICA_ROUTING_ATOMIC_RR,
+    eplb_map_and_record,
+    parse_replica_routing_mode,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.base import (
     ONLINE_SHARED_EXPERT_QUANTIZERS,
@@ -60,7 +64,7 @@ def _append_shared_expert_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ep_rank"])
 def _eplb_place_experts_kernel(
     topk_ids_ptr,
     topk_weights_ptr,
@@ -80,6 +84,9 @@ def _eplb_place_experts_kernel(
     ROUTED_PER_RANK: tl.constexpr,
     FUSE_SHARED: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    ep_rank=0,
+    rr_cursor=None,
+    REPLICA_ROUTING_MODE: tl.constexpr = 0,
 ):
     """EPLB replica mapping and load recording, plus the shared-expert route
     of `_append_shared_expert_kernel` when `FUSE_SHARED`, in one launch."""
@@ -100,6 +107,13 @@ def _eplb_place_experts_kernel(
             num_physical,
             record_enabled,
             num_unpadded_tokens,
+            None,
+            None,
+            0,
+            0,
+            ep_rank,
+            rr_cursor,
+            REPLICA_ROUTING_MODE,
         )
         if FUSE_SHARED:
             p = tl.where(p >= 0, p + p // ROUTED_PER_RANK, p)
@@ -388,6 +402,12 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             out_weights = topk_weights
         if num_tokens:
             block_m = 64
+            routing_mode = parse_replica_routing_mode(state.replica_routing_mode)
+            rr_cursor = (
+                state.replica_rr_cursor
+                if routing_mode == REPLICA_ROUTING_ATOMIC_RR
+                else None
+            )
             _eplb_place_experts_kernel[(triton.cdiv(num_tokens, block_m),)](
                 topk_ids.contiguous(),
                 topk_weights.to(torch.float32).contiguous()
@@ -409,6 +429,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 ROUTED_PER_RANK=self.num_routed_local_experts,
                 FUSE_SHARED=int(self.fuse_shared_expert),
                 BLOCK_M=block_m,
+                ep_rank=int(state.ep_rank),
+                rr_cursor=rr_cursor,
+                REPLICA_ROUTING_MODE=routing_mode,
             )
         return out_weights, out_ids
 

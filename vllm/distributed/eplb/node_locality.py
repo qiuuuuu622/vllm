@@ -23,6 +23,21 @@ import numpy as np
 import torch
 
 from vllm import envs
+from vllm.distributed.eplb.replica_routing import (
+    KNUTH_MULTIPLIER,
+    RANK_HASH_AVAL1,
+    RANK_HASH_AVAL2,
+    RANK_HASH_EXPERT_MIX,
+    RANK_HASH_RANK_MIX,
+    RANK_HASH_SEED,
+    RANK_HASH_TOKEN_MIX,
+    REPLICA_ROUTING_ATOMIC_RR,
+    REPLICA_ROUTING_LEGACY,
+    REPLICA_ROUTING_RANK_HASH,
+    SPILL_EXPERT_MIX,
+    SPILL_MULTIPLIER,
+    parse_replica_routing_mode,
+)
 from vllm.distributed.parallel_state import (
     get_ep_group,
     get_node_count,
@@ -34,11 +49,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import MixtureOfExperts
 
 logger = init_logger(__name__)
-
-# Matches `eplb_triton.eplb_map_and_record`.
-KNUTH_MULTIPLIER = 2654435769
-SPILL_MULTIPLIER = 2246822519
-SPILL_EXPERT_MIX = 2654435761
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,6 +511,62 @@ def compute_local_logical_maps(
     return local_l2p, local_rc
 
 
+def _rank_hash_cpu(
+    token_idx: torch.Tensor,
+    ep_rank: int,
+    safe_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Bit-exact CPU mirror of the `rank_hash` mixer in `eplb_map_and_record`."""
+    ep_rank_u32 = int(ep_rank) & 0xFFFFFFFF
+    h = (
+        ((token_idx & 0xFFFFFFFF) * RANK_HASH_TOKEN_MIX)
+        ^ (ep_rank_u32 * RANK_HASH_RANK_MIX)
+        ^ ((safe_ids & 0xFFFFFFFF) * RANK_HASH_EXPERT_MIX)
+        ^ RANK_HASH_SEED
+    ) & 0xFFFFFFFF
+    h = ((h ^ (h >> 16)) * RANK_HASH_AVAL1) & 0xFFFFFFFF
+    h = ((h ^ (h >> 15)) * RANK_HASH_AVAL2) & 0xFFFFFFFF
+    return (h ^ (h >> 16)) & 0xFFFFFFFF
+
+
+def _atomic_rr_slots_cpu(
+    safe_ids: torch.Tensor,
+    eff_reps: torch.Tensor,
+    valid: torch.Tensor,
+    rr_cursor: torch.Tensor,
+) -> torch.Tensor:
+    """Deterministic row-major CPU mirror of `atomic_rr` cursor increments.
+
+    Only mutates `rr_cursor` where `valid & (eff_reps > 1)`, matching the
+    masked `tl.atomic_add` predicate and signed int32 wraparound in Triton.
+    """
+    slots = torch.zeros_like(safe_ids, dtype=torch.int64)
+    need_rr = valid & (eff_reps > 1)
+    if not bool(need_rr.any()):
+        return slots
+    cursor_cpu = rr_cursor.detach().to("cpu", dtype=torch.int32)
+    ids_flat = safe_ids.detach().to("cpu", dtype=torch.int64).reshape(-1).tolist()
+    reps_flat = eff_reps.detach().to("cpu", dtype=torch.int64).reshape(-1).tolist()
+    need_flat = need_rr.detach().to("cpu").reshape(-1).tolist()
+    slots_flat = [0] * len(ids_flat)
+    cursor_list = cursor_cpu.tolist()
+    for idx, do_rr in enumerate(need_flat):
+        if not do_rr:
+            continue
+        lid = ids_flat[idx]
+        prev = cursor_list[lid]
+        # Signed 32-bit wrap matching hardware `atom.global.add.s32`.
+        nxt = ((prev + 1 + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+        cursor_list[lid] = nxt
+        slots_flat[idx] = (prev & 0x7FFFFFFF) % reps_flat[idx]
+    rr_cursor.copy_(
+        torch.tensor(cursor_list, dtype=torch.int32, device=rr_cursor.device)
+    )
+    return torch.tensor(slots_flat, dtype=torch.int64, device=safe_ids.device).reshape(
+        safe_ids.shape
+    )
+
+
 def map_logical_to_physical_cpu(
     logical_ids: torch.Tensor,
     logical_to_physical: torch.Tensor,
@@ -512,15 +578,30 @@ def map_logical_to_physical_cpu(
     local_logical_to_physical: torch.Tensor | None = None,
     local_replica_count: torch.Tensor | None = None,
     local_spillover_pct: int = 0,
+    ep_rank: int = 0,
+    rr_cursor: torch.Tensor | None = None,
+    routing_mode: str | int = REPLICA_ROUTING_LEGACY,
 ) -> torch.Tensor:
     """Bit-exact CPU reference matching ``eplb_triton.eplb_map_and_record``."""
+    mode = parse_replica_routing_mode(routing_mode)
+    use_atomic_rr = mode == REPLICA_ROUTING_ATOMIC_RR and rr_cursor is not None
+    use_rank_hash = mode == REPLICA_ROUTING_RANK_HASH or (
+        mode == REPLICA_ROUTING_ATOMIC_RR and rr_cursor is None
+    )
+
     num_tokens = logical_ids.shape[0]
     num_logical = logical_to_physical.shape[0]
     ids_i64 = logical_ids.to(torch.int64)
     valid = (ids_i64 >= 0) & (ids_i64 < num_logical)
     safe_ids = torch.where(valid, ids_i64, 0)
     token_idx = torch.arange(num_tokens, device=logical_ids.device, dtype=torch.int64)
-    hashed = (token_idx[:, None] * KNUTH_MULTIPLIER) & 0xFFFFFFFF
+
+    if use_rank_hash:
+        hashed = _rank_hash_cpu(token_idx[:, None], ep_rank, safe_ids)
+    elif not use_atomic_rr:
+        hashed = (token_idx[:, None] * KNUTH_MULTIPLIER) & 0xFFFFFFFF
+    else:
+        hashed = token_idx[:, None]
 
     if local_logical_to_physical is not None and local_replica_count is not None:
         local_reps = torch.where(
@@ -528,31 +609,62 @@ def map_logical_to_physical_cpu(
         )
         has_local = valid & (local_reps > 0)
         if local_spillover_pct > 0:
-            spill_hash = (
-                (token_idx[:, None] ^ (safe_ids * SPILL_EXPERT_MIX)) * SPILL_MULTIPLIER
-            ) & 0xFFFFFFFF
+            if mode == REPLICA_ROUTING_LEGACY:
+                spill_hash = (
+                    (token_idx[:, None] ^ (safe_ids * SPILL_EXPERT_MIX))
+                    * SPILL_MULTIPLIER
+                ) & 0xFFFFFFFF
+            else:
+                ep_rank_u32 = int(ep_rank) & 0xFFFFFFFF
+                spill_mix = (
+                    (token_idx[:, None] & 0xFFFFFFFF)
+                    ^ ((safe_ids & 0xFFFFFFFF) * RANK_HASH_EXPERT_MIX)
+                    ^ (ep_rank_u32 * RANK_HASH_RANK_MIX)
+                ) & 0xFFFFFFFF
+                spill_hash = (spill_mix * RANK_HASH_TOKEN_MIX) & 0xFFFFFFFF
             spill_bucket = (spill_hash * 100) >> 32
             use_local = has_local & (spill_bucket >= local_spillover_pct)
         else:
             use_local = has_local
         safe_local_reps = torch.where(use_local, local_reps, 1)
-        local_slot = hashed % safe_local_reps
+        use_global = valid & (~use_local)
+        global_reps = torch.where(
+            use_global, replica_count[safe_ids].to(torch.int64), 1
+        )
+        safe_global_reps = torch.where(use_global & (global_reps > 0), global_reps, 1)
+        if use_atomic_rr:
+            assert rr_cursor is not None
+            eff_reps = torch.where(use_local, safe_local_reps, safe_global_reps)
+            rr_slots = _atomic_rr_slots_cpu(safe_ids, eff_reps, valid, rr_cursor)
+            local_slot = torch.where(use_local, rr_slots, 0)
+            global_slot = torch.where(use_global, rr_slots, 0)
+        elif use_rank_hash:
+            local_slot = (hashed * safe_local_reps) >> 32
+            global_slot = (hashed * safe_global_reps) >> 32
+        else:
+            local_slot = hashed % safe_local_reps
+            global_slot = hashed % safe_global_reps
         local_phys = torch.where(
             use_local,
             local_logical_to_physical[safe_ids, local_slot].to(torch.int64),
             -1,
         )
-        global_reps = torch.where(valid, replica_count[safe_ids].to(torch.int64), 1)
-        global_slot = hashed % global_reps
         global_phys = torch.where(
-            valid,
+            use_global,
             logical_to_physical[safe_ids, global_slot].to(torch.int64),
             -1,
         )
         physical_ids = torch.where(use_local, local_phys, global_phys)
     else:
         replicas = torch.where(valid, replica_count[safe_ids].to(torch.int64), 1)
-        slot = hashed % replicas
+        safe_reps = torch.where(valid & (replicas > 0), replicas, 1)
+        if use_atomic_rr:
+            assert rr_cursor is not None
+            slot = _atomic_rr_slots_cpu(safe_ids, safe_reps, valid, rr_cursor)
+        elif use_rank_hash:
+            slot = (hashed * safe_reps) >> 32
+        else:
+            slot = hashed % safe_reps
         physical_ids = torch.where(
             valid,
             logical_to_physical[safe_ids, slot].to(torch.int64),

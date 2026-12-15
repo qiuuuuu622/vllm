@@ -2759,18 +2759,19 @@ def defer_last_chunk_combine(
             and layer.ffn is not None
             and not layer.token_parallel
             and successor is not None
-            and (
+            and isinstance(layer.ffn.experts, MoERunner)
+        ):
+            if successor_engram is not None:
+                layer.ffn.experts._is_pre_engram_layer = True
+            if (
                 successor_engram is None
                 or envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
                 or (
                     envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
                     and hasattr(successor_engram, "try_precompute_wkv_cublas")
                 )
-            )
-            and successor is not finalize_boundary_layer
-            and isinstance(layer.ffn.experts, MoERunner)
-        ):
-            layer.ffn.experts._defer_last_combine_to_next_mhc = True
+            ) and successor is not finalize_boundary_layer:
+                layer.ffn.experts._defer_last_combine_to_next_mhc = True
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):

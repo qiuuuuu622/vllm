@@ -372,9 +372,10 @@ class GateLinear(ReplicatedLinear):
         if self.out_dtype not in (torch.float32, torch.bfloat16, None):
             return
         from vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm import (
-            gate_mode,
             ensure_gate_workspace,
             ensure_zero_pdl_compiled,
+            gate_mode,
+            register_sm120_gate_layer,
             supports_sm120_gate_gemm,
         )
 
@@ -385,6 +386,7 @@ class GateLinear(ReplicatedLinear):
         if not supports_sm120_gate_gemm(k, n):
             return
         self.use_sm120_gate_gemm = True
+        register_sm120_gate_layer(self, out_is_fp32=self._out_is_fp32)
         if mode in ("cute", "atomic") and weight.is_cuda:
             dev = int(weight.device.index or 0)
             ensure_gate_workspace(dev)

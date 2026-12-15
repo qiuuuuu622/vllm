@@ -608,6 +608,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         fused_experts: "FusedMoEExpertsModular",
         chunk_cap: int,
         num_chunks: int,
+        chunk_sizes: tuple[int, ...] | None = None,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         accumulate_shared_output: bool | None = None,
@@ -2271,11 +2272,20 @@ class FusedMoEKernelModularImpl:
             )
         pipeline_num_chunks = num_chunks
         pipeline_chunk_cap = chunk_cap
+        pipeline_chunk_sizes: tuple[int, ...] | None = None
+        first_chunk_ratio = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO
+        first_chunk_max_tokens = (
+            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS
+        )
+        want_asym_chunk0 = first_chunk_ratio != 0.0 or first_chunk_max_tokens != 0
         if (
             chunk_cap is not None
             and chunk_cap > 0
             and not accumulate_output
-            and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+            and (
+                envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+                or want_asym_chunk0
+            )
             and self.prepare_finalize.supports_chunk_pipeline()
             and not dbo_enabled()
             and not apply_router_weight_on_input
@@ -2289,16 +2299,35 @@ class FusedMoEKernelModularImpl:
         ):
             from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
                 plan_adaptive_rdma_chunks,
+                plan_rdma_chunk_sizes,
             )
 
-            pipeline_num_chunks, pipeline_chunk_cap = plan_adaptive_rdma_chunks(
-                self._max_token_count_across_dp(a1.size(0)),
-                chunk_cap,
-                adaptive=True,
-                target_chunks=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS,
-                min_split_tokens=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS,
-                min_chunk_tokens=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS,
-            )
+            dp_max_tokens = self._max_token_count_across_dp(a1.size(0))
+            target_chunks = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS
+            min_split = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS
+            min_chunk = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS
+            if want_asym_chunk0:
+                pipeline_chunk_sizes = plan_rdma_chunk_sizes(
+                    dp_max_tokens,
+                    chunk_cap,
+                    adaptive=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS,
+                    target_chunks=target_chunks,
+                    min_split_tokens=min_split,
+                    min_chunk_tokens=min_chunk,
+                    first_chunk_ratio=first_chunk_ratio,
+                    first_chunk_max_tokens=first_chunk_max_tokens,
+                )
+                pipeline_num_chunks = len(pipeline_chunk_sizes)
+                pipeline_chunk_cap = max(pipeline_chunk_sizes)
+            else:
+                pipeline_num_chunks, pipeline_chunk_cap = plan_adaptive_rdma_chunks(
+                    dp_max_tokens,
+                    chunk_cap,
+                    adaptive=True,
+                    target_chunks=target_chunks,
+                    min_split_tokens=min_split,
+                    min_chunk_tokens=min_chunk,
+                )
 
         use_single_chunk_pipeline = (
             pipeline_num_chunks == 1
@@ -2327,6 +2356,9 @@ class FusedMoEKernelModularImpl:
                 and getattr(self.fused_experts, "_lora_context", None) is None
                 and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
             ):
+                chunk_pipeline_kwargs: dict[str, Any] = {}
+                if pipeline_chunk_sizes is not None:
+                    chunk_pipeline_kwargs["chunk_sizes"] = pipeline_chunk_sizes
                 return self.prepare_finalize.run_chunk_pipeline(
                     output=output,
                     a1=a1,
@@ -2345,6 +2377,7 @@ class FusedMoEKernelModularImpl:
                     shared_experts_input=shared_experts_input,
                     a1_scale=a1_scale,
                     in_dtype=in_dtype,
+                    **chunk_pipeline_kwargs,
                 )
             if num_chunks > 1:
                 num_local_tokens = a1.size(0)

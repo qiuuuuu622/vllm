@@ -507,7 +507,11 @@ def warm_decode_gemv_rows() -> int:
             continue
         n, k = gemv.out_features, gemv.in_features
         block_scales = gemv.scales.dtype == torch.float32
-        for rope, gated in gemv.forms:
+        # Layers skipped during short-context warmup (e.g. sparse indexer wq_b
+        # when max_seq_len <= index_topk) keep an empty `forms` set; fall back
+        # to their static default form so small prefix-hit batches stay warm.
+        forms = gemv.forms or ((None, gemv.pairs),)
+        for rope, gated in forms:
             for rows in range(1, gemv.policy.max_rows + 1):
                 takes, split = gemv.rows_split(rows, k, gated)
                 if takes:
