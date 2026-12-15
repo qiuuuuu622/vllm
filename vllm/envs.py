@@ -386,6 +386,38 @@ if TYPE_CHECKING:
     VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS: int = 0
     VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT: int = 0
     VLLM_D27_TP8_SHARDED_VERIFY: bool = False
+    VLLM_D15_BF16_SAMPLER: bool = False
+    VLLM_D15_DP_SYNC_IFNAME: str = ""
+    VLLM_D15_FAST_DP_SYNC: bool = False
+    VLLM_D15_FUSED_MARKOV_SM120: bool = False
+    VLLM_D15_FUSED_TOPK_EPLB_SPLIT: bool = False
+    VLLM_D16_GROUPED_CANDIDATE_DECODE: bool = False
+    VLLM_D16_OVERLAP_INDEXER_WQB: int = 0
+    VLLM_D16_SKIP_REDUNDANT_TOPK_FILL: bool = False
+    VLLM_D17_ENGRAM_ALWAYS_SORT: bool = True
+    VLLM_D17_MHC_COEFF_MT9: bool = True
+    VLLM_D18_DECODE_MHC_V2_MXFP8: bool = False
+    VLLM_D18_MHC_Q0_V2_MB2: bool = True
+    VLLM_D18_MHC_Q0_V2_MIN_ROWS: int = 192
+    VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS: int = 1
+    VLLM_D18_PREFILL_MHC_MXFP8: bool = True
+    VLLM_D18_PREFILL_QUANT_FUSION: bool = True
+    VLLM_D18_Q_KV_NORM_MXFP8: bool = True
+    VLLM_D18_SHARED_SILU_MXFP8: bool = True
+    VLLM_D18_WO_A_L2_STRIPE_QUANT: bool = True
+    VLLM_D19_PREFILL_WOA_OPT: str = "0"
+    VLLM_D19_PREFILL_WQB_OPT: str = "0"
+    VLLM_D23_TP8_GEMV_OPT: bool = False
+    VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS: int = 0
+    VLLM_D25_CAKE_FUSED_MXFP8_MIXED: bool = False
+    VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS: int = 4096
+    VLLM_D25_WARMUP_D16_LMHEAD: bool = True
+    VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS: int = 1
+    VLLM_ENGRAM_RDMA_GID_INDEX: str = ""
+    VLLM_ENGRAM_RDMA_TC: str = ""
+    VLLM_OPT13C_WQB_CUBLAS: str = "engram"
+    VLLM_OPT14B_CAKE_FUSED_MXFP8: bool = False
+    VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE: bool = True
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_OPT14C_M_ALIGN: bool = True
@@ -2977,6 +3009,122 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D27_TP8_SHARDED_VERIFY": lambda: (
         os.environ.get("VLLM_D27_TP8_SHARDED_VERIFY", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    "VLLM_D15_BF16_SAMPLER": lambda: (
+        os.environ.get("VLLM_D15_BF16_SAMPLER", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D15_DP_SYNC_IFNAME": lambda: os.environ.get(
+        "VLLM_D15_DP_SYNC_IFNAME", ""
+    ).strip(),
+    "VLLM_D15_FAST_DP_SYNC": lambda: (
+        os.environ.get("VLLM_D15_FAST_DP_SYNC", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D15_FUSED_MARKOV_SM120": lambda: (
+        os.environ.get("VLLM_D15_FUSED_MARKOV_SM120", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D15_FUSED_TOPK_EPLB_SPLIT": lambda: (
+        os.environ.get("VLLM_D15_FUSED_TOPK_EPLB_SPLIT", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D16_GROUPED_CANDIDATE_DECODE": lambda: (
+        os.environ.get("VLLM_D16_GROUPED_CANDIDATE_DECODE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D16_OVERLAP_INDEXER_WQB": lambda: int(
+        os.environ.get("VLLM_D16_OVERLAP_INDEXER_WQB", "0") or "0"
+    ),
+    "VLLM_D16_SKIP_REDUNDANT_TOPK_FILL": lambda: (
+        os.environ.get("VLLM_D16_SKIP_REDUNDANT_TOPK_FILL", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D17_ENGRAM_ALWAYS_SORT": lambda: (
+        os.environ.get("VLLM_D17_ENGRAM_ALWAYS_SORT", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D17_MHC_COEFF_MT9": lambda: (
+        os.environ.get("VLLM_D17_MHC_COEFF_MT9", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D18_DECODE_MHC_V2_MXFP8": lambda: (
+        os.environ.get("VLLM_D18_DECODE_MHC_V2_MXFP8", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D18_MHC_Q0_V2_MB2": lambda: (
+        os.environ.get("VLLM_D18_MHC_Q0_V2_MB2", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D18_MHC_Q0_V2_MIN_ROWS": lambda: int(
+        os.environ.get("VLLM_D18_MHC_Q0_V2_MIN_ROWS", "192").strip() or "192"
+    ),
+    "VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS": lambda: int(
+        os.environ.get("VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS", "1").strip() or "1"
+    ),
+    "VLLM_D18_PREFILL_MHC_MXFP8": lambda: (
+        os.environ.get("VLLM_D18_PREFILL_MHC_MXFP8", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D18_PREFILL_QUANT_FUSION": lambda: (
+        os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D18_Q_KV_NORM_MXFP8": lambda: (
+        os.environ.get("VLLM_D18_Q_KV_NORM_MXFP8", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D18_SHARED_SILU_MXFP8": lambda: (
+        os.environ.get("VLLM_D18_SHARED_SILU_MXFP8", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D18_WO_A_L2_STRIPE_QUANT": lambda: (
+        os.environ.get("VLLM_D18_WO_A_L2_STRIPE_QUANT", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_D19_PREFILL_WOA_OPT": lambda: os.environ.get(
+        "VLLM_D19_PREFILL_WOA_OPT", "0"
+    ).strip(),
+    "VLLM_D19_PREFILL_WQB_OPT": lambda: os.environ.get(
+        "VLLM_D19_PREFILL_WQB_OPT", "0"
+    ).strip(),
+    "VLLM_D23_TP8_GEMV_OPT": lambda: (
+        os.environ.get("VLLM_D23_TP8_GEMV_OPT", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS": lambda: int(
+        os.environ.get("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "0").strip() or "0"
+    ),
+    "VLLM_D25_CAKE_FUSED_MXFP8_MIXED": lambda: (
+        os.environ.get("VLLM_D25_CAKE_FUSED_MXFP8_MIXED", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS": lambda: int(
+        os.environ.get("VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS", "4096").strip() or "4096"
+    ),
+    "VLLM_D25_WARMUP_D16_LMHEAD": lambda: (
+        os.environ.get("VLLM_D25_WARMUP_D16_LMHEAD", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS": lambda: int(
+        os.environ.get("VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS", "1").strip() or "1"
+    ),
+    "VLLM_ENGRAM_RDMA_GID_INDEX": lambda: os.environ.get(
+        "VLLM_ENGRAM_RDMA_GID_INDEX", ""
+    ).strip(),
+    "VLLM_ENGRAM_RDMA_TC": lambda: os.environ.get(
+        "VLLM_ENGRAM_RDMA_TC", ""
+    ).strip(),
+    "VLLM_OPT13C_WQB_CUBLAS": lambda: os.environ.get(
+        "VLLM_OPT13C_WQB_CUBLAS", "engram"
+    ).strip(),
+    "VLLM_OPT14B_CAKE_FUSED_MXFP8": lambda: (
+        os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE": lambda: (
+        os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live
