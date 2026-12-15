@@ -737,6 +737,50 @@ def maybe_use_ll_bf16_lm_head(layer: torch.nn.Module) -> None:
         layer.use_ll_bf16_lm_head = True
         register_low_batch_shape(k, n, output_dtype=torch.bfloat16)
 
+def cuda_d16_bf16_lm_head_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_t: torch.Tensor | None = None,
+) -> torch.Tensor:
+    from vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead import (
+        d16_bf16_lm_head_forward,
+    )
+
+    return d16_bf16_lm_head_forward(x, weight, weight_t)
+
+
+def cuda_d16_bf16_lm_head_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_t: torch.Tensor | None = None,
+) -> torch.Tensor:
+    del weight_t
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="cuda_d16_bf16_lm_head",
+    op_func=cuda_d16_bf16_lm_head_impl,
+    fake_impl=cuda_d16_bf16_lm_head_fake,
+)
+_cuda_d16_bf16_lm_head_op = eager_bypass_custom_op(
+    "cuda_d16_bf16_lm_head", cuda_d16_bf16_lm_head_impl
+)
+
+
+def maybe_use_d16_bf16_lm_head(layer: torch.nn.Module) -> None:
+    """Mark an unquantized pure-BF16 LM head for D16 SM120 dispatch."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return
+    if int(getattr(envs, "VLLM_D16_LMHEAD_BF16_NN", 0)) <= 0:
+        return
+    from vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead import (
+        prepare_d16_bf16_lm_head,
+    )
+
+    prepare_d16_bf16_lm_head(layer)
+
+
 
 def cuda_unquantized_gemm(
     layer: torch.nn.Module,
@@ -747,6 +791,10 @@ def cuda_unquantized_gemm(
     # The op picks the config from the token count at runtime, so the choice
     # stays out of the compiled graph.
     if bias is None and x.is_cuda and x.dim() == 2:
+        if getattr(layer, "use_d16_bf16_lm_head", False):
+            return _cuda_d16_bf16_lm_head_op(
+                x, weight, getattr(layer, "_d16_weight_t", None)
+            )
         if getattr(layer, "use_skinny_gemm", False):
             return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
         if getattr(layer, "use_ll_bf16_lm_head", False):

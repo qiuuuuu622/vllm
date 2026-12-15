@@ -1525,3 +1525,718 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
 _COMPUTE_PREFILL_METADATA_KERNEL = ComputePrefillMetadataKernel()
 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL = ComputeSWAIndicesAndLensKernel()
 _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL = ComputeDSparkNoncausalSWAIndicesKernel()
+
+
+# ---------------------------------------------------------------------------
+# D15-HeavyOpt Target #10-C: Batched 2D Triton SWA Metadata Kernels
+# ---------------------------------------------------------------------------
+
+import os as _d15_swa_os
+import threading as _d15_swa_threading
+
+_D15_SWA_PTR_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+_D15_SHARED_T2R_TLS = _d15_swa_threading.local()
+
+
+def d15_batch_swa_metadata_enabled() -> bool:
+    try:
+        import vllm.envs as _envs
+
+        val = getattr(_envs, "VLLM_D15_BATCH_SWA_METADATA", None)
+        if val is not None:
+            return bool(val)
+    except Exception:
+        pass
+    return _d15_swa_os.environ.get("VLLM_D15_BATCH_SWA_METADATA", "0").lower() in (
+        "true",
+        "1",
+    )
+
+
+_D15_SHARED_T2R_EMPTY = object()
+_D15_SHARED_T2R_FROZEN_EMPTY = object()
+
+
+def d15_enter_shared_token_to_req() -> Any:
+    prev = getattr(_D15_SHARED_T2R_TLS, "state", None)
+    _D15_SHARED_T2R_TLS.state = _D15_SHARED_T2R_EMPTY
+    return prev
+
+
+def d15_exit_shared_token_to_req(prev: Any) -> None:
+    _D15_SHARED_T2R_TLS.state = prev
+
+
+def d15_has_shared_token_to_req() -> bool:
+    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
+    return isinstance(state, tuple)
+
+
+def d15_freeze_shared_token_to_req() -> None:
+    """Freeze the active shared token_to_req_indices scope to read-only before
+    forking side streams so no side stream can publish a tensor that sibling
+    side streams would read without cross-stream synchronization."""
+    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
+    if state is _D15_SHARED_T2R_EMPTY:
+        _D15_SHARED_T2R_TLS.state = _D15_SHARED_T2R_FROZEN_EMPTY
+    elif isinstance(state, tuple):
+        _mode, qsl_ptr, tensor = state
+        _D15_SHARED_T2R_TLS.state = ("ro", qsl_ptr, tensor)
+
+
+def d15_get_shared_token_to_req(
+    qsl_ptr: int | None = None,
+    min_tokens: int = 0,
+) -> torch.Tensor | None:
+    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
+    if not isinstance(state, tuple):
+        return None
+    _mode, cached_qsl_ptr, tensor = state
+    if qsl_ptr is not None and cached_qsl_ptr != qsl_ptr:
+        return None
+    if tensor.shape[0] < min_tokens:
+        return None
+    return tensor
+
+
+def d15_set_shared_token_to_req(
+    tensor: torch.Tensor | None,
+    qsl_ptr: int | None = None,
+) -> None:
+    # Only publish inside an active, unfrozen `d15_enter_shared_token_to_req`
+    # scope (main_stream prefix before side-stream fork) so eager / warmup /
+    # draft / side-stream calls never leak or race `token_to_req_indices`.
+    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
+    if state is None or state is _D15_SHARED_T2R_FROZEN_EMPTY:
+        return
+    if isinstance(state, tuple) and state[0] == "ro":
+        return
+    if tensor is None:
+        _D15_SHARED_T2R_TLS.state = _D15_SHARED_T2R_EMPTY
+    else:
+        _D15_SHARED_T2R_TLS.state = ("rw", qsl_ptr, tensor)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_decode_tokens",
+        "window_size",
+        "index_width",
+        "block_size",
+        "block_stride",
+    ]
+)
+def _batched_compute_swa_meta_kernel(
+    slot_mapping_ptrs,
+    slot_mapping_lens,
+    block_table_ptrs,
+    block_table_strides,
+    replay_start_ptrs,
+    is_valid_ptrs,
+    swa_indices_ptrs,
+    swa_indices_strides,
+    swa_lens_ptrs,
+    swa_lens_sizes,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    token_to_req_indices_ptr,
+    num_decode_tokens,
+    window_size,
+    index_width,
+    block_size,
+    block_stride,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+):
+    """Batched 2D decode SWA metadata kernel across all SWA KV-cache groups.
+
+    Grid: `(num_decode_tokens, num_groups)`.
+    Fuses per-group `torch.ge(slot_mapping, 0, out=is_valid_token)`,
+    `decode_swa_lens[num_decode_tokens:] = 0`, and
+    `_compute_swa_indices_and_lens_kernel` (causal, `HAS_IMAGE=False`,
+    `token_offset=0`) into ONE launch. 100.000% bitwise identical.
+    """
+    pid_tok = tl.program_id(0)
+    pid_g = tl.program_id(1)
+
+    slot_ptr = tl.load(slot_mapping_ptrs + pid_g).to(tl.pointer_type(tl.int64))
+    is_valid_ptr = tl.load(is_valid_ptrs + pid_g).to(tl.pointer_type(tl.uint8))
+    swa_indices_ptr = tl.load(swa_indices_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+    swa_indices_stride = tl.load(swa_indices_strides + pid_g)
+    swa_lens_ptr = tl.load(swa_lens_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+
+    # CTA pid_tok == 0 zeroes trailing decode_swa_lens[num_decode_tokens:] and
+    # populates any trailing is_valid_token[num_decode_tokens:slot_mapping_len].
+    if pid_tok == 0:
+        lens_size = tl.load(swa_lens_sizes + pid_g)
+        for j in range(num_decode_tokens, lens_size, TRITON_BLOCK_SIZE):
+            offs = j + tl.arange(0, TRITON_BLOCK_SIZE)
+            tl.store(swa_lens_ptr + offs, 0, mask=offs < lens_size)
+        slot_len = tl.load(slot_mapping_lens + pid_g)
+        for j in range(num_decode_tokens, slot_len, TRITON_BLOCK_SIZE):
+            offs = j + tl.arange(0, TRITON_BLOCK_SIZE)
+            s_extra = tl.load(slot_ptr + offs, mask=offs < slot_len, other=-1)
+            tl.store(
+                is_valid_ptr + offs,
+                tl.where(s_extra >= 0, 1, 0).to(tl.uint8),
+                mask=offs < slot_len,
+            )
+
+    slot = tl.load(slot_ptr + pid_tok)
+    is_valid = slot >= 0
+    tl.store(is_valid_ptr + pid_tok, tl.where(is_valid, 1, 0).to(tl.uint8))
+
+    if not is_valid:
+        tl.store(swa_lens_ptr + pid_tok, 0)
+        for i in range(0, index_width, TRITON_BLOCK_SIZE):
+            offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+            tl.store(
+                swa_indices_ptr + pid_tok.to(tl.int64) * swa_indices_stride + offset,
+                -1,
+                mask=offset < index_width,
+            )
+        return
+
+    req_idx = tl.load(token_to_req_indices_ptr + pid_tok)
+    query_start = tl.load(query_start_loc_ptr + req_idx)
+    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
+    query_len = query_end - query_start
+    seq_len = tl.load(seq_lens_ptr + req_idx)
+    prefix_len = seq_len - query_len
+    pos = prefix_len + pid_tok - query_start
+
+    replay_ptr = tl.load(replay_start_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+    start_pos = tl.maximum(pos - (window_size - 1), 0)
+    start_pos = tl.maximum(start_pos, tl.load(replay_ptr + req_idx))
+    end_pos = pos + 1
+
+    swa_len = end_pos - start_pos
+    tl.store(swa_lens_ptr + pid_tok, swa_len)
+
+    block_table_ptr = tl.load(block_table_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+    block_table_stride = tl.load(block_table_strides + pid_g)
+    bt_row_ptr = block_table_ptr + req_idx.to(tl.int64) * block_table_stride
+    out_row_ptr = swa_indices_ptr + pid_tok.to(tl.int64) * swa_indices_stride
+
+    for i in range(0, index_width, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        pos_offset = start_pos + offset
+        block_indices = pos_offset // block_size
+        block_numbers = tl.load(bt_row_ptr + block_indices, mask=pos_offset < end_pos)
+        block_offsets = pos_offset % block_size
+        slot_ids = block_numbers * block_stride + block_offsets
+        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
+        tl.store(out_row_ptr + offset, slot_ids, mask=offset < index_width)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "window_size",
+        "index_width",
+        "block_size",
+        "block_stride",
+    ]
+)
+def _batched_compute_dspark_noncausal_swa_meta_kernel(
+    slot_mapping_ptrs,
+    block_table_ptrs,
+    block_table_strides,
+    is_valid_ptrs,
+    swa_indices_ptrs,
+    swa_indices_strides,
+    swa_lens_ptrs,
+    topk_lens_ptrs,
+    out_seq_lens_ptrs,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    token_to_req_indices_ptr,
+    window_size,
+    index_width,
+    block_size,
+    block_stride,
+    HAS_FLASHINFER_LENS: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+):
+    """Batched 2D non-causal DSpark draft SWA metadata update across all draft
+    SWA layers (`update_draft_decode_metadata`)."""
+    pid_tok = tl.program_id(0)
+    pid_g = tl.program_id(1)
+
+    slot_ptr = tl.load(slot_mapping_ptrs + pid_g).to(tl.pointer_type(tl.int64))
+    is_valid_ptr = tl.load(is_valid_ptrs + pid_g).to(tl.pointer_type(tl.uint8))
+    swa_indices_ptr = tl.load(swa_indices_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+    swa_indices_stride = tl.load(swa_indices_strides + pid_g)
+    swa_lens_ptr = tl.load(swa_lens_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+
+    slot = tl.load(slot_ptr + pid_tok)
+    is_valid = slot >= 0
+    tl.store(is_valid_ptr + pid_tok, tl.where(is_valid, 1, 0).to(tl.uint8))
+    req_idx = tl.load(token_to_req_indices_ptr + pid_tok)
+    seq_len = tl.load(seq_lens_ptr + req_idx)
+
+    if not is_valid:
+        tl.store(swa_lens_ptr + pid_tok, 0)
+        if HAS_FLASHINFER_LENS:
+            topk_ptr = tl.load(topk_lens_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+            oseq_ptr = tl.load(out_seq_lens_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+            tl.store(topk_ptr + pid_tok, window_size)
+            tl.store(oseq_ptr + pid_tok, seq_len)
+        for i in range(0, index_width, TRITON_BLOCK_SIZE):
+            offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+            tl.store(
+                swa_indices_ptr + pid_tok.to(tl.int64) * swa_indices_stride + offset,
+                -1,
+                mask=offset < index_width,
+            )
+        return
+
+    query_start = tl.load(query_start_loc_ptr + req_idx)
+    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
+    query_len = query_end - query_start
+    prefix_len = seq_len - query_len
+    start_pos = tl.maximum(prefix_len - window_size, 0)
+    end_pos = seq_len
+    swa_len = end_pos - start_pos
+    tl.store(swa_lens_ptr + pid_tok, swa_len)
+    if HAS_FLASHINFER_LENS:
+        topk_ptr = tl.load(topk_lens_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+        oseq_ptr = tl.load(out_seq_lens_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+        tl.store(topk_ptr + pid_tok, tl.maximum(swa_len, window_size))
+        tl.store(oseq_ptr + pid_tok, seq_len)
+
+    block_table_ptr = tl.load(block_table_ptrs + pid_g).to(tl.pointer_type(tl.int32))
+    block_table_stride = tl.load(block_table_strides + pid_g)
+    bt_row_ptr = block_table_ptr + req_idx.to(tl.int64) * block_table_stride
+    out_row_ptr = swa_indices_ptr + pid_tok.to(tl.int64) * swa_indices_stride
+
+    for i in range(0, index_width, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        pos_offset = start_pos + offset
+        block_indices = pos_offset // block_size
+        block_numbers = tl.load(bt_row_ptr + block_indices, mask=pos_offset < end_pos)
+        block_offsets = pos_offset % block_size
+        slot_ids = block_numbers * block_stride + block_offsets
+        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
+        tl.store(out_row_ptr + offset, slot_ids, mask=offset < index_width)
+
+
+def _d15_get_cached_i64_tables(
+    device: torch.device,
+    key: tuple[Any, ...],
+    rows: list[list[int]],
+) -> tuple[torch.Tensor, ...] | None:
+    cached = _D15_SWA_PTR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        # Never allocate / HtoD-copy inside CUDA graph capture; warmup ran first.
+        return None
+    tables = tuple(
+        torch.tensor(r, dtype=torch.int64, device=device) for r in rows
+    )
+    if len(_D15_SWA_PTR_CACHE) > 2048:
+        _D15_SWA_PTR_CACHE.clear()
+    _D15_SWA_PTR_CACHE[key] = tables
+    return tables
+
+
+def batch_build_decode_swa_metadata(
+    entries: list[tuple[DeepseekSparseSWAMetadataBuilder, CommonAttentionMetadata, torch.Tensor | None]],
+) -> list[DeepseekSparseSWAMetadata] | None:
+    """Batch-build causal decode `DeepseekSparseSWAMetadata` for `len(entries) >= 2`
+    compatible SWA builders in ONE `_batched_compute_swa_meta_kernel` launch."""
+    if len(entries) < 2:
+        return None
+    first_b, first_common, _ = entries[0]
+    if (
+        not first_common.seq_lens.is_cuda
+        or not isinstance(first_common.causal, bool)
+        or not first_common.causal
+    ):
+        return None
+    (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
+        split_decodes_and_prefills(
+            first_common,
+            decode_threshold=first_b.decode_threshold,
+            treat_short_extends_as_decodes=first_b.treat_short_extends_as_decodes,
+        )
+    )
+    if num_prefills > 0 or num_prefill_tokens > 0 or num_decode_tokens <= 0:
+        return None
+
+    window_size = first_b.window_size
+    block_size = first_b.block_size
+    index_block_stride = first_b.index_block_stride
+    index_width = int(first_b.decode_swa_indices.shape[-1])
+    qsl = first_common.query_start_loc
+    seq_lens = first_common.seq_lens
+    qsl_ptr = qsl.data_ptr()
+    seq_ptr = seq_lens.data_ptr()
+
+    slot_ptrs: list[int] = []
+    slot_lens: list[int] = []
+    bt_ptrs: list[int] = []
+    bt_strides: list[int] = []
+    rep_ptrs: list[int] = []
+    valid_ptrs: list[int] = []
+    idx_ptrs: list[int] = []
+    idx_strides: list[int] = []
+    lens_ptrs: list[int] = []
+    lens_sizes: list[int] = []
+    resolved_replays: list[torch.Tensor] = []
+
+    for builder, common, replay_start in entries:
+        if (
+            not isinstance(builder, DeepseekSparseSWAMetadataBuilder)
+            or getattr(builder, "pcp_size", 1) != 1
+            or builder.window_size != window_size
+            or builder.block_size != block_size
+            or builder.index_block_stride != index_block_stride
+            or int(builder.decode_swa_indices.shape[-1]) != index_width
+            or builder.decode_threshold != first_b.decode_threshold
+            or builder.treat_short_extends_as_decodes
+            != first_b.treat_short_extends_as_decodes
+            or not isinstance(common.causal, bool)
+            or not common.causal
+            or common.query_start_loc.data_ptr() != qsl_ptr
+            or common.seq_lens.data_ptr() != seq_ptr
+            or common.slot_mapping.dtype != torch.int64
+            or not common.slot_mapping.is_contiguous()
+            or common.block_table_tensor.dtype != torch.int32
+            or common.block_table_tensor.stride(-1) != 1
+            or builder.is_valid_token.dtype != torch.bool
+            or not builder.is_valid_token.is_contiguous()
+            or builder.decode_swa_indices.dtype != torch.int32
+            or builder.decode_swa_indices.stride(-1) != 1
+            or builder.decode_swa_lens.dtype != torch.int32
+            or not builder.decode_swa_lens.is_contiguous()
+        ):
+            return None
+        rep = builder.no_replay_start if replay_start is None else replay_start
+        if rep.dtype != torch.int32 or not rep.is_contiguous():
+            return None
+        resolved_replays.append(rep)
+        slot_ptrs.append(common.slot_mapping.data_ptr())
+        slot_lens.append(int(common.slot_mapping.shape[0]))
+        bt_ptrs.append(common.block_table_tensor.data_ptr())
+        bt_strides.append(int(common.block_table_tensor.stride(0)))
+        rep_ptrs.append(rep.data_ptr())
+        valid_ptrs.append(builder.is_valid_token.data_ptr())
+        idx_ptrs.append(builder.decode_swa_indices.data_ptr())
+        idx_strides.append(int(builder.decode_swa_indices.stride(0)))
+        lens_ptrs.append(builder.decode_swa_lens.data_ptr())
+        lens_sizes.append(int(builder.decode_swa_lens.shape[0]))
+
+    cache_key = (
+        "decode_swa",
+        first_b.device.index,
+        tuple(slot_ptrs),
+        tuple(slot_lens),
+        tuple(bt_ptrs),
+        tuple(bt_strides),
+        tuple(rep_ptrs),
+        tuple(valid_ptrs),
+        tuple(idx_ptrs),
+        tuple(idx_strides),
+        tuple(lens_ptrs),
+        tuple(lens_sizes),
+    )
+    tables = _d15_get_cached_i64_tables(
+        first_b.device,
+        cache_key,
+        [
+            slot_ptrs,
+            slot_lens,
+            bt_ptrs,
+            bt_strides,
+            rep_ptrs,
+            valid_ptrs,
+            idx_ptrs,
+            idx_strides,
+            lens_ptrs,
+            lens_sizes,
+        ],
+    )
+    if tables is None:
+        return None
+
+    # Compute token_to_req_indices ONCE into the first builder's persistent buffer
+    # (or reuse the already-cached tensor across all builders).
+    token_to_req_indices = first_common.token_to_req_indices(
+        first_b.token_to_req_indices
+    )
+    for _, common, _ in entries[1:]:
+        common._token_to_req_indices_cache = first_common._token_to_req_indices_cache
+
+    (
+        t_slot_ptrs,
+        t_slot_lens,
+        t_bt_ptrs,
+        t_bt_strides,
+        t_rep_ptrs,
+        t_valid_ptrs,
+        t_idx_ptrs,
+        t_idx_strides,
+        t_lens_ptrs,
+        t_lens_sizes,
+    ) = tables
+
+    _batched_compute_swa_meta_kernel[(num_decode_tokens, len(entries))](
+        t_slot_ptrs,
+        t_slot_lens,
+        t_bt_ptrs,
+        t_bt_strides,
+        t_rep_ptrs,
+        t_valid_ptrs,
+        t_idx_ptrs,
+        t_idx_strides,
+        t_lens_ptrs,
+        t_lens_sizes,
+        qsl,
+        seq_lens,
+        token_to_req_indices,
+        num_decode_tokens,
+        window_size,
+        index_width,
+        block_size,
+        index_block_stride,
+        TRITON_BLOCK_SIZE=1024,
+    )
+
+    results: list[DeepseekSparseSWAMetadata] = []
+    for (builder, common, _), rep in zip(entries, resolved_replays):
+        tile_sched = builder.build_tile_scheduler(num_decode_tokens)
+        results.append(
+            DeepseekSparseSWAMetadata(
+                seq_lens=common.seq_lens,
+                query_start_loc=common.query_start_loc,
+                query_start_loc_cpu=common.query_start_loc_cpu,
+                block_table=common.block_table_tensor,
+                slot_mapping=common.slot_mapping,
+                is_valid_token=builder.is_valid_token[: common.slot_mapping.shape[0]],
+                token_to_req_indices=token_to_req_indices,
+                decode_swa_indices=builder.decode_swa_indices[:num_decode_tokens],
+                decode_swa_lens=builder.decode_swa_lens[:num_decode_tokens],
+                decode_swa_width=window_size,
+                prefill_swa_indices=None,
+                prefill_swa_lens=None,
+                prefill_left_visible=None,
+                prefill_right_visible=None,
+                replay_start=rep,
+                block_size=block_size,
+                num_decodes=num_decodes,
+                num_prefills=0,
+                num_decode_tokens=num_decode_tokens,
+                num_prefill_tokens=0,
+                max_decode_query_len=min(
+                    common.max_query_len, builder.decode_threshold
+                ),
+                tile_sched_swaonly=tile_sched[_LAYER_TYPE_SWAONLY],
+                tile_sched_c4a=tile_sched[_LAYER_TYPE_C4A],
+                tile_sched_c128a=tile_sched[_LAYER_TYPE_C128A],
+                tile_sched_c1a=tile_sched[_LAYER_TYPE_C1A],
+                tile_sched_c2a=tile_sched[_LAYER_TYPE_C2A],
+            )
+        )
+    return results
+
+
+def batch_update_draft_decode_swa_metadata(
+    entries: list[tuple[DeepseekSparseSWAMetadataBuilder, DeepseekSparseSWAMetadata]],
+) -> bool:
+    """Batch-update DSpark non-causal draft SWA metadata across multiple draft
+    layers in 1 `_token_request_mapping_kernel` + 1 2D Triton kernel."""
+    if len(entries) < 2:
+        return False
+    first_b, first_md = entries[0]
+    num_tokens = first_md.num_decode_tokens
+    if num_tokens <= 0:
+        return True
+    if (
+        first_md.query_start_loc is None
+        or first_md.seq_lens is None
+        or first_md.token_to_req_indices is None
+        or first_md.is_valid_token is None
+        or first_md.decode_swa_indices is None
+        or first_md.decode_swa_lens is None
+        or not first_md.query_start_loc.is_cuda
+    ):
+        return False
+    noncausal0 = first_b.decode_swa_indices_noncausal
+    if (
+        noncausal0 is None
+        or first_md.decode_swa_indices.data_ptr() != noncausal0.data_ptr()
+    ):
+        return False
+
+    qsl = first_md.query_start_loc
+    seq_lens = first_md.seq_lens
+    window_size = first_b.window_size
+    index_width = first_b.noncausal_index_width
+    block_size = first_b.block_size
+    block_stride = first_b.index_block_stride
+    has_fi_lens = first_md.flashinfer_decode_topk_lens is not None
+
+    slot_ptrs: list[int] = []
+    bt_ptrs: list[int] = []
+    bt_strides: list[int] = []
+    valid_ptrs: list[int] = []
+    idx_ptrs: list[int] = []
+    idx_strides: list[int] = []
+    lens_ptrs: list[int] = []
+    topk_ptrs: list[int] = []
+    oseq_ptrs: list[int] = []
+
+    for b, md in entries:
+        nc = b.decode_swa_indices_noncausal
+        if (
+            nc is None
+            or md.num_decode_tokens != num_tokens
+            or md.query_start_loc is None
+            or md.seq_lens is None
+            or md.token_to_req_indices is None
+            or md.is_valid_token is None
+            or md.decode_swa_indices is None
+            or md.decode_swa_lens is None
+            or md.decode_swa_indices.data_ptr() != nc.data_ptr()
+            or md.query_start_loc.data_ptr() != qsl.data_ptr()
+            or md.seq_lens.data_ptr() != seq_lens.data_ptr()
+            or b.window_size != window_size
+            or b.noncausal_index_width != index_width
+            or b.block_size != block_size
+            or b.index_block_stride != block_stride
+            or (md.flashinfer_decode_topk_lens is not None) != has_fi_lens
+            or md.slot_mapping.shape[0] != num_tokens
+            or md.slot_mapping.dtype != torch.int64
+            or not md.slot_mapping.is_contiguous()
+            or md.block_table.dtype != torch.int32
+            or md.block_table.stride(-1) != 1
+            or md.is_valid_token.dtype != torch.bool
+            or not md.is_valid_token.is_contiguous()
+            or md.decode_swa_indices.dtype != torch.int32
+            or md.decode_swa_indices.stride(-1) != 1
+            or md.decode_swa_lens.dtype != torch.int32
+            or not md.decode_swa_lens.is_contiguous()
+        ):
+            return False
+        slot_ptrs.append(md.slot_mapping.data_ptr())
+        bt_ptrs.append(md.block_table.data_ptr())
+        bt_strides.append(int(md.block_table.stride(0)))
+        valid_ptrs.append(md.is_valid_token.data_ptr())
+        idx_ptrs.append(md.decode_swa_indices.data_ptr())
+        idx_strides.append(int(md.decode_swa_indices.stride(0)))
+        lens_ptrs.append(md.decode_swa_lens.data_ptr())
+        if has_fi_lens:
+            tk = getattr(b, "_decode_topk_lens", None)
+            sq = getattr(b, "_decode_seq_lens", None)
+            if (
+                tk is None
+                or sq is None
+                or not tk.is_contiguous()
+                or not sq.is_contiguous()
+                or md.flashinfer_decode_topk_lens is None
+                or md.flashinfer_decode_seq_lens is None
+                or md.flashinfer_decode_topk_lens.data_ptr() != tk.data_ptr()
+                or md.flashinfer_decode_seq_lens.data_ptr() != sq.data_ptr()
+            ):
+                return False
+            topk_ptrs.append(tk.data_ptr())
+            oseq_ptrs.append(sq.data_ptr())
+        else:
+            topk_ptrs.append(0)
+            oseq_ptrs.append(0)
+
+    cache_key = (
+        "draft_noncausal_swa",
+        first_b.device.index,
+        has_fi_lens,
+        tuple(slot_ptrs),
+        tuple(bt_ptrs),
+        tuple(bt_strides),
+        tuple(valid_ptrs),
+        tuple(idx_ptrs),
+        tuple(idx_strides),
+        tuple(lens_ptrs),
+        tuple(topk_ptrs),
+        tuple(oseq_ptrs),
+    )
+    tables = _d15_get_cached_i64_tables(
+        first_b.device,
+        cache_key,
+        [
+            slot_ptrs,
+            bt_ptrs,
+            bt_strides,
+            valid_ptrs,
+            idx_ptrs,
+            idx_strides,
+            lens_ptrs,
+            topk_ptrs,
+            oseq_ptrs,
+        ],
+    )
+    if tables is None:
+        return False
+
+    # Recompute shared token_to_req_indices into every distinct persistent
+    # buffer referenced by the captured draft metadata (1 launch in the normal
+    # shared-buffer case; zero stale captured pointers if any draft group holds
+    # a separate buffer).
+    t2r = first_md.token_to_req_indices
+    assert t2r is not None
+    compute_token_to_req_indices(qsl, t2r, num_tokens, num_tokens)
+    seen_t2r_ptrs = {t2r.data_ptr()}
+    for _, md in entries[1:]:
+        md_t2r = md.token_to_req_indices
+        assert md_t2r is not None
+        ptr = md_t2r.data_ptr()
+        if ptr not in seen_t2r_ptrs:
+            compute_token_to_req_indices(qsl, md_t2r, num_tokens, num_tokens)
+            seen_t2r_ptrs.add(ptr)
+    (
+        t_slot_ptrs,
+        t_bt_ptrs,
+        t_bt_strides,
+        t_valid_ptrs,
+        t_idx_ptrs,
+        t_idx_strides,
+        t_lens_ptrs,
+        t_topk_ptrs,
+        t_oseq_ptrs,
+    ) = tables
+
+    _batched_compute_dspark_noncausal_swa_meta_kernel[(num_tokens, len(entries))](
+        t_slot_ptrs,
+        t_bt_ptrs,
+        t_bt_strides,
+        t_valid_ptrs,
+        t_idx_ptrs,
+        t_idx_strides,
+        t_lens_ptrs,
+        t_topk_ptrs,
+        t_oseq_ptrs,
+        qsl,
+        seq_lens,
+        t2r,
+        window_size,
+        index_width,
+        block_size,
+        block_stride,
+        HAS_FLASHINFER_LENS=has_fi_lens,
+        TRITON_BLOCK_SIZE=1024,
+    )
+
+    for b, md in entries:
+        if has_fi_lens:
+            tk = getattr(b, "_decode_topk_lens", None)
+            sq = getattr(b, "_decode_seq_lens", None)
+            assert tk is not None and sq is not None
+            md.flashinfer_decode_topk_lens = tk[:num_tokens]
+            md.flashinfer_decode_seq_lens = sq[:num_tokens]
+        tile_sched = b.build_tile_scheduler(num_tokens)
+        md.tile_sched_swaonly = tile_sched[_LAYER_TYPE_SWAONLY]
+        md.tile_sched_c4a = tile_sched[_LAYER_TYPE_C4A]
+        md.tile_sched_c128a = tile_sched[_LAYER_TYPE_C128A]
+        md.tile_sched_c1a = tile_sched[_LAYER_TYPE_C1A]
+        md.tile_sched_c2a = tile_sched[_LAYER_TYPE_C2A]
+        md.flashinfer_sparse_index_cache.clear()
+    return True

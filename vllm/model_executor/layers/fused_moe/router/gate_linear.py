@@ -17,7 +17,10 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import (
+    direct_register_custom_op,
+    eager_bypass_custom_op,
+)
 
 logger = init_logger(__name__)
 
@@ -251,6 +254,7 @@ class GateLinear(ReplicatedLinear):
         self._register_ll_fp32w_warmup()
         if self.allow_bf16x3_router_gemm and is_hopper:
             self._register_sm90_bf16x3_warmup()
+        self._update_d18_sm120_gate_gemm()
 
     def _register_sm90_bf16x3_warmup(self) -> None:
         vllm_config = get_current_vllm_config_or_none()
@@ -334,6 +338,7 @@ class GateLinear(ReplicatedLinear):
 
         if self._sm12x_ll_bf16:
             self._set_sm12x_ll_bf16()
+        self._update_d18_sm120_gate_gemm()
 
         if self.allow_specialized_router_gemm:
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
@@ -355,6 +360,45 @@ class GateLinear(ReplicatedLinear):
             )
             self._register_ll_fp32w_warmup()
 
+
+    def _update_d18_sm120_gate_gemm(self) -> None:
+        """Enable D18 SM120 TMA Turnstile Split-K (or pinned cuBLASLt) on eligible gates."""
+        self.use_d18_sm120_gate_gemm = False
+        self._d18_out_is_fp32 = self.out_dtype == torch.float32
+        if envs.VLLM_BATCH_INVARIANT or not self._router_gemm_no_bias:
+            return
+        weight = self.weight
+        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
+            return
+        if self.out_dtype not in (torch.float32, torch.bfloat16, None):
+            return
+        from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
+            d18_gate_mode,
+            ensure_gate_workspace,
+            ensure_zero_pdl_compiled,
+            supports_d18_sm120_gate_gemm,
+        )
+
+        mode = d18_gate_mode()
+        if mode == "off":
+            return
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        if not supports_d18_sm120_gate_gemm(k, n):
+            return
+        self.use_d18_sm120_gate_gemm = True
+        if mode in ("cute", "atomic") and weight.is_cuda:
+            dev = int(weight.device.index or 0)
+            ensure_gate_workspace(dev)
+            if mode == "atomic":
+                ensure_zero_pdl_compiled(dev)
+        logger.info_once(
+            "D18 SM120 gate GEMM enabled (mode=%s, shape=%dx%d, out_fp32=%s).",
+            mode,
+            n,
+            k,
+            self._d18_out_is_fp32,
+        )
+
     def _return(
         self, output: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
@@ -363,6 +407,15 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        # D18 Target 3: SM120 CuTe-DSL Persistent TMA Turnstile Split-K (or
+        # pinned cuBLASLt) pure-BF16 router GEMM (custom op preserves dynamic M
+        # under torch.compile / CUDA Graphs).
+        if self.use_d18_sm120_gate_gemm and x.dtype == torch.bfloat16:
+            output = _cuda_d18_sm120_gate_gemm_op(
+                x, self.weight, self._d18_out_is_fp32, self.allow_ll_bf16_gemm
+            )
+            return self._return(output)
+
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
         # any dims w/ K divisible by 8)
         if (
@@ -447,6 +500,7 @@ class GateLinear(ReplicatedLinear):
 
                 output = b12x_bf16_prefill_gemm(x, self.weight, torch.float32)
                 if output is None:
+                    assert isinstance(self.weight, torch.Tensor)
                     output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
             return self._return(output)
 
@@ -672,3 +726,39 @@ direct_register_custom_op(
     op_func=fp32_router_gemm_dispatch_impl,
     fake_impl=fp32_router_gemm_dispatch_fake,
 )
+
+def cuda_d18_sm120_gate_gemm_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_is_fp32: bool = True,
+    allow_ll_bf16: bool = False,
+) -> torch.Tensor:
+    from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
+        d18_sm120_gate_gemm_forward,
+    )
+
+    return d18_sm120_gate_gemm_forward(
+        x, weight, out_is_fp32=out_is_fp32, allow_ll_bf16=allow_ll_bf16
+    )
+
+
+def cuda_d18_sm120_gate_gemm_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_is_fp32: bool = True,
+    allow_ll_bf16: bool = False,
+) -> torch.Tensor:
+    del allow_ll_bf16
+    dtype = torch.float32 if out_is_fp32 else x.dtype
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=dtype)
+
+
+direct_register_custom_op(
+    op_name="cuda_d18_sm120_gate_gemm",
+    op_func=cuda_d18_sm120_gate_gemm_impl,
+    fake_impl=cuda_d18_sm120_gate_gemm_fake,
+)
+_cuda_d18_sm120_gate_gemm_op = eager_bypass_custom_op(
+    "cuda_d18_sm120_gate_gemm", cuda_d18_sm120_gate_gemm_impl
+)
+

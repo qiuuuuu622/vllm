@@ -1702,8 +1702,15 @@ class ParallelEngramEmbedding(nn.Module):
         weight, scales = self._storage()
         ids_stride_t, ids_stride_h = indices.stride()
         sort_min_rows, _ = _engram_lookup_thresholds(indices.device)
+        # --- D17_ENGRAM_ALWAYS_SORT ---
+        # SM120 ncu on 24.3 GiB 100% 2 MiB THP proved 12K-24K huge pages still
+        # overflow GPU TLB: unsorted overlap stretches 11.79 -> 17.55 ms vs
+        # sorted 6.35 ms (2.76x faster, -57% GEMM drag, 0.10 ms sort cost).
+        _d17_always_sort = os.environ.get(
+            "VLLM_D17_ENGRAM_ALWAYS_SORT", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
         sort = (
-            self._uses_small_host_pages
+            (self._uses_small_host_pages or _d17_always_sort)
             and sort_min_rows is not None
             and rows >= sort_min_rows
         )
@@ -1803,8 +1810,16 @@ def _opt13b_wkv_head_rows() -> int:
     return max(128, (val // 128) * 128)
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "mxfp8_row_offset",
+        "mxfp8_total_rows",
+        "mxfp8_pad_rows",
+    ]
+)
 def _fused_mhc_post_engram_collapse_norm_kernel(
+    # D18_PREFILL_QUANT_FUSION
     x_ptr,
     res_in_ptr,
     post_mix_ptr,
@@ -1818,7 +1833,12 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
     res_out_ptr,
     layer_out_ptr,
     aux_out_ptr,
+    mxfp8_codes_ptr,
+    mxfp8_scales_ptr,
     num_tokens,
+    mxfp8_row_offset,
+    mxfp8_total_rows,
+    mxfp8_pad_rows,
     x_stride_t,
     res_in_stride_t,
     res_in_stride_h,
@@ -1842,6 +1862,7 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
     EVEN_D: tl.constexpr,
     HAS_MASK: tl.constexpr,
     WRITE_AUX: tl.constexpr,
+    EMIT_MXFP8: tl.constexpr,
 ):
     """Opt13A: fuse mHC post-mix (`hc_mult=4`) + Engram gated value injection +
     mHC pre-collapse + RMSNorm in 1 CTA per token with L2-friendly eviction
@@ -1928,26 +1949,18 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 r_in_base + 3 * res_in_stride_h + offs, mask=valid, other=0.0
             ).to(tl.float32)
 
-        p0 = (
-            (pm0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        p1 = (
-            (pm1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        p2 = (
-            (pm2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        p3 = (
-            (pm3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
+        p0 = (pm0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
+        p1 = (pm1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
+        p2 = (pm2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
+        p3 = (pm3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
 
         if WRITE_AUX:
             aux_v = ((p0 + p1 + p2 + p3) * 0.25).to(tl.bfloat16)
@@ -1967,33 +1980,33 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
         p_sq_3 += tl.sum(p3 * p3, axis=0)
 
         if EVEN_D:
-            key0 = tl.load(kv_base + 0 * DIM + offs, eviction_policy="evict_first").to(
-                tl.float32
-            )
+            key0 = tl.load(
+                kv_base + 0 * DIM + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
             qw0 = tl.load(q_w_ptr + 0 * q_stride_h + offs).to(tl.float32)
             kw0 = tl.load(k_w_ptr + 0 * k_stride_h + offs).to(tl.float32)
             k_sq_0 += tl.sum(key0 * key0, axis=0)
             dot_0 += tl.sum(p0 * qw0 * kw0 * key0, axis=0)
 
-            key1 = tl.load(kv_base + 1 * DIM + offs, eviction_policy="evict_first").to(
-                tl.float32
-            )
+            key1 = tl.load(
+                kv_base + 1 * DIM + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
             qw1 = tl.load(q_w_ptr + 1 * q_stride_h + offs).to(tl.float32)
             kw1 = tl.load(k_w_ptr + 1 * k_stride_h + offs).to(tl.float32)
             k_sq_1 += tl.sum(key1 * key1, axis=0)
             dot_1 += tl.sum(p1 * qw1 * kw1 * key1, axis=0)
 
-            key2 = tl.load(kv_base + 2 * DIM + offs, eviction_policy="evict_first").to(
-                tl.float32
-            )
+            key2 = tl.load(
+                kv_base + 2 * DIM + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
             qw2 = tl.load(q_w_ptr + 2 * q_stride_h + offs).to(tl.float32)
             kw2 = tl.load(k_w_ptr + 2 * k_stride_h + offs).to(tl.float32)
             k_sq_2 += tl.sum(key2 * key2, axis=0)
             dot_2 += tl.sum(p2 * qw2 * kw2 * key2, axis=0)
 
-            key3 = tl.load(kv_base + 3 * DIM + offs, eviction_policy="evict_first").to(
-                tl.float32
-            )
+            key3 = tl.load(
+                kv_base + 3 * DIM + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
             qw3 = tl.load(q_w_ptr + 3 * q_stride_h + offs).to(tl.float32)
             kw3 = tl.load(k_w_ptr + 3 * k_stride_h + offs).to(tl.float32)
             k_sq_3 += tl.sum(key3 * key3, axis=0)
@@ -2006,12 +2019,12 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            qw0 = tl.load(q_w_ptr + 0 * q_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
-            kw0 = tl.load(k_w_ptr + 0 * k_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
+            qw0 = tl.load(
+                q_w_ptr + 0 * q_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            kw0 = tl.load(
+                k_w_ptr + 0 * k_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
             k_sq_0 += tl.sum(key0 * key0, axis=0)
             dot_0 += tl.sum(p0 * qw0 * kw0 * key0, axis=0)
 
@@ -2021,12 +2034,12 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            qw1 = tl.load(q_w_ptr + 1 * q_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
-            kw1 = tl.load(k_w_ptr + 1 * k_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
+            qw1 = tl.load(
+                q_w_ptr + 1 * q_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            kw1 = tl.load(
+                k_w_ptr + 1 * k_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
             k_sq_1 += tl.sum(key1 * key1, axis=0)
             dot_1 += tl.sum(p1 * qw1 * kw1 * key1, axis=0)
 
@@ -2036,12 +2049,12 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            qw2 = tl.load(q_w_ptr + 2 * q_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
-            kw2 = tl.load(k_w_ptr + 2 * k_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
+            qw2 = tl.load(
+                q_w_ptr + 2 * q_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            kw2 = tl.load(
+                k_w_ptr + 2 * k_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
             k_sq_2 += tl.sum(key2 * key2, axis=0)
             dot_2 += tl.sum(p2 * qw2 * kw2 * key2, axis=0)
 
@@ -2051,40 +2064,20 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            qw3 = tl.load(q_w_ptr + 3 * q_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
-            kw3 = tl.load(k_w_ptr + 3 * k_stride_h + offs, mask=valid, other=0.0).to(
-                tl.float32
-            )
+            qw3 = tl.load(
+                q_w_ptr + 3 * q_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
+            kw3 = tl.load(
+                k_w_ptr + 3 * k_stride_h + offs, mask=valid, other=0.0
+            ).to(tl.float32)
             k_sq_3 += tl.sum(key3 * key3, axis=0)
             dot_3 += tl.sum(p3 * qw3 * kw3 * key3, axis=0)
 
     inv_sqrt_dim = tl.rsqrt(DIM * 1.0)
-    d0 = (
-        dot_0
-        * tl.rsqrt(p_sq_0 / DIM + engram_eps)
-        * tl.rsqrt(k_sq_0 / DIM + engram_eps)
-        * inv_sqrt_dim
-    )
-    d1 = (
-        dot_1
-        * tl.rsqrt(p_sq_1 / DIM + engram_eps)
-        * tl.rsqrt(k_sq_1 / DIM + engram_eps)
-        * inv_sqrt_dim
-    )
-    d2 = (
-        dot_2
-        * tl.rsqrt(p_sq_2 / DIM + engram_eps)
-        * tl.rsqrt(k_sq_2 / DIM + engram_eps)
-        * inv_sqrt_dim
-    )
-    d3 = (
-        dot_3
-        * tl.rsqrt(p_sq_3 / DIM + engram_eps)
-        * tl.rsqrt(k_sq_3 / DIM + engram_eps)
-        * inv_sqrt_dim
-    )
+    d0 = dot_0 * tl.rsqrt(p_sq_0 / DIM + engram_eps) * tl.rsqrt(k_sq_0 / DIM + engram_eps) * inv_sqrt_dim
+    d1 = dot_1 * tl.rsqrt(p_sq_1 / DIM + engram_eps) * tl.rsqrt(k_sq_1 / DIM + engram_eps) * inv_sqrt_dim
+    d2 = dot_2 * tl.rsqrt(p_sq_2 / DIM + engram_eps) * tl.rsqrt(k_sq_2 / DIM + engram_eps) * inv_sqrt_dim
+    d3 = dot_3 * tl.rsqrt(p_sq_3 / DIM + engram_eps) * tl.rsqrt(k_sq_3 / DIM + engram_eps) * inv_sqrt_dim
 
     gi0 = tl.sqrt(tl.maximum(tl.abs(d0), clamp_value))
     gi1 = tl.sqrt(tl.maximum(tl.abs(d1), clamp_value))
@@ -2121,9 +2114,9 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
             r3 = tl.load(
                 r_in_base + 3 * res_in_stride_h + offs, eviction_policy="evict_first"
             ).to(tl.float32)
-            val = tl.load(kv_base + 4 * DIM + offs, eviction_policy="evict_first").to(
-                tl.float32
-            )
+            val = tl.load(
+                kv_base + 4 * DIM + offs, eviction_policy="evict_first"
+            ).to(tl.float32)
         else:
             valid = offs < DIM
             xv = tl.load(
@@ -2160,26 +2153,18 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 eviction_policy="evict_first",
             ).to(tl.float32)
 
-        p0 = (
-            (pm0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        p1 = (
-            (pm1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        p2 = (
-            (pm2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        p3 = (
-            (pm3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
+        p0 = (pm0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
+        p1 = (pm1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
+        p2 = (pm2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
+        p3 = (pm3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(
+            tl.bfloat16
+        ).to(tl.float32)
 
         o0 = (p0 + g0 * val).to(tl.bfloat16)
         o1 = (p1 + g1 * val).to(tl.bfloat16)
@@ -2199,15 +2184,11 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
             tl.store(r_out_base + 3 * res_out_stride_h + offs, o3, mask=valid)
 
         col = (
-            (
-                pre0 * o0.to(tl.float32)
-                + pre1 * o1.to(tl.float32)
-                + pre2 * o2.to(tl.float32)
-                + pre3 * o3.to(tl.float32)
-            )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
+            pre0 * o0.to(tl.float32)
+            + pre1 * o1.to(tl.float32)
+            + pre2 * o2.to(tl.float32)
+            + pre3 * o3.to(tl.float32)
+        ).to(tl.bfloat16).to(tl.float32)
         if not EVEN_D:
             col = tl.where(offs < DIM, col, 0.0)
         c_sq += tl.sum(col * col, axis=0)
@@ -2225,16 +2206,45 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
             o2 = tl.load(r_out_base + 2 * res_out_stride_h + offs).to(tl.float32)
             o3 = tl.load(r_out_base + 3 * res_out_stride_h + offs).to(tl.float32)
             nw = tl.load(norm_w_ptr + offs).to(tl.float32)
-            col = (
-                (pre0 * o0 + pre1 * o1 + pre2 * o2 + pre3 * o3)
-                .to(tl.bfloat16)
-                .to(tl.float32)
-            )
+            col = (pre0 * o0 + pre1 * o1 + pre2 * o2 + pre3 * o3).to(
+                tl.bfloat16
+            ).to(tl.float32)
+            norm_bf16 = (col * inv_rms * nw).to(tl.bfloat16)
             tl.store(
                 layer_base + offs,
-                (col * inv_rms * nw).to(tl.bfloat16),
+                norm_bf16,
                 eviction_policy="evict_first",
             )
+            if EMIT_MXFP8:
+                global_row = tok + mxfp8_row_offset
+                y_g = tl.reshape(norm_bf16.to(tl.float32), [BLOCK_D // 32, 32])
+                amax = tl.max(tl.abs(y_g), axis=1)
+                scaled = amax * (1.0 / 448.0)
+                bits = scaled.to(tl.uint32, bitcast=True)
+                mant = bits & 0x7FFFFF
+                bits = tl.where(mant != 0, (bits + 0x800000) & 0x7F800000, bits)
+                sf = (bits >> 23) & 0xFF
+                sf = tl.where(amax == 0.0, 127, sf)
+                inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
+                inv_scale = inv_bits.to(tl.float32, bitcast=True)
+                q_codes = tl.reshape(
+                    (y_g * inv_scale[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+                    [BLOCK_D],
+                )
+                tl.store(
+                    mxfp8_codes_ptr + global_row * DIM + offs,
+                    q_codes,
+                    eviction_policy="evict_first",
+                )
+                groups = (d_start // 32) + tl.arange(0, BLOCK_D // 32)
+                k_tiles: tl.constexpr = (DIM // 32 + 3) // 4
+                sf_off = (
+                    ((global_row // 128) * k_tiles + (groups // 4)) * 512
+                    + (global_row % 32) * 16
+                    + ((global_row // 32) % 4) * 4
+                    + (groups % 4)
+                )
+                tl.store(mxfp8_scales_ptr + sf_off, sf.to(tl.uint8))
         else:
             valid = offs < DIM
             o0 = tl.load(
@@ -2250,17 +2260,43 @@ def _fused_mhc_post_engram_collapse_norm_kernel(
                 r_out_base + 3 * res_out_stride_h + offs, mask=valid, other=0.0
             ).to(tl.float32)
             nw = tl.load(norm_w_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-            col = (
-                (pre0 * o0 + pre1 * o1 + pre2 * o2 + pre3 * o3)
-                .to(tl.bfloat16)
-                .to(tl.float32)
-            )
+            col = (pre0 * o0 + pre1 * o1 + pre2 * o2 + pre3 * o3).to(
+                tl.bfloat16
+            ).to(tl.float32)
             tl.store(
                 layer_base + offs,
                 (col * inv_rms * nw).to(tl.bfloat16),
                 mask=valid,
                 eviction_policy="evict_first",
             )
+    if EMIT_MXFP8:
+        if mxfp8_pad_rows > 0:
+            if tok == 0:
+                padded_rows = ((mxfp8_total_rows + 127) // 128) * 128
+                pad_k_tiles: tl.constexpr = (DIM // 32 + 3) // 4
+                zero_i64 = tl.full((), 0, dtype=tl.int64)
+                sf_127 = tl.full([BLOCK_D // 32], 127, dtype=tl.uint8)
+                sf_0 = tl.zeros([BLOCK_D // 32], dtype=tl.uint8)
+                for pr in tl.range(mxfp8_total_rows, padded_rows):
+                    pr64 = zero_i64 + pr
+                    is_m16_pad = pr < mxfp8_pad_rows
+                    fill_sf = tl.where(is_m16_pad, sf_127, sf_0)
+                    for d_start in tl.range(0, DIM, BLOCK_D):
+                        if is_m16_pad:
+                            offs = d_start + tl.arange(0, BLOCK_D)
+                            tl.store(
+                                mxfp8_codes_ptr + pr64 * DIM + offs,
+                                tl.zeros([BLOCK_D], dtype=tl.uint8),
+                                eviction_policy="evict_first",
+                            )
+                        g_blk = (d_start // 32) + tl.arange(0, BLOCK_D // 32)
+                        sf_off = (
+                            ((pr64 // 128) * pad_k_tiles + (g_blk // 4)) * 512
+                            + (pr64 % 32) * 16
+                            + ((pr64 // 32) % 4) * 4
+                            + (g_blk % 4)
+                        )
+                        tl.store(mxfp8_scales_ptr + sf_off, fill_sf)
 
 
 def fused_mhc_post_engram_collapse_norm(
@@ -2281,6 +2317,11 @@ def fused_mhc_post_engram_collapse_norm(
     clamp_value: float,
     norm_eps: float,
     aux_out: torch.Tensor | None = None,
+    mxfp8_codes_out: torch.Tensor | None = None,
+    mxfp8_scales_out: torch.Tensor | None = None,
+    mxfp8_row_offset: int = 0,
+    mxfp8_total_rows: int = 0,
+    mxfp8_pad_rows: int = 0,
 ) -> None:
     """Run `_fused_mhc_post_engram_collapse_norm_kernel` for `hc_mult=4`."""
     num_tokens, hc_mult, dim = residual_in.shape
@@ -2303,8 +2344,25 @@ def fused_mhc_post_engram_collapse_norm(
         assert aux_out is not None
         assert aux_out.shape == (num_tokens, dim) and aux_out.stride(1) == 1
     block_d = min(1024, triton.next_power_of_2(dim))
+    emit_mxfp8 = (
+        mxfp8_codes_out is not None
+        and mxfp8_scales_out is not None
+        and (dim % block_d) == 0
+        and (dim % 128) == 0
+    )
     mask_tensor = token_mask if token_mask is not None else x
     aux_tensor = aux_out if write_aux and aux_out is not None else layer_out
+    codes_tensor = (
+        mxfp8_codes_out.view(torch.uint8)
+        if emit_mxfp8 and mxfp8_codes_out is not None
+        else layer_out.view(torch.uint8)
+    )
+    scales_tensor = (
+        mxfp8_scales_out
+        if emit_mxfp8 and mxfp8_scales_out is not None
+        else layer_out.view(torch.uint8)
+    )
+    total_rows_arg = mxfp8_total_rows if mxfp8_total_rows > 0 else num_tokens
     _fused_mhc_post_engram_collapse_norm_kernel[(num_tokens,)](
         x,
         residual_in,
@@ -2319,7 +2377,12 @@ def fused_mhc_post_engram_collapse_norm(
         residual_out,
         layer_out,
         aux_tensor,
+        codes_tensor,
+        scales_tensor,
         num_tokens,
+        mxfp8_row_offset,
+        total_rows_arg,
+        mxfp8_pad_rows if emit_mxfp8 else 0,
         x.stride(0),
         residual_in.stride(0),
         residual_in.stride(1),
@@ -2343,6 +2406,7 @@ def fused_mhc_post_engram_collapse_norm(
         EVEN_D=(dim % block_d) == 0,
         HAS_MASK=token_mask is not None,
         WRITE_AUX=write_aux,
+        EMIT_MXFP8=emit_mxfp8,
         num_warps=4,
     )
 
@@ -3255,12 +3319,8 @@ class Engram(nn.Module):
             dtype=emb.dtype,
             device=emb.device,
         )
-        ok = (
-            apply_cublas_mxfp8_packed_linear_out(
-                self.wkv, emb[:head], kv_head, allow_capture=True
-            )
-            if allow_capture
-            else apply_cublas_mxfp8_packed_linear_out(self.wkv, emb[:head], kv_head)
+        ok = apply_cublas_mxfp8_packed_linear_out(
+            self.wkv, emb[:head], kv_head, allow_capture=allow_capture
         )
         if not ok:
             return None

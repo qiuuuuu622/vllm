@@ -34,7 +34,6 @@ def make_manager(
     manager._stale_confidences = [SimpleNamespace(np=confidences)]  # type: ignore[list-item]  # CPU-only confidence buffer.
     manager._stale_idx = 0
     manager.req_states = SimpleNamespace(
-        req_id_to_index={"low": 0, "high": 1},
         num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
     )
@@ -94,11 +93,13 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
         manager.query_start_loc = torch.empty(3, dtype=torch.int32)
         manager._draft_survival = None
         manager._copy_admitted_drafts_to_host = False
+        # Batch rows use slots [1, 0] and have different non-draft counts.
+        slots = np.array([1, 0], dtype=np.int32)
         num_tokens = manager.get_num_tokens(
-            {"low": 2, "high": 2}, {"low": [0], "high": [0]}
+            np.array([3, 2], dtype=np.int32), np.ones(2, dtype=np.int32), slots
         )
         cu_num_logits, query_start_loc, *_ = manager.reallocate_drafts(
-            ["low", "high"], torch.arange(2)
+            torch.from_numpy(slots)
         )
         layouts: list = [None] * world_size
         dist.all_gather_object(
@@ -111,17 +112,17 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     down = np.nextafter(np.float32(0.5), np.float32(0))
     # Budget: accepted/cost of 0 and 1 drafts tie at exactly 0.5.
     stale = np.array([[up if rank == 0 else down], [0.1]], dtype=np.float32)
-    budget_layouts = layout(stale, stale, [1, 1, 1, 1.25, 100])
+    budget_layouts = layout(stale, stale, [1, 1, 1, 1, 1.25, 100])
     # Boundaries: same budget (1 of 2 drafts), but the requests' current
     # confidences swap order, so each rank would admit a different draft.
     stale = np.full((2, 1), 0.5, dtype=np.float32)
     current = np.array([[up], [down]] if rank == 0 else [[down], [up]])
-    boundary_layouts = layout(stale, current, [1, 1, 1, 1, 100])
+    boundary_layouts = layout(stale, current, [1, 1, 1, 1, 1, 100])
 
     parallel_state._TP.destroy()
     dist.destroy_process_group()
     for layouts in (budget_layouts, boundary_layouts):
-        assert all(layout == layouts[0] for layout in layouts), layouts
+        assert layouts == [(4, [0, 1, 3], [0, 2, 4])] * world_size
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -328,23 +329,19 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
 
 
 def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
-    # Verification is cheap up to two extra tokens, then jumps 100x; only the
-    # highest-confidence draft is worth the cheap slot.
+    # Only the high-confidence request has drafts. Its confidence lives in
+    # slot 1 even though it is first in batch order.
     manager = make_manager(
         np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32),
-        np.array([1.0, 1.0, 1.0, 1.0, 100.0, 100.0, 100.0]),
+        np.array([1.0, 1.0, 1.0, 1.25, 100.0]),
     )
 
-    manager.get_num_tokens(
-        {"low": 3, "high": 3},
-        {"low": [1, 2], "high": [3, 4]},
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 1], dtype=np.int32),
+        np.array([2, 0], dtype=np.int32),
+        np.array([1, 0], dtype=np.int32),
     )
-    assert manager._batch_budget is not None
-    valid_drafts, num_non_draft_tokens, draft_budget = manager._batch_budget
-
-    assert draft_budget == 1
-    assert valid_drafts == {"low": 2, "high": 2}
-    assert num_non_draft_tokens == {"low": 1, "high": 1}
+    assert num_tokens == 3  # Two non-draft tokens and one admitted draft.
 
 
 def test_budget_verifies_every_draft_unless_trimming_saves_enough():
@@ -356,8 +353,9 @@ def test_budget_verifies_every_draft_unless_trimming_saves_enough():
     )
 
     manager.get_num_tokens(
-        {"low": 3, "high": 3},
-        {"low": [1, 2], "high": [3, 4]},
+        np.array([3, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.arange(2, dtype=np.int32),
     )
     assert manager._batch_budget is not None
     assert manager._batch_budget[2] == 4
@@ -368,7 +366,11 @@ def test_verify_all_budget_leaves_the_batch_as_scheduled():
     device reallocation; a trimmed budget stays for compaction."""
     costs = np.array([10.0, 10.0, 10.0, 10.1, 10.2, 10.3, 10.4])
     manager = make_manager(np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32), costs)
-    manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+    manager.get_num_tokens(
+        np.array([3, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.arange(2, dtype=np.int32),
+    )
     assert manager.verifies_every_draft()
     assert manager._batch_budget is None
 
@@ -376,7 +378,11 @@ def test_verify_all_budget_leaves_the_batch_as_scheduled():
     manager = make_manager(
         np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32), trimming
     )
-    manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+    manager.get_num_tokens(
+        np.array([3, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.arange(2, dtype=np.int32),
+    )
     assert manager._batch_budget is not None and manager._batch_budget[2] < 4
     assert not manager.verifies_every_draft()
     assert manager._batch_budget is not None
@@ -389,16 +395,16 @@ def test_full_budget_is_priced_on_the_uniform_decode_graph():
         np.array([[0.9, 0.9, 0.5, 0.5, 0.5]], dtype=np.float32),
         np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.25, 1.25, 1.25, 1.25]),
     )
-    manager.req_states.req_id_to_index = {"r": 0}
-    num_tokens = {"r": 6}
-    drafts = {"r": [1, 2, 3, 4, 5]}
+    scheduled = np.array([6], dtype=np.int32)
+    drafts = np.array([5], dtype=np.int32)
+    slots = np.array([0], dtype=np.int32)
 
-    manager.get_num_tokens(num_tokens, drafts)
+    manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget is not None
     assert manager._batch_budget[2] == 3
 
     manager.uniform_verify_cost = np.array([np.nan, 1.0])
-    manager.get_num_tokens(num_tokens, drafts)
+    manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget[2] == 5
 
 
@@ -415,6 +421,7 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
             draft=draft, verify=verify, uniform=uniform
         ),
     )
+    monkeypatch.setattr(manager, "_log_cost_model", lambda *args: None)
 
     timings = [
         StepTimingSample(
@@ -469,7 +476,11 @@ def test_trim_must_clear_the_profile_noise():
     def budget(sigma_ms: float) -> int:
         manager = make_manager(confidences, costs)
         manager.verify_sigma = np.full(len(costs), sigma_ms)
-        manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+        manager.get_num_tokens(
+            np.array([3, 3], dtype=np.int32),
+            np.array([2, 2], dtype=np.int32),
+            np.arange(2, dtype=np.int32),
+        )
         assert manager._batch_budget is not None
         return manager._batch_budget[2]
 
@@ -570,15 +581,11 @@ def test_compact_batch_preserves_totals_and_bounds():
         np.array([[0.9, 0.9], [0.9, 0.9], [1.0, 1.0]], dtype=np.float32),
         np.array([1.0] * 44 + [100.0] * 3),
     )
-    manager.req_states.req_id_to_index["prefill"] = 2
     manager.req_states.num_computed_tokens_np = np.zeros(3, dtype=np.int32)
     manager.req_states.prefill_len.np = np.array([0, 0, 60], dtype=np.int32)
-    num_tokens = manager.get_num_tokens(
-        {"low": 3, "high": 3, "prefill": 40},
-        {"low": [1, 2], "high": [3, 4]},
-    )
     scheduled = np.array([3, 3, 40], dtype=np.int32)
     drafts = np.array([2, 2, 0], dtype=np.int32)
+    num_tokens = manager.get_num_tokens(scheduled, drafts, np.arange(3))
     cu_num_logits_np = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, _ = manager.compact_batch(drafts, scheduled, cu_num_logits_np)
 
@@ -596,13 +603,189 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
         np.ones(7),
     )
     manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
-    manager.get_num_tokens(
-        {"low": 3, "high": 3},
-        {"low": [1, 2], "high": [3, 4]},
-    )
+    manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
     assert manager._batch_budget is not None
     _, _, draft_budget = manager._batch_budget
     assert draft_budget <= 1
+
+
+@pytest.mark.parametrize(
+    ("graph_tokens", "max_total_logits", "expected_budget"),
+    [(5, 16, 3), (8, 16, 4), (8, 3, 1)],
+    ids=["graph", "scheduled-drafts", "logits"],
+)
+def test_refill_draft_budget_limits(graph_tokens, max_total_logits, expected_budget):
+    """Refilling a DP-synced graph stops at the tightest of its three limits."""
+    # Any draft is too expensive, so the initial budget is zero.
+    manager = make_manager(
+        np.full((2, 2), 0.9, dtype=np.float32), np.array([1.0] * 3 + [100.0] * 4)
+    )
+    manager._max_total_logits = max_total_logits
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 3]), np.array([2, 2]), np.arange(2)
+    )
+    assert num_tokens == 2
+
+    batch_desc = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=graph_tokens
+    )
+    num_tokens = manager.refill_draft_budget(
+        batch_desc, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+    )
+    assert isinstance(num_tokens, int)
+    assert num_tokens == 2 + expected_budget
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == expected_budget
+
+
+@pytest.mark.parametrize(
+    (
+        "dp_sync_state",
+        "decode_graph_eligible",
+        "cg_mode",
+        "max_query_len",
+        "graph_toks",
+    ),
+    [
+        (None, True, CUDAGraphMode.FULL, 3, 8),
+        (SimpleNamespace(), False, CUDAGraphMode.FULL, 3, 8),
+        (SimpleNamespace(), True, CUDAGraphMode.PIECEWISE, 3, 8),
+        (SimpleNamespace(), True, CUDAGraphMode.NONE, 3, 8),
+        (SimpleNamespace(), True, CUDAGraphMode.FULL, None, 8),
+        (SimpleNamespace(), True, CUDAGraphMode.FULL, 3, 2),
+    ],
+    ids=[
+        "no-dp-sync",
+        "not-decode-eligible",
+        "piecewise",
+        "eager",
+        "no-max-query-len",
+        "no-spare-graph-slots",
+    ],
+)
+def test_refill_draft_budget_noop_guards(
+    dp_sync_state, decode_graph_eligible, cg_mode, max_query_len, graph_toks
+):
+    """Refill must stay a no-op outside a DP-synced varlen FULL decode graph."""
+    manager = make_manager(
+        np.full((2, 2), 0.9, dtype=np.float32), np.array([1.0] * 3 + [100.0] * 4)
+    )
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 3], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        np.arange(2, dtype=np.int32),
+    )
+    assert num_tokens == 2
+
+    batch_desc = SimpleNamespace(
+        cg_mode=cg_mode, max_query_len=max_query_len, num_tokens=graph_toks
+    )
+    refilled = manager.refill_draft_budget(
+        batch_desc,
+        dp_sync_state,
+        num_tokens,
+        decode_graph_eligible=decode_graph_eligible,
+    )
+    assert refilled == 2
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 0
+
+
+def test_refill_draft_budget_edge_cases_and_verifies_every_draft(monkeypatch):
+    """Cover None budget, negative logit headroom, full refill skipping GPU
+    reallocation via verifies_every_draft(), and partial refill compaction."""
+    manager = make_manager(
+        np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32),
+        np.array([1.0] * 3 + [100.0] * 4),
+    )
+    varlen_full_8 = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=8
+    )
+
+    # No stashed budget (e.g., batch had no scheduled drafts): safe no-op.
+    manager._batch_budget = None
+    assert (
+        manager.refill_draft_budget(
+            varlen_full_8, SimpleNamespace(), 4, decode_graph_eligible=True
+        )
+        == 4
+    )
+
+    # Negative logit headroom (_max_total_logits < num_reqs * num_bonus_tokens)
+    # must leave draft_budget clamped at 0.
+    manager._max_total_logits = 1
+    scheduled = np.array([3, 3], dtype=np.int32)
+    drafts = np.array([2, 2], dtype=np.int32)
+    slots = np.array([1, 0], dtype=np.int32)
+    num_tokens = manager.get_num_tokens(scheduled, drafts, slots)
+    assert num_tokens == 2
+    assert (
+        manager.refill_draft_budget(
+            varlen_full_8, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+        )
+        == 2
+    )
+    assert manager._batch_budget is not None and manager._batch_budget[2] == 0
+
+    # Full refill restores all scheduled drafts, so verifies_every_draft()
+    # drops _batch_budget and lets the runner skip device reallocation.
+    manager._max_total_logits = 16
+    num_tokens = manager.get_num_tokens(scheduled, drafts, slots)
+    assert num_tokens == 2
+    refilled = manager.refill_draft_budget(
+        varlen_full_8, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+    )
+    assert refilled == 6
+    assert manager.verifies_every_draft()
+    assert manager._batch_budget is None
+
+    # Partial refill keeps the batch trimmed with the expanded budget through
+    # compact_batch and reallocate_drafts without rebuilding dicts.
+    num_tokens = manager.get_num_tokens(scheduled, drafts, slots)
+    assert num_tokens == 2
+    varlen_full_5 = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=5
+    )
+    refilled = manager.refill_draft_budget(
+        varlen_full_5, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+    )
+    assert refilled == 5
+    assert not manager.verifies_every_draft()
+
+    cu_num_logits_np = np.array([0, 3, 6], dtype=np.int32)
+    compacted, _ = manager.compact_batch(drafts, scheduled, cu_num_logits_np)
+    assert int(compacted.sum()) == 5
+
+    monkeypatch.setattr(
+        adaptive_module,
+        "assign_draft_token_budget",
+        lambda probs, idx_mapping, capacities, budget, survival: capacities.copy_(
+            global_topk_budget(probs, idx_mapping, capacities, budget)
+        ),
+    )
+    monkeypatch.setattr(
+        adaptive_module,
+        "async_tensor_h2d",
+        lambda array, *, out: out.copy_(torch.from_numpy(array)),
+    )
+    manager._confidence_probs = torch.tensor(
+        [[0.1, 0.1], [0.9, 0.9]], dtype=torch.float32
+    )
+    manager._batch_draft_capacity = torch.empty(2, dtype=torch.int32)
+    manager._num_non_draft_tokens = torch.empty(2, dtype=torch.int32)
+    manager._cu_num_logits = torch.empty(3, dtype=torch.int32)
+    manager.query_start_loc = torch.empty(3, dtype=torch.int32)
+    manager._draft_survival = None
+    manager._copy_admitted_drafts_to_host = False
+    cu_logits, q_start, total_drafts, admitted = manager.reallocate_drafts(
+        torch.from_numpy(slots)
+    )
+    assert total_drafts == 3
+    assert admitted is None
+    # Row 0 maps to slot 1 (0.9, 0.9) -> gets 2 drafts; row 1 maps to slot 0 -> gets 1.
+    assert cu_logits.tolist() == [0, 3, 5]
+    assert q_start.tolist() == [0, 3, 5]
+    assert manager._batch_budget is None
 
 
 def test_zero_budget_rebuilds_cpu_cu_num_logits():
@@ -619,21 +802,17 @@ def test_zero_budget_rebuilds_cpu_cu_num_logits():
         np.array([[0.9, 0.9], [0.9, 0.9], [1.0, 1.0]], dtype=np.float32),
         np.ones(64),
     )
-    manager.req_states.req_id_to_index["prefill"] = 2
     manager.req_states.num_computed_tokens_np = np.zeros(3, dtype=np.int32)
     manager.req_states.prefill_len.np = np.array([0, 0, 60], dtype=np.int32)
     manager._max_total_logits = 2  # < 3 requests * 1 bonus token
 
-    manager.get_num_tokens(
-        {"low": 3, "high": 3, "prefill": 40},
-        {"low": [1, 2], "high": [3, 4]},
-    )
+    scheduled = np.array([3, 3, 40], dtype=np.int32)
+    drafts = np.array([2, 2, 0], dtype=np.int32)
+    manager.get_num_tokens(scheduled, drafts, np.arange(3))
     assert manager._batch_budget is not None
     _, _, draft_budget = manager._batch_budget
     assert draft_budget == 0
 
-    scheduled = np.array([3, 3, 40], dtype=np.int32)
-    drafts = np.array([2, 2, 0], dtype=np.int32)
     scheduled_cu_num_logits = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, cu_num_logits_np = manager.compact_batch(
         drafts, scheduled, scheduled_cu_num_logits

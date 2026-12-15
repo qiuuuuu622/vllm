@@ -17,6 +17,7 @@ import torch
 
 from vllm.config import (
     CacheConfig,
+    KVTransferConfig,
     ModelConfig,
     MultiModalConfig,
     ParallelConfig,
@@ -265,6 +266,7 @@ def test_sizing_settings_name_config_fields():
         "model_config": ModelConfig,
         "model_config.multimodal_config": MultiModalConfig,
         "speculative_config": SpeculativeConfig,
+        "kv_transfer_config": KVTransferConfig,
     }
     for key in memory_sizing_factors(VllmConfig()):
         owner, _, name = key.rpartition(".")

@@ -9,7 +9,9 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.distributed.eplb.node_locality import map_logical_to_physical_cpu
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -71,13 +73,17 @@ def _eplb_kernel_args(
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    int,
+    int,
     int,
     int,
     int,
 ]:
     """Replica-map and load-recording kernel args; inert without EPLB."""
     if eplb_state is None or eplb_state.logical_to_physical_map is None:
-        return None, None, None, None, None, 0, 0, 0
+        return None, None, None, None, None, None, None, 0, 0, 0, 0, 0
     mapping = eplb_state.logical_to_physical_map
     replicas = eplb_state.logical_replica_count
     load = eplb_state.expert_load_view
@@ -87,6 +93,18 @@ def _eplb_kernel_args(
     assert mapping.ndim == 2 and mapping.stride(1) == 1
     assert replicas.ndim == 1 and replicas.is_contiguous()
     assert load.ndim == 1 and load.is_contiguous()
+    local_mapping = eplb_state.local_logical_to_physical_map
+    local_replicas = eplb_state.local_replica_count
+    if local_mapping is not None:
+        assert local_replicas is not None
+        assert local_mapping.ndim == 2 and local_mapping.stride(1) == 1
+        assert local_replicas.ndim == 1 and local_replicas.is_contiguous()
+        local_map_stride = local_mapping.stride(0)
+        local_spillover_pct = max(0, min(100, int(eplb_state.local_spillover_pct)))
+    else:
+        local_replicas = None
+        local_map_stride = 0
+        local_spillover_pct = 0
     unpadded_tensor = (
         unpadded[dbo_current_ubatch_id()] if unpadded is not None else None
     )
@@ -96,9 +114,13 @@ def _eplb_kernel_args(
         load,
         record,
         unpadded_tensor,
+        local_mapping,
+        local_replicas,
         mapping.shape[0],
         mapping.stride(0),
         load.numel(),
+        local_map_stride,
+        local_spillover_pct,
     )
 
 
@@ -109,37 +131,22 @@ def _eplb_map_and_record_cpu(
     expert_load: torch.Tensor,
     record_enabled: torch.Tensor,
     num_unpadded_tokens: torch.Tensor | None,
+    local_logical_to_physical: torch.Tensor | None = None,
+    local_replica_count: torch.Tensor | None = None,
+    local_spillover_pct: int = 0,
 ) -> torch.Tensor:
     """Exact CPU reference matching `eplb_triton.eplb_map_and_record`."""
-    num_tokens = logical_ids.shape[0]
-    num_logical = logical_to_physical.shape[0]
-    num_physical = expert_load.numel()
-    ids_i64 = logical_ids.to(torch.int64)
-    valid = (ids_i64 >= 0) & (ids_i64 < num_logical)
-    safe_ids = torch.where(valid, ids_i64, 0)
-    replicas = torch.where(valid, replica_count[safe_ids].to(torch.int64), 1)
-    token_idx = torch.arange(num_tokens, device=logical_ids.device, dtype=torch.int64)
-    hashed = (token_idx[:, None] * _KNUTH_MULTIPLIER) & 0xFFFFFFFF
-    slot = hashed % replicas
-    physical_ids = torch.where(
-        valid,
-        logical_to_physical[safe_ids, slot].to(torch.int64),
-        -1,
+    return map_logical_to_physical_cpu(
+        logical_ids=logical_ids,
+        logical_to_physical=logical_to_physical,
+        replica_count=replica_count,
+        expert_load=expert_load,
+        record_enabled=record_enabled,
+        num_unpadded_tokens=num_unpadded_tokens,
+        local_logical_to_physical=local_logical_to_physical,
+        local_replica_count=local_replica_count,
+        local_spillover_pct=local_spillover_pct,
     )
-    if bool(record_enabled.item()):
-        record = (physical_ids >= 0) & (physical_ids < num_physical)
-        if num_unpadded_tokens is not None:
-            record &= token_idx[:, None] < num_unpadded_tokens.to(torch.int64)
-        recorded = physical_ids[record]
-        if recorded.numel() > 0:
-            expert_load.scatter_add_(
-                0,
-                recorded,
-                torch.ones(
-                    recorded.shape, dtype=expert_load.dtype, device=expert_load.device
-                ),
-            )
-    return physical_ids
 
 
 class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.CompileKey"]):
@@ -153,6 +160,8 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         block_size: int
         launch_pdl: bool
         enable_eplb: bool = False
+        enable_local_eplb: bool = False
+        local_spillover_pct: int = 0
 
     @staticmethod
     @triton.jit(
@@ -166,6 +175,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             "num_logical",
             "map_stride",
             "num_physical",
+            "local_map_stride",
         ],
         do_not_specialize_on_alignment=[
             "src_ids",
@@ -175,6 +185,8 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             "expert_load",
             "record_enabled",
             "num_unpadded_tokens",
+            "local_logical_to_physical",
+            "local_replica_count",
         ],
     )
     def kernel(
@@ -199,6 +211,10 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         TOP_K: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         launch_pdl: tl.constexpr,
+        local_logical_to_physical=None,
+        local_replica_count=None,
+        local_map_stride=0,
+        LOCAL_SPILLOVER_PCT: tl.constexpr = 0,
     ):
         pid = tl.program_id(0)
         idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -234,6 +250,10 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
                 num_physical,
                 record_enabled,
                 num_unpadded_tokens,
+                local_logical_to_physical,
+                local_replica_count,
+                local_map_stride,
+                LOCAL_SPILLOVER_PCT,
             ).to(tl.int64)
 
         tl.store(dst_ids + dst_off, ids, mask=in_dst)
@@ -251,6 +271,8 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         block_size: int = _DEFAULT_BLOCK_SIZE,
         launch_pdl: bool = False,
         enable_eplb: bool = False,
+        enable_local_eplb: bool = False,
+        local_spillover_pct: int = 0,
     ) -> CompileKey:
         return self.CompileKey(
             ids_dtype=ids_dtype,
@@ -259,6 +281,8 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             block_size=block_size,
             launch_pdl=launch_pdl,
             enable_eplb=enable_eplb,
+            enable_local_eplb=enable_local_eplb,
+            local_spillover_pct=local_spillover_pct,
         )
 
     def get_warmup_keys(
@@ -276,16 +300,33 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
             if enable_eplb is not None
             else _resolve_enable_eplb(vllm_config)
         )
-        modes = (
-            zip_inputs(
-                {"enable_eplb": False, "block_size": _DEFAULT_BLOCK_SIZE},
-                {"enable_eplb": True, "block_size": _EPLB_BLOCK_SIZE},
+        mode_entries: list[dict[str, Any]] = [
+            {
+                "enable_eplb": False,
+                "enable_local_eplb": False,
+                "local_spillover_pct": 0,
+                "block_size": _DEFAULT_BLOCK_SIZE,
+            }
+        ]
+        if resolved_eplb:
+            mode_entries.append(
+                {
+                    "enable_eplb": True,
+                    "enable_local_eplb": False,
+                    "local_spillover_pct": 0,
+                    "block_size": _EPLB_BLOCK_SIZE,
+                }
             )
-            if resolved_eplb
-            else zip_inputs(
-                {"enable_eplb": False, "block_size": _DEFAULT_BLOCK_SIZE},
-            )
-        )
+            if envs.VLLM_D27_EPLB_NODE_LOCALITY:
+                mode_entries.append(
+                    {
+                        "enable_eplb": True,
+                        "enable_local_eplb": True,
+                        "local_spillover_pct": envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT,
+                        "block_size": _EPLB_BLOCK_SIZE,
+                    }
+                )
+        modes = zip_inputs(*mode_entries)
         return self._trace_dispatch(self.dispatch)(
             modes,
             ids_dtype=(torch.int32, torch.int64),
@@ -317,6 +358,15 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
                 map_stride=1,
                 num_physical=1,
             )
+            if key.enable_local_eplb:
+                inputs.update(
+                    local_logical_to_physical=TritonWarmupTensor(
+                        torch.int64, shape=(1, 1)
+                    ),
+                    local_replica_count=TritonWarmupTensor(torch.int64, shape=(1,)),
+                    local_map_stride=1,
+                    local_spillover_pct=key.local_spillover_pct,
+                )
         return inputs
 
     @kernel_launcher
@@ -331,12 +381,16 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         expert_load: torch.Tensor | None = None,
         record_enabled: torch.Tensor | None = None,
         num_unpadded_tokens: torch.Tensor | None = None,
+        local_logical_to_physical: torch.Tensor | None = None,
+        local_replica_count: torch.Tensor | None = None,
         *,
         num_tokens: int,
         dst_tokens: int,
         num_logical: int = 0,
         map_stride: int = 0,
         num_physical: int = 0,
+        local_map_stride: int = 0,
+        local_spillover_pct: int = 0,
         top_k: int,
         block_size: int = _DEFAULT_BLOCK_SIZE,
         launch_pdl: bool = False,
@@ -346,6 +400,7 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
         return grid, dict(
             TOP_K=top_k,
             BLOCK_SIZE=block_size,
+            LOCAL_SPILLOVER_PCT=local_spillover_pct,
             launch_pdl=launch_pdl,
             num_warps=_DEFAULT_NUM_WARPS,
         )
@@ -390,9 +445,13 @@ def stage_ep_ll_routing(
         expert_load,
         record_enabled,
         num_unpadded_tokens,
+        local_logical_to_physical,
+        local_replica_count,
         num_logical,
         map_stride,
         num_physical,
+        local_map_stride,
+        local_spillover_pct,
     ) = _eplb_kernel_args(eplb_state)
 
     if not (
@@ -417,6 +476,9 @@ def stage_ep_ll_routing(
                         expert_load,
                         record_enabled,
                         num_unpadded_tokens,
+                        local_logical_to_physical=local_logical_to_physical,
+                        local_replica_count=local_replica_count,
+                        local_spillover_pct=local_spillover_pct,
                     )
                 )
             else:
@@ -442,11 +504,15 @@ def stage_ep_ll_routing(
         expert_load,
         record_enabled,
         num_unpadded_tokens,
+        local_logical_to_physical,
+        local_replica_count,
         num_tokens=num_tokens,
         dst_tokens=dst_tokens,
         num_logical=num_logical,
         map_stride=map_stride,
         num_physical=num_physical,
+        local_map_stride=local_map_stride,
+        local_spillover_pct=local_spillover_pct,
         top_k=top_k,
         block_size=block_size,
         launch_pdl=launch_pdl,

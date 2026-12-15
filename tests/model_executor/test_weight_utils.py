@@ -633,9 +633,11 @@ def test_drop_checkpoint_cache_smart_page_cache_retention(
     (tmp_path / "weights.safetensors").touch()
     monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE", mode)
     monkeypatch.setenv("VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB", min_gib)
+    monkeypatch.setattr(weight_utils.sys, "platform", "linux")
     monkeypatch.setattr(weight_utils, "_read_mem_available_gib", lambda: avail_gib)
+    monkeypatch.setattr("os.POSIX_FADV_DONTNEED", 4, raising=False)
     fadvise = Mock()
-    monkeypatch.setattr("os.posix_fadvise", fadvise)
+    monkeypatch.setattr("os.posix_fadvise", fadvise, raising=False)
 
     drop_checkpoint_cache(str(tmp_path))
     assert fadvise.call_count == (1 if expected_evict else 0)
@@ -648,7 +650,9 @@ def test_drop_checkpoint_cache_smart_page_cache_retention(
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
         monkeypatch.setattr(weight_utils, "get_world_group", lambda: world)
         monkeypatch.setattr(weight_utils, "_node_rank", lambda: (0, 8))
-        monkeypatch.setattr("os.posix_fadvise", lambda *_: events.append("evict"))
+        monkeypatch.setattr(
+            "os.posix_fadvise", lambda *_: events.append("evict"), raising=False
+        )
         drop_checkpoint_cache(str(tmp_path))
         expected_events = (
             ["barrier", "evict", "barrier"]

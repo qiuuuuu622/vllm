@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
+from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_fused_post_pre_delayed_tilelang,
@@ -82,9 +84,9 @@ AMPERE_MHC_MAX_TOKENS = 256
 SM90_MHC_MAX_TOKENS = 48
 # SM12x runs them up to this many rows (matching `MAX_ROWS`), with the
 # coefficients on tensor cores (`_uses_mma`) on the side stream in FULL decode
-# graphs and boundary replay steps (M<=1024): on RTX PRO 6000 (188 SMs,
-# hidden=5120) this cuts exposed mHC latency over the serialized DeepGEMM +
-# TileLang fallback with zero runtime JIT after `prepare_ampere_mhc`.
+# graphs: on RTX PRO 6000 (188 SMs, hidden=5120) this cuts exposed mHC latency
+# by 39-70% across M=1..256 over the serialized DeepGEMM + TileLang fallback
+# with zero runtime JIT after `prepare_ampere_mhc`.
 SM12X_MHC_MAX_TOKENS = 1024
 # The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
 # which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
@@ -144,6 +146,144 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
         prepare(torch.accelerator.current_device_index(), hidden_size)
 
 
+def supports_sm120_mhc_post_cute(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> bool:
+    """Whether standalone `mhc_post` should take SM120 CuTe DSL
+    `PostOnlyV2Prefetch` (opt-in via `VLLM_D24_MHC_POST_CUTE=1`) instead of
+    TileLang `mhc_post_tilelang`."""
+    if (
+        not getattr(envs, "VLLM_D24_MHC_POST_CUTE", False)
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        not residual.is_cuda
+        or not x.is_cuda
+        or residual.ndim != 3
+        or x.ndim != 2
+        or residual.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or post_layer_mix.dtype != torch.float32
+        or comb_res_mix.dtype != torch.float32
+    ):
+        return False
+    rows = residual.shape[0]
+    return (
+        rows > 0
+        and residual.shape[1] == 4
+        and rows == x.shape[0]
+        and residual.shape[2] == x.shape[1]
+        and residual.shape[2] % 512 == 0
+        and post_layer_mix.shape in ((rows, 4), (rows, 4, 1))
+        and comb_res_mix.shape == (rows, 4, 4)
+    )
+
+
+def mhc_post_cute(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    *,
+    write_aux: bool = False,
+    residual_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run SM120 CuTe DSL `PostOnlyV2Prefetch` for standalone `mhc_post`."""
+    from ..specialized_decode.ampere.mhc import mhc_post_only
+
+    return mhc_post_only(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        write_aux=write_aux,
+        residual_out=residual_out,
+    )
+
+
+def supports_sm120_mhc_post_collapse_norm_final(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+) -> bool:
+    """Whether final-layer `mhc_post + hc_collapse + RMSNorm` should run in a
+    single SM120 CuTe DSL `PostCollapseV2Prefetch(write_residual=False)` kernel
+    (opt-in via `VLLM_D28_FUSED_FINAL_MHC_NORM=1`)."""
+    if (
+        not getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        pre_mix is None
+        or norm_weight is None
+        or not residual.is_cuda
+        or not x.is_cuda
+        or not norm_weight.is_cuda
+        or residual.ndim != 3
+        or x.ndim != 2
+        or norm_weight.ndim != 1
+        or residual.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or norm_weight.dtype != torch.bfloat16
+        or post_layer_mix.dtype != torch.float32
+        or comb_res_mix.dtype != torch.float32
+        or pre_mix.dtype != torch.float32
+    ):
+        return False
+    rows = residual.shape[0]
+    hidden = residual.shape[2]
+    return (
+        rows > 0
+        and residual.shape[1] == 4
+        and rows == x.shape[0]
+        and hidden == x.shape[1]
+        and hidden == norm_weight.shape[0]
+        and hidden % 512 == 0
+        and post_layer_mix.shape in ((rows, 4), (rows, 4, 1))
+        and comb_res_mix.shape == (rows, 4, 4)
+        and pre_mix.shape in ((rows, 4), (rows, 4, 1))
+    )
+
+
+def mhc_post_collapse_norm_final_cute(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    write_aux: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run SM120 CuTe DSL fused final `mhc_post + hc_collapse + RMSNorm`
+    without writing the dead `[rows, 4, hidden]` residual stream tensor."""
+    from ..specialized_decode.ampere.mhc import mhc_post_collapse_norm_final
+
+    return mhc_post_collapse_norm_final(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        write_aux=write_aux,
+    )
+
+
 def _ampere_mhc(residual: torch.Tensor, norm_weight: torch.Tensor | None) -> bool:
     """Whether a boundary over `residual` takes the SM80 CuTe DSL kernels."""
     if norm_weight is None or not 0 < residual.shape[0] <= ampere_mhc_max_tokens():
@@ -174,6 +314,8 @@ def ampere_projection_splits() -> tuple[int, ...]:
 SM12X_PREFILL_MHC_MIN_TOKENS = 1024
 SM12X_PREFILL_MHC_CHUNK_THRESHOLD = 2048
 SM12X_PREFILL_MHC_CHUNK_ROWS = 1408
+SM12X_PREFILL_MHC_CHUNK_THRESHOLD_D21 = 1536
+SM12X_PREFILL_MHC_CHUNK_ROWS_D21 = 1024
 
 
 def _sm12x_prefill_mhc(
@@ -223,17 +365,88 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     mixes_buf: torch.Tensor | None = None,
     sqrsum_buf: torch.Tensor | None = None,
     skip_next_mix: bool = False,
+    mxfp8_mode: int = 0,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None = None,
+    mxfp8_codes_out: torch.Tensor | None = None,
+    mxfp8_scales_compact_out: torch.Tensor | None = None,
+    mxfp8_scales_swizzled_out: torch.Tensor | None = None,
+    mxfp8_pad_rows: int = 0,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
+    # D18_PREFILL_QUANT_FUSION
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
     from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
-    from ..specialized_decode.ampere.mhc import mhc_post_collapse, mhc_stats_finish
+    from ..specialized_decode.ampere.mhc import (
+        D26_FUSED_MAX_ROWS,
+        D26_TAIL_P2_MAX_ROWS,
+        HC,
+        MMA_SLICE,
+        VEC,
+        _d21_mhc_post_opt_enabled,
+        _d23_mhc_opt_enabled,
+        _d26_dbo_enabled,
+        _d26_prefill_mhc_prenorm_mode,
+        mhc_post_collapse,
+        mhc_post_pre_fused_d26,
+        mhc_prenorm_mma_pdl,
+        mhc_stats_finish,
+    )
 
     num_tokens, hc_mult, hidden_size = residual_c.shape
     input_size = hc_mult * hidden_size
     mix_size = hc_mult * (hc_mult + 2)
+    d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
+    if (
+        not skip_next_mix
+        and d26_mode in ("fused", "fused_hilo")
+        and 0 < num_tokens <= D26_FUSED_MAX_ROWS
+        and hc_mult == HC
+        and hidden_size % (2 * VEC * 32) == 0
+    ):
+        fused_res = mhc_post_pre_fused_d26(
+            x_c,
+            residual_c,
+            post_c,
+            comb_c,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_c,
+            norm_w,
+            norm_eps,
+            capture_aux,
+            bf16_1x=(d26_mode == "fused"),
+            residual_out=residual_out,
+            post_out=post_out,
+            comb_out=comb_out,
+            layer_out=layer_out,
+            pre_out=pre_out,
+            aux_out=aux_out,
+            mxfp8_mode=mxfp8_mode,
+            mxfp8_out=mxfp8_out,
+            mxfp8_codes_out=mxfp8_codes_out,
+            mxfp8_scales_compact_out=mxfp8_scales_compact_out,
+            mxfp8_scales_swizzled_out=mxfp8_scales_swizzled_out,
+            mxfp8_pad_rows=mxfp8_pad_rows,
+        )
+        if fused_res is not None:
+            return fused_res
+
+    safe_residual_out = residual_out
+    needs_alias_copy = (
+        residual_out is not None
+        and residual_out.data_ptr() == residual_c.data_ptr()
+        and not (_d21_mhc_post_opt_enabled() or _d23_mhc_opt_enabled())
+    )
+    if needs_alias_copy:
+        safe_residual_out = None
     residual_cur, layer_input, aux = mhc_post_collapse(
         x_c,
         residual_c,
@@ -244,15 +457,48 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         norm_eps,
         write_aux=capture_aux,
         vecs_per_thread=2,
-        residual_out=residual_out,
+        residual_out=safe_residual_out,
         layer_input=layer_out,
         aux=aux_out,
+        mxfp8_mode=mxfp8_mode,
+        mxfp8_out=mxfp8_out,
+        mxfp8_codes_out=mxfp8_codes_out,
+        mxfp8_scales_compact_out=mxfp8_scales_compact_out,
+        mxfp8_scales_swizzled_out=mxfp8_scales_swizzled_out,
+        mxfp8_pad_rows=mxfp8_pad_rows,
     )
+    if needs_alias_copy:
+        assert residual_out is not None
+        residual_out.copy_(residual_cur)
+        residual_cur = residual_out
     if skip_next_mix:
         empty_post = residual_c.new_empty((0, hc_mult, 1), dtype=torch.float32)
         empty_comb = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
         empty_pre = residual_c.new_empty((0, hc_mult), dtype=torch.float32)
         return residual_cur, empty_post, empty_comb, layer_input, empty_pre, aux
+    if (
+        d26_mode == "tail_p2"
+        and hc_mult == HC
+        and hidden_size % MMA_SLICE == 0
+        and 0 < num_tokens <= D26_TAIL_P2_MAX_ROWS
+    ):
+        pdl_res = mhc_prenorm_mma_pdl(
+            residual_cur,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            post=post_out,
+            comb=comb_out,
+            pre=pre_out,
+        )
+        if pdl_res is not None:
+            post, comb, next_pre = pdl_res
+            return residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux
     n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
     mixes = (
         mixes_buf
@@ -312,34 +558,85 @@ def _sm12x_prefill_shifted_post_pre(
     capture_aux: bool = False,
     defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
     skip_next_mix: bool = False,
+    inplace_residual: bool = False,
+    mxfp8_mode: int = 0,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None = None,
+    mxfp8_tail_out: (
+        list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None
+    ) = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
     """SM12x prefill shifted post/pre: fuse post-mix, collapse, aux mean, and
     RMSNorm into CuTe DSL `PostCollapse` (`vecs_per_thread=2`), then run
     DeepGEMM's split-K projection and CuTe DSL `StatsFinish`. Above
-    `SM12X_PREFILL_MHC_CHUNK_THRESHOLD`, processes `SM12X_PREFILL_MHC_CHUNK_ROWS`
-    slices directly into contiguous output slices (zero DtoD copies) so
-    `residual_cur` stays L2-resident between `PostCollapse` and DeepGEMM, and
-    overlaps leading chunks with any deferred final-chunk RDMA combine."""
+    `chunk_threshold`, processes `chunk` slices directly into contiguous output
+    slices (zero DtoD copies) so `residual_cur` stays L2-resident between
+    `PostCollapse` and DeepGEMM, and overlaps leading chunks with any deferred
+    final-chunk RDMA combine."""
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+
+    from ..specialized_decode.ampere.mhc import (
+        HC,
+        QUANT_HUMMING_COMPACT,
+        QUANT_NONE,
+        VEC,
+        _d18_flag,
+        _d26_dbo_enabled,
+        _d26_prefill_mhc_prenorm_mode,
+        _mxfp8_scale_bytes,
+        mhc_post_pre_fused_d26_range,
+    )
+
+    d21_post_opt = bool(getattr(envs, "VLLM_D21_MHC_POST_OPT", False))
+    d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
+    if d21_post_opt or d26_mode != "off":
+        # Respect KB VETO against chunk >= 1408 for multi-chunk Prefill
+        # (chunk = 1024), while keeping single-chunk <= 1536 (M=1408).
+        chunk_threshold = SM12X_PREFILL_MHC_CHUNK_THRESHOLD_D21
+        chunk = SM12X_PREFILL_MHC_CHUNK_ROWS_D21
+    else:
+        chunk_threshold = SM12X_PREFILL_MHC_CHUNK_THRESHOLD
+        chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
 
     num_tokens, hc_mult, hidden_size = residual.shape
     pending = pop_pending_chunk_combine(x)
     if pending is not None and (
-        not x.is_contiguous() or num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD
+        not x.is_contiguous() or num_tokens <= chunk_threshold
     ):
         wait_pending_chunk_combine(pending)
         pending = None
 
     x_c = x.contiguous()
-    residual_c = residual.contiguous()
+    d26_can_inplace = (
+        d26_mode in ("fused", "fused_hilo")
+        and not skip_next_mix
+        and hc_mult == HC
+        and hidden_size % (2 * VEC * 32) == 0
+        and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
+        and not in_piecewise_cudagraph()
+    )
+    use_inplace_residual = (
+        inplace_residual
+        and (d21_post_opt or d26_can_inplace)
+        and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+        and residual.is_contiguous()
+        and not torch.compiler.is_compiling()
+    )
+    residual_c = residual if use_inplace_residual else residual.contiguous()
     post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
     comb_c = comb_res_mix.contiguous()
     pre_c = pre_mix.contiguous() if pre_mix is not None else None
     norm_w = norm_weight.contiguous()
 
-    if num_tokens <= SM12X_PREFILL_MHC_CHUNK_THRESHOLD:
+    emit_mxfp8 = (
+        mxfp8_mode != QUANT_NONE
+        and mxfp8_out is not None
+        and hidden_size % 128 == 0
+        and (num_tokens <= chunk_threshold or (chunk % 128) == 0)
+        and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+    )
+    if num_tokens <= chunk_threshold:
         return _sm12x_prefill_shifted_post_pre_chunk(
             x_c,
             residual_c,
@@ -357,10 +654,15 @@ def _sm12x_prefill_shifted_post_pre(
             norm_w,
             norm_eps,
             capture_aux,
+            residual_out=residual_c if use_inplace_residual else None,
             skip_next_mix=skip_next_mix,
+            mxfp8_mode=mxfp8_mode if emit_mxfp8 else 0,
+            mxfp8_out=mxfp8_out if emit_mxfp8 else None,
         )
 
-    residual_out = torch.empty_like(residual_c)
+    residual_out = (
+        residual_c if use_inplace_residual else torch.empty_like(residual_c)
+    )
     layer_out = torch.empty(
         (num_tokens, hidden_size), dtype=residual_c.dtype, device=residual.device
     )
@@ -371,7 +673,6 @@ def _sm12x_prefill_shifted_post_pre(
         if capture_aux
         else residual_c.new_empty(0, hidden_size)
     )
-    chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
     if skip_next_mix:
         post_out = residual_c.new_empty((0, hc_mult, 1), dtype=torch.float32)
         comb_out = residual_c.new_empty((0, hc_mult, hc_mult), dtype=torch.float32)
@@ -390,19 +691,82 @@ def _sm12x_prefill_shifted_post_pre(
         )
         input_size = hc_mult * hidden_size
         mix_size = hc_mult * (hc_mult + 2)
-        full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
-        mixes_buf = torch.empty(
-            (full_chunk_splits, chunk, mix_size),
-            dtype=torch.float32,
-            device=residual.device,
-        )
-        sqrsum_buf = torch.empty(
-            (full_chunk_splits, chunk),
-            dtype=torch.float32,
-            device=residual.device,
-        )
+        if d26_mode in ("fused", "fused_hilo"):
+            mixes_buf = None
+            sqrsum_buf = None
+        else:
+            full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
+            mixes_buf = torch.empty(
+                (full_chunk_splits, chunk, mix_size),
+                dtype=torch.float32,
+                device=residual.device,
+            )
+            sqrsum_buf = torch.empty(
+                (full_chunk_splits, chunk),
+                dtype=torch.float32,
+                device=residual.device,
+            )
 
-    def _run_range(r_start: int, r_end: int) -> None:
+    def _alloc_mxfp8_segment(
+        seg_rows: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor,
+        int,
+    ]:
+        use_pad = (
+            seg_rows >= 4096
+            and (seg_rows % 16) != 0
+            and residual.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        m_pad = seg_rows
+        if use_pad:
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                _opt16_m16_zeropad_enabled,
+            )
+
+            if _opt16_m16_zeropad_enabled():
+                m_pad = (seg_rows + 15) & ~15
+        codes_buf = torch.empty(
+            (m_pad, hidden_size), dtype=torch.float8_e4m3fn, device=residual.device
+        )
+        codes_view = codes_buf[:seg_rows]
+        if m_pad > seg_rows:
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                _attach_opt16_padded_2d,
+            )
+
+            _attach_opt16_padded_2d(codes_view, codes_buf, scales_clean=True)
+        scales_compact = (
+            torch.empty(
+                (seg_rows, hidden_size // 32), dtype=torch.uint8, device=residual.device
+            )
+            if mxfp8_mode == QUANT_HUMMING_COMPACT
+            else None
+        )
+        scales_swiz = torch.empty(
+            (_mxfp8_scale_bytes(seg_rows, hidden_size),),
+            dtype=torch.uint8,
+            device=residual.device,
+        )
+        return codes_buf, codes_view, scales_compact, scales_swiz, m_pad
+
+    k_tiles = (hidden_size // 32 + 3) // 4
+    swiz_tile_bytes = k_tiles * 512
+
+    def _run_range(
+        r_start: int,
+        r_end: int,
+        seg_base: int = 0,
+        seg_codes_buf: torch.Tensor | None = None,
+        seg_compact: torch.Tensor | None = None,
+        seg_swiz: torch.Tensor | None = None,
+        seg_rows: int = 0,
+        seg_m_pad: int = 0,
+    ) -> None:
         if skip_next_mix:
             if r_start >= r_end:
                 return
@@ -429,10 +793,74 @@ def _sm12x_prefill_shifted_post_pre(
                 skip_next_mix=True,
             )
             return
+        if (
+            d26_mode in ("fused", "fused_hilo")
+            and hc_mult == HC
+            and hidden_size % (2 * VEC * 32) == 0
+            and mhc_post_pre_fused_d26_range(
+                x_c,
+                residual_c,
+                post_c,
+                comb_c,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                pre_c,
+                norm_w,
+                norm_eps,
+                capture_aux,
+                r_start=r_start,
+                r_end=r_end,
+                chunk=chunk,
+                bf16_1x=(d26_mode == "fused"),
+                residual_out=residual_out,
+                post_out=post_out,
+                comb_out=comb_out,
+                layer_out=layer_out,
+                pre_out=pre_out,
+                aux_out=aux_out if capture_aux else None,
+                mxfp8_mode=mxfp8_mode,
+                seg_base=seg_base,
+                seg_codes_buf=seg_codes_buf,
+                seg_compact=seg_compact,
+                seg_swiz=seg_swiz,
+                seg_rows=seg_rows,
+                seg_m_pad=seg_m_pad,
+            )
+        ):
+            return
         for start in range(r_start, r_end, chunk):
             end = min(start + chunk, r_end)
             chunk_rows = end - start
             use_scratch = chunk_rows == chunk
+            c_mxfp8_mode = 0
+            c_codes_out = None
+            c_compact_out = None
+            c_swiz_out = None
+            c_pad_rows = 0
+            if seg_codes_buf is not None and seg_swiz is not None:
+                rel_start = start - seg_base
+                rel_end = end - seg_base
+                assert rel_start % 128 == 0
+                c_mxfp8_mode = mxfp8_mode
+                is_seg_tail = rel_end == seg_rows
+                c_pad_rows = (
+                    (seg_m_pad - rel_start) if is_seg_tail and seg_m_pad > seg_rows else chunk_rows
+                )
+                c_codes_out = seg_codes_buf[rel_start : rel_start + c_pad_rows]
+                c_compact_out = (
+                    seg_compact[rel_start:rel_end] if seg_compact is not None else None
+                )
+                tile_start = rel_start // 128
+                tile_end = (rel_end + 127) // 128
+                c_swiz_out = seg_swiz[
+                    tile_start * swiz_tile_bytes : tile_end * swiz_tile_bytes
+                ]
             _sm12x_prefill_shifted_post_pre_chunk(
                 x_c[start:end],
                 residual_c[start:end],
@@ -458,6 +886,11 @@ def _sm12x_prefill_shifted_post_pre(
                 aux_out=aux_out[start:end] if capture_aux else None,
                 mixes_buf=mixes_buf if use_scratch else None,
                 sqrsum_buf=sqrsum_buf if use_scratch else None,
+                mxfp8_mode=c_mxfp8_mode,
+                mxfp8_codes_out=c_codes_out,
+                mxfp8_scales_compact_out=c_compact_out,
+                mxfp8_scales_swizzled_out=c_swiz_out,
+                mxfp8_pad_rows=c_pad_rows,
             )
 
     if (
@@ -466,8 +899,27 @@ def _sm12x_prefill_shifted_post_pre(
         and 0 < pending.ready_rows < num_tokens
     ):
         ready_rows = pending.ready_rows
+        head_seg: tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int
+        ] | None = None
+        if emit_mxfp8 and not skip_next_mix:
+            head_seg = _alloc_mxfp8_segment(ready_rows)
         try:
-            _run_range(0, ready_rows)
+            if head_seg is not None:
+                _run_range(
+                    0,
+                    ready_rows,
+                    seg_base=0,
+                    seg_codes_buf=head_seg[0],
+                    seg_compact=head_seg[2],
+                    seg_swiz=head_seg[3],
+                    seg_rows=ready_rows,
+                    seg_m_pad=head_seg[4],
+                )
+                assert mxfp8_out is not None
+                mxfp8_out.append((head_seg[1], head_seg[2], head_seg[3]))
+            else:
+                _run_range(0, ready_rows)
         except Exception:
             wait_pending_chunk_combine(pending)
             raise
@@ -479,22 +931,81 @@ def _sm12x_prefill_shifted_post_pre(
             pend, run_fn = _tail_state
             _tail_state.clear()
             wait_pending_chunk_combine(pend)
-            run_fn(ready_rows, num_tokens)
+            tail_rows = num_tokens - ready_rows
+            if emit_mxfp8 and not skip_next_mix and mxfp8_tail_out is not None:
+                tail_seg = _alloc_mxfp8_segment(tail_rows)
+                run_fn(
+                    ready_rows,
+                    num_tokens,
+                    seg_base=ready_rows,
+                    seg_codes_buf=tail_seg[0],
+                    seg_compact=tail_seg[2],
+                    seg_swiz=tail_seg[3],
+                    seg_rows=tail_rows,
+                    seg_m_pad=tail_seg[4],
+                )
+                mxfp8_tail_out.append((tail_seg[1], tail_seg[2], tail_seg[3]))
+            else:
+                run_fn(ready_rows, num_tokens)
 
         defer_tail_out.append((ready_rows, _finish_tail))
         return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
+    full_seg: tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int
+    ] | None = None
+    if emit_mxfp8 and not skip_next_mix:
+        full_seg = _alloc_mxfp8_segment(num_tokens)
+
     pending_waited = pending is None
     try:
-        for start in range(0, num_tokens, chunk):
-            end = min(start + chunk, num_tokens)
-            if not pending_waited and pending is not None and end > pending.ready_rows:
-                wait_pending_chunk_combine(pending)
-                pending_waited = True
-            _run_range(start, end)
+        if (
+            pending is None
+            and d26_mode in ("fused", "fused_hilo")
+            and not skip_next_mix
+        ):
+            if full_seg is not None:
+                _run_range(
+                    0,
+                    num_tokens,
+                    seg_base=0,
+                    seg_codes_buf=full_seg[0],
+                    seg_compact=full_seg[2],
+                    seg_swiz=full_seg[3],
+                    seg_rows=num_tokens,
+                    seg_m_pad=full_seg[4],
+                )
+            else:
+                _run_range(0, num_tokens)
+        else:
+            for start in range(0, num_tokens, chunk):
+                end = min(start + chunk, num_tokens)
+                if (
+                    not pending_waited
+                    and pending is not None
+                    and end > pending.ready_rows
+                ):
+                    wait_pending_chunk_combine(pending)
+                    pending_waited = True
+                if full_seg is not None:
+                    _run_range(
+                        start,
+                        end,
+                        seg_base=0,
+                        seg_codes_buf=full_seg[0],
+                        seg_compact=full_seg[2],
+                        seg_swiz=full_seg[3],
+                        seg_rows=num_tokens,
+                        seg_m_pad=full_seg[4],
+                    )
+                else:
+                    _run_range(start, end)
     finally:
         if not pending_waited and pending is not None:
             wait_pending_chunk_combine(pending)
+    if full_seg is not None:
+        assert mxfp8_out is not None
+        mxfp8_out.append((full_seg[1], full_seg[2], full_seg[3]))
     return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
 
@@ -541,6 +1052,7 @@ def mhc_engram_fused_post_pre(
     compute_tail_kv: Callable[[], torch.Tensor] | None,
     token_mask: torch.Tensor | None = None,
     capture_aux: bool = False,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -553,17 +1065,38 @@ def mhc_engram_fused_post_pre(
     lower peak VRAM.
     """
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
     from vllm.models.deepseek_v41.common.engram import (
         fused_mhc_post_engram_collapse_norm,
     )
-    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
-
-    from ..specialized_decode.ampere.mhc import mhc_stats_finish
+    from ..specialized_decode.ampere.mhc import (
+        D26_TAIL_P2_MAX_ROWS,
+        MMA_SLICE,
+        _d18_flag,
+        _d23_mhc_opt_enabled,
+        _d26_dbo_enabled,
+        _d26_prefill_mhc_prenorm_mode,
+        _mxfp8_scale_bytes,
+        mhc_prenorm_mma_pdl,
+        mhc_stats_finish,
+    )
+    d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
 
     num_tokens, hc_mult, hidden_size = residual.shape
     assert hc_mult == 4
     x_c = x.contiguous()
-    residual_c = residual.contiguous()
+    # D23-W1: In-place residual update in fused post+Engram+collapse+norm
+    # (race-free per row/tile, 0-ULP bit-exact, -457 MB peak VRAM, +30 pp L2 hit).
+    use_inplace_residual = (
+        _d23_mhc_opt_enabled()
+        and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+        and residual.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+        and not in_piecewise_cudagraph()
+    )
+    residual_c = residual if use_inplace_residual else residual.contiguous()
     post_c = post_layer_mix.reshape(num_tokens, hc_mult).contiguous()
     comb_c = comb_res_mix.contiguous()
     pre_c = pre_mix.contiguous()
@@ -572,7 +1105,9 @@ def mhc_engram_fused_post_pre(
     k_w = engram.k_weight.contiguous()
     mask_c = token_mask.contiguous() if token_mask is not None else None
 
-    residual_out = torch.empty_like(residual_c)
+    residual_out = (
+        residual_c if use_inplace_residual else torch.empty_like(residual_c)
+    )
     post_out = torch.empty(
         (num_tokens, hc_mult, 1), dtype=torch.float32, device=residual.device
     )
@@ -594,6 +1129,46 @@ def mhc_engram_fused_post_pre(
     )
 
     chunk = _opt13a_engram_chunk_rows()
+    emit_mxfp8 = (
+        mxfp8_out is not None
+        and hidden_size % 128 == 0
+        and num_tokens > 0
+        and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+    )
+    mxfp8_codes_buf: torch.Tensor | None = None
+    mxfp8_codes_view: torch.Tensor | None = None
+    mxfp8_scales_swiz: torch.Tensor | None = None
+    mxfp8_m_pad = num_tokens
+    if emit_mxfp8:
+        if (
+            num_tokens >= 4096
+            and (num_tokens % 16) != 0
+            and residual.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                _opt16_m16_zeropad_enabled,
+            )
+
+            if _opt16_m16_zeropad_enabled():
+                mxfp8_m_pad = (num_tokens + 15) & ~15
+        mxfp8_codes_buf = torch.empty(
+            (mxfp8_m_pad, hidden_size),
+            dtype=torch.float8_e4m3fn,
+            device=residual.device,
+        )
+        mxfp8_codes_view = mxfp8_codes_buf[:num_tokens]
+        if mxfp8_m_pad > num_tokens:
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                _attach_opt16_padded_2d,
+            )
+
+            _attach_opt16_padded_2d(mxfp8_codes_view, mxfp8_codes_buf, scales_clean=True)
+        mxfp8_scales_swiz = torch.empty(
+            (_mxfp8_scale_bytes(num_tokens, hidden_size),),
+            dtype=torch.uint8,
+            device=residual.device,
+        )
     input_size = hc_mult * hidden_size
     mix_size = hc_mult * (hc_mult + 2)
     full_chunk_splits = compute_mhc_pre_num_splits(input_size, chunk)
@@ -633,7 +1208,33 @@ def mhc_engram_fused_post_pre(
                 clamp_value=engram.clamp_value,
                 norm_eps=norm_eps,
                 aux_out=aux_out[start:end] if capture_aux else None,
+                mxfp8_codes_out=mxfp8_codes_buf,
+                mxfp8_scales_out=mxfp8_scales_swiz,
+                mxfp8_row_offset=start,
+                mxfp8_total_rows=num_tokens,
+                mxfp8_pad_rows=mxfp8_m_pad if end == num_tokens else 0,
             )
+            if (
+                d26_mode != "off"
+                and hidden_size % MMA_SLICE == 0
+                and 0 < chunk_rows <= D26_TAIL_P2_MAX_ROWS
+            ):
+                pdl_res = mhc_prenorm_mma_pdl(
+                    residual_out[start:end],
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    post=post_out[start:end].squeeze(-1),
+                    comb=comb_out[start:end],
+                    pre=pre_out[start:end],
+                )
+                if pdl_res is not None:
+                    continue
             n_splits = compute_mhc_pre_num_splits(input_size, chunk_rows)
             if chunk_rows == chunk and n_splits == full_chunk_splits:
                 mixes = mixes_buf
@@ -682,6 +1283,9 @@ def mhc_engram_fused_post_pre(
         assert int(kv_tail.shape[0]) == num_tokens - head_rows
         _run_segment(head_rows, kv_tail)
         del kv_tail
+    if emit_mxfp8 and mxfp8_out is not None:
+        assert mxfp8_codes_view is not None and mxfp8_scales_swiz is not None
+        mxfp8_out.append((mxfp8_codes_view, None, mxfp8_scales_swiz))
     return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
 
@@ -795,10 +1399,113 @@ def mhc_pre_delayed_ampere(
     norm_eps: float = 1e-6,
     *,
     stream: torch.cuda.Stream | None = None,
+    mxfp8_mode: int = 0,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """`mhc_pre_delayed_tilelang` on SM80: the CuTe DSL kernels, with the
     coefficients on `stream` when given (join it before reading them)."""
     if not _ampere_mhc(residual, norm_weight):
+        from ..specialized_decode.ampere.mhc import (
+            QUANT_NONE,
+            _d18_flag,
+            _mxfp8_scale_bytes,
+            mhc_post_collapse,
+            mhc_stats_finish,
+        )
+
+        if (
+            mxfp8_mode != QUANT_NONE
+            and mxfp8_out is not None
+            and stream is None
+            and pre_mix is None
+            and x is not None
+            and residual.shape[0] > 0
+            and _sm12x_prefill_mhc(residual, norm_weight)
+            and residual.shape[-1] % 128 == 0
+            and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+        ):
+            from vllm.model_executor.kernels.mhc.warmup import (
+                compute_mhc_pre_num_splits,
+            )
+            from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
+            assert norm_weight is not None
+            num_tokens, hc_mult, hidden_size = residual.shape
+            x_c = x.contiguous()
+            residual_c = residual.contiguous()
+            norm_w = norm_weight.contiguous()
+            input_size = int(x_c.shape[1])
+            mix_size = hc_mult * (hc_mult + 2)
+            m_pad = num_tokens
+            if (
+                num_tokens >= 4096
+                and (num_tokens % 16) != 0
+                and residual.is_cuda
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    _opt16_m16_zeropad_enabled,
+                )
+
+                if _opt16_m16_zeropad_enabled():
+                    m_pad = (num_tokens + 15) & ~15
+            codes_buf = torch.empty(
+                (m_pad, hidden_size),
+                dtype=torch.float8_e4m3fn,
+                device=residual.device,
+            )
+            codes_view = codes_buf[:num_tokens]
+            if m_pad > num_tokens:
+                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    _attach_opt16_padded_2d,
+                )
+
+                _attach_opt16_padded_2d(codes_view, codes_buf, scales_clean=True)
+            scales_swiz = torch.empty(
+                (_mxfp8_scale_bytes(num_tokens, hidden_size),),
+                dtype=torch.uint8,
+                device=residual.device,
+            )
+            _, layer_input, _ = mhc_post_collapse(
+                None,
+                residual_c,
+                None,
+                None,
+                None,
+                norm_w,
+                norm_eps,
+                vecs_per_thread=2,
+                mxfp8_mode=mxfp8_mode,
+                mxfp8_codes_out=codes_buf,
+                mxfp8_scales_swizzled_out=scales_swiz,
+                mxfp8_pad_rows=m_pad,
+            )
+            mxfp8_out.append((codes_view, None, scales_swiz))
+            n_splits = compute_mhc_pre_num_splits(input_size, num_tokens)
+            mixes = torch.empty(
+                (n_splits, num_tokens, mix_size),
+                dtype=torch.float32,
+                device=residual.device,
+            )
+            sqrsum = torch.empty(
+                (n_splits, num_tokens),
+                dtype=torch.float32,
+                device=residual.device,
+            )
+            tf32_hc_prenorm_gemm(x_c, fn, mixes, sqrsum, n_splits)
+            post, comb, next_pre = mhc_stats_finish(
+                mixes,
+                sqrsum,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                rms_numel=input_size,
+            )
+            return post.unsqueeze(-1), comb, layer_input, next_pre
         width = residual.shape[1] * residual.shape[2] if x is None else x.shape[1]
         if _split_projection(residual, width, norm_weight):
             assert norm_weight is not None
@@ -850,6 +1557,8 @@ def mhc_pre_delayed_ampere(
         norm_weight,
         norm_eps,
         stream=stream,
+        mxfp8_mode=mxfp8_mode,
+        mxfp8_out=mxfp8_out,
     )
 
 
@@ -1164,10 +1873,16 @@ def mhc_shifted_post_pre(
     reduce_results: bool = False,
     boundary_weight: torch.Tensor | None = None,
     defer_tail_out: list[tuple[int, Callable[[], None]]] | None = None,
-    skip_next_mix: bool = False,
     defer_coefficients_out: (
         list[Callable[[torch.cuda.Event | None], None]] | None
     ) = None,
+    inplace_residual: bool = False,
+    mxfp8_mode: int = 0,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None = None,
+    mxfp8_tail_out: (
+        list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] | None
+    ) = None,
+    skip_next_mix: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -1329,6 +2044,8 @@ def mhc_shifted_post_pre(
             return residual, post.unsqueeze(-1), comb, layer_input, pre, aux
         if reduce_results:
             x = boundary_all_reduce(x)
+            if envs.VLLM_D19_TP8_MHC_FFN_MXFP8:
+                reduce_results = False
         return mhc_post_pre(
             x,
             residual,
@@ -1350,6 +2067,9 @@ def mhc_shifted_post_pre(
             defer_coefficients_out=(
                 None if reduce_results else defer_coefficients_out
             ),
+            inplace_residual=inplace_residual and not reduce_results,
+            mxfp8_mode=0 if reduce_results else mxfp8_mode,
+            mxfp8_out=None if reduce_results else mxfp8_out,
         )
     layer_input = None
     if isinstance(x, MoEOutput):
@@ -1393,14 +2113,25 @@ def mhc_shifted_post_pre(
         else:
             x = get_tp_group().all_reduce(x)
     if stream is not None:
+        stream_aux: torch.Tensor | None = None
         if layer_input is None:
             assert isinstance(x, torch.Tensor)
-            residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
-        aux = (
-            residual.mean(dim=1)
-            if capture_aux
-            else residual.new_empty(0, residual.shape[-1])
-        )
+            if supports_sm120_mhc_post_cute(x, residual, post_layer_mix, comb_res_mix):
+                residual, stream_aux = mhc_post_cute(
+                    x,
+                    residual,
+                    post_layer_mix,
+                    comb_res_mix,
+                    write_aux=capture_aux,
+                )
+            else:
+                residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+        if stream_aux is None:
+            stream_aux = (
+                residual.mean(dim=1)
+                if capture_aux
+                else residual.new_empty(0, residual.shape[-1])
+            )
         pre_outputs = mhc_pre_delayed_overlap(
             residual,
             fn,
@@ -1417,7 +2148,7 @@ def mhc_shifted_post_pre(
             stream=stream,
             layer_input=layer_input,
         )
-        return residual, *pre_outputs, aux
+        return residual, *pre_outputs, stream_aux
 
     assert isinstance(x, torch.Tensor)
     if _split_projection(residual, residual.shape[1] * residual.shape[2], norm_weight):
@@ -1491,6 +2222,10 @@ def mhc_shifted_post_pre(
             capture_aux,
             defer_tail_out=defer_tail_out,
             skip_next_mix=skip_next_mix,
+            inplace_residual=inplace_residual and not reduce_results,
+            mxfp8_mode=0 if reduce_results else mxfp8_mode,
+            mxfp8_out=None if reduce_results else mxfp8_out,
+            mxfp8_tail_out=None if reduce_results else mxfp8_tail_out,
         )
 
     return mhc_fused_post_pre_delayed_tilelang(

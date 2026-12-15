@@ -190,6 +190,10 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
 )
+from vllm.v1.worker.gpu.spec_decode.vocab_shard_runner import (
+    VocabShardedVerifier,
+    resolve_dspark_vocab_shard_layout,
+)
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
@@ -386,6 +390,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        self.vocab_sharded_verifier: VocabShardedVerifier | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -515,7 +520,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_cache_only_prefill = (
             self.is_dsv41_cache_only_prefill or self.is_dsv41_encoder_only_prefill
         )
-        if (
+        vocab_shard_layout = (
+            resolve_dspark_vocab_shard_layout(
+                self.vllm_config,
+                self.model,
+                self.speculator,
+                vocab_size=self.vocab_size,
+            )
+            if (
+                not is_cache_only_prefill
+                and self.is_last_pp_rank
+                and not self.is_pooling_model
+            )
+            else None
+        )
+        if vocab_shard_layout is not None:
+            self.vocab_sharded_verifier = VocabShardedVerifier(vocab_shard_layout)
+            logger.info(
+                "Pure-TP vocab-sharded verification enabled "
+                "(VLLM_D27_TP8_SHARDED_VERIFY=1, tp=%d, shard_width=%d).",
+                vocab_shard_layout.tp_size,
+                vocab_shard_layout.shard_width,
+            )
+        elif (
             not is_cache_only_prefill
             and self.parallel_config.enable_batch_sharded_sampling
         ):
@@ -1351,6 +1378,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             ),
                             pp_handler=self.pp_handler,
                             capture_logits=self.batch_sharder is None
+                            and self.vocab_sharded_verifier is None
                             and self.pcp_manager is None
                             and self.lora_config is None
                             and not (
@@ -1617,7 +1645,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             if self.adaptive_verification is not None:
                 num_toks = self.adaptive_verification.get_num_tokens(
-                    num_tokens_per_req, draft_tokens
+                    num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
                 )
 
         prefill_runs_as_decode_np = None
@@ -1746,7 +1774,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 query_start_loc,
                 total_num_draft_tokens,
                 num_admitted_draft_tokens,
-            ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
+            ) = adaptive_verification.reallocate_drafts(idx_mapping)
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
         if num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
@@ -1932,6 +1960,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         grammar_output: GrammarOutput | None,
         token_logits: torch.Tensor | None = None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if self.vocab_sharded_verifier is not None:
+            assert self.sampler is not None
+            draft_logits = (
+                self.speculator.draft_logits
+                if self.speculator is not None
+                else None
+            )
+            sharded_output = self.vocab_sharded_verifier.sample(
+                model=self.model,
+                hidden_states=hidden_states,
+                input_batch=input_batch,
+                grammar_output=grammar_output,
+                masked_token_ids=self.masked_token_ids,
+                structured_outputs_worker=self.structured_outputs_worker,
+                sampler=self.sampler,
+                rejection_sampler=self.rejection_sampler,
+                draft_logits=draft_logits,
+            )
+            return (
+                sharded_output,
+                sharded_output.num_sampled,
+                sharded_output.num_rejected,
+            )
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -2218,13 +2269,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
+        if not is_profile and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+            from vllm.distributed.eplb.diag import record_step_context
+
+            is_prefill_step = (
+                self.is_dsv41_encoder_only_prefill
+                or self.is_dsv41_cache_only_prefill
+                or (
+                    batch_req_state is not None
+                    and not batch_req_state.decode_graph_eligible
+                )
+            )
+            record_step_context(
+                phase="prefill" if is_prefill_step else "decode",
+                dp_rank=self.dp_rank,
+            )
+
         cudagraph_stats = None
         if not dummy_run:
+            assert batch_req_state is not None
+            if self.adaptive_verification is not None and self.pcp_manager is None:
+                num_toks = self.adaptive_verification.refill_draft_budget(
+                    batch_desc,
+                    dp_sync_state,
+                    num_toks,
+                    decode_graph_eligible=batch_req_state.decode_graph_eligible,
+                )
+                batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
-            assert batch_req_state is not None
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
@@ -2491,6 +2566,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if (
+            not is_profile
+            and self.eplb.state is None
+            and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0
+        ):
+            from vllm.distributed.eplb.diag import maybe_emit_standalone_step_diag
+
+            step = getattr(self, "_d28_diag_step", 0) + 1
+            self._d28_diag_step = step
+            maybe_emit_standalone_step_diag(
+                step=step, dp_rank=self.dp_rank, ep_size=self.dp_size
+            )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:

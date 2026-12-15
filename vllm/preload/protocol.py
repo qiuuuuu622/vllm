@@ -362,6 +362,8 @@ class WeightCacheKey:
     engram_dp_shared_memory: bool = False
     engram_embedding_across_dp: bool = False
     indexer_kv_dtype: str = "auto"
+    humming_w13_paired_gate_up: bool = False
+    humming_w2_k288: bool = False
 
     @classmethod
     def from_model_config(
@@ -384,6 +386,8 @@ class WeightCacheKey:
         engram_embedding_across_dp: bool = False,
         indexer_kv_dtype: str = "auto",
         kv_cache_dtype: str | None = None,
+        humming_w13_paired_gate_up: bool = False,
+        humming_w2_k288: bool = False,
     ) -> "WeightCacheKey":
         """Build the fingerprint for a model configuration.
 
@@ -445,6 +449,8 @@ class WeightCacheKey:
             engram_dp_shared_memory=engram_dp_shared_memory,
             engram_embedding_across_dp=engram_embedding_across_dp,
             indexer_kv_dtype=indexer_kv_dtype,
+            humming_w13_paired_gate_up=bool(humming_w13_paired_gate_up),
+            humming_w2_k288=bool(humming_w2_k288),
         )
 
     def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:

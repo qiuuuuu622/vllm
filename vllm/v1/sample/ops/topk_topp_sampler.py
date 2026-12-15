@@ -212,13 +212,17 @@ def apply_top_k_top_p(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
+    temperature: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply top-k and/or top-p masking to logits."""
+    """Apply top-k and/or top-p masking to logits.  # D15_BF16_SAMPLER"""
     if p is None and k is None:
         return logits
 
     if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
-        return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
+        return topk_topp_triton.apply_top_k_top_p_triton(
+            logits, k, p, temperature=temperature
+        )
+    assert temperature is None, "Deferred temperature requires topk_topp_triton"
 
     if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
         CpuArchEnum.X86,

@@ -69,6 +69,24 @@ F = TypeVar("F", bound=Callable[..., Any])
 def _weak_ref_capture_arg(arg: Any) -> Any:
     if isinstance(arg, QuantizedActivation):
         return arg.weak_ref()
+    # OPT14B / D25: b12x MXFP8Rows carries grouped FP8 values and swizzled scales
+    # as fields on a dataclass/namedtuple; weak-ref each tensor so PIECEWISE
+    # eager-break replay lambdas never pin cudagraph-pool slots.
+    if (
+        not isinstance(arg, torch.Tensor)
+        and isinstance(getattr(arg, "values", None), torch.Tensor)
+        and isinstance(getattr(arg, "scale_rows", None), torch.Tensor)
+        and isinstance(getattr(arg, "scale_mma", None), torch.Tensor)
+    ):
+        weak_values = weak_ref_tensor(arg.values)
+        for attr in ("_opt16_m16_logical_m", "_opt16_scales_clean"):
+            if hasattr(arg.values, attr):
+                setattr(weak_values, attr, getattr(arg.values, attr))
+        return type(arg)(
+            values=weak_values,
+            scale_rows=weak_ref_tensor(arg.scale_rows),
+            scale_mma=weak_ref_tensor(arg.scale_mma),
+        )
     return weak_ref_tensor(arg)
 
 

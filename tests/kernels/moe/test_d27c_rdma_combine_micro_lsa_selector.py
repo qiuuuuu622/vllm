@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Unit tests for D27-C vLLM RDMA combine micro & LSA P2P thin env selector."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+_VLLM_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_envs_module():
+    path = _VLLM_ROOT / "vllm/envs.py"
+    spec = importlib.util.spec_from_file_location("vllm_envs_d27c_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_compile_factors_module():
+    path = _VLLM_ROOT / "vllm/envs_compile_factors.py"
+    spec = importlib.util.spec_from_file_location("vllm_cf_d27c_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _extract_selector_fn(envs_mod):
+    """Load `apply_rdma_combine_micro_and_lsa_env` from flashinfer_rdma.py
+    without requiring Torch/Triton on CPU-only macOS/CI hosts."""
+    src_path = (
+        _VLLM_ROOT
+        / "vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_rdma.py"
+    )
+    src = src_path.read_text()
+    tree = ast.parse(src, filename=str(src_path))
+    fn_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "apply_rdma_combine_micro_and_lsa_env"
+    )
+    snippet = ast.get_source_segment(src, fn_node)
+    assert snippet is not None
+    ns = {"os": __import__("os"), "envs": envs_mod, "Any": object}
+    exec(compile(snippet, str(src_path), "exec"), ns)
+    return ns["apply_rdma_combine_micro_and_lsa_env"], src
+
+
+def test_vllm_envs_and_compile_factors_registration(monkeypatch):
+    envs_mod = _load_envs_module()
+    cf_mod = _load_compile_factors_module()
+    new_vars = (
+        "VLLM_D26_RDMA_COMBINE_MICRO_OPT",
+        "VLLM_D26_RDMA_LSA_P2P",
+        "VLLM_D27_RDMA_LSA_FAST_COPY",
+        "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS",
+    )
+    for name in new_vars:
+        monkeypatch.delenv(name, raising=False)
+        assert name in envs_mod.environment_variables
+        assert name in cf_mod.COMPILE_FACTORS
+        assert name not in cf_mod.NOT_COMPILE_FACTORS
+
+    assert envs_mod.VLLM_D26_RDMA_COMBINE_MICRO_OPT == "0"
+    assert envs_mod.VLLM_D26_RDMA_LSA_P2P == "0"
+    assert envs_mod.VLLM_D27_RDMA_LSA_FAST_COPY is False
+    assert envs_mod.VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS == 0
+
+    monkeypatch.setenv("VLLM_D26_RDMA_COMBINE_MICRO_OPT", "ALL")
+    monkeypatch.setenv("VLLM_D26_RDMA_LSA_P2P", "SAME_SWITCH")
+    monkeypatch.setenv("VLLM_D27_RDMA_LSA_FAST_COPY", "1")
+    monkeypatch.setenv("VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS", "2")
+    assert envs_mod.VLLM_D26_RDMA_COMBINE_MICRO_OPT == "all"
+    assert envs_mod.VLLM_D26_RDMA_LSA_P2P == "same_switch"
+    assert envs_mod.VLLM_D27_RDMA_LSA_FAST_COPY is True
+    assert envs_mod.VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS == 2
+
+
+def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
+    envs_mod = _load_envs_module()
+    for name in (
+        "VLLM_D26_RDMA_COMBINE_MICRO_OPT",
+        "VLLM_D26_RDMA_LSA_P2P",
+        "VLLM_D27_RDMA_LSA_FAST_COPY",
+        "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    selector, src = _extract_selector_fn(envs_mod)
+    target: dict[str, str] = {}
+    applied = selector(target)
+    assert applied == {}
+    assert target == {}
+    # Verify resolve_dispatch_dtype and __init__ both invoke the selector
+    assert "apply_rdma_combine_micro_and_lsa_env()" in src
+    assert src.count("apply_rdma_combine_micro_and_lsa_env()") >= 2
+
+
+@pytest.mark.parametrize(
+    "micro,lsa,fast,max_peers,expected",
+    [
+        ("0", "0", False, 0, {}),
+        (
+            "auto",
+            "0",
+            False,
+            0,
+            {"FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "auto"},
+        ),
+        (
+            "all",
+            "0",
+            False,
+            0,
+            {
+                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "all",
+                "FLASHINFER_D27_COMBINE_MICRO_W01": "1",
+            },
+        ),
+        (
+            "w01_chunk8",
+            "0",
+            False,
+            0,
+            {
+                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "auto",
+                "FLASHINFER_D27_COMBINE_MICRO_W01": "w01_chunk8",
+            },
+        ),
+        (
+            "chunk4",
+            "same_switch",
+            True,
+            2,
+            {
+                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "chunk4",
+                "FLASHINFER_D27_COMBINE_MICRO_W01": "chunk4",
+                "FLASHINFER_D26_RDMA_LSA_P2P": "same_switch",
+                "FLASHINFER_D27_RDMA_LSA_FAST_COPY": "1",
+                "FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS": "2",
+            },
+        ),
+        (
+            "all",
+            "hybrid",
+            True,
+            2,
+            {
+                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "all",
+                "FLASHINFER_D27_COMBINE_MICRO_W01": "1",
+                "FLASHINFER_D26_RDMA_LSA_P2P": "all",
+                "FLASHINFER_D27_RDMA_LSA_FAST_COPY": "1",
+                "FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS": "2",
+            },
+        ),
+    ],
+)
+def test_selector_mapping_and_explicit_flashinfer_precedence(
+    micro, lsa, fast, max_peers, expected
+):
+    envs_mod = _load_envs_module()
+    selector, _ = _extract_selector_fn(envs_mod)
+    target: dict[str, str] = {}
+    applied = selector(
+        target,
+        combine_micro_opt=micro,
+        lsa_p2p=lsa,
+        lsa_fast_copy=fast,
+        lsa_max_local_peers=max_peers,
+    )
+    assert applied == expected
+    assert target == expected
+
+    # Explicit FLASHINFER_* env vars already present must NEVER be overwritten
+    target_pre = {
+        "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "off",
+        "FLASHINFER_D26_RDMA_LSA_P2P": "same_numa",
+    }
+    selector(
+        target_pre,
+        combine_micro_opt="all",
+        lsa_p2p="same_switch",
+        lsa_fast_copy=True,
+        lsa_max_local_peers=2,
+    )
+    assert target_pre["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] == "off"
+    assert target_pre["FLASHINFER_D26_RDMA_LSA_P2P"] == "same_numa"
+    assert target_pre["FLASHINFER_D27_COMBINE_MICRO_W01"] == "1"
+    assert target_pre["FLASHINFER_D27_RDMA_LSA_FAST_COPY"] == "1"
+    assert target_pre["FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS"] == "2"
+
+
+def test_vllm_compile_factors_ast_completeness_for_touched_files():
+    """Mirror tests/test_envs_compile_factors.py AST audit on our touched vLLM files."""
+    envs_mod = _load_envs_module()
+    cf_mod = _load_compile_factors_module()
+    declared = cf_mod.COMPILE_FACTORS.keys() | cf_mod.NOT_COMPILE_FACTORS.keys()
+    assert not (cf_mod.COMPILE_FACTORS.keys() & cf_mod.NOT_COMPILE_FACTORS.keys())
+
+    upstream = frozenset(
+        line.strip()
+        for line in (_VLLM_ROOT / "tests/upstream_env_names.txt")
+        .read_text()
+        .splitlines()
+        if line.strip() and not line.startswith("#")
+    )
+    rdma_path = (
+        _VLLM_ROOT
+        / "vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_rdma.py"
+    )
+    tree = ast.parse(rdma_path.read_text())
+    read_calls = (
+        "environ.get",
+        "environ.setdefault",
+        "environ.pop",
+        "getenv",
+        "is_set",
+    )
+    reads: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr.isupper():
+            base = node.value
+            if isinstance(base, ast.Name) and base.id in ("envs", "_envs", "vllm_envs"):
+                reads.add(node.attr)
+        elif (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func).endswith(read_calls)
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            reads.add(node.args[0].value)
+        elif (
+            isinstance(node, ast.Subscript)
+            and ast.unparse(node.value).endswith("environ")
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            reads.add(node.slice.value)
+
+    # Ensure every newly added D26/D27 env var is read via AST, registered in
+    # envs.py, declared in COMPILE_FACTORS, and no undeclared FLASHINFER_*
+    # literal env read was introduced.
+    new_vars = {
+        "VLLM_D26_RDMA_COMBINE_MICRO_OPT",
+        "VLLM_D26_RDMA_LSA_P2P",
+        "VLLM_D27_RDMA_LSA_FAST_COPY",
+        "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS",
+    }
+    assert new_vars <= reads
+    assert new_vars <= set(envs_mod.environment_variables)
+    assert new_vars <= set(cf_mod.COMPILE_FACTORS)
+    assert not (new_vars & upstream)
+    undeclared_flashinfer = {n for n in reads if n.startswith("FLASHINFER_")} - declared
+    assert not undeclared_flashinfer

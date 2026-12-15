@@ -17,8 +17,42 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+import os
+
 CHUNK_BYTES = 1 << 16
-_BLOCK = 128
+# D16 Target 3: default 32 chunks (2 MiB/CTA, 1 warp: 15.9 us issue, 87.5% DRAM,
+# zero short-window regression across C=22..86 us on M=12..288 vs 59 us at _BLOCK=128).
+_BLOCK = 32
+
+
+def resolve_l2_prefetch_block_and_warps(
+    block_kb: int | None = None,
+) -> tuple[int, int]:
+    """Resolve `(BLOCK_CHUNKS, num_warps)` from `VLLM_D16_L2_PREFETCH_BLOCK_KB`.
+
+    Each chunk is `CHUNK_BYTES = 64 KiB`:
+      - `256 KiB`  -> `BLOCK=4,   num_warps=1`
+      - `512 KiB`  -> `BLOCK=8,   num_warps=1`
+      - `1024 KiB` -> `BLOCK=16,  num_warps=1` (1 MiB/SM, 9.6 us issue)
+      - `2048 KiB` -> `BLOCK=32,  num_warps=1` (default, 2 MiB/SM, 15.9 us issue, 87.5% DRAM)
+      - `4096 KiB` -> `BLOCK=64,  num_warps=2` (4 MiB/SM, 30.3 us issue, max Track 1B win)
+      - `8192 KiB` or `0` -> `BLOCK=128, num_warps=4` (legacy 8 MiB/SM, 59 us issue)
+    """
+    if block_kb is None:
+        try:
+            from vllm import envs
+
+            block_kb = int(getattr(envs, "VLLM_D16_L2_PREFETCH_BLOCK_KB", 2048))
+        except Exception:
+            block_kb = int(os.getenv("VLLM_D16_L2_PREFETCH_BLOCK_KB", "2048"))
+    if block_kb <= 0:
+        return 128, 4
+    raw_chunks = max(4, min(128, block_kb // 64))
+    # Round up to power-of-two Triton BLOCK in {4, 8, 16, 32, 64, 128}.
+    block = 1 << (raw_chunks - 1).bit_length()
+    block = max(4, min(128, block))
+    warps = 1 if block <= 32 else (2 if block == 64 else 4)
+    return block, warps
 
 
 @triton.jit
@@ -70,9 +104,27 @@ class L2Prefetch:
         self.num_chunks = len(addrs)
         self._addrs = torch.tensor(addrs, dtype=torch.int64, device=device)
         self._sizes = torch.tensor(sizes, dtype=torch.int32, device=device)
+        self._block, self._num_warps = resolve_l2_prefetch_block_and_warps()
 
-    def launch(self) -> None:
+    def launch(
+        self,
+        *,
+        block_chunks: int | None = None,
+        num_warps: int | None = None,
+    ) -> None:
         if self.num_chunks:
-            _l2_prefetch_kernel[(triton.cdiv(self.num_chunks, _BLOCK),)](
-                self._addrs, self._sizes, self.num_chunks, BLOCK=_BLOCK
+            blk = self._block if block_chunks is None else int(block_chunks)
+            nw = (
+                self._num_warps
+                if num_warps is None
+                else int(num_warps)
+            )
+            if block_chunks is not None and num_warps is None:
+                nw = 1 if blk <= 32 else (2 if blk == 64 else 4)
+            _l2_prefetch_kernel[(triton.cdiv(self.num_chunks, blk),)](
+                self._addrs,
+                self._sizes,
+                self.num_chunks,
+                BLOCK=blk,
+                num_warps=nw,
             )

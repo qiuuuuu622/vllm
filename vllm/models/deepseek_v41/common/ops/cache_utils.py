@@ -27,7 +27,6 @@ from vllm.model_executor.warmup.jit_warmup import (
     zip_inputs,
 )
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
-    TritonPointerInputVariant,
     TritonWarmupTensor,
 )
 from vllm.models.deepseek_v4.common.ops.cache_utils import (
@@ -885,13 +884,6 @@ def combine_topk_swa_indices(
 _COMBINE_TOPK_SWA_NUM_WORKERS = 256
 
 
-# Representative topk_indices alignment variants for Triton specialization.
-_COMBINE_TOPK_SWA_POINTER_INPUTS = zip_inputs(
-    dict(topk_indices=True),
-    dict(topk_indices=False),
-)
-
-
 def _combine_topk_swa_warmup_inputs(vllm_config: Any) -> _WarmupInputRows:
     """One warmup row per v4.1 layer type (compress ratio) in the model.
 
@@ -919,15 +911,17 @@ class CombineTopkSwaIndicesKernel(
         COMPRESS_RATIO: int
         WINDOW_SIZE: int
         PADDED_TOP_K: int
-        input_variant: TritonPointerInputVariant
 
+    # Every access is a scalar load/store (rows start at ptr + token * stride
+    # with an unspecialized stride), so pointer alignment changes no codegen
+    # while chunked prefill slices these at arbitrary offsets.
     @staticmethod
     @triton.jit(
-        # Each program reads one value from the per-request tensors, so their
-        # alignment buys nothing, while the chunked prefill passes them at any
-        # num_decodes / chunk_start offset.
         do_not_specialize=[
+            "combined_indices_ptr",
             "combined_indices_stride",
+            "combined_lens_ptr",
+            "topk_indices_ptr",
             "topk_indices_stride",
             "query_start_loc_ptr",
             "seq_lens_ptr",
@@ -1026,28 +1020,22 @@ class CombineTopkSwaIndicesKernel(
         self,
         *,
         topk_width: int,
-        topk_indices: bool,
         topk: int,
         compress_ratio: int,
         WINDOW_SIZE: int,
     ) -> CompileKey:
         padded_topk = next_power_of_2(topk_width)
-        input_variant = TritonPointerInputVariant.from_alignment(
-            topk_indices=topk_indices,
-        )
         return self.CompileKey(
             TOP_K=topk,
             COMPRESS_RATIO=compress_ratio,
             WINDOW_SIZE=WINDOW_SIZE,
             PADDED_TOP_K=padded_topk,
-            input_variant=input_variant,
         )
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
         window_size = vllm_config.model_config.hf_config.sliding_window
         return self._trace_dispatch(self.dispatch)(
             _combine_topk_swa_warmup_inputs(vllm_config),
-            _COMBINE_TOPK_SWA_POINTER_INPUTS,
             WINDOW_SIZE=window_size,
         )
 
@@ -1055,12 +1043,11 @@ class CombineTopkSwaIndicesKernel(
         warmup = getattr(self.kernel, "warmup", None)
         assert warmup is not None
         int32_ptr = TritonWarmupTensor(torch.int32)
-        input_variant = compile_key.input_variant
         warmup(
             int32_ptr,
             1,  # do not specialize combined_indices_stride
             int32_ptr,
-            input_variant.pointer("topk_indices", torch.int32),
+            int32_ptr,
             1,  # do not specialize topk_indices_stride
             int32_ptr,  # do not specialize query_start_loc
             int32_ptr,  # do not specialize seq_lens

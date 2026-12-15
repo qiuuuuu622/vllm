@@ -10,7 +10,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+from vllm.logger import init_logger
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kv_transfer import resolve_dsv41_boundary_subgraph_plan
 from vllm.distributed.parallel_state import (
@@ -82,6 +84,8 @@ from vllm.v1.worker.utils import (
     get_uniform_decode_token_count,
     groups_with_metadata_builders,
 )
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -1794,8 +1798,26 @@ class DeepseekV41ModelState(DefaultModelState):
         dp_dec_max = (
             num_tokens if dp_decoder_tokens is None else int(dp_decoder_tokens.max())
         )
-        dec_desc = decoder_cg.dispatch(num_reqs, dp_dec_max, None, 0)
+        parallel_cfg = self.vllm_config.parallel_config
+        use_local_pad = (
+            envs.VLLM_DSV41_BOUNDARY_DECODER_LOCAL_PAD
+            and parallel_cfg.tensor_parallel_size == 1
+            and not getattr(self.model, "use_sequence_parallel", False)
+            and getattr(parallel_cfg, "all2all_backend", None) == "flashinfer_rdma"
+            and dp_dec_max <= decoder_cg.max_num_tokens
+        )
+        dp_dec_target = num_tokens if use_local_pad else dp_dec_max
+        dec_desc = decoder_cg.dispatch(num_reqs, dp_dec_target, None, 0)
         if dec_desc.cg_mode != CUDAGraphMode.PIECEWISE:
+            logger.warning_once(
+                "DeepSeek-V4.1 boundary decoder L20..39 fell back to eager "
+                "(target_tokens=%d, dp_dec_max=%d, max_capture=%d, local_pad=%s); "
+                "ensure dsv41_boundary_decoder_cudagraph_sizes covers decode + replay.",
+                dp_dec_target,
+                dp_dec_max,
+                decoder_cg.max_num_tokens,
+                use_local_pad,
+            )
             return None, None
         dec_padded = dec_desc.num_tokens
         if self._boundary_decoder_attn_groups is None:
@@ -1849,15 +1871,37 @@ class DeepseekV41ModelState(DefaultModelState):
             if replay_start is None
             else ReplayAttnMetadata(replay_start),
         )
-        dec_dp_metadata = (
-            DPMetadata.make(
-                self.vllm_config.parallel_config,
+        if dp_decoder_tokens is not None:
+            if use_local_pad:
+                # Round every DP rank's token count deterministically against
+                # the shared capture_sizes tuple so all DP ranks agree on
+                # identical `num_tokens_across_dp_cpu` (e.g. for MoE chunking)
+                # with zero extra collectives.
+                cap_sizes = decoder_cg.capture_sizes
+                padded_vals = []
+                for tok_v in dp_decoder_tokens.tolist():
+                    tv = int(tok_v)
+                    pad_v = tv
+                    for cs in cap_sizes:
+                        if cs >= tv:
+                            pad_v = int(cs)
+                            break
+                    padded_vals.append(pad_v)
+                padded_vals[parallel_cfg.data_parallel_rank] = dec_padded
+                per_rank_padded = torch.tensor(
+                    padded_vals,
+                    dtype=dp_decoder_tokens.dtype,
+                    device=dp_decoder_tokens.device,
+                )
+            else:
+                per_rank_padded = torch.full_like(dp_decoder_tokens, dec_padded)
+            dec_dp_metadata = DPMetadata.make(
+                parallel_cfg,
                 dec_padded,
-                torch.full_like(dp_decoder_tokens, dec_padded),
+                per_rank_padded,
             )
-            if dp_decoder_tokens is not None
-            else None
-        )
+        else:
+            dec_dp_metadata = None
         dec_forward_context = create_forward_context(
             dec_attn_metadata,
             self.vllm_config,

@@ -34,6 +34,7 @@ from dataclasses import dataclass
 import torch
 from torch.distributed import ProcessGroup, all_reduce
 
+from vllm import envs
 from vllm.config import ModelConfig, ParallelConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.parallel_state import (
@@ -51,6 +52,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
+from .diag import EplbGemmDiagCollector, consume_step_extras
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
@@ -71,6 +73,49 @@ def _compute_eplb_load_stats(
     avg_tokens = num_tokens_per_rank.mean(dim=1).sum()
     max_tokens = num_tokens_per_rank.max(dim=1).values.sum()
     return avg_tokens, max_tokens
+
+
+def _per_layer_rank_load_imbalance_stats(
+    logical_loads: torch.Tensor,
+    physical_to_logical_map: torch.Tensor,
+    ep_size: int,
+) -> tuple[torch.Tensor, float, float]:
+    """Per-layer rank load imbalance vector and aggregate stats.
+
+    Returns `(layer_ratios, imbalance, worst_layer_imbalance)`, where
+    `layer_ratios[l]` is `max_r / mean_r` for layer `l` (`1.0` without load),
+    `imbalance` is `sum_l max_r / sum_l mean_r` (matching `1 / balancedness`),
+    and `worst_layer_imbalance` is `max_l layer_ratios[l]`.
+    """
+    if logical_loads.numel() == 0 or physical_to_logical_map.numel() == 0:
+        num_layers = logical_loads.shape[0] if logical_loads.ndim >= 1 else 0
+        return (
+            torch.ones((num_layers,), dtype=torch.float32, device=logical_loads.device),
+            1.0,
+            1.0,
+        )
+    loads = logical_loads.float()
+    mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
+    replica_counts = torch.zeros_like(loads)
+    replica_counts.scatter_add_(
+        dim=1, index=mapping, src=torch.ones_like(mapping, dtype=loads.dtype)
+    )
+    loads_per_replica = torch.gather(
+        loads / replica_counts.clamp_min(1), dim=1, index=mapping
+    )
+    loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
+    layer_mean = loads_per_rank.mean(dim=1)
+    layer_max = loads_per_rank.max(dim=1).values
+    ones = torch.ones_like(layer_mean)
+    safe_mean = torch.where(layer_mean > 0, layer_mean, ones)
+    layer_ratios = torch.where(layer_mean > 0, layer_max / safe_mean, ones)
+    total_mean, total_max, worst_layer = torch.stack(
+        [layer_mean.sum(), layer_max.sum(), layer_ratios.max()]
+    ).tolist()
+    if total_mean <= 0:
+        return ones, 1.0, 1.0
+
+    return layer_ratios, total_max / total_mean, worst_layer
 
 
 def _rank_load_imbalance_stats(
@@ -95,30 +140,10 @@ def _rank_load_imbalance_stats(
         `(imbalance, worst_layer_imbalance)`, both `1.0` without load.
 
     """
-    if logical_loads.numel() == 0 or physical_to_logical_map.numel() == 0:
-        return 1.0, 1.0
-    loads = logical_loads.float()
-    mapping = physical_to_logical_map.to(device=loads.device, dtype=torch.long)
-    replica_counts = torch.zeros_like(loads)
-    replica_counts.scatter_add_(
-        dim=1, index=mapping, src=torch.ones_like(mapping, dtype=loads.dtype)
+    _, imbalance, worst_layer = _per_layer_rank_load_imbalance_stats(
+        logical_loads, physical_to_logical_map, ep_size
     )
-    loads_per_replica = torch.gather(
-        loads / replica_counts.clamp_min(1), dim=1, index=mapping
-    )
-    loads_per_rank = loads_per_replica.reshape(loads.shape[0], ep_size, -1).sum(-1)
-    layer_mean = loads_per_rank.mean(dim=1)
-    layer_max = loads_per_rank.max(dim=1).values
-    ones = torch.ones_like(layer_mean)
-    safe_mean = torch.where(layer_mean > 0, layer_mean, ones)
-    layer_ratios = torch.where(layer_mean > 0, layer_max / safe_mean, ones)
-    total_mean, total_max, worst_layer = torch.stack(
-        [layer_mean.sum(), layer_max.sum(), layer_ratios.max()]
-    ).tolist()
-    if total_mean <= 0:
-        return 1.0, 1.0
-
-    return total_max / total_mean, worst_layer
+    return imbalance, worst_layer
 
 
 def _rank_load_imbalance(
@@ -304,43 +329,185 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    _layer_phy2log_staging: torch.Tensor | None = None
+    """Reusable pinned CPU staging buffer for per-layer physical_to_logical_map."""
+    _layer_log2phy_staging: torch.Tensor | None = None
+    """Reusable pinned CPU staging buffer for per-layer logical_to_physical_map."""
+    _layer_logcnt_staging: torch.Tensor | None = None
+    """Reusable pinned CPU staging buffer for per-layer logical_replica_count."""
+
+    def _get_layer_staging_buffer(
+        self,
+        attr_name: str,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        pin: bool,
+    ) -> torch.Tensor:
+        buf: torch.Tensor | None = getattr(self, attr_name)
+        if (
+            buf is None
+            or buf.shape != shape
+            or buf.dtype != dtype
+            or (pin and not buf.is_pinned())
+        ):
+            buf = torch.empty(shape, dtype=dtype, pin_memory=pin)
+            setattr(self, attr_name, buf)
+        return buf
+
+    def _init_layer_staging_buffers(self) -> None:
+        """Preallocate reusable CPU staging buffers for async per-layer commits."""
+        pin = bool(PIN_MEMORY and self.physical_to_logical_map.device.type != "cpu")
+        self._get_layer_staging_buffer(
+            "_layer_phy2log_staging",
+            self.physical_to_logical_map.shape[1:],
+            self.physical_to_logical_map.dtype,
+            pin,
+        )
+        self._get_layer_staging_buffer(
+            "_layer_log2phy_staging",
+            self.logical_to_physical_map.shape[1:],
+            self.logical_to_physical_map.dtype,
+            pin,
+        )
+        self._get_layer_staging_buffer(
+            "_layer_logcnt_staging",
+            self.logical_replica_count.shape[1:],
+            self.logical_replica_count.dtype,
+            pin,
+        )
+
+    local_logical_to_physical_map: torch.Tensor | None = None
+    """
+    D27-A static per-node local replica lookup table, updated in-place on
+    EPLB commits for CUDA-graph safety. None when node locality is disabled.
+    """
+    local_replica_count: torch.Tensor | None = None
+    """D27-A per-node local replica count per logical expert."""
+    locality_ep_rank: int = -1
+    locality_ep_size: int = 1
+    locality_num_nodes: int = 1
+    locality_same_node_ep_ranks: tuple[int, ...] | None = None
+
+    def _commit_local_eplb_maps(
+        self,
+        new_physical_to_logical_map: torch.Tensor,
+        layer: int | None = None,
+    ) -> None:
+        """In-place refresh of static node-local routing tables (CG-safe)."""
+        if (
+            self.local_logical_to_physical_map is None
+            or self.local_replica_count is None
+        ):
+            return
+        from .node_locality import compute_local_logical_maps
+
+        src_cpu = (
+            new_physical_to_logical_map
+            if new_physical_to_logical_map.is_cpu
+            else new_physical_to_logical_map.cpu()
+        )
+        num_logical_experts = self.logical_to_physical_map.shape[1]
+        new_local_l2p, new_local_rc = compute_local_logical_maps(
+            src_cpu,
+            num_logical_experts,
+            ep_rank=self.locality_ep_rank,
+            ep_size=self.locality_ep_size,
+            num_nodes=self.locality_num_nodes,
+            same_node_ep_ranks=self.locality_same_node_ep_ranks,
+        )
+        dst_l2p = (
+            self.local_logical_to_physical_map[layer]
+            if layer is not None
+            else self.local_logical_to_physical_map
+        )
+        dst_rc = (
+            self.local_replica_count[layer]
+            if layer is not None
+            else self.local_replica_count
+        )
+        _pad_out_tensor(src=new_local_l2p, dst=dst_l2p)
+        if PIN_MEMORY:
+            new_local_rc = new_local_rc.pin_memory()
+        dst_rc.copy_(new_local_rc, non_blocking=True)
 
     def _commit_eplb_maps_for_layer(
         self,
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
+        new_logical_to_physical_map: torch.Tensor | None = None,
+        new_logical_replica_count: torch.Tensor | None = None,
     ) -> None:
         """Per-layer version of _commit_eplb_maps used by the sync portion of
         async EPLB. Copies all of the new_* maps into this model state. After
         this function completes, the new mappings will become the current
         mappings and will be visible to the model.
         """
-        # Commit physical_to_logical_map
-        src = new_physical_to_logical_map
-        dst = self.physical_to_logical_map[layer]
-        assert src.shape == dst.shape, (
+        # Commit physical_to_logical_map via reusable pinned staging buffer
+        src_phy = new_physical_to_logical_map
+        dst_phy = self.physical_to_logical_map[layer]
+        assert src_phy.shape == dst_phy.shape, (
             "The number of physical experts must stay the same while running "
             "Async EPLB. "
-            f"Current number of physical experts: {dst.shape[0]}. New number of "
+            f"Current number of physical experts: {dst_phy.shape[0]}. New number of "
             "physical "
-            f"experts {src.shape[0]}."
+            f"experts {src_phy.shape[0]}."
         )
-        if PIN_MEMORY and src.is_cpu:
-            src = src.new_empty(src.shape, pin_memory=True).copy_(src)
-        dst.copy_(src, non_blocking=True)
+        pin = bool(PIN_MEMORY and dst_phy.device.type != "cpu")
+        if src_phy.is_cpu:
+            phy_buf = self._get_layer_staging_buffer(
+                "_layer_phy2log_staging", dst_phy.shape, dst_phy.dtype, pin
+            )
+            phy_buf.copy_(src_phy)
+            dst_phy.copy_(phy_buf, non_blocking=True)
+        else:
+            dst_phy.copy_(src_phy, non_blocking=True)
 
-        num_logical_experts = self.logical_to_physical_map.shape[1]
-        new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
-        # Commit logical_to_physical_map
-        _pad_out_tensor(src=new_logical, dst=self.logical_to_physical_map[layer])
+        # Prefer precomputed logical maps (explicit args or attached to
+        # pending_result by async_worker) to keep compute_logical_maps off the
+        # main decode thread.
+        if (
+            (new_logical_to_physical_map is None or new_logical_replica_count is None)
+            and self.pending_result is not None
+            and self.pending_result.layer_idx == layer
+            and self.pending_result.new_physical_to_logical_map is src_phy
+            and self.pending_result.new_logical_to_physical_map is not None
+            and self.pending_result.new_logical_replica_count is not None
+        ):
+            new_logical_to_physical_map = (
+                self.pending_result.new_logical_to_physical_map
+            )
+            new_logical_replica_count = self.pending_result.new_logical_replica_count
 
-        # Commit logical_replica_count
-        src = new_replica_count
-        dst = self.logical_replica_count[layer]
-        assert src.shape == dst.shape
-        if PIN_MEMORY:
-            src = src.pin_memory()
-        dst.copy_(src, non_blocking=True)
+        if new_logical_to_physical_map is None or new_logical_replica_count is None:
+            num_logical_experts = self.logical_to_physical_map.shape[1]
+            new_logical_to_physical_map, new_logical_replica_count = (
+                compute_logical_maps(src_phy, num_logical_experts)
+            )
+
+        # Commit logical_to_physical_map via reusable pinned staging buffer
+        dst_log = self.logical_to_physical_map[layer]
+        log_buf = self._get_layer_staging_buffer(
+            "_layer_log2phy_staging", dst_log.shape, dst_log.dtype, pin
+        )
+        log_buf.fill_(-1)
+        if new_logical_to_physical_map.shape[-1] > 0:
+            log_buf[..., : new_logical_to_physical_map.shape[-1]].copy_(
+                new_logical_to_physical_map
+            )
+        dst_log.copy_(log_buf, non_blocking=True)
+
+        # Commit logical_replica_count via reusable pinned staging buffer
+        dst_cnt = self.logical_replica_count[layer]
+        assert new_logical_replica_count.shape == dst_cnt.shape
+        if new_logical_replica_count.is_cpu:
+            cnt_buf = self._get_layer_staging_buffer(
+                "_layer_logcnt_staging", dst_cnt.shape, dst_cnt.dtype, pin
+            )
+            cnt_buf.copy_(new_logical_replica_count)
+            dst_cnt.copy_(cnt_buf, non_blocking=True)
+        else:
+            dst_cnt.copy_(new_logical_replica_count, non_blocking=True)
+        self._commit_local_eplb_maps(src_phy, layer=layer)
 
     def _commit_eplb_maps(
         self,
@@ -378,6 +545,7 @@ class EplbModelState:
         if PIN_MEMORY:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
+        self._commit_local_eplb_maps(new_physical_to_logical_map)
 
     def _move_to_workspace(
         self,
@@ -385,26 +553,47 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        if result.layer_idx >= 0:
+            assert result.transfer_metadata is not None
+            assert result.new_physical_to_logical_map is not None
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=result.transfer_metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
 
-        self._commit_eplb_maps_for_layer(
-            result.new_physical_to_logical_map,
-            result.layer_idx,
-        )
-        self.num_committed_layers = result.layer_idx + 1
+            self._commit_eplb_maps_for_layer(
+                result.new_physical_to_logical_map,
+                result.layer_idx,
+            )
+            self.num_committed_layers += 1
 
-        if result.layer_idx == self.model.num_moe_layers - 1:
+        is_last = (
+            result.is_last_layer
+            if result.is_last_layer is not None
+            else result.layer_idx == self.model.num_moe_layers - 1
+        )
+        if is_last:
             self.rebalanced = False
 
         # Reset pending_result before unblocking the async worker
         self.pending_result = None
         result.consumed_event.record()
+
+
+def per_layer_rank_load_imbalance_stats(
+    physical_to_logical_map: torch.Tensor,
+    logical_loads: torch.Tensor,
+    ep_size: int,
+) -> tuple[torch.Tensor, float, float]:
+    """Per-layer `(layer_imbalances, imbalance, worst_layer_imbalance)` of a
+    placement, with each entry `1.0` without load.
+    """
+    return _per_layer_rank_load_imbalance_stats(
+        logical_loads, physical_to_logical_map, ep_size
+    )
 
 
 def rank_load_imbalance_stats(
@@ -501,6 +690,8 @@ class EplbState:
         ] = deque()
         """Balancedness stats whose copies to the host are in flight, oldest
         first."""
+        self._diag_step: int = 0
+        self._diag_collector = EplbGemmDiagCollector()
         self.is_async: bool = False
         """
         The flag indicates whether the EPLB is running in async mode.
@@ -749,6 +940,58 @@ class EplbState:
             logical_replica_count,
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+
+        local_logical_to_physical_map: torch.Tensor | None = None
+        local_replica_count: torch.Tensor | None = None
+        locality_ep_rank = -1
+        locality_ep_size = 1
+        locality_num_nodes = 1
+        locality_same_node_ep_ranks: tuple[int, ...] | None = None
+        if envs.VLLM_D27_EPLB_NODE_LOCALITY:
+            from .node_locality import (
+                compute_local_logical_maps,
+                propagate_locality_layer_state,
+                resolve_ep_node_topology,
+            )
+
+            topo = resolve_ep_node_topology()
+            if topo is not None:
+                init_p2l_cpu = (
+                    initial_map
+                    if initial_map is not None
+                    else torch.tensor(
+                        physical_to_logical_map_list, dtype=torch.long
+                    )
+                    .unsqueeze(0)
+                    .expand(model.num_moe_layers, -1)
+                )
+                local_l2p_cpu, local_rc_cpu = compute_local_logical_maps(
+                    init_p2l_cpu,
+                    model.num_logical_experts,
+                    ep_rank=topo.ep_rank,
+                    ep_size=topo.ep_size,
+                    num_nodes=topo.num_nodes,
+                    same_node_ep_ranks=topo.same_node_ep_ranks,
+                )
+                local_logical_to_physical_map = torch.nn.functional.pad(
+                    local_l2p_cpu,
+                    (0, max_slots_per_logical_expert - local_l2p_cpu.shape[-1]),
+                    value=-1,
+                ).to(device=self.device, dtype=logical_to_physical_map.dtype)
+                local_replica_count = local_rc_cpu.to(
+                    device=self.device, dtype=logical_replica_count.dtype
+                )
+                locality_ep_rank = topo.ep_rank
+                locality_ep_size = topo.ep_size
+                locality_num_nodes = topo.num_nodes
+                locality_same_node_ep_ranks = topo.same_node_ep_ranks
+                propagate_locality_layer_state(
+                    model,
+                    local_logical_to_physical_map,
+                    local_replica_count,
+                    envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT,
+                )
+
         self._update_layer_should_record(log_stats=eplb_config.log_balancedness)
 
         communicator: EplbCommunicator | None = None
@@ -794,7 +1037,15 @@ class EplbState:
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
+            local_logical_to_physical_map=local_logical_to_physical_map,
+            local_replica_count=local_replica_count,
+            locality_ep_rank=locality_ep_rank,
+            locality_ep_size=locality_ep_size,
+            locality_num_nodes=locality_num_nodes,
+            locality_same_node_ep_ranks=locality_same_node_ep_ranks,
         )
+        if self.is_async:
+            model_state._init_layer_staging_buffers()
         self.model_states[hash_config_cached(model_config)] = model_state
 
     def prepare_forward(
@@ -869,15 +1120,24 @@ class EplbState:
 
         if log_stats:
             self._maybe_log_balancedness()
-        if (
+        diag_interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+        if diag_interval > 0:
+            self._diag_collector.poll_and_write()
+        log_due = (
             log_stats
             and self.expert_rearrangement_step
             % self.parallel_config.eplb_config.log_balancedness_interval
             == 0
-        ):
+        )
+        diag_due = diag_interval > 0 and (self._diag_step + 1) % diag_interval == 0
+        synced_load_pass_list: list[torch.Tensor] | None = None
+        if log_due or diag_due:
             # Sync the expert load pass for each model (main and drafter).
             # expert_load_pass: (num_moe_layers, num_physical_experts)
-            expert_load_pass_list = self._sync_load_pass()
+            synced_load_pass_list = self._sync_load_pass()
+        if log_due:
+            assert synced_load_pass_list is not None
+            expert_load_pass_list = synced_load_pass_list
             ep_group = get_ep_group().device_group
             if ep_group.rank() == 0:
                 in_progress = self._async_rearrangement_in_progress()
@@ -929,15 +1189,38 @@ class EplbState:
                 self._pending_balancedness.append(
                     (self.expert_rearrangement_step, copied, stats)
                 )
+        if diag_due:
+            assert synced_load_pass_list is not None
+            ep_group = get_ep_group().device_group
+            self._diag_collector.enqueue_step(
+                step=self._diag_step + 1,
+                ep_rank=ep_group.rank(),
+                ep_size=ep_group.size(),
+                model_entries=[
+                    (
+                        ms.model_name,
+                        lp,
+                        ms.physical_to_logical_map,
+                        int(ms.logical_to_physical_map.shape[1]),
+                    )
+                    for lp, ms in zip(
+                        synced_load_pass_list, self.model_states.values()
+                    )
+                ],
+            )
+        elif diag_interval > 0:
+            consume_step_extras()
 
         # Update the expert load sliding window
         if not is_dummy:
-            should_record = self._should_record_current_step(log_stats=log_stats)
+            should_record = self._should_record_for_window(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
                 if should_record:
                     eplb_model_state.expert_load_window[
                         self.expert_load_window_step
                     ].copy_(eplb_model_state.expert_load_pass)
+                    eplb_model_state.expert_load_pass.zero_()
+                elif diag_due:
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:
@@ -952,21 +1235,26 @@ class EplbState:
         # rearrangement step and perform rearrangement to ensure all ranks are
         # performing collective communication.
         self.expert_rearrangement_step += 1
+        self._diag_step += 1
 
         if self.is_async:
-            # Run _move_to_workspace if all ranks have finished transferring the
-            # new weights to the intermediate buffer
-            for eplb_model_state in self.model_states.values():
-                # rebalanced must remain consistent amongst all ranks otherwise the
-                # all_reduce in _all_ranks_result_ready will hang
-                if eplb_model_state.rebalanced and self._all_ranks_result_ready(
-                    eplb_model_state
-                ):
-                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
-                    if not self._async_rearrangement_in_progress():
-                        # Start the next interval after the final commit, allowing
-                        # the load window to fill under the new placement.
-                        self.expert_rearrangement_step = 0
+            poll_interval = max(1, envs.VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL)
+            if self.expert_rearrangement_step % poll_interval == 0:
+                # Run _move_to_workspace if all ranks have finished transferring
+                # the new weights to the intermediate buffer
+                for eplb_model_state in self.model_states.values():
+                    # rebalanced must remain consistent amongst all ranks
+                    # otherwise the all_reduce in _all_ranks_result_ready will
+                    # hang
+                    if eplb_model_state.rebalanced and self._all_ranks_result_ready(
+                        eplb_model_state
+                    ):
+                        eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
+                        if not self._async_rearrangement_in_progress():
+                            # Start the next interval after the final commit,
+                            # allowing the load window to fill under the new
+                            # placement.
+                            self.expert_rearrangement_step = 0
 
         step_interval = self._current_step_interval()
         if rebalance and self.expert_rearrangement_step >= step_interval:
@@ -1071,13 +1359,8 @@ class EplbState:
                     rearrangement_status,
                 )
 
-    def _should_record_current_step(self, log_stats: bool = False) -> bool:
-        """Return whether expert-load recording should be enabled this step.
-
-        Recording is enabled when we are close to either:
-        1) The next rearrangement step, so the sliding window is ready.
-        2) The next balancedness logging step, when log_stats is enabled.
-        """
+    def _should_record_for_window(self, log_stats: bool = False) -> bool:
+        """Whether expert load should enter the EPLB sliding window this step."""
         steps_remaining = self._current_step_interval() - self.expert_rearrangement_step
         should_record_for_rearrange = (
             self.parallel_config.eplb_config.rebalance
@@ -1093,6 +1376,19 @@ class EplbState:
         ) % log_interval
         should_record_for_log = steps_until_next_log <= self.expert_load_window_size
         return should_record_for_rearrange or should_record_for_log
+
+    def _should_record_current_step(self, log_stats: bool = False) -> bool:
+        """Return whether expert-load recording should be enabled this step.
+
+        Recording is enabled when we are close to:
+        1) The next rearrangement step, so the sliding window is ready.
+        2) The next balancedness logging step, when log_stats is enabled.
+        3) The next opt-in D28 diag step, when VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0.
+        """
+        if self._should_record_for_window(log_stats=log_stats):
+            return True
+        diag_interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+        return diag_interval > 0 and (self._diag_step + 1) % diag_interval == 0
 
     def _update_layer_should_record(self, log_stats: bool = False) -> None:
         """Update the shared `should_record_tensor` for all layers."""
@@ -1281,6 +1577,20 @@ class EplbState:
                     ) / current_imbalance
                     min_gain = self.parallel_config.eplb_config.min_rearrange_gain
                     skip_rearrange = relative_improvement < min_gain
+                    if skip_rearrange and envs.VLLM_D27_EPLB_NODE_LOCALITY:
+                        from .node_locality import should_rearrange_for_locality
+
+                        if should_rearrange_for_locality(
+                            old_physical_to_logical_map,
+                            load_window_cpu,
+                            num_nodes,
+                            ep_size,
+                            min_gain,
+                            proposed_physical_to_logical_map=(
+                                new_physical_to_logical_map
+                            ),
+                        ):
+                            skip_rearrange = False
                     if is_main_rank:
                         if skip_rearrange:
                             logger.info(
@@ -1324,6 +1634,20 @@ class EplbState:
                         eplb_model_state._commit_eplb_maps(
                             new_physical_to_logical_map=new_physical_to_logical_map,
                         )
+                        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+                            self._diag_collector.record_migration(
+                                model_name=eplb_model_state.model_name,
+                                old_physical_to_logical_map=old_physical_to_logical_map,
+                                new_physical_to_logical_map=new_physical_to_logical_map,
+                                logical_loads=load_window_cpu,
+                                ep_size=ep_group.size(),
+                                selected_layers=range(
+                                    eplb_model_state.model.num_moe_layers
+                                ),
+                                bypassed_max_layers=False,
+                                dp_rank=ep_rank,
+                                step=self._diag_step,
+                            )
 
                     if is_main_rank:
                         assert start_event is not None
@@ -1342,7 +1666,10 @@ class EplbState:
                     and rank_mapping is None
                     and not use_last_expert_load
                     and self._async_gain_too_small(
-                        eplb_model_state, global_expert_load_window, ep_group.size()
+                        eplb_model_state,
+                        global_expert_load_window,
+                        ep_group.size(),
+                        num_nodes=num_nodes,
                     )
                 ):
                     continue
@@ -1375,6 +1702,7 @@ class EplbState:
         model_state: EplbModelState,
         global_expert_load_window: torch.Tensor,
         ep_size: int,
+        num_nodes: int = 1,
     ) -> bool:
         """Whether even a perfectly balanced placement misses the minimum gain.
 
@@ -1389,7 +1717,20 @@ class EplbState:
                 mapping, global_expert_load_window, ep_size
             )
         best_gain = (imbalance - 1.0) / imbalance
-        skip = best_gain < self.parallel_config.eplb_config.min_rearrange_gain
+        min_gain = self.parallel_config.eplb_config.min_rearrange_gain
+        skip = best_gain < min_gain
+        if skip and envs.VLLM_D27_EPLB_NODE_LOCALITY and num_nodes > 1:
+            from .node_locality import should_rearrange_for_locality
+
+            with gpu_sync_allowed():
+                if should_rearrange_for_locality(
+                    mapping,
+                    global_expert_load_window,
+                    num_nodes,
+                    ep_size,
+                    min_gain,
+                ):
+                    skip = False
         if get_ep_group().device_group.rank() == 0:
             if skip:
                 logger.info(
@@ -1427,6 +1768,8 @@ class EplbState:
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
+        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+            self._diag_collector.poll_and_write(block=True)
         worker = self.async_worker
         self.async_worker_stop.set()
         if self.policy_process is not None:
@@ -1473,7 +1816,12 @@ class EplbState:
                 if self._all_ranks_result_ready(ms):
                     result = ms.pending_result
                     assert result is not None
-                    if result.layer_idx == ms.model.num_moe_layers - 1:
+                    is_last = (
+                        result.is_last_layer
+                        if result.is_last_layer is not None
+                        else result.layer_idx == ms.model.num_moe_layers - 1
+                    )
+                    if is_last:
                         ms.rebalanced = False
                     ms.pending_result = None
                     result.consumed_event.record()
@@ -1582,6 +1930,7 @@ class EplbState:
 
         eplb_model_state.logical_to_physical_map.copy_(logical_to_physical_map)
         eplb_model_state.logical_replica_count.copy_(logical_replica_count)
+        eplb_model_state._commit_local_eplb_maps(physical_to_logical_map.cpu())
 
     def reconfigure_physical_expert_slots(
         self,
@@ -1653,6 +2002,12 @@ class EplbLayerState:
     Reference to the parent `EplbModelState`'s tensor list so the
     router can read the correct per-[u]batch unpadded token count.
     """
+    local_logical_to_physical_map: torch.Tensor | None = None
+    """D27-A static view into this layer's per-node local replica map."""
+    local_replica_count: torch.Tensor | None = None
+    """D27-A static view into this layer's per-node local replica counts."""
+    local_spillover_pct: int = 0
+    """D27-A spillover percentage (0..100) to global replicas."""
 
     def set_layer_state(
         self,

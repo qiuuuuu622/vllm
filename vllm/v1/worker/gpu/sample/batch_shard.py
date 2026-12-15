@@ -394,6 +394,15 @@ def all_to_all_vocab_shards(
 
     """
     tp_size = len(send_splits)
+    from vllm.distributed.device_communicators.pcie_ipc_vocab_all_to_all import (
+        maybe_pcie_ipc_all_to_all_vocab_shards,
+    )
+
+    ipc_out = maybe_pcie_ipc_all_to_all_vocab_shards(
+        get_tp_group(), logits_shard, send_splits, num_local_rows
+    )
+    if ipc_out is not None:
+        return ipc_out
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
     pynccl_comm = get_tp_pynccl_comm()

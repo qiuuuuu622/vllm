@@ -16,23 +16,32 @@ from vllm.platforms import current_platform
 _weights_pre_processed: ContextVar[bool] = ContextVar(
     "weights_pre_processed", default=False
 )
+_weights_pre_processed_w13_paired: ContextVar[bool] = ContextVar(
+    "weights_pre_processed_w13_paired", default=False
+)
 
 
 @contextmanager
-def weights_already_processed():
+def weights_already_processed(*, w13_paired_gate_up: bool = False):
     """Mark that weights are already in post-processed (runtime) format, so
     `process_weights_after_loading` skips tensor transforms (used by the
     weight cache IPC loader).
     """
     token = _weights_pre_processed.set(True)
+    token_paired = _weights_pre_processed_w13_paired.set(bool(w13_paired_gate_up))
     try:
         yield
     finally:
+        _weights_pre_processed_w13_paired.reset(token_paired)
         _weights_pre_processed.reset(token)
 
 
 def is_weights_pre_processed() -> bool:
     return _weights_pre_processed.get()
+
+
+def is_pre_processed_w13_paired_gate_up() -> bool:
+    return _weights_pre_processed_w13_paired.get()
 
 
 def set_weight_attrs(

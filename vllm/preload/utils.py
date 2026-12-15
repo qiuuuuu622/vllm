@@ -75,11 +75,17 @@ EXPORTED_MODEL_ATTRS = tuple(SupportsEagleBase.__annotations__)
 
 
 def export_model_attrs(model: Any) -> dict[str, bool]:
-    return {
+    attrs = {
         name: bool(getattr(model, name))
         for name in EXPORTED_MODEL_ATTRS
         if hasattr(model, name)
     }
+    if any(
+        bool(getattr(mod, "_humming_w13_paired_gate_up", False))
+        for mod in model.modules()
+    ):
+        attrs["_humming_w13_paired_gate_up"] = True
+    return attrs
 
 
 def is_draft_model_cacheable(speculative_config: SpeculativeConfig | None) -> bool:
@@ -172,6 +178,7 @@ def build_weight_cache_key(
     follows the engine's per-worker view. Draft models always use a single
     pipeline stage.
     """
+    from vllm import envs
     from vllm.preload.protocol import WeightCacheKey
 
     parallel_config = vllm_config.parallel_config
@@ -202,6 +209,12 @@ def build_weight_cache_key(
             engram_config and engram_config.embedding_across_dp
         ),
         indexer_kv_dtype=vllm_config.attention_config.indexer_kv_dtype,
+        humming_w13_paired_gate_up=bool(
+            getattr(envs, "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8", False)
+        ),
+        humming_w2_k288=bool(
+            getattr(envs, "VLLM_D20_HUMMING_W2_K288", False)
+        ),
     )
 
 

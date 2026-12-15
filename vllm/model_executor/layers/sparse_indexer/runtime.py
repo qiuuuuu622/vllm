@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sparse-indexer custom-op execution."""
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -220,7 +222,34 @@ def sparse_attn_indexer(
     # nvidia path, _fused_norm_rope_kernel already cleared the same
     # [:num_tokens, :topk] region earlier in this forward, so skip the redundant
     # fill.
-    if not skip_topk_buffer_clear:
+    # D16_INDEXER_OVERLAP_V1: SM120 fused decode writes every [0, top_k) slot
+    # (including -1 padding for len < top_k), so pre-filling -1 is redundant on
+    # pure SM120 decode steps with full-batch non-padded rows.
+    _d16_skip_fill = False
+    if (
+        not skip_topk_buffer_clear
+        and has_decode
+        and not has_prefill
+        and dcp_world_size == 1
+        and os.environ.get("VLLM_D16_SKIP_REDUNDANT_TOPK_FILL", "0") == "1"
+    ):
+        _dm = attn_metadata_narrowed.decode
+        if (
+            _dm is not None
+            and _dm.indices is None
+            and not _dm.requires_padding
+            and attn_metadata_narrowed.num_decode_tokens == hidden_states.shape[0]
+            and attn_metadata_narrowed.num_decode_tokens > 0
+            and attn_metadata_narrowed.num_decode_tokens % _dm.decode_lens.shape[0] == 0
+        ):
+            from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
+                _fused_sm120_indexer,
+            )
+
+            _next_n_eff = attn_metadata_narrowed.num_decode_tokens // _dm.decode_lens.shape[0]
+            if _dm.seq_lens.shape[1] == _next_n_eff and _fused_sm120_indexer():
+                _d16_skip_fill = True
+    if not skip_topk_buffer_clear and not _d16_skip_fill:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:
         run_prefill(
