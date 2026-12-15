@@ -352,8 +352,14 @@ def share_host_table(
     """
     handles: list = []
     fds: list[int] = []
-    table = error = server = directory = None
-    if group.rank_in_group == 0 and (handle_type := host_memory_handle_type()) is not None:
+    table: ExportedHostTable | None = None
+    error: str | None = None
+    server: socket.socket | None = None
+    directory: str | None = None
+    if (
+        group.rank_in_group == 0
+        and (handle_type := host_memory_handle_type()) is not None
+    ):
         try:
             need_peers = group.world_size > 1
             (

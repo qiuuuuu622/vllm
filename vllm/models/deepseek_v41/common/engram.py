@@ -1084,7 +1084,9 @@ def _allow_any_numa_node(address: int, num_bytes: int) -> None:
         )
 
 
-def _parse_numa_maps_nodes(address: int, numa_maps_path: str = "/proc/self/numa_maps") -> dict[int, int]:
+def _parse_numa_maps_nodes(
+    address: int, numa_maps_path: str = "/proc/self/numa_maps"
+) -> dict[int, int]:
     """Parse per-NUMA page counts for the VMA at `address` from numa_maps."""
     if sys.platform != "linux" and numa_maps_path == "/proc/self/numa_maps":
         return {}
