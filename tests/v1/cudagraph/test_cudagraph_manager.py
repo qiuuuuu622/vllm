@@ -2217,3 +2217,173 @@ def test_dbo_helpers_ignore_other_threads_contexts(monkeypatch):
     assert ubatching.dbo_yield_count() == 0
     buf = torch.arange(10)
     assert torch.equal(ubatching.dbo_token_rows(buf), buf)
+
+
+def test_varlen_decode_captures_logits_within_byte_budget(monkeypatch):
+    """Varlen FULL decode graphs capture in-graph logits up to the 64 MiB cap
+    and cleanly skip wider buckets."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: None,
+    )
+    monkeypatch.setattr(gpu_cudagraph_utils, "CAPTURED_LOGITS_MAX_BYTES", 259 * 2 * 16)
+
+    vllm_config = _create_vllm_config()
+    vllm_config.model_config.supports_multimodal_inputs = False
+    vllm_config.model_config.enable_prompt_embeds = False
+    vllm_config.compilation_config.cudagraph_capture_sizes = [240, 256, 320]
+    vllm_config.compilation_config.max_cudagraph_capture_size = 320
+
+    manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL,
+        decode_query_lens={6: 64},
+    )
+    desc_240 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=240, num_reqs=64, max_query_len=6
+    )
+    desc_256 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=256, num_reqs=64, max_query_len=6
+    )
+    desc_320 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=320, num_reqs=64, max_query_len=6
+    )
+    manager._capture_descs[CUDAGraphMode.FULL] = [desc_320, desc_256, desc_240]
+
+    capturing = {"active": False}
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.torch.cuda,
+        "is_current_stream_capturing",
+        lambda: capturing["active"],
+    )
+
+    def fake_super_capture(self, create_forward_fn, progress_bar_desc=None):
+        # Warmup pass (eager), then capture pass for each descriptor.
+        for desc in [desc_320, desc_256, desc_240]:
+            fn = create_forward_fn(desc)
+            capturing["active"] = False
+            fn(CUDAGraphMode.FULL)
+            capturing["active"] = True
+            fn(CUDAGraphMode.FULL)
+        capturing["active"] = False
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.CudaGraphManager, "capture", fake_super_capture
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "prepare_inputs_to_capture",
+        lambda *args, **kwargs: ({}, {}),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "set_forward_context", lambda *a, **kw: nullcontext()
+    )
+
+    class TinyModel(torch.nn.Module):
+        def forward(self, input_ids, positions, **kwargs):
+            return torch.ones((input_ids.shape[0], 4), dtype=torch.bfloat16)
+
+    class TinyModelState:
+        def prepare_inputs(self, *args, **kwargs):
+            return {}
+
+        def prepare_dummy_inputs(self, num_reqs, num_tokens):
+            return {}
+
+        def compute_sample_logits(self, hidden_states):
+            return torch.full((hidden_states.shape[0], 16), 3.0, dtype=torch.bfloat16)
+
+    input_buffers = InputBuffers(
+        max_num_reqs=64, max_num_tokens=320, device=torch.device("cpu")
+    )
+    manager.capture(
+        model=TinyModel(),
+        model_state=TinyModelState(),
+        input_buffers=input_buffers,
+        intermediate_tensors=None,
+        block_tables=SimpleNamespace(cp_size=1),
+        attn_groups=[],
+        kv_cache_config=MagicMock(spec=KVCacheConfig),
+        capture_logits=True,
+    )
+
+    assert manager.logits is not None
+    assert manager.logits.shape == (259, 16)
+    assert desc_240 in manager.logits_descs
+    assert desc_256 in manager.logits_descs
+    assert desc_320 not in manager.logits_descs
+    assert manager.captured_logits(desc_240).shape == (240, 16)
+    assert manager.captured_logits(desc_256).shape == (256, 16)
+    assert manager.captured_logits(desc_320) is None
+
+
+def test_sample_uses_captured_logits_for_trimmed_adaptive_verification():
+    """Trimmed adaptive-verification pure-decode batches keep an untrimmed host
+    cu_num_logits_np upper bound, so sample() must check logits_indices length."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    captured_calls: list[torch.Tensor] = []
+    compute_calls: list[torch.Tensor] = []
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vocab_sharded_verifier = None
+    runner.batch_sharder = None
+    runner.masked_token_ids = None
+    runner.structured_outputs_worker = None
+    fake_output = SimpleNamespace(
+        num_sampled=torch.ones(58, dtype=torch.int32),
+        num_rejected=torch.zeros(58, dtype=torch.int32),
+    )
+
+    def _fake_sampler(logits, batch):
+        captured_calls.append(logits)
+        return fake_output
+
+    runner.sampler = _fake_sampler
+    runner.rejection_sampler = None
+    runner.speculator = None
+    runner.model_state = SimpleNamespace(
+        compute_sample_logits=lambda hs: (
+            compute_calls.append(hs) or torch.zeros((hs.shape[0], 8))
+        )
+    )
+
+    token_logits = torch.arange(240 * 8, dtype=torch.float32).view(240, 8)
+    hidden_states = torch.ones((240, 4), dtype=torch.float32)
+
+    # Pure decode under AV: num_tokens=240, logits_indices has 240 entries,
+    # while host cu_num_logits_np[-1] is the untrimmed upper bound 348.
+    av_decode_batch = SimpleNamespace(
+        num_reqs=58,
+        num_tokens=240,
+        num_draft_tokens=0,
+        cu_num_logits_np=torch.tensor([0, 348], dtype=torch.int32).numpy(),
+        logits_indices=torch.arange(240, dtype=torch.int64),
+    )
+    out, _, _ = runner.sample(
+        hidden_states, av_decode_batch, None, token_logits=token_logits
+    )
+    assert out is fake_output
+    assert len(captured_calls) == 1
+    assert captured_calls[0].shape == (240, 8)
+    assert torch.equal(captured_calls[0], token_logits[:240])
+    assert len(compute_calls) == 0
+
+    # Mixed prefill: fewer logits than tokens -> must gather and call LM head.
+    mixed_batch = SimpleNamespace(
+        num_reqs=10,
+        num_tokens=240,
+        num_draft_tokens=0,
+        cu_num_logits_np=torch.tensor([0, 240], dtype=torch.int32).numpy(),
+        logits_indices=torch.arange(10, dtype=torch.int64),
+    )
+    runner.sample(hidden_states, mixed_batch, None, token_logits=token_logits)
+    assert len(compute_calls) == 1
+    assert compute_calls[0].shape == (10, 4)

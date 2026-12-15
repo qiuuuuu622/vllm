@@ -643,6 +643,12 @@ class AdaptiveVerificationManager:
             int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
+        max_verify_tokens = envs.VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS
+        if max_verify_tokens > 0:
+            max_draft_budget = min(
+                max_draft_budget,
+                max(0, max_verify_tokens - num_non_draft_tokens_total),
+            )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
         num_sampling_requests = np.count_nonzero(
@@ -713,6 +719,12 @@ class AdaptiveVerificationManager:
             self._max_total_logits - len(drafts) * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
+        max_verify_tokens = envs.VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS
+        if max_verify_tokens > 0:
+            budget_limit = min(
+                budget_limit,
+                max(0, max_verify_tokens - num_non_draft_tokens),
+            )
         if budget_limit > budget:
             self._batch_budget = (drafts, non_drafts, budget_limit)
             budget = budget_limit

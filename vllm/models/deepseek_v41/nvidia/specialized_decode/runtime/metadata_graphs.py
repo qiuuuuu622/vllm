@@ -87,11 +87,20 @@ def _recordable_builders() -> frozenset[type]:
 # builders clamp in place, they build on branches of their own once those have.
 _BLOCK_TABLE_READERS = frozenset({DeepseekV41SparseIndexerMetadataBuilder})
 
-GraphKey = tuple[int, int, int, int]
+# Uniform key: (num_reqs, num_reqs_padded, num_tokens, num_tokens_padded).
+# Varlen key: (0, num_reqs_padded, num_tokens, num_tokens_padded, max_query_len).
+# Pure-decode varlen metadata builds read only padded dimensions, actual token
+# count (`query_start_loc_cpu[-1]`), and `max_query_len` on host; per-request
+# boundaries come from device `query_start_loc`.
+GraphKey = tuple[int, int, int, int] | tuple[int, int, int, int, int]
 # A metadata build branch: (KV-cache group index, attention group) pairs.
 Branch = list[tuple[int, AttentionGroup]]
 # Builds the metadata of the attention groups it is given.
 BuildFn = Callable[[list[list[AttentionGroup]]], dict[str, Any]]
+
+
+def is_varlen_graph_key(key: GraphKey) -> bool:
+    return len(key) == 5
 
 
 class AttnMetadataCudaGraphs:
@@ -110,36 +119,58 @@ class AttnMetadataCudaGraphs:
         self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
         self._side_streams: list[torch.cuda.Stream] = []
         self._recordable: bool | None = None
+        self._recordable_varlen: bool | None = None
 
     @staticmethod
     def key(input_batch: InputBatch, cudagraph_mode: CUDAGraphMode) -> GraphKey | None:
         """The graph key of a step whose metadata build can be recorded, or None.
 
-        Only FULL steps of uniform decodes qualify; their key fixes every host
-        value the build reads. That includes the prefill rows that run as
-        decodes (a prompt's last token over loaded KV, as when a P/D decode
-        admits a request): they replay the same FULL graph, so their metadata
-        is a decode's. Under adaptive verification (`max_query_len` set) the
-        device splits the drafts, so the host query lengths are only bounds.
+        FULL steps of decode-eligible batches qualify (including P/D decode
+        admission rows that run as decodes). Uniform batches take a 4-tuple
+        `(num_reqs, num_reqs_padded, num_tokens, num_tokens_padded)`. Varlen
+        batches (adaptive verification with `max_query_len` set, or mixed
+        decode query lengths) take a 5-tuple
+        `(0, num_reqs_padded, num_tokens, num_tokens_padded, max_query_len)`,
+        independent of unpadded `num_reqs` because device `query_start_loc`
+        supplies per-request boundaries.
         """
         if (
             cudagraph_mode != CUDAGraphMode.FULL
             or not input_batch.decode_graph_eligible
-            or input_batch.max_query_len is not None
             or input_batch.num_reqs <= 0
+            or input_batch.num_tokens <= 0
         ):
             return None
         query_lens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
-        if not (query_lens == query_lens[0]).all():
+        if input_batch.max_query_len is None and (query_lens == query_lens[0]).all():
+            return (
+                input_batch.num_reqs,
+                input_batch.num_reqs_after_padding,
+                input_batch.num_tokens,
+                input_batch.num_tokens_after_padding,
+            )
+        max_query_len = (
+            input_batch.max_query_len
+            if input_batch.max_query_len is not None
+            else int(query_lens.max())
+        )
+        if (
+            max_query_len <= 0
+            or input_batch.num_reqs_after_padding <= 0
+            or input_batch.num_tokens > input_batch.num_tokens_after_padding
+            or input_batch.num_tokens
+            >= input_batch.num_reqs_after_padding * max_query_len
+        ):
             return None
         return (
-            input_batch.num_reqs,
+            0,
             input_batch.num_reqs_after_padding,
             input_batch.num_tokens,
             input_batch.num_tokens_after_padding,
+            max_query_len,
         )
 
-    def capture_keys(self) -> list[GraphKey]:
+    def capture_keys(self, *, include_varlen: bool = True) -> list[GraphKey]:
         """The keys of the decode steps the FULL decode graphs serve, largest
         first.
 
@@ -229,6 +260,15 @@ class AttnMetadataCudaGraphs:
                             _add_key((n, padded_reqs, tok, padded_tokens))
                             break
 
+        # 2b. Full-bucket varlen FULL decode keys (one per varlen bucket covers
+        # every active request count for adaptive verification and mixed decode
+        # steps that fill their bucket).
+        if include_varlen and varlen_sizes:
+            for padded_tokens in varlen_sizes:
+                padded_reqs = min(padded_tokens, max_num_seqs)
+                if padded_tokens < padded_reqs * query_len:
+                    _add_key((0, padded_reqs, padded_tokens, padded_tokens, query_len))
+
         # 3. DP > 1 cross-bucket padding: another DP rank can push this rank
         # into any larger uniform bucket `(padded, padded*q)` or into any varlen
         # FULL decode bucket `(padded_reqs, padded_tokens)` when ranks disagree
@@ -240,13 +280,12 @@ class AttnMetadataCudaGraphs:
                     for n in range(1, padded + 1):
                         if not _add_key((n, padded, n * q, padded * q), bounded=True):
                             break
-            # 3b. Cross-bucket varlen FULL decode keys: prioritize primary
-            # query lengths (captured uniform `q`s and `q=1`), then any
-            # remaining intermediate `q` in 2..query_len-1.
+            # 3b. Cross-bucket varlen FULL decode keys for uniform ranks:
+            # prioritize primary query lengths (captured uniform `q`s and `q=1`).
             if varlen_sizes:
                 primary_qs = sorted({1, *reqs_by_query_len.keys()})
                 extra_qs = [q for q in range(2, query_len + 1) if q not in primary_qs]
-                for q in (*primary_qs, *extra_qs):
+                for q in primary_qs:
                     for padded_tokens in varlen_sizes:
                         padded_reqs = min(padded_tokens, max_num_seqs)
                         max_n = min(padded_reqs, padded_tokens // q)
@@ -255,8 +294,45 @@ class AttnMetadataCudaGraphs:
                                 (n, padded_reqs, n * q, padded_tokens), bounded=True
                             ):
                                 break
+                # 3c. Adjacent-bucket varlen keys (num_tokens in
+                # (prev_bucket, padded_tokens)) cover mixed-length and partial
+                # adaptive-verification batches under the key budget.
+                if include_varlen:
+                    prev_bucket = 0
+                    for padded_tokens in varlen_sizes:
+                        padded_reqs = min(padded_tokens, max_num_seqs)
+                        hi = min(padded_tokens - 1, padded_reqs * query_len - 1)
+                        for tok in range(hi, prev_bucket, -1):
+                            if not _add_key(
+                                (0, padded_reqs, tok, padded_tokens, query_len),
+                                bounded=True,
+                            ):
+                                break
+                        prev_bucket = padded_tokens
+                for q in extra_qs:
+                    for padded_tokens in varlen_sizes:
+                        padded_reqs = min(padded_tokens, max_num_seqs)
+                        max_n = min(padded_reqs, padded_tokens // q)
+                        for n in range(1, max_n + 1):
+                            if not _add_key(
+                                (n, padded_reqs, n * q, padded_tokens), bounded=True
+                            ):
+                                break
+        elif include_varlen and varlen_sizes:
+            # DP == 1: cover adjacent-bucket varlen token counts within budget.
+            prev_bucket = 0
+            for padded_tokens in varlen_sizes:
+                padded_reqs = min(padded_tokens, max_num_seqs)
+                hi = min(padded_tokens - 1, padded_reqs * query_len - 1)
+                for tok in range(hi, prev_bucket, -1):
+                    if not _add_key(
+                        (0, padded_reqs, tok, padded_tokens, query_len),
+                        bounded=True,
+                    ):
+                        break
+                prev_bucket = padded_tokens
 
-        keys.sort(key=lambda k: (k[3], k[1], k[0]), reverse=True)
+        keys.sort(key=lambda k: (k[3], k[1], k[0], k[2]), reverse=True)
         return keys
 
     def can_record(self, attn_groups: list[list[AttentionGroup]]) -> bool:
@@ -268,6 +344,32 @@ class AttnMetadataCudaGraphs:
                 for group in groups
             )
         return self._recordable
+
+    def can_record_varlen(self, attn_groups: list[list[AttentionGroup]]) -> bool:
+        """Whether every metadata builder of `attn_groups` is safe for varlen
+        decode metadata recording (uses device per-request boundaries without
+        requiring uniform host query lengths)."""
+        if not self.can_record(attn_groups):
+            return False
+        if self._recordable_varlen is None:
+            from ..ampere.indexer_metadata import AmpereIndexerMetadataBuilder
+
+            def _varlen_safe(builder: Any) -> bool:
+                if isinstance(
+                    builder, DeepseekV32IndexerMetadataBuilder
+                ) and not isinstance(builder, AmpereIndexerMetadataBuilder):
+                    return bool(
+                        getattr(builder, "use_flattening", False)
+                        or getattr(builder, "supports_varlen", False)
+                    )
+                return True
+
+            self._recordable_varlen = all(
+                _varlen_safe(group.get_metadata_builder())
+                for groups in attn_groups
+                for group in groups
+            )
+        return self._recordable_varlen
 
     def capture(
         self,
@@ -496,3 +598,4 @@ class AttnMetadataCudaGraphs:
         """Drop the recorded builds."""
         self._graphs.clear()
         self._recordable = None
+        self._recordable_varlen = None

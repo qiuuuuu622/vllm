@@ -1767,3 +1767,15 @@ def test_log_enabled_passes_gated_by_compilation_mode(mode, backend, should_log)
         assert "act_quant" in args[1]
     else:
         mock_info.assert_not_called()
+
+
+def test_varlen_decode_cudagraph_capture_grid_includes_240():
+    from vllm.config.compilation import varlen_decode_cudagraph_capture_grid
+
+    grid_384 = varlen_decode_cudagraph_capture_grid(384)
+    assert 240 in grid_384
+    idx = grid_384.index(240)
+    assert grid_384[idx - 1] == 224
+    assert grid_384[idx + 1] == 256
+    assert 240 not in varlen_decode_cudagraph_capture_grid(224)
+    assert varlen_decode_cudagraph_capture_grid(240)[-1] == 240
