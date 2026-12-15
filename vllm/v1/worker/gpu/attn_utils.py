@@ -399,14 +399,18 @@ def supports_varlen_decode_cudagraphs(
     vllm_config: VllmConfig,
     max_query_len: int,
     additional_attn_cg_support: tuple[AttentionCGSupport, str | None],
+    checked_layer_names: set[str] | None = None,
 ) -> bool:
-    """Whether FULL decode cudagraphs of every attention layer, draft layers
-    included, can replay decode batches that mix 1 to max_query_len tokens per
-    request. Groups built outside init_attn_backend report only their support
-    level, so they must be ALWAYS."""
+    """Whether FULL decode cudagraphs of every checked attention layer can
+    replay decode batches that mix 1 to max_query_len tokens per request.
+    Groups built outside init_attn_backend report only their support level,
+    so they must be ALWAYS."""
     if (
         get_varlen_cudagraph_unsupported_backend(
-            attn_groups, vllm_config, max_query_len
+            attn_groups,
+            vllm_config,
+            max_query_len,
+            checked_layer_names=checked_layer_names,
         )
         is not None
     ):

@@ -407,6 +407,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "compiled graphs, kernels, or weights.",
     "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG": "Hyperparameter overrides for the "
     "scheduler-only adaptive speculation depth controller.",
+    "VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH": "Scheduler-only cross-DP synchronization "
+    "of dynamic speculative depth lookup over existing DP state sync; does not "
+    "alter compiled graphs, kernels, or weights.",
     "VLLM_DP_PREFILL_PACE": "Scheduler-only cross-DP prefill chunk pacing "
     "over existing DP state sync; does not alter compiled graphs, kernels, or "
     "weights.",

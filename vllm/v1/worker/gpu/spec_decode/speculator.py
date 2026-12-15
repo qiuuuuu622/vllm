@@ -88,6 +88,9 @@ class BaseSpeculator(ABC):
     # Whether the target may replay FULL varlen decode graphs, which pad mixed
     # query-length batches, beside this speculator.
     supports_varlen_target_graphs: bool = True
+    # Whether the draft model itself replays varlen graphs over the target batch
+    # (so draft attention backends must also support varlen decode graphs).
+    uses_target_varlen_graphs: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -178,6 +181,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill takes the target's batch shape, so a drafter must capture
     # varlen prefill graphs before the target may use them.
     supports_varlen_target_graphs: bool = False
+    uses_target_varlen_graphs: bool = True
     # Whether the draft embeds prompt tokens, so multimodal prompt positions
     # need the target's embeddings.
     embeds_prompt_tokens: bool = True

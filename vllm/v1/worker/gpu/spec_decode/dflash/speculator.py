@@ -65,6 +65,11 @@ class DFlashSpeculator(DraftModelSpeculator):
     # Queries are the anchor and mask tokens; the prompt reaches the draft as
     # target hidden states, so no prompt position is embedded.
     embeds_prompt_tokens = False
+    # DFlash/DSpark runs its own uniform query graphs and stages target context
+    # via device query_start_loc, so target varlen decode graphs are safe and
+    # draft attention layers do not need varlen decode support.
+    supports_varlen_target_graphs: bool = True
+    uses_target_varlen_graphs: bool = False
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
     # Whether the draft pass may run on fewer mask positions than
     # num_speculative_tokens (SpeculativeConfig.narrow_dflash_draft_block).

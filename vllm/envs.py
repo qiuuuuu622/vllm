@@ -381,6 +381,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER_CONFIG: str = ""
+    VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
     VLLM_DP_PREFILL_PACE: bool = False
     VLLM_DP_PREFILL_PACE_CONFIG: str = ""
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
@@ -3286,6 +3287,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG": lambda: os.environ.get(
         "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG", ""
     ).strip(),
+    # Synchronize num_speculative_tokens_per_batch_size across DP ranks using
+    # the global max running batch size via sync_dp_state, keeping decode
+    # uniform_token_count aligned across ranks for FULL CUDA graph hits.
+    "VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH": lambda: (
+        os.environ.get("VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH", "1").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D24 (#15): EP4-domain DP-aware prefill chunk pacing. Piggybacks compact
     # per-rank prefill demand onto existing DP state sync to cap straggler
     # chunks when peer ranks are idle, loading KV, or finishing short tails,

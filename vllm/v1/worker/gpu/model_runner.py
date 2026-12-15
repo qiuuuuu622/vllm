@@ -919,6 +919,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config,
                 self.decode_query_len,
                 additional_attn_cg_support,
+                checked_layer_names=(
+                    None
+                    if self.speculator is not None
+                    and self.speculator.uses_target_varlen_graphs
+                    else target_attn_layer_names
+                ),
             )
         )
         self.cudagraph_manager = ModelCudaGraphManager(
