@@ -41,6 +41,11 @@ logger = init_logger(__name__)
 _MAX_CONTEXT = 65536
 # Decode steps the decode rows run after their prefill.
 _DECODE_STEPS = 4
+# Odd mid-size token count inside [64, 1023] so `prefill_only` warmups with
+# cudagraph_mode=NONE (`max_graph_tokens=0, token_parallel_min_tokens=0`) do
+# not duplicate `small_prompt=3` and compile mid-M Triton kernels (e.g.
+# `_fused_qrope64_inplace_kv_vec2d_kernel` HEADS_PER_CTA=16, num_warps=4).
+_PREFILL_MID_CHUNK_MIN = 65
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,13 @@ def plan_serving_warmup(
     small_prompt = decode_query_len + 2
     eager_min = max(max_graph_tokens + 1, token_parallel_min_tokens)
     first_chunk = min(max(eager_min - rows, small_prompt), budget - rows)
+    if (
+        prefill_only
+        and first_chunk < _PREFILL_MID_CHUNK_MIN
+        and budget >= _PREFILL_MID_CHUNK_MIN
+        and _PREFILL_MID_CHUNK_MIN + second_chunk < max_model_len
+    ):
+        first_chunk = _PREFILL_MID_CHUNK_MIN
     if (
         prefill_only
         and first_chunk % 2 == 0

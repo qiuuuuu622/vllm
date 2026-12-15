@@ -25,6 +25,7 @@ from __future__ import annotations
 import ctypes
 import re
 import statistics
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -155,14 +156,20 @@ def gate_aux_enabled() -> bool:
     return envs.VLLM_SM120_GATE_GEMM_AUX
 
 
+def _supports_sm120_gate_shape(k: int, n: int) -> bool:
+    return (
+        GATE_MIN_N <= n <= GATE_MAX_N
+        and n % 16 == 0
+        and k >= GATE_MIN_K
+        and k % 64 == 0
+    )
+
+
 def supports_sm120_gate_gemm(k: int, n: int) -> bool:
     return (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
-        and GATE_MIN_N <= n <= GATE_MAX_N
-        and n % 16 == 0
-        and k >= GATE_MIN_K
-        and k % 64 == 0
+        and _supports_sm120_gate_shape(k, n)
     )
 
 
@@ -2253,9 +2260,268 @@ _cute_gate_kernel_cls: Any = None
 _cute_gate_compiled_cache: dict[
     tuple[int, int, bool, Sm120GateTileConfig, bool, bool], Any
 ] = {}
+_gate_registered_layers: list[tuple[weakref.ref[torch.nn.Module], bool]] = []
+_gate_registered_shapes: set[tuple[int, int, int, bool]] = set()
 _sm_count_cache: dict[int, int] = {}
 _gate_partials_cache: dict[tuple[int, int], torch.Tensor] = {}
 _gate_counters_cache: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def register_sm120_gate_layer(
+    layer: torch.nn.Module, *, out_is_fp32: bool = True
+) -> None:
+    """Register a BF16 gate linear layer for startup tile warmup."""
+    _gate_registered_layers.append((weakref.ref(layer), bool(out_is_fp32)))
+    weight = getattr(layer, "weight", None)
+    if (
+        isinstance(weight, torch.Tensor)
+        and weight.ndim == 2
+        and weight.dtype == torch.bfloat16
+        and weight.is_cuda
+    ):
+        dev_idx = int(weight.device.index or 0)
+        _gate_registered_shapes.add(
+            (dev_idx, int(weight.shape[0]), int(weight.shape[1]), bool(out_is_fp32))
+        )
+
+
+def sm120_gate_tile_configs(
+    n: int,
+    k: int,
+    *,
+    mode: str | None = None,
+    out_is_fp32: bool = True,
+    max_tokens: int = 16384,
+    sm_count: int = 188,
+) -> list[tuple[int, Sm120GateTileConfig, bool, bool]]:
+    """Return all reachable `(rep_m, cfg, use_coop, eff_atomic)` up to `max_tokens`."""
+    eff_mode = gate_mode() if mode is None else mode
+    if (
+        eff_mode not in ("atomic", "cute")
+        or max_tokens <= 0
+        or not _supports_sm120_gate_shape(k, n)
+    ):
+        return []
+
+    use_atomic_fp32 = bool(eff_mode == "atomic" and out_is_fp32)
+    min_m = (
+        gate_min_m(n, k, atomic_mode=True) if use_atomic_fp32 else gate_min_m(n, k)
+    )
+    max_decode_m = (
+        gate_max_decode_m(atomic_mode=True)
+        if use_atomic_fp32
+        else gate_max_decode_m()
+    )
+    min_prefill_m = gate_min_prefill_m()
+
+    decode_cap = min(max_tokens, max(2048, max_decode_m))
+    candidates: list[int] = list(range(1, decode_cap + 1))
+    for boundary in (
+        min_prefill_m,
+        max(min_prefill_m, 3072),
+        4096,
+        5120,
+        5121,
+        8192,
+        9216,
+        9217,
+        11151,
+        12288,
+        12289,
+        max_tokens,
+    ):
+        if decode_cap < boundary <= max_tokens:
+            candidates.append(boundary)
+
+    seen: dict[tuple[Sm120GateTileConfig, bool, bool], int] = {}
+    for m in candidates:
+        if not cute_gate_shape_eligible(
+            m,
+            n,
+            k,
+            min_m=min_m,
+            max_decode_m=max_decode_m,
+            min_prefill_m=min_prefill_m,
+        ):
+            continue
+        cfg = select_sm120_gate_config(m, n, k, atomic_mode=use_atomic_fp32)
+        if k % cfg.tile_k != 0 or (k // cfg.tile_k) < cfg.split_k:
+            continue
+        eff_atomic = bool(use_atomic_fp32 and out_is_fp32 and cfg.split_k > 1)
+        if eff_mode == "atomic":
+            use_coop = False
+        else:
+            grid_m = (m + cfg.tile_m - 1) // cfg.tile_m
+            n_tiles = (n + cfg.tile_n - 1) // cfg.tile_n
+            total_work = grid_m * n_tiles * cfg.split_k
+            use_coop = bool(cfg.split_k > 1 and total_work <= sm_count)
+        seen.setdefault((cfg, use_coop, eff_atomic), m)
+
+    return [
+        (rep_m, cfg, use_coop, eff_atomic)
+        for (cfg, use_coop, eff_atomic), rep_m in seen.items()
+    ]
+
+
+def _compile_sm120_cute_gate_kernel(
+    *,
+    n: int,
+    k: int,
+    out_is_fp32: bool,
+    cfg: Sm120GateTileConfig,
+    use_coop: bool,
+    eff_atomic: bool,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    partials_view: torch.Tensor,
+    partials_ptr_val: int,
+    counters_ptr_val: int,
+    m: int,
+    grid_m_py: int,
+    num_ctas_py: int,
+) -> Any:
+    global _cute_gate_kernel_cls
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+
+    if _cute_gate_kernel_cls is None:
+        _cute_gate_kernel_cls = _build_sm120_gate_kernel_cls()
+    kernel_obj = _cute_gate_kernel_cls(
+        n, k, out_is_fp32, cfg, use_coop=use_coop, use_atomic_fp32=eff_atomic
+    )
+    compiled = cute.compile(
+        kernel_obj,
+        _to_cute_tensor(x, dynamic_m=True),
+        _to_cute_tensor(weight, dynamic_m=False),
+        _to_cute_tensor(out, dynamic_m=True),
+        _to_cute_tensor(partials_view, dynamic_m=True),
+        Int64(partials_ptr_val),
+        Int64(out.data_ptr()),
+        Int64(counters_ptr_val),
+        Int32(m),
+        Int32(grid_m_py),
+        Int32(num_ctas_py),
+        current_cuda_stream(),
+    )
+    return compiled
+
+
+def warm_sm120_gate_gemm(*, max_tokens: int = 16384) -> int:
+    """Pre-compile every reachable `Sm120Bf16GateKernel` tile config without
+    executing GPU work so live batches never trigger CuTe-DSL JIT compilation."""
+    mode = gate_mode()
+    if mode not in ("atomic", "cute") or not is_cutedsl_available("sm120_gate_gemm"):
+        return 0
+
+    targets: dict[tuple[int, int, int, bool], torch.Tensor | None] = {}
+    alive_refs: list[tuple[weakref.ref[torch.nn.Module], bool]] = []
+    for ref, out_is_fp32 in _gate_registered_layers:
+        layer = ref()
+        if layer is None:
+            continue
+        alive_refs.append((ref, out_is_fp32))
+        weight = getattr(layer, "weight", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and weight.dtype == torch.bfloat16
+            and weight.is_cuda
+            and weight.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+        ):
+            key = (
+                int(weight.device.index or 0),
+                int(weight.shape[0]),
+                int(weight.shape[1]),
+                bool(out_is_fp32),
+            )
+            targets[key] = weight
+    _gate_registered_layers[:] = alive_refs
+
+    for shape_key in _gate_registered_shapes:
+        if shape_key[0] >= 0 and shape_key not in targets:
+            targets[shape_key] = None
+
+    compiled = 0
+    for (dev_idx, n, k, out_is_fp32), weight in targets.items():
+        sm_cnt = _sm_count(dev_idx)
+        configs = sm120_gate_tile_configs(
+            n,
+            k,
+            mode=mode,
+            out_is_fp32=out_is_fp32,
+            max_tokens=max_tokens,
+            sm_count=sm_cnt,
+        )
+        missing = [
+            item
+            for item in configs
+            if (n, k, out_is_fp32, item[1], item[2], item[3])
+            not in _cute_gate_compiled_cache
+        ]
+        if not missing:
+            continue
+        device = torch.device("cuda", dev_idx)
+        out_dtype = torch.float32 if out_is_fp32 else torch.bfloat16
+        with torch.accelerator.device_index(dev_idx):
+            w_buf = (
+                weight
+                if weight is not None
+                else torch.empty((n, k), dtype=torch.bfloat16, device=device)
+            )
+            # Dynamic M=3 (non-1, non-16-divisible) compiles the general dynamic-M
+            # layout using negligible VRAM without launching on GPU.
+            x_buf = torch.empty((3, k), dtype=torch.bfloat16, device=device)
+            out_buf = torch.empty((3, n), dtype=out_dtype, device=device)
+            ws = ensure_gate_workspace(dev_idx)
+            if ws is None:
+                continue
+            partials_t, counters_t = ws
+            if any(eff_atomic for _, _, _, eff_atomic in missing):
+                ensure_zero_pdl_compiled(dev_idx)
+            for rep_m, cfg, use_coop, eff_atomic in missing:
+                cache_key = (n, k, out_is_fp32, cfg, use_coop, eff_atomic)
+                if cache_key in _cute_gate_compiled_cache:
+                    continue
+                grid_m_py = (rep_m + cfg.tile_m - 1) // cfg.tile_m
+                n_tiles_py = (n + cfg.tile_n - 1) // cfg.tile_n
+                total_work_py = grid_m_py * n_tiles_py * cfg.split_k
+                num_ctas_py = min(total_work_py, sm_cnt * cfg.blocks_per_sm)
+                dummy_floats = cfg.tile_m * cfg.tile_n
+                partials_view = partials_t[:dummy_floats].view(cfg.tile_m, cfg.tile_n)
+                partials_ptr = (
+                    partials_t.data_ptr()
+                    if cfg.split_k > 1 and not eff_atomic
+                    else 0
+                )
+                counters_ptr = (
+                    counters_t.data_ptr()
+                    if cfg.split_k > 1 and not eff_atomic
+                    else 0
+                )
+                _cute_gate_compiled_cache[cache_key] = _compile_sm120_cute_gate_kernel(
+                    n=n,
+                    k=k,
+                    out_is_fp32=out_is_fp32,
+                    cfg=cfg,
+                    use_coop=use_coop,
+                    eff_atomic=eff_atomic,
+                    x=x_buf,
+                    weight=w_buf,
+                    out=out_buf,
+                    partials_view=partials_view,
+                    partials_ptr_val=partials_ptr,
+                    counters_ptr_val=counters_ptr,
+                    m=rep_m,
+                    grid_m_py=grid_m_py,
+                    num_ctas_py=num_ctas_py,
+                )
+                compiled += 1
+            del x_buf, out_buf
+            if weight is None:
+                del w_buf
+    return compiled
 
 
 def _gate_stream_key(device_index: int) -> tuple[int, int]:
@@ -2435,7 +2701,6 @@ def run_sm120_cute_gate_gemm(
 
     Returns `None` if CuTe-DSL is unavailable or constraints do not hold.
     """
-    global _cute_gate_kernel_cls
     if not is_cutedsl_available("sm120_gate_gemm"):
         return None
     if (
@@ -2515,7 +2780,6 @@ def run_sm120_cute_gate_gemm(
         partials_ptr_val = 0
         counters_ptr_val = 0
 
-    import cutlass.cute as cute
     from cutlass import Int32, Int64
 
     key = (n, k, out_is_fp32, cfg, use_coop, eff_atomic)
@@ -2523,24 +2787,22 @@ def run_sm120_cute_gate_gemm(
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
             return None
-        if _cute_gate_kernel_cls is None:
-            _cute_gate_kernel_cls = _build_sm120_gate_kernel_cls()
-        kernel_obj = _cute_gate_kernel_cls(
-            n, k, out_is_fp32, cfg, use_coop=use_coop, use_atomic_fp32=eff_atomic
-        )
-        compiled = cute.compile(
-            kernel_obj,
-            _to_cute_tensor(x, dynamic_m=True),
-            _to_cute_tensor(weight, dynamic_m=False),
-            _to_cute_tensor(out, dynamic_m=True),
-            _to_cute_tensor(partials_view, dynamic_m=True),
-            Int64(partials_ptr_val),
-            Int64(out.data_ptr()),
-            Int64(counters_ptr_val),
-            Int32(m),
-            Int32(grid_m_py),
-            Int32(num_ctas_py),
-            current_cuda_stream(),
+        compiled = _compile_sm120_cute_gate_kernel(
+            n=n,
+            k=k,
+            out_is_fp32=out_is_fp32,
+            cfg=cfg,
+            use_coop=use_coop,
+            eff_atomic=eff_atomic,
+            x=x,
+            weight=weight,
+            out=out,
+            partials_view=partials_view,
+            partials_ptr_val=partials_ptr_val,
+            counters_ptr_val=counters_ptr_val,
+            m=m,
+            grid_m_py=grid_m_py,
+            num_ctas_py=num_ctas_py,
         )
         _cute_gate_compiled_cache[key] = compiled
 

@@ -711,9 +711,11 @@ def warmup_kernels(
     if jit_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
     num_lmhead = _warmup_bf16_lm_head_kernels()
+    num_gate = _warmup_sm120_gate_kernels(model_runner) if jit_warmup else 0
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
-        "specializations %.2f s (%d Triton, %d GEMV, %d D16-LMHead compiled)",
+        "specializations %.2f s (%d Triton, %d GEMV, %d SM120-LMHead, "
+        "%d SM120-Gate compiled)",
         sampling_s,
         greedy_s,
         serving_s,
@@ -721,6 +723,7 @@ def warmup_kernels(
         num_triton,
         num_gemv,
         num_lmhead,
+        num_gate,
     )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
@@ -743,6 +746,20 @@ def _warmup_bf16_lm_head_kernels() -> int:
     if not callable(warm_fn):
         return 0
     return int(warm_fn())
+
+
+def _warmup_sm120_gate_kernels(model_runner: GPUModelRunner) -> int:
+    """Pre-compile reachable `Sm120Bf16GateKernel` CuTe-DSL tiles."""
+    sm120_gate = sys.modules.get(
+        "vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm"
+    )
+    if sm120_gate is None:
+        return 0
+    warm_fn = getattr(sm120_gate, "warm_sm120_gate_gemm", None)
+    if not callable(warm_fn):
+        return 0
+    max_tokens = int(getattr(model_runner, "max_num_tokens", 16384) or 16384)
+    return int(warm_fn(max_tokens=max_tokens))
 
 
 def _warmup_boundary_cache_loaders(model_runner: GPUModelRunner) -> int:
@@ -820,6 +837,32 @@ def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> 
             dummy_logits.clone(), k_t, p_t, temperature=None
         )
         compiled += 2
+
+    # Warm BF16 gumbel_sample (`_gumbel_sample_kernel`, `_gumbel_combine_kernel`)
+    # for clean non-spec / 0-draft decode steps under `VLLM_BF16_SAMPLER=1`.
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    gumbel_rows = 2
+    gumbel_logits = torch.zeros(
+        (gumbel_rows, vocab_size), dtype=model_dtype, device=device
+    )
+    gumbel_idx_map = torch.arange(gumbel_rows, dtype=torch.int64, device=device)
+    gumbel_pos = torch.arange(gumbel_rows, dtype=torch.int64, device=device)
+    gumbel_temp = torch.full((gumbel_rows,), 0.6, dtype=torch.float32, device=device)
+    gumbel_seeds = torch.zeros((gumbel_rows,), dtype=torch.int64, device=device)
+    use_fp64 = bool(getattr(model_runner.sampler, "use_fp64_gumbel", False))
+    for apply_temp in (True, False):
+        gumbel_sample(
+            gumbel_logits,
+            gumbel_idx_map,
+            gumbel_temp,
+            gumbel_seeds,
+            gumbel_pos,
+            apply_temperature=apply_temp,
+            is_drafting=False,
+            use_fp64=use_fp64,
+        )
+        compiled += 1
 
     # 2. Warm BF16 rejection_sample (`_compute_local_logits_stats_kernel`,
     #    `_rejection_kernel`, `_resample_kernel`, `_insert_resampled_kernel`)

@@ -225,6 +225,30 @@ def test_plan_prefill_only_shapes(
     assert plan.hit_query > window
 
 
+def test_plan_prefill_only_cudagraph_none_covers_mid_m_regime():
+    """With cudagraph_mode=NONE (`max_graph_tokens=0, tp_min=0`), `first_chunk`
+    must land inside `[64, 1023]` instead of duplicating `small_prompt=3`,
+    warming mid-M Triton variants such as qrope vec2d `HEADS_PER_CTA=16`."""
+    plan = plan_serving_warmup(
+        max_num_tokens=11151,
+        max_num_reqs=24,
+        max_model_len=1048576,
+        decode_query_len=1,
+        draft_slots=0,
+        max_graph_tokens=0,
+        min_split_tokens=0,
+        replay_window=128,
+        block_size=64,
+        token_parallel_min_tokens=0,
+        prefill_only=True,
+    )
+    assert plan is not None
+    assert plan.small_prompt == 3
+    assert 64 <= plan.first_chunk < 1024
+    assert plan.first_chunk % 2 == 1
+    assert plan.second_chunk + plan.hit_query == 11150
+
+
 def test_plan_prefill_only_needs_room():
     kwargs = dict(
         max_num_tokens=16384,

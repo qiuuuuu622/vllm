@@ -560,6 +560,7 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
 
     cap_calls: list[tuple[Any, int, tuple[torch.dtype, ...]]] = []
     topk_calls: list[tuple[torch.dtype, bool]] = []
+    gumbel_calls: list[dict[str, Any]] = []
     rej_calls: list[dict[str, Any]] = []
 
     def _fake_warmup_capacity(
@@ -573,6 +574,32 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
     ) -> torch.Tensor:
         topk_calls.append((logits.dtype, temperature is not None))
         return logits
+
+    def _fake_gumbel(
+        logits: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        temp: torch.Tensor,
+        seeds: torch.Tensor,
+        pos: torch.Tensor,
+        *,
+        apply_temperature: bool,
+        is_drafting: bool,
+        use_fp64: bool = False,
+        **_kw: Any,
+    ) -> torch.Tensor:
+        gumbel_calls.append(
+            {
+                "logits_dtype": logits.dtype,
+                "idx_mapping_dtype": idx_mapping.dtype,
+                "pos_dtype": pos.dtype,
+                "temp_dtype": temp.dtype,
+                "seeds_dtype": seeds.dtype,
+                "apply_temperature": apply_temperature,
+                "is_drafting": is_drafting,
+                "use_fp64": use_fp64,
+            }
+        )
+        return torch.zeros(logits.shape[0], dtype=torch.int64)
 
     def _fake_rejection_sample(
         target_logits: torch.Tensor,
@@ -604,6 +631,10 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
     monkeypatch.setattr(topk_topp_triton, "warmup_capacity", _fake_warmup_capacity)
     monkeypatch.setattr(
         topk_topp_triton, "apply_top_k_top_p_triton", _fake_apply_topk_topp
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.sample.gumbel.gumbel_sample",
+        _fake_gumbel,
     )
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample",
@@ -659,9 +690,20 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
     )
 
     compiled = warmup_mod._warmup_bf16_sampler_and_rejection_kernels(runner)  # type: ignore[arg-type]
-    assert compiled == 5
+    assert compiled == 7
     assert cap_calls == [(fake_device, 128, (torch.float32, torch.bfloat16))]
     assert topk_calls == [(torch.bfloat16, True), (torch.bfloat16, False)]
+    assert [(c["apply_temperature"], c["is_drafting"]) for c in gumbel_calls] == [
+        (True, False),
+        (False, False),
+    ]
+    for c in gumbel_calls:
+        assert c["logits_dtype"] == torch.bfloat16
+        assert c["idx_mapping_dtype"] == torch.int64
+        assert c["pos_dtype"] == torch.int64
+        assert c["temp_dtype"] == torch.float32
+        assert c["seeds_dtype"] == torch.int64
+        assert c["use_fp64"] is False
     assert [
         (c["apply_target_temp"], c["skip_masked_vocab_blocks"]) for c in rej_calls
     ] == [
@@ -674,6 +716,172 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
         assert c["draft_sampled_dtype"] == torch.int32
         assert c["idx_mapping_dtype"] == torch.int64
         assert c["pos_dtype"] == torch.int64
+
+
+def test_sm120_gate_tile_configs_cover_every_reachable_m_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.kernels.linear.cute_dsl import sm120_gate_gemm as gate
+
+    monkeypatch.setenv("VLLM_SM120_GATE_GEMM", "atomic")
+    monkeypatch.setenv("VLLM_SM120_GATE_GEMM_MAX_DECODE_M", "768")
+    monkeypatch.setenv("VLLM_SM120_GATE_GEMM_MIN_PREFILL_M", "3072")
+    monkeypatch.delenv("VLLM_SM120_GATE_GEMM_CONFIG", raising=False)
+    monkeypatch.delenv("VLLM_SM120_GATE_GEMM_MIN_M", raising=False)
+
+    max_tokens = 11151
+    n, k = 384, 5120
+    configs = gate.sm120_gate_tile_configs(
+        n, k, mode="atomic", out_is_fp32=True, max_tokens=max_tokens, sm_count=188
+    )
+    warmed_keys = {
+        (cfg, use_coop, eff_atomic) for _, cfg, use_coop, eff_atomic in configs
+    }
+    # Must cover all decode atomic split-K buckets + all prefill persistent TMA buckets
+    # up to 11151 (including M=4096, 5364, 8192, 11151).
+    assert len(warmed_keys) == 10
+    for m in (*range(1, 770), 3072, 4096, 5120, 5364, 8192, 9216, 9217, 11150, 11151):
+        if not gate.cute_gate_shape_eligible(
+            m, n, k, min_m=1, max_decode_m=768, min_prefill_m=3072
+        ):
+            continue
+        cfg = gate.select_sm120_gate_config(m, n, k, atomic_mode=True)
+        eff_atomic = cfg.split_k > 1
+        assert (cfg, False, eff_atomic) in warmed_keys, f"missed M={m} -> {cfg}"
+
+
+def test_warm_sm120_gate_gemm_compiles_registered_shapes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.model_executor.kernels.linear.cute_dsl import sm120_gate_gemm as gate
+
+    monkeypatch.setenv("VLLM_SM120_GATE_GEMM", "atomic")
+    monkeypatch.setenv("VLLM_SM120_GATE_GEMM_MAX_DECODE_M", "768")
+    monkeypatch.setenv("VLLM_SM120_GATE_GEMM_MIN_PREFILL_M", "3072")
+    monkeypatch.delenv("VLLM_SM120_GATE_GEMM_CONFIG", raising=False)
+    monkeypatch.delenv("VLLM_SM120_GATE_GEMM_MIN_M", raising=False)
+
+    monkeypatch.setattr(gate, "is_cutedsl_available", lambda _name: True)
+    monkeypatch.setattr(gate, "_sm_count", lambda _dev: 188)
+    monkeypatch.setattr(gate, "_cute_gate_compiled_cache", {})
+    monkeypatch.setattr(gate, "_gate_registered_layers", [])
+    monkeypatch.setattr(gate, "_gate_registered_shapes", {(0, 384, 5120, True)})
+
+    partials_buf = torch.empty(128 * 192, dtype=torch.float32)
+    counters_buf = torch.empty(64, dtype=torch.int32)
+    monkeypatch.setattr(
+        gate, "ensure_gate_workspace", lambda _dev: (partials_buf, counters_buf)
+    )
+    zero_pdl_calls: list[int] = []
+    monkeypatch.setattr(
+        gate, "ensure_zero_pdl_compiled", lambda dev: zero_pdl_calls.append(dev)
+    )
+
+    class _NoopCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _dev: _NoopCtx())
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *a, device=None, **kw: orig_empty(*a, device=torch.device("cpu"), **kw),
+    )
+
+    compiled_keys: list[tuple[Any, ...]] = []
+
+    def fake_compile(**kw: Any) -> object:
+        assert kw["x"].shape == (3, 5120)
+        assert kw["out"].shape == (3, 384)
+        compiled_keys.append(
+            (
+                kw["n"],
+                kw["k"],
+                kw["out_is_fp32"],
+                kw["cfg"],
+                kw["use_coop"],
+                kw["eff_atomic"],
+            )
+        )
+        return object()
+
+    monkeypatch.setattr(gate, "_compile_sm120_cute_gate_kernel", fake_compile)
+
+    n1 = gate.warm_sm120_gate_gemm(max_tokens=11151)
+    assert n1 == 10
+    assert zero_pdl_calls == [0]
+    assert len(compiled_keys) == 10
+    # Second call is a no-op because all 10 keys are cached.
+    assert gate.warm_sm120_gate_gemm(max_tokens=11151) == 0
+
+
+@pytest.mark.parametrize("use_fp4", [True, False])
+def test_dsv41_indexer_registers_fused_indexer_q_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+    use_fp4: bool,
+) -> None:
+    import sys
+    import types
+
+    from vllm.models.deepseek_v41 import attention as dsv41_attn
+
+    registered: list[str] = []
+
+    fake_mod = types.ModuleType(
+        "vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl"
+    )
+    fake_mod._INDEXER_Q_MXFP4_KERNEL = SimpleNamespace(
+        register_warmup=lambda: registered.append("mxfp4")
+    )
+    fake_mod._INDEXER_Q_FP8_KERNEL = SimpleNamespace(
+        register_warmup=lambda: registered.append("fp8")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl",
+        fake_mod,
+    )
+    monkeypatch.setattr(dsv41_attn, "_indexer_uses_fp4", lambda _cfg: use_fp4)
+    monkeypatch.setattr(dsv41_attn.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr("vllm.utils.import_utils.has_cutedsl", lambda: True)
+
+    class _StopAfterWarmup(Exception):
+        pass
+
+    def _stop(*_a: Any, **_kw: Any) -> Any:
+        raise _StopAfterWarmup
+
+    monkeypatch.setattr(dsv41_attn, "ReplicatedLinear", _stop)
+
+    vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(enable_jit_warmup=True),
+    )
+    hf_config = SimpleNamespace(
+        index_topk=2048,
+        index_n_heads=32,
+        index_head_dim=128,
+        qk_rope_head_dim=64,
+    )
+    with pytest.raises(_StopAfterWarmup):
+        dsv41_attn.DeepseekV4Indexer(
+            vllm_config=vllm_config,  # type: ignore[arg-type]
+            config=hf_config,  # type: ignore[arg-type]
+            hidden_size=5120,
+            q_lora_rank=1280,
+            quant_config=None,
+            cache_config=None,
+            topk_indices_buffer=None,
+            compress_ratio=1,
+            prefix="layers.0.indexer",
+            owns_k=False,
+            k_cache=None,  # type: ignore[arg-type]
+            main_head_dim=512,
+        )
+    assert registered == ["mxfp4" if use_fp4 else "fp8"]
 
 
 # ---------------------------------------------------------------------------
