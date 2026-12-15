@@ -144,6 +144,7 @@ class _LowBatchReplicatedLinear(ReplicatedLinear):
         ):
             from vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm import (
                 gate_mode,
+                register_sm120_gate_layer,
                 supports_sm120_gate_gemm,
             )
 
@@ -151,6 +152,7 @@ class _LowBatchReplicatedLinear(ReplicatedLinear):
                 input_size, output_size
             ):
                 self._use_aux_gate = True
+                register_sm120_gate_layer(self, out_is_fp32=False)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         out = low_batch_bf16_gemm(x, self.weight, x.dtype)
@@ -3247,6 +3249,21 @@ class DeepseekV4Indexer(nn.Module):
             "Using %s indexer cache for Lightning Indexer.",
             "MXFP4" if self.use_fp4_kv else "FP8",
         )
+        if vllm_config.kernel_config.enable_jit_warmup:
+            from vllm.utils.import_utils import has_cutedsl
+
+            if current_platform.is_cuda() and has_cutedsl():
+                from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (  # noqa: E501
+                    _INDEXER_Q_FP8_KERNEL,
+                    _INDEXER_Q_MXFP4_KERNEL,
+                )
+
+                indexer_q_kernel = (
+                    _INDEXER_Q_MXFP4_KERNEL
+                    if self.use_fp4_kv
+                    else _INDEXER_Q_FP8_KERNEL
+                )
+                indexer_q_kernel.register_warmup()
 
         # no tensor parallel, just replicated
         self.wq_b = ReplicatedLinear(
