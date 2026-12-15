@@ -581,7 +581,6 @@ def _sm12x_prefill_shifted_post_pre(
         QUANT_HUMMING_COMPACT,
         QUANT_NONE,
         VEC,
-        _d18_flag,
         _mxfp8_scale_bytes,
     )
     from ..specialized_decode.ampere.mhc.kernels import (
@@ -636,7 +635,8 @@ def _sm12x_prefill_shifted_post_pre(
         and mxfp8_out is not None
         and hidden_size % 128 == 0
         and (num_tokens <= chunk_threshold or (chunk % 128) == 0)
-        and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+        and envs.VLLM_D18_PREFILL_QUANT_FUSION
+        and envs.VLLM_D18_PREFILL_MHC_MXFP8
     )
     if num_tokens <= chunk_threshold:
         return _sm12x_prefill_shifted_post_pre_chunk(
@@ -1070,7 +1070,6 @@ def mhc_engram_fused_post_pre(
     )
     from ..specialized_decode.ampere.mhc.common import (
         MMA_SLICE,
-        _d18_flag,
         _mxfp8_scale_bytes,
     )
     from ..specialized_decode.ampere.mhc.kernels import (
@@ -1133,7 +1132,8 @@ def mhc_engram_fused_post_pre(
         mxfp8_out is not None
         and hidden_size % 128 == 0
         and num_tokens > 0
-        and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+        and envs.VLLM_D18_PREFILL_QUANT_FUSION
+        and envs.VLLM_D18_PREFILL_MHC_MXFP8
     )
     mxfp8_codes_buf: torch.Tensor | None = None
     mxfp8_codes_view: torch.Tensor | None = None
@@ -1407,7 +1407,6 @@ def mhc_pre_delayed_ampere(
     if not _ampere_mhc(residual, norm_weight):
         from ..specialized_decode.ampere.mhc.common import (
             QUANT_NONE,
-            _d18_flag,
             _mxfp8_scale_bytes,
         )
         from ..specialized_decode.ampere.mhc.ops import (
@@ -1424,7 +1423,8 @@ def mhc_pre_delayed_ampere(
             and residual.shape[0] > 0
             and _sm12x_prefill_mhc(residual, norm_weight)
             and residual.shape[-1] % 128 == 0
-            and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+            and envs.VLLM_D18_PREFILL_QUANT_FUSION
+            and envs.VLLM_D18_PREFILL_MHC_MXFP8
         ):
             from vllm.model_executor.kernels.mhc.warmup import (
                 compute_mhc_pre_num_splits,

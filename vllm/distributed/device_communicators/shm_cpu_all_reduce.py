@@ -408,12 +408,11 @@ def _d15_resolve_bind_ipv4() -> str:
     """
     if envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1:
         return "127.0.0.1"
-    for env_key in (
-        "VLLM_D15_DP_SYNC_IFNAME",
-        "NCCL_SOCKET_IFNAME",
-        "GLOO_SOCKET_IFNAME",
+    for raw in (
+        envs.VLLM_D15_DP_SYNC_IFNAME,
+        os.environ.get("NCCL_SOCKET_IFNAME", "").strip(),
+        os.environ.get("GLOO_SOCKET_IFNAME", "").strip(),
     ):
-        raw = os.environ.get(env_key, "").strip()
         if not raw or raw.startswith("^"):
             continue
         iface = raw.split(",")[0].strip()

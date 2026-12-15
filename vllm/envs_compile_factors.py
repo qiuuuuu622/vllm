@@ -355,7 +355,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS": "Occupancy of the SM120 mHC "
     "PostCollapse kernel.",
     "VLLM_OPT13A_CHUNK_ROWS": "Chunk rows of the fused Engram+mHC prefill kernel.",
+    "VLLM_OPT13A_ENGRAM_FUSED_MHC": "Engram lookup fused into the prefill mHC kernels.",
     "VLLM_OPT13B_HYBRID_WKV": "Hybrid Engram wkv split.",
+    "VLLM_OPT13D_OVERLAP_WGC": "Overlap of the mHC tail with the next layer's wgc.",
+    "VLLM_OPT13D_SKIP_NEXT_MIX": "Skip of the next-layer mHC mix in the fused post.",
     "VLLM_OPT13B_WKV_HEAD_ROWS": "Head rows of the hybrid Engram wkv split.",
     "VLLM_OPT13C_WQB_CUBLAS": "cuBLASLt wq_b path in DeepSeek-V4.1 attention.",
     "VLLM_OPT14B_CAKE_FUSED_MXFP8": "CAKE fused inv-RoPE+MXFP8 attention path.",
@@ -448,6 +451,8 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "NCCL_EP_TIMEOUT_MS": "Timeout of the FlashInfer EP all-to-all manager "
     "(unregistered).",
     "NCCL_IB_HCA": "NIC selection for weight-seed Mooncake transfers (unregistered).",
+    "NCCL_SOCKET_IFNAME": "Fallback interface of the fast DP-sync socket (unregistered).",
+    "GLOO_SOCKET_IFNAME": "Fallback interface of the fast DP-sync socket (unregistered).",
     "UCX_NET_DEVICES": "NIC selection for weight-seed Mooncake transfers "
     "(unregistered).",
     "VLLM_WARM_POOL_SOCKET": "Warm-pool control socket (unregistered).",

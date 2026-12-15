@@ -3,7 +3,6 @@
 # mypy: ignore-errors
 """Shapes, quantization modes and shared device helpers of the mHC kernels."""
 
-import os
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
@@ -124,17 +123,6 @@ def _mxfp8_scale_bytes(rows: int, hidden: int) -> int:
     return ((rows + 127) // 128) * 128 * (((hidden // 32) + 3) // 4) * 4
 
 
-def _d18_flag(name: str, *, default_inherit_master: bool = True) -> bool:
-    # D18_PREFILL_QUANT_FUSION
-    master = envs.VLLM_D18_PREFILL_QUANT_FUSION
-    if not master:
-        return False
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default_inherit_master
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def _d18_q0_v2_min_rows() -> int:
     return max(1, envs.VLLM_D18_MHC_Q0_V2_MIN_ROWS)
 
@@ -153,7 +141,9 @@ def _d138_post_collapse_min_blocks(
         if threads > 512:
             return 1
         if quant_mode == QUANT_NONE:
-            return 2 if _d18_flag("VLLM_D18_MHC_Q0_V2_MB2") else 1
+            if envs.VLLM_D18_PREFILL_QUANT_FUSION and envs.VLLM_D18_MHC_Q0_V2_MB2:
+                return 2
+            return 1
         min_blocks = envs.VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS
         return max(1, min(min_blocks, 1536 // max(1, threads)))
     if vecs_per_thread != 1 or threads > 768:

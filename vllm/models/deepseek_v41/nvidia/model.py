@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 import typing
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
@@ -230,15 +229,6 @@ if typing.TYPE_CHECKING:
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
-
-
-def _opt13_flag(name: str, default: str = "1") -> bool:
-    return os.environ.get(name, default).strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
 
 
 class DeepseekV4MoE(DeepseekV4MoEBase):
@@ -1809,7 +1799,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             if self.fuse_mhc_all_reduce:
                 x = boundary_all_reduce(x)
             use_opt13a = (
-                _opt13_flag("VLLM_OPT13A_ENGRAM_FUSED_MHC")
+                envs.VLLM_OPT13A_ENGRAM_FUSED_MHC
                 and mhc_stream is None
                 and not self.fuse_mhc_all_reduce
                 and not self.use_sequence_parallel
@@ -1930,12 +1920,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                 and not self.token_parallel_step
                 and not self.token_parallel
             )
-            from .specialized_decode.ampere.mhc.common import _d18_flag
-
             fuse_split_attn_mxfp8 = (
                 can_fuse_attn_mxfp8
                 and allow_qkv_overlap
-                and _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8")
+                and envs.VLLM_D18_PREFILL_QUANT_FUSION
+                and envs.VLLM_D18_PREFILL_MHC_MXFP8
             )
             fuse_this_attn = (can_fuse_attn_mxfp8 and not allow_qkv_overlap) or (
                 fuse_split_attn_mxfp8
@@ -2256,7 +2245,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_eps=self.attn_norm.variance_epsilon,
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
-            skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
+            skip_next_mix=envs.VLLM_OPT13D_SKIP_NEXT_MIX,
         )
         self.attn.forward_kv(positions, x, group)
 
@@ -2310,7 +2299,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             stream=mhc_stream,
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
-            skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
+            skip_next_mix=envs.VLLM_OPT13D_SKIP_NEXT_MIX,
             inplace_residual=can_inplace_wgc,
         )
         if group is None and self.use_sequence_parallel:
@@ -2604,7 +2593,7 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             mhc_stream = None
         pending_mhc_tail: list[tuple[int, Callable[[], None]]] = []
         allow_wgc_overlap = (
-            _opt13_flag("VLLM_OPT13D_OVERLAP_WGC")
+            envs.VLLM_OPT13D_OVERLAP_WGC
             and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE > 0
             and group is None
             and not self.use_pcp
@@ -2648,7 +2637,7 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
             defer_tail_out=pending_mhc_tail if allow_wgc_overlap else None,
-            skip_next_mix=_opt13_flag("VLLM_OPT13D_SKIP_NEXT_MIX"),
+            skip_next_mix=envs.VLLM_OPT13D_SKIP_NEXT_MIX,
             inplace_residual=can_inplace_wgc,
         )
         if group is None and self.use_sequence_parallel:

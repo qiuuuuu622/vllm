@@ -6,6 +6,7 @@ per logit instead of Gumbel-max's hash and two logs; temperature 0 is argmax."""
 
 import torch
 
+import vllm.envs as envs
 from vllm.triton_utils import LOG2E, tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     _DRAFT_NOISE_SALT,
@@ -149,19 +150,12 @@ def _markov_select_kernel(
 
 
 # --- D15_FUSED_MARKOV_SM120 ---
-import os as _d15_mk_os
-
 _SM120_BLOCK_V = 128
 _SM120_BLOCK_K = 64
 
 
 def _d15_fused_markov_sm120_enabled() -> bool:
-    return _d15_mk_os.environ.get("VLLM_D15_FUSED_MARKOV_SM120", "0").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return envs.VLLM_D15_FUSED_MARKOV_SM120
 
 
 def _sm120_fused_markov_tile_config(num_reqs: int) -> tuple[int, int, int, int]:

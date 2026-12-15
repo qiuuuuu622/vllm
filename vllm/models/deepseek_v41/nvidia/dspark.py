@@ -549,10 +549,7 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
             or (
                 _is_sm120()
                 and spec_config.draft_sample_method == "greedy"
-                and __import__("os")
-                .environ.get("VLLM_D15_FUSED_MARKOV_SM120", "0")
-                .lower()
-                in ("1", "true", "yes", "on")
+                and envs.VLLM_D15_FUSED_MARKOV_SM120
             )
         )  # D15_FUSED_MARKOV_SM120
         # Adaptive verification reads the confidence head (the sampler feeds

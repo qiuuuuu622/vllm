@@ -5,6 +5,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 import torch
+import vllm.envs as envs
 from transformers import DeepseekV4Config
 
 from vllm.config import (
@@ -1531,7 +1532,6 @@ _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL = ComputeDSparkNoncausalSWAIndicesK
 # D15-HeavyOpt Target #10-C: Batched 2D Triton SWA Metadata Kernels
 # ---------------------------------------------------------------------------
 
-import os as _d15_swa_os
 import threading as _d15_swa_threading
 
 _D15_SWA_PTR_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
@@ -1539,18 +1539,7 @@ _D15_SHARED_T2R_TLS = _d15_swa_threading.local()
 
 
 def d15_batch_swa_metadata_enabled() -> bool:
-    try:
-        import vllm.envs as _envs
-
-        val = getattr(_envs, "VLLM_D15_BATCH_SWA_METADATA", None)
-        if val is not None:
-            return bool(val)
-    except Exception:
-        pass
-    return _d15_swa_os.environ.get("VLLM_D15_BATCH_SWA_METADATA", "0").lower() in (
-        "true",
-        "1",
-    )
+    return envs.VLLM_D15_BATCH_SWA_METADATA
 
 
 _D15_SHARED_T2R_EMPTY = object()

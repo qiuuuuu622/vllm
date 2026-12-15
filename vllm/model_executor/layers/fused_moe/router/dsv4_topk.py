@@ -3,6 +3,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -181,19 +182,13 @@ def dsv4_topk(
 
 
 # --- D15_FUSED_TOPK_EPLB_SPLIT ---
-import os as _d15_os
 from vllm.model_executor.layers.fused_moe.eplb_triton import (
     eplb_map_and_record as _eplb_map_and_record,
 )
 
 
 def d15_fused_topk_eplb_split_enabled() -> bool:
-    return _d15_os.environ.get("VLLM_D15_FUSED_TOPK_EPLB_SPLIT", "0").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return envs.VLLM_D15_FUSED_TOPK_EPLB_SPLIT
 
 
 if dsv4_topk_platform_supported():

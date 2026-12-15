@@ -29,7 +29,6 @@ from .common import (
     SM12X_SIDE_OVERLAP_ROWS,
     STATS,
     VEC,
-    _d18_flag,
     _d18_q0_v2_min_rows,
     _mxfp8_scale_bytes,
 )
@@ -217,8 +216,8 @@ def prepare(device_index: int, hidden: int) -> None:
                     write_aux,
                     quant_mode=qmode,
                 )
-                if _d18_flag("VLLM_D18_PREFILL_MHC_MXFP8") or _d18_flag(
-                    "VLLM_D18_DECODE_MHC_V2_MXFP8", default_inherit_master=False
+                if envs.VLLM_D18_PREFILL_QUANT_FUSION and (
+                    envs.VLLM_D18_PREFILL_MHC_MXFP8 or envs.VLLM_D18_DECODE_MHC_V2_MXFP8
                 ):
                     _post_collapse_kernel(
                         device_index,
@@ -477,15 +476,11 @@ def mhc_post_collapse(
                 and current_platform.is_device_capability_family(120)
                 and hidden % (2 * VEC * 32) == 0
                 and rows >= _d18_q0_v2_min_rows()
+                and envs.VLLM_D18_PREFILL_QUANT_FUSION
                 and (
-                    (mxfp8_mode == QUANT_NONE and _d18_flag("VLLM_D18_MHC_Q0_V2_MB2"))
-                    or (
-                        mxfp8_mode != QUANT_NONE
-                        and _d18_flag(
-                            "VLLM_D18_DECODE_MHC_V2_MXFP8",
-                            default_inherit_master=False,
-                        )
-                    )
+                    envs.VLLM_D18_MHC_Q0_V2_MB2
+                    if mxfp8_mode == QUANT_NONE
+                    else envs.VLLM_D18_DECODE_MHC_V2_MXFP8
                 )
             )
             vecs_per_thread = 2 if use_v2_sm120 else 1

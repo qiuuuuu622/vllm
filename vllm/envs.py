@@ -441,7 +441,10 @@ if TYPE_CHECKING:
     VLLM_ENGRAM_RDMA_TC: str = ""
     VLLM_OPT13C_WQB_CUBLAS: str = "engram"
     VLLM_OPT13A_CHUNK_ROWS: int | None = None
+    VLLM_OPT13A_ENGRAM_FUSED_MHC: bool = True
     VLLM_OPT13B_HYBRID_WKV: bool = True
+    VLLM_OPT13D_OVERLAP_WGC: bool = True
+    VLLM_OPT13D_SKIP_NEXT_MIX: bool = True
     VLLM_OPT13B_WKV_HEAD_ROWS: str = "3328"
     VLLM_OPT14B_CAKE_FUSED_MXFP8: bool = False
     VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE: bool = True
@@ -3212,6 +3215,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ).strip(),
     "VLLM_OPT13A_CHUNK_ROWS": lambda: maybe_convert_int(
         os.environ.get("VLLM_OPT13A_CHUNK_ROWS")
+    ),
+    "VLLM_OPT13A_ENGRAM_FUSED_MHC": lambda: (
+        os.environ.get("VLLM_OPT13A_ENGRAM_FUSED_MHC", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_OPT13D_OVERLAP_WGC": lambda: (
+        os.environ.get("VLLM_OPT13D_OVERLAP_WGC", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_OPT13D_SKIP_NEXT_MIX": lambda: (
+        os.environ.get("VLLM_OPT13D_SKIP_NEXT_MIX", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     "VLLM_OPT13B_HYBRID_WKV": lambda: (
         os.environ.get("VLLM_OPT13B_HYBRID_WKV", "1").lower()
