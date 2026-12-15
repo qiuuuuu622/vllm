@@ -52,7 +52,7 @@ FD_BATCH_SIZE = 16
 class ExportedHostTable(NamedTuple):
     """What another rank needs to map a host table."""
 
-    numa_node: int
+    numa_nodes: tuple[int, ...]
     padded_bytes: int
     granularity: int
     handle_kind: str
@@ -224,29 +224,52 @@ def _receive_fds(path: str, count: int) -> list[int]:
     return fds
 
 
-def _create_table(
-    num_bytes: int, handle_type, *, need_peer_export: bool
-) -> tuple[list, list[int], list[bytes], int, int, int]:
-    """Allocate and export a host table on this GPU's NUMA node.
+def _group_numa_nodes(group: GroupCoordinator) -> tuple[int, ...]:
+    """Collect sorted unique host NUMA nodes across all ranks in the group."""
+    local_numa = _gpu_numa_node()
+    if group.world_size <= 1:
+        return (local_numa,)
+    gathered: list[int | None] = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, local_numa, group=group.cpu_group)
+    unique = sorted({int(n) for n in gathered if n is not None and n >= 0})
+    return tuple(unique) if unique else (local_numa,)
 
-    Stops once the node would drop below its reserve. The kernel compacts to
-    find 2M pages and fails the chunk, rather than OOM-killing, if it cannot.
+
+def _create_table(
+    num_bytes: int,
+    handle_type,
+    *,
+    numa_nodes: tuple[int, ...],
+    need_peer_export: bool,
+) -> tuple[list, list[int], list[bytes], int, int]:
+    """Allocate and export a host table striped across `numa_nodes`.
+
+    Single-NUMA groups (e.g. EP4 within one socket) place 100% of chunks on
+    their local NUMA node (0% cross-NUMA). Multi-NUMA groups (e.g. node-wide
+    DP8 spanning two sockets) stripe 2 GiB chunks evenly across all covered
+    NUMA nodes to balance memory headroom and aggregate DRAM bandwidth.
+
+    Stops once any target node would drop below its reserve. The kernel compacts
+    to find 2M pages and fails the chunk, rather than OOM-killing, if it cannot.
     """
-    numa_node = _gpu_numa_node()
-    prop = _host_allocation_prop(numa_node, handle_type)
-    granularity = _allocation_granularity(prop)
+    props = {node: _host_allocation_prop(node, handle_type) for node in numa_nodes}
+    granularity = max(_allocation_granularity(p) for p in props.values())
     padded_bytes = round_up(num_bytes, granularity)
-    reserve = get_memory_node_info(numa_node).total_memory * NUMA_RESERVE_FRACTION
+    reserves = {
+        node: get_memory_node_info(node).total_memory * NUMA_RESERVE_FRACTION
+        for node in numa_nodes
+    }
     handles: list = []
     fds: list[int] = []
     fabric_handles: list[bytes] = []
     try:
-        for offset, length in _chunk_ranges(padded_bytes):
-            handles.append(_call_driver(cu.cuMemCreate, length, prop, 0))
-            if get_memory_node_info(numa_node).available_memory < reserve:
+        for idx, (offset, length) in enumerate(_chunk_ranges(padded_bytes)):
+            node = numa_nodes[idx % len(numa_nodes)]
+            handles.append(_call_driver(cu.cuMemCreate, length, props[node], 0))
+            if get_memory_node_info(node).available_memory < reserves[node]:
                 raise MemoryError(
-                    f"NUMA node {numa_node} fell below its "
-                    f"{reserve / 2**30:.1f} GiB reserve after "
+                    f"NUMA node {node} fell below its "
+                    f"{reserves[node] / 2**30:.1f} GiB reserve after "
                     f"{(offset + length) / 2**30:.1f} of "
                     f"{padded_bytes / 2**30:.1f} GiB"
                 )
@@ -259,7 +282,7 @@ def _create_table(
         _close(fds)
         _release(handles)
         raise
-    return handles, fds, fabric_handles, numa_node, padded_bytes, granularity
+    return handles, fds, fabric_handles, padded_bytes, granularity
 
 
 def _map_table(
@@ -299,8 +322,9 @@ def _map_table(
         location = cu.CUmemLocationType
         access = [
             _read_write_access(location.CU_MEM_LOCATION_TYPE_DEVICE, device),
-            _read_write_access(
-                location.CU_MEM_LOCATION_TYPE_HOST_NUMA, table.numa_node
+            *(
+                _read_write_access(location.CU_MEM_LOCATION_TYPE_HOST_NUMA, node)
+                for node in table.numa_nodes
             ),
         ]
         _call_driver(
@@ -356,8 +380,20 @@ def share_host_table(
     error: str | None = None
     server: socket.socket | None = None
     directory: str | None = None
+    enabled = (
+        host_memory_handle_type() is not None if group.rank_in_group == 0 else False
+    )
+    if not group.broadcast_object(enabled):
+        return None
+    numa_nodes: tuple[int, ...] = ()
+    try:
+        numa_nodes = _group_numa_nodes(group)
+    except Exception as exc:
+        if group.rank_in_group == 0:
+            error = describe_error(exc)
     if (
         group.rank_in_group == 0
+        and error is None
         and (handle_type := host_memory_handle_type()) is not None
     ):
         try:
@@ -366,10 +402,14 @@ def share_host_table(
                 handles,
                 fds,
                 fabric_handles,
-                numa_node,
                 padded_bytes,
                 granularity,
-            ) = _create_table(num_bytes, handle_type, need_peer_export=need_peers)
+            ) = _create_table(
+                num_bytes,
+                handle_type,
+                numa_nodes=numa_nodes,
+                need_peer_export=need_peers,
+            )
             socket_path = ""
             if handle_type == POSIX_FD_HANDLE and need_peers:
                 directory = tempfile.mkdtemp(prefix="vllm_engram_", dir=SHM_PATH)
@@ -379,7 +419,7 @@ def share_host_table(
                 server.bind(socket_path)
                 server.listen(group.world_size)
             table = ExportedHostTable(
-                numa_node=numa_node,
+                numa_nodes=numa_nodes,
                 padded_bytes=padded_bytes,
                 granularity=granularity,
                 handle_kind="fabric" if handle_type == FABRIC_HANDLE else "posix_fd",
@@ -412,11 +452,11 @@ def share_host_table(
         if not (error := gather_errors(group, error)):
             if group.rank_in_group == 0:
                 logger.info(
-                    "Engram host table mapped via cuMem (%s): %.2f GiB on NUMA %d "
+                    "Engram host table mapped via cuMem (%s): %.2f GiB on NUMA %s "
                     "(%d KiB GPU pages, %d chunks)",
                     table.handle_kind.upper(),
                     table.padded_bytes / 2**30,
-                    table.numa_node,
+                    list(table.numa_nodes),
                     table.granularity // 1024,
                     len(_chunk_ranges(table.padded_bytes)),
                 )

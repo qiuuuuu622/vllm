@@ -67,8 +67,10 @@ class _FakeDriver:
         self._next_handle = 100
         self._handles: dict[int, tuple[int, int]] = {}  # handle -> (fd, size)
         self._reserved: dict[int, tuple[int, ctypes.Array]] = {}
+        self.created_numa_nodes: list[int] = []
         self.set_access_calls: list[tuple[int, int, list]] = []
         self.unmapped_addrs: list[int] = []
+        self.rank_to_numa: dict[int, int] = {}
 
     @property
     def current_rank(self) -> int:
@@ -90,7 +92,7 @@ class _FakeDriver:
             self.flags = 0
 
     def cuDeviceGetAttribute(self, attr, dev):
-        return (self.CUresult.CUDA_SUCCESS, 0)
+        return (self.CUresult.CUDA_SUCCESS, self.rank_to_numa.get(dev, 0))
 
     def cuMemGetAllocationGranularity(self, prop, opt):
         return (self.CUresult.CUDA_SUCCESS, self.granularity)
@@ -104,6 +106,7 @@ class _FakeDriver:
             return (self.CUresult.CUDA_ERROR_INVALID_VALUE, None)
         fd = _make_backing_fd(size)
         with self._lock:
+            self.created_numa_nodes.append(prop.location.id)
             h = self._next_handle
             self._next_handle += 1
             self._handles[h] = (fd, size)
@@ -198,6 +201,10 @@ class _FakeGroup:
             rank_in_group = rank
             world_size = parent.world_size
 
+            @property
+            def cpu_group(self):
+                return self
+
             def broadcast_object(self, obj):
                 if rank == 0:
                     parent._bcast_val = obj
@@ -250,6 +257,12 @@ def _patch_env(
     monkeypatch.setattr(
         torch.accelerator, "current_device_index", lambda: drv.current_rank
     )
+    def _fake_all_gather(out_list, obj, group=None):
+        gathered = group.all_gather_object(obj)
+        for i, val in enumerate(gathered):
+            out_list[i] = val
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather)
     monkeypatch.setattr(
         eft,
         "gather_errors",
@@ -276,11 +289,12 @@ def test_posix_fd_fallback_selected_when_fabric_unsupported(monkeypatch, tmp_pat
 
 
 def test_share_host_table_posix_fd_multi_rank_and_batched_fds(monkeypatch, tmp_path):
-    """Exercise multi-batch SCM_RIGHTS (> FD_BATCH_SIZE chunks) and clean teardown."""
+    """Test batched SCM_RIGHTS (> FD_BATCH_SIZE), multi-NUMA striping, and teardown."""
     drv = _FakeDriver(support_fabric=False)
+    drv.rank_to_numa = {0: 0, 1: 0, 2: 1, 3: 1}
     _patch_env(monkeypatch, drv, tmp_path, chunk_bytes=4096)
     monkeypatch.setattr(eft, "FD_BATCH_SIZE", 4)
-    # 10 chunks -> 3 SCM_RIGHTS batches (4 + 4 + 2).
+    # 10 chunks -> 3 SCM_RIGHTS batches (4 + 4 + 2), striped 5 on NUMA 0 & 5 on NUMA 1.
     num_bytes = 10 * 4096 - 123
     world = 4
     grp = _FakeGroup(world)
@@ -303,6 +317,17 @@ def test_share_host_table_posix_fd_multi_rank_and_batched_fds(monkeypatch, tmp_p
     assert list(tmp_path.iterdir()) == []
     assert drv._handles == {}
     assert len(drv.set_access_calls) == world
+    # Last 10 created chunks (excluding probe) must alternate NUMA 0 and NUMA 1.
+    chunk_numas = drv.created_numa_nodes[-10:]
+    assert chunk_numas == [0, 1] * 5
+    # Every rank grants access to its device + both host NUMA nodes.
+    for _, _, access in drv.set_access_calls:
+        host_numas = sorted(
+            a.location.id
+            for a in access
+            if a.location.type == drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+        )
+        assert host_numas == [0, 1]
 
 
 def test_share_host_table_posix_fd_peer_failure_falls_back_cleanly(
