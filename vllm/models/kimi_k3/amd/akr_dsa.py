@@ -27,7 +27,6 @@ need every workgroup resident on every rank, so the two aux-stream-capable ones
 and never overlap each other or the COMBINE.
 """
 
-import os
 import sys
 from typing import Any
 
@@ -67,7 +66,7 @@ FLYDSL_SPARSE_ROWS = ((43, 85), (129, 215))
 
 def on(name: str) -> bool:
     """Whether kernel `name` runs: its route is on and its env switch is not 0."""
-    if os.environ.get(f"VLLM_KIMI_AKR_{name}", "1").strip().lower() in (
+    if getattr(envs, f"VLLM_KIMI_AKR_{name}") in (
         "0",
         "false",
         "off",

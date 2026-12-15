@@ -18,9 +18,10 @@ Sub-switches (env, default on; the `indexer` route of `akr_config` must be on):
 """
 
 import functools
-import os
 
 import torch
+
+import vllm.envs as envs
 
 from . import akr_config
 
@@ -31,7 +32,7 @@ TOPK = 2048  # the Kimi-K3.1 indexer's top-k (vLLM's output width)
 
 
 def _env(name: str, default: bool = True) -> bool:
-    v = os.environ.get(name, "").strip().lower()
+    v = getattr(envs, name)
     if v == "":
         return default
     return v not in ("0", "false", "off", "no")

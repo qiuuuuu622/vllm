@@ -7,8 +7,6 @@ Every wired kernel is on only when its route is on (`akr_config.on(route)`: conf
 0/false/off (default on), except the sub-switches in `DEFAULT_OFF`, which need `=1`.
 """
 
-import os
-
 import vllm.envs as envs
 from vllm.models.kimi_k3.amd import akr_config
 
@@ -40,7 +38,7 @@ _OFF = ("0", "false", "off", "no", "none")
 
 
 def env_value(name: str) -> str:
-    return os.environ.get(f"VLLM_KIMI_AKR_{name}", "").strip().lower()
+    return getattr(envs, f"VLLM_KIMI_AKR_{name}")
 
 
 def on(name: str) -> bool:

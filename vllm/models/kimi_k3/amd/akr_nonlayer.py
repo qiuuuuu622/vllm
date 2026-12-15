@@ -23,8 +23,7 @@ default below) that applies on top of its route (`akr_config.on(route)`, which
 | FINALNORM | norm        | off     | final attn_res + norm in `allreduce_attnres`     |
 """
 
-import os
-
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import akr_config
 
@@ -53,7 +52,7 @@ def switch(name: str) -> bool:
     route, default = SWITCHES[name]
     if not akr_config.on(route):
         return False
-    v = os.environ.get(f"VLLM_KIMI_AKR_{name}", "").strip().lower()
+    v = getattr(envs, f"VLLM_KIMI_AKR_{name}")
     if v in ("0", "false", "off", "no"):
         return False
     if v in ("1", "true", "on", "yes"):

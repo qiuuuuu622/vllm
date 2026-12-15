@@ -917,6 +917,50 @@ removed_environment_variables: dict[str, str] = {
     ),
 }
 
+# Kimi-K3.1 AMD per-kernel sub-switches (`VLLM_KIMI_AKR_<NAME>` of the akr_dsa,
+# akr_nonlayer and akr_switch SWITCHES and of akr_indexer_prefill), read raw: each
+# reader decides what unset means for its kernel.
+KIMI_AKR_SUB_SWITCHES = (
+    "VLLM_KIMI_AKR_PROLOGUE",
+    "VLLM_KIMI_AKR_SCORE_TOPK",
+    "VLLM_KIMI_AKR_GATHER_MERGE",
+    "VLLM_KIMI_AKR_QGATHER",
+    "VLLM_KIMI_AKR_SPARSE_MLA",
+    "VLLM_KIMI_AKR_COMBINE",
+    "VLLM_KIMI_AKR_EMBED",
+    "VLLM_KIMI_AKR_LMHEAD",
+    "VLLM_KIMI_AKR_SHARDED",
+    "VLLM_KIMI_AKR_TOPP",
+    "VLLM_KIMI_AKR_MARKOV",
+    "VLLM_KIMI_AKR_CTXPROJ",
+    "VLLM_KIMI_AKR_DMLP",
+    "VLLM_KIMI_AKR_DMLA",
+    "VLLM_KIMI_AKR_DAR",
+    "VLLM_KIMI_AKR_DQKV",
+    "VLLM_KIMI_AKR_DCTXKV",
+    "VLLM_KIMI_AKR_FINALNORM",
+    "VLLM_KIMI_AKR_KDA_DECODE",
+    "VLLM_KIMI_AKR_KDA_IN_PROJ",
+    "VLLM_KIMI_AKR_ROUTER",
+    "VLLM_KIMI_AKR_EXPERTS",
+    "VLLM_KIMI_AKR_DOWN_QUANT",
+    "VLLM_KIMI_AKR_LATENT_AR",
+    "VLLM_KIMI_AKR_SLOT_FOLD",
+    "VLLM_KIMI_AKR_ATTNRES_AR",
+    "VLLM_KIMI_AKR_SHARED_AUX",
+    "VLLM_KIMI_AKR_K1",
+    "VLLM_KIMI_AKR_K2",
+    "VLLM_KIMI_AKR_SKINNY_GEMM",
+    "VLLM_KIMI_AKR_PREFILL_TABLE_BUCKET",
+    "VLLM_KIMI_AKR_INDEXER_SCORE",
+    "VLLM_KIMI_AKR_INDEXER_TOPK",
+)
+
+
+def _lowered(name: str) -> Callable[[], str]:
+    return lambda: os.environ.get(name, "").strip().lower()
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
@@ -2136,6 +2180,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0"))
     ),
     "VLLM_KIMI_AKR": lambda: os.environ.get("VLLM_KIMI_AKR", "").strip().lower(),
+    **{name: _lowered(name) for name in KIMI_AKR_SUB_SWITCHES},
     "VLLM_KIMI_AKR_DOWN_QUANT_MAX_M": lambda: os.environ.get(
         "VLLM_KIMI_AKR_DOWN_QUANT_MAX_M"
     ),
