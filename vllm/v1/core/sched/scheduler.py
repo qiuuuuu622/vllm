@@ -115,7 +115,11 @@ from vllm.v1.spec_decode.dynamic.adaptive_ladder import (
     parse_adaptive_spec_config,
 )
 from vllm.v1.spec_decode.dynamic.controller import DynamicSpeculationController
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    DP_DYNAMIC_SD_ROW_SIZE,
+    build_dynamic_sd_schedule_lookup,
+    resolve_dp_synced_dynamic_sd_tokens,
+)
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
@@ -519,6 +523,12 @@ class Scheduler(SchedulerInterface):
                 )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        self._dp_sync_dynamic_sd = bool(
+            envs.VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH
+            and self.parallel_config.data_parallel_size > 1
+            and self.dynamic_sd_lookup is not None
+        )
+        self._dp_synced_num_spec_tokens: int | None = None
 
         # Create the KV cache manager.
         if hash_block_size is None:
@@ -2629,7 +2639,15 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             elif self.dynamic_sd_lookup is not None:
-                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(self.running)]
+                if (
+                    self._dp_sync_dynamic_sd
+                    and self._dp_synced_num_spec_tokens is not None
+                ):
+                    num_spec_tokens_to_schedule = self._dp_synced_num_spec_tokens
+                else:
+                    num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                        len(self.running)
+                    ]
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -4458,39 +4476,57 @@ class Scheduler(SchedulerInterface):
     def collect_dp_state(self) -> Sequence[float] | None:
         hold = self.prefill_hold
         pacer = self.dp_prefill_pacer
-        if hold is None and pacer is None:
+        sync_sd = self._dp_sync_dynamic_sd
+        if hold is None and pacer is None and not sync_sd:
             return None
-        if pacer is None:
-            assert hold is not None
-            return hold.local_row()
-        if hold is None:
-            return pacer.local_row()
-        return (*hold.local_row(), *pacer.local_row())
+        row: list[float] = []
+        if hold is not None:
+            row.extend(hold.local_row())
+        if pacer is not None:
+            row.extend(pacer.local_row())
+        if sync_sd:
+            row.append(float(len(self.running)))
+        return tuple(row)
 
     def update_dp_state(
         self, scheduler_states: list[list[float]], all_idle: bool
     ) -> None:
         hold = self.prefill_hold
         pacer = self.dp_prefill_pacer
-        if hold is not None and pacer is not None:
-            expected = PREFILL_HOLD_ROW_SIZE + PACE_ROW_SIZE
-            if all(len(row) == expected for row in scheduler_states):
-                hold.on_dp_sync(
-                    [row[:PREFILL_HOLD_ROW_SIZE] for row in scheduler_states],
-                    idle=all_idle,
-                )
-                pacer.on_dp_sync(
-                    [row[PREFILL_HOLD_ROW_SIZE:] for row in scheduler_states],
-                    idle=all_idle,
-                )
-            else:
-                hold.on_dp_sync([], idle=True)
-                pacer.on_dp_sync([], idle=True)
+        sync_sd = self._dp_sync_dynamic_sd
+        expected = (
+            (PREFILL_HOLD_ROW_SIZE if hold is not None else 0)
+            + (PACE_ROW_SIZE if pacer is not None else 0)
+            + (DP_DYNAMIC_SD_ROW_SIZE if sync_sd else 0)
+        )
+        if expected == 0:
             return
+        valid = bool(scheduler_states) and all(
+            len(row) == expected for row in scheduler_states
+        )
+        offset = 0
         if hold is not None:
-            hold.on_dp_sync(scheduler_states, idle=all_idle)
-        elif pacer is not None:
-            pacer.on_dp_sync(scheduler_states, idle=all_idle)
+            end = offset + PREFILL_HOLD_ROW_SIZE
+            hold.on_dp_sync(
+                [row[offset:end] for row in scheduler_states] if valid else [],
+                idle=all_idle or not valid,
+            )
+            offset = end
+        if pacer is not None:
+            end = offset + PACE_ROW_SIZE
+            pacer.on_dp_sync(
+                [row[offset:end] for row in scheduler_states] if valid else [],
+                idle=all_idle or not valid,
+            )
+            offset = end
+        if sync_sd:
+            if all_idle or not valid or self.dynamic_sd_lookup is None:
+                self._dp_synced_num_spec_tokens = None
+            else:
+                self._dp_synced_num_spec_tokens = resolve_dp_synced_dynamic_sd_tokens(
+                    self.dynamic_sd_lookup,
+                    [row[offset] for row in scheduler_states],
+                )
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
