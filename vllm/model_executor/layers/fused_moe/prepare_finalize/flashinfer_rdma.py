@@ -124,6 +124,156 @@ def plan_adaptive_rdma_chunks(
     return (max(1, eff_chunks), eff_cap)
 
 
+def plan_rdma_chunk_sizes(
+    max_tokens: int,
+    chunk_cap: int,
+    *,
+    adaptive: bool = False,
+    target_chunks: int = 3,
+    min_split_tokens: int = 1536,
+    min_chunk_tokens: int = 512,
+    first_chunk_ratio: float = 0.0,
+    first_chunk_max_tokens: int = 0,
+    alignment: int = _ADAPTIVE_CHUNK_ALIGNMENT,
+) -> tuple[int, ...]:
+    """Return DP-consistent per-chunk token capacities for the RDMA pipeline.
+
+    Pure function of ``max_tokens`` (DP-wide max) and ``chunk_cap`` (the RDMA
+    buffer capacity ``max_tokens_per_rank``), guaranteeing DP lockstep across
+    all ranks. When both ``first_chunk_ratio`` and ``first_chunk_max_tokens``
+    are zero (default), reproduces the exact uniform split of
+    ``plan_adaptive_rdma_chunks``. When either is enabled on a multi-chunk
+    plan, shrinks chunk 0 (128-row aligned) to reduce unoverlapped ``D(0)``
+    exposure while guaranteeing:
+    - every chunk ``<= chunk_cap`` (never overflows RDMA / compact buffers),
+    - every non-final chunk boundary (including ``ready_rows``) is aligned to
+      ``alignment`` (128) whenever ``chunk_cap`` is aligned,
+    - chunk 0 never drops below ``min_chunk_tokens`` or the capacity floor
+      ``max_tokens - (num_chunks - 1) * chunk_cap``.
+    """
+    if math.isnan(first_chunk_ratio) or not (0.0 <= first_chunk_ratio < 1.0):
+        raise ValueError(
+            "first_chunk_ratio must be in [0.0, 1.0), got "
+            f"{first_chunk_ratio!r}"
+        )
+    if first_chunk_max_tokens < 0:
+        raise ValueError(
+            "first_chunk_max_tokens must be >= 0, got "
+            f"{first_chunk_max_tokens}"
+        )
+
+    num_chunks, eff_cap = plan_adaptive_rdma_chunks(
+        max_tokens,
+        chunk_cap,
+        adaptive=adaptive,
+        target_chunks=target_chunks,
+        min_split_tokens=min_split_tokens,
+        min_chunk_tokens=min_chunk_tokens,
+        alignment=alignment,
+    )
+    if max_tokens <= 0:
+        return (chunk_cap,)
+    if num_chunks <= 1 or (first_chunk_ratio == 0.0 and first_chunk_max_tokens == 0):
+        return tuple(
+            min((c + 1) * eff_cap, max_tokens) - min(c * eff_cap, max_tokens)
+            for c in range(num_chunks)
+        )
+
+    safe_align = max(1, alignment)
+    safe_min_chunk = max(safe_align, min_chunk_tokens)
+    rem_chunks = num_chunks - 1
+
+    # Capacity-safe lower bound so the remaining (num_chunks - 1) chunks
+    # never exceed the allocated RDMA buffer capacity `chunk_cap`.
+    min_c0_for_cap = max(0, max_tokens - rem_chunks * chunk_cap)
+    if min_c0_for_cap == 0:
+        aligned_cap_floor = safe_align
+    else:
+        aligned_cap_floor = min(
+            chunk_cap,
+            ((min_c0_for_cap + safe_align - 1) // safe_align) * safe_align,
+        )
+    min_c0 = min(eff_cap, max(aligned_cap_floor, min(safe_min_chunk, eff_cap)))
+
+    desired_c0 = eff_cap
+    if first_chunk_ratio > 0.0:
+        ratio_aligned = (int(eff_cap * first_chunk_ratio) // safe_align) * safe_align
+        desired_c0 = min(desired_c0, ratio_aligned)
+    if first_chunk_max_tokens > 0:
+        cap_aligned = (first_chunk_max_tokens // safe_align) * safe_align
+        desired_c0 = min(desired_c0, cap_aligned)
+    c0 = max(min_c0, min(eff_cap, desired_c0))
+
+    rem_tokens = max_tokens - c0
+    if rem_tokens <= 0:
+        return (max_tokens,)
+    raw_rest = (rem_tokens + rem_chunks - 1) // rem_chunks
+    rest_cap = min(
+        chunk_cap,
+        ((raw_rest + safe_align - 1) // safe_align) * safe_align,
+    )
+    sizes = [c0]
+    while rem_tokens > 0:
+        take = min(rest_cap, rem_tokens)
+        sizes.append(take)
+        rem_tokens -= take
+    return tuple(sizes)
+
+
+def _resolve_chunk_pipeline_ranges(
+    num_local_tokens: int,
+    num_chunks: int,
+    chunk_cap: int,
+    max_tokens_per_rank: int,
+    chunk_sizes: tuple[int, ...] | None = None,
+) -> list[tuple[int, int]]:
+    """Validate chunk capacities against RDMA buffer limits and slice local rows."""
+    if chunk_cap <= 0 or chunk_cap > max_tokens_per_rank:
+        raise ValueError(
+            f"Invalid chunk_cap={chunk_cap} for FlashInfer RDMA capacity "
+            f"{max_tokens_per_rank}."
+        )
+    if chunk_sizes is None:
+        if num_local_tokens > num_chunks * chunk_cap:
+            raise ValueError(
+                f"Token count {num_local_tokens} exceeds "
+                f"num_chunks * chunk_cap ({num_chunks} * {chunk_cap})."
+            )
+        return [
+            (
+                min(c * chunk_cap, num_local_tokens),
+                min((c + 1) * chunk_cap, num_local_tokens),
+            )
+            for c in range(num_chunks)
+        ]
+
+    if len(chunk_sizes) != num_chunks:
+        raise ValueError(
+            f"chunk_sizes length ({len(chunk_sizes)}) must match "
+            f"num_chunks ({num_chunks})."
+        )
+    for idx, sz in enumerate(chunk_sizes):
+        if sz <= 0 or sz > max_tokens_per_rank:
+            raise ValueError(
+                f"Invalid chunk_sizes[{idx}]={sz} for FlashInfer RDMA capacity "
+                f"{max_tokens_per_rank}."
+            )
+    total_cap = sum(chunk_sizes)
+    if num_local_tokens > total_cap:
+        raise ValueError(
+            f"Token count {num_local_tokens} exceeds "
+            f"sum(chunk_sizes) ({total_cap})."
+        )
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    for sz in chunk_sizes:
+        start = min(offset, num_local_tokens)
+        end = min(offset + sz, num_local_tokens)
+        ranges.append((start, end))
+        offset += sz
+    return ranges
+
+
 @dataclass(slots=True)
 class PendingChunkCombine:
     """In-flight final-chunk RDMA combine whose completion is deferred to the
@@ -3637,6 +3787,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         fused_experts: mk.FusedMoEExpertsModular,
         chunk_cap: int,
         num_chunks: int,
+        chunk_sizes: tuple[int, ...] | None = None,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         accumulate_shared_output: bool | None = None,
@@ -3694,17 +3845,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 f"run_chunk_pipeline requires num_chunks >= {min_chunks}, "
                 f"got {num_chunks}."
             )
-        if chunk_cap <= 0 or chunk_cap > self.max_tokens_per_rank:
-            raise ValueError(
-                f"Invalid chunk_cap={chunk_cap} for FlashInfer RDMA capacity "
-                f"{self.max_tokens_per_rank}."
-            )
         num_local_tokens = a1.size(0)
-        if num_local_tokens > num_chunks * chunk_cap:
-            raise ValueError(
-                f"Token count {num_local_tokens} exceeds "
-                f"num_chunks * chunk_cap ({num_chunks} * {chunk_cap})."
-            )
+        chunk_ranges = _resolve_chunk_pipeline_ranges(
+            num_local_tokens,
+            num_chunks,
+            chunk_cap,
+            self.max_tokens_per_rank,
+            chunk_sizes=chunk_sizes,
+        )
+        max_local_chunk = max((end - start for start, end in chunk_ranges), default=0)
+        topk_ids_alloc = topk_ids[:max_local_chunk]
         if not isinstance(
             fused_experts.finalize_weight_and_reduce_impl(),
             TopKWeightAndReduceDelegate,
@@ -3745,13 +3895,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         planned = tuple(self._is_planned_reduction(b) for b in self.buffers)
 
-        chunk_ranges = [
-            (
-                min(c * chunk_cap, num_local_tokens),
-                min((c + 1) * chunk_cap, num_local_tokens),
-            )
-            for c in range(num_chunks)
-        ]
         if envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
             from vllm.distributed.eplb.diag import record_step_actual_chunks
 
@@ -4146,7 +4289,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             a1q=a1q_c,
                             w1=w1,
                             w2=w2,
-                            topk_ids=topk_ids_c,
+                            topk_ids=topk_ids_alloc,
                             activation=activation,
                             global_num_experts=global_num_experts,
                             local_num_experts=local_num_experts,
@@ -4231,7 +4374,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                                 a1q=d_c.data,
                                 w1=w1,
                                 w2=w2,
-                                topk_ids=topk_ids_c,
+                                topk_ids=topk_ids_alloc,
                                 activation=activation,
                                 global_num_experts=global_num_experts,
                                 local_num_experts=local_num_experts,
@@ -4285,7 +4428,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                                     a1q=a1q_c,
                                     w1=w1,
                                     w2=w2,
-                                    topk_ids=topk_ids_c,
+                                    topk_ids=topk_ids_alloc,
                                     activation=activation,
                                     global_num_experts=global_num_experts,
                                     local_num_experts=local_num_experts,
