@@ -148,6 +148,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "split_w2 full-SM promotion in the RDMA chunk pipeline.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX": "Enables 3-way hardware-disjoint "
     "GreenCtx (disp + comb + compute) for full-duplex RDMA chunk pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO": "Opt-in asymmetric "
+    "chunk-0 shrink ratio (fraction of uniform chunk size) in the RDMA chunk "
+    "pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS": "Opt-in "
+    "asymmetric chunk-0 token upper bound (128-aligned) in the RDMA chunk "
+    "pipeline.",
     "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH": "Enables compact 2D RDMA dispatch "
     "outputs and Humming GROUPED_CONTIGUOUS workspaces for chunk-pipelined "
     "EP prefill.",

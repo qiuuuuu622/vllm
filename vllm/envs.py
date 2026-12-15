@@ -331,6 +331,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS: int | None = None
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX: int = 0
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO: float = 0.0
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
     VLLM_L2_PREFETCH_BLOCK_KB: int = 2048
@@ -2798,6 +2800,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # C(last). Set to 0 to disable.
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX", "0")
+    ),
+    # Asymmetric chunk-0 scaling for the RDMA chunk pipeline (engine/vllm#30):
+    # shrink chunk 0 to reduce unoverlapped D(0) exposure while keeping every
+    # chunk <= VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS, 128-row-aligned prefixes,
+    # and DP lockstep. Default 0.0 / 0 (disabled).
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO": lambda: float(
+        os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO", "0.0")
+    ),
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS", "0")
     ),
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": lambda: int(
         os.getenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
