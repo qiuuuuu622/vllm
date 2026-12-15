@@ -121,6 +121,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": "D28-B SM budget for tail-wave C(last) RDMA "
     "combine on primary c_last_stream when overlapping shared_experts.w2 "
     "under DISJOINT_COMM_GREEN_CTX=1.",
+    "VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX": "Hardware-isolated comm "
+    "GreenCtx routing for Pre-Engram layers' (L0/L13) tail-wave C(last) RDMA "
+    "combine using a matching <=comb_ctx_sms handle.",
     "VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
@@ -432,6 +435,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_EPLB_MIN_MIGRATION_MATCH": "Lossless Hungarian bin matching during "
     "dynamic EPLB rebalancing; does not alter compiled graphs, kernels, or "
     "processed weights.",
+    "VLLM_EPLB_WAVE_MINMAX": "Cross-GPU wave-level min-max EPLB and "
+    "Reverse-LPT wave shaping during dynamic rebalancing; does not alter "
+    "compiled graphs, kernels, or processed weights.",
     "VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS": "CPU-side EPLB placement quota for "
     "Top-K hot experts per node; does not alter compiled graphs, kernels, or "
     "processed weights.",

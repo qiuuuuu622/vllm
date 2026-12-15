@@ -660,6 +660,8 @@ def maybe_make_prepare_finalize(
         pipeline_moe_stream = None
         pipeline_moe_green_sms: int | None = None
         pipeline_comm_green_sms: int | None = None
+        pipeline_comb_green_sms: int | None = None
+        pipeline_comm_last_buffer: Any = None
         pipeline_last_combine_stream = None
         pipeline_dispatch_out_cache = None
         chunk_pipeline_comm_sms: tuple[int, int] | None = None
@@ -1043,6 +1045,55 @@ def maybe_make_prepare_finalize(
                     pipeline_comm_stream = get_stream()
                     pipeline_combine_stream = pipeline_comm_stream
             pipeline_comm_disjoint = disjoint_comm_active
+            if ep_green_ctx is not None:
+                if disjoint_comm_active and ep_green_ctx.has_disjoint_comm_ctxs:
+                    pipeline_comb_green_sms = int(ep_green_ctx.disjoint_comm_sms[1])
+                else:
+                    pipeline_comb_green_sms = int(ep_green_ctx.comm_sms)
+            if (
+                envs.VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX
+                and ep_green_ctx is not None
+                and pipeline_comb_green_sms is not None
+                and pipeline_combine_stream is not None
+                and comb_sms <= pipeline_comb_green_sms
+            ):
+                last_buf_cfg = getattr(buffers[-1], "config", None)
+                last_buf_comb_sms = getattr(last_buf_cfg, "combine_num_sms", None)
+                eff_last_comb_sms = (
+                    int(last_buf_comb_sms)
+                    if isinstance(last_buf_comb_sms, int) and last_buf_comb_sms > 0
+                    else full_sms
+                )
+                if eff_last_comb_sms <= pipeline_comb_green_sms:
+                    pipeline_comm_last_buffer = buffers[-1]
+                else:
+                    cand_comm_last = all2all_manager.get_handle(
+                        {
+                            **base_args,
+                            "num_experts": wave_global_counts[num_expert_waves - 1],
+                            "slot_id": num_expert_waves,
+                            "use_ubatching": False,
+                            "dispatch_num_sms": disp_sms,
+                            "combine_num_sms": comb_sms,
+                        }
+                    )
+                    cand_cfg = getattr(cand_comm_last, "config", None)
+                    cand_comb_sms = getattr(cand_cfg, "combine_num_sms", None)
+                    eff_cand_comb_sms = (
+                        int(cand_comb_sms)
+                        if isinstance(cand_comb_sms, int) and cand_comb_sms > 0
+                        else comb_sms
+                    )
+                    if eff_cand_comb_sms <= pipeline_comb_green_sms:
+                        pipeline_comm_last_buffer = cand_comm_last
+                    else:
+                        logger.warning_once(
+                            "Pre-Engram C(last) comm handle combine_num_sms "
+                            "(%d) exceeds comm GreenCtx combine partition (%d SMs); "
+                            "skipping comm GreenCtx isolation for Pre-Engram C(last).",
+                            eff_cand_comb_sms,
+                            pipeline_comb_green_sms,
+                        )
             get_out_cache = getattr(
                 all2all_manager, "get_dispatch_out_cache", None
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
@@ -1321,6 +1372,8 @@ def maybe_make_prepare_finalize(
             pipeline_moe_stream=pipeline_moe_stream,
             pipeline_moe_green_sms=pipeline_moe_green_sms,
             pipeline_comm_green_sms=pipeline_comm_green_sms,
+            pipeline_comb_green_sms=pipeline_comb_green_sms,
+            pipeline_comm_last_buffer=pipeline_comm_last_buffer,
             pipeline_last_combine_stream=pipeline_last_combine_stream,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,

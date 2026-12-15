@@ -107,6 +107,356 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         return pack_index, rank_in_pack
 
     @classmethod
+    def pack_waves_minmax(
+        cls,
+        tokens_per_phy: np.ndarray,
+        pphy2phy: np.ndarray,
+        num_layers: int,
+        num_nodes: int,
+        num_gpus: int,
+        wave_caps: tuple[int, ...],
+        *,
+        target_shares_3w: tuple[float, float, float] = (0.29, 0.39, 0.32),
+        max_cross_gpu_iters: int = 40,
+    ) -> np.ndarray:
+        """Cross-GPU wave-level min-max packing with Reverse-LPT shaping
+        (``Cold-W0 / Hot-W1 / Cool-W2`` for uniform 3-wave pipelines).
+
+        Operates on Step-3 post-GPU-packing assignments ``pphy2phy`` of shape
+        ``[num_layers * num_nodes, phy_per_node]`` and returns an updated
+        ``pphy2phy`` of identical shape that:
+        1. Preserves every node's exact multiset of physical experts (strictly
+           intra-node bijection, zero cross-node leakage).
+        2. Preserves ``wave_caps`` slot layout (e.g. ``6+6+6``) and never
+           increases any layer's max per-GPU total load above Step-3's
+           ``orig_max_gpu``.
+        3. For uniform 3-wave pipelines (``wave_caps = (c, c, c)``, ``c >= 2``),
+           routes each GPU's hottest experts into the fully overlapped middle
+           wave ``W1`` while flattening exposed head ``W0`` (dispatch) and tail
+           ``W2`` (combine) across all ``num_gpus`` GPUs.
+        4. Minimizes the cross-GPU weighted critical-path wave peak sum
+           ``sum_w crit_w[w] * max_r L(r, w)`` via deterministic intra-GPU and
+           intra-node cross-GPU 1-swaps.
+        """
+        num_waves = len(wave_caps)
+        phy_per_gpu = sum(wave_caps)
+        gpus_per_node = num_gpus // num_nodes
+        if num_waves < 2 or phy_per_gpu <= 1 or num_gpus <= 0:
+            return pphy2phy
+
+        starts = np.zeros(num_waves, dtype=np.int64)
+        acc = 0
+        for wi, wc in enumerate(wave_caps):
+            starts[wi] = acc
+            acc += wc
+        ends = starts + np.array(wave_caps, dtype=np.int64)
+
+        p2p_all = pphy2phy.reshape(num_layers, num_gpus, phy_per_gpu).copy()
+        w_all = (
+            np.take_along_axis(tokens_per_phy, pphy2phy, axis=1)
+            .reshape(num_layers, num_gpus, phy_per_gpu)
+            .astype(np.float64, copy=True)
+        )
+
+        is_uniform_3w = (
+            num_waves == 3 and len(set(wave_caps)) == 1 and wave_caps[0] >= 2
+        )
+        if is_uniform_3w:
+            base_shares = np.array(target_shares_3w, dtype=np.float64)
+            base_shares /= base_shares.sum()
+            # Route hottest experts to W1 (middle) -> W2 (tail) -> W0 (head)
+            wave_prio = (1, 2, 0)
+            # Emphasize exposed W0 dispatch and W2 combine peaks
+            crit_w = np.array([1.25, 1.0, 1.15], dtype=np.float64)
+        else:
+            base_shares = np.array(wave_caps, dtype=np.float64) / float(phy_per_gpu)
+            wave_prio = tuple(range(num_waves))
+            crit_w = np.ones(num_waves, dtype=np.float64)
+
+        def _top3_for_col(
+            col: np.ndarray,
+        ) -> tuple[float, int, float, int, float]:
+            """Return (max1, idx1, max2, idx2, max3) in O(R) without allocations."""
+            m1 = m2 = m3 = -1.0
+            i1 = i2 = -1
+            for r_idx in range(col.shape[0]):
+                v = float(col[r_idx])
+                if v > m1:
+                    m3 = m2
+                    m2, i2 = m1, i1
+                    m1, i1 = v, r_idx
+                elif v > m2:
+                    m3 = m2
+                    m2, i2 = v, r_idx
+                elif v > m3:
+                    m3 = v
+            return m1, i1, m2, i2, m3
+
+        def _other_max_excl1(
+            top3: tuple[float, int, float, int, float], excl: int
+        ) -> float:
+            m1, i1, m2, _, _ = top3
+            return m2 if excl == i1 else m1
+
+        def _other_max_excl2(
+            top3: tuple[float, int, float, int, float], e1: int, e2: int
+        ) -> float:
+            m1, i1, m2, i2, m3 = top3
+            if i1 != e1 and i1 != e2:
+                return m1
+            if i2 != e1 and i2 != e2:
+                return m2
+            return m3
+
+        for layer_idx in range(num_layers):
+            wl = w_all[layer_idx]
+            pl = p2p_all[layer_idx]
+            gpu_totals = wl.sum(axis=1)
+            mean_gpu = float(gpu_totals.mean())
+            if mean_gpu <= 0.0:
+                continue
+            orig_max_gpu = float(gpu_totals.max())
+            eps = 1e-9 * max(mean_gpu, 1.0)
+
+            # Adaptive target shares when a single super-hot expert exceeds
+            # base_shares[1] * mean_gpu so W1 absorbs the spike cleanly.
+            shares = base_shares.copy()
+            if is_uniform_3w:
+                max_single = float(wl.max())
+                if max_single > shares[1] * mean_gpu:
+                    w1_t = min(0.50, max_single / mean_gpu + 0.03)
+                    rem = 1.0 - w1_t
+                    shares = np.array([rem * 0.47, w1_t, rem * 0.53], dtype=np.float64)
+            targets = shares * mean_gpu
+
+            # Step 1: Deterministic Reverse-LPT per GPU targeting global targets
+            new_wl = np.empty_like(wl)
+            new_pl = np.empty_like(pl)
+            wave_loads = np.zeros((num_gpus, num_waves), dtype=np.float64)
+            for r in range(num_gpus):
+                order = np.argsort(-wl[r], kind="stable")
+                w_sum = np.zeros(num_waves, dtype=np.float64)
+                w_cnt = np.zeros(num_waves, dtype=np.int64)
+                for idx in order:
+                    wt = float(wl[r, idx])
+                    best_w = -1
+                    best_score = np.inf
+                    for w in wave_prio:
+                        if w_cnt[w] >= wave_caps[w]:
+                            continue
+                        sc = (w_sum[w] + wt) / max(float(targets[w]), 1e-12)
+                        if sc < best_score - 1e-12:
+                            best_score = sc
+                            best_w = w
+                    pos = int(starts[best_w] + w_cnt[best_w])
+                    new_wl[r, pos] = wt
+                    new_pl[r, pos] = pl[r, idx]
+                    w_sum[best_w] += wt
+                    w_cnt[best_w] += 1
+                wave_loads[r] = w_sum
+
+            # Step 2: Fast vectorized intra-GPU 1-swap pulling waves toward
+            # global cluster targets (asymmetric penalty on above-target peaks).
+            for r in range(num_gpus):
+                w_sum = wave_loads[r]
+                row_w = new_wl[r]
+                row_p = new_pl[r]
+                for _ in range(12):
+                    best_delta = -eps
+                    best_swap: tuple[int, int, int, int] | None = None
+                    for wa in range(num_waves):
+                        sa, ea = int(starts[wa]), int(ends[wa])
+                        da = float(w_sum[wa] - targets[wa])
+                        cwa = float(crit_w[wa])
+                        pa = cwa * (2.0 if da > 0.0 else 1.0)
+                        slice_a = row_w[sa:ea]
+                        for wb in range(wa + 1, num_waves):
+                            sb, eb = int(starts[wb]), int(ends[wb])
+                            db = float(w_sum[wb] - targets[wb])
+                            cwb = float(crit_w[wb])
+                            pb = cwb * (2.0 if db > 0.0 else 1.0)
+                            old_c = pa * da * da + pb * db * db
+                            diff = slice_a[:, None] - row_w[None, sb:eb]
+                            nda = da - diff
+                            ndb = db + diff
+                            npa = np.where(nda > 0.0, cwa * 2.0, cwa)
+                            npb = np.where(ndb > 0.0, cwb * 2.0, cwb)
+                            delta_mat = (npa * nda * nda + npb * ndb * ndb) - old_c
+                            fidx = int(np.argmin(delta_mat))
+                            dmin = float(delta_mat.ravel()[fidx])
+                            if dmin < best_delta:
+                                best_delta = dmin
+                                ia, ib = divmod(fidx, wave_caps[wb])
+                                best_swap = (wa, wb, sa + ia, sb + ib)
+                    if best_swap is None:
+                        break
+                    wa, wb, i1, i2 = best_swap
+                    v1, v2 = float(row_w[i1]), float(row_w[i2])
+                    row_w[i1], row_w[i2] = v2, v1
+                    p1, p2 = int(row_p[i1]), int(row_p[i2])
+                    row_p[i1], row_p[i2] = p2, p1
+                    w_sum[wa] += v2 - v1
+                    w_sum[wb] += v1 - v2
+
+            # Step 3: Cross-GPU wave-level min-max optimization using O(1) top-3
+            # peak tracking (zero per-swap mask allocations).
+            gpu_sums = wave_loads.sum(axis=1)
+            min_gain = 1e-7 * mean_gpu
+            for _ in range(max_cross_gpu_iters):
+                top3_by_w = [_top3_for_col(wave_loads[:, w]) for w in range(num_waves)]
+                w_max_vec = np.array([t[0] for t in top3_by_w], dtype=np.float64)
+                w_mean_vec = np.maximum(wave_loads.mean(axis=0), 1e-12)
+                imbalance_score = crit_w * (w_max_vec / w_mean_vec)
+
+                improved = False
+                for w_star_np in np.argsort(-imbalance_score, kind="stable"):
+                    w_star = int(w_star_np)
+                    cur_max, r_max, _, _, _ = top3_by_w[w_star]
+                    if r_max < 0:
+                        continue
+                    s_w, e_w = int(starts[w_star]), int(ends[w_star])
+                    slice_rmax = new_wl[r_max, s_w:e_w]
+                    cw_star = float(crit_w[w_star])
+                    other_max_w1_single = (
+                        _other_max_excl1(top3_by_w[w_star], r_max)
+                        if num_gpus > 1
+                        else 0.0
+                    )
+
+                    best_gain = min_gain
+                    best_action: tuple | None = None
+
+                    # (a) Intra-GPU peak shaving on straggler GPU r_max
+                    for w2 in range(num_waves):
+                        if w2 == w_star:
+                            continue
+                        s2, e2 = int(starts[w2]), int(ends[w2])
+                        diff = slice_rmax[:, None] - new_wl[r_max, None, s2:e2]
+                        new_w1 = cur_max - diff
+                        new_w2 = float(wave_loads[r_max, w2]) + diff
+                        other_max_w2 = (
+                            _other_max_excl1(top3_by_w[w2], r_max)
+                            if num_gpus > 1
+                            else 0.0
+                        )
+                        new_gmax1 = np.maximum(other_max_w1_single, new_w1)
+                        new_gmax2 = np.maximum(other_max_w2, new_w2)
+                        gain = cw_star * (cur_max - new_gmax1) + float(crit_w[w2]) * (
+                            float(w_max_vec[w2]) - new_gmax2
+                        )
+                        if is_uniform_3w and w_star == 1 and w2 == 0:
+                            gain = np.where(new_w2 <= new_w1, gain, -1.0)
+                        fidx = int(np.argmax(gain))
+                        gval = float(gain.ravel()[fidx])
+                        if gval > best_gain:
+                            best_gain = gval
+                            ia, ib = divmod(fidx, wave_caps[w2])
+                            best_action = (
+                                "intra",
+                                r_max,
+                                w_star,
+                                w2,
+                                s_w + ia,
+                                s2 + ib,
+                            )
+
+                    # (b) Intra-node cross-GPU 1-swap (keeps locality & orig_max_gpu)
+                    if gpus_per_node > 1:
+                        node_id = r_max // gpus_per_node
+                        n_lo = node_id * gpus_per_node
+                        n_hi = n_lo + gpus_per_node
+                        g1_cur = float(gpu_sums[r_max])
+                        for r2 in range(n_lo, n_hi):
+                            if r2 == r_max:
+                                continue
+                            g2_cur = float(gpu_sums[r2])
+                            rest_max_w1 = (
+                                _other_max_excl2(top3_by_w[w_star], r_max, r2)
+                                if num_gpus > 2
+                                else 0.0
+                            )
+                            r2_w1_val = float(wave_loads[r2, w_star])
+                            for w2 in range(num_waves):
+                                s2, e2 = int(starts[w2]), int(ends[w2])
+                                diff = slice_rmax[:, None] - new_wl[r2, None, s2:e2]
+                                valid = (
+                                    (diff > eps)
+                                    & (g1_cur - diff <= orig_max_gpu + eps)
+                                    & (g2_cur + diff <= orig_max_gpu + eps)
+                                )
+                                if not np.any(valid):
+                                    continue
+                                new_w1 = cur_max - diff
+                                new_w2 = float(wave_loads[r2, w2]) + diff
+                                if w2 == w_star:
+                                    new_gmax1 = np.maximum(
+                                        rest_max_w1, np.maximum(new_w1, new_w2)
+                                    )
+                                    gain = cw_star * (cur_max - new_gmax1)
+                                else:
+                                    rest_max_w2 = (
+                                        _other_max_excl2(top3_by_w[w2], r_max, r2)
+                                        if num_gpus > 2
+                                        else 0.0
+                                    )
+                                    other_w1 = max(rest_max_w1, r2_w1_val)
+                                    other_w2 = max(
+                                        rest_max_w2, float(wave_loads[r_max, w2])
+                                    )
+                                    new_gmax1 = np.maximum(other_w1, new_w1)
+                                    new_gmax2 = np.maximum(other_w2, new_w2)
+                                    gain = cw_star * (cur_max - new_gmax1) + float(
+                                        crit_w[w2]
+                                    ) * (float(w_max_vec[w2]) - new_gmax2)
+                                    if is_uniform_3w and w2 == 0:
+                                        valid &= (
+                                            new_w2 <= float(wave_loads[r2, 1]) + eps
+                                        )
+                                scores = np.where(valid, gain, -1.0)
+                                fidx = int(np.argmax(scores))
+                                gval = float(scores.ravel()[fidx])
+                                if gval > best_gain:
+                                    best_gain = gval
+                                    ia, ib = divmod(fidx, wave_caps[w2])
+                                    best_action = (
+                                        "cross",
+                                        r_max,
+                                        r2,
+                                        w_star,
+                                        w2,
+                                        s_w + ia,
+                                        s2 + ib,
+                                    )
+
+                    if best_action is not None:
+                        if best_action[0] == "intra":
+                            _, r, wa, wb, i1, i2 = best_action
+                            v1, v2 = float(new_wl[r, i1]), float(new_wl[r, i2])
+                            new_wl[r, i1], new_wl[r, i2] = v2, v1
+                            p1, p2 = int(new_pl[r, i1]), int(new_pl[r, i2])
+                            new_pl[r, i1], new_pl[r, i2] = p2, p1
+                            wave_loads[r, wa] += v2 - v1
+                            wave_loads[r, wb] += v1 - v2
+                        else:
+                            _, r1, r2, wa, wb, i1, i2 = best_action
+                            v1, v2 = float(new_wl[r1, i1]), float(new_wl[r2, i2])
+                            new_wl[r1, i1], new_wl[r2, i2] = v2, v1
+                            p1, p2 = int(new_pl[r1, i1]), int(new_pl[r2, i2])
+                            new_pl[r1, i1], new_pl[r2, i2] = p2, p1
+                            wave_loads[r1, wa] += v2 - v1
+                            wave_loads[r2, wb] += v1 - v2
+                            gpu_sums[r1] += v2 - v1
+                            gpu_sums[r2] += v1 - v2
+                        improved = True
+                        break
+                if not improved:
+                    break
+
+            p2p_all[layer_idx] = new_pl
+
+        return p2p_all.reshape(pphy2phy.shape)
+
+    @classmethod
     def replicate_experts(
         cls, weight: np.ndarray, num_phy: int
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -385,22 +735,34 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         pphy2phy = inverse(phy2pphy)
         wave_caps = cls._compute_wave_caps(phy_experts_per_gpu, num_logical_experts)
         if wave_caps is not None:
-            # Capacity-aware N-bin LPT wave balancing: supports both uniform
-            # waves (e.g. 6+6+6) and D15 Draft uneven/2-wave (e.g. 4+3, 3+3).
-            pphy_w = np.take_along_axis(tokens_per_phy, pphy2phy, axis=1).reshape(
-                -1, phy_experts_per_gpu
-            )
-            wave_idx, wave_slot = cls._balanced_packing_capacities(pphy_w, wave_caps)
-            wave_starts = np.zeros(len(wave_caps), dtype=np.int64)
-            acc_start = 0
-            for _wi, _wc in enumerate(wave_caps):
-                wave_starts[_wi] = acc_start
-                acc_start += _wc
-            local_dest = wave_starts[wave_idx] + wave_slot
-            local_inv = inverse(local_dest)
-            pphy2phy = np.take_along_axis(
-                pphy2phy.reshape(-1, phy_experts_per_gpu), local_inv, axis=1
-            ).reshape(pphy2phy.shape)
+            if envs.VLLM_EPLB_WAVE_MINMAX:
+                pphy2phy = cls.pack_waves_minmax(
+                    tokens_per_phy,
+                    pphy2phy,
+                    num_layers=num_layers,
+                    num_nodes=num_nodes,
+                    num_gpus=num_gpus,
+                    wave_caps=wave_caps,
+                )
+            else:
+                # Capacity-aware N-bin LPT wave balancing: supports both uniform
+                # waves (e.g. 6+6+6) and Draft uneven/2-wave (e.g. 4+3, 3+3).
+                pphy_w = np.take_along_axis(tokens_per_phy, pphy2phy, axis=1).reshape(
+                    -1, phy_experts_per_gpu
+                )
+                wave_idx, wave_slot = cls._balanced_packing_capacities(
+                    pphy_w, wave_caps
+                )
+                wave_starts = np.zeros(len(wave_caps), dtype=np.int64)
+                acc_start = 0
+                for _wi, _wc in enumerate(wave_caps):
+                    wave_starts[_wi] = acc_start
+                    acc_start += _wc
+                local_dest = wave_starts[wave_idx] + wave_slot
+                local_inv = inverse(local_dest)
+                pphy2phy = np.take_along_axis(
+                    pphy2phy.reshape(-1, phy_experts_per_gpu), local_inv, axis=1
+                ).reshape(pphy2phy.shape)
 
         # Reorder node-local logical indices into the post-packing physical order.
         pphy2mlog = np.take_along_axis(phy2mlog, pphy2phy, axis=1)

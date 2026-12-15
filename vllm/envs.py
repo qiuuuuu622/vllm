@@ -315,6 +315,7 @@ if TYPE_CHECKING:
     VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE: int = 0
     VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL: int = 1
     VLLM_EPLB_MIN_MIGRATION_MATCH: bool = False
+    VLLM_EPLB_WAVE_MINMAX: bool = False
     VLLM_EPLB_GEMM_DIAG_INTERVAL: int = 0
     VLLM_EPLB_GEMM_DIAG_PATH: str = ""
     VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS: int | None = None
@@ -325,6 +326,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS: bool = False
     VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS: int = 0
+    VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX: bool = False
     VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
@@ -2665,6 +2667,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_EPLB_MIN_MIGRATION_MATCH", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Cross-GPU Wave-Level Min-Max EPLB + Reverse-LPT wave shaping
+    # (Cold-W0 / Hot-W1 / Cool-W2 for uniform 3-wave pipelines). Preserves node
+    # locality, wave slot layout, and per-GPU max load while cutting per-wave
+    # straggler max/mean and W0/W2 exposed comm load. Strictly opt-in.
+    "VLLM_EPLB_WAVE_MINMAX": lambda: (
+        os.environ.get("VLLM_EPLB_WAVE_MINMAX", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Step interval for opt-in D28 EPLB + Grouped GEMM + CG padding JSONL
     # diagnostics (0 = disabled with zero sync/hot-path overhead).
     "VLLM_EPLB_GEMM_DIAG_INTERVAL": lambda: max(
@@ -2747,6 +2757,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default 0 (disabled; preserves exact D27-B behavior).
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": lambda: max(
         0, int(os.getenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "0"))
+    ),
+    # Route Pre-Engram layers' (e.g. L0/L13) tail-wave C(last) RDMA combine
+    # onto the hardware-isolated comm GreenCtx stream (`comb_stream`, e.g.
+    # 16 SMs) using a matching <=comb_ctx_sms handle so Engram wkv / next layer
+    # pre-mHC compute overlaps cleanly with zero SM contention, while leaving
+    # all other layers' full-SM (e.g. 108-SM) C(last) untouched.
+    "VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
     ),
     # D15-WaveUnchain: isolate low-M shared_experts (e.g. Track 1B Fp8Gemv
     # grid=360 smem=99.7KB) onto hardware-disjoint moe_stream (ctx=3) so it

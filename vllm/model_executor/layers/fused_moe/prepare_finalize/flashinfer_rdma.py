@@ -1281,6 +1281,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline_moe_stream: torch.cuda.Stream | None = None,
         pipeline_moe_green_sms: int | None = None,
         pipeline_comm_green_sms: int | None = None,
+        pipeline_comb_green_sms: int | None = None,
+        pipeline_comm_last_buffer: Any = None,
         pipeline_last_combine_stream: torch.cuda.Stream | None = None,
         dispatch_out_cache: (
             dict[tuple[Any, ...], tuple[torch.Tensor, ...]] | None
@@ -1346,6 +1348,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_moe_stream = pipeline_moe_stream
         self._pipeline_moe_green_sms = pipeline_moe_green_sms
         self._pipeline_comm_green_sms = pipeline_comm_green_sms
+        self._pipeline_comb_green_sms = (
+            pipeline_comb_green_sms
+            if pipeline_comb_green_sms is not None
+            else (pipeline_comm_green_sms if not pipeline_comm_disjoint else None)
+        )
+        self._pipeline_comm_last_buffer = pipeline_comm_last_buffer
         self._pipeline_last_combine_stream = pipeline_last_combine_stream
         self._chunk_pipeline_comm_sms = chunk_pipeline_comm_sms
         self._pipeline_wave_local_counts = (
@@ -1356,6 +1364,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._pipeline_comm_disjoint = bool(pipeline_comm_disjoint)
         self._pipeline_disp_can_run_combine = bool(pipeline_disp_can_run_combine)
         self._expert_pipeline_accumulate_shared_output = False
+        self._expert_pipeline_pre_engram_layer = False
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
         self._expert_pipeline_defer_last_combine = False
@@ -1840,8 +1849,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_expert_pipeline_combine_accumulate(self) -> bool:
         """Whether every expert-pipeline RDMA buffer supports ``combine(...,
         accumulate=True)`` so shared_experts output can be accumulated in place."""
+        all_bufs = (
+            (*self.buffers, self._pipeline_comm_last_buffer)
+            if self._pipeline_comm_last_buffer is not None
+            else self.buffers
+        )
         return self._expert_pipeline and all(
-            self._buffer_supports_combine_accumulate(b) for b in self.buffers
+            self._buffer_supports_combine_accumulate(b) for b in all_bufs
         )
 
     def supports_chunk_pipeline_combine_accumulate(self) -> bool:
@@ -2590,29 +2604,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
         weights_f32 = topk_weights.to(torch.float32).contiguous()
 
-        dispatch_dtypes = tuple(b.dispatch_dtype for b in self.buffers)
-        wire_mxfp8, wire_fp8 = zip(
-            *(
-                self._wire_modes(b, quant_config, defer_input_quant)
-                for b in self.buffers
-            ),
-            strict=True,
-        )
-        x_mxfp8: torch.Tensor | None = None
-        x_mxfp8_scales: torch.Tensor | None = None
-        if prequantized_mxfp8:
-            if not all(wire_mxfp8):
-                raise ValueError(
-                    "Pre-quantized MXFP8 input requires raw MXFP8 RDMA dispatch "
-                    "on all expert-pipeline waves."
-                )
-            assert a1_scale is not None
-            x_mxfp8 = x_in
-            x_mxfp8_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
-        elif any(wire_mxfp8):
-            x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
-        planned = tuple(self._is_planned_reduction(b) for b in self.buffers)
-
         use_cuda_streams = a1.is_cuda and self._pipeline_comm_stream is not None
         compute_stream = current_stream() if use_cuda_streams else None
         disp_stream = self._pipeline_comm_stream if use_cuda_streams else None
@@ -2629,10 +2620,74 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and moe_stream is not None
             and moe_stream is not compute_stream
         )
+
+        # Resolve unchain / Pre-Engram C(last) plan on compute_stream before
+        # forking any side streams. Skip unchained C(last)-on-moe_stream on
+        # Engram layers that have a pending compute-stream post-MoE1 callback
+        # (engram.wkv), preventing cross-stream SM contention / deadlock.
+        _has_post_moe1_ovl = (
+            getattr(_PENDING_POST_MOE1_OVERLAP, "pending", None) is not None
+        )
+        is_pre_engram_layer = (
+            bool(getattr(self, "_expert_pipeline_pre_engram_layer", False))
+            or _has_post_moe1_ovl
+        )
+        pre_engram_comm_buf = self._pipeline_comm_last_buffer
+        pre_engram_comm_buf_sms = getattr(
+            getattr(pre_engram_comm_buf, "config", None), "combine_num_sms", None
+        )
+        use_pre_engram_comm_c_last = (
+            envs.VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX
+            and is_pre_engram_layer
+            and use_cuda_streams
+            and num_waves >= 2
+            and comb_stream is not None
+            and comb_stream is not compute_stream
+            and comb_stream is not moe_stream
+            and pre_engram_comm_buf is not None
+            and self._pipeline_comb_green_sms is not None
+            and (
+                not isinstance(pre_engram_comm_buf_sms, int)
+                or pre_engram_comm_buf_sms <= self._pipeline_comb_green_sms
+            )
+        )
+        active_buffers = (
+            (*self.buffers[:-1], pre_engram_comm_buf)
+            if use_pre_engram_comm_c_last
+            else self.buffers
+        )
+
+        dispatch_dtypes = tuple(b.dispatch_dtype for b in active_buffers)
+        wire_mxfp8, wire_fp8 = zip(
+            *(
+                self._wire_modes(b, quant_config, defer_input_quant)
+                for b in active_buffers
+            ),
+            strict=True,
+        )
+        x_mxfp8: torch.Tensor | None = None
+        x_mxfp8_scales: torch.Tensor | None = None
+        if prequantized_mxfp8:
+            if not all(wire_mxfp8):
+                raise ValueError(
+                    "Pre-quantized MXFP8 input requires raw MXFP8 RDMA dispatch "
+                    "on all expert-pipeline waves."
+                )
+            assert a1_scale is not None
+            x_mxfp8 = x_in
+            x_mxfp8_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
+        elif any(wire_mxfp8):
+            x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
+        planned = tuple(self._is_planned_reduction(b) for b in active_buffers)
+
         c_last_stream = (
-            self._pipeline_last_combine_stream
-            if use_cuda_streams and self._pipeline_last_combine_stream is not None
-            else comb_stream
+            comb_stream
+            if use_pre_engram_comm_c_last
+            else (
+                self._pipeline_last_combine_stream
+                if use_cuda_streams and self._pipeline_last_combine_stream is not None
+                else comb_stream
+            )
         )
         need_c_prev_sync = (
             use_cuda_streams
@@ -2644,14 +2699,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         c_mid_return_recv_hook = split_c_last or not use_moe_green_stream
 
-        # D15-WaveUnchain plan (all pre-resolved on compute_stream before forking)
-        # --- D17_UNCHAIN_POST_MOE1_OVL_GUARD ---
-        # Skip unchained C(last)-on-moe_stream on the 2 Engram layers that have a
-        # pending compute-stream post-MoE1 callback (engram.wkv), preventing
-        # 24-rank cross-stream SM contention / deadlock between C(last) and wkv.
-        _has_post_moe1_ovl = (
-            getattr(_PENDING_POST_MOE1_OVERLAP, "pending", None) is not None
-        )
         unchain_mode = _unchain_combine_mode()
         unchain_active = (
             use_cuda_streams
@@ -2715,11 +2762,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
 
         buf_last_comb_sms = getattr(
-            getattr(self.buffers[-1], "config", None), "combine_num_sms", None
+            getattr(active_buffers[-1], "config", None), "combine_num_sms", None
         )
         c_last_stream_mode = envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM
         comm_c_last_eligible = (
-            c_last_stream_mode == "comm"
+            not use_pre_engram_comm_c_last
+            and c_last_stream_mode == "comm"
             and use_cuda_streams
             and num_waves >= 2
             and not _has_post_moe1_ovl
@@ -2729,13 +2777,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and isinstance(buf_last_comb_sms, int)
             and buf_last_comb_sms <= self._pipeline_comm_green_sms
         )
-        # D28-B: Relax D27-B split shared_experts overlap so C(last) can run on
-        # primary-context `c_last_stream` with `VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS` SMs
-        # (e.g. 64 or 80) while keeping DISJOINT_COMM_GREEN_CTX=1 intact for
-        # earlier waves and overlapping shared_experts.w2 on compute/moe stream.
+        # Relax split shared_experts overlap so C(last) can run on
+        # primary-context `c_last_stream` with `VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS`
+        # SMs while keeping DISJOINT_COMM_GREEN_CTX=1 intact for earlier waves
+        # and overlapping shared_experts.w2 on compute/moe stream.
         c_last_split_sms = envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS
         c_last_split_eligible = (
-            can_split_shared_experts
+            not use_pre_engram_comm_c_last
+            and can_split_shared_experts
             and c_last_split_sms > 0
             and not comm_c_last_eligible
             and c_last_stream_mode in ("auto", "primary", "comm")
@@ -2766,7 +2815,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             c_last_split_eligible and self._pipeline_moe_green_sms is None
         )
         use_moe_stream_for_c_last = (
-            c_last_stream_mode in ("auto", "moe")
+            not use_pre_engram_comm_c_last
+            and c_last_stream_mode in ("auto", "moe")
             and not use_comm_stream_for_c_last
             and not c_last_split_eligible
             and unchain_active
@@ -2777,7 +2827,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        if use_comm_stream_for_c_last:
+        if use_pre_engram_comm_c_last:
+            effective_c_last_stream = comb_stream
+        elif use_comm_stream_for_c_last:
             effective_c_last_stream = disp_stream
         elif use_moe_stream_for_c_last:
             effective_c_last_stream = moe_stream
@@ -2821,7 +2873,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 raw_x=x_mxfp8 if wire_mxfp8[w] else None,
                 raw_scales=x_mxfp8_scales if wire_mxfp8[w] else None,
             )
-            for w, b in enumerate(self.buffers)
+            for w, b in enumerate(active_buffers)
         )
         global_scales = tuple(
             self._get_combine_global_scale_for_shape(
@@ -2834,7 +2886,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             if not planned[w] and self._needs_combine_global_scale(b)
             else None
-            for w, b in enumerate(self.buffers)
+            for w, b in enumerate(active_buffers)
         )
 
         if use_cuda_streams:
@@ -2860,7 +2912,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(_t, disp_stream)
 
         def _dispatch_wave(w: int) -> Any:
-            buf = self.buffers[w]
+            buf = active_buffers[w]
             w_weights = weights_f32 if planned[w] else None
             if wire_mxfp8[w]:
                 assert x_mxfp8 is not None and x_mxfp8_scales is not None
@@ -2885,7 +2937,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         ) -> Any:
             routing = (wave_ids[w], weights_f32, global_scales[w])
             return self._combine(
-                self.buffers[w],
+                active_buffers[w],
                 expert_out,
                 handle,
                 dest,
@@ -3227,7 +3279,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     # cannot oversubscribe or race with an earlier wave.
                     if (
                         is_last
-                        and (use_comm_stream_for_c_last or c_last_split_needs_prev_sync)
+                        and (
+                            use_comm_stream_for_c_last
+                            or c_last_split_needs_prev_sync
+                            or (
+                                use_pre_engram_comm_c_last
+                                and not self._pipeline_comm_disjoint
+                            )
+                        )
                         and w > 0
                     ):
                         for prev_w in range(w):
