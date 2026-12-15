@@ -13,6 +13,8 @@ recompiles. `tests/test_envs_compile_factors.py` fails on a fork env var read
 in `vllm/` without a declaration here.
 """
 
+from vllm.envs import KIMI_AKR_SUB_SWITCHES
+
 COMPILE_FACTORS: dict[str, str] = {
     # DeepSeek-V4.1 model paths.
     "VLLM_DSV41_TOKEN_PARALLEL": "Token-parallel decoder layers and their "
@@ -273,6 +275,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS": "Count zeroing in the AKR DSA "
     "score top-k kernel.",
     "VLLM_KIMI_AKR_SHARED_AT": "Where AKR runs the shared expert.",
+    **dict.fromkeys(
+        KIMI_AKR_SUB_SWITCHES,
+        "AKR per-kernel sub-switch: picks a kernel the compiled graph calls.",
+    ),
     "AITER_CONFIG_FMOE": "AITER tuned fused-MoE configuration: selects the "
     "fused MoE kernel (unregistered).",
     "AITER_SITUV2_A4W4": "AITER SituV2 A4W4 MoE kernel override (unregistered).",

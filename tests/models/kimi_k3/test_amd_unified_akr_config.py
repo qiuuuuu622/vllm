@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import vllm.envs as envs
 from vllm.config.kernel import AmdKernelsConfig, KernelConfig
 from vllm.models.kimi_k3.amd import (
     akr_attnres,
@@ -18,7 +19,9 @@ from vllm.models.kimi_k3.amd import (
     akr_dsa,
     akr_lmhead,
     akr_moe,
+    akr_nonlayer,
     akr_sampling,
+    akr_switch,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -54,6 +57,21 @@ def test_amd_kernels_config_compile_factors_and_routes() -> None:
     kc = KernelConfig(amd_kernels=cfg_custom)
     assert kc.amd_kernels.enabled is True
     assert kc.amd_kernels.disabled_routes == ["draft", "indexer"]
+
+
+def test_akr_sub_switches_are_registered() -> None:
+    """Every per-kernel `VLLM_KIMI_AKR_<NAME>` switch a reader looks up is a
+    registered env var, so `getattr(envs, ...)` never misses one."""
+    names = {
+        f"VLLM_KIMI_AKR_{name}"
+        for module in (akr_dsa, akr_nonlayer, akr_switch)
+        for name in module.SWITCHES
+    } | {
+        "VLLM_KIMI_AKR_PREFILL_TABLE_BUCKET",
+        "VLLM_KIMI_AKR_INDEXER_SCORE",
+        "VLLM_KIMI_AKR_INDEXER_TOPK",
+    }
+    assert names == set(envs.KIMI_AKR_SUB_SWITCHES)
 
 
 def test_akr_config_unavailable_without_k31_submodule() -> None:
