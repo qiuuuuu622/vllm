@@ -668,11 +668,11 @@ def _add_wave_combine_outputs(
     return out
 
 
-_D15_SHARED_ON_MOE_STREAM_MAX_TOKENS = 64
+_SHARED_ON_MOE_STREAM_MAX_TOKENS = 64
 
 
-def _d15_unchain_combine_mode() -> str:
-    raw = envs.VLLM_D15_UNCHAIN_COMBINE
+def _unchain_combine_mode() -> str:
+    raw = envs.VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE
     if raw in ("", "0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "on", "auto"):
@@ -684,8 +684,8 @@ def _d15_unchain_combine_mode() -> str:
     return "off"
 
 
-def _d15_d0_before_shared_mode() -> str:
-    raw = envs.VLLM_D15_D0_BEFORE_SHARED
+def _dispatch_before_shared_mode() -> str:
+    raw = envs.VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED
     if raw in ("", "0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "on", "auto"):
@@ -712,54 +712,58 @@ def apply_rdma_combine_micro_and_lsa_env(
     """
     target: Any = os.environ if env is None else env
     micro_val = (
-        str(envs.VLLM_D26_RDMA_COMBINE_MICRO_OPT)
-        if combine_micro_opt is None
-        else str(combine_micro_opt)
-    ).strip().lower()
+        (
+            str(envs.VLLM_FLASHINFER_RDMA_COMBINE_MICRO)
+            if combine_micro_opt is None
+            else str(combine_micro_opt)
+        )
+        .strip()
+        .lower()
+    )
     lsa_val = (
-        str(envs.VLLM_D26_RDMA_LSA_P2P)
-        if lsa_p2p is None
-        else str(lsa_p2p)
-    ).strip().lower()
+        (str(envs.VLLM_FLASHINFER_RDMA_LSA_P2P) if lsa_p2p is None else str(lsa_p2p))
+        .strip()
+        .lower()
+    )
     fast_copy_val = (
-        bool(envs.VLLM_D27_RDMA_LSA_FAST_COPY)
+        bool(envs.VLLM_FLASHINFER_RDMA_LSA_FAST_COPY)
         if lsa_fast_copy is None
         else bool(lsa_fast_copy)
     )
     max_local_peers_val = (
-        int(envs.VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS)
+        int(envs.VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS)
         if lsa_max_local_peers is None
         else int(lsa_max_local_peers)
     )
 
     desired: dict[str, str] = {}
     if micro_val in ("1", "true", "on", "yes", "auto"):
-        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "auto"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "auto"
     elif micro_val in ("all", "w01"):
-        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "all"
-        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "1"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "all"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "1"
     elif micro_val in ("chunk4", "4", "force_chunk4"):
-        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "chunk4"
-        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "chunk4"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "chunk4"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "chunk4"
     elif micro_val in ("w01_chunk8", "chunk8", "8"):
-        desired["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] = "auto"
-        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "w01_chunk8"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "auto"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "w01_chunk8"
     elif micro_val == "force_chunk8":
-        desired["FLASHINFER_D27_COMBINE_MICRO_W01"] = "force_chunk8"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "force_chunk8"
 
     if lsa_val in ("1", "true", "on", "yes", "intra", "intra_node"):
-        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "intra"
+        desired["FLASHINFER_RDMA_LSA_P2P"] = "intra"
     elif lsa_val in ("same_numa", "numa", "local_numa"):
-        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "same_numa"
+        desired["FLASHINFER_RDMA_LSA_P2P"] = "same_numa"
     elif lsa_val in ("same_switch", "switch", "pix"):
-        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "same_switch"
+        desired["FLASHINFER_RDMA_LSA_P2P"] = "same_switch"
     elif lsa_val in ("all", "hybrid"):
-        desired["FLASHINFER_D26_RDMA_LSA_P2P"] = "all"
+        desired["FLASHINFER_RDMA_LSA_P2P"] = "all"
 
     if fast_copy_val:
-        desired["FLASHINFER_D27_RDMA_LSA_FAST_COPY"] = "1"
+        desired["FLASHINFER_RDMA_LSA_FAST_COPY"] = "1"
     if max_local_peers_val > 0:
-        desired["FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS"] = str(max_local_peers_val)
+        desired["FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS"] = str(max_local_peers_val)
 
     applied: dict[str, str] = {}
     for key, value in desired.items():
@@ -1064,7 +1068,7 @@ def _quantize_mxfp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     num_rows, hidden = x.shape
     assert hidden % (RDMA_MXFP8_GROUP_SIZE * 4) == 0
     packed_groups = hidden // (RDMA_MXFP8_GROUP_SIZE * 4)
-    # OPT16_M16_ZEROPAD: pad large-M unaligned MXFP8 codes for shared_gu single-launch cuBLASLt
+    # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: pad large-M unaligned MXFP8 codes for shared_gu single-launch cuBLASLt
     # while keeping exact logical `[num_rows, hidden]` shape for RDMA dispatch.
     out: torch.Tensor | None = None
     if (
@@ -1075,20 +1079,22 @@ def _quantize_mxfp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            _attach_opt16_padded_2d,
-            _opt16_m16_zeropad_enabled,
+            _attach_m16_padded_2d,
+            _m16_zeropad_enabled,
         )
 
-        if _opt16_m16_zeropad_enabled():
+        if _m16_zeropad_enabled():
             m_pad = (num_rows + 15) & ~15
             out_buf = torch.empty(
                 (m_pad, hidden), dtype=torch.float8_e4m3fn, device=x.device
             )
             out_buf[num_rows:].zero_()
             out = out_buf[:num_rows]
-            _attach_opt16_padded_2d(out, out_buf)
+            _attach_m16_padded_2d(out, out_buf)
     if out is None:
-        out = torch.empty((num_rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+        out = torch.empty(
+            (num_rows, hidden), dtype=torch.float8_e4m3fn, device=x.device
+        )
     scales = torch.empty((num_rows, packed_groups), dtype=torch.int32, device=x.device)
     _quantize_mxfp8_packed_into(x, out, scales)
     return out, scales
@@ -1396,9 +1402,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     "(got %s); falling back to padded dispatch layout.",
                     self._experts_per_token,
                 )
-            elif not all(
-                self._buf_supports_compact_dispatch(b) for b in self.buffers
-            ):
+            elif not all(self._buf_supports_compact_dispatch(b) for b in self.buffers):
                 logger.warning_once(
                     "compact_dispatch=True requires RDMA buffers supporting "
                     "dispatch(..., compact=True); falling back to padded layout."
@@ -1734,7 +1738,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def _disable_compact_dispatch_fallback(self, reason: str) -> None:
         logger.warning_once(
-            "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 %s; falling back to padded "
+            "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 %s; falling back to padded "
             "dispatch layout.",
             reason,
         )
@@ -1793,11 +1797,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         """Accept pre-quantized MXFP8 rows (`float8_e4m3fn [T, H]` + compact
         UE8M0 scales) directly in `run_expert_pipeline` AND (under D18) in
         `run_chunk_pipeline` when every buffer uses raw MXFP8 RDMA dispatch."""
-        # D18_PREFILL_QUANT_FUSION
+        # VLLM_PREFILL_QUANT_FUSION
         allow_chunk = (
             getattr(self, "_chunk_pipeline", False)
-            and envs.VLLM_D18_PREFILL_QUANT_FUSION
-            and envs.VLLM_D18_PREFILL_MHC_MXFP8
+            and envs.VLLM_PREFILL_QUANT_FUSION
+            and envs.VLLM_DSV41_PREFILL_MHC_MXFP8
         )
         return (
             (getattr(self, "_expert_pipeline", False) or allow_chunk)
@@ -1981,7 +1985,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if active <= 0:
                 return None
             target = device_sms - active
-            return None if target >= device_sms else max(max(1, device_sms // 2), target)
+            return (
+                None if target >= device_sms else max(max(1, device_sms // 2), target)
+            )
 
         if chunk_idx == 0:
             return _cap(disp_sms), _cap(disp_sms)
@@ -2363,9 +2369,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     ) -> tuple[int, ...]:
         num_waves = len(self.buffers)
         if num_waves < 2:
-            raise ValueError(
-                f"Expert pipeline requires >= 2 waves, got {num_waves}."
-            )
+            raise ValueError(f"Expert pipeline requires >= 2 waves, got {num_waves}.")
         if self._pipeline_wave_local_counts is not None:
             counts = self._pipeline_wave_local_counts
             if (
@@ -2414,7 +2418,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             return ()
         cache = self._pipeline_dispatch_out_cache
         key = (
-            "__d15_combine_stage__",
+            "__combine_stage__",
             str(device),
             dtype,
             hidden_size,
@@ -2441,7 +2445,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return tuple(buf[i, :num_tokens] for i in range(num_stages))
 
     def _maybe_preallocate_combine_stage_outs(self) -> None:
-        if not self._expert_pipeline or _d15_unchain_combine_mode() == "off":
+        if not self._expert_pipeline or _unchain_combine_mode() == "off":
             return
         buf0 = self.buffers[0]
         hidden = getattr(buf0, "hidden", None)
@@ -2464,11 +2468,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             device=device,
         )
 
-    def _consume_d15_precomputed_wave_ids(
+    def _consume_precomputed_wave_ids(
         self, topk_ids: torch.Tensor, num_waves: int
     ) -> tuple[torch.Tensor, ...] | None:
-        # D15_FUSED_TOPK_EPLB_SPLIT: reuse pre-split wave ids from fused router
-        pre = getattr(self, "_d15_precomputed_wave_ids", None)
+        # VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT: reuse pre-split wave ids from fused router
+        pre = getattr(self, "_precomputed_wave_ids", None)
         if pre is None:
             return None
         full_topk, waves_buf = pre
@@ -2516,14 +2520,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline (strictly 1.0x weight reads, 100% FULL CUDA Graph safe).
 
         Supports D15-WaveUnchain:
-          - `VLLM_D15_UNCHAIN_COMBINE`: runs C(last) on hardware-disjoint
+          - `VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE`: runs C(last) on hardware-disjoint
             compute GreenCtx `moe_stream` (and optionally C1 on `disp_stream`
             after D2) into persistent per-wave BF16 staging buffers, followed
             by 1-kernel FP32-accumulated BF16 reduction.
-          - `VLLM_D15_D0_BEFORE_SHARED`: isolates low-M `shared_experts`
+          - `VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED`: isolates low-M `shared_experts`
             (e.g. Track 1B `Fp8Gemv`) onto `moe_stream` (`ctx=3`) so D0 starts
             immediately on `disp_stream` (`ctx=2`).
-          - `VLLM_D15_DRAFT_EXPERT_PIPELINE`: supports uneven wave local counts
+          - `VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE`: supports uneven wave local counts
             such as `(4, 3)` for EP24 Draft 3L (`E_local=7`).
         """
         prequantized_mxfp8 = a1_scale is not None
@@ -2562,9 +2566,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         wave_local_counts = self._resolve_wave_local_counts(
             local_num_experts, global_num_experts
         )
-        wave_global_counts = tuple(
-            c * self.num_dispatchers_ for c in wave_local_counts
-        )
+        wave_global_counts = tuple(c * self.num_dispatchers_ for c in wave_local_counts)
         wave_starts_list: list[int] = []
         _acc = 0
         for _c in wave_local_counts:
@@ -2578,7 +2580,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         x_in = a1.contiguous()
         wave_ids = (
-            self._consume_d15_precomputed_wave_ids(topk_ids, num_waves)
+            self._consume_precomputed_wave_ids(topk_ids, num_waves)
             if len(set(wave_local_counts)) == 1
             else None
         )
@@ -2606,9 +2608,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
             assert a1_scale is not None
             x_mxfp8 = x_in
-            x_mxfp8_scales = _pack_mxfp8_scales_int32(
-                a1_scale, a1.size(0), hidden_size
-            )
+            x_mxfp8_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
         elif any(wire_mxfp8):
             x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
         planned = tuple(self._is_planned_reduction(b) for b in self.buffers)
@@ -2617,9 +2617,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         compute_stream = current_stream() if use_cuda_streams else None
         disp_stream = self._pipeline_comm_stream if use_cuda_streams else None
         comb_stream = (
-            (self._pipeline_combine_stream or disp_stream)
-            if use_cuda_streams
-            else None
+            (self._pipeline_combine_stream or disp_stream) if use_cuda_streams else None
         )
         moe_stream = (
             self._pipeline_moe_stream
@@ -2654,7 +2652,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         _has_post_moe1_ovl = (
             getattr(_PENDING_POST_MOE1_OVERLAP, "pending", None) is not None
         )
-        unchain_mode = _d15_unchain_combine_mode()
+        unchain_mode = _unchain_combine_mode()
         unchain_active = (
             use_cuda_streams
             and num_waves >= 2
@@ -2706,7 +2704,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             else (int(se_input.shape[0]) if se_input is not None else -1)
         )
         can_split_shared_experts = (
-            envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP
+            envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS
             and allow_split_shared_experts
             and not torch.compiler.is_compiling()
             and shared_experts is not None
@@ -2719,9 +2717,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         buf_last_comb_sms = getattr(
             getattr(self.buffers[-1], "config", None), "combine_num_sms", None
         )
-        c_last_stream_mode = (
-            envs.VLLM_D25_RDMA_C_LAST_STREAM
-        )
+        c_last_stream_mode = envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM
         comm_c_last_eligible = (
             c_last_stream_mode == "comm"
             and use_cuda_streams
@@ -2734,10 +2730,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and buf_last_comb_sms <= self._pipeline_comm_green_sms
         )
         # D28-B: Relax D27-B split shared_experts overlap so C(last) can run on
-        # primary-context `c_last_stream` with `VLLM_D28_C_LAST_SPLIT_SMS` SMs
+        # primary-context `c_last_stream` with `VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS` SMs
         # (e.g. 64 or 80) while keeping DISJOINT_COMM_GREEN_CTX=1 intact for
         # earlier waves and overlapping shared_experts.w2 on compute/moe stream.
-        c_last_split_sms = envs.VLLM_D28_C_LAST_SPLIT_SMS
+        c_last_split_sms = envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS
         c_last_split_eligible = (
             can_split_shared_experts
             and c_last_split_sms > 0
@@ -2798,7 +2794,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             device=output.device,
         )
 
-        d0_first_mode = _d15_d0_before_shared_mode()
+        d0_first_mode = _dispatch_before_shared_mode()
         run_shared_on_moe_stream = (
             use_cuda_streams
             and use_moe_green_stream
@@ -2807,7 +2803,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 d0_first_mode == "always"
                 or (
                     d0_first_mode == "auto"
-                    and a1.size(0) <= _D15_SHARED_ON_MOE_STREAM_MAX_TOKENS
+                    and a1.size(0) <= _SHARED_ON_MOE_STREAM_MAX_TOKENS
                 )
             )
         )
@@ -2876,9 +2872,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     x_mxfp8_scales,
                     w_weights,
                 )
-            return self._dispatch(
-                buf, x_in, wave_ids[w], wave_outs[w], None, w_weights
-            )
+            return self._dispatch(buf, x_in, wave_ids[w], wave_outs[w], None, w_weights)
 
         def _combine_wave(
             w: int,
@@ -3406,7 +3400,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             want_decode_defer = (
                 bool(getattr(self, "_expert_pipeline_defer_last_combine", False))
-                and envs.VLLM_D15_DECODE_OVERLAP_QKV_COMBINE > 0
+                and envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
                 and c_last_off_compute
                 and (c0_accumulate or merge_split_shared or shared_experts is None)
             )
@@ -3439,7 +3433,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if split_shared_out is not None:
                     _keepalive = (*_keepalive, split_shared_out)
 
-                class _D15UnchainDeferredJoin:
+                class _UnchainDeferredJoin:
                     __slots__ = ("events", "out", "stages", "_done")
 
                     def __init__(self, events, out, stages):
@@ -3461,7 +3455,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     PendingChunkCombine(
                         tensor_data_ptr=combine_out.data_ptr(),
                         ready_rows=0,
-                        done_event=_D15UnchainDeferredJoin(
+                        done_event=_UnchainDeferredJoin(
                             _join_events, combine_out, _reduce_extras
                         ),
                         keepalive=_keepalive,
@@ -3635,7 +3629,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 f"Hidden size {hidden_size} is not supported by FlashInfer "
                 f"RDMA MoE AlltoAll (supported: {self.SUPPORTED_HIDDEN_SIZES})."
             )
-        min_chunks = 1 if envs.VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK else 2
+        min_chunks = 1 if envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK else 2
         if num_chunks < min_chunks:
             raise ValueError(
                 f"run_chunk_pipeline requires num_chunks >= {min_chunks}, "
@@ -3699,7 +3693,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             for c in range(num_chunks)
         ]
-        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+        if envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
             from vllm.distributed.eplb.diag import record_step_actual_chunks
 
             record_step_actual_chunks([end - start for start, end in chunk_ranges])
@@ -3733,11 +3727,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    _attach_opt16_padded_2d,
-                    _opt16_m16_zeropad_enabled,
+                    _attach_m16_padded_2d,
+                    _m16_zeropad_enabled,
                 )
 
-                if _opt16_m16_zeropad_enabled():
+                if _m16_zeropad_enabled():
                     m_pad = (num_local_tokens + 15) & ~15
                     x_mxfp8_buf = torch.empty(
                         (m_pad, hidden_size),
@@ -3746,7 +3740,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                     x_mxfp8_buf[num_local_tokens:].zero_()
                     x_mxfp8 = x_mxfp8_buf[:num_local_tokens]
-                    _attach_opt16_padded_2d(x_mxfp8, x_mxfp8_buf)
+                    _attach_m16_padded_2d(x_mxfp8, x_mxfp8_buf)
             if x_mxfp8 is None:
                 x_mxfp8 = torch.empty(
                     (num_local_tokens, hidden_size),
@@ -3998,7 +3992,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_w2_fn = getattr(fused_experts, "apply_w2", None)
         has_split_w13_w2 = callable(apply_w13_fn) and callable(apply_w2_fn)
         prefetch_ahead = num_buf_slots - 1 if full_duplex else 1
-        split_w2_min_tokens = envs.VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS
+        split_w2_min_tokens = (
+            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS
+        )
         allow_split_w2 = (
             use_moe_green_stream
             and self._pipeline_moe_green_sms is not None
@@ -4113,9 +4109,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         if has_apply_with_num_sms
                         else (None, None)
                     )
-                if (
-                    chunk_w13_sms is not None or chunk_w2_sms is not None
-                ) and callable(apply_with_num_sms_fn):
+                if (chunk_w13_sms is not None or chunk_w2_sms is not None) and callable(
+                    apply_with_num_sms_fn
+                ):
                     sms_kwargs: dict[str, int | None] = {"num_sms": chunk_w13_sms}
                     if chunk_w2_sms != chunk_w13_sms:
                         sms_kwargs["w2_num_sms"] = chunk_w2_sms
@@ -4353,7 +4349,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(dispatch_topk_ids, last_comb_stream)
                 self._record_stream(weights_f32, last_comb_stream)
                 if expert_out_slots is not None:
-                    self._record_stream(expert_out_slots[last_idx % 2], last_comb_stream)
+                    self._record_stream(
+                        expert_out_slots[last_idx % 2], last_comb_stream
+                    )
                 register_pending_chunk_combine(
                     PendingChunkCombine(
                         tensor_data_ptr=combine_out.data_ptr(),
@@ -4569,9 +4567,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             if prequantized_mxfp8:
                 assert a1_scale is not None
                 x_q = x_in
-                x_scales = _pack_mxfp8_scales_int32(
-                    a1_scale, a1.size(0), hidden_size
-                )
+                x_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
             else:
                 x_q, x_scales = _quantize_mxfp8_packed(x_in)
             x_q_ref, x_scales_ref = x_q, x_scales

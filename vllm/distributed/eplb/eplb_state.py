@@ -947,7 +947,7 @@ class EplbState:
         locality_ep_size = 1
         locality_num_nodes = 1
         locality_same_node_ep_ranks: tuple[int, ...] | None = None
-        if envs.VLLM_D27_EPLB_NODE_LOCALITY:
+        if envs.VLLM_EPLB_NODE_LOCALITY:
             from .node_locality import (
                 compute_local_logical_maps,
                 propagate_locality_layer_state,
@@ -959,9 +959,7 @@ class EplbState:
                 init_p2l_cpu = (
                     initial_map
                     if initial_map is not None
-                    else torch.tensor(
-                        physical_to_logical_map_list, dtype=torch.long
-                    )
+                    else torch.tensor(physical_to_logical_map_list, dtype=torch.long)
                     .unsqueeze(0)
                     .expand(model.num_moe_layers, -1)
                 )
@@ -989,7 +987,7 @@ class EplbState:
                     model,
                     local_logical_to_physical_map,
                     local_replica_count,
-                    envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT,
+                    envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT,
                 )
 
         self._update_layer_should_record(log_stats=eplb_config.log_balancedness)
@@ -1120,7 +1118,7 @@ class EplbState:
 
         if log_stats:
             self._maybe_log_balancedness()
-        diag_interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+        diag_interval = envs.VLLM_EPLB_GEMM_DIAG_INTERVAL
         if diag_interval > 0:
             self._diag_collector.poll_and_write()
         log_due = (
@@ -1203,9 +1201,7 @@ class EplbState:
                         ms.physical_to_logical_map,
                         int(ms.logical_to_physical_map.shape[1]),
                     )
-                    for lp, ms in zip(
-                        synced_load_pass_list, self.model_states.values()
-                    )
+                    for lp, ms in zip(synced_load_pass_list, self.model_states.values())
                 ],
             )
         elif diag_interval > 0:
@@ -1383,11 +1379,11 @@ class EplbState:
         Recording is enabled when we are close to:
         1) The next rearrangement step, so the sliding window is ready.
         2) The next balancedness logging step, when log_stats is enabled.
-        3) The next opt-in D28 diag step, when VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0.
+        3) The next opt-in D28 diag step, when VLLM_EPLB_GEMM_DIAG_INTERVAL > 0.
         """
         if self._should_record_for_window(log_stats=log_stats):
             return True
-        diag_interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+        diag_interval = envs.VLLM_EPLB_GEMM_DIAG_INTERVAL
         return diag_interval > 0 and (self._diag_step + 1) % diag_interval == 0
 
     def _update_layer_should_record(self, log_stats: bool = False) -> None:
@@ -1577,7 +1573,7 @@ class EplbState:
                     ) / current_imbalance
                     min_gain = self.parallel_config.eplb_config.min_rearrange_gain
                     skip_rearrange = relative_improvement < min_gain
-                    if skip_rearrange and envs.VLLM_D27_EPLB_NODE_LOCALITY:
+                    if skip_rearrange and envs.VLLM_EPLB_NODE_LOCALITY:
                         from .node_locality import should_rearrange_for_locality
 
                         if should_rearrange_for_locality(
@@ -1634,7 +1630,7 @@ class EplbState:
                         eplb_model_state._commit_eplb_maps(
                             new_physical_to_logical_map=new_physical_to_logical_map,
                         )
-                        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+                        if envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
                             self._diag_collector.record_migration(
                                 model_name=eplb_model_state.model_name,
                                 old_physical_to_logical_map=old_physical_to_logical_map,
@@ -1719,7 +1715,7 @@ class EplbState:
         best_gain = (imbalance - 1.0) / imbalance
         min_gain = self.parallel_config.eplb_config.min_rearrange_gain
         skip = best_gain < min_gain
-        if skip and envs.VLLM_D27_EPLB_NODE_LOCALITY and num_nodes > 1:
+        if skip and envs.VLLM_EPLB_NODE_LOCALITY and num_nodes > 1:
             from .node_locality import should_rearrange_for_locality
 
             with gpu_sync_allowed():
@@ -1768,7 +1764,7 @@ class EplbState:
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
-        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+        if envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
             self._diag_collector.poll_and_write(block=True)
         worker = self.async_worker
         self.async_worker_stop.set()

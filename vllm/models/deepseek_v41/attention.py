@@ -84,8 +84,8 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.models.deepseek_v4.attention import fill_short_context_topk_indices
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
-    d19_kv_mxfp8_footer_insert_only,
-    d19_qrope64_inplace_only,
+    kv_mxfp8_footer_insert_only,
+    qrope64_inplace_only,
     fused_qrope_kv_mxfp8_footer_insert,
     rope_quant_insert,
 )
@@ -131,36 +131,36 @@ logger = init_logger(__name__)
 class _LowBatchReplicatedLinear(ReplicatedLinear):
     """Unquantized BF16 projection that takes the ll_bf16 GEMM at decode
     sizes (see `low_batch_bf16_gemm`), with optional D18 SM120 TMA Split-K
-    acceleration (`VLLM_D18_SM120_GATE_AUX=1`) above the `ll_bf16` cutoff."""
+    acceleration (`VLLM_SM120_GATE_GEMM_AUX=1`) above the `ll_bf16` cutoff."""
 
     def __init__(self, input_size: int, output_size: int, **kwargs) -> None:
         super().__init__(input_size, output_size, **kwargs)
         register_low_batch_shape(input_size, output_size, output_dtype=torch.bfloat16)
-        self._use_d18_aux_gate = False
+        self._use_aux_gate = False
         if (
             not envs.VLLM_BATCH_INVARIANT
-            and envs.VLLM_D18_SM120_GATE_AUX
+            and envs.VLLM_SM120_GATE_GEMM_AUX
             and self.weight.dtype == torch.bfloat16
         ):
             from vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm import (
-                d18_gate_mode,
-                supports_d18_sm120_gate_gemm,
+                gate_mode,
+                supports_sm120_gate_gemm,
             )
 
-            if d18_gate_mode() != "off" and supports_d18_sm120_gate_gemm(
+            if gate_mode() != "off" and supports_sm120_gate_gemm(
                 input_size, output_size
             ):
-                self._use_d18_aux_gate = True
+                self._use_aux_gate = True
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         out = low_batch_bf16_gemm(x, self.weight, x.dtype)
         if out is None:
-            if self._use_d18_aux_gate and x.dtype == torch.bfloat16:
+            if self._use_aux_gate and x.dtype == torch.bfloat16:
                 from vllm.model_executor.layers.fused_moe.router.gate_linear import (
-                    _cuda_d18_sm120_gate_gemm_op,
+                    _cuda_sm120_gate_gemm_op,
                 )
 
-                return _cuda_d18_sm120_gate_gemm_op(x, self.weight, False, False), None
+                return _cuda_sm120_gate_gemm_op(x, self.weight, False, False), None
             return super().forward(x)
         return out, None
 
@@ -930,7 +930,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             pending_mhc_tail is not None
             and 0 < pending_mhc_tail[0] < hidden_states.shape[0]
         ):
-            # D18_PREFILL_QUANT_FUSION
+            # VLLM_PREFILL_QUANT_FUSION
             ready_rows, finish_tail = pending_mhc_tail
             total_rows = int(hidden_states.shape[0])
             tail_rows = total_rows - ready_rows
@@ -958,19 +958,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             qr_total_m_pad = total_rows
             if use_fused_q_quant_split:
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    _d26_opt16_m16_min_tokens,
-                    _opt16_m16_zeropad_enabled,
+                    _m16_zeropad_min_tokens,
+                    _m16_zeropad_enabled,
                 )
                 from vllm.models.deepseek_v41.common.ops.query_quant import (
                     mxfp8_scale_bytes,
                 )
 
                 if (
-                    total_rows >= _d26_opt16_m16_min_tokens()
+                    total_rows >= _m16_zeropad_min_tokens()
                     and (total_rows % 16) != 0
                     and hidden_states.is_cuda
                     and not torch.cuda.is_current_stream_capturing()
-                    and _opt16_m16_zeropad_enabled()
+                    and _m16_zeropad_enabled()
                 ):
                     qr_total_m_pad = (total_rows + 15) & ~15
                 qo_buf_full = torch.empty(
@@ -1002,19 +1002,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             q_buf_full: torch.Tensor | None = None
             if use_split_wq_b:
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    _attach_opt16_padded_out,
-                    _d26_opt16_m16_min_tokens,
-                    _opt16_m16_zeropad_enabled,
+                    _attach_m16_padded_out,
+                    _m16_zeropad_min_tokens,
+                    _m16_zeropad_enabled,
                     apply_cublas_mxfp8_packed_linear_out,
                 )
 
-                # OPT16_M16_ZEROPAD: back split-overlap q_buf with 16-row padded tail storage
+                # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: back split-overlap q_buf with 16-row padded tail storage
                 # so unaligned head/tail chunks (e.g. 2703) run in 1 cuBLASLt launch.
                 q_n = int(self.wq_b.output_size_per_partition)
                 if (
-                    total_rows >= _d26_opt16_m16_min_tokens()
+                    total_rows >= _m16_zeropad_min_tokens()
                     and ((ready_rows % 16) != 0 or (tail_rows % 16) != 0)
-                    and _opt16_m16_zeropad_enabled()
+                    and _m16_zeropad_enabled()
                 ):
                     q_buf_alloc_rows = max(
                         total_rows,
@@ -1093,7 +1093,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 if q_buf is not None:
                     q_head_out = q_buf[:ready_rows]
                     if q_buf_full is not None and (ready_rows % 16) != 0:
-                        _attach_opt16_padded_out(
+                        _attach_m16_padded_out(
                             q_head_out, q_buf_full[: (ready_rows + 15) & ~15]
                         )
                     if qr_scale_h is None and self._try_prefill_wq_b_rope_out(
@@ -1133,7 +1133,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 and kv_buf is not None
             ):
                 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    _attach_opt16_padded_2d,
+                    _attach_m16_padded_2d,
                 )
                 from vllm.models.deepseek_v41.common.ops.query_quant import (
                     fused_q_kv_rmsnorm_quant,
@@ -1159,9 +1159,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 qr_scale_t = None
                 qo_full_view = qo_buf_full[:total_rows]
                 if qr_total_m_pad > total_rows:
-                    _attach_opt16_padded_2d(
-                        qo_full_view, qo_buf_full, scales_clean=True
-                    )
+                    _attach_m16_padded_2d(qo_full_view, qo_buf_full, scales_clean=True)
                 qr = QuantizedActivation(
                     qo_full_view,
                     qr_scales_buf,
@@ -1206,7 +1204,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             if q_buf is not None:
                 q_tail_out = q_buf[ready_rows:]
                 if q_buf_full is not None and (tail_rows % 16) != 0:
-                    _attach_opt16_padded_out(
+                    _attach_m16_padded_out(
                         q_tail_out,
                         q_buf_full[ready_rows : ready_rows + ((tail_rows + 15) & ~15)],
                     )
@@ -1223,10 +1221,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                                 self.wq_b, qr_t, q_tail_out
                             )
                         ):
-                            q_buf[ready_rows:].copy_(
-                                self._wq_b_proj(qr_t, qr_scale_t)
-                            )
-                        d19_qrope64_inplace_only(
+                            q_buf[ready_rows:].copy_(self._wq_b_proj(qr_t, qr_scale_t))
+                        qrope64_inplace_only(
                             q_tail_out.view(-1, self.n_local_heads, self.head_dim),
                             positions[ready_rows:],
                             self.rotary_emb.cos_sin_cache,
@@ -1258,9 +1254,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             if (
                 not (self.token_parallel and self.use_pcp)
                 and not q_box
-                and self._can_use_d16_overlap_v4(hidden_states)
+                and self._can_use_overlap_v4(hidden_states)
             ):
-                return self._forward_d16_overlap_v4(
+                return self._forward_overlap_v4(
                     hidden_states,
                     positions,
                     quantized_hidden_states=quantized_hidden_states,
@@ -1489,7 +1485,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
             use_b12x = self._query_quant_is_b12x
-            min_pad = 1024 if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
+            min_pad = 1024 if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096
             qr_quant, kv = fused_q_kv_rmsnorm_quant(
                 qr,
                 kv,
@@ -1825,27 +1821,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             indexer is not None
             and not self.use_pcp
             and aux_stream is not None
-            and (
-                _d16_ov_mode := envs.VLLM_D16_OVERLAP_INDEXER_WQB
-            )
-            > 0
+            and (_ov_mode := envs.VLLM_DSV41_OVERLAP_INDEXER_WQ_B) > 0
             and hidden_states.shape[0]
-            <= envs.VLLM_D16_OVERLAP_MAX_TOKENS
+            <= envs.VLLM_DSV41_OVERLAP_INDEXER_WQ_B_MAX_TOKENS
         ):
             # --- D17_BREAKABLE_CG_GUARD ---
             from vllm.compilation.breakable_cudagraph import (
                 BreakableCUDAGraphCapture,
             )
 
-            _d16_full_ok = (
-                _d16_ov_mode in (2, 3)
+            _full_ok = (
+                _ov_mode in (2, 3)
                 and not torch.compiler.is_compiling()
                 and isinstance(attn_metadata, dict)
                 and BreakableCUDAGraphCapture.current() is None
             )
-            if _d16_full_ok:
+            if _full_ok:
 
-                def _d16_indexer_full_path() -> None:
+                def _indexer_full_path() -> None:
                     nonlocal latent, cache_latent
                     if compressor is not None:
                         latent = compressor(kv_score, positions)
@@ -1865,20 +1858,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     )
                     if idx_q is not None:
                         assert idx_w is not None
-                        q_quant_d16 = (idx_q, idx_qs) if idx_qs is not None else idx_q
-                        indexer.indexer_op(hidden_states, q_quant_d16, None, idx_w)
+                        indexer_q_quant = (
+                            (idx_q, idx_qs) if idx_qs is not None else idx_q
+                        )
+                        indexer.indexer_op(hidden_states, indexer_q_quant, None, idx_w)
 
-                if _d16_ov_mode == 3 and not dbo_should_serialize_comm():
+                if _ov_mode == 3 and not dbo_should_serialize_comm():
                     q, _ = maybe_execute_in_parallel(
                         project_query_and_cache_kv,
-                        _d16_indexer_full_path,
+                        _indexer_full_path,
                         self.ln_events[0],
                         self.ln_events[1],
                         aux_stream,
                     )
                 else:
                     _, (q,) = execute_in_parallel(
-                        _d16_indexer_full_path,
+                        _indexer_full_path,
                         [project_query_and_cache_kv],
                         self.ln_events[0],
                         self.ln_events[1:2],
@@ -1898,7 +1893,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 )
                 return
 
-            def _d16_prep_aux():
+            def _prep_aux():
                 nonlocal latent, cache_latent
                 if compressor is not None:
                     latent = compressor(kv_score, positions)
@@ -1919,7 +1914,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
             q, indexer_result = maybe_execute_in_parallel(
                 project_query_and_cache_kv,
-                _d16_prep_aux,
+                _prep_aux,
                 self.ln_events[0],
                 self.ln_events[1],
                 aux_stream,
@@ -2022,18 +2017,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         return qr_kv
 
-    def _try_cublas_wq_b_opt13c(
+    def _try_cublas_wq_b(
         self, qr: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor | None:
         """Opt13C: route large-M `wq_b` (`N=32768`) to non-persistent cuBLASLt
         to prevent 188-CTA persistent `b12x` 2-wave cliffs when `_engram_lookup_kernel`
         occupies 8 SMs concurrently (e.g. L00 and unaligned L13)."""
-        mode = envs.VLLM_OPT13C_WQB_CUBLAS.lower()
+        mode = envs.VLLM_DSV41_WQ_B_CUBLAS.lower()
         if mode in ("0", "false", "no", "off"):
             return None
         if mode == "l0" and self.layer_id != 0:
             return None
-        if mode == "engram" and not getattr(self, "_opt13c_engram_in_flight", False):
+        if mode == "engram" and not getattr(self, "_engram_in_flight", False):
             return None
         if isinstance(qr, QuantizedActivation):
             qr_t: torch.Tensor = qr.data
@@ -2070,8 +2065,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         try:
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                 B12xMxfp8LinearKernel,
-                _attach_opt16_padded_out,
-                _opt16_m16_zeropad_enabled,
+                _attach_m16_padded_out,
+                _m16_zeropad_enabled,
                 apply_cublas_mxfp8_packed_linear_out,
             )
         except ImportError:
@@ -2091,11 +2086,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             else (qr if qr.is_contiguous() else qr.contiguous())
         )
         m = int(qr_t.shape[0])
-        if (m % 16) != 0 and _opt16_m16_zeropad_enabled():
+        if (m % 16) != 0 and _m16_zeropad_enabled():
             m_pad = (m + 15) & ~15
             q_out_full = torch.empty((m_pad, n), dtype=qr_out_dtype, device=qr_t.device)
             q_out = q_out_full[:m]
-            _attach_opt16_padded_out(q_out, q_out_full)
+            _attach_m16_padded_out(q_out, q_out_full)
         else:
             q_out = torch.empty((m, n), dtype=qr_out_dtype, device=qr_t.device)
         if apply_cublas_mxfp8_packed_linear_out(self.wq_b, qr_c, q_out):
@@ -2144,22 +2139,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> bool:
         """Env-gated Prefill `wq_b` + Q-RoPE64 fusion (default OFF).
 
-        - `VLLM_D19_PREFILL_WQB_OPT=1|rope`: b12x `(128,128,64)` swizzle-16
-          in-SMEM Q-RoPE64 epilogue (guarded against `_opt13c_engram_in_flight`
+        - `VLLM_PREFILL_WQ_B_MODE=1|rope`: b12x `(128,128,64)` swizzle-16
+          in-SMEM Q-RoPE64 epilogue (guarded against `_engram_in_flight`
           so L00/L13 stay on non-persistent cuBLASLt).
-        - `VLLM_D19_PREFILL_WQB_OPT=l2_stripe` or
-          `VLLM_D19_PREFILL_WQB_L2_STRIPE=1`: L2-striped cuBLASLt + immediate
+        - `VLLM_PREFILL_WQ_B_MODE=l2_stripe` or
+          `VLLM_PREFILL_WQ_B_L2_STRIPE=1`: L2-striped cuBLASLt + immediate
           L2-hot Q-RoPE64 per 128-row-aligned stripe.
         """
         try:
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                _d19_prefill_wqb_opt_mode,
+                _prefill_wq_b_mode,
                 apply_b12x_mxfp8_wqb_rope_out,
                 apply_cublas_mxfp8_wqb_l2_stripe_rope_out,
             )
         except ImportError:
             return False
-        mode = _d19_prefill_wqb_opt_mode()
+        mode = _prefill_wq_b_mode()
         if mode not in ("rope", "l2_stripe"):
             return False
         if not self._can_fuse_prefill_wq_b_rope():
@@ -2168,7 +2163,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if mode == "rope":
             # Opt13C protection: never run 188-CTA persistent b12x while
             # `_engram_lookup_kernel` occupies 8 SMs concurrently.
-            if getattr(self, "_opt13c_engram_in_flight", False):
+            if getattr(self, "_engram_in_flight", False):
                 return False
             return apply_b12x_mxfp8_wqb_rope_out(
                 self.wq_b,
@@ -2198,14 +2193,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> torch.Tensor | None:
         try:
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                _d19_prefill_wqb_opt_mode,
+                _prefill_wq_b_mode,
             )
         except ImportError:
             return None
-        mode = _d19_prefill_wqb_opt_mode()
+        mode = _prefill_wq_b_mode()
         if mode not in ("rope", "l2_stripe"):
             return None
-        if mode == "rope" and getattr(self, "_opt13c_engram_in_flight", False):
+        if mode == "rope" and getattr(self, "_engram_in_flight", False):
             return None
         qr_t = qr.data if isinstance(qr, QuantizedActivation) else qr
         if not isinstance(qr_t, torch.Tensor) or not qr_t.is_cuda or qr_t.ndim != 2:
@@ -2226,7 +2221,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> torch.Tensor:
         """Project normalized Q, bypassing quantization when already fused."""
         assert qr_scale is None, "ROCm-only path"
-        cublas_q = self._try_cublas_wq_b_opt13c(qr)
+        cublas_q = self._try_cublas_wq_b(qr)
         if cublas_q is not None:
             return cublas_q
         return self.wq_b(qr)
@@ -2280,8 +2275,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         return qr_kv, kv_score, indexer_weights
 
-    def _can_use_d16_overlap_v4(self, hidden_states: torch.Tensor) -> bool:
-        """Opt-in `VLLM_D16_OVERLAP_INDEXER_WQB=4`: full 3-stream pipelined DAG
+    def _can_use_overlap_v4(self, hidden_states: torch.Tensor) -> bool:
+        """Opt-in `VLLM_DSV41_OVERLAP_INDEXER_WQ_B=4`: full 3-stream pipelined DAG
         overlapping `compressor + _produce_k + insert_cache` (aux 0) and
         `weights_proj + indexer.forward_q + indexer_op` (aux 1) across the
         entire `fused_wqa_wkv -> _split_qkv_and_norm -> wq_b -> qnorm_rope_kv_insert`
@@ -2293,23 +2288,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             or dbo_should_serialize_comm()
         ):
             return False
-        ov_mode = envs.VLLM_D16_OVERLAP_INDEXER_WQB
+        ov_mode = envs.VLLM_DSV41_OVERLAP_INDEXER_WQ_B
         if ov_mode != 4:
             return False
-        # Multi-stream b12x split-K zero-elim (`B12X_D21_SPLITK_ZERO_ELIM != off`)
+        # Multi-stream b12x split-K zero-elim (`B12X_SPLITK_ZERO_ELIM != off`)
         # requires per-stream semaphore isolation in b12x to avoid deadlocking
         # when main (`wq_b` / `fused_wqa_wkv`) and aux (`indexer.wq_b` / `compressor`)
         # overlap concurrently.
-        ze_raw = os.environ.get("B12X_D21_SPLITK_ZERO_ELIM", "off").strip().lower()
+        ze_raw = os.environ.get("B12X_SPLITK_ZERO_ELIM", "off").strip().lower()
         if ze_raw not in ("", "0", "off", "false", "none"):
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                 _get_b12x_dense_gemm_mod,
             )
 
             dg = _get_b12x_dense_gemm_mod()
-            if not getattr(dg, "_D21_SPLITK_PER_STREAM_SEM", False):
+            if not getattr(dg, "_SPLITK_PER_STREAM_SEM", False):
                 return False
-        max_tokens = envs.VLLM_D16_OVERLAP_MAX_TOKENS
+        max_tokens = envs.VLLM_DSV41_OVERLAP_INDEXER_WQ_B_MAX_TOKENS
         if hidden_states.shape[0] > max_tokens:
             return False
         aux_streams = self.aux_stream_list
@@ -2322,7 +2317,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         return BreakableCUDAGraphCapture.current() is None
 
-    def _forward_d16_overlap_v4(
+    def _forward_overlap_v4(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
@@ -2450,8 +2445,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     aux1.wait_event(ev_k_ready)
                 if idx_q is not None:
                     assert idx_w is not None
-                    q_quant_d16 = (idx_q, idx_qs) if idx_qs is not None else idx_q
-                    indexer.indexer_op(hidden_states, q_quant_d16, None, idx_w)
+                    indexer_q_quant = (idx_q, idx_qs) if idx_qs is not None else idx_q
+                    indexer.indexer_op(hidden_states, indexer_q_quant, None, idx_w)
             ev_aux1_done.record(aux1)
 
         # 5. Main stream Stage B: `wq_b` + `_fused_qnorm_rope_kv_insert`,
@@ -2679,7 +2674,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     "page-footer V4.1 KV records pair only with standard Q RoPE"
                 )
                 if q_pre_roped and self.padded_heads == self.n_local_heads:
-                    d19_kv_mxfp8_footer_insert_only(
+                    kv_mxfp8_footer_insert_only(
                         kv,
                         swa_kv_cache,
                         slot_mapping,

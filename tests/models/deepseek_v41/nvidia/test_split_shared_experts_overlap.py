@@ -17,8 +17,8 @@ Covers:
    - Phase 2 (w2) launched after C(last) enqueue, after wait:m(N-1), and strictly
      before wait:c(N-1) -> true concurrency with C(last)
    - Final merge waiting for both C(last) and w2, numerically matching baseline
-5. Chained mode (VLLM_D15_UNCHAIN_COMBINE=0), D0_BEFORE_SHARED (moe_stream w2),
-   deferred QKV combine (VLLM_D15_DECODE_OVERLAP_QKV_COMBINE=1), and
+5. Chained mode (VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE=0), D0_BEFORE_SHARED (moe_stream w2),
+   deferred QKV combine (VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE=1), and
    ACCUMULATE_SHARED=0 output handoff.
 6. Complete safe fallback matrix (default OFF, C_LAST_STREAM != comm, disjoint
    comm GreenCtx, FULL_SMS > comm_green_sms, chunked allow_split=False, token
@@ -316,9 +316,9 @@ def _build_mock_pipeline(
     monkeypatch.setattr(rdma_mod, "current_stream", lambda: compute_s)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.setattr(rdma_mod, "_add_wave_combine_outputs", _traced_add)
-    monkeypatch.setattr(rdma_mod, "_d15_unchain_combine_mode", lambda: unchain_mode)
+    monkeypatch.setattr(rdma_mod, "_unchain_combine_mode", lambda: unchain_mode)
     monkeypatch.setattr(
-        rdma_mod, "_d15_d0_before_shared_mode", lambda: d0_before_shared_mode
+        rdma_mod, "_dispatch_before_shared_mode", lambda: d0_before_shared_mode
     )
     monkeypatch.setattr(rdma_mod.current_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(
@@ -397,23 +397,23 @@ def _build_mock_pipeline(
     )
 
 
-def test_d27b_env_registration_and_default_off(
+def test_env_registration_and_default_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     envs_src = (_REPO_ROOT / "vllm/envs.py").read_text(encoding="utf-8")
-    assert '"VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP"' in envs_src
-    assert "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP" in COMPILE_FACTORS
+    assert '"VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS"' in envs_src
+    assert "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS" in COMPILE_FACTORS
 
-    monkeypatch.delenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", raising=False)
-    assert envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP is False
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", raising=False)
+    assert envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS is False
 
     for truthy in ("1", "true", "TRUE", "yes", "on"):
-        monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", truthy)
-        assert envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP is True
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", truthy)
+        assert envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS is True
 
     for falsy in ("0", "false", "no", "off", ""):
-        monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", falsy)
-        assert envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP is False
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", falsy)
+        assert envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS is False
 
 
 @pytest.mark.parametrize("use_clamp", [False, True])
@@ -494,9 +494,7 @@ def test_deepseek_v4_mlp_split_preserves_fused_mxfp8_and_decode_gemv_kernels(
         fused_quant_calls.append(kw)
         return sentinel_qa
 
-    monkeypatch.setattr(
-        mxfp8_act_mod, "silu_and_mul_mxfp8_swizzled", _fake_silu_mxfp8
-    )
+    monkeypatch.setattr(mxfp8_act_mod, "silu_and_mul_mxfp8_swizzled", _fake_silu_mxfp8)
 
     down_inputs: list[Any] = []
 
@@ -522,9 +520,7 @@ def test_deepseek_v4_mlp_split_preserves_fused_mxfp8_and_decode_gemv_kernels(
     #    both unpadded (gated_silu) and padded (_fused_gated_mlp).
     gemv_calls: list[dict[str, Any]] = []
 
-    def _fake_apply_gated_silu(
-        layer, x, limit, alpha=1.0, beta=0.0, *, padded_width=0
-    ):
+    def _fake_apply_gated_silu(layer, x, limit, alpha=1.0, beta=0.0, *, padded_width=0):
         gemv_calls.append({"padded_width": padded_width, "rows": x.shape[0]})
         w = padded_width if padded_width > 0 else 256
         return torch.ones((x.shape[0], w), dtype=torch.bfloat16)
@@ -609,7 +605,7 @@ def test_3wave_split_shared_experts_timeline_and_numerical_equivalence(
         d0_before_shared_mode="off",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
 
     torch.manual_seed(123)
@@ -617,8 +613,8 @@ def test_3wave_split_shared_experts_timeline_and_numerical_equivalence(
     topk_ids = torch.zeros((8, 2), dtype=torch.int32)
     topk_w = torch.ones((8, 2), dtype=torch.float32)
 
-    # --- Baseline (VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP=0) ---
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "0")
+    # --- Baseline (VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS=0) ---
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "0")
     mlp_base = _SplitTrackingMLP(4096, 256, env.timeline, env.cur_stream)
     se_base = _make_shared_experts_wrapper(mlp_base)
     out_base = env.pf.run_expert_pipeline(
@@ -640,9 +636,9 @@ def test_3wave_split_shared_experts_timeline_and_numerical_equivalence(
     assert mlp_base.w13_calls == 0 and mlp_base.w2_calls == 0
     assert se_base.pop_ready_output() is None
 
-    # --- D27-B Split Shared Experts (VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP=1) ---
+    # --- D27-B Split Shared Experts (VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS=1) ---
     env.timeline.clear()
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
     mlp_split = _SplitTrackingMLP(4096, 256, env.timeline, env.cur_stream)
     se_split = _make_shared_experts_wrapper(mlp_split)
 
@@ -743,9 +739,9 @@ def test_3wave_split_shared_experts_chained_mode_unchain_off(
         unchain_mode="off",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
 
     torch.manual_seed(11)
     a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
@@ -797,9 +793,9 @@ def test_2wave_split_shared_experts_overlap(monkeypatch: pytest.MonkeyPatch) -> 
         unchain_mode="auto",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
 
     torch.manual_seed(17)
     a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
@@ -846,9 +842,9 @@ def test_split_shared_experts_d0_before_shared_moe_stream_sync(
         d0_before_shared_mode="always",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
 
     torch.manual_seed(23)
     a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
@@ -904,10 +900,10 @@ def test_split_shared_experts_decode_defer_and_flush(
         accumulate_shared=True,
         defer_last_combine=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
 
     torch.manual_seed(31)
     a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
@@ -960,9 +956,9 @@ def test_split_shared_experts_accumulate_disabled_hands_output_to_runner(
         unchain_mode="auto",
         accumulate_shared=False,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "0")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
 
     torch.manual_seed(37)
     a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
@@ -1035,11 +1031,11 @@ def test_split_shared_experts_safe_fallbacks(
         accumulate_shared=True,
     )
     monkeypatch.setenv(
-        "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP",
+        "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS",
         "0" if case == "flag_off" else "1",
     )
     monkeypatch.setenv(
-        "VLLM_D25_RDMA_C_LAST_STREAM",
+        "VLLM_FLASHINFER_RDMA_C_LAST_STREAM",
         "auto"
         if case == "c_last_auto"
         else ("primary" if case == "c_last_primary" else "comm"),
@@ -1096,7 +1092,7 @@ def test_split_shared_experts_safe_fallbacks(
 def test_3wave_comm_c_last_waits_all_prior_waves_under_unchain_all(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Even with D27-B OFF, 3-Wave VLLM_D25_RDMA_C_LAST_STREAM=comm under
+    """Even with D27-B OFF, 3-Wave VLLM_FLASHINFER_RDMA_C_LAST_STREAM=comm under
     unchain=all (C0 on comb, C1 on disp, C2 on disp) must wait on BOTH c0 and
     c1 before launching C2 on disp to prevent comm GreenCtx oversubscription."""
     env = _build_mock_pipeline(
@@ -1107,8 +1103,8 @@ def test_3wave_comm_c_last_waits_all_prior_waves_under_unchain_all(
         last_comb_sms=32,
         comm_green_sms=32,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "0")
 
     env.pf.run_expert_pipeline(
         fused_experts=env.experts,  # type: ignore[arg-type]
@@ -1163,12 +1159,10 @@ def test_3wave_split_shared_experts_reuses_prequantized_mxfp8_input(
 
     fake_q = torch.zeros((48, 4096), dtype=torch.float8_e4m3fn)
     fake_s = torch.zeros((48, 32), dtype=torch.int32)
-    monkeypatch.setattr(
-        rdma_mod, "_quantize_mxfp8_packed", lambda _x: (fake_q, fake_s)
-    )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setattr(rdma_mod, "_quantize_mxfp8_packed", lambda _x: (fake_q, fake_s))
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
 
     seen_w13_inputs: list[Any] = []
 
@@ -1252,10 +1246,11 @@ def test_3wave_split_shared_experts_cudagraph_zero_dynamic_stream_event_alloc(
         d0_before_shared_mode=d0_mode,
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
     monkeypatch.setattr(rdma_mod, "_is_current_stream_capturing", lambda: True)
+
     class _ForbiddenEvent:
         def __init__(self, *a, **kw) -> None:
             pytest.fail("Dynamic torch.cuda.Event during CG capture")

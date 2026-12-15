@@ -69,10 +69,12 @@ def test_named_profiles_and_overrides_parsing() -> None:
     assert parsed_json.allow_multi_dp_async is False
 
     with pytest.raises(
-        ValueError, match="Unknown VLLM_D23_ADAPTIVE_SPEC_CONFIG profile"
+        ValueError, match="Unknown VLLM_ADAPTIVE_SPEC_LADDER_CONFIG profile"
     ):
         get_adaptive_spec_profile("ep64_bogus")
-    with pytest.raises(ValueError, match="Unknown VLLM_D23_ADAPTIVE_SPEC_CONFIG keys"):
+    with pytest.raises(
+        ValueError, match="Unknown VLLM_ADAPTIVE_SPEC_LADDER_CONFIG keys"
+    ):
         parse_adaptive_spec_config("profile=ep24_sm120,not_a_key=1")
     with pytest.raises(ValueError, match="must be a boolean"):
         parse_adaptive_spec_config("allow_multi_dp_async=maybe")

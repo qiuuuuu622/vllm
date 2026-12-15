@@ -150,7 +150,7 @@ class AttnMetadataCudaGraphs:
         any rank disagrees on uniform `q` or mixes query lengths, dispatching
         uniform ranks onto varlen FULL decode graphs), so every cross-bucket
         `(n <= padded)` uniform key and uniform-rank varlen key is included up
-        to `VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS` (default 4096).
+        to `VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS` (default 4096).
         """
         config = self._vllm_config.compilation_config
         query_len = self._decode_query_len
@@ -172,7 +172,7 @@ class AttnMetadataCudaGraphs:
             )
             or 1
         )
-        max_dp_keys = max(0, envs.VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS)
+        max_dp_keys = max(0, envs.VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS)
 
         keys: list[GraphKey] = []
         seen: set[GraphKey] = set()
@@ -215,7 +215,9 @@ class AttnMetadataCudaGraphs:
         if varlen_sizes:
             all_uniform_qs = list(range(1, query_len + 1))
             for q in all_uniform_qs:
-                max_uniform_n = max(reqs_by_query_len[q]) if q in reqs_by_query_len else 0
+                max_uniform_n = (
+                    max(reqs_by_query_len[q]) if q in reqs_by_query_len else 0
+                )
                 start_n = max_uniform_n + 1
                 if start_n > max_num_seqs:
                     continue
@@ -243,9 +245,7 @@ class AttnMetadataCudaGraphs:
             # remaining intermediate `q` in 2..query_len-1.
             if varlen_sizes:
                 primary_qs = sorted({1, *reqs_by_query_len.keys()})
-                extra_qs = [
-                    q for q in range(2, query_len + 1) if q not in primary_qs
-                ]
+                extra_qs = [q for q in range(2, query_len + 1) if q not in primary_qs]
                 for q in (*primary_qs, *extra_qs):
                     for padded_tokens in varlen_sizes:
                         padded_reqs = min(padded_tokens, max_num_seqs)
@@ -335,11 +335,11 @@ class AttnMetadataCudaGraphs:
                     (readers if reads else writers).append((i, group))
         from vllm.v1.attention.backends.mla.sparse_swa import (
             DeepseekSparseSWAMetadataBuilder,
-            d15_batch_swa_metadata_enabled,
-            d15_enter_shared_token_to_req,
-            d15_exit_shared_token_to_req,
-            d15_freeze_shared_token_to_req,
-            d15_has_shared_token_to_req,
+            batch_swa_metadata_enabled,
+            enter_shared_token_to_req,
+            exit_shared_token_to_req,
+            freeze_shared_token_to_req,
+            has_shared_token_to_req,
         )
 
         # D15-HeavyOpt #10-C: coalesce all pure-SWA branches (15 streams!) into
@@ -356,7 +356,7 @@ class AttnMetadataCudaGraphs:
         #      on `main_stream` or its remaining writer) while running
         #      `swa_coalesced` on `main_stream` concurrently, all reusing the
         #      single canonical `token_to_req_indices` buffer.
-        batch_swa = d15_batch_swa_metadata_enabled()
+        batch_swa = batch_swa_metadata_enabled()
         swa_coalesced: Branch = []
         branches: list[tuple[Branch, int | None]] = []
         for writers, readers in tables.values():
@@ -406,6 +406,7 @@ class AttnMetadataCudaGraphs:
         elif not swa_coalesced and len(branches) < 2:
             return build_fn(attn_groups)
         else:
+
             def _slice_groups(branch: Branch) -> list[list[AttentionGroup]]:
                 return [
                     [group for j, group in branch if j == i]
@@ -414,7 +415,7 @@ class AttnMetadataCudaGraphs:
 
             main_stream = current_stream()
             built = {}
-            prev_shared_t2r = d15_enter_shared_token_to_req()
+            prev_shared_t2r = enter_shared_token_to_req()
             try:
                 ran_branches: set[int] = set()
                 ran_swa = False
@@ -429,7 +430,7 @@ class AttnMetadataCudaGraphs:
                 serial_items.sort()
 
                 for _, _, kind, idx in serial_items:
-                    if d15_has_shared_token_to_req():
+                    if has_shared_token_to_req():
                         break
                     if kind == "swa":
                         built.update(build_fn(_slice_groups(swa_coalesced)))
@@ -441,7 +442,7 @@ class AttnMetadataCudaGraphs:
                         built.update(build_fn(_slice_groups(branch)))
                         ran_branches.add(idx)
 
-                d15_freeze_shared_token_to_req()
+                freeze_shared_token_to_req()
 
                 rem_branches: list[tuple[Branch, int | None]] = []
                 old_to_new: dict[int, int] = {}
@@ -473,9 +474,7 @@ class AttnMetadataCudaGraphs:
                         self._side_streams, rem_branches
                     ):
                         stream.wait_stream(
-                            main_stream
-                            if after is None
-                            else self._side_streams[after]
+                            main_stream if after is None else self._side_streams[after]
                         )
                         with torch.cuda.stream(stream):
                             built.update(build_fn(_slice_groups(branch)))
@@ -484,7 +483,7 @@ class AttnMetadataCudaGraphs:
                     for stream in self._side_streams[: len(rem_branches)]:
                         main_stream.wait_stream(stream)
             finally:
-                d15_exit_shared_token_to_req(prev_shared_t2r)
+                exit_shared_token_to_req(prev_shared_t2r)
         # The serial build's layer order.
         return {
             name: built[name]

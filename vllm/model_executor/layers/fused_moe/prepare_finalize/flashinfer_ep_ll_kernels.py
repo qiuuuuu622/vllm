@@ -317,12 +317,12 @@ class StageEpLlRoutingKernel(VllmTritonJitKernel["StageEpLlRoutingKernel.Compile
                     "block_size": _EPLB_BLOCK_SIZE,
                 }
             )
-            if envs.VLLM_D27_EPLB_NODE_LOCALITY:
+            if envs.VLLM_EPLB_NODE_LOCALITY:
                 mode_entries.append(
                     {
                         "enable_eplb": True,
                         "enable_local_eplb": True,
-                        "local_spillover_pct": envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT,
+                        "local_spillover_pct": envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT,
                         "block_size": _EPLB_BLOCK_SIZE,
                     }
                 )

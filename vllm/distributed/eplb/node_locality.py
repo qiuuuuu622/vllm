@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """D27-A Node-Locality-Aware EPLB placement and per-node routing tables.
 
-Strictly opt-in via ``VLLM_D27_EPLB_NODE_LOCALITY=1`` (default OFF).
+Strictly opt-in via ``VLLM_EPLB_NODE_LOCALITY=1`` (default OFF).
 On multi-node EP deployments (e.g. 2n EP16, 3n EP24), this module:
 
 1. Places replicas so Top-K hot logical experts have at least one physical
@@ -123,11 +123,9 @@ def resolve_wave_caps(
     if not envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE or phy_experts_per_gpu < 2:
         return None
     num_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
-    draft_pipe_mode = (
-        envs.VLLM_D15_DRAFT_EXPERT_PIPELINE
-    )
+    draft_pipe_mode = envs.VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE
     draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
-    allow_uneven_target = envs.VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
+    allow_uneven_target = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
     is_draft_layer = phy_experts_per_gpu <= 8 and num_logical_experts <= 192
     uniform_ok = (
         phy_experts_per_gpu >= num_waves and phy_experts_per_gpu % num_waves == 0
@@ -391,10 +389,10 @@ def rebalance_experts_node_locality(
     assert num_physical_experts >= num_logical
 
     hot_k = (
-        envs.VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS if hot_experts is None else hot_experts
+        envs.VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS if hot_experts is None else hot_experts
     )
     spill_pct = (
-        envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT
+        envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT
         if spillover_pct is None
         else spillover_pct
     )
@@ -644,14 +642,14 @@ def should_rearrange_for_locality(
     spillover_pct: int | None = None,
 ) -> bool:
     """Whether locality placement reduces cross-node traffic by >= min_gain."""
-    if not envs.VLLM_D27_EPLB_NODE_LOCALITY or num_nodes <= 1:
+    if not envs.VLLM_EPLB_NODE_LOCALITY or num_nodes <= 1:
         return False
     if ep_size % num_nodes != 0 or old_physical_to_logical_map.numel() == 0:
         return False
     if not bool((old_physical_to_logical_map >= 0).all()):
         return False
     spill = (
-        envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT
+        envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT
         if spillover_pct is None
         else spillover_pct
     )

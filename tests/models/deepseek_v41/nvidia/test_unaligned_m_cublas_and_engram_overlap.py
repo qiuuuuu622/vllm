@@ -56,9 +56,9 @@ def _make_fake_scaled_mm_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.cpu_test
-def test_opt14c_and_d12_envs_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_and_envs_registered(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
-        "VLLM_OPT14C_M_ALIGN",
+        "VLLM_MXFP8_CUBLAS_UNALIGNED_M",
         "VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM",
         "VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP",
     ):
@@ -73,7 +73,7 @@ def test_opt14c_and_d12_envs_registered(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.mark.cpu_test
-def test_opt14c_cublas_mxfp8_packed_and_prequantized_unaligned(
+def test_cublas_mxfp8_packed_and_prequantized_unaligned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _make_fake_scaled_mm_env(monkeypatch)
@@ -92,14 +92,14 @@ def test_opt14c_cublas_mxfp8_packed_and_prequantized_unaligned(
     setattr(layer, "_cublas_mxfp8_weight_cache", (id(pw), w_val, w_sf))
 
     # Opt14-C toggle controls unaligned M acceptance in _get_cublas_mxfp8_weight_views.
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "0")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "0")
     assert (
         b12x_mod._get_cublas_mxfp8_weight_views(
             layer, pw, m_unaligned, k, torch.bfloat16, None
         )
         is None
     )
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "1")
     assert (
         b12x_mod._get_cublas_mxfp8_weight_views(
             layer, pw, m_unaligned, k, torch.bfloat16, None
@@ -134,7 +134,9 @@ def test_opt14c_cublas_mxfp8_packed_and_prequantized_unaligned(
         quant_calls.append((int(inp.shape[0]), expected_m))
         vals[: int(inp.shape[0])].fill_(3)
 
-    def _fake_scaled_mm(a: torch.Tensor, b_t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    def _fake_scaled_mm(
+        a: torch.Tensor, b_t: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
         del kwargs
         mm_shapes.append((int(a.shape[0]), int(b_t.shape[1])))
         # Padding rows must have been zeroed before GEMM.
@@ -252,9 +254,7 @@ def test_apply_cublas_mxfp8_packed_linear_out_unaligned_and_capture_guard(
         head_rows.append(int(a.shape[0]))
         out.fill_(2.0)
 
-    def _fake_f_mm(
-        a: torch.Tensor, b_t: torch.Tensor, **kwargs: Any
-    ) -> torch.Tensor:
+    def _fake_f_mm(a: torch.Tensor, b_t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         del kwargs
         tail_rows.append(int(a.shape[0]))
         return torch.full(
@@ -270,13 +270,13 @@ def test_apply_cublas_mxfp8_packed_linear_out_unaligned_and_capture_guard(
     x37 = _FakeCudaTensor(torch.ones((37, k), dtype=torch.bfloat16))
     out37 = _FakeCudaTensor(torch.empty((37, n), dtype=torch.bfloat16))
 
-    # Reject unaligned M when VLLM_OPT14C_M_ALIGN=0.
+    # Reject unaligned M when VLLM_MXFP8_CUBLAS_UNALIGNED_M=0.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "0")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "0")
     assert b12x_mod.apply_cublas_mxfp8_packed_linear_out(layer, x37, out37) is False
 
     # Capture guard: rejected before eager warmup even with allow_capture=True.
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "1")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     x32 = _FakeCudaTensor(torch.ones((32, k), dtype=torch.bfloat16))
     out32 = _FakeCudaTensor(torch.empty((32, n), dtype=torch.bfloat16))
@@ -317,7 +317,7 @@ def test_apply_cublas_mxfp8_packed_linear_out_unaligned_and_capture_guard(
 
 
 @pytest.mark.cpu_test
-def test_opt14c_b12x_bmm_unaligned_and_split_wq_b_guard(
+def test_b12x_bmm_unaligned_and_split_wq_b_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _make_fake_scaled_mm_env(monkeypatch)
@@ -347,9 +347,7 @@ def test_opt14c_b12x_bmm_unaligned_and_split_wq_b_guard(
     fake_cur = _FakeStream()
     fake_aux = _FakeStream()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: fake_cur)
-    monkeypatch.setattr(
-        torch.cuda, "stream", lambda _s: contextlib.nullcontext()
-    )
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     monkeypatch.setitem(b12x_bmm_mod._CUBLAS_BMM_AUX_STREAMS, 0, cast(Any, fake_aux))
 
     bmm_calls: list[int] = []
@@ -395,7 +393,7 @@ def test_opt14c_b12x_bmm_unaligned_and_split_wq_b_guard(
         in_features=k_dim,
     )
 
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "0")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "0")
     assert (
         b12x_bmm_mod._try_cublas_grouped_dense_gemm(
             x_q, packed, tokens=tokens, out_dtype=torch.bfloat16
@@ -403,7 +401,7 @@ def test_opt14c_b12x_bmm_unaligned_and_split_wq_b_guard(
         is None
     )
 
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "1")
     bmm_out = b12x_bmm_mod._try_cublas_grouped_dense_gemm(
         x_q, packed, tokens=tokens, out_dtype=torch.bfloat16
     )
@@ -432,15 +430,15 @@ def test_opt14c_b12x_bmm_unaligned_and_split_wq_b_guard(
     attn.wq_b = wq_b
 
     monkeypatch.setenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "2")
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "1")
     assert attn._can_overlap_split_wq_b_out(2819, 1003, torch.bfloat16) is True
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "0")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "0")
     assert attn._can_overlap_split_wq_b_out(2819, 1003, torch.bfloat16) is False
     assert attn._can_overlap_split_wq_b_out(2816, 1008, torch.bfloat16) is True
 
 
 @pytest.mark.cpu_test
-def test_d12_green_ctx_cached_aux_stream_and_engram_cg_hooks(
+def test_green_ctx_cached_aux_stream_and_engram_cg_hooks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 1. get_cached_compute_aux_stream returns cached stream without driver calls.
@@ -554,7 +552,7 @@ def test_d12_green_ctx_cached_aux_stream_and_engram_cg_hooks(
             torch.nn.Module.__init__(self)
             self.lid = lid
             self.engram = engram_obj
-            self.attn = cast(Any, SimpleNamespace(_opt13c_engram_in_flight=False))
+            self.attn = cast(Any, SimpleNamespace(_engram_in_flight=False))
             self.fuse_mhc_all_reduce = False
             self.use_sequence_parallel = False
             self.token_parallel_step = False
@@ -643,21 +641,21 @@ def test_d12_green_ctx_cached_aux_stream_and_engram_cg_hooks(
 
 
 @pytest.mark.cpu_test
-def test_opt16_m16_zeropad_envs_and_single_launch_paths(
+def test_m16_zeropad_envs_and_single_launch_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert "VLLM_OPT16_M16_ZEROPAD" in envs.environment_variables
-    assert "VLLM_OPT16_M16_ZEROPAD" in COMPILE_FACTORS
-    monkeypatch.delenv("VLLM_OPT16_M16_ZEROPAD", raising=False)
-    assert envs.VLLM_OPT16_M16_ZEROPAD is True
-    monkeypatch.setenv("VLLM_OPT16_M16_ZEROPAD", "0")
-    assert envs.VLLM_OPT16_M16_ZEROPAD is False
-    monkeypatch.setenv("VLLM_OPT16_M16_ZEROPAD", "1")
-    assert envs.VLLM_OPT16_M16_ZEROPAD is True
+    assert "VLLM_MXFP8_CUBLAS_M16_ZEROPAD" in envs.environment_variables
+    assert "VLLM_MXFP8_CUBLAS_M16_ZEROPAD" in COMPILE_FACTORS
+    monkeypatch.delenv("VLLM_MXFP8_CUBLAS_M16_ZEROPAD", raising=False)
+    assert envs.VLLM_MXFP8_CUBLAS_M16_ZEROPAD is True
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_M16_ZEROPAD", "0")
+    assert envs.VLLM_MXFP8_CUBLAS_M16_ZEROPAD is False
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_M16_ZEROPAD", "1")
+    assert envs.VLLM_MXFP8_CUBLAS_M16_ZEROPAD is True
 
     _make_fake_scaled_mm_env(monkeypatch)
-    monkeypatch.setenv("VLLM_OPT14C_M_ALIGN", "1")
-    monkeypatch.setenv("VLLM_OPT16_M16_ZEROPAD", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_M16_ZEROPAD", "1")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(b12x_mod, "_CUBLAS_MXFP8_WARMED_DEVICES", {0})
 
@@ -691,7 +689,7 @@ def test_opt16_m16_zeropad_envs_and_single_launch_paths(
         torch.zeros((m_pad, k), dtype=torch.uint8).view(b12x_mod.MXFP8_VALUE_DTYPE)
     )
     qa_view = qa_buf[:m_unaligned]
-    b12x_mod._attach_opt16_padded_2d(qa_view, qa_buf)
+    b12x_mod._attach_m16_padded_2d(qa_view, qa_buf)
     qa_scale = _FakeCudaTensor(
         torch.ones((m_tiles, k // 128, 32, 4, 4), dtype=torch.uint8)
     )
@@ -748,7 +746,7 @@ def test_opt16_m16_zeropad_envs_and_single_launch_paths(
     x37 = _FakeCudaTensor(torch.ones((37, k), dtype=torch.bfloat16))
     out48 = _FakeCudaTensor(torch.empty((48, n), dtype=torch.bfloat16))
     out37 = out48[:37]
-    b12x_mod._attach_opt16_padded_out(out37, out48)
+    b12x_mod._attach_m16_padded_out(out37, out48)
     assert b12x_mod.apply_cublas_mxfp8_packed_linear_out(layer, x37, out37) is True
     assert v2_rows == [48]
     assert torch.all(out37 == 2.25)
@@ -779,9 +777,7 @@ def test_opt16_m16_zeropad_envs_and_single_launch_paths(
     fake_cur = _FakeStream()
     fake_aux = _FakeStream()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: fake_cur)
-    monkeypatch.setattr(
-        torch.cuda, "stream", lambda _s: contextlib.nullcontext()
-    )
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     monkeypatch.setitem(b12x_bmm_mod._CUBLAS_BMM_AUX_STREAMS, 0, cast(Any, fake_aux))
 
     bmm_rows: list[int] = []
@@ -800,18 +796,20 @@ def test_opt16_m16_zeropad_envs_and_single_launch_paths(
         b12x_mod.MXFP8_VALUE_DTYPE
     )
     x_val = _FakeCudaTensor(x_raw.permute(1, 2, 0))
-    b12x_mod._attach_opt16_grouped_meta(x_val, m_unaligned, scales_clean=True)
+    b12x_mod._attach_m16_grouped_meta(x_val, m_unaligned, scales_clean=True)
     w_raw = torch.ones((g_count, n, k), dtype=torch.uint8).view(
         b12x_mod.MXFP8_VALUE_DTYPE
     )
     w_val_g = _FakeCudaTensor(w_raw.permute(1, 2, 0))
     x_smma = _FakeCudaTensor(
-        torch.full((g_count, m_tiles, k // 128, 32, 4, 4), 127, dtype=torch.uint8)
-        .permute(3, 4, 1, 5, 2, 0)
+        torch.full(
+            (g_count, m_tiles, k // 128, 32, 4, 4), 127, dtype=torch.uint8
+        ).permute(3, 4, 1, 5, 2, 0)
     )
     w_smma = _FakeCudaTensor(
-        torch.ones((g_count, (n + 127) // 128, k // 128, 32, 4, 4), dtype=torch.uint8)
-        .permute(3, 4, 1, 5, 2, 0)
+        torch.ones(
+            (g_count, (n + 127) // 128, k // 128, 32, 4, 4), dtype=torch.uint8
+        ).permute(3, 4, 1, 5, 2, 0)
     )
     packed = b12x_bmm_mod.PackedGroupedMxfp8Weight(
         values=w_val_g,

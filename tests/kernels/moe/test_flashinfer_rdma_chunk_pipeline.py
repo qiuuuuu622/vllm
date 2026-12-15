@@ -3165,8 +3165,8 @@ def test_chunk_pipeline_green_ctx_split_first_last_w2_full_sm():
 
 
 @pytest.mark.parametrize("full_duplex", [False, True])
-def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
-    """D24 (#15): VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK=1 routes num_chunks==1
+def test_chunk_pipeline_single_chunk_opt_in(monkeypatch, full_duplex: bool):
+    """D24 (#15): VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK=1 routes num_chunks==1
     through run_chunk_pipeline with D(0) on disp_stream, full-SM MoE(0) on
     compute_stream (no GreenCtx SM cap), and C(0) on comb_stream."""
     import vllm.envs as envs
@@ -3274,14 +3274,14 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
             moe_calls.append((active_stream[0], None))
             return super().apply(*args, **kw)
 
-    experts = _RecordExperts(
-        moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1
-    )
+    experts = _RecordExperts(moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, chunk_cap, 1)
     kernel = mk.FusedMoEKernel(pf, experts)
 
     # Default OFF: num_chunks==1 bypasses run_chunk_pipeline.
-    monkeypatch.setattr(envs, "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", False)
-    with mock.patch.object(pf, "run_chunk_pipeline", wraps=pf.run_chunk_pipeline) as spy:
+    monkeypatch.setattr(envs, "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK", False)
+    with mock.patch.object(
+        pf, "run_chunk_pipeline", wraps=pf.run_chunk_pipeline
+    ) as spy:
         ref_out = kernel.apply(
             hidden_states=a1,
             w1=w1,
@@ -3300,7 +3300,7 @@ def test_chunk_pipeline_d24_single_chunk_opt_in(monkeypatch, full_duplex: bool):
     timeline.clear()
     event_log.clear()
     moe_calls.clear()
-    monkeypatch.setattr(envs, "VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", True)
+    monkeypatch.setattr(envs, "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK", True)
     with (
         mock.patch.object(pf, "_use_pipeline_cuda_streams", return_value=True),
         mock.patch(

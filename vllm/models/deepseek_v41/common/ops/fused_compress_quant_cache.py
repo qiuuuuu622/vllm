@@ -869,11 +869,9 @@ def fused_qrope_kv_mxfp8_footer_insert(
 
     from vllm import envs
 
-    if envs.VLLM_D16_FAST_QROPE_FOOTER > 0:
-        _d16_launch_kwargs = (
-            {"launch_pdl": False} if current_platform.is_cuda() else {}
-        )
-        return _d16_fused_qrope_kv_mxfp8_footer_insert(
+    if envs.VLLM_DSV41_FAST_QROPE_FOOTER > 0:
+        _launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
+        return _fused_qrope_kv_mxfp8_footer_insert(
             q,
             kv,
             swa_kv_cache,
@@ -881,7 +879,7 @@ def fused_qrope_kv_mxfp8_footer_insert(
             positions,
             cos_sin_cache,
             q_head_padded,
-            _d16_launch_kwargs,
+            _launch_kwargs,
         )
     q_out = q.new_empty((num_tokens_full, q_head_padded, 512))
     if num_tokens_full == 0:
@@ -1035,7 +1033,7 @@ def _rope_plain_insert_kernel(
 
 
 @triton.jit
-def _d16_mxfp8_quantize_blocks_ieee(
+def _mxfp8_quantize_blocks_ieee(
     quant,
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
@@ -1059,7 +1057,7 @@ def _d16_mxfp8_quantize_blocks_ieee(
 
 
 @triton.jit
-def _d16_store_v41_mxfp8_footer_fast_cs(
+def _store_v41_mxfp8_footer_fast_cs(
     kv_in,
     token_idx,
     slot,
@@ -1087,7 +1085,7 @@ def _d16_store_v41_mxfp8_footer_fast_cs(
     scales = page + CACHE_BLOCK * 512 + pos_in_block * 16
 
     # 1. Quantize and write the 14 untouched NoPE blocks (dims 0..447).
-    fp8_all, enc_all = _d16_mxfp8_quantize_blocks_ieee(
+    fp8_all, enc_all = _mxfp8_quantize_blocks_ieee(
         tl.reshape(kv_all, (16, 32)), SANITIZE_CACHE_NANS
     )
     tl.store(
@@ -1105,7 +1103,7 @@ def _d16_store_v41_mxfp8_footer_fast_cs(
     rot_tail = tl.interleave(even * c - odd * s, odd * c + even * s)
     if SANITIZE_CACHE_NANS:
         rot_tail = tl.where(rot_tail == rot_tail, rot_tail, 0.0)
-    fp8_tail, enc_tail = _d16_mxfp8_quantize_blocks_ieee(
+    fp8_tail, enc_tail = _mxfp8_quantize_blocks_ieee(
         tl.reshape(rot_tail, (2, 32)), SANITIZE_CACHE_NANS
     )
     tl.store(
@@ -1123,7 +1121,7 @@ def _d16_store_v41_mxfp8_footer_fast_cs(
         "cache_stride",
     ]
 )
-def _d16_fused_qrope64_inplace_kv_1cta_kernel(
+def _fused_qrope64_inplace_kv_1cta_kernel(
     q_io,
     kv_in,
     cache,
@@ -1175,9 +1173,9 @@ def _d16_fused_qrope64_inplace_kv_1cta_kernel(
         odd = tl.reshape(odd_flat, (HEADS_STEP, 32))
         rot_even = tl.reshape(even * c[None, :] - odd * s[None, :], (HEADS_STEP * 32,))
         rot_odd = tl.reshape(odd * c[None, :] + even * s[None, :], (HEADS_STEP * 32,))
-        rotated = tl.reshape(
-            tl.interleave(rot_even, rot_odd), (HEADS_STEP, 64)
-        ).to(tl.bfloat16)
+        rotated = tl.reshape(tl.interleave(rot_even, rot_odd), (HEADS_STEP, 64)).to(
+            tl.bfloat16
+        )
         if EVICT_Q_FIRST:
             tl.store(ptrs, rotated, mask=h_mask, eviction_policy="evict_first")
         else:
@@ -1186,7 +1184,7 @@ def _d16_fused_qrope64_inplace_kv_1cta_kernel(
     if token_idx < num_tokens_insert:
         slot = tl.load(slot_mapping + token_idx)
         if slot >= 0:
-            _d16_store_v41_mxfp8_footer_fast_cs(
+            _store_v41_mxfp8_footer_fast_cs(
                 kv_in,
                 token_idx,
                 slot,
@@ -1207,7 +1205,7 @@ def _d16_fused_qrope64_inplace_kv_1cta_kernel(
         "cache_stride",
     ]
 )
-def _d16_fused_qrope64_inplace_kv_vec2d_kernel(
+def _fused_qrope64_inplace_kv_vec2d_kernel(
     q_io,
     kv_in,
     cache,
@@ -1242,7 +1240,7 @@ def _d16_fused_qrope64_inplace_kv_vec2d_kernel(
         cs = cos_sin + position * cos_stride
         c = tl.load(cs + pair).to(tl.float32)
         s = tl.load(cs + 32 + pair).to(tl.float32)
-        _d16_store_v41_mxfp8_footer_fast_cs(
+        _store_v41_mxfp8_footer_fast_cs(
             kv_in,
             token_idx,
             slot,
@@ -1276,9 +1274,9 @@ def _d16_fused_qrope64_inplace_kv_vec2d_kernel(
     odd = tl.reshape(odd_flat, (HEADS_PER_CTA, 32))
     rot_even = tl.reshape(even * c[None, :] - odd * s[None, :], (HEADS_PER_CTA * 32,))
     rot_odd = tl.reshape(odd * c[None, :] + even * s[None, :], (HEADS_PER_CTA * 32,))
-    rotated = tl.reshape(
-        tl.interleave(rot_even, rot_odd), (HEADS_PER_CTA, 64)
-    ).to(tl.bfloat16)
+    rotated = tl.reshape(tl.interleave(rot_even, rot_odd), (HEADS_PER_CTA, 64)).to(
+        tl.bfloat16
+    )
     if EVICT_Q_FIRST:
         tl.store(ptrs, rotated, mask=h_mask, eviction_policy="evict_first")
     else:
@@ -1293,7 +1291,7 @@ def _d16_fused_qrope64_inplace_kv_vec2d_kernel(
         "cache_stride",
     ]
 )
-def _d16_fused_qrope_padded_kv_vec2d_kernel(
+def _fused_qrope_padded_kv_vec2d_kernel(
     q_in,
     q_out,
     kv_in,
@@ -1333,7 +1331,7 @@ def _d16_fused_qrope_padded_kv_vec2d_kernel(
         cs = cos_sin + position * cos_stride
         c = tl.load(cs + pair).to(tl.float32)
         s = tl.load(cs + 32 + pair).to(tl.float32)
-        _d16_store_v41_mxfp8_footer_fast_cs(
+        _store_v41_mxfp8_footer_fast_cs(
             kv_in,
             token_idx,
             slot,
@@ -1376,9 +1374,9 @@ def _d16_fused_qrope_padded_kv_vec2d_kernel(
             tl.store(out_base + d_all, nope, mask=d_all < 448)
             q_tail = tl.load(in_base + d_rope).to(tl.float32)
             even, odd = tl.split(tl.reshape(q_tail, (32, 2)))
-            rotated = tl.interleave(
-                even * c - odd * s, odd * c + even * s
-            ).to(tl.bfloat16)
+            rotated = tl.interleave(even * c - odd * s, odd * c + even * s).to(
+                tl.bfloat16
+            )
             tl.store(out_base + d_rope, rotated)
         elif h < NUM_HEADS_Q_PADDED:
             tl.store(
@@ -1387,7 +1385,7 @@ def _d16_fused_qrope_padded_kv_vec2d_kernel(
             )
 
 
-def _d16_fused_qrope_kv_mxfp8_footer_insert(
+def _fused_qrope_kv_mxfp8_footer_insert(
     q: torch.Tensor,
     kv: torch.Tensor,
     swa_kv_cache: torch.Tensor,
@@ -1407,7 +1405,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
     if evict_q_first is None:
         from vllm import envs
 
-        evict_q_first = envs.VLLM_D16_QROPE_PREFILL_EVICT
+        evict_q_first = envs.VLLM_DSV41_QROPE_PREFILL_EVICT
 
     if q_head_padded == num_heads_q:
         if num_tokens_full == 0:
@@ -1419,7 +1417,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
         )
         if use_1cta:
             h_step = heads_per_cta or (16 if num_heads_q >= 16 else 8)
-            _d16_fused_qrope64_inplace_kv_1cta_kernel[(num_tokens_full,)](
+            _fused_qrope64_inplace_kv_1cta_kernel[(num_tokens_full,)](
                 q,
                 kv,
                 swa_kv_cache,
@@ -1452,7 +1450,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
             h_cta = 1
         n_warps = 4 if h_cta >= 16 else (2 if h_cta == 8 else 1)
         num_h_blks = (num_heads_q + h_cta - 1) // h_cta
-        _d16_fused_qrope64_inplace_kv_vec2d_kernel[(num_tokens_full, num_h_blks + 1)](
+        _fused_qrope64_inplace_kv_vec2d_kernel[(num_tokens_full, num_h_blks + 1)](
             q,
             kv,
             swa_kv_cache,
@@ -1481,7 +1479,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
     # matching cold stock OOP (1.00x) while cutting warm CG latency ~1.49x.
     h_cta = heads_per_cta or (2 if q_head_padded >= 2 else 1)
     num_h_blks = (q_head_padded + h_cta - 1) // h_cta
-    _d16_fused_qrope_padded_kv_vec2d_kernel[(num_tokens_full, num_h_blks + 1)](
+    _fused_qrope_padded_kv_vec2d_kernel[(num_tokens_full, num_h_blks + 1)](
         q,
         q_out,
         kv,
@@ -1511,7 +1509,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
         "cache_stride",
     ]
 )
-def _d19_kv_mxfp8_footer_insert_only_kernel(
+def _kv_mxfp8_footer_insert_only_kernel(
     kv_in,
     cache,
     slot_mapping,
@@ -1524,11 +1522,11 @@ def _d19_kv_mxfp8_footer_insert_only_kernel(
     SANITIZE_CACHE_NANS: tl.constexpr,
 ):
     """KV-only RoPE64 + MXFP8 footer-scale cache insert when Q was pre-rotated
-    inside `wq_b` (`VLLM_D19_PREFILL_WQB_OPT=rope` or `l2_stripe`).
+    inside `wq_b` (`VLLM_PREFILL_WQ_B_MODE=rope` or `l2_stripe`).
 
     Zero Q reads or writes: eliminates 182.7 MB/layer of DRAM Q-RoPE traffic
     while preserving 100% bit-exact KV quantization via
-    `_d16_store_v41_mxfp8_footer_fast_cs`.
+    `_store_v41_mxfp8_footer_fast_cs`.
     """
     token_idx = tl.program_id(0).to(tl.int64)
     if token_idx >= num_tokens_insert:
@@ -1541,7 +1539,7 @@ def _d19_kv_mxfp8_footer_insert_only_kernel(
     cs = cos_sin + position * cos_stride
     c = tl.load(cs + pair).to(tl.float32)
     s = tl.load(cs + 32 + pair).to(tl.float32)
-    _d16_store_v41_mxfp8_footer_fast_cs(
+    _store_v41_mxfp8_footer_fast_cs(
         kv_in,
         token_idx,
         slot,
@@ -1554,7 +1552,7 @@ def _d19_kv_mxfp8_footer_insert_only_kernel(
     )
 
 
-def d19_kv_mxfp8_footer_insert_only(
+def kv_mxfp8_footer_insert_only(
     kv: torch.Tensor,
     swa_kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -1574,7 +1572,7 @@ def d19_kv_mxfp8_footer_insert_only(
     positions = positions.contiguous()
     slot_mapping = slot_mapping.contiguous()
     launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
-    _d19_kv_mxfp8_footer_insert_only_kernel[(num_tokens_insert,)](
+    _kv_mxfp8_footer_insert_only_kernel[(num_tokens_insert,)](
         kv,
         swa_kv_cache,
         slot_mapping,
@@ -1596,7 +1594,7 @@ def d19_kv_mxfp8_footer_insert_only(
         "cos_stride",
     ]
 )
-def _d19_qrope64_inplace_only_kernel(
+def _qrope64_inplace_only_kernel(
     q_io,
     positions,
     cos_sin,
@@ -1634,16 +1632,16 @@ def _d19_qrope64_inplace_only_kernel(
         odd = tl.reshape(odd_flat, (HEADS_STEP, 32))
         rot_even = tl.reshape(even * c[None, :] - odd * s[None, :], (HEADS_STEP * 32,))
         rot_odd = tl.reshape(odd * c[None, :] + even * s[None, :], (HEADS_STEP * 32,))
-        rotated = tl.reshape(
-            tl.interleave(rot_even, rot_odd), (HEADS_STEP, 64)
-        ).to(tl.bfloat16)
+        rotated = tl.reshape(tl.interleave(rot_even, rot_odd), (HEADS_STEP, 64)).to(
+            tl.bfloat16
+        )
         if EVICT_Q_FIRST:
             tl.store(ptrs, rotated, mask=h_mask, eviction_policy="evict_first")
         else:
             tl.store(ptrs, rotated, mask=h_mask)
 
 
-def d19_qrope64_inplace_only(
+def qrope64_inplace_only(
     q: torch.Tensor,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -1660,7 +1658,7 @@ def d19_qrope64_inplace_only(
     positions = positions.contiguous()
     h_step = 16 if num_heads_q >= 16 else 8
     launch_kwargs = {"launch_pdl": False} if current_platform.is_cuda() else {}
-    _d19_qrope64_inplace_only_kernel[(num_tokens,)](
+    _qrope64_inplace_only_kernel[(num_tokens,)](
         q,
         positions,
         cos_sin_cache,

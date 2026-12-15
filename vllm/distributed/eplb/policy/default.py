@@ -288,11 +288,9 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         if not envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE or phy_experts_per_gpu < 2:
             return None
         num_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
-        draft_pipe_mode = (
-            envs.VLLM_D15_DRAFT_EXPERT_PIPELINE
-        )
+        draft_pipe_mode = envs.VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE
         draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
-        allow_uneven_target = envs.VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
+        allow_uneven_target = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
         is_draft_layer = phy_experts_per_gpu <= 8 and num_logical_experts <= 192
         uniform_ok = (
             phy_experts_per_gpu >= num_waves and phy_experts_per_gpu % num_waves == 0
@@ -563,7 +561,7 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         )
 
         if (
-            envs.VLLM_D27_EPLB_NODE_LOCALITY
+            envs.VLLM_EPLB_NODE_LOCALITY
             and num_nodes > 1
             and num_ranks % num_nodes == 0
         ):

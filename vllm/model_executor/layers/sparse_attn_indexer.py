@@ -1486,7 +1486,7 @@ class SparseAttnIndexer(CustomOp):
             # declare them so the PCIe IPC all-gather tunes their widths.
             self.tp_all_gather_dtype = torch.int32
             if (
-                envs.VLLM_D19_SM120_INDEXER_TP_SPLIT
+                envs.VLLM_SM120_SPARSE_INDEXER_TP_SPLIT
                 and self.candidate_write
                 and self.candidate_blocks is not None
             ):

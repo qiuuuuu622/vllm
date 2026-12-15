@@ -453,8 +453,8 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             elif speculative_config.num_speculative_tokens_per_batch_size:
-                if envs.VLLM_D23_ADAPTIVE_SPEC_LADDER:
-                    raw_cfg = envs.VLLM_D23_ADAPTIVE_SPEC_CONFIG
+                if envs.VLLM_ADAPTIVE_SPEC_LADDER:
+                    raw_cfg = envs.VLLM_ADAPTIVE_SPEC_LADDER_CONFIG
                     adaptive_cfg = (
                         parse_adaptive_spec_config(raw_cfg) if raw_cfg else None
                     )
@@ -494,7 +494,7 @@ class Scheduler(SchedulerInterface):
                         )
                         logger.info_once(
                             "Adaptive SPEC_LADDER enabled "
-                            "(VLLM_D23_ADAPTIVE_SPEC_LADDER=1): "
+                            "(VLLM_ADAPTIVE_SPEC_LADDER=1): "
                             "max_reqs_by_k=%s config=%s",
                             str(self.dynamic_spec_controller.max_reqs_by_k),
                             str(self.dynamic_spec_controller.config),
@@ -511,9 +511,9 @@ class Scheduler(SchedulerInterface):
                         vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                         vllm_num_speculative_tokens=self.num_spec_tokens,
                     )
-            elif envs.VLLM_D23_ADAPTIVE_SPEC_LADDER:
+            elif envs.VLLM_ADAPTIVE_SPEC_LADDER:
                 logger.warning_once(
-                    "VLLM_D23_ADAPTIVE_SPEC_LADDER=1 ignored because "
+                    "VLLM_ADAPTIVE_SPEC_LADDER=1 ignored because "
                     "num_speculative_tokens_per_batch_size is not configured "
                     "(multi-K CUDA graphs are required)."
                 )
@@ -584,14 +584,14 @@ class Scheduler(SchedulerInterface):
         )
         # D24 (#15): Cross-DP prefill chunk pacer (default OFF).
         self.dp_prefill_pacer: DPPrefillPacer | None = None
-        if envs.VLLM_D24_DP_PREFILL_PACE:
+        if envs.VLLM_DP_PREFILL_PACE:
             if (
                 self.parallel_config.data_parallel_size > 1
                 and self.scheduler_config.enable_chunked_prefill
                 and vllm_config.model_config.is_moe
             ):
                 pace_cfg = parse_dp_prefill_pace_config(
-                    envs.VLLM_D24_DP_PREFILL_PACE_CONFIG
+                    envs.VLLM_DP_PREFILL_PACE_CONFIG
                 )
                 self.dp_prefill_pacer = DPPrefillPacer(
                     self,
@@ -599,7 +599,7 @@ class Scheduler(SchedulerInterface):
                     config=pace_cfg,
                 )
                 logger.info_once(
-                    "D24 DP prefill pace enabled (VLLM_D24_DP_PREFILL_PACE=1): "
+                    "D24 DP prefill pace enabled (VLLM_DP_PREFILL_PACE=1): "
                     "max=%d, min=%d, align=%d, skew=%.2f, sat=%.2f, solo_esc=%d",
                     self.dp_prefill_pacer.policy.max_budget,
                     self.dp_prefill_pacer.policy.min_tokens,
@@ -610,15 +610,15 @@ class Scheduler(SchedulerInterface):
                 )
             else:
                 logger.warning_once(
-                    "VLLM_D24_DP_PREFILL_PACE=1 ignored: requires MoE with "
+                    "VLLM_DP_PREFILL_PACE=1 ignored: requires MoE with "
                     "data_parallel_size > 1 and enable_chunked_prefill=True."
                 )
         # D24 (#15): Adaptive aged-lane escalation for residual_sjf (default OFF).
         self._sjf_adaptive_aged_config: AdaptiveAgedConfig | None = None
-        if envs.VLLM_D24_SJF_ADAPTIVE_AGED:
+        if envs.VLLM_SJF_ADAPTIVE_AGED:
             if self.scheduler_config.residual_sjf_preempt_prefills:
                 self._sjf_adaptive_aged_config = parse_adaptive_aged_config(
-                    envs.VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG
+                    envs.VLLM_SJF_ADAPTIVE_AGED_CONFIG
                 )
                 logger.info_once(
                     "D24 residual_sjf adaptive aged lane enabled: "
@@ -630,7 +630,7 @@ class Scheduler(SchedulerInterface):
                 )
             else:
                 logger.warning_once(
-                    "VLLM_D24_SJF_ADAPTIVE_AGED=1 ignored: requires "
+                    "VLLM_SJF_ADAPTIVE_AGED=1 ignored: requires "
                     "--residual-sjf-preempt-prefills."
                 )
         self.itl_prefill_budget = (
@@ -1676,10 +1676,7 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                if (
-                    not loads_only
-                    and prefill_limits.get(request_id) == 0
-                ):
+                if not loads_only and prefill_limits.get(request_id) == 0:
                     # Deferred for this step by dual-lane residual_sjf so fresh
                     # express turns behind an unserved aged request can admit.
                     skip_request(request_queue)
@@ -2054,15 +2051,12 @@ class Scheduler(SchedulerInterface):
                     )
                     num_new_tokens = 0
                 elif (
-                    (
-                        defer_prefills
-                        and effective_computed_tokens < request.num_tokens - 1
-                    )
-                    or (
-                        replay_token_budget is not None
-                        and is_waiting_replay
-                        and (replay_token_budget <= 0 or defer_partial_boundary)
-                    )
+                    defer_prefills
+                    and effective_computed_tokens < request.num_tokens - 1
+                ) or (
+                    replay_token_budget is not None
+                    and is_waiting_replay
+                    and (replay_token_budget <= 0 or defer_partial_boundary)
                 ):
                     if request_queue is self.async_kv_waiting:
                         take_async_kv = False

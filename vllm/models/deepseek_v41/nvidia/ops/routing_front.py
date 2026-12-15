@@ -105,7 +105,7 @@ class RoutingFront:
             self._given.routing = None
             return given
         rows = router_logits.shape[0]
-        fast_opt = envs.VLLM_D22_TP8_FAST_ROUTING
+        fast_opt = envs.VLLM_DSV41_TP_FAST_ROUTING
         max_rows = FAST_ROUTING_MAX_ROWS if fast_opt else MAX_ROWS
         if not 1 <= rows <= max_rows or router_logits.dtype != torch.float32:
             return None

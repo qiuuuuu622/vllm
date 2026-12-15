@@ -9,7 +9,7 @@ All computation strictly preserves pure BF16 inputs/weights/outputs with FP32
 accumulation (`CUBLAS_COMPUTE_32F` / `MmaF16BF16Op(BF16, FP32)`). No weight or
 activation quantization is ever performed.
 
-Backends controlled by `VLLM_D16_LMHEAD_BF16_NN`:
+Backends controlled by `VLLM_SM120_BF16_LMHEAD`:
   - `0`: disabled (stock vLLM dispatch).
   - `1`: pre-transposed contiguous NN weight `[K, N]` + cached cuBLASLt NN
          algo (falls back cleanly to `torch.mm(x, w_t)` during CG capture if
@@ -42,10 +42,10 @@ from ._ll_router_common import current_cuda_stream, is_cutedsl_available
 
 logger = init_logger(__name__)
 
-D16_LM_HEAD_MIN_N = 8192
-D16_LM_HEAD_MIN_K = 2048
-D16_LL_BF16_MAX_M = 16
-D16_NN_ONLY_MAX_M = 64
+LM_HEAD_MIN_N = 8192
+LM_HEAD_MIN_K = 2048
+LL_BF16_MAX_M = 16
+NN_ONLY_MAX_M = 64
 
 # ---------------------------------------------------------------------------
 # Pure-BF16 cuBLASLt NN/TN Runtime Engine (FP32 accumulation, CG-safe)
@@ -201,15 +201,11 @@ class _CublasLtBf16Engine:
                 == 0
             )
         assert (
-            lib.cublasLtMatrixLayoutCreate(
-                ctypes.byref(b_desc), _CUDA_R_16BF, k, m, k
-            )
+            lib.cublasLtMatrixLayoutCreate(ctypes.byref(b_desc), _CUDA_R_16BF, k, m, k)
             == 0
         )
         assert (
-            lib.cublasLtMatrixLayoutCreate(
-                ctypes.byref(c_desc), _CUDA_R_16BF, n, m, n
-            )
+            lib.cublasLtMatrixLayoutCreate(ctypes.byref(c_desc), _CUDA_R_16BF, n, m, n)
             == 0
         )
         entry = (op_desc, a_desc, b_desc, c_desc)
@@ -531,7 +527,7 @@ def select_sm120_bf16_tile(m: int, n: int, k: int) -> Sm120Bf16TileConfig:
 
 
 def _build_sm120_bf16_kernel_cls():
-    """Lazily define `D16Sm120Bf16LmHeadKernel` so importing this module on
+    """Lazily define `Sm120Bf16LmHeadKernel` so importing this module on
     CPU-only / non-CuTe-DSL hosts stays fast and clean."""
     import cutlass
     import cutlass.cute as cute
@@ -571,7 +567,7 @@ def _build_sm120_bf16_kernel_cls():
             tensor.iterator, cute.make_layout(tensor.shape, stride=(row_stride, 1))
         )
 
-    class D16Sm120Bf16LmHeadKernel:
+    class Sm120Bf16LmHeadKernel:
         """SM120 Persistent TMA Pure-BF16 GEMM (`mma.sync.m16n8k16`, FP32 acc).
 
         Computes `out[M, N] = x[M, K] @ w[N, K]^T` directly on `[N, K]` row-major
@@ -743,10 +739,7 @@ def _build_sm120_bf16_kernel_cls():
             sB = storage.sB.get_tensor(sB_layout.outer, swizzle=sB_layout.inner)
 
             tma_copy_bytes = (
-                (self.tile_m + self.tile_n)
-                * self.tile_k
-                * cutlass.BFloat16.width
-                // 8
+                (self.tile_m + self.tile_n) * self.tile_k * cutlass.BFloat16.width // 8
             )
             load_pipeline = pipeline.PipelineTmaAsync.create(
                 num_stages=self.num_stages,
@@ -913,9 +906,9 @@ def _build_sm120_bf16_kernel_cls():
                                 token = m_tile * Int32(self.tile_m) + coord[0]
                                 column = n_tile * Int32(self.tile_n) + coord[1]
                                 if token < num_tokens and column < Int32(self.n):
-                                    output[Int64(token), Int64(column)] = acc[
-                                        index
-                                    ].to(cutlass.BFloat16)
+                                    output[Int64(token), Int64(column)] = acc[index].to(
+                                        cutlass.BFloat16
+                                    )
                     else:
                         for index in cutlass.range_constexpr(cute.size(acc)):
                             coord = coordinates[index]
@@ -970,21 +963,21 @@ def _build_sm120_bf16_kernel_cls():
                     tile_idx = tile_idx + num_ctas
                 load_pipeline.producer_tail(producer_state)
 
-    return D16Sm120Bf16LmHeadKernel
+    return Sm120Bf16LmHeadKernel
 
 
 _cute_kernel_cls: Any = None
 _cute_compiled_cache: dict[tuple[int, int, Sm120Bf16TileConfig], Any] = {}
 _sm_count_cache: dict[int, int] = {}
-_d16_lmhead_registered_layers: list[tuple[weakref.ref[torch.nn.Module], int]] = []
-_d16_lmhead_registered_shapes: set[tuple[int, int, int, int]] = set()
+_lmhead_registered_layers: list[tuple[weakref.ref[torch.nn.Module], int]] = []
+_lmhead_registered_shapes: set[tuple[int, int, int, int]] = set()
 
 
-def d16_bf16_lm_head_tile_configs(
+def bf16_lm_head_tile_configs(
     n: int, k: int, mode: int
 ) -> list[tuple[int, Sm120Bf16TileConfig]]:
     """Return deduplicated `(rep_m, Sm120Bf16TileConfig)` entries reachable by
-    `d16_bf16_lm_head_forward` for `(n, k, mode)`."""
+    `bf16_lm_head_forward` for `(n, k, mode)`."""
     if mode not in (2, 3):
         return []
     rep_ms = (
@@ -1003,31 +996,31 @@ def d16_bf16_lm_head_tile_configs(
     return configs
 
 
-def register_d16_bf16_lm_head_layer(layer: torch.nn.Module, mode: int) -> None:
+def register_bf16_lm_head_layer(layer: torch.nn.Module, mode: int) -> None:
     """Register a prepared LM head layer for startup CuTe-DSL tile warmup."""
     weight = getattr(layer, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
         return
     n, k = int(weight.shape[0]), int(weight.shape[1])
     dev_idx = int(weight.device.index or 0) if weight.is_cuda else -1
-    _d16_lmhead_registered_shapes.add((dev_idx, n, k, int(mode)))
-    for ref, existing_mode in _d16_lmhead_registered_layers:
+    _lmhead_registered_shapes.add((dev_idx, n, k, int(mode)))
+    for ref, existing_mode in _lmhead_registered_layers:
         if ref() is layer and existing_mode == mode:
             return
-    _d16_lmhead_registered_layers.append((weakref.ref(layer), int(mode)))
+    _lmhead_registered_layers.append((weakref.ref(layer), int(mode)))
 
 
-def warm_d16_bf16_lm_head() -> int:
-    """Pre-compile every reachable `D16Sm120Bf16LmHeadKernel` tile config so
+def warm_bf16_lm_head() -> int:
+    """Pre-compile every reachable `Sm120Bf16LmHeadKernel` tile config so
     live decode steps never trigger CuTe-DSL JIT compilation."""
-    if not envs.VLLM_D25_WARMUP_D16_LMHEAD:
+    if not envs.VLLM_SM120_BF16_LMHEAD_WARMUP:
         return 0
     if not is_cutedsl_available("sm120_bf16_lmhead"):
         return 0
 
     targets: dict[tuple[int, int, int, int], torch.Tensor | None] = {}
     alive_refs: list[tuple[weakref.ref[torch.nn.Module], int]] = []
-    for ref, mode in _d16_lmhead_registered_layers:
+    for ref, mode in _lmhead_registered_layers:
         layer = ref()
         if layer is None:
             continue
@@ -1047,15 +1040,15 @@ def warm_d16_bf16_lm_head() -> int:
                 int(mode),
             )
             targets[key] = weight
-    _d16_lmhead_registered_layers[:] = alive_refs
+    _lmhead_registered_layers[:] = alive_refs
 
-    for shape_key in _d16_lmhead_registered_shapes:
+    for shape_key in _lmhead_registered_shapes:
         if shape_key[0] >= 0 and shape_key not in targets:
             targets[shape_key] = None
 
     compiled = 0
     for (dev_idx, n, k, mode), weight in targets.items():
-        configs = d16_bf16_lm_head_tile_configs(n, k, mode)
+        configs = bf16_lm_head_tile_configs(n, k, mode)
         missing = [
             (rep_m, cfg)
             for rep_m, cfg in configs
@@ -1197,28 +1190,28 @@ def run_sm120_cute_bf16_lmhead(
 
 
 @functools.lru_cache(maxsize=1)
-def d16_lmhead_mode() -> int:
-    val = envs.VLLM_D16_LMHEAD_BF16_NN
+def lmhead_mode() -> int:
+    val = envs.VLLM_SM120_BF16_LMHEAD
     return val if val in (0, 1, 2, 3) else 0
 
 
-def d16_lmhead_autotune_enabled() -> bool:
-    return envs.VLLM_D16_LMHEAD_AUTOTUNE
+def lmhead_autotune_enabled() -> bool:
+    return envs.VLLM_SM120_BF16_LMHEAD_AUTOTUNE
 
 
-def supports_d16_bf16_lm_head(k: int, n: int) -> bool:
+def supports_bf16_lm_head(k: int, n: int) -> bool:
     return (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
-        and n >= D16_LM_HEAD_MIN_N
-        and k >= D16_LM_HEAD_MIN_K
+        and n >= LM_HEAD_MIN_N
+        and k >= LM_HEAD_MIN_K
         and k % 64 == 0
     )
 
 
-def prepare_d16_bf16_lm_head(layer: torch.nn.Module) -> bool:
+def prepare_bf16_lm_head(layer: torch.nn.Module) -> bool:
     """Attach D16 pure-BF16 LM head state onto `layer` after weight loading."""
-    mode = d16_lmhead_mode()
+    mode = lmhead_mode()
     if mode == 0:
         return False
     weight = getattr(layer, "weight", None)
@@ -1231,44 +1224,44 @@ def prepare_d16_bf16_lm_head(layer: torch.nn.Module) -> bool:
     ):
         return False
     n, k = int(weight.shape[0]), int(weight.shape[1])
-    if not supports_d16_bf16_lm_head(k, n):
+    if not supports_bf16_lm_head(k, n):
         return False
 
-    layer.use_d16_bf16_lm_head = True
-    layer._d16_bf16_mode = mode
+    layer.use_bf16_lm_head = True
+    layer._bf16_mode = mode
     # Modes 1 and 3 use pre-transposed contiguous NN weight [K, N].
     # Mode 2 (CuTe-DSL TMA) reads [N, K] directly with ZERO extra VRAM.
     if mode in (1, 3):
         w_t = weight.detach().t().contiguous()
-        layer._d16_weight_t = w_t
-        replace_w = envs.VLLM_D16_LMHEAD_REPLACE_WEIGHT
+        layer._weight_t = w_t
+        replace_w = envs.VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT
         if mode == 1 and replace_w:
             # Drop the [N, K] backing storage via a zero-copy transposed view;
             # weight.shape stays (N, K) and F.linear/torch.mm both hit NN.
             layer.weight = torch.nn.Parameter(w_t.t(), requires_grad=False)
             layer.use_ll_bf16_lm_head = False
     else:
-        layer._d16_weight_t = None
+        layer._weight_t = None
 
-    register_d16_bf16_lm_head_layer(layer, mode)
+    register_bf16_lm_head_layer(layer, mode)
     logger.info_once(
         "D16 pure-BF16 SM120 lm_head enabled (mode=%d, shape=%dx%d, extra_nn=%s).",
         mode,
         n,
         k,
-        layer._d16_weight_t is not None,
+        layer._weight_t is not None,
     )
     return True
 
 
-def d16_bf16_lm_head_forward(
+def bf16_lm_head_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
     weight_t: torch.Tensor | None = None,
     mode: int | None = None,
 ) -> torch.Tensor:
     """Execute pure-BF16 LM head projection with FP32 accumulation."""
-    eff_mode = d16_lmhead_mode() if mode is None else int(mode)
+    eff_mode = lmhead_mode() if mode is None else int(mode)
     m = int(x.shape[0])
     if m == 0:
         return x.new_empty((0, weight.shape[0]))
@@ -1276,7 +1269,7 @@ def d16_bf16_lm_head_forward(
         x = x.contiguous()
 
     # Keep SM120 LLBf16SplitK for 2 <= M <= 16 (already 95.33% DRAM%, 875 us).
-    if 2 <= m <= D16_LL_BF16_MAX_M and weight.is_contiguous():
+    if 2 <= m <= LL_BF16_MAX_M and weight.is_contiguous():
         from .ll_bf16 import low_batch_bf16_lm_head
 
         out_ll = low_batch_bf16_lm_head(x, weight, x.dtype)
@@ -1284,9 +1277,7 @@ def d16_bf16_lm_head_forward(
             return out_ll
 
     # Mode 2 (always CuTe-DSL for M > 16) or Mode 3 (CuTe-DSL for M > 64)
-    if (eff_mode == 2 and m > D16_LL_BF16_MAX_M) or (
-        eff_mode == 3 and m > D16_NN_ONLY_MAX_M
-    ):
+    if (eff_mode == 2 and m > LL_BF16_MAX_M) or (eff_mode == 3 and m > NN_ONLY_MAX_M):
         if weight.is_contiguous():
             out_cute = run_sm120_cute_bf16_lmhead(x, weight)
             if out_cute is not None:
@@ -1300,7 +1291,7 @@ def d16_bf16_lm_head_forward(
                 x,
                 weight_t,
                 transpose_b=False,
-                autotune=d16_lmhead_autotune_enabled(),
+                autotune=lmhead_autotune_enabled(),
             )
             if out_lt is not None:
                 return out_lt

@@ -104,18 +104,12 @@ def get_b12x_paged_attention() -> ModuleType | None:
     return _get_submodule("b12x.attention.paged")
 
 
-# Retention scopes of the B12X programs launched during CUDA graph capture.
+# Retention scopes of B12X programs kept loaded for the process (CUDA graphs
+# and non-prepared kernels warmed before subsequent `b12x.preparation` calls).
 _CUDAGRAPH_PROGRAMS: list[object] = []
 
 
-@contextmanager
-def retain_b12x_programs_for_cudagraphs() -> Iterator[None]:
-    """Keep the B12X programs launched in this scope loaded for the process.
-
-    B12X holds compiled programs weakly and their CUDA libraries are unloaded
-    once a program is garbage collected, while captured CUDA graphs keep
-    launching the kernels.
-    """
+def _b12x_compile_plan() -> ModuleType | None:
     compile_plan = _get_submodule("b12x._lib.compile_plan")
     # FlashInfer ships B12X on every CUDA install and the retention scope hooks
     # Triton launches, so it is limited to SM12x, where B12X kernels run.
@@ -124,11 +118,93 @@ def retain_b12x_programs_for_cudagraphs() -> Iterator[None]:
         or not current_platform.is_cuda()
         or not current_platform.is_device_capability_family(120)
     ):
+        return None
+    return compile_plan
+
+
+def _remember_retained_scope(retained: object) -> None:
+    if not any(existing is retained for existing in _CUDAGRAPH_PROGRAMS):
+        _CUDAGRAPH_PROGRAMS.append(retained)
+
+
+@contextmanager
+def retain_b12x_programs() -> Iterator[None]:
+    """Keep the B12X programs launched in this scope loaded for the process.
+
+    B12X holds compiled programs weakly and evicts unretained Triton/CuTe
+    programs whenever a later `b12x.preparation` runs. Callers must not hold
+    this scope around `b12x.preparation` itself, or losing autotune candidates
+    would be retained too.
+    """
+    compile_plan = _b12x_compile_plan()
+    if compile_plan is None:
         yield
         return
     with compile_plan.retain_compiled_programs() as retained:
         yield
-    _CUDAGRAPH_PROGRAMS.append(retained)
+    _remember_retained_scope(retained)
+
+
+@contextmanager
+def retain_b12x_programs_for_cudagraphs() -> Iterator[None]:
+    """Keep the B12X programs launched during CUDA graph capture loaded.
+
+    B12X holds compiled programs weakly and their CUDA libraries are unloaded
+    once a program is garbage collected, while captured CUDA graphs keep
+    launching the kernels.
+    """
+    with retain_b12x_programs():
+        yield
+
+
+def retain_b12x_triton_kernels(fns: Iterable[Any], device: Any) -> int:
+    """Retain settled `b12x.*` Triton specializations in `fn.device_caches`.
+
+    Compile-only Triton specialization warmup settles `FutureKernel` entries
+    into `fn.device_caches[device][0]` outside a live launch scope. Recording
+    those `b12x.*` `CompiledKernel` objects prevents a later `b12x.preparation`
+    from evicting them via `evict_unretained_triton`.
+    """
+    compile_plan = _b12x_compile_plan()
+    if compile_plan is None:
+        return 0
+    if isinstance(device, torch.device):
+        device = (
+            device.index
+            if device.index is not None
+            else torch.accelerator.current_device_index()
+        )
+    kernels: list[tuple[tuple[Any, ...], Any]] = []
+    for fn in fns:
+        module = getattr(getattr(fn, "fn", fn), "__module__", "")
+        if module != "b12x" and not module.startswith("b12x."):
+            continue
+        device_caches = getattr(fn, "device_caches", None)
+        if not isinstance(device_caches, dict):
+            continue
+        entry = device_caches.get(device)
+        if not entry or not isinstance(entry[0], dict):
+            continue
+        for kernel in entry[0].values():
+            result_fn = getattr(kernel, "result", None)
+            if callable(result_fn):
+                kernel = result_fn(True)
+                if kernel is None:
+                    continue
+            try:
+                keys = compile_plan.program_keys(kernel)
+            except TypeError:
+                continue
+            if keys:
+                kernels.append((keys, kernel))
+    if not kernels:
+        return 0
+    with compile_plan.retain_compiled_programs() as retained:
+        for keys, kernel in kernels:
+            for program in keys:
+                compile_plan.record_program(program, kernel)
+    _remember_retained_scope(retained)
+    return len(kernels)
 
 
 def b12x_warmup_token_counts(

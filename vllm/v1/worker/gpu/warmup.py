@@ -710,7 +710,7 @@ def warmup_kernels(
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
-    num_lmhead = _warmup_d16_bf16_lm_head_kernels()
+    num_lmhead = _warmup_bf16_lm_head_kernels()
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
         "specializations %.2f s (%d Triton, %d GEMV, %d D16-LMHead compiled)",
@@ -732,14 +732,14 @@ def warmup_kernels(
         acceptance_estimator.warmup()
 
 
-def _warmup_d16_bf16_lm_head_kernels() -> int:
-    """Pre-compile reachable `D16Sm120Bf16LmHeadKernel` CuTe-DSL tiles."""
-    d16_lmhead = sys.modules.get(
+def _warmup_bf16_lm_head_kernels() -> int:
+    """Pre-compile reachable `Sm120Bf16LmHeadKernel` CuTe-DSL tiles."""
+    lmhead = sys.modules.get(
         "vllm.model_executor.kernels.linear.cute_dsl.sm120_bf16_lmhead"
     )
-    if d16_lmhead is None:
+    if lmhead is None:
         return 0
-    warm_fn = getattr(d16_lmhead, "warm_d16_bf16_lm_head", None)
+    warm_fn = getattr(lmhead, "warm_bf16_lm_head", None)
     if not callable(warm_fn):
         return 0
     return int(warm_fn())
@@ -776,7 +776,7 @@ def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> 
 
     Standard warmup runs `SamplingParams.for_sampler_warmup()` (which carries
     penalties/logit_bias -> FP32 logits) and `greedy=True` (`APPLY_TARGET_TEMP=
-    False`, `SKIP_MASKED_BLOCKS=False`), leaving live `VLLM_D15_BF16_SAMPLER=1`
+    False`, `SKIP_MASKED_BLOCKS=False`), leaving live `VLLM_BF16_SAMPLER=1`
     clean-sampling paths uncompiled until scoring.
     """
     if (
@@ -801,10 +801,16 @@ def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> 
     from vllm.v1.sample.ops import topk_topp_triton
 
     if topk_topp_triton._supported_device():
-        topk_topp_triton.warmup_capacity(device, vocab_size, (torch.float32, model_dtype))
+        topk_topp_triton.warmup_capacity(
+            device, vocab_size, (torch.float32, model_dtype)
+        )
         warm_rows = 2
-        dummy_logits = torch.zeros((warm_rows, vocab_size), dtype=model_dtype, device=device)
-        k_t = torch.full((warm_rows,), min(50, vocab_size), dtype=torch.int32, device=device)
+        dummy_logits = torch.zeros(
+            (warm_rows, vocab_size), dtype=model_dtype, device=device
+        )
+        k_t = torch.full(
+            (warm_rows,), min(50, vocab_size), dtype=torch.int32, device=device
+        )
         p_t = torch.full((warm_rows,), 0.95, dtype=torch.float32, device=device)
         temp_t = torch.full((warm_rows,), 0.6, dtype=torch.float32, device=device)
         topk_topp_triton.apply_top_k_top_p_triton(
@@ -841,7 +847,10 @@ def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> 
             ):
                 draft_logits = None
             max_reqs = int(model_runner.scheduler_config.max_num_seqs)
-            if draft_logits is not None and getattr(draft_logits, "values", None) is not None:
+            if (
+                draft_logits is not None
+                and getattr(draft_logits, "values", None) is not None
+            ):
                 max_reqs = min(max_reqs, int(draft_logits.values.shape[0]))
             num_reqs = min(2, max(1, max_reqs))
             num_logits = num_reqs * q_len

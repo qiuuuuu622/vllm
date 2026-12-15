@@ -13,8 +13,8 @@ from .common import (
     MMA_SLICE,
 )
 from .kernels import (
-    _d20_mhc_coeff_mode,
-    _d20_mhc_coeff_p2_flags,
+    _mhc_coeff_mode,
+    _mhc_coeff_p2_flags,
 )
 
 
@@ -153,8 +153,8 @@ def prepack_mhc_fn(
 ) -> torch.Tensor | None:
     """Eagerly pre-pack `fn` into the P2 cache (optional; otherwise lazy on warmup)."""
     if slice_cols is None:
-        mode = _d20_mhc_coeff_mode()
-        is_p2, use_prepack = _d20_mhc_coeff_p2_flags(mode)
+        mode = _mhc_coeff_mode()
+        is_p2, use_prepack = _mhc_coeff_p2_flags(mode)
         if not (is_p2 and use_prepack):
             return None
         slice_cols = {"p2_prepack": 128, "p2_prepack_s64": 64, "p2_prepack_s256": 256}[

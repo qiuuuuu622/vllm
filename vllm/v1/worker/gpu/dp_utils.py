@@ -149,7 +149,7 @@ def sync_cudagraph_and_dp_padding(
         )
         return synced_desc, None
 
-    diag_enabled = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0
+    diag_enabled = envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0
     raw_dp_max = int(num_tokens_across_dp.max()) if diag_enabled else 0
     raw_dp_sum = int(num_tokens_across_dp.sum()) if diag_enabled else 0
     raw_dp_ranks = int(num_tokens_across_dp.numel()) if diag_enabled else 1
@@ -417,7 +417,7 @@ def dispatch_cg_and_sync_dp(
             batch_desc = replace(
                 batch_desc, num_ubatches=get_num_ubatches(parallel_config)
             )
-        if envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0 and num_tokens > 0:
+        if envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0 and num_tokens > 0:
             from vllm.distributed.eplb.diag import record_step_cg_padding
 
             record_step_cg_padding(

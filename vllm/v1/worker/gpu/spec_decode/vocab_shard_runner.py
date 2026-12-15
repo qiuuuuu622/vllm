@@ -43,8 +43,8 @@ def resolve_dspark_vocab_shard_layout(
     tp_rank: int | None = None,
     tp_size: int | None = None,
 ) -> VocabShardLayout | None:
-    """Return shared `VocabShardLayout` when `VLLM_D27_TP8_SHARDED_VERIFY=1` applies."""
-    if not envs.VLLM_D27_TP8_SHARDED_VERIFY:
+    """Return shared `VocabShardLayout` when `VLLM_DSPARK_VOCAB_SHARDED_VERIFY=1` applies."""
+    if not envs.VLLM_DSPARK_VOCAB_SHARDED_VERIFY:
         return None
     if vllm_config.parallel_config.prefill_context_parallel_size != 1:
         return None

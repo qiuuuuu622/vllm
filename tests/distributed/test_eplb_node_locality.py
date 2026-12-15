@@ -134,37 +134,37 @@ def _simulate_cluster_routing(
 def test_env_registration_and_compile_factors(monkeypatch):
     """D27-A env vars are registered in vllm.envs, bounded, and default OFF."""
     for name in (
-        "VLLM_D27_EPLB_NODE_LOCALITY",
-        "VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS",
-        "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT",
+        "VLLM_EPLB_NODE_LOCALITY",
+        "VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS",
+        "VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT",
     ):
         assert name in envs.environment_variables
 
-    assert "VLLM_D27_EPLB_NODE_LOCALITY" in COMPILE_FACTORS
-    assert "VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT" in COMPILE_FACTORS
-    assert "VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS" in NOT_COMPILE_FACTORS
+    assert "VLLM_EPLB_NODE_LOCALITY" in COMPILE_FACTORS
+    assert "VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT" in COMPILE_FACTORS
+    assert "VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS" in NOT_COMPILE_FACTORS
 
-    monkeypatch.delenv("VLLM_D27_EPLB_NODE_LOCALITY", raising=False)
-    monkeypatch.delenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", raising=False)
-    monkeypatch.delenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", raising=False)
-    assert envs.VLLM_D27_EPLB_NODE_LOCALITY is False
-    assert envs.VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS == 0
-    assert envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT == 0
+    monkeypatch.delenv("VLLM_EPLB_NODE_LOCALITY", raising=False)
+    monkeypatch.delenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", raising=False)
+    monkeypatch.delenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", raising=False)
+    assert envs.VLLM_EPLB_NODE_LOCALITY is False
+    assert envs.VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS == 0
+    assert envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT == 0
 
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "-5")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "150")
-    assert envs.VLLM_D27_EPLB_NODE_LOCALITY is True
-    assert envs.VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS == 0
-    assert envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT == 100
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", "-5")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "150")
+    assert envs.VLLM_EPLB_NODE_LOCALITY is True
+    assert envs.VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS == 0
+    assert envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT == 100
 
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "-10")
-    assert envs.VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT == 0
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "-10")
+    assert envs.VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT == 0
 
 
 def test_default_off_zero_behavior_change(monkeypatch):
-    """When VLLM_D27_EPLB_NODE_LOCALITY=0, placement and routing are unchanged."""
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "0")
+    """When VLLM_EPLB_NODE_LOCALITY=0, placement and routing are unchanged."""
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "0")
     weights = _zipf_weights(2, 384, alpha=0.8, seed=7)
     policy = DefaultEplbPolicy()
 
@@ -210,12 +210,12 @@ def test_node_locality_placement_and_rdma_reduction(
     stats = EplbStats(weights, num_physical, 1, num_nodes, num_gpus)
     policy = DefaultEplbPolicy()
 
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "0")
     base_p2l = policy.rebalance_experts(stats)
 
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "0")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "0")
     loc_p2l = policy.rebalance_experts(stats)
 
     assert loc_p2l.shape == (2, num_physical)
@@ -285,10 +285,10 @@ def test_node_locality_placement_and_rdma_reduction(
 
 
 def test_explicit_hot_experts_quota_and_edge_weights(monkeypatch):
-    """Explicit VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS, extreme skew, and zeros."""
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "20")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "0")
+    """Explicit VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS, extreme skew, and zeros."""
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", "20")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "0")
 
     weights = _zipf_weights(1, 384, alpha=0.8, seed=3)
     p2l = DefaultEplbPolicy().rebalance_experts(EplbStats(weights, 432, 1, 3, 24))
@@ -300,7 +300,7 @@ def test_explicit_hot_experts_quota_and_edge_weights(monkeypatch):
             assert int(e) in node_set
 
     # Extreme single-expert skew in auto mode must not starve the hot expert.
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", "0")
     extreme = torch.ones((1, 384), dtype=torch.float32)
     extreme[0, 5] = 50000.0
     p2l_ext = DefaultEplbPolicy().rebalance_experts(EplbStats(extreme, 432, 1, 3, 24))
@@ -334,12 +334,12 @@ def test_wave_balancing_preserved_with_node_locality(
     weights = _zipf_weights(1, 384, alpha=0.9, seed=19)
     slots_per_gpu = num_physical // num_gpus
 
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "0")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "0")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES", str(waves))
     monkeypatch.setenv(
-        "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "1" if uneven else "0"
+        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "1" if uneven else "0"
     )
 
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0")
@@ -408,7 +408,7 @@ def test_per_rank_cyclic_rotation_balances_batch_size_one():
 
 
 def test_spillover_pct_controls_remote_overflow_and_burst_protection():
-    """VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT controls local->global spillover."""
+    """VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT controls local->global spillover."""
     # 3 nodes, 3 GPUs (1 GPU/node), 3 logical experts, 6 physical slots.
     # Expert 0 has 1 replica on every node: physical slots 0 (N0), 2 (N1), 4 (N2).
     p2l = torch.tensor([0, 1, 0, 2, 0, 1], dtype=torch.long)
@@ -613,8 +613,8 @@ def test_stage_ep_ll_routing_cpu_uses_local_eplb_state(monkeypatch):
     assert int(load.sum().item()) == 8
 
     # Warmup keys include local EPLB specialization when D27-A is enabled.
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "10")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "10")
     owner = StageEpLlRoutingKernel()
     keys_on = owner.get_warmup_keys(top_k=6, enable_eplb=True)
     local_keys = [k for k in keys_on if k.enable_local_eplb]
@@ -630,9 +630,9 @@ def test_stage_ep_ll_routing_cpu_uses_local_eplb_state(monkeypatch):
 def test_should_rearrange_for_locality_and_policy_process_ipc(monkeypatch):
     """Locality rearrange gate triggers on non-local placement and settles
     once converged; EplbPolicyProcess IPC matches in-process placement."""
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCALITY_HOT_EXPERTS", "0")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_HOT_EXPERTS", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "0")
 
     weights = _zipf_weights(2, 64, alpha=0.9, seed=5)
     num_replicas, num_nodes, num_gpus = 72, 3, 12
@@ -723,7 +723,7 @@ def test_eplb_state_add_model_and_update_mapping_lifecycle(monkeypatch):
     monkeypatch.setattr(node_locality_mod, "resolve_ep_node_topology", lambda: topo)
 
     # 1) Default OFF: no local tables allocated.
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "0")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "0")
     model_off = _FakeModel()
     model_cfg = SimpleNamespace(model="fake-dsv41")
     state_off = EplbState(_make_parallel_cfg(), torch.device("cpu"))
@@ -734,8 +734,8 @@ def test_eplb_state_add_model_and_update_mapping_lifecycle(monkeypatch):
     assert model_off.moe_layers[0].eplb_state.local_logical_to_physical_map is None
 
     # 2) Opt-in ON: static local tables allocated, propagated, updated in-place.
-    monkeypatch.setenv("VLLM_D27_EPLB_NODE_LOCALITY", "1")
-    monkeypatch.setenv("VLLM_D27_EPLB_LOCAL_SPILLOVER_PCT", "12")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY", "1")
+    monkeypatch.setenv("VLLM_EPLB_NODE_LOCALITY_SPILLOVER_PCT", "12")
     model_on = _FakeModel()
     state_on = EplbState(_make_parallel_cfg(), torch.device("cpu"))
     state_on.add_model(model_on, model_cfg)

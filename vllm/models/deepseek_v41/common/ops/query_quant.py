@@ -35,15 +35,15 @@ def mxfp8_scale_bytes(tokens: int, width: int) -> int:
     return triton.cdiv(tokens, 128) * 128 * triton.cdiv(width // 32, 4) * 4
 
 
-def _d18_q_kv_norm_mxfp8_enabled() -> bool:
-    # D18_PREFILL_QUANT_FUSION
-    if not envs.VLLM_D18_PREFILL_QUANT_FUSION:
+def _q_kv_norm_mxfp8_enabled() -> bool:
+    # VLLM_PREFILL_QUANT_FUSION
+    if not envs.VLLM_PREFILL_QUANT_FUSION:
         return False
-    return envs.VLLM_D18_Q_KV_NORM_MXFP8
+    return envs.VLLM_DSV41_Q_KV_NORM_MXFP8
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "q_stride", "kv_stride"])
-def _d26_q_kv_norm_quant_1launch_kernel(
+def _q_kv_norm_quant_1launch_kernel(
     q,
     kv,
     qw,
@@ -248,13 +248,15 @@ def fused_q_kv_rmsnorm_quant(
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            _opt16_m16_zeropad_enabled,
+            _m16_zeropad_enabled,
         )
 
-        if _opt16_m16_zeropad_enabled():
+        if _m16_zeropad_enabled():
             m_pad = (tokens + 15) & ~15
     if qo_out is None:
-        qo_full = torch.empty((m_pad, q_size), dtype=torch.float8_e4m3fn, device=qr.device)
+        qo_full = torch.empty(
+            (m_pad, q_size), dtype=torch.float8_e4m3fn, device=qr.device
+        )
     else:
         assert (
             qo_out.ndim == 2
@@ -267,7 +269,11 @@ def fused_q_kv_rmsnorm_quant(
     if kv_out is None:
         kvo = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
     else:
-        assert kv_out.shape == kv.shape and kv_out.dtype == kv.dtype and kv_out.is_contiguous()
+        assert (
+            kv_out.shape == kv.shape
+            and kv_out.dtype == kv.dtype
+            and kv_out.is_contiguous()
+        )
         kvo = kv_out
     padded_tokens = triton.cdiv(tokens, 128) * 128
     req_scale_bytes = mxfp8_scale_bytes(tokens, q_size)
@@ -283,7 +289,7 @@ def fused_q_kv_rmsnorm_quant(
         scales = scales_out[:req_scale_bytes]
     if tokens:
         if (
-            envs.VLLM_D26_PREFILL_QUANT_OPT
+            envs.VLLM_PREFILL_POST_GEMM_QUANT
             and tokens >= 1024
             and qr.is_cuda
             and q_size <= 2048
@@ -295,7 +301,7 @@ def fused_q_kv_rmsnorm_quant(
             block_kv = triton.next_power_of_2(kv_size)
             kv_rows = 4
             grid = (padded_tokens + triton.cdiv(tokens, kv_rows),)
-            _d26_q_kv_norm_quant_1launch_kernel[grid](
+            _q_kv_norm_quant_1launch_kernel[grid](
                 qr,
                 kv,
                 q_weight,
@@ -343,11 +349,11 @@ def fused_q_kv_rmsnorm_quant(
             )
     if m_pad > tokens:
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            _attach_opt16_padded_2d,
+            _attach_m16_padded_2d,
         )
 
         qo = qo_full[:tokens]
-        _attach_opt16_padded_2d(qo, qo_full, scales_clean=True)
+        _attach_m16_padded_2d(qo, qo_full, scales_clean=True)
     else:
         qo = qo_full[:tokens]
     return QuantizedActivation(qo, scales, qr.dtype, qr.shape, kMxfp8Dynamic), kvo
@@ -392,7 +398,7 @@ def can_fuse_query_quant(linears: list[torch.nn.Module]) -> bool:
         return True
     if (
         current_platform.is_device_capability_family(120)
-        and _d18_q_kv_norm_mxfp8_enabled()
+        and _q_kv_norm_mxfp8_enabled()
         and is_b12x_query_quant_consumer(linears)
     ):
         for linear in linears:

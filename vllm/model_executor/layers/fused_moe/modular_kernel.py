@@ -2275,13 +2275,12 @@ class FusedMoEKernelModularImpl:
             chunk_cap is not None
             and chunk_cap > 0
             and not accumulate_output
-            and envs.VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+            and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
             and self.prepare_finalize.supports_chunk_pipeline()
             and not dbo_enabled()
             and not apply_router_weight_on_input
             and (
-                a1_scale is None
-                or self.prepare_finalize.supports_prequantized_input()
+                a1_scale is None or self.prepare_finalize.supports_prequantized_input()
             )
             and a1_scale2 is None
             and eplb_state is None
@@ -2296,9 +2295,9 @@ class FusedMoEKernelModularImpl:
                 self._max_token_count_across_dp(a1.size(0)),
                 chunk_cap,
                 adaptive=True,
-                target_chunks=envs.VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS,
-                min_split_tokens=envs.VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS,
-                min_chunk_tokens=envs.VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS,
+                target_chunks=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS,
+                min_split_tokens=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS,
+                min_chunk_tokens=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS,
             )
 
         use_single_chunk_pipeline = (
@@ -2306,16 +2305,15 @@ class FusedMoEKernelModularImpl:
             and pipeline_chunk_cap is not None
             and pipeline_chunk_cap > 0
             and not accumulate_output
-            and envs.VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK
+            and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK
         )
         if pipeline_num_chunks > 1 or use_single_chunk_pipeline:
             assert chunk_cap is not None and pipeline_chunk_cap is not None
             if pipeline_num_chunks > 1:
                 assert not accumulate_output, (
-                    "Token-chunked modular MoE does not support "
-                    "accumulate_output=True."
+                    "Token-chunked modular MoE does not support accumulate_output=True."
                 )
-            # D18_PREFILL_QUANT_FUSION: allow pre-quantized MXFP8 input in chunk_pipeline
+            # VLLM_PREFILL_QUANT_FUSION: allow pre-quantized MXFP8 input in chunk_pipeline
             if (
                 self.prepare_finalize.supports_chunk_pipeline()
                 and not dbo_enabled()

@@ -230,7 +230,7 @@ class AttentionStep:
         this step's `wq_b` runs on the low-latency GEMM (above 8 rows, where
         its shape has a wide tactic), which loads its weights before its own
         wait, overlapping them with the norm."""
-        # D18_PREFILL_QUANT_FUSION: preserve B12x decode_gemv at M <= max_rows
+        # VLLM_PREFILL_QUANT_FUSION: preserve B12x decode_gemv at M <= max_rows
         attn = self.attn
         if not attn._should_fuse_query_quant(int(qr_kv.shape[0])):
             return attn._split_qkv_and_norm(qr_kv)

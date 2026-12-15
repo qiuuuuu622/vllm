@@ -149,13 +149,13 @@ def _markov_select_kernel(
 
 
 
-# --- D15_FUSED_MARKOV_SM120 ---
+# --- VLLM_DSPARK_FUSED_MARKOV ---
 _SM120_BLOCK_V = 128
 _SM120_BLOCK_K = 64
 
 
-def _d15_fused_markov_sm120_enabled() -> bool:
-    return envs.VLLM_D15_FUSED_MARKOV_SM120
+def _fused_markov_sm120_enabled() -> bool:
+    return envs.VLLM_DSPARK_FUSED_MARKOV
 
 
 def _sm120_fused_markov_tile_config(num_reqs: int) -> tuple[int, int, int, int]:
@@ -390,7 +390,7 @@ class FusedMarkovSampler:
         if num_reqs == 0:
             return True
         has_cache = spec.draft_logits is not None
-        use_sm120_fused = _d15_fused_markov_sm120_enabled()
+        use_sm120_fused = _fused_markov_sm120_enabled()
         if (
             (not has_cache and not use_sm120_fused)
             or (has_cache and spec.draft_logits.row_mapping is not None)
@@ -443,12 +443,8 @@ class FusedMarkovSampler:
             block_m, m_subs, num_warps_w2, grid_m = _sm120_fused_markov_tile_config(
                 num_reqs
             )
-            cache_vals = (
-                spec.draft_logits.values if has_cache else self.markov_embed
-            )
-            cache_steps = (
-                spec.draft_logits.values.shape[1] if has_cache else n_spec
-            )
+            cache_vals = spec.draft_logits.values if has_cache else self.markov_embed
+            cache_steps = spec.draft_logits.values.shape[1] if has_cache else n_spec
             sm120_consts = dict(
                 NUM_STEPS=n_spec,
                 CACHE_STEPS=cache_steps,
@@ -457,9 +453,7 @@ class FusedMarkovSampler:
                 BLOCK_P=self.sm120_block_p,
             )
             for step in range(n_spec):
-                _sm120_fused_markov_w2_sample_kernel[
-                    (self.sm120_num_blocks, grid_m)
-                ](
+                _sm120_fused_markov_w2_sample_kernel[(self.sm120_num_blocks, grid_m)](
                     markov_embed,
                     markov_embed.stride(0),
                     w2,

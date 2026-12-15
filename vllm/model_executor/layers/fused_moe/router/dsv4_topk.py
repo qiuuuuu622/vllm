@@ -181,14 +181,14 @@ def dsv4_topk(
     return topk_weights, topk_ids
 
 
-# --- D15_FUSED_TOPK_EPLB_SPLIT ---
+# --- VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT ---
 from vllm.model_executor.layers.fused_moe.eplb_triton import (
     eplb_map_and_record as _eplb_map_and_record,
 )
 
 
-def d15_fused_topk_eplb_split_enabled() -> bool:
-    return envs.VLLM_D15_FUSED_TOPK_EPLB_SPLIT
+def fused_topk_eplb_split_enabled() -> bool:
+    return envs.VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT
 
 
 if dsv4_topk_platform_supported():

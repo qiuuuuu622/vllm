@@ -125,7 +125,7 @@ class SamplingStates:
         idx_mapping_np: np.ndarray,
         defer_temperature: bool = False,
     ) -> None:
-        # D15_BF16_SAMPLER: optional deferred temperature scaling
+        # VLLM_BF16_SAMPLER: optional deferred temperature scaling
         if np.all(self.min_p.np[idx_mapping_np] == 0.0):
             # No request uses min_p. Skip the kernel launch.
             return

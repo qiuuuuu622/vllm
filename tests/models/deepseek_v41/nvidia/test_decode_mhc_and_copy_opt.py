@@ -889,7 +889,7 @@ def test_inv_rope_token_major_sparse_tail_zero_and_dspark_expand(monkeypatch):
     assert "hc_expand(" in src and ".repeat(1, self.hc_mult, 1)" not in src
 
 
-def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
+def test_mhc_side_cap_defer_and_max_rows_512(monkeypatch):
     """D10A + mHC-1024: verify MAX_ROWS=1024, side-stream m_tiles capping,
     deferred Attn->FFN coefficients callback with wait_event, and mhc_pre
     post-first launch ordering."""
@@ -931,7 +931,7 @@ def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
     monkeypatch.setattr(
         mhc_mod,
         "_coefficients_mma_kernel",
-        lambda *a: (lambda *args: launched_m_tiles.append(int(args[13]))),
+        lambda *a: lambda *args: launched_m_tiles.append(int(args[13])),
     )
 
     hidden = 5120
@@ -946,7 +946,18 @@ def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
         for rows in (384, 512, 768, 1024):
             res = torch.zeros(rows, 4, hidden, dtype=torch.bfloat16)
             mhc_mod.mhc_coefficients(
-                None, res, None, None, fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
+                None,
+                res,
+                None,
+                None,
+                fn,
+                scale,
+                base,
+                1e-20,
+                1e-6,
+                1e-6,
+                2.0,
+                20,
                 stream=side,  # type: ignore[arg-type]
             )
         assert launched_m_tiles == [2, 2, 2, 2]
@@ -956,7 +967,18 @@ def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
         monkeypatch.setenv("VLLM_DSV41_MHC_SIDE_MAX_M_TILES", "0")
         res512 = torch.zeros(512, 4, hidden, dtype=torch.bfloat16)
         mhc_mod.mhc_coefficients(
-            None, res512, None, None, fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
+            None,
+            res512,
+            None,
+            None,
+            fn,
+            scale,
+            base,
+            1e-20,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
             stream=side,  # type: ignore[arg-type]
         )
         assert launched_m_tiles == [8]

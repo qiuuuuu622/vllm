@@ -411,7 +411,7 @@ def _transfer_cycle(
                     model_name=model_state.model_name,
                     log_rank0=(ep_rank == 0),
                 )
-                if selected_layers and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+                if selected_layers and envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
                     state._diag_collector.record_migration(
                         model_name=model_state.model_name,
                         old_physical_to_logical_map=physical_to_logical_map_cpu,

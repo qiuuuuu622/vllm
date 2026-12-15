@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # mypy: ignore-errors
 """PDL-chained multi-CTA DSv4 top-k (`FastTopk`) and 1-CTA SMEM-atomic block
-alignment (`FastAlign`) in CuTe DSL for Pure-TP8 SM120 decode (`VLLM_D22_TP8_FAST_ROUTING=1`).
+alignment (`FastAlign`) in CuTe DSL for Pure-TP8 SM120 decode (`VLLM_DSV41_TP_FAST_ROUTING=1`).
 
 Replaces the 3-kernel stock routing prologue (`_dsv4_topk_kernel` +
 `moe_align_block_size_kernel` + `count_and_sort_expert_tokens_kernel`) with
@@ -210,7 +210,9 @@ class FastAlign:
             numel,
             max_padded,
             max_blocks,
-        ).launch(grid=(1, 1, 1), block=[ALIGN_THREADS, 1, 1], stream=stream, use_pdl=True)
+        ).launch(
+            grid=(1, 1, 1), block=[ALIGN_THREADS, 1, 1], stream=stream, use_pdl=True
+        )
 
     @cute.kernel
     def kernel(
@@ -300,7 +302,9 @@ class FastAlign:
         for i in cutlass.range(thread, max_padded, ALIGN_THREADS):
             sorted_ids[i] = numel
         if thread < experts:
-            for b in cutlass.range(offset[thread] // block, offset[thread + 1] // block):
+            for b in cutlass.range(
+                offset[thread] // block, offset[thread + 1] // block
+            ):
                 expert_ids[b] = thread
         first_unused = offset[experts] // block
         for b in cutlass.range(first_unused + thread, max_blocks, ALIGN_THREADS):

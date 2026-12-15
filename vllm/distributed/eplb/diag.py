@@ -3,8 +3,8 @@
 """Opt-in, zero-hot-path-overhead EPLB + Grouped GEMM + CG padding diagnostics.
 
 Controlled by:
-- ``VLLM_D28_EPLB_GEMM_DIAG_INTERVAL`` (default ``0`` = disabled).
-- ``VLLM_D28_EPLB_GEMM_DIAG_PATH`` (default
+- ``VLLM_EPLB_GEMM_DIAG_INTERVAL`` (default ``0`` = disabled).
+- ``VLLM_EPLB_GEMM_DIAG_PATH`` (default
   ``/tmp/vllm_eplb_gemm_diag_rank{rank}.jsonl``).
 
 All GPU reads are non-blocking copies guarded by ``torch.Event`` and polled
@@ -212,7 +212,7 @@ def reset_diag_thread_state() -> None:
 
 def resolve_diag_path(rank: int) -> str | None:
     """Resolve JSONL output path for a given rank."""
-    template = envs.VLLM_D28_EPLB_GEMM_DIAG_PATH or _DEFAULT_DIAG_PATH
+    template = envs.VLLM_EPLB_GEMM_DIAG_PATH or _DEFAULT_DIAG_PATH
     if "{rank}" in template:
         return template.replace("{rank}", str(rank))
     return template if rank == 0 else None
@@ -241,7 +241,7 @@ def maybe_emit_standalone_step_diag(
     ep_size: int,
 ) -> None:
     """Emit CG-padding / chunk diagnostics on runners where EPLB is disabled."""
-    interval = envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL
+    interval = envs.VLLM_EPLB_GEMM_DIAG_INTERVAL
     if interval <= 0:
         return
     phase, rec_dp_rank, actual_chunks, cg_padding = consume_step_extras()

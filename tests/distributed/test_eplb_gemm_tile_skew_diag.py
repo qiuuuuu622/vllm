@@ -180,19 +180,19 @@ def test_diag_env_vars_registered_and_disabled_by_default(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     """Default interval=0 is registered as non-compile-factor with zero side effects."""
-    for name in ("VLLM_D28_EPLB_GEMM_DIAG_INTERVAL", "VLLM_D28_EPLB_GEMM_DIAG_PATH"):
+    for name in ("VLLM_EPLB_GEMM_DIAG_INTERVAL", "VLLM_EPLB_GEMM_DIAG_PATH"):
         assert name in envs.environment_variables
         assert name in NOT_COMPILE_FACTORS
         assert name not in COMPILE_FACTORS
         monkeypatch.delenv(name, raising=False)
 
-    assert envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL == 0
-    assert envs.VLLM_D28_EPLB_GEMM_DIAG_PATH == ""
+    assert envs.VLLM_EPLB_GEMM_DIAG_INTERVAL == 0
+    assert envs.VLLM_EPLB_GEMM_DIAG_PATH == ""
     assert resolve_diag_path(3) == "/tmp/vllm_eplb_gemm_diag_rank3.jsonl"
 
     factors_before = envs.compile_factors()
     out_file = tmp_path / "should_not_exist.jsonl"
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_PATH", str(out_file))
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_PATH", str(out_file))
     assert resolve_diag_path(0) == str(out_file)
     assert resolve_diag_path(1) is None
     assert envs.compile_factors() == factors_before
@@ -263,8 +263,8 @@ def test_migration_metrics_and_async_bypass_recording(
     """Verify exact migration cycle, layers_migrated, experts_moved, before/after_imb,
     and bypassed_max_layers through real async _transfer_cycle."""
     diag_path = tmp_path / "diag_rank{rank}.jsonl"
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_INTERVAL", "2")
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_PATH", str(diag_path))
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_INTERVAL", "2")
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_PATH", str(diag_path))
     monkeypatch.setenv("VLLM_EPLB_ASYNC_MAX_LAYERS_PER_CYCLE", "2")
     monkeypatch.setenv("VLLM_EPLB_ASYNC_MIN_LAYER_GAIN", "0.08")
     monkeypatch.setenv("VLLM_EPLB_ASYNC_COMMIT_POLL_INTERVAL", "1")
@@ -402,7 +402,7 @@ def test_cg_padding_sync_captures_pre_overwrite_dp_tokens(
 ):
     """sync_cudagraph_and_dp_padding captures exact raw DP counts BEFORE overwriting
     num_tokens_across_dp with the CG-padded token count (#25)."""
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_INTERVAL", "1")
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_INTERVAL", "1")
     reset_diag_thread_state()
 
     # 4 DP ranks with raw tokens [160, 200, 240, 300] (dp_raw_sum=900, dp_max=300).
@@ -490,8 +490,8 @@ def test_eplb_step_emits_per_layer_jsonl_with_chunks_and_no_window_pollution(
     flips `should_record_tensor` cleanly without polluting `expert_load_window`,
     and attaches exact `actual_chunks` and `cg_padding`."""
     diag_path = tmp_path / "trace_rank{rank}.jsonl"
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_INTERVAL", "3")
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_PATH", str(diag_path))
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_INTERVAL", "3")
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_PATH", str(diag_path))
     reset_diag_thread_state()
 
     # 2 layers, 4 physical experts (2/rank), 3 logical experts (0 replicated).
@@ -595,8 +595,8 @@ def test_standalone_diag_emits_cg_padding_when_eplb_disabled(
 ):
     """Non-EPLB runners still emit #25 cg_padding every `interval` steps."""
     diag_path = tmp_path / "standalone_rank{rank}.jsonl"
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_INTERVAL", "2")
-    monkeypatch.setenv("VLLM_D28_EPLB_GEMM_DIAG_PATH", str(diag_path))
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_INTERVAL", "2")
+    monkeypatch.setenv("VLLM_EPLB_GEMM_DIAG_PATH", str(diag_path))
     reset_diag_thread_state()
 
     record_step_context(phase="decode", dp_rank=2)

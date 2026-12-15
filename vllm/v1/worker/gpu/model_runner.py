@@ -538,7 +538,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vocab_sharded_verifier = VocabShardedVerifier(vocab_shard_layout)
             logger.info(
                 "Pure-TP vocab-sharded verification enabled "
-                "(VLLM_D27_TP8_SHARDED_VERIFY=1, tp=%d, shard_width=%d).",
+                "(VLLM_DSPARK_VOCAB_SHARDED_VERIFY=1, tp=%d, shard_width=%d).",
                 vocab_shard_layout.tp_size,
                 vocab_shard_layout.shard_width,
             )
@@ -1963,9 +1963,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.vocab_sharded_verifier is not None:
             assert self.sampler is not None
             draft_logits = (
-                self.speculator.draft_logits
-                if self.speculator is not None
-                else None
+                self.speculator.draft_logits if self.speculator is not None else None
             )
             sharded_output = self.vocab_sharded_verifier.sample(
                 model=self.model,
@@ -2269,7 +2267,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
-        if not is_profile and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0:
+        if not is_profile and envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0:
             from vllm.distributed.eplb.diag import record_step_context
 
             is_prefill_step = (
@@ -2569,12 +2567,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             not is_profile
             and self.eplb.state is None
-            and envs.VLLM_D28_EPLB_GEMM_DIAG_INTERVAL > 0
+            and envs.VLLM_EPLB_GEMM_DIAG_INTERVAL > 0
         ):
             from vllm.distributed.eplb.diag import maybe_emit_standalone_step_diag
 
-            step = getattr(self, "_d28_diag_step", 0) + 1
-            self._d28_diag_step = step
+            step = getattr(self, "_diag_step", 0) + 1
+            self._diag_step = step
             maybe_emit_standalone_step_diag(
                 step=step, dp_rank=self.dp_rank, ep_size=self.dp_size
             )

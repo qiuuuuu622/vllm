@@ -81,7 +81,7 @@ MMA_SM12X_MAX_M_TILES = 4
 MMA_SM12X_LARGE_GROUPS = 12
 
 # --- D17_MHC_SM120_TUNE ---
-MMA_SM12X_LARGE_MAX_M_TILES = 9 if envs.VLLM_D17_MHC_COEFF_MT9 else 8
+MMA_SM12X_LARGE_MAX_M_TILES = 9 if envs.VLLM_DSV41_MHC_COEFF_M_TILES_9 else 8
 
 PARTIAL_LOAD_BATCH = 8
 
@@ -123,11 +123,11 @@ def _mxfp8_scale_bytes(rows: int, hidden: int) -> int:
     return ((rows + 127) // 128) * 128 * (((hidden // 32) + 3) // 4) * 4
 
 
-def _d18_q0_v2_min_rows() -> int:
-    return max(1, envs.VLLM_D18_MHC_Q0_V2_MIN_ROWS)
+def _post_v2_unquant_min_rows() -> int:
+    return max(1, envs.VLLM_DSV41_MHC_POST_V2_UNQUANT_MIN_ROWS)
 
 
-def _d138_post_collapse_min_blocks(
+def _post_collapse_min_blocks(
     vecs_per_thread: int, threads: int, quant_mode: int = QUANT_NONE
 ) -> int:
     """Resolve `.minnctapersm` for `PostCollapse` on SM120:
@@ -136,15 +136,18 @@ def _d138_post_collapse_min_blocks(
     - `vecs_per_thread == 2` (320 threads), `QUANT_NONE`: `2` (D17 `ncu`-verified
       96 regs, 0 spills, `8.12 -> 7.27 us` warm / `32.74 -> 24.54 us` cold).
     - `vecs_per_thread == 2`, `quant_mode != QUANT_NONE`: default `1` (0 spills
-      guaranteed; override via `VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS`)."""
+      guaranteed; override via `VLLM_DSV41_MHC_POST_V2_MXFP8_MIN_BLOCKS`)."""
     if vecs_per_thread == 2:
         if threads > 512:
             return 1
         if quant_mode == QUANT_NONE:
-            if envs.VLLM_D18_PREFILL_QUANT_FUSION and envs.VLLM_D18_MHC_Q0_V2_MB2:
+            if (
+                envs.VLLM_PREFILL_QUANT_FUSION
+                and envs.VLLM_DSV41_MHC_POST_V2_UNQUANT_2CTA
+            ):
                 return 2
             return 1
-        min_blocks = envs.VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS
+        min_blocks = envs.VLLM_DSV41_MHC_POST_V2_MXFP8_MIN_BLOCKS
         return max(1, min(min_blocks, 1536 // max(1, threads)))
     if vecs_per_thread != 1 or threads > 768:
         return 1

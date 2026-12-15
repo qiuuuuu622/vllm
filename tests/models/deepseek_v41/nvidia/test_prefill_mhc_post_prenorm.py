@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for D26-A SM120 Prefill mHC prenorm & post-collapse optimization
-(`VLLM_D26_PREFILL_MHC_PRENORM_OPT`).
+(`VLLM_DSV41_PREFILL_MHC_PRENORM`).
 
 Covers:
 1. Env-gating default OFF -> zero behavior change across every dispatch site.
@@ -9,7 +9,7 @@ Covers:
 3. Single-BF16 `pack_mhc_fn_bf16` layout equivalence with `pack_mhc_fn[..., :2]`,
    half byte footprint (`0.98 MB` vs `1.97 MB`), weakref/version cache &
    CUDA-graph capture fail-safe.
-4. `_d26_prefill_m_tiles` planner across SM counts, row groups, and overrides.
+4. `_prefill_m_tiles` planner across SM counts, row groups, and overrides.
 5. `PostPrenormFusedMma` and `CollapseNormStatsFinish` kernel geometry invariants.
 6. `_sm12x_prefill_shifted_post_pre`, `_sm12x_prefill_shifted_post_pre_chunk`,
    `mhc_engram_fused_post_pre`, and `mhc_post_pre` dispatch routing + strict
@@ -159,29 +159,27 @@ def _load_ops_mhc(monkeypatch: pytest.MonkeyPatch):
         ("tail_p2", "tail_p2"),
     ],
 )
-def test_d26_mode_parsing(
-    monkeypatch: pytest.MonkeyPatch, raw: str, expected: str
-) -> None:
+def test_mode_parsing(monkeypatch: pytest.MonkeyPatch, raw: str, expected: str) -> None:
     ampere_mhc = load_ampere_mhc(monkeypatch)
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", raw)
-    assert ampere_mhc._d26_prefill_mhc_prenorm_mode() == expected
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", raw)
+    assert ampere_mhc._prefill_mhc_prenorm_mode() == expected
 
 
-def test_d26_mode_default_off_and_invalid_raises(
+def test_mode_default_off_and_invalid_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ampere_mhc = load_ampere_mhc(monkeypatch)
-    monkeypatch.delenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", raising=False)
-    assert ampere_mhc._d26_prefill_mhc_prenorm_mode() == "off"
+    monkeypatch.delenv("VLLM_DSV41_PREFILL_MHC_PRENORM", raising=False)
+    assert ampere_mhc._prefill_mhc_prenorm_mode() == "off"
 
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "bogus_mode")
-    with pytest.raises(ValueError, match="VLLM_D26_PREFILL_MHC_PRENORM_OPT"):
-        ampere_mhc._d26_prefill_mhc_prenorm_mode()
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "bogus_mode")
+    with pytest.raises(ValueError, match="VLLM_DSV41_PREFILL_MHC_PRENORM"):
+        ampere_mhc._prefill_mhc_prenorm_mode()
 
     # Pruned regressing standalone pdl_mma mode must be rejected.
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "pdl_mma")
-    with pytest.raises(ValueError, match="VLLM_D26_PREFILL_MHC_PRENORM_OPT"):
-        ampere_mhc._d26_prefill_mhc_prenorm_mode()
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "pdl_mma")
+    with pytest.raises(ValueError, match="VLLM_DSV41_PREFILL_MHC_PRENORM"):
+        ampere_mhc._prefill_mhc_prenorm_mode()
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +249,7 @@ def test_pack_mhc_fn_bf16_matches_pack_mhc_fn_hi_words_and_caches(
         (False, 108, 64, True, False, -1, 1),
     ],
 )
-def test_d26_prefill_m_tiles_planner(
+def test_prefill_m_tiles_planner(
     monkeypatch: pytest.MonkeyPatch,
     is_sm12x: bool,
     sms: int,
@@ -262,7 +260,7 @@ def test_d26_prefill_m_tiles_planner(
     expected: int,
 ) -> None:
     ampere_mhc = load_ampere_mhc(monkeypatch)
-    got = ampere_mhc._d26_prefill_m_tiles(
+    got = ampere_mhc._prefill_m_tiles(
         0,
         5120,
         groups,
@@ -276,7 +274,7 @@ def test_d26_prefill_m_tiles_planner(
     assert 1 <= got <= max(1, groups)
 
 
-def test_d26_kernel_geometry_and_smem_invariants(
+def test_kernel_geometry_and_smem_invariants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ampere_mhc = load_ampere_mhc(monkeypatch)
@@ -395,15 +393,15 @@ def _make_prefill_tensors(rows: int, hidden: int = 5120):
         ),
     ],
 )
-def test_sm12x_prefill_shifted_post_pre_d26_dispatch(
+def test_sm12x_prefill_shifted_post_pre_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     rows: int,
     expected_calls: list[tuple[Any, ...]],
 ) -> None:
     ops_mhc, ampere_mhc = _load_ops_mhc(monkeypatch)
-    monkeypatch.setenv("VLLM_D21_MHC_POST_OPT", "1")
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", mode)
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH", "1")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", mode)
 
     events: list[tuple[Any, ...]] = []
 
@@ -491,8 +489,8 @@ def test_sm12x_prefill_shifted_post_pre_d26_dispatch(
 
     import vllm.utils.deep_gemm as dg_mod
 
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", fake_fused)
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26_range", fake_fused_range)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused", fake_fused)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_range", fake_fused_range)
     monkeypatch.setattr(ampere_mhc, "mhc_post_collapse", fake_post_collapse)
     monkeypatch.setattr(ampere_mhc, "mhc_stats_finish", fake_stats_finish)
     monkeypatch.setattr(ampere_mhc, "mhc_prenorm_mma_pdl", fake_pdl_mma)
@@ -523,7 +521,7 @@ def test_skip_next_mix_and_decode_side_stream_unaffected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops_mhc, ampere_mhc = _load_ops_mhc(monkeypatch)
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "fused")
 
     called: list[str] = []
 
@@ -542,7 +540,7 @@ def test_skip_next_mix_and_decode_side_stream_unaffected(
         called.append("coefficients")
         return (torch.zeros(256, 4), torch.zeros(256, 4, 4), torch.zeros(256, 4))
 
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", _fake_fused)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused", _fake_fused)
     monkeypatch.setattr(ampere_mhc, "mhc_post_collapse", _fake_post_collapse)
     monkeypatch.setattr(ampere_mhc, "mhc_coefficients", _fake_coefficients)
     monkeypatch.setattr(
@@ -602,7 +600,7 @@ def test_skip_next_mix_and_decode_side_stream_unaffected(
     assert called == ["post_collapse", "coefficients"]
 
 
-def test_mhc_post_pre_eager_prefill_d26_and_capture_miss_fallback(
+def test_mhc_post_pre_eager_prefill_and_capture_miss_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops_mhc, ampere_mhc = _load_ops_mhc(monkeypatch)
@@ -655,14 +653,14 @@ def test_mhc_post_pre_eager_prefill_d26_and_capture_miss_fallback(
 
     import vllm.utils.deep_gemm as dg_mod
 
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", fake_fused_ok)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused", fake_fused_ok)
     monkeypatch.setattr(ampere_mhc, "mhc_post_collapse", fake_pc)
     monkeypatch.setattr(ampere_mhc, "mhc_coefficients", fake_coeff)
     monkeypatch.setattr(ampere_mhc, "mhc_stats_finish", fake_sf)
     monkeypatch.setattr(dg_mod, "tf32_hc_prenorm_gemm", fake_dg)
 
     # Eager stream=None with M=256 >= 128 uses fused; small M=64 stays on Decode path.
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "fused")
     for rows in (64, 256):
         x, res, post, comb, fn, hc_s, hc_b, pre, norm_w = _make_prefill_tensors(rows)
         ampere_mhc.mhc_post_pre(
@@ -685,10 +683,10 @@ def test_mhc_post_pre_eager_prefill_d26_and_capture_miss_fallback(
         )
     assert events == [("post_collapse", 64), ("coefficients", 64), ("fused_bf16", 256)]
 
-    # Capture-time pack miss (`mhc_post_pre_fused_d26` returns None) must fall
+    # Capture-time pack miss (`mhc_post_pre_fused` returns None) must fall
     # back cleanly to PostCollapse + DeepGEMM + StatsFinish without error.
     events.clear()
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", lambda *a, **k: None)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused", lambda *a, **k: None)
     x, res, post, comb, fn, hc_s, hc_b, pre, norm_w = _make_prefill_tensors(512)
     ops_mhc._sm12x_prefill_shifted_post_pre_chunk(
         x,
@@ -715,7 +713,7 @@ def test_mhc_post_pre_eager_prefill_d26_and_capture_miss_fallback(
     ]
 
 
-def test_prepare_d26_gating_zero_overhead_when_off(
+def test_prepare_gating_zero_overhead_when_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ampere_mhc = load_ampere_mhc(monkeypatch)
@@ -730,7 +728,8 @@ def test_prepare_d26_gating_zero_overhead_when_off(
     monkeypatch.setattr(ampere_mhc, "_counters", lambda d: None)
     monkeypatch.setattr(ampere_mhc, "_counters_p2", lambda d: None)
     monkeypatch.setattr(ampere_mhc, "_accum_buf_p2", lambda d: None)
-    def _rec_accum_d26(d: Any) -> None:
+
+    def _rec_prenorm_accum_buf(d: Any) -> None:
         compiled.append("accum_d26")
 
     def _rec_collapsed(d: Any, h: Any) -> None:
@@ -745,33 +744,29 @@ def test_prepare_d26_gating_zero_overhead_when_off(
     def _rec_p2_pdl(d: Any, h: Any, sc: Any) -> None:
         compiled.append(f"p2_pdl_{sc}")
 
-    monkeypatch.setattr(ampere_mhc, "_accum_buf_d26", _rec_accum_d26)
+    monkeypatch.setattr(ampere_mhc, "_prenorm_accum_buf", _rec_prenorm_accum_buf)
     monkeypatch.setattr(ampere_mhc, "_collapsed_scratch_buf", _rec_collapsed)
     monkeypatch.setattr(ampere_mhc, "_select_first_stream", lambda d: None)
     monkeypatch.setattr(ampere_mhc, "_post_collapse_kernel", lambda *a, **k: None)
     monkeypatch.setattr(ampere_mhc, "_coefficients_kernel", lambda *a, **k: None)
     monkeypatch.setattr(ampere_mhc, "_coefficients_mma_kernel", lambda *a, **k: None)
     monkeypatch.setattr(ampere_mhc, "_stats_finish_kernel", lambda *a, **k: None)
-    monkeypatch.setattr(
-        ampere_mhc, "_post_prenorm_fused_mma_launcher", _rec_fused_mma
-    )
+    monkeypatch.setattr(ampere_mhc, "_post_prenorm_fused_mma_launcher", _rec_fused_mma)
     monkeypatch.setattr(
         ampere_mhc, "_collapse_norm_stats_finish_launcher", _rec_norm_sf
     )
-    monkeypatch.setattr(
-        ampere_mhc, "_coefficients_mma_p2_pdl_launcher", _rec_p2_pdl
-    )
+    monkeypatch.setattr(ampere_mhc, "_coefficients_mma_p2_pdl_launcher", _rec_p2_pdl)
     monkeypatch.setattr(ampere_mhc, "_mma_slice", lambda d, h: 128)
-    monkeypatch.setenv("VLLM_D20_MHC_COEFF_SM120", "0")
-    monkeypatch.setenv("VLLM_D21_MHC_POST_OPT", "0")
-    monkeypatch.setenv("VLLM_D23_MHC_OPT", "0")
-    monkeypatch.setenv("VLLM_D24_MHC_POST_CUTE", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_COEFF_MMA", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_CUTE", "0")
 
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "0")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "0")
     ampere_mhc.prepare(0, 5120)
     assert compiled == []
 
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "fused")
     ampere_mhc.prepare(0, 5120)
     assert "accum_d26" in compiled
     assert "collapsed_5120" in compiled
@@ -809,8 +804,8 @@ def test_engram_fused_post_pre_routes_small_tail_chunks_to_pdl_mma(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops_mhc, ampere_mhc = _load_ops_mhc(monkeypatch)
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "tail_p2")
-    monkeypatch.setenv("VLLM_OPT13A_CHUNK_ROWS", "1408")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "tail_p2")
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_MHC_CHUNK_ROWS", "1408")
 
     events: list[tuple[str, int]] = []
     import vllm.models.deepseek_v41.common.engram as engram_mod
@@ -819,6 +814,7 @@ def test_engram_fused_post_pre_routes_small_tail_chunks_to_pdl_mma(
     monkeypatch.setattr(
         engram_mod, "fused_mhc_post_engram_collapse_norm", lambda *a, **k: None
     )
+
     def _fake_deep_gemm(res_2d: Any, *a: Any, **k: Any) -> None:
         events.append(("deep_gemm", res_2d.shape[0]))
 
@@ -827,6 +823,7 @@ def test_engram_fused_post_pre_routes_small_tail_chunks_to_pdl_mma(
 
     monkeypatch.setattr(dg_mod, "tf32_hc_prenorm_gemm", _fake_deep_gemm)
     monkeypatch.setattr(ampere_mhc, "mhc_stats_finish", _fake_stats_finish)
+
     def _fake_pdl_mma(
         res_c: Any,
         *a: Any,
@@ -880,7 +877,7 @@ def test_engram_fused_post_pre_routes_small_tail_chunks_to_pdl_mma(
     ]
 
 
-def test_d26a_pdl_load_pinning_oob_and_stream_device_invariants(
+def test_pdl_load_pinning_oob_and_stream_device_invariants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import inspect
@@ -890,9 +887,7 @@ def test_d26a_pdl_load_pinning_oob_and_stream_device_invariants(
     # 1. PostPrenormFusedMma._stage_post_group must use side-effecting
     # issue_weights4 (never load_weights4) to prevent LLVM speculating OOB reads
     # outside `if raw_row < rows:` or hoisting above griddepcontrol_wait().
-    stage_post_src = inspect.getsource(
-        ampere_mhc.PostPrenormFusedMma._stage_post_group
-    )
+    stage_post_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma._stage_post_group)
     assert "load_weights4(" not in stage_post_src
     assert stage_post_src.count("issue_weights4(") >= 3
 
@@ -913,21 +908,21 @@ def test_d26a_pdl_load_pinning_oob_and_stream_device_invariants(
     # 3. D26-A launchers must bind torch.cuda.current_stream(device).cuda_stream.
     for fn in (
         ampere_mhc.mhc_prenorm_mma_pdl,
-        ampere_mhc.mhc_post_pre_fused_d26,
-        ampere_mhc.mhc_post_pre_fused_d26_range,
+        ampere_mhc.mhc_post_pre_fused,
+        ampere_mhc.mhc_post_pre_fused_range,
     ):
         src = inspect.getsource(fn)
         assert "torch.cuda.current_stream(device).cuda_stream" in src
         assert "torch.cuda.current_stream().cuda_stream" not in src
 
 
-def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
+def test_dbo_guard_bounds_and_inplace_aliasing_safety(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ops_mhc, ampere_mhc = _load_ops_mhc(monkeypatch)
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
-    monkeypatch.setenv("VLLM_D21_MHC_POST_OPT", "0")
-    monkeypatch.setenv("VLLM_D23_MHC_OPT", "0")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "fused")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M", "0")
     monkeypatch.setenv("VLLM_DSV41_MHC_INPLACE_RESIDUAL", "1")
     monkeypatch.setattr(ampere_mhc.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
@@ -939,15 +934,13 @@ def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
     x, res, post, comb, fn, hc_s, hc_b, pre, norm_w = _make_prefill_tensors(256)
 
     # 1. Under DBO, all D26-A global-scratch entry points must decline cleanly.
-    monkeypatch.setattr(ampere_mhc, "_d26_dbo_enabled", lambda: True)
+    monkeypatch.setattr(ampere_mhc, "_dbo_enabled", lambda: True)
     assert (
-        ampere_mhc.mhc_prenorm_mma_pdl(
-            res, fn, hc_s, hc_b, 1e-20, 1e-6, 1e-6, 2.0, 20
-        )
+        ampere_mhc.mhc_prenorm_mma_pdl(res, fn, hc_s, hc_b, 1e-20, 1e-6, 1e-6, 2.0, 20)
         is None
     )
     assert (
-        ampere_mhc.mhc_post_pre_fused_d26(
+        ampere_mhc.mhc_post_pre_fused(
             x,
             res,
             post,
@@ -967,7 +960,7 @@ def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
         is None
     )
     assert (
-        ampere_mhc.mhc_post_pre_fused_d26_range(
+        ampere_mhc.mhc_post_pre_fused_range(
             x,
             res,
             post,
@@ -998,9 +991,9 @@ def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
         is False
     )
 
-    # 2. mhc_post_pre bounds (rows > D26_FUSED_MAX_ROWS) and non-aliasing fallback
+    # 2. mhc_post_pre bounds (rows > FUSED_MAX_ROWS) and non-aliasing fallback
     # into mhc_post_collapse when D21/D23 are OFF.
-    monkeypatch.setattr(ampere_mhc, "_d26_dbo_enabled", lambda: False)
+    monkeypatch.setattr(ampere_mhc, "_dbo_enabled", lambda: False)
     seen_fused: list[int] = []
     seen_collapse_res_out: list[Any] = []
 
@@ -1021,7 +1014,7 @@ def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
         r = streams.shape[0]
         return torch.zeros(r, 4), torch.zeros(r, 4, 4), torch.zeros(r, 4)
 
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused_d26", fake_fused)
+    monkeypatch.setattr(ampere_mhc, "mhc_post_pre_fused", fake_fused)
     monkeypatch.setattr(ampere_mhc, "mhc_post_collapse", fake_collapse)
     monkeypatch.setattr(ampere_mhc, "mhc_coefficients", fake_coeff)
 
@@ -1047,7 +1040,7 @@ def test_d26a_dbo_guard_bounds_and_inplace_aliasing_safety(
     assert seen_fused == [256]
     assert seen_collapse_res_out == [None]
 
-    # rows=1600 (> D26_FUSED_MAX_ROWS=1536): skips fused completely!
+    # rows=1600 (> FUSED_MAX_ROWS=1536): skips fused completely!
     seen_fused.clear()
     seen_collapse_res_out.clear()
     x_big, res_big, post_big, comb_big, fn_b, hc_sb, hc_bb, pre_b, nw_b = (
@@ -1154,7 +1147,7 @@ def _is_sm120_cuda() -> bool:
 @pytest.mark.parametrize("bf16_1x", [True, False])
 @pytest.mark.parametrize("capture_aux", [False, True])
 @pytest.mark.parametrize("inplace", [False, True])
-def test_d26a_fused_post_prenorm_numerical_equivalence_sm120(
+def test_fused_post_prenorm_numerical_equivalence_sm120(
     rows: int,
     bf16_1x: bool,
     capture_aux: bool,
@@ -1229,7 +1222,7 @@ def test_d26a_fused_post_prenorm_numerical_equivalence_sm120(
         ref_pre = torch.cat((pr0, pr1), dim=0)
 
     res_in = res.clone()
-    out = ampere_mhc.mhc_post_pre_fused_d26(
+    out = ampere_mhc.mhc_post_pre_fused(
         x,
         res_in,
         post_in,
@@ -1273,7 +1266,7 @@ def test_d26a_fused_post_prenorm_numerical_equivalence_sm120(
 @pytest.mark.skipif(not _is_sm120_cuda(), reason="Requires SM120 CUDA GPU")
 @pytest.mark.parametrize("rows", [2049, 2064, 2304])
 @pytest.mark.parametrize("mxfp8_mode", [0, 1, 2])
-def test_d26a_fused_range_multichunk_equivalence_sm120(
+def test_fused_range_multichunk_equivalence_sm120(
     monkeypatch: pytest.MonkeyPatch,
     rows: int,
     mxfp8_mode: int,
@@ -1296,13 +1289,13 @@ def test_d26a_fused_range_multichunk_equivalence_sm120(
     hc_base = torch.randn((24,), dtype=torch.float32, device="cuda") * 0.5
     norm_w = torch.randn((hidden,), dtype=torch.bfloat16, device="cuda")
 
-    monkeypatch.setenv("VLLM_D21_MHC_POST_OPT", "1")
-    monkeypatch.setenv("VLLM_D23_MHC_OPT", "1")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH", "1")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M", "1")
     monkeypatch.setenv("VLLM_DSV41_MHC_INPLACE_RESIDUAL", "1")
-    monkeypatch.setenv("VLLM_D18_PREFILL_QUANT_FUSION", "1")
-    monkeypatch.setenv("VLLM_D18_PREFILL_MHC_MXFP8", "1")
+    monkeypatch.setenv("VLLM_PREFILL_QUANT_FUSION", "1")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_MXFP8", "1")
 
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "0")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "0")
     base_mx: list[Any] = []
     base_out = ops_mhc._sm12x_prefill_shifted_post_pre(
         x,
@@ -1325,7 +1318,7 @@ def test_d26a_fused_range_multichunk_equivalence_sm120(
         mxfp8_out=base_mx if mxfp8_mode else None,
     )
 
-    monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "fused")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_PRENORM", "fused")
     cand_mx: list[Any] = []
     cand_out = ops_mhc._sm12x_prefill_shifted_post_pre(
         x,

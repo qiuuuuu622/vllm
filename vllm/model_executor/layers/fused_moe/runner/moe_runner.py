@@ -876,16 +876,16 @@ class MoERunner(MoERunnerInterface):
                 and prepare_finalize is not None
                 and prepare_finalize.supports_fused_eplb()
             )
-            d15_wave_pf: Any = None
-            d15_waves_buf = None
+            wave_pf: Any = None
+            waves_buf = None
             if routed is None:
-                # D15_FUSED_TOPK_EPLB_SPLIT: fuse dsv4_topk + EPLB + N-wave split
+                # VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT: fuse dsv4_topk + EPLB + N-wave split
                 from vllm.model_executor.layers.fused_moe.router.base_router import (
                     get_moe_padding_mask,
                 )
                 from vllm.model_executor.layers.fused_moe.router.dsv4_topk import (
                     can_use_dsv4_topk,
-                    d15_fused_topk_eplb_split_enabled,
+                    fused_topk_eplb_split_enabled,
                     dsv4_topk_eplb_split,
                 )
                 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (  # noqa: E501
@@ -898,12 +898,13 @@ class MoERunner(MoERunnerInterface):
                     else self._quant_method.topk_indices_dtype
                 )
                 if (
-                    d15_fused_topk_eplb_split_enabled()
+                    fused_topk_eplb_split_enabled()
                     and not fuse_eplb
                     and isinstance(self.router, FusedTopKBiasRouter)
                     and self.router.capture_fn is None
                     and self.router._routing_replay_out is None
-                    and getattr(self.routed_experts, "expert_substitution", None) is None
+                    and getattr(self.routed_experts, "expert_substitution", None)
+                    is None
                     and self.router.scoring_func == "sqrtsoftplus"
                     and getattr(self.router, "hash_indices_table", None) is None
                     and can_use_dsv4_topk(
@@ -934,12 +935,12 @@ class MoERunner(MoERunnerInterface):
                     ):
                         pf_waves = len(pf_buffers)
                         pf_g2p = getattr(prepare_finalize, "global_to_physical", None)
-                        d15_wave_pf = prepare_finalize
+                        wave_pf = prepare_finalize
                     if eplb_state is not None or pf_waves >= 2:
                         from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
                         assert self.router.e_score_correction_bias is not None
-                        tw, ti, d15_waves_buf = dsv4_topk_eplb_split(
+                        tw, ti, waves_buf = dsv4_topk_eplb_split(
                             router_logits,
                             self.router.e_score_correction_bias,
                             out_idx_dtype,
@@ -1129,8 +1130,8 @@ class MoERunner(MoERunnerInterface):
                 )
             if expert_pipe_pf is not None:
                 expert_pipe_pf._expert_pipeline_accumulate_shared_output = True
-            if d15_wave_pf is not None and d15_waves_buf is not None:
-                d15_wave_pf._d15_precomputed_wave_ids = (topk_ids, d15_waves_buf)
+            if wave_pf is not None and waves_buf is not None:
+                wave_pf._precomputed_wave_ids = (topk_ids, waves_buf)
             try:
                 fused_out = self.routed_experts.forward_modular(
                     x=hidden_states,
@@ -1152,8 +1153,8 @@ class MoERunner(MoERunnerInterface):
                     expert_defer_pf._expert_pipeline_defer_last_combine = False
                 if expert_pipe_pf is not None:
                     expert_pipe_pf._expert_pipeline_accumulate_shared_output = False
-                if d15_wave_pf is not None:
-                    d15_wave_pf._d15_precomputed_wave_ids = None
+                if wave_pf is not None:
+                    wave_pf._precomputed_wave_ids = None
             if output_container is not None:
                 assert isinstance(fused_out, torch.Tensor)
                 assert routed_output_buf is not None

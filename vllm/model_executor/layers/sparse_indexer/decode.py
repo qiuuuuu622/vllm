@@ -457,7 +457,7 @@ def run_decode_indexer_local(
             grouped = decode_metadata.flattened and (
                 candidate_blocks is None
                 or candidate_write
-                or envs.VLLM_D16_GROUPED_CANDIDATE_DECODE
+                or envs.VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE
             )
             if dbo_enabled():
                 # Drain any peer collectives queued on comm_stream before the
@@ -466,7 +466,7 @@ def run_decode_indexer_local(
                 dbo_wait_comm_stream()
             tp_size = get_tensor_model_parallel_world_size()
             if (
-                envs.VLLM_D19_SM120_INDEXER_TP_SPLIT
+                envs.VLLM_SM120_SPARSE_INDEXER_TP_SPLIT
                 and envs.VLLM_SPARSE_INDEXER_TP_SPLIT
                 and tp_size > 1
                 and batch_size >= tp_size

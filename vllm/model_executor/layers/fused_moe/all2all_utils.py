@@ -206,7 +206,7 @@ def _plan_expert_pipeline_waves(
     - When `draft_mode` is disabled (`"0"`/`"off"`): exact D13 behavior
       (uniform `target_waves` iff `num_local_experts` divides evenly), unless
       `allow_uneven_target=True` (opt-in
-      `VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN=1`),
+      `VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN=1`),
       which partitions non-divisible target counts into balanced `target_waves`
       (e.g. EP16 `E_local=26` + `WAVES=3` -> `(9, 9, 8)`, `E_local=27` + `WAVES=2`
       -> `(14, 13)`).
@@ -667,8 +667,8 @@ def maybe_make_prepare_finalize(
         pipeline_wave_local_counts: tuple[int, ...] | None = None
         pipeline_comm_disjoint = False
         pipeline_disp_can_run_combine = True
-        draft_pipe_mode = envs.VLLM_D15_DRAFT_EXPERT_PIPELINE
-        allow_uneven_target = envs.VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
+        draft_pipe_mode = envs.VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE
+        allow_uneven_target = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
             planned_waves = _plan_expert_pipeline_waves(
                 num_local_experts=moe.num_local_experts,
@@ -735,9 +735,9 @@ def maybe_make_prepare_finalize(
                 c * all2all_manager.world_size for c in pipeline_wave_local_counts
             )
             full_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
-            c_last_split_sms = envs.VLLM_D28_C_LAST_SPLIT_SMS
+            c_last_split_sms = envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS
             use_c_last_split_sms = (
-                envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP and c_last_split_sms > 0
+                envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS and c_last_split_sms > 0
             )
             if use_c_last_split_sms:
                 full_sms = c_last_split_sms
@@ -751,9 +751,7 @@ def maybe_make_prepare_finalize(
                 and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX
             )
             ep_green_ctx = None
-            prefer_exact_asym_shared = (
-                envs.VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM
-            )
+            prefer_exact_asym_shared = envs.VLLM_FLASHINFER_RDMA_EXACT_ASYM_SHARED_COMM
             if ep_green_req > 0:
                 if want_disjoint_comm_ctx:
                     disjoint_req = cuda_green_ctx.resolve_disjoint_comm_group_sms(
@@ -983,8 +981,7 @@ def maybe_make_prepare_finalize(
                                 )
                                 pipeline_combine_stream = pipeline_comm_stream_wave1
                                 full_duplex_comm = (
-                                    pipeline_combine_stream
-                                    is not pipeline_comm_stream
+                                    pipeline_combine_stream is not pipeline_comm_stream
                                 )
                             except TypeError:
                                 pipeline_comm_stream = get_stream()
@@ -1065,8 +1062,8 @@ def maybe_make_prepare_finalize(
                 actual_disp_sms,
                 full_sms,
                 full_duplex_comm,
-                envs.VLLM_D15_UNCHAIN_COMBINE,
-                envs.VLLM_D15_D0_BEFORE_SHARED,
+                envs.VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE,
+                envs.VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED,
                 (
                     f"hardware disjoint GreenCtx "
                     f"disp={ep_green_ctx.disjoint_comm_sms[0]}/"
@@ -1107,7 +1104,7 @@ def maybe_make_prepare_finalize(
             want_disjoint_green_ctx = (
                 chunk_green_req > 0
                 and full_duplex
-                and envs.VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX
+                and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX
             )
             chunk_green_ctx = None
             chunk_disjoint_active = False
@@ -1126,12 +1123,17 @@ def maybe_make_prepare_finalize(
                     comb_sms=envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS,
                 )
                 if disjoint_req is not None:
-                    chunk_green_ctx = cuda_green_ctx.maybe_create_comm_compute_green_ctx(
-                        comm_sms=chunk_green_req,
-                        comm_group_sms=disjoint_req,
-                        force_enable=True,
+                    chunk_green_ctx = (
+                        cuda_green_ctx.maybe_create_comm_compute_green_ctx(
+                            comm_sms=chunk_green_req,
+                            comm_group_sms=disjoint_req,
+                            force_enable=True,
+                        )
                     )
-                if chunk_green_ctx is not None and chunk_green_ctx.has_disjoint_comm_ctxs:
+                if (
+                    chunk_green_ctx is not None
+                    and chunk_green_ctx.has_disjoint_comm_ctxs
+                ):
                     disp_ctx_sms, comb_ctx_sms = chunk_green_ctx.disjoint_comm_sms[:2]
                     dispatch_sms = min(dispatch_sms, disp_ctx_sms)
                     combine_sms = min(combine_sms, comb_ctx_sms)
@@ -1279,15 +1281,15 @@ def maybe_make_prepare_finalize(
             dispatch_dtype, quant_config
         )
         use_compact_dispatch = False
-        if envs.VLLM_D28_COMPACT_PREFILL_DISPATCH:
+        if envs.VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH:
             if not use_chunk_pipeline:
                 logger.warning_once(
-                    "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 requires "
+                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires "
                     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE=1; ignoring."
                 )
             elif not FlashInferRdmaPrepareAndFinalize.supports_compact_dispatch():
                 logger.warning_once(
-                    "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 requires FlashInfer "
+                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires FlashInfer "
                     "RdmaMoeAlltoAll.dispatch(..., compact=True); falling back "
                     "to padded dispatch layout."
                 )
@@ -1296,7 +1298,7 @@ def maybe_make_prepare_finalize(
                 "nvfp4",
             ):
                 logger.warning_once(
-                    "VLLM_D28_COMPACT_PREFILL_DISPATCH=1 requires wire-format "
+                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires wire-format "
                     "or BF16 dispatch (got dispatch_dtype=%s, output_dtype=%s); "
                     "falling back to padded dispatch layout.",
                     dispatch_dtype,

@@ -27,7 +27,7 @@ _BLOCK = 32
 def resolve_l2_prefetch_block_and_warps(
     block_kb: int | None = None,
 ) -> tuple[int, int]:
-    """Resolve `(BLOCK_CHUNKS, num_warps)` from `VLLM_D16_L2_PREFETCH_BLOCK_KB`.
+    """Resolve `(BLOCK_CHUNKS, num_warps)` from `VLLM_L2_PREFETCH_BLOCK_KB`.
 
     Each chunk is `CHUNK_BYTES = 64 KiB`:
       - `256 KiB`  -> `BLOCK=4,   num_warps=1`
@@ -38,7 +38,7 @@ def resolve_l2_prefetch_block_and_warps(
       - `8192 KiB` or `0` -> `BLOCK=128, num_warps=4` (legacy 8 MiB/SM, 59 us issue)
     """
     if block_kb is None:
-        block_kb = envs.VLLM_D16_L2_PREFETCH_BLOCK_KB
+        block_kb = envs.VLLM_L2_PREFETCH_BLOCK_KB
     if block_kb <= 0:
         return 128, 4
     raw_chunks = max(4, min(128, block_kb // 64))
@@ -108,11 +108,7 @@ class L2Prefetch:
     ) -> None:
         if self.num_chunks:
             blk = self._block if block_chunks is None else int(block_chunks)
-            nw = (
-                self._num_warps
-                if num_warps is None
-                else int(num_warps)
-            )
+            nw = self._num_warps if num_warps is None else int(num_warps)
             if block_chunks is not None and num_warps is None:
                 nw = 1 if blk <= 32 else (2 if blk == 64 else 4)
             _l2_prefetch_kernel[(triton.cdiv(self.num_chunks, blk),)](

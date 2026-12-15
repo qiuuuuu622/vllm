@@ -224,13 +224,13 @@ def sparse_attn_indexer(
     # D16_INDEXER_OVERLAP_V1: SM120 fused decode writes every [0, top_k) slot
     # (including -1 padding for len < top_k), so pre-filling -1 is redundant on
     # pure SM120 decode steps with full-batch non-padded rows.
-    _d16_skip_fill = False
+    _skip_fill = False
     if (
         not skip_topk_buffer_clear
         and has_decode
         and not has_prefill
         and dcp_world_size == 1
-        and envs.VLLM_D16_SKIP_REDUNDANT_TOPK_FILL
+        and envs.VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL
     ):
         _dm = attn_metadata_narrowed.decode
         if (
@@ -245,10 +245,12 @@ def sparse_attn_indexer(
                 _fused_sm120_indexer,
             )
 
-            _next_n_eff = attn_metadata_narrowed.num_decode_tokens // _dm.decode_lens.shape[0]
+            _next_n_eff = (
+                attn_metadata_narrowed.num_decode_tokens // _dm.decode_lens.shape[0]
+            )
             if _dm.seq_lens.shape[1] == _next_n_eff and _fused_sm120_indexer():
-                _d16_skip_fill = True
-    if not skip_topk_buffer_clear and not _d16_skip_fill:
+                _skip_fill = True
+    if not skip_topk_buffer_clear and not _skip_fill:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:
         run_prefill(
