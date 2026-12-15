@@ -1,12 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Engram tables in cuMem, shared between processes by FABRIC handle.
+"""Engram tables in host-NUMA cuMem, shared by FABRIC handle or POSIX FD.
 
-Host tables: one copy in host-NUMA memory per node-local DP group, which GPUs map
-with 2M pages instead of /dev/shm's 64K pages, so row lookups miss the TLB less.
+Host tables: one copy in host-NUMA memory per node-local DP group, which GPUs
+map with 2 MiB pages instead of /dev/shm's 64 KiB pages, reducing TLB misses
+and avoiding MADV_COLLAPSE fragmentation fallback.
+
+On NVLink/IMEX systems, chunks are shared via `CU_MEM_HANDLE_TYPE_FABRIC`.
+On PCIe systems without FABRIC handles (e.g. SM120 / RTX PRO 6000), chunks are
+shared across co-located DP ranks via `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`
+passed over a private Unix domain socket (`SCM_RIGHTS`).
 """
 
 import ctypes
+import os
+import shutil
+import socket
+import tempfile
 import weakref
 from functools import cache
 from types import SimpleNamespace
@@ -15,6 +25,7 @@ from typing import NamedTuple
 import torch
 from cuda.bindings import driver as cu
 
+from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.common.engram import (
@@ -27,10 +38,15 @@ from vllm.utils.math_utils import round_up
 logger = init_logger(__name__)
 
 FABRIC_HANDLE = cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+POSIX_FD_HANDLE = (
+    cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+)
 # Host tables are created in chunks, so the creator stops before draining its node.
 CHUNK_BYTES = 2 << 30
 # Fraction of the NUMA node left to other allocations.
 NUMA_RESERVE_FRACTION = 0.05
+SOCKET_TIMEOUT_S = 120.0
+FD_BATCH_SIZE = 16
 
 
 class ExportedHostTable(NamedTuple):
@@ -38,7 +54,19 @@ class ExportedHostTable(NamedTuple):
 
     numa_node: int
     padded_bytes: int
+    granularity: int
+    handle_kind: str
     fabric_handles: list[bytes]
+    socket_path: str
+
+
+def _posix_fd_enabled() -> bool:
+    return os.environ.get("VLLM_ENGRAM_CUMEM_POSIX_FD", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _chunk_ranges(padded_bytes: int) -> list[tuple[int, int]]:
@@ -64,12 +92,14 @@ def _gpu_numa_node() -> int:
     )
 
 
-def _host_allocation_prop(numa_node: int) -> cu.CUmemAllocationProp:
+def _host_allocation_prop(
+    numa_node: int, handle_type=FABRIC_HANDLE
+) -> cu.CUmemAllocationProp:
     prop = cu.CUmemAllocationProp()
     prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
     prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
     prop.location.id = numa_node
-    prop.requestedHandleTypes = FABRIC_HANDLE
+    prop.requestedHandleTypes = handle_type
     return prop
 
 
@@ -82,9 +112,22 @@ def _export_fabric_handle(handle) -> bytes:
     return bytes(exported.data)
 
 
+def _export_posix_fd(handle) -> int:
+    exported = _call_driver(cu.cuMemExportToShareableHandle, handle, POSIX_FD_HANDLE, 0)
+    return int(exported)
+
+
 def _release(handles: list) -> None:
     for handle in handles:
         cu.cuMemRelease(handle)
+
+
+def _close(fds: list[int]) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _read_write_access(location_type, location_id: int) -> cu.CUmemAccessDesc:
@@ -102,36 +145,101 @@ def _unmap(address: int, size: int, ranges: list[tuple[int, int]]) -> None:
 
 
 @cache
-def fabric_host_memory_supported() -> bool:
-    """Whether host-NUMA cuMem allocations can export FABRIC handles here."""
+def _probe_handle_type(handle_type) -> tuple[bool, str]:
+    """Probe whether host-NUMA cuMem supports creating and exporting `handle_type`."""
     try:
-        prop = _host_allocation_prop(_gpu_numa_node())
+        prop = _host_allocation_prop(_gpu_numa_node(), handle_type)
         handle = _call_driver(cu.cuMemCreate, _allocation_granularity(prop), prop, 0)
         try:
-            _export_fabric_handle(handle)
+            if handle_type == FABRIC_HANDLE:
+                _export_fabric_handle(handle)
+            else:
+                fd = _export_posix_fd(handle)
+                os.close(fd)
         finally:
             cu.cuMemRelease(handle)
     except Exception as exc:
-        logger.info_once(
-            "Host-NUMA cuMem FABRIC handles are unavailable (%s); Engram DP "
-            "replicas share tables through /dev/shm.",
-            exc,
-        )
-        return False
-    return True
+        return False, str(exc)
+    return True, ""
 
 
-def _create_table(num_bytes: int) -> tuple[list, ExportedHostTable]:
+def host_memory_handle_type():
+    """Return the supported host-NUMA cuMem shareable handle type, or None."""
+    ok_fabric, err_fabric = _probe_handle_type(FABRIC_HANDLE)
+    if ok_fabric:
+        return FABRIC_HANDLE
+    if _posix_fd_enabled():
+        ok_fd, err_fd = _probe_handle_type(POSIX_FD_HANDLE)
+        if ok_fd:
+            logger.info_once(
+                "Host-NUMA cuMem FABRIC handles are unavailable (%s); using "
+                "POSIX_FD 2 MiB GPU-page sharing for Engram host tables.",
+                err_fabric,
+            )
+            return POSIX_FD_HANDLE
+        reason = f"FABRIC: {err_fabric}; POSIX_FD: {err_fd}"
+    else:
+        reason = f"FABRIC: {err_fabric}; POSIX_FD disabled via env"
+    logger.info_once(
+        "Host-NUMA cuMem shareable handles are unavailable (%s); Engram DP "
+        "replicas share tables through /dev/shm.",
+        reason,
+    )
+    return None
+
+
+def fabric_host_memory_supported() -> bool:
+    """Whether host-NUMA cuMem sharing (FABRIC or POSIX_FD) is supported here."""
+    return host_memory_handle_type() is not None
+
+
+def _send_fds(server: socket.socket, num_peers: int, fds: list[int]) -> None:
+    for _ in range(num_peers):
+        connection, _ = server.accept()
+        with connection:
+            connection.settimeout(SOCKET_TIMEOUT_S)
+            for i in range(0, len(fds), FD_BATCH_SIZE):
+                batch = fds[i : i + FD_BATCH_SIZE]
+                socket.send_fds(connection, [b"\0"], batch)
+            # Wait for peer ACK so socket/dir teardown cannot race FD receipt.
+            connection.recv(1)
+
+
+def _receive_fds(path: str, count: int) -> list[int]:
+    fds: list[int] = []
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(SOCKET_TIMEOUT_S)
+        connection.connect(path)
+        try:
+            while len(fds) < count:
+                want = min(FD_BATCH_SIZE, count - len(fds))
+                _, received, _, _ = socket.recv_fds(connection, 1, want)
+                if not received:
+                    raise ConnectionError("Engram rank 0 closed the FD socket")
+                fds.extend(received)
+            connection.sendall(b"\1")
+        except BaseException:
+            _close(fds)
+            raise
+    return fds
+
+
+def _create_table(
+    num_bytes: int, handle_type, *, need_peer_export: bool
+) -> tuple[list, list[int], list[bytes], int, int, int]:
     """Allocate and export a host table on this GPU's NUMA node.
 
     Stops once the node would drop below its reserve. The kernel compacts to
     find 2M pages and fails the chunk, rather than OOM-killing, if it cannot.
     """
     numa_node = _gpu_numa_node()
-    prop = _host_allocation_prop(numa_node)
-    padded_bytes = round_up(num_bytes, _allocation_granularity(prop))
+    prop = _host_allocation_prop(numa_node, handle_type)
+    granularity = _allocation_granularity(prop)
+    padded_bytes = round_up(num_bytes, granularity)
     reserve = get_memory_node_info(numa_node).total_memory * NUMA_RESERVE_FRACTION
     handles: list = []
+    fds: list[int] = []
+    fabric_handles: list[bytes] = []
     try:
         for offset, length in _chunk_ranges(padded_bytes):
             handles.append(_call_driver(cu.cuMemCreate, length, prop, 0))
@@ -142,17 +250,22 @@ def _create_table(num_bytes: int) -> tuple[list, ExportedHostTable]:
                     f"{(offset + length) / 2**30:.1f} of "
                     f"{padded_bytes / 2**30:.1f} GiB"
                 )
-        exported = [_export_fabric_handle(handle) for handle in handles]
+        if need_peer_export:
+            if handle_type == FABRIC_HANDLE:
+                fabric_handles = [_export_fabric_handle(h) for h in handles]
+            else:
+                fds = [_export_posix_fd(h) for h in handles]
     except BaseException:
+        _close(fds)
         _release(handles)
         raise
-    return handles, ExportedHostTable(numa_node, padded_bytes, exported)
+    return handles, fds, fabric_handles, numa_node, padded_bytes, granularity
 
 
 def _map_table(
-    table: ExportedHostTable, num_bytes: int, handles: list
+    table: ExportedHostTable, num_bytes: int, handles: list, fds: list[int]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Map a host table, importing its handles unless given, and release them.
+    """Map a host table, importing handles/FDs unless given, and release them.
 
     Returns CPU and GPU uint8 views; either keeps the mapping alive.
     """
@@ -161,13 +274,25 @@ def _map_table(
     mapped: list[tuple[int, int]] = []
     try:
         if not handles:
-            for exported in table.fabric_handles:
-                handles.append(
-                    _call_driver(
-                        cu.cuMemImportFromShareableHandle, exported, FABRIC_HANDLE
+            if table.handle_kind == "fabric":
+                for exported in table.fabric_handles:
+                    handles.append(
+                        _call_driver(
+                            cu.cuMemImportFromShareableHandle, exported, FABRIC_HANDLE
+                        )
                     )
-                )
-        address = int(_call_driver(cu.cuMemAddressReserve, table.padded_bytes, 0, 0, 0))
+            else:
+                for fd in fds:
+                    handles.append(
+                        _call_driver(
+                            cu.cuMemImportFromShareableHandle, fd, POSIX_FD_HANDLE
+                        )
+                    )
+        address = int(
+            _call_driver(
+                cu.cuMemAddressReserve, table.padded_bytes, table.granularity, 0, 0
+            )
+        )
         for (offset, length), handle in zip(_chunk_ranges(table.padded_bytes), handles):
             _call_driver(cu.cuMemMap, address + offset, length, 0, handle, 0)
             mapped.append((offset, length))
@@ -188,6 +313,7 @@ def _map_table(
     finally:
         # The mappings keep the allocations alive.
         _release(handles)
+        handles.clear()
 
     host_buffer = (ctypes.c_uint8 * num_bytes).from_address(address)
     finalizer = weakref.finalize(
@@ -220,25 +346,76 @@ def share_host_table(
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Map one table on every rank of a node-local group, or None on all of them.
 
-    Rank 0 creates the table and broadcasts its handles; the others import them.
+    Rank 0 creates the table and shares its handles (FABRIC broadcast or
+    POSIX_FD over a Unix domain socket); the others import and map them.
     Returns CPU and GPU uint8 views of the table.
     """
     handles: list = []
-    table = error = None
-    if group.rank_in_group == 0 and fabric_host_memory_supported():
+    fds: list[int] = []
+    table = error = server = directory = None
+    if group.rank_in_group == 0 and (handle_type := host_memory_handle_type()) is not None:
         try:
-            handles, table = _create_table(num_bytes)
+            need_peers = group.world_size > 1
+            (
+                handles,
+                fds,
+                fabric_handles,
+                numa_node,
+                padded_bytes,
+                granularity,
+            ) = _create_table(num_bytes, handle_type, need_peer_export=need_peers)
+            socket_path = ""
+            if handle_type == POSIX_FD_HANDLE and need_peers:
+                directory = tempfile.mkdtemp(prefix="vllm_engram_", dir=SHM_PATH)
+                server = socket.socket(socket.AF_UNIX)
+                server.settimeout(SOCKET_TIMEOUT_S)
+                socket_path = os.path.join(directory, "fds")
+                server.bind(socket_path)
+                server.listen(group.world_size)
+            table = ExportedHostTable(
+                numa_node=numa_node,
+                padded_bytes=padded_bytes,
+                granularity=granularity,
+                handle_kind="fabric" if handle_type == FABRIC_HANDLE else "posix_fd",
+                fabric_handles=fabric_handles,
+                socket_path=socket_path,
+            )
         except Exception as exc:
             error = describe_error(exc)
     table, error = group.broadcast_object((table, error))
+    views = None
+    try:
+        if table is not None:
+            if table.handle_kind == "posix_fd" and table.socket_path:
+                if server is not None:
+                    _send_fds(server, group.world_size - 1, fds)
+                else:
+                    count = len(_chunk_ranges(table.padded_bytes))
+                    fds = _receive_fds(table.socket_path, count)
+            views = _map_table(table, num_bytes, handles, fds)
+    except Exception as exc:
+        error = describe_error(exc)
+    finally:
+        _close(fds)
+        _release(handles)
+        if server is not None:
+            server.close()
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
     if table is not None:
-        views = None
-        try:
-            views = _map_table(table, num_bytes, handles)
-        except Exception as exc:
-            error = describe_error(exc)
         if not (error := gather_errors(group, error)):
+            if group.rank_in_group == 0:
+                logger.info(
+                    "Engram host table mapped via cuMem (%s): %.2f GiB on NUMA %d "
+                    "(%d KiB GPU pages, %d chunks)",
+                    table.handle_kind.upper(),
+                    table.padded_bytes / 2**30,
+                    table.numa_node,
+                    table.granularity // 1024,
+                    len(_chunk_ranges(table.padded_bytes)),
+                )
             return views
+        views = None
     if error and group.rank_in_group == 0:
         logger.warning(
             "Engram host table cannot use host-NUMA cuMem (%s); falling back "
