@@ -83,7 +83,7 @@ def _assert_bf16_close(got: torch.Tensor, want: torch.Tensor, atol: float):
 @pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192])
 @pytest.mark.parametrize("mode", ["post", "post_aux", "collapse", "first"])
 def test_post_collapse(rows, mode):
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     t = _inputs(rows)
     if mode.startswith("post"):
@@ -113,7 +113,7 @@ def test_post_collapse(rows, mode):
 @pytest.mark.parametrize("rows", [1, 3, 6, 16, 17, 48, 192, 256])
 @pytest.mark.parametrize("mode", ["post", "streams", "broadcast"])
 def test_coefficients(rows, mode):
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     t = _inputs(rows)
     fn = t["fn"]
@@ -146,7 +146,7 @@ def test_coefficients(rows, mode):
 def test_boundary_in_cuda_graph(rows):
     """The boundary with its coefficients on a side stream, eagerly and
     captured and replayed, equals the single-stream boundary."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     t = _inputs(rows)
     args = (
@@ -190,7 +190,7 @@ def test_boundary_in_cuda_graph(rows):
 @pytest.mark.parametrize("rows", [6, 48, 192])
 def test_matches_stock_kernels(rows):
     tilelang = pytest.importorskip("vllm.model_executor.kernels.mhc.tilelang")
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     t = _inputs(rows)
     args = (
@@ -236,7 +236,7 @@ def test_matches_stock_kernels(rows):
 def test_coefficients_non_320_hidden(rows):
     """`MMA_SLICE` covers hidden sizes that are multiples of 128 but not
     320 (such as 4096) with exact two-BF16-term equivalence."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     hidden = 4096
     g = torch.Generator(device=DEVICE).manual_seed(rows)
@@ -258,7 +258,7 @@ def test_coefficients_non_320_hidden(rows):
 def test_coefficients_mma_both_slice_widths(monkeypatch, slice_cols, rows):
     """Both 64- and 128-column `CoefficientsMma` slices match the two-BF16
     reference within 4e-6 and repeat bitwise identically."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     if not mhc._uses_mma(mhc.HC, HIDDEN):
         pytest.skip("CoefficientsMma not active on this architecture")
@@ -283,7 +283,7 @@ def test_coefficients_mma_both_slice_widths(monkeypatch, slice_cols, rows):
 def test_coefficients_mma_2d_grid_bitwise_parity(monkeypatch, slice_cols, rows):
     """2D row-tiled `CoefficientsMma` (`m_tiles > 1`) matches `m_tiles = 1`
     bitwise identically for both `has_post=True` and `has_post=False`."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     if not mhc._uses_mma(mhc.HC, HIDDEN):
         pytest.skip("CoefficientsMma not active on this architecture")
@@ -313,7 +313,7 @@ def test_coefficients_mma_2d_grid_bitwise_parity(monkeypatch, slice_cols, rows):
 @pytest.mark.parametrize("rows", [1, 48, 256, 1024])
 @pytest.mark.parametrize("mode", ["post", "post_aux", "collapse", "first"])
 def test_post_collapse_multi_vec(rows, mode):
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     t = _inputs(rows, seed=rows + len(mode))
     if mode.startswith("post"):
@@ -339,7 +339,7 @@ def test_post_collapse_multi_vec(rows, mode):
 @pytest.mark.parametrize("rows", [1, 16, 17, 256, 1438])
 @pytest.mark.parametrize("n_splits", [1, 4, 16, 64])
 def test_stats_finish_matches_reference(rows, n_splits):
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mhc
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import ops as mhc
 
     t = _inputs(rows, seed=rows + n_splits)
     flat = t["residual"].view(rows, 4 * HIDDEN)

@@ -2623,7 +2623,7 @@ def test_sm12x_prefill_mhc_zero_copy_and_deferred_combine_overlap():
         mock.patch.dict(
             "sys.modules",
             {
-                "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc": (
+                "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc.ops": (
                     fake_ampere_mhc
                 ),
                 "vllm.model_executor.kernels.mhc.warmup": fake_mhc_warmup,
@@ -2896,7 +2896,7 @@ def test_sm12x_prefill_mhc_defer_tail_out_overlaps_caller_work():
         mock.patch.dict(
             "sys.modules",
             {
-                "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc": (
+                "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc.ops": (
                     fake_ampere_mhc
                 ),
                 "vllm.model_executor.kernels.mhc.warmup": fake_mhc_warmup,

@@ -52,7 +52,8 @@ from cutlass.cute.runtime import make_fake_stream
 
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
-from .mhc import MIXES, load_f32x4, warp_sum
+from .mhc.common import MIXES, warp_sum
+from .mhc.ptx import load_f32x4
 from .mqa_logits import _fake, _pointer
 
 # Rows per CTA (16 per warp), threads, and columns per step.

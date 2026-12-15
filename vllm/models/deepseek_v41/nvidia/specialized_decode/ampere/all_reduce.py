@@ -101,17 +101,10 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 )
 from vllm.platforms import current_platform
 
-from .mhc import (
-    HC,
-    PostCollapse,
-    _select_first_stream,
-    bf16_high,
-    bf16_low,
-    fma,
-    pack,
-    pack_bf16x2,
-    unpack,
-)
+from .mhc.common import HC
+from .mhc.kernels import _select_first_stream
+from .mhc.post import PostCollapse
+from .mhc.ptx import bf16_high, bf16_low, fma, pack, pack_bf16x2, unpack
 
 # BF16 values per fragment (one 16-byte store) and bytes per fragment.
 VEC = 8

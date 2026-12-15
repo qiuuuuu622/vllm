@@ -18,8 +18,8 @@ from vllm.models.deepseek_v41 import compressor as comp_mod
 from vllm.models.deepseek_v41.common import engram as engram_mod
 from vllm.models.deepseek_v41.nvidia import model as dsv41_model
 from vllm.models.deepseek_v41.nvidia.ops import mhc as mhc_mod
-from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-    mhc as ampere_mhc_mod,
+from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+    ops as ampere_mhc_mod,
 )
 from vllm.utils import deep_gemm as deep_gemm_mod
 

@@ -123,7 +123,7 @@ def _check(rank: int) -> None:
     )
     from vllm.distributed import get_tp_group
     from vllm.models.deepseek_v41.nvidia.ops import mhc
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc.ops import (
         mhc_coefficients,
     )
 

@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,96 +30,16 @@ from typing import Any
 import pytest
 import torch
 import torch.nn.functional as F
+from tests.models.deepseek_v41.nvidia.ampere_mhc_cpu import load_ampere_mhc, mk_module
 
 pytestmark = pytest.mark.cpu_test
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
-class _ConstexprStub:
-    def __class_getitem__(cls, item: Any) -> Any:
-        return item
-
-
-def _mk_module(mod_name: str, **attrs: Any) -> types.ModuleType:
-    mod = types.ModuleType(mod_name)
-    for k, v in attrs.items():
-        setattr(mod, k, v)
-    return mod
-
-
-def _load_ampere_mhc(monkeypatch: pytest.MonkeyPatch):
-    """Import `ampere.mhc`, stubbing CUDA/CUTLASS packages on CPU-only hosts."""
-    name = "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc"
-    try:
-        return importlib.import_module(name)
-    except ModuleNotFoundError:
-        pass
-
-    def noop(fn=None, **kw):
-        return fn if fn is not None else (lambda f: f)
-
-    cuda_drv = _mk_module("cuda.bindings.driver", CUstream=int)
-    cuda_bnd = _mk_module("cuda.bindings", driver=cuda_drv)
-    cute_rt = _mk_module("cutlass.cute.runtime", make_fake_stream=lambda: 0)
-    cute_mod = _mk_module(
-        "cutlass.cute", jit=noop, kernel=noop, Tensor=object, runtime=cute_rt
-    )
-    dialects = _mk_module("cutlass._mlir.dialects", llvm=SimpleNamespace())
-    mlir = _mk_module("cutlass._mlir", dialects=dialects)
-    dsl = _mk_module("cutlass.cutlass_dsl", T=SimpleNamespace(), dsl_user_op=noop)
-    cutlass_mod = _mk_module(
-        "cutlass",
-        Float32=float,
-        Int32=int,
-        Int64=int,
-        Uint32=int,
-        Uint64=int,
-        Constexpr=_ConstexprStub,
-        cute=cute_mod,
-    )
-    codecs = _mk_module(
-        "vllm.cute_utils.codecs",
-        bits_from_f32=lambda *a, **k: 0,
-        f32_from_bits=lambda *a, **k: 0.0,
-        store_u8=lambda *a, **k: None,
-        store_u32=lambda *a, **k: None,
-        ticket=lambda *a, **k: 0,
-    )
-    prims = _mk_module(
-        "vllm.models.common.ops.moe_tail_fusion.primitives",
-        current_cu_stream=lambda: 0,
-    )
-    ampere_pkg = _mk_module(
-        "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere",
-        is_ampere=lambda: False,
-    )
-    ampere_pkg.__path__ = [
-        str(_REPO_ROOT / "vllm/models/deepseek_v41/nvidia/specialized_decode/ampere")
-    ]
-    for mod in (
-        _mk_module("cuda", bindings=cuda_bnd),
-        cuda_bnd,
-        cuda_drv,
-        cutlass_mod,
-        cute_mod,
-        cute_rt,
-        mlir,
-        dialects,
-        dsl,
-        codecs,
-        prims,
-    ):
-        monkeypatch.setitem(sys.modules, mod.__name__, mod)
-    if ampere_pkg.__name__ not in sys.modules:
-        monkeypatch.setitem(sys.modules, ampere_pkg.__name__, ampere_pkg)
-    sys.modules.pop(name, None)
-    return importlib.import_module(name)
-
-
 def _load_ops_mhc(monkeypatch: pytest.MonkeyPatch):
     """Import `nvidia.ops.mhc`, stubbing optional non-CPU deps when absent."""
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     name = "vllm.models.deepseek_v41.nvidia.ops.mhc"
     try:
         mod = importlib.import_module(name)
@@ -148,60 +67,60 @@ def _load_ops_mhc(monkeypatch: pytest.MonkeyPatch):
     }
     for pkg_name, pkg_dir in pkg_paths.items():
         if pkg_name not in sys.modules:
-            pkg = _mk_module(pkg_name)
+            pkg = mk_module(pkg_name)
             pkg.__path__ = [str(pkg_dir)]
             monkeypatch.setitem(sys.modules, pkg_name, pkg)
     stubs = [
-        _mk_module(
+        mk_module(
             "vllm.config",
             VllmConfig=object,
             get_current_vllm_config=lambda: None,
         ),
-        _mk_module("vllm.distributed", get_tp_group=lambda: None),
-        _mk_module("vllm.forward_context", in_piecewise_cudagraph=lambda: False),
-        _mk_module(
+        mk_module("vllm.distributed", get_tp_group=lambda: None),
+        mk_module("vllm.forward_context", in_piecewise_cudagraph=lambda: False),
+        mk_module(
             "vllm.model_executor.kernels.mhc.tilelang",
             mhc_fused_post_pre_delayed_tilelang=lambda *a, **k: None,
             mhc_post_tilelang=lambda *a, **k: None,
             mhc_pre_delayed_tilelang=lambda *a, **k: None,
         ),
-        _mk_module(
+        mk_module(
             "vllm.model_executor.layers.fused_moe.moe_output",
             MoEOutput=type("MoEOutput", (), {}),
             UnfinalizedMoEOutput=type("UnfinalizedMoEOutput", (), {}),
             finalize_moe_output=lambda x: x,
         ),
-        _mk_module(
+        mk_module(
             "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma",
             flush_pending_chunk_combine=lambda: None,
             has_pending_chunk_combine=lambda: False,
             pop_pending_chunk_combine=lambda x: None,
             wait_pending_chunk_combine=lambda p: None,
         ),
-        _mk_module(
+        mk_module(
             "vllm.triton_utils",
             tl=SimpleNamespace(constexpr=int),
             triton=SimpleNamespace(
                 jit=lambda fn: fn, cdiv=lambda a, b: (a + b - 1) // b
             ),
         ),
-        _mk_module(
+        mk_module(
             "vllm.utils.deep_gemm",
             is_deep_gemm_supported=lambda: True,
             tf32_hc_prenorm_gemm=lambda *a, **k: None,
         ),
-        _mk_module("vllm.utils.import_utils", has_cutedsl=lambda: True),
-        _mk_module(
+        mk_module("vllm.utils.import_utils", has_cutedsl=lambda: True),
+        mk_module(
             "vllm.models.deepseek_v41.nvidia.ops.mega_mhc",
             can_use_mega_mhc=lambda *a, **k: False,
             mhc_shifted_post_pre_deep_gemm=lambda *a, **k: None,
         ),
-        _mk_module(
+        mk_module(
             "vllm.model_executor.kernels.mhc.warmup",
             compute_mhc_pre_num_splits=lambda k, m: 16,
             MHC_PRE_NORM_KERNEL=lambda *a, **k: None,
         ),
-        _mk_module(
+        mk_module(
             "vllm.models.deepseek_v41.common.engram",
             fused_mhc_post_engram_collapse_norm=lambda *a, **k: None,
         ),
@@ -243,7 +162,7 @@ def _load_ops_mhc(monkeypatch: pytest.MonkeyPatch):
 def test_d26_mode_parsing(
     monkeypatch: pytest.MonkeyPatch, raw: str, expected: str
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     monkeypatch.setenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", raw)
     assert ampere_mhc._d26_prefill_mhc_prenorm_mode() == expected
 
@@ -251,7 +170,7 @@ def test_d26_mode_parsing(
 def test_d26_mode_default_off_and_invalid_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     monkeypatch.delenv("VLLM_D26_PREFILL_MHC_PRENORM_OPT", raising=False)
     assert ampere_mhc._d26_prefill_mhc_prenorm_mode() == "off"
 
@@ -273,7 +192,7 @@ def test_d26_mode_default_off_and_invalid_raises(
 def test_pack_mhc_fn_bf16_matches_pack_mhc_fn_hi_words_and_caches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     ampere_mhc.clear_fn_packed_cache()
 
     torch.manual_seed(7)
@@ -342,7 +261,7 @@ def test_d26_prefill_m_tiles_planner(
     override: int,
     expected: int,
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     got = ampere_mhc._d26_prefill_m_tiles(
         0,
         5120,
@@ -360,7 +279,7 @@ def test_d26_prefill_m_tiles_planner(
 def test_d26_kernel_geometry_and_smem_invariants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     for write_aux in (False, True):
         for bf16_1x in (False, True):
             k = ampere_mhc.PostPrenormFusedMma(
@@ -799,7 +718,7 @@ def test_mhc_post_pre_eager_prefill_d26_and_capture_miss_fallback(
 def test_prepare_d26_gating_zero_overhead_when_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     monkeypatch.setattr(
         ampere_mhc,
         "current_platform",
@@ -865,7 +784,7 @@ def test_prepare_d26_gating_zero_overhead_when_off(
 def test_fast_cute_launcher_fallback_when_executor_incompatible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
     seen: list[tuple[Any, ...]] = []
 
     class DummyCompiled:
@@ -966,7 +885,7 @@ def test_d26a_pdl_load_pinning_oob_and_stream_device_invariants(
 ) -> None:
     import inspect
 
-    ampere_mhc = _load_ampere_mhc(monkeypatch)
+    ampere_mhc = load_ampere_mhc(monkeypatch)
 
     # 1. PostPrenormFusedMma._stage_post_group must use side-effecting
     # issue_weights4 (never load_weights4) to prevent LLVM speculating OOB reads
@@ -1241,8 +1160,8 @@ def test_d26a_fused_post_prenorm_numerical_equivalence_sm120(
     capture_aux: bool,
     inplace: bool,
 ) -> None:
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        ops as ampere_mhc,
     )
 
     hidden = 5120

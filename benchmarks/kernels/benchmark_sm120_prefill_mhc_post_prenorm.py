@@ -273,8 +273,8 @@ def verify_accuracy_and_cudagraph(
     modes: list[str], mxfp8_modes: list[int]
 ) -> dict[str, Any]:
     from vllm.models.deepseek_v41.nvidia.ops import mhc as ops_mhc
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        prefill_ops as ampere_mhc,
     )
 
     print("=== 1. Numerical Verification (0-ULP + cos >= 0.99999) ===")

@@ -1688,7 +1688,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             and not self.fuse_mhc_all_reduce
             and positions.shape[0] > SM12X_DECODE_GEMV.max_rows
         )
-        from .specialized_decode.ampere.mhc import (
+        from .specialized_decode.ampere.mhc.kernels import (
             D26_FUSED_MIN_ROWS_SINGLE_CHUNK,
             _d26_prefill_mhc_prenorm_mode,
         )
@@ -1930,7 +1930,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 and not self.token_parallel_step
                 and not self.token_parallel
             )
-            from .specialized_decode.ampere.mhc import _d18_flag
+            from .specialized_decode.ampere.mhc.common import _d18_flag
 
             fuse_split_attn_mxfp8 = (
                 can_fuse_attn_mxfp8

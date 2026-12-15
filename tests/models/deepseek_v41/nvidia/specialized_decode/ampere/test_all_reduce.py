@@ -130,7 +130,7 @@ def _boundary(
 def _assert_post_collapsed(reduce, x, boundary, pre, write_aux, got) -> None:
     """`got` is bitwise the all-reduce of `x` followed by
     `mhc_post_collapse`."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc.ops import (
         mhc_post_collapse,
     )
 

@@ -73,7 +73,7 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
     )
 
 
-# The SM80 mHC kernels (specialized_decode/ampere/mhc.py) take boundaries of
+# The SM80 mHC kernels (specialized_decode/ampere/mhc/) take boundaries of
 # up to this many rows; larger ones keep the TileLang kernels.
 AMPERE_MHC_MAX_TOKENS = 256
 # SM90 runs the same kernels up to this many rows, with the coefficients on
@@ -129,7 +129,8 @@ def supports_ampere_mhc_overlap(vllm_config: VllmConfig) -> bool:
     the single ticket workspace rules out."""
     if not use_ampere_mhc() or vllm_config.parallel_config.use_ubatching:
         return False
-    from ..specialized_decode.ampere.mhc import HC, supports
+    from ..specialized_decode.ampere.mhc.common import HC
+    from ..specialized_decode.ampere.mhc.ops import supports
 
     return supports(1, vllm_config.model_config.hf_text_config.hidden_size, HC)
 
@@ -137,7 +138,8 @@ def supports_ampere_mhc_overlap(vllm_config: VllmConfig) -> bool:
 def prepare_ampere_mhc(hidden_size: int) -> None:
     """Allocate the SM80 mHC kernels' persistent buffers on the current
     device and compile them, before any capture."""
-    from ..specialized_decode.ampere.mhc import HC, MAX_ROWS, prepare, supports
+    from ..specialized_decode.ampere.mhc.common import HC, MAX_ROWS
+    from ..specialized_decode.ampere.mhc.ops import prepare, supports
 
     assert AMPERE_MHC_MAX_TOKENS <= MAX_ROWS
     assert SM12X_MHC_MAX_TOKENS <= MAX_ROWS
@@ -194,7 +196,7 @@ def mhc_post_cute(
     residual_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run SM120 CuTe DSL `PostOnlyV2Prefetch` for standalone `mhc_post`."""
-    from ..specialized_decode.ampere.mhc import mhc_post_only
+    from ..specialized_decode.ampere.mhc.ops import mhc_post_only
 
     return mhc_post_only(
         x,
@@ -269,7 +271,7 @@ def mhc_post_collapse_norm_final_cute(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run SM120 CuTe DSL fused final `mhc_post + hc_collapse + RMSNorm`
     without writing the dead `[rows, 4, hidden]` residual stream tensor."""
-    from ..specialized_decode.ampere.mhc import mhc_post_collapse_norm_final
+    from ..specialized_decode.ampere.mhc.ops import mhc_post_collapse_norm_final
 
     return mhc_post_collapse_norm_final(
         x,
@@ -287,7 +289,7 @@ def _ampere_mhc(residual: torch.Tensor, norm_weight: torch.Tensor | None) -> boo
     """Whether a boundary over `residual` takes the SM80 CuTe DSL kernels."""
     if norm_weight is None or not 0 < residual.shape[0] <= ampere_mhc_max_tokens():
         return False
-    from ..specialized_decode.ampere.mhc import supports
+    from ..specialized_decode.ampere.mhc.ops import supports
 
     return supports(residual.shape[0], residual.shape[-1], residual.shape[1])
 
@@ -332,7 +334,7 @@ def _sm12x_prefill_mhc(
         or not is_deep_gemm_supported()
     ):
         return False
-    from ..specialized_decode.ampere.mhc import supports_post_collapse
+    from ..specialized_decode.ampere.mhc.ops import supports_post_collapse
 
     return supports_post_collapse(residual.shape[-1], residual.shape[1])
 
@@ -377,20 +379,19 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
     from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
-    from ..specialized_decode.ampere.mhc import (
+    from ..specialized_decode.ampere.mhc.common import HC, MMA_SLICE, VEC
+    from ..specialized_decode.ampere.mhc.kernels import (
         D26_FUSED_MAX_ROWS,
         D26_TAIL_P2_MAX_ROWS,
-        HC,
-        MMA_SLICE,
-        VEC,
         _d21_mhc_post_opt_enabled,
         _d23_mhc_opt_enabled,
         _d26_dbo_enabled,
         _d26_prefill_mhc_prenorm_mode,
-        mhc_post_collapse,
+    )
+    from ..specialized_decode.ampere.mhc.ops import mhc_post_collapse, mhc_stats_finish
+    from ..specialized_decode.ampere.mhc.prefill_ops import (
         mhc_post_pre_fused_d26,
         mhc_prenorm_mma_pdl,
-        mhc_stats_finish,
     )
 
     num_tokens, hc_mult, hidden_size = residual_c.shape
@@ -575,17 +576,19 @@ def _sm12x_prefill_shifted_post_pre(
     final-chunk RDMA combine."""
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
 
-    from ..specialized_decode.ampere.mhc import (
+    from ..specialized_decode.ampere.mhc.common import (
         HC,
         QUANT_HUMMING_COMPACT,
         QUANT_NONE,
         VEC,
         _d18_flag,
+        _mxfp8_scale_bytes,
+    )
+    from ..specialized_decode.ampere.mhc.kernels import (
         _d26_dbo_enabled,
         _d26_prefill_mhc_prenorm_mode,
-        _mxfp8_scale_bytes,
-        mhc_post_pre_fused_d26_range,
     )
+    from ..specialized_decode.ampere.mhc.prefill_ops import mhc_post_pre_fused_d26_range
 
     d21_post_opt = envs.VLLM_D21_MHC_POST_OPT
     d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
@@ -1065,17 +1068,19 @@ def mhc_engram_fused_post_pre(
     from vllm.models.deepseek_v41.common.engram import (
         fused_mhc_post_engram_collapse_norm,
     )
-    from ..specialized_decode.ampere.mhc import (
-        D26_TAIL_P2_MAX_ROWS,
+    from ..specialized_decode.ampere.mhc.common import (
         MMA_SLICE,
         _d18_flag,
+        _mxfp8_scale_bytes,
+    )
+    from ..specialized_decode.ampere.mhc.kernels import (
+        D26_TAIL_P2_MAX_ROWS,
         _d23_mhc_opt_enabled,
         _d26_dbo_enabled,
         _d26_prefill_mhc_prenorm_mode,
-        _mxfp8_scale_bytes,
-        mhc_prenorm_mma_pdl,
-        mhc_stats_finish,
     )
+    from ..specialized_decode.ampere.mhc.ops import mhc_stats_finish
+    from ..specialized_decode.ampere.mhc.prefill_ops import mhc_prenorm_mma_pdl
     d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
 
     num_tokens, hc_mult, hidden_size = residual.shape
@@ -1400,10 +1405,12 @@ def mhc_pre_delayed_ampere(
     """`mhc_pre_delayed_tilelang` on SM80: the CuTe DSL kernels, with the
     coefficients on `stream` when given (join it before reading them)."""
     if not _ampere_mhc(residual, norm_weight):
-        from ..specialized_decode.ampere.mhc import (
+        from ..specialized_decode.ampere.mhc.common import (
             QUANT_NONE,
             _d18_flag,
             _mxfp8_scale_bytes,
+        )
+        from ..specialized_decode.ampere.mhc.ops import (
             mhc_post_collapse,
             mhc_stats_finish,
         )
@@ -1534,7 +1541,7 @@ def mhc_pre_delayed_ampere(
             norm_weight=norm_weight,
             norm_eps=norm_eps,
         )
-    from ..specialized_decode.ampere.mhc import mhc_pre
+    from ..specialized_decode.ampere.mhc.ops import mhc_pre
 
     assert norm_weight is not None
     return mhc_pre(
@@ -1927,7 +1934,7 @@ def mhc_shifted_post_pre(
         # the all-reduce, post-mix, collapse and RMSNorm in the fused kernel,
         # then the next coefficients from its streams on the side stream, or
         # inline without one.
-        from ..specialized_decode.ampere.mhc import mhc_coefficients
+        from ..specialized_decode.ampere.mhc.ops import mhc_coefficients
 
         assert pre_mix is not None and norm_weight is not None
         if isinstance(x, MoEOutput):
@@ -1981,7 +1988,7 @@ def mhc_shifted_post_pre(
     if _ampere_mhc(residual, norm_weight) and (
         isinstance(x, torch.Tensor) or _ampere_all_reduce is not None
     ):
-        from ..specialized_decode.ampere.mhc import mhc_coefficients, mhc_post_pre
+        from ..specialized_decode.ampere.mhc.ops import mhc_coefficients, mhc_post_pre
 
         assert norm_weight is not None
         if isinstance(x, MoEOutput) or (

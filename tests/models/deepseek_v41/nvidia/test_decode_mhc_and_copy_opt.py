@@ -17,71 +17,7 @@ import torch
 import torch.nn as nn
 
 from tests.models.deepseek_v41.nvidia.specialized_decode.ampere import reference
-
-
-class _ConstexprStub:
-    def __class_getitem__(cls, item):
-        return item
-
-
-def _load_ampere_mhc(monkeypatch: pytest.MonkeyPatch):
-    """Import `ampere.mhc`, stubbing `cuda`/`cutlass` on CPU-only hosts."""
-    name = "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc"
-    try:
-        return importlib.import_module(name)
-    except ModuleNotFoundError:
-        pass
-
-    def noop(fn=None, **kw):
-        return fn if fn is not None else (lambda f: f)
-
-    def mk(mod_name: str, **attrs) -> types.ModuleType:
-        mod = types.ModuleType(mod_name)
-        for k, v in attrs.items():
-            setattr(mod, k, v)
-        return mod
-
-    cuda_drv = mk("cuda.bindings.driver", CUstream=int)
-    cuda_bnd = mk("cuda.bindings", driver=cuda_drv)
-    cute_rt = mk("cutlass.cute.runtime", make_fake_stream=lambda: 0)
-    cute_mod = mk("cutlass.cute", jit=noop, kernel=noop, Tensor=object, runtime=cute_rt)
-    dialects = mk("cutlass._mlir.dialects", llvm=SimpleNamespace())
-    mlir = mk("cutlass._mlir", dialects=dialects)
-    dsl = mk("cutlass.cutlass_dsl", T=SimpleNamespace(), dsl_user_op=noop)
-    cutlass_mod = mk(
-        "cutlass",
-        Float32=float,
-        Int32=int,
-        Int64=int,
-        Uint32=int,
-        Constexpr=_ConstexprStub,
-        cute=cute_mod,
-    )
-    codecs = mk(
-        "vllm.cute_utils.codecs",
-        f32_from_bits=lambda *a, **k: 0,
-        store_u32=lambda *a, **k: None,
-        ticket=lambda *a, **k: 0,
-    )
-    prims = mk(
-        "vllm.models.common.ops.moe_tail_fusion.primitives", current_cu_stream=lambda: 0
-    )
-    for mod in (
-        mk("cuda", bindings=cuda_bnd),
-        cuda_bnd,
-        cuda_drv,
-        cutlass_mod,
-        cute_mod,
-        cute_rt,
-        mlir,
-        dialects,
-        dsl,
-        codecs,
-        prims,
-    ):
-        monkeypatch.setitem(sys.modules, mod.__name__, mod)
-    sys.modules.pop(name, None)
-    return importlib.import_module(name)
+from tests.models.deepseek_v41.nvidia.ampere_mhc_cpu import load_ampere_mhc
 
 
 @pytest.mark.parametrize(
@@ -101,7 +37,7 @@ def _load_ampere_mhc(monkeypatch: pytest.MonkeyPatch):
 def test_uses_mma_dispatch_and_geometry(
     monkeypatch, cap, cuda, streams, hidden, expected
 ):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     assert mhc_mod.MMA_SLICE == mhc_mod.SLICE == 128
     assert mhc_mod.MMA_K_TILES == 4 and mhc_mod.MMA_ROW_WORDS % 32 == 4
     assert (
@@ -140,7 +76,7 @@ def test_uses_mma_dispatch_and_geometry(
 def test_mma_slice_selection_and_geometry(
     monkeypatch, cap, cuda, num_sms, hidden, expected_slice
 ):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     mhc_mod._sm_count.cache_clear()
     monkeypatch.setattr(
         mhc_mod,
@@ -179,7 +115,7 @@ def test_mma_slice_selection_and_geometry(
 def test_prepare_and_mhc_coefficients_slice_plumbing(
     monkeypatch, cap, num_sms, expected_slice, expected_ctas
 ):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     mhc_mod._sm_count.cache_clear()
     monkeypatch.setattr(mhc_mod, "is_ampere", lambda: cap == 80)
     monkeypatch.setattr(
@@ -302,7 +238,7 @@ def test_prepare_and_mhc_coefficients_slice_plumbing(
 def test_mma_m_tiles_selection_and_partition(
     monkeypatch, cap, cuda, num_sms, slice_cols, groups, expected_m_tiles
 ):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     mhc_mod._sm_count.cache_clear()
     monkeypatch.setattr(
         mhc_mod,
@@ -335,7 +271,7 @@ def test_mma_m_tiles_selection_and_partition(
 def test_stage_group_128bit_smem_mapping(monkeypatch, slice_cols):
     """128-bit staging writes the exact same `sValues` word indices as the
     original 64-bit staging for every thread, row, stream, and column."""
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     hidden = 5120
     kern = mhc_mod.CoefficientsMma(hidden, False, slice_cols=slice_cols)
     ref_map: dict[int, tuple[int, int, int]] = {}
@@ -367,7 +303,7 @@ def test_stage_group_128bit_smem_mapping(monkeypatch, slice_cols):
 
 
 def test_post_collapse_multi_vec_geometry(monkeypatch):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     k1 = mhc_mod.PostCollapse(5120, True, False, vecs_per_thread=1)
     k2 = mhc_mod.PostCollapse(5120, True, False, vecs_per_thread=2)
     assert (k1.threads, k1.warps) == (640, 20)
@@ -380,7 +316,7 @@ def test_post_collapse_multi_vec_geometry(monkeypatch):
 def test_coalesced_weight_swizzle_matches_mma_fragments_bank_free(
     monkeypatch, slice_cols
 ):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     hidden = 5120
     kern = mhc_mod.CoefficientsMma(hidden, True, slice_cols=slice_cols)
     g_rng = torch.Generator().manual_seed(slice_cols)
@@ -444,7 +380,7 @@ def test_coalesced_weight_swizzle_matches_mma_fragments_bank_free(
 
 @pytest.mark.parametrize("ctas", [1, 3, 7, 8, 9, 15, 16, 32, 40, 64, 80, 112])
 def test_sum_strided_partials_exact_cta_order_and_batching(monkeypatch, ctas):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     g = torch.Generator().manual_seed(ctas)
     vals = torch.randn(ctas, dtype=torch.float32, generator=g)
     stride = mhc_mod.ROW_GROUP * mhc_mod.STATS * 4
@@ -528,7 +464,7 @@ def test_mhc_coefficients_slice_and_sinkhorn_rcp_parity(rows, slice_cols):
 def test_mhc_post_pre_single_stream_skips_recompute(
     monkeypatch, with_stream, async_post_first
 ):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     monkeypatch.setenv(
         "VLLM_DSV41_MHC_ASYNC_POST_FIRST", "1" if async_post_first else "0"
     )
@@ -577,7 +513,7 @@ def test_mhc_post_pre_single_stream_skips_recompute(
 @pytest.mark.parametrize("rows", [1, 3, 7, 15, 16, 17, 31, 48])
 @pytest.mark.parametrize("hidden", [4096, 5120])
 def test_mhc_fused_stream_tree_sum_and_two_bf16_math(monkeypatch, rows, hidden):
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     g = torch.Generator().manual_seed(rows * 31 + hidden)
     x = torch.randn(rows, hidden, generator=g).bfloat16()
     residual = (torch.randn(rows, 4, hidden, generator=g) * 2).bfloat16()
@@ -957,7 +893,7 @@ def test_mhc_d10a_side_cap_defer_and_max_rows_512(monkeypatch):
     """D10A + mHC-1024: verify MAX_ROWS=1024, side-stream m_tiles capping,
     deferred Attn->FFN coefficients callback with wait_event, and mhc_pre
     post-first launch ordering."""
-    mhc_mod = _load_ampere_mhc(monkeypatch)
+    mhc_mod = load_ampere_mhc(monkeypatch)
     assert mhc_mod.MAX_ROWS == 1024
     assert mhc_mod.MAX_ROW_GROUPS == 64
 

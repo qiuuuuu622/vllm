@@ -79,7 +79,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
 from .codecs import NEGATIVE_ZERO_BF16X2, fma_bf16x2, store_u32
-from .mhc import fence_gpu, pack_bf16x2, ticket
+from .mhc.ptx import fence_gpu, pack_bf16x2, ticket
 
 TILE_ROWS = 16  # weight rows of one MMA tile (its M)
 GROUP = 32  # columns of a scale block and of a packed weight block

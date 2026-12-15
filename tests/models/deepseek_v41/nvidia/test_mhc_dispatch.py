@@ -88,8 +88,8 @@ def test_sm12x_shifted_post_pre_dispatch_across_threshold(
     """SM12x dispatches `mhc_shifted_post_pre` to CuTe DSL `mhc_post_pre` with
     the side stream up to `SM12X_MHC_MAX_TOKENS` (1024), and falls back to
     TileLang above it."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        ops as ampere_mhc,
     )
 
     capability(120)
@@ -156,8 +156,8 @@ def test_sm12x_prefill_shifted_post_pre_dispatch(
     """Above `SM12X_MHC_MAX_TOKENS` on SM12x with DeepGEMM and a norm weight,
     `mhc_shifted_post_pre` routes to `_sm12x_prefill_shifted_post_pre`
     (`PostCollapse` + `tf32_hc_prenorm_gemm` + `StatsFinish`)."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        ops as ampere_mhc,
     )
 
     capability(cap)
@@ -289,8 +289,8 @@ def test_sm80_boundary_all_reduce(capability, monkeypatch, over):
     the post-mix and collapse for the rows it takes, then compute the next
     coefficients; above them, the TP group's all-reduce and the SM80 mHC
     kernels."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        ops as ampere_mhc,
     )
 
     capability(80)
@@ -353,8 +353,8 @@ def test_sm80_boundary_finalize(capability, monkeypatch):
         MoEOutput,
         UnfinalizedMoEOutput,
     )
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        ops as ampere_mhc,
     )
 
     capability(80)
@@ -407,8 +407,8 @@ def test_sm80_boundary_finalize(capability, monkeypatch):
 def test_sm90_fused_all_reduce_rows(capability, monkeypatch, over):
     """SM90 boundaries in FULL graphs fuse the all-reduce up to its one-shot
     rows; larger boundaries of the SM80 kernels all-reduce first."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc import (
+        ops as ampere_mhc,
     )
 
     capability(90)
