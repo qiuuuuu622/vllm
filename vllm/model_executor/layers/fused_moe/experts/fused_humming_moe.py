@@ -3082,6 +3082,8 @@ class HummingIndexedExperts(HummingExpertsBase):
             launched += _launch("w13", w13, i1, s1, s1_2, out1)
 
         if "w2" in buckets_by_sublayer:
+            s2: torch.Tensor | None
+            s2_2: torch.Tensor | None
             if self._w13_fused_silu_mxfp8:
                 i2 = bufs["quanted_down_input"]
                 s2 = bufs["w2_group_scales"]
@@ -3431,6 +3433,8 @@ class HummingGroupedExperts(HummingExpertsBase):
             launched += _launch("w13", w13, i1, s1, s1_2, out1)
 
         if "w2" in buckets_by_sublayer:
+            s2: torch.Tensor | None
+            s2_2: torch.Tensor | None
             if self._w13_fused_silu_mxfp8:
                 i2 = bufs["quanted_down_input"]
                 s2 = bufs["w2_group_scales"]
