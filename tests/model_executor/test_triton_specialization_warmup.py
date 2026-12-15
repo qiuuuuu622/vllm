@@ -185,3 +185,63 @@ def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
             first_slices.extend(expected_bin_keys)
     assert len(first_slices) == len(expected_keys)
     assert set(first_slices) == set(expected_keys)
+
+
+def test_compile_retains_settled_b12x_triton_kernels(monkeypatch):
+    """`TritonLaunchRecorder.compile()` retains settled `b12x.*` specializations
+    after `_settle()` so later `b12x.preparation` calls cannot evict them."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.warmup import triton_specialization_warmup as tsw
+
+    buffer = torch.zeros(64, dtype=torch.int64)
+    recorder = TritonLaunchRecorder()
+    recorder._record(_kernel, (buffer[1:], buffer, 5, 3), {"BLOCK": 32})
+
+    events: list[tuple[str, object]] = []
+    cache: dict[tuple, object] = {}
+
+    fake_driver_mod = ModuleType("triton.runtime.driver")
+    monkeypatch.setattr(
+        fake_driver_mod,
+        "driver",
+        SimpleNamespace(active=SimpleNamespace(get_current_device=lambda: 0)),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "triton.runtime.driver", fake_driver_mod)
+    monkeypatch.setattr(_kernel, "device_caches", {0: (cache, None)}, raising=False)
+    monkeypatch.setattr(
+        _kernel,
+        "run",
+        lambda *, grid, warmup, **kw: cache.setdefault(
+            (kw["view_ptr"].aligned, kw["num_tokens"]), object()
+        ),
+    )
+    monkeypatch.setattr(
+        tsw, "compile_triton_warmup", lambda compile_all, num_jobs: compile_all()
+    )
+    monkeypatch.setattr(
+        tsw,
+        "_settle",
+        lambda fns, device: (events.append(("settle", (tuple(fns), device))) or []),
+    )
+    monkeypatch.setattr(
+        tsw,
+        "retain_b12x_triton_kernels",
+        lambda fns, device: (events.append(("retain", (tuple(fns), device))) or 0),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "_WORLD",
+        SimpleNamespace(local_rank=0, world_size=1),
+    )
+    monkeypatch.setattr(parallel_state, "_NODE_COUNT", 1)
+
+    recorder.compile()
+
+    assert events == [
+        ("settle", ((_kernel,), 0)),
+        ("retain", ((_kernel,), 0)),
+    ]

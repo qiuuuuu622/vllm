@@ -36,6 +36,7 @@ from vllm.model_executor.warmup.scheduler import (
     schedule_warmup_items_for_rank,
 )
 from vllm.platforms import current_platform
+from vllm.utils.b12x import retain_b12x_triton_kernels
 
 logger = init_logger(__name__)
 
@@ -330,6 +331,7 @@ class TritonLaunchRecorder:
         except Exception as e:
             failures.append(e)
         failures.extend(_settle(fns, device))
+        retain_b12x_triton_kernels(fns, device)
         if failures:
             # E.g. a stride specialized to 1 that the kernel casts: no launch
             # takes such a specialization.

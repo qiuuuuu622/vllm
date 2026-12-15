@@ -463,6 +463,8 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WEIGHT_SNAPSHOT_DIR": "Where processed-weight snapshots live.",
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": "Time budget for collapsing Engram "
     "host tables into huge pages.",
+    "VLLM_ENGRAM_CUMEM_POSIX_FD": "Whether DP-shared Engram host tables use "
+    "cuMem POSIX_FD sharing instead of /dev/shm; GPU views and graphs are the same.",
     "VLLM_KEEP_CHECKPOINT_PAGE_CACHE": "Controls Linux page-cache eviction of "
     "checkpoint shards during model loading; does not affect graphs or weights.",
     "VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB": "Host MemAvailable GiB "

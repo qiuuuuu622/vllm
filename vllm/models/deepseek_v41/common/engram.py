@@ -89,6 +89,7 @@ from vllm.utils.host_memory import (
     unpin_tensor,
 )
 from vllm.utils.huge_page_mapping import (
+    buffer_address,
     collapse_slice,
     huge_page_mapped_bytes,
     map_huge_page_aligned,
@@ -1083,24 +1084,93 @@ def _allow_any_numa_node(address: int, num_bytes: int) -> None:
         )
 
 
+def _parse_numa_maps_nodes(
+    address: int, numa_maps_path: str = "/proc/self/numa_maps"
+) -> dict[int, int]:
+    """Parse per-NUMA page counts for the VMA at `address` from numa_maps."""
+    if sys.platform != "linux" and numa_maps_path == "/proc/self/numa_maps":
+        return {}
+    target = f"{address:x}".lstrip("0") or "0"
+    try:
+        with open(numa_maps_path) as f:
+            for line in f:
+                parts = line.split()
+                if parts and (parts[0].lstrip("0") or "0") == target:
+                    nodes: dict[int, int] = {}
+                    for token in parts[2:]:
+                        if token.startswith("N") and "=" in token:
+                            node_str, count_str = token[1:].split("=", 1)
+                            if node_str.isdigit() and count_str.isdigit():
+                                nodes[int(node_str)] = int(count_str)
+                    return nodes
+    except OSError:
+        return {}
+    return {}
+
+
+def _current_device_numa_node() -> int | None:
+    """Return the current GPU's host NUMA node, or None if unavailable."""
+    try:
+        nodes = current_platform.get_all_device_numa_nodes()
+        if nodes is not None:
+            idx = torch.accelerator.current_device_index()
+            if 0 <= idx < len(nodes) and nodes[idx] >= 0:
+                return int(nodes[idx])
+    except Exception:
+        pass
+    return None
+
+
+def _format_numa_distribution(
+    nodes: dict[int, int], local_numa: int | None = None
+) -> str:
+    """Format per-NUMA page percentages and cross-NUMA ratio."""
+    total = sum(nodes.values())
+    if total <= 0:
+        return ""
+    dist = " ".join(
+        f"N{nid}={100.0 * count / total:.1f}%" for nid, count in sorted(nodes.items())
+    )
+    if local_numa is not None:
+        cross = total - nodes.get(local_numa, 0)
+        return f"{dist}, local=N{local_numa}, cross-NUMA={100.0 * cross / total:.1f}%"
+    return dist
+
+
 def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
     """Report the share of a pinned /dev/shm table that huge pages back."""
     coverage = huge_page_mapped_bytes(mapping) / num_bytes
-    args = (100 * coverage, num_bytes / 2**30)
-    if coverage >= 0.9:
-        logger.info("Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB", *args)
+    numa_info = ""
+    try:
+        addr = buffer_address(mapping)
+        nodes = _parse_numa_maps_nodes(addr)
+        if nodes:
+            numa_info = _format_numa_distribution(nodes, _current_device_numa_node())
+    except (TypeError, ValueError):
+        pass
+    numa_suffix = f" ({numa_info})" if numa_info else ""
+    if coverage >= 0.99:
+        logger.info(
+            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB%s",
+            100 * coverage,
+            num_bytes / 2**30,
+            numa_suffix,
+        )
     else:
         logger.warning(
-            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB; the rest "
-            "uses base pages (MADV_COLLAPSE needs Linux 6.1+ and free huge pages)",
-            *args,
+            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB%s; "
+            "the rest uses base pages (MADV_COLLAPSE needs Linux 6.1+ and "
+            "unfragmented per-NUMA headroom)",
+            100 * coverage,
+            num_bytes / 2**30,
+            numa_suffix,
         )
 
 
 class DPSharedEngramStorage:
     """Host weights shared by a node-local DP group with one writer: host-NUMA
-    cuMem where FABRIC handles work, opt-in HIP VMM host memory on ROCm, else a
-    registered /dev/shm mapping."""
+    cuMem (FABRIC or POSIX_FD) where supported, opt-in HIP VMM host memory on
+    ROCm, else a registered /dev/shm mapping."""
 
     def __init__(
         self,
