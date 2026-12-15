@@ -754,10 +754,10 @@ def cuda_sm120_gate_gemm_fake(
 
 
 direct_register_custom_op(
-    op_name="cuda_d18_sm120_gate_gemm",
+    op_name="cuda_sm120_gate_gemm",
     op_func=cuda_sm120_gate_gemm_impl,
     fake_impl=cuda_sm120_gate_gemm_fake,
 )
 _cuda_sm120_gate_gemm_op = eager_bypass_custom_op(
-    "cuda_d18_sm120_gate_gemm", cuda_sm120_gate_gemm_impl
+    "cuda_sm120_gate_gemm", cuda_sm120_gate_gemm_impl
 )

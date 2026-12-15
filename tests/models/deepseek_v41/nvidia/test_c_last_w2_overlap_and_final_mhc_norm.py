@@ -446,9 +446,9 @@ def test_non_greenctx_c_last_split_serializes_after_prior_combines(
 @pytest.mark.parametrize(
     "case",
     [
-        "d27_off_d28_on",
-        "d28_zero",
-        "buf_sms_gt_d28",
+        "split_shared_off",
+        "c_last_split_sms_zero",
+        "buf_sms_gt_c_last_split",
         "buf_sms_gt_moe_green",
         "c_last_mode_moe",
         "missing_c_last_stream",
@@ -465,7 +465,7 @@ def test_c_last_split_safe_fallbacks(
         comb_sms=16,
         last_comb_sms=(
             128
-            if case == "buf_sms_gt_d28"
+            if case == "buf_sms_gt_c_last_split"
             else (160 if case == "buf_sms_gt_moe_green" else 64)
         ),
         comm_green_sms=32,
@@ -479,12 +479,12 @@ def test_c_last_split_safe_fallbacks(
 
     monkeypatch.setenv(
         "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS",
-        "0" if case == "d27_off_d28_on" else "1",
+        "0" if case == "split_shared_off" else "1",
     )
     monkeypatch.setenv(
         "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS",
         "0"
-        if case == "d28_zero"
+        if case == "c_last_split_sms_zero"
         else ("160" if case == "buf_sms_gt_moe_green" else "64"),
     )
     monkeypatch.setenv(

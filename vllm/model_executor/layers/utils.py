@@ -759,12 +759,12 @@ def cuda_bf16_lm_head_fake(
 
 
 direct_register_custom_op(
-    op_name="cuda_d16_bf16_lm_head",
+    op_name="cuda_bf16_lm_head",
     op_func=cuda_bf16_lm_head_impl,
     fake_impl=cuda_bf16_lm_head_fake,
 )
 _cuda_bf16_lm_head_op = eager_bypass_custom_op(
-    "cuda_d16_bf16_lm_head", cuda_bf16_lm_head_impl
+    "cuda_bf16_lm_head", cuda_bf16_lm_head_impl
 )
 
 

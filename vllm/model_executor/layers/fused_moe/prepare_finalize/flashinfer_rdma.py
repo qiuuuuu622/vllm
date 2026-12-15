@@ -2418,7 +2418,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             return ()
         cache = self._pipeline_dispatch_out_cache
         key = (
-            "__d15_combine_stage__",
+            "__combine_stage__",
             str(device),
             dtype,
             hidden_size,

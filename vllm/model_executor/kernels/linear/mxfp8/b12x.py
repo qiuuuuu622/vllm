@@ -312,15 +312,15 @@ def _attach_m16_padded_2d(
 ) -> None:
     """Tag logical `[m, k]` view with its zero-padded `[m_pad, k]` buffer."""
     try:
-        setattr(view, "_opt16_m16_padded", padded)
+        setattr(view, "_m16_padded", padded)
         if scales_clean:
-            setattr(view, "_opt16_m16_scales_clean", True)
+            setattr(view, "_m16_scales_clean", True)
     except (AttributeError, TypeError):
         pass
 
 
 def _get_m16_padded_2d(tensor: torch.Tensor, m_pad: int, k: int) -> torch.Tensor | None:
-    padded = getattr(tensor, "_opt16_m16_padded", None)
+    padded = getattr(tensor, "_m16_padded", None)
     if (
         isinstance(padded, torch.Tensor)
         and padded.is_cuda
@@ -342,13 +342,13 @@ def _attach_m16_padded_out(
 ) -> None:
     """Tag logical `[m, n]` output view with its `[m_pad, n]` backing buffer."""
     try:
-        setattr(out_view, "_opt16_m16_padded_out", out_padded)
+        setattr(out_view, "_m16_padded_out", out_padded)
     except (AttributeError, TypeError):
         pass
 
 
 def _get_m16_padded_out(out: torch.Tensor, m_pad: int, n: int) -> torch.Tensor | None:
-    padded = getattr(out, "_opt16_m16_padded_out", None)
+    padded = getattr(out, "_m16_padded_out", None)
     if (
         isinstance(padded, torch.Tensor)
         and padded.is_cuda
@@ -374,7 +374,7 @@ def _attach_m16_grouped_meta(
     try:
         setattr(values, "_m16_logical_m", int(logical_m))
         if scales_clean:
-            setattr(values, "_opt16_m16_scales_clean", True)
+            setattr(values, "_m16_scales_clean", True)
     except (AttributeError, TypeError):
         pass
 
@@ -657,7 +657,7 @@ def _try_cublas_mxfp8_prequantized(
         a_padded = _get_m16_padded_2d(a_val, m_pad, k)
         if a_padded is not None:
             if is_5d:
-                if not getattr(a_val, "_opt16_m16_scales_clean", False):
+                if not getattr(a_val, "_m16_scales_clean", False):
                     _fill_swizzled_scale_pad_rows(scale.view(torch.uint8), m, m_pad)
                 a_sf = scale.view(-1).view(_E8M0_DTYPE)
             else:
@@ -840,7 +840,7 @@ def try_l2_striped_gate_up_silu_mxfp8(
             a_full = _get_m16_padded_2d(x_tensor, m_pad, k)
             if a_full is None:
                 return None
-            if not getattr(x_tensor, "_opt16_m16_scales_clean", False):
+            if not getattr(x_tensor, "_m16_scales_clean", False):
                 _fill_swizzled_scale_pad_rows(a_sf_5d.view(torch.uint8), m, m_pad)
         else:
             a_full = x_tensor
@@ -1104,7 +1104,7 @@ def apply_cublas_mxfp8_packed_linear_out(
             a_pad = _get_m16_padded_2d(x_tensor, m_pad, k)
             out_padded = _get_m16_padded_out(out, m_pad, n)
             if a_pad is not None and out_padded is not None:
-                if is_swiz and not getattr(x_tensor, "_opt16_m16_scales_clean", False):
+                if is_swiz and not getattr(x_tensor, "_m16_scales_clean", False):
                     _fill_swizzled_scale_pad_rows(scale_5d.view(torch.uint8), m, m_pad)
                 a_sf_p = scale_5d.view(-1).view(_E8M0_DTYPE)
                 _ATEN_SCALED_MM_V2_OUT(
@@ -1425,7 +1425,7 @@ def apply_b12x_mxfp8_wqb_rope_out(
     dense_mod = _get_b12x_dense_gemm_mod()
     if (
         dense_mod is None
-        or not getattr(dense_mod, "_d19_prefill_wqb_rope_supported", lambda: False)()
+        or not getattr(dense_mod, "_prefill_wq_b_rope_supported", lambda: False)()
     ):
         return False
     if isinstance(x, QuantizedActivation):
@@ -1779,7 +1779,7 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
                     (rows_pad, k), dtype=a_all.dtype, device=a_all.device
                 )
                 a_tail[:rows_s].copy_(a_all[m0:m1])
-            if is_prequant and not getattr(x_tensor, "_opt16_m16_scales_clean", False):
+            if is_prequant and not getattr(x_tensor, "_m16_scales_clean", False):
                 _fill_swizzled_scale_pad_rows(
                     scale_5d.view(torch.uint8), m, (m + 15) & ~15
                 )

@@ -42,9 +42,7 @@ def _import_dpp() -> Any:
 
         return dp_prefill_pace
     except ModuleNotFoundError:
-        return _load_direct(
-            "_d24_dp_prefill_pace", "vllm/v1/core/sched/dp_prefill_pace.py"
-        )
+        return _load_direct("_dp_prefill_pace", "vllm/v1/core/sched/dp_prefill_pace.py")
 
 
 class _FallbackRequestStatus(Enum):
@@ -84,7 +82,7 @@ def _import_rsjf() -> tuple[Any, Any]:
             iface_mod = types.ModuleType("vllm.v1.core.sched.interface")
             iface_mod.PauseState = _FallbackPauseState  # type: ignore[attr-defined]
             sys.modules["vllm.v1.core.sched.interface"] = iface_mod
-        rsjf = _load_direct("_d24_residual_sjf", "vllm/v1/core/sched/residual_sjf.py")
+        rsjf = _load_direct("_residual_sjf", "vllm/v1/core/sched/residual_sjf.py")
         return rsjf, sys.modules["vllm.v1.request"].RequestStatus
 
 
@@ -844,7 +842,7 @@ def test_env_vars_registered_default_off_and_classified():
                 if isinstance(k, ast.Constant) and isinstance(k.value, str):
                     env_dict_keys.add(k.value)
 
-    cf = _load_direct("_d24_compile_factors", "vllm/envs_compile_factors.py")
+    cf = _load_direct("_compile_factors", "vllm/envs_compile_factors.py")
     expected_compile = {"VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK"}
     expected_not_compile = {
         "VLLM_DP_PREFILL_PACE",

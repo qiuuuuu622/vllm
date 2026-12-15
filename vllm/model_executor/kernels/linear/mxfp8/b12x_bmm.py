@@ -432,7 +432,7 @@ def _try_b12x_prefill_wo_a_opt(
     dense_mod = _get_b12x_dense_gemm_mod()
     if (
         dense_mod is None
-        or not getattr(dense_mod, "_d19_prefill_woa_opt_supported", lambda: False)()
+        or not getattr(dense_mod, "_prefill_wo_a_plan_supported", lambda: False)()
     ):
         return None
 
@@ -494,7 +494,7 @@ def _try_b12x_prefill_wo_a_opt(
         return None
     if torch.cuda.is_current_stream_capturing():
         return None
-    if use_m16_pad and not getattr(x_val, "_opt16_m16_scales_clean", False):
+    if use_m16_pad and not getattr(x_val, "_m16_scales_clean", False):
         a_sf_all = x_smma.permute(5, 2, 4, 0, 1, 3)
         if not a_sf_all.is_contiguous():
             return None
@@ -752,7 +752,7 @@ def _try_cublas_grouped_dense_gemm(
     b_sf_all = w_smma.permute(5, 2, 4, 0, 1, 3)
     if not a_sf_all.is_contiguous() or not b_sf_all.is_contiguous():
         return None
-    if use_m16_pad and not getattr(x_val, "_opt16_m16_scales_clean", False):
+    if use_m16_pad and not getattr(x_val, "_m16_scales_clean", False):
         _fill_swizzled_scale_pad_rows(a_sf_all.view(torch.uint8), tokens, m_pad)
 
     # 4. Stream capture & caller stream identity guard.

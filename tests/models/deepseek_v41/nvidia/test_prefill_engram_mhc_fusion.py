@@ -304,7 +304,7 @@ def test_engram_fused_mhc_guardrails_and_chunked_wiring(
 
     def _fake_mhc_engram_fused(*args, **kwargs):
         del args, kwargs
-        path_taken.append("opt13a_fused")
+        path_taken.append("engram_mhc_fused")
         raise _StopAfterBoundary()
 
     def _fake_mhc_post(x_arg, res_arg, post_arg, comb_arg):
@@ -335,7 +335,7 @@ def test_engram_fused_mhc_guardrails_and_chunked_wiring(
             res_in[:4],
             engram_hashes=hashes,
         )
-    assert path_taken == ["wkv_unsharded:4", "opt13a_fused"]
+    assert path_taken == ["wkv_unsharded:4", "engram_mhc_fused"]
 
     path_taken.clear()
     monkeypatch.setenv("VLLM_DSV41_ENGRAM_FUSED_MHC", "0")

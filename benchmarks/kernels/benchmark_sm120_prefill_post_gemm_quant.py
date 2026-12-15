@@ -342,7 +342,7 @@ def _bench_m16_unaligned(
             m_pad = (m + 15) & ~15
             x_bf16 = torch.randn((m, k), dtype=torch.bfloat16, device=device)
             a_full, a_sf_u8 = quantize_mxfp8_rows_swizzled(x_bf16, m_pad=m_pad)
-            # Baseline producer (< 4096) emits unpadded logical [m, k] without _opt16_m16_padded.
+            # Baseline producer (< 4096) emits unpadded logical [m, k] without _m16_padded.
             a_unpadded = a_full[:m].clone()
             x_base = QuantizedActivation(
                 a_unpadded, a_sf_u8, torch.bfloat16, a_unpadded.shape, kMxfp8Dynamic
@@ -374,7 +374,7 @@ def _bench_m16_unaligned(
             )
             rows.append(
                 {
-                    "bench": "opt16_m16_unaligned",
+                    "bench": "m16_zeropad_unaligned",
                     "shape": name,
                     "m": m,
                     "mult": 20,
@@ -655,7 +655,7 @@ def _bench_inv_rope_grouped_contig(
         if m >= 2048 and (m % 16) != 0:
             assert int(ob.values.shape[0]) == m_pad
             assert int((ob.values[m:m_pad].view(torch.uint8) != 0).sum().item()) == 0
-            assert getattr(ob.values, "_opt16_m16_scales_clean", False) is True
+            assert getattr(ob.values, "_m16_scales_clean", False) is True
 
         r = _aba_cold_and_sust(run_base, run_opt, flush_buf, meter, iters, sust_s)
         d_ms_2 = r["sust_delta_us"] * 2 / 1000.0
