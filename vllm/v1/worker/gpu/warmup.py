@@ -735,7 +735,7 @@ def warmup_kernels(
 def _warmup_d16_bf16_lm_head_kernels() -> int:
     """Pre-compile reachable `D16Sm120Bf16LmHeadKernel` CuTe-DSL tiles."""
     d16_lmhead = sys.modules.get(
-        "vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead"
+        "vllm.model_executor.kernels.linear.cute_dsl.sm120_bf16_lmhead"
     )
     if d16_lmhead is None:
         return 0

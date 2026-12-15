@@ -1022,7 +1022,7 @@ def warm_d16_bf16_lm_head() -> int:
     live decode steps never trigger CuTe-DSL JIT compilation."""
     if not envs.VLLM_D25_WARMUP_D16_LMHEAD:
         return 0
-    if not is_cutedsl_available("d16_bf16_lmhead"):
+    if not is_cutedsl_available("sm120_bf16_lmhead"):
         return 0
 
     targets: dict[tuple[int, int, int, int], torch.Tensor | None] = {}
@@ -1118,7 +1118,7 @@ def run_sm120_cute_bf16_lmhead(
     Returns `None` if CuTe-DSL is unavailable or constraints do not hold.
     """
     global _cute_kernel_cls
-    if not is_cutedsl_available("d16_bf16_lmhead"):
+    if not is_cutedsl_available("sm120_bf16_lmhead"):
         return None
     if (
         x.ndim != 2

@@ -2306,7 +2306,7 @@ def ensure_zero_pdl_compiled(device_index: int = 0) -> Any | None:
     if fn is not None:
         return fn
     if (
-        not is_cutedsl_available("d18_sm120_gate_gemm")
+        not is_cutedsl_available("sm120_gate_gemm")
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
@@ -2402,7 +2402,7 @@ def run_sm120_cute_gate_gemm(
     Returns `None` if CuTe-DSL is unavailable or constraints do not hold.
     """
     global _cute_gate_kernel_cls
-    if not is_cutedsl_available("d18_sm120_gate_gemm"):
+    if not is_cutedsl_available("sm120_gate_gemm"):
         return None
     if (
         x.ndim != 2

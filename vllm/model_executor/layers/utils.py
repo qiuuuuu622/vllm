@@ -742,7 +742,7 @@ def cuda_d16_bf16_lm_head_impl(
     weight: torch.Tensor,
     weight_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    from vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead import (
+    from vllm.model_executor.kernels.linear.cute_dsl.sm120_bf16_lmhead import (
         d16_bf16_lm_head_forward,
     )
 
@@ -774,7 +774,7 @@ def maybe_use_d16_bf16_lm_head(layer: torch.nn.Module) -> None:
         return
     if envs.VLLM_D16_LMHEAD_BF16_NN <= 0:
         return
-    from vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead import (
+    from vllm.model_executor.kernels.linear.cute_dsl.sm120_bf16_lmhead import (
         prepare_d16_bf16_lm_head,
     )
 

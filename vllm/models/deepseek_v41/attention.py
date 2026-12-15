@@ -142,7 +142,7 @@ class _LowBatchReplicatedLinear(ReplicatedLinear):
             and envs.VLLM_D18_SM120_GATE_AUX
             and self.weight.dtype == torch.bfloat16
         ):
-            from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
+            from vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm import (
                 d18_gate_mode,
                 supports_d18_sm120_gate_gemm,
             )

@@ -372,7 +372,7 @@ class GateLinear(ReplicatedLinear):
             return
         if self.out_dtype not in (torch.float32, torch.bfloat16, None):
             return
-        from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
+        from vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm import (
             d18_gate_mode,
             ensure_gate_workspace,
             ensure_zero_pdl_compiled,
@@ -733,7 +733,7 @@ def cuda_d18_sm120_gate_gemm_impl(
     out_is_fp32: bool = True,
     allow_ll_bf16: bool = False,
 ) -> torch.Tensor:
-    from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
+    from vllm.model_executor.kernels.linear.cute_dsl.sm120_gate_gemm import (
         d18_sm120_gate_gemm_forward,
     )
 

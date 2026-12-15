@@ -44,7 +44,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.models.deepseek_v41.nvidia.test_d27b_split_shared_experts_overlap import (
+from tests.models.deepseek_v41.nvidia.test_split_shared_experts_overlap import (
     _as_cuda_like,
     _build_mock_pipeline,
     _make_shared_experts_wrapper,

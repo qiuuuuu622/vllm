@@ -28,7 +28,7 @@ from vllm.compilation.breakable_cudagraph import (
     _weak_ref_capture_arg,
 )
 from vllm.config import CUDAGraphMode
-from vllm.model_executor.kernels.linear.cute_dsl import d16_bf16_lmhead
+from vllm.model_executor.kernels.linear.cute_dsl import sm120_bf16_lmhead
 from vllm.models.deepseek_v41 import attention as attn_mod
 from vllm.models.deepseek_v41 import boundary_cache as bc_mod
 from vllm.models.deepseek_v41.nvidia import flashinfer_sparse as fs_mod
@@ -409,18 +409,18 @@ def test_metadata_graphs_empty_batch_key_returns_none() -> None:
 
 
 def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfgs_m2 = d16_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=2)
-    cfgs_m3 = d16_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=3)
+    cfgs_m2 = sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=2)
+    cfgs_m3 = sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=3)
     assert len(cfgs_m2) == 8
     assert len(cfgs_m3) == 7
-    assert d16_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=1) == []
+    assert sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=1) == []
 
     # Verify warm_d16_bf16_lm_head compiles every unique config via mock.
-    monkeypatch.setattr(d16_bf16_lmhead, "_d16_lmhead_registered_layers", [])
-    monkeypatch.setattr(d16_bf16_lmhead, "_d16_lmhead_registered_shapes", set())
-    monkeypatch.setattr(d16_bf16_lmhead, "_cute_compiled_cache", {})
+    monkeypatch.setattr(sm120_bf16_lmhead, "_d16_lmhead_registered_layers", [])
+    monkeypatch.setattr(sm120_bf16_lmhead, "_d16_lmhead_registered_shapes", set())
+    monkeypatch.setattr(sm120_bf16_lmhead, "_cute_compiled_cache", {})
     monkeypatch.setattr(
-        d16_bf16_lmhead, "is_cutedsl_available", lambda _name: True
+        sm120_bf16_lmhead, "is_cutedsl_available", lambda _name: True
     )
 
     fake_weight = SimpleNamespace(
@@ -432,7 +432,7 @@ def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> 
         is_contiguous=lambda: True,
     )
     # Register standalone shape directly and mock allocations + kernel launch.
-    d16_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 129280, 7168, 2))
+    sm120_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 129280, 7168, 2))
     launched_cfgs: list[Any] = []
     monkeypatch.setattr(
         torch, "empty", lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.bfloat16))
@@ -443,28 +443,28 @@ def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> 
 
     def _fake_run(x: Any, w: Any, *, cfg: Any = None, out: Any = None) -> Any:
         launched_cfgs.append(cfg)
-        d16_bf16_lmhead._cute_compiled_cache[(129280, 7168, cfg)] = object()
+        sm120_bf16_lmhead._cute_compiled_cache[(129280, 7168, cfg)] = object()
         return out
 
-    monkeypatch.setattr(d16_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run)
+    monkeypatch.setattr(sm120_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run)
     # Keep tiny shape so CPU allocation is instant.
-    d16_bf16_lmhead._d16_lmhead_registered_shapes.clear()
-    d16_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 256, 64, 2))
+    sm120_bf16_lmhead._d16_lmhead_registered_shapes.clear()
+    sm120_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 256, 64, 2))
 
     def _fake_run_small(x: Any, w: Any, *, cfg: Any = None, out: Any = None) -> Any:
         launched_cfgs.append(cfg)
-        d16_bf16_lmhead._cute_compiled_cache[(256, 64, cfg)] = object()
+        sm120_bf16_lmhead._cute_compiled_cache[(256, 64, cfg)] = object()
         return out
 
-    monkeypatch.setattr(d16_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run_small)
-    compiled = d16_bf16_lmhead.warm_d16_bf16_lm_head()
-    assert compiled == len(d16_bf16_lmhead.d16_bf16_lm_head_tile_configs(256, 64, 2))
+    monkeypatch.setattr(sm120_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run_small)
+    compiled = sm120_bf16_lmhead.warm_d16_bf16_lm_head()
+    assert compiled == len(sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(256, 64, 2))
     assert len(launched_cfgs) == compiled
     # Second call is a zero-work cache hit.
-    assert d16_bf16_lmhead.warm_d16_bf16_lm_head() == 0
+    assert sm120_bf16_lmhead.warm_d16_bf16_lm_head() == 0
     # Opt-out flag disables warmup.
     monkeypatch.setenv("VLLM_D25_WARMUP_D16_LMHEAD", "0")
-    assert d16_bf16_lmhead.warm_d16_bf16_lm_head() == 0
+    assert sm120_bf16_lmhead.warm_d16_bf16_lm_head() == 0
     del fake_weight
 
 
@@ -1454,7 +1454,7 @@ def test_wqb4_guards_b12x_splitk_zero_elim_without_per_stream_sem(
 def test_d18_gate_gemm_workspace_per_stream_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm.model_executor.kernels.linear.cute_dsl import d18_sm120_gate_gemm as gate
+    from vllm.model_executor.kernels.linear.cute_dsl import sm120_gate_gemm as gate
 
     cur_stream = [1001]
     monkeypatch.setattr(
