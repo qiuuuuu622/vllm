@@ -63,6 +63,12 @@ from .rebalance_execute import (
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
+from .replica_routing import (
+    REPLICA_ROUTING_ATOMIC_RR,
+    REPLICA_ROUTING_LEGACY,
+    init_replica_rr_cursor,
+    parse_replica_routing_mode,
+)
 
 logger = init_logger(__name__)
 
@@ -387,6 +393,9 @@ class EplbModelState:
     locality_ep_size: int = 1
     locality_num_nodes: int = 1
     locality_same_node_ep_ranks: tuple[int, ...] | None = None
+    replica_rr_cursor: torch.Tensor | None = None
+    """Persistent per-layer [num_moe_layers, num_logical] int32 round-robin
+    cursor for VLLM_EPLB_REPLICA_ROUTING=atomic_rr (CUDA Graph safe)."""
 
     def _commit_local_eplb_maps(
         self,
@@ -934,12 +943,31 @@ class EplbState:
             for _ in range(num_ubatches)
         ]
 
+        ep_rank = _resolve_ep_rank()
+        replica_routing_mode = parse_replica_routing_mode(
+            envs.VLLM_EPLB_REPLICA_ROUTING
+        )
+        replica_rr_cursor: torch.Tensor | None = None
+        if replica_routing_mode == REPLICA_ROUTING_ATOMIC_RR:
+            replica_rr_cursor = init_replica_rr_cursor(
+                model.num_moe_layers,
+                model.num_logical_experts,
+                ep_rank=ep_rank,
+                device=self.device,
+            )
+
         model.set_eplb_state(
             expert_load_pass_buffer,
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        self._propagate_shared_tensors(
+            model,
+            num_unpadded_tokens_tensors,
+            ep_rank=ep_rank,
+            replica_routing_mode=replica_routing_mode,
+            replica_rr_cursor=replica_rr_cursor,
+        )
 
         local_logical_to_physical_map: torch.Tensor | None = None
         local_replica_count: torch.Tensor | None = None
@@ -1041,6 +1069,7 @@ class EplbState:
             locality_ep_size=locality_ep_size,
             locality_num_nodes=locality_num_nodes,
             locality_same_node_ep_ranks=locality_same_node_ep_ranks,
+            replica_rr_cursor=replica_rr_cursor,
         )
         if self.is_async:
             model_state._init_layer_staging_buffers()
@@ -1400,33 +1429,41 @@ class EplbState:
         self,
         model: "MixtureOfExperts",  # type: ignore[name-defined]
         num_unpadded_tokens_tensors: list[torch.Tensor],
+        *,
+        ep_rank: int = 0,
+        replica_routing_mode: int = REPLICA_ROUTING_LEGACY,
+        replica_rr_cursor: torch.Tensor | None = None,
     ) -> None:
-        """Propagate shared tensors to every `EplbLayerState`.
+        """Propagate shared tensors and routing metadata to every `EplbLayerState`.
 
-        Allocates `should_record_tensor` on the first call and then
-        assigns both it and `num_unpadded_tokens_tensors` to every
-        MoE layer's `EplbLayerState`.  All layers reference the
-        **same** objects so a single update is visible everywhere.
+        Allocates `should_record_tensor` on the first call and then assigns it,
+        `num_unpadded_tokens_tensors`, `ep_rank`, `replica_routing_mode`, and
+        per-layer `replica_rr_cursor` views to every MoE layer's
+        `EplbLayerState`.
 
         Must be called after `model.set_eplb_state` so that each
         layer's `eplb_state` is already populated.
         """
-        layer_states = [
-            layer.eplb_state
-            for layer in model.moe_layers
+        layer_entries = [
+            (layer_idx, layer.eplb_state)
+            for layer_idx, layer in enumerate(model.moe_layers)
             if hasattr(layer, "eplb_state")
             and isinstance(layer.eplb_state, EplbLayerState)
         ]
 
-        if self.should_record_tensor is None and layer_states:
+        if self.should_record_tensor is None and layer_entries:
             self.should_record_tensor = torch.ones(
                 (), dtype=torch.bool, device=self.device
             )
 
-        for ls in layer_states:
-            if ls is not None:
-                ls.should_record_tensor = self.should_record_tensor
-                ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+        for layer_idx, ls in layer_entries:
+            ls.should_record_tensor = self.should_record_tensor
+            ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+            ls.ep_rank = ep_rank
+            ls.replica_routing_mode = replica_routing_mode
+            ls.replica_rr_cursor = (
+                replica_rr_cursor[layer_idx] if replica_rr_cursor is not None else None
+            )
 
     def rearrange(
         self,
@@ -2004,6 +2041,12 @@ class EplbLayerState:
     """D27-A static view into this layer's per-node local replica counts."""
     local_spillover_pct: int = 0
     """D27-A spillover percentage (0..100) to global replicas."""
+    ep_rank: int = 0
+    """EP rank within the expert-parallel group for rank-mixed replica routing."""
+    replica_routing_mode: int = REPLICA_ROUTING_LEGACY
+    """Replica routing constexpr mode (0=legacy, 1=rank_hash, 2=atomic_rr)."""
+    replica_rr_cursor: torch.Tensor | None = None
+    """Persistent [num_logical] int32 rolling cursor for atomic_rr mode."""
 
     def set_layer_state(
         self,
@@ -2015,6 +2058,14 @@ class EplbLayerState:
         self.expert_load_view = expert_load_view[moe_layer_idx]
         self.logical_to_physical_map = logical_to_physical_map[moe_layer_idx]
         self.logical_replica_count = logical_replica_count[moe_layer_idx]
+
+
+def _resolve_ep_rank() -> int:
+    """Return this rank's EP rank, or 0 when distributed EP is not initialized."""
+    try:
+        return int(get_ep_group().rank_in_group)
+    except Exception:
+        return 0
 
 
 def _node_count_with_rank_mapping(
