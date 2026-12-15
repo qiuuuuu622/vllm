@@ -954,7 +954,7 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
     gemm_type: "HummingGemmType",
     use_f16_accum: bool,
     use_batch_invariant: bool,
-    num_sms: int = 188,
+    num_sms: int,
 ) -> list[list[Any]]:
     """D19-TP8 + D20-1b SM120 INDEXED MXFP8xMXFP4 tuning refinement.
 
@@ -1123,7 +1123,7 @@ def _refine_sm120_w4a16_tuning_config(
     use_f16_accum: bool,
     use_batch_invariant: bool,
     l2_cache_size: int,
-    num_sms: int = 188,
+    num_sms: int,
 ) -> list[list[Any]]:
     from vllm.utils.humming import GemmType as HummingGemmType
 
@@ -1567,6 +1567,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             self._w13_fused_epilogue_fields["epilogue_silu_round_bf16"],
         )
 
+    def _device_l2_and_sms(self) -> tuple[int, int]:
+        """L2 size and SM count of the experts' device; (0, 0) off CUDA."""
+        if not self.locks.is_cuda:
+            return 0, 0
+        props = torch.cuda.get_device_properties(self.locks.device)
+        return props.L2_cache_size, props.multi_processor_count
+
     def _should_use_w13_fused_silu_mxfp8(self, valid_shape_m: int) -> bool:
         if not self._w13_fused_silu_mxfp8:
             return False
@@ -1586,13 +1593,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         gemm_type = self.effective_humming_gemm_type()
         use_f16_accum = envs.VLLM_HUMMING_USE_F16_ACCUM
         use_batch_invariant = envs.VLLM_BATCH_INVARIANT
-        if self.locks.is_cuda:
-            dev_props = torch.cuda.get_device_properties(self.locks.device)
-            l2_cache_size = dev_props.L2_cache_size
-            num_sms = dev_props.multi_processor_count
-        else:
-            l2_cache_size = 0
-            num_sms = 188
+        l2_cache_size, num_sms = self._device_l2_and_sms()
 
         self.compute_config = {
             "use_batch_invariant": use_batch_invariant,
@@ -1809,11 +1810,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         gemm_type = self.effective_humming_gemm_type()
         use_f16_accum = envs.VLLM_HUMMING_USE_F16_ACCUM
         use_batch_invariant = envs.VLLM_BATCH_INVARIANT
-        l2_cache_size = (
-            torch.cuda.get_device_properties(self.locks.device).L2_cache_size
-            if self.locks.is_cuda
-            else 0
-        )
+        l2_cache_size, device_sms = self._device_l2_and_sms()
         tuning_cfg = _refine_sm120_w4a16_tuning_config(
             cfg,
             get_heuristics_config(
@@ -1826,6 +1823,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_f16_accum=use_f16_accum,
             use_batch_invariant=use_batch_invariant,
             l2_cache_size=l2_cache_size,
+            num_sms=device_sms,
         )
         if sublayer_name == "w13" and use_fused:
             tuning_cfg = _adapt_tuning_config_for_fused_silu_mxfp8(tuning_cfg)

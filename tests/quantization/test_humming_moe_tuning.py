@@ -459,6 +459,7 @@ def test_sm120_indexed_w4a16_refines_w13_and_w2_and_aligns_block_m(monkeypatch):
             use_f16_accum=False,
             use_batch_invariant=False,
             l2_cache_size=l2_128m,
+            num_sms=188,
         )
         ref_w2 = _refine_sm120_w4a16_tuning_config(
             lc_w2,
@@ -467,6 +468,7 @@ def test_sm120_indexed_w4a16_refines_w13_and_w2_and_aligns_block_m(monkeypatch):
             use_f16_accum=False,
             use_batch_invariant=False,
             l2_cache_size=l2_128m,
+            num_sms=188,
         )
 
     assert [(lo, hi, dict(cfg)) for lo, hi, cfg in raw_w13] == raw_w13_snap
@@ -795,6 +797,7 @@ def test_sm120_grouped_masked_mxfp8_mxfp4_large_m_s6_sk0(monkeypatch) -> None:
             use_f16_accum=False,
             use_batch_invariant=False,
             l2_cache_size=134_217_728,
+            num_sms=188,
         )
 
     assert [(lo, hi, dict(cfg)) for lo, hi, cfg in raw] == raw_snapshot

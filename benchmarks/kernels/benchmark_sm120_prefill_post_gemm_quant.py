@@ -28,7 +28,7 @@ Methodology:
   - 3x CUDA Graph capture/replay verification under `VLLM_D26_PREFILL_QUANT_OPT=1`
 
 Usage on SM120 GPU host (dedicated GPU):
-    python3 tests/models/deepseek_v41/nvidia/bench_d26b_prefill_quant_sm120.py \\
+    python3 benchmarks/kernels/benchmark_sm120_prefill_post_gemm_quant.py \\
         --iters 30 --sust-s 1.2 --json-out /tmp/d26b_l0_verified.json
 """
 

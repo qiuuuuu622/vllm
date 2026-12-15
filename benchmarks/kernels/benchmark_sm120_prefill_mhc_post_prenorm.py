@@ -12,9 +12,9 @@ Measures BOTH:
   3. Optional CUPTI per-kernel breakdown (`--breakdown`) via `torch.profiler`.
 
 Usage on SM120 (RTX PRO 6000 Blackwell):
-  python3 tests/models/deepseek_v41/nvidia/bench_d26a_prefill_mhc_sm120.py
-  python3 tests/models/deepseek_v41/nvidia/bench_d26a_prefill_mhc_sm120.py --verify-only
-  python3 tests/models/deepseek_v41/nvidia/bench_d26a_prefill_mhc_sm120.py \
+  python3 benchmarks/kernels/benchmark_sm120_prefill_mhc_post_prenorm.py
+  python3 benchmarks/kernels/benchmark_sm120_prefill_mhc_post_prenorm.py --verify-only
+  python3 benchmarks/kernels/benchmark_sm120_prefill_mhc_post_prenorm.py \
       --shapes 256,512,768,1024,1408,2048,4096,11040,11151 \
       --modes base_d21,fused,fused_hilo,tail_p2 \
       --mxfp8-mode 1 --breakdown --sweep-mtiles
