@@ -407,6 +407,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "compiled graphs, kernels, or weights.",
     "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG": "Hyperparameter overrides for the "
     "scheduler-only adaptive speculation depth controller.",
+    "VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS": "Runtime per-rank verify "
+    "token budget cap for adaptive verification over existing varlen CUDA "
+    "graphs; does not alter compiled graphs, kernels, or weights.",
     "VLLM_DP_PREFILL_PACE": "Scheduler-only cross-DP prefill chunk pacing "
     "over existing DP state sync; does not alter compiled graphs, kernels, or "
     "weights.",

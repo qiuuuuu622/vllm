@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS: int = 0
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1489,6 +1490,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Clamped to max_model_len - query_len. Default: 8192 tokens
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
+    ),
+    # Optional hard cap on total verify tokens per rank chosen by adaptive
+    # verification (`get_num_tokens` / `refill_draft_budget`). Keeps DP ranks
+    # locked inside a target varlen FULL CUDA graph bucket (e.g. 240 or 256)
+    # instead of being dragged into a wider bucket. 0 disables capping.
+    "VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS": lambda: max(
+        0,
+        int(os.getenv("VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS", "0")),
     ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests

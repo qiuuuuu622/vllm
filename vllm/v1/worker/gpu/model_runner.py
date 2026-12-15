@@ -2007,7 +2007,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logits = logits[:, : self.vocab_size]
         elif (
             token_logits is not None
-            and int(input_batch.cu_num_logits_np[-1]) == input_batch.num_tokens
+            and input_batch.logits_indices.shape[0] == input_batch.num_tokens
         ):
             # Every token is sampled, in order: the graph computed their logits.
             logits = token_logits[: input_batch.num_tokens]

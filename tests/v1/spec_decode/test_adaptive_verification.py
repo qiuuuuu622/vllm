@@ -880,3 +880,63 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_max_verify_tokens_caps_get_num_tokens_and_refill(monkeypatch):
+    """VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS hard-caps total verify
+    tokens in both get_num_tokens() and refill_draft_budget()."""
+    num_reqs, num_steps = 58, 5
+    # High confidence everywhere and flat cost curve would normally verify all
+    # 58 * 6 = 348 tokens (or pick uniform_verify_cost).
+    verify_costs = np.ones(400, dtype=np.float64)
+    manager = make_manager(
+        np.full((num_reqs, num_steps), 0.99, dtype=np.float32), verify_costs
+    )
+    manager.uniform_verify_cost = np.full(num_reqs + 1, 0.5, dtype=np.float64)
+    scheduled = np.full(num_reqs, 1 + num_steps, dtype=np.int32)
+    drafts = np.full(num_reqs, num_steps, dtype=np.int32)
+    slots = np.arange(num_reqs, dtype=np.int32)
+
+    # Default 0: uncapped, verifies every draft (58 * 6 = 348).
+    monkeypatch.setenv("VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS", "0")
+    assert manager.get_num_tokens(scheduled, drafts, slots) == 348
+    assert manager.verifies_every_draft()
+
+    # Capped at 240: draft budget clamped to 240 - 58 = 182; uniform cost must
+    # not override and drag the rank back up to 348.
+    monkeypatch.setenv("VLLM_ADAPTIVE_VERIFICATION_MAX_VERIFY_TOKENS", "240")
+    num_tokens = manager.get_num_tokens(scheduled, drafts, slots)
+    assert num_tokens == 240
+    assert not manager.verifies_every_draft()
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 182
+
+    # Refill inside a wider DP-synced varlen bucket (256) stays capped at 240.
+    wider_desc = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, max_query_len=6, num_tokens=256
+    )
+    assert (
+        manager.refill_draft_budget(
+            wider_desc, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+        )
+        == 240
+    )
+
+    # Low batch (20 reqs -> 120 tokens <= 240) stays uncapped and verifies all.
+    small_sched = np.full(20, 1 + num_steps, dtype=np.int32)
+    small_drafts = np.full(20, num_steps, dtype=np.int32)
+    small_slots = np.arange(20, dtype=np.int32)
+    assert manager.get_num_tokens(small_sched, small_drafts, small_slots) == 120
+    assert manager.verifies_every_draft()
+
+    # Non-draft tokens already >= cap (e.g. mixed prefill): draft budget -> 0.
+    prefill_sched = np.array([300, 6], dtype=np.int32)
+    prefill_drafts = np.array([0, 5], dtype=np.int32)
+    assert (
+        manager.get_num_tokens(
+            prefill_sched, prefill_drafts, np.array([0, 1], dtype=np.int32)
+        )
+        == 301
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 0

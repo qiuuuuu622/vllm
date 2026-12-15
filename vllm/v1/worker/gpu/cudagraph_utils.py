@@ -831,10 +831,10 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass.
 
-        With `capture_logits`, FULL uniform-decode graphs whose logits rows fit
-        `CAPTURED_LOGITS_MAX_BYTES` also compute the sampler's logits of every
-        token (`captured_logits`), so the LM head and its gather replay with
-        the forward instead of launching after it.
+        With `capture_logits`, FULL decode graphs (uniform and varlen) whose
+        logits rows fit `CAPTURED_LOGITS_MAX_BYTES` also compute the sampler's
+        logits of every token (`captured_logits`), so the LM head and its
+        gather replay with the forward instead of launching after it.
         """
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         if self.use_breakable_cg:
@@ -908,18 +908,21 @@ class ModelCudaGraphManager(CudaGraphManager):
         decode_tokens = [
             d.num_tokens
             for d in self._capture_descs.get(CUDAGraphMode.FULL, [])
-            if d.uniform_token_count is not None
+            if d.uniform_token_count is not None or d.max_query_len is not None
         ]
 
         def store_capture_logits(desc: BatchExecutionDescriptor) -> None:
-            """Compute the logits of a FULL uniform-decode graph's tokens into
+            """Compute the logits of a FULL decode graph's tokens into
             the persistent rows, allocated by the first (eager) warmup."""
             num_tokens = desc.num_tokens
             if not (
                 capture_logits
                 and self.is_last_pp_rank
                 and desc.cg_mode == CUDAGraphMode.FULL
-                and desc.uniform_token_count is not None
+                and (
+                    desc.uniform_token_count is not None
+                    or desc.max_query_len is not None
+                )
                 and desc.num_ubatches == 1
             ):
                 return

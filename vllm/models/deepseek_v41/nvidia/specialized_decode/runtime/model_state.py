@@ -37,16 +37,63 @@ from vllm.v1.worker.utils import AttentionGroup
 from ...model_state import DeepseekV41ModelState
 from .. import take_drafts
 from .draft import check_low_batch_graph
-from .metadata_graphs import AttnMetadataCudaGraphs, GraphKey
+from .metadata_graphs import (
+    AttnMetadataCudaGraphs,
+    GraphKey,
+    is_varlen_graph_key,
+)
 from .warmup import warm_up
 
 
 def padded_decode_batch(
     key: GraphKey, input_buffers: InputBuffers, max_model_len: int
 ) -> InputBatch:
-    """A dummy uniform decode batch padded like a runtime step of `key`. Like
+    """A dummy decode batch padded like a runtime step of `key`. Like
     a capture, it takes worst-case sequence lengths, which bound host values
     only, so its recorded build serves every step of the key."""
+    if len(key) == 5:
+        _, num_reqs_padded, num_tokens, num_tokens_padded, max_query_len = key
+        num_full, rem = divmod(num_tokens, max_query_len)
+        num_reqs = num_full + (1 if rem else 0)
+        input_batch = InputBatch.make_dummy(
+            num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
+        )
+        # Lay out [max_query_len, ..., rem] so host query lengths reach
+        # max_query_len and stay strictly non-uniform across padded slots.
+        num_scheduled_tokens = np.full(num_reqs, max_query_len, dtype=np.int32)
+        if rem:
+            num_scheduled_tokens[-1] = rem
+        input_buffers.seq_lens[:num_reqs].copy_(
+            torch.from_numpy(num_scheduled_tokens).to(input_buffers.device)
+        )
+        input_buffers.seq_lens[num_reqs:num_reqs_padded] = 0
+        input_buffers.query_start_loc[:1] = 0
+        torch.cumsum(
+            input_buffers.seq_lens[:num_reqs],
+            dim=0,
+            out=input_buffers.query_start_loc[1 : num_reqs + 1],
+        )
+        input_buffers.query_start_loc[num_reqs + 1 : num_reqs_padded + 1] = num_tokens
+        query_start_loc_np = np.full(num_reqs_padded + 1, num_tokens, dtype=np.int32)
+        query_start_loc_np[0] = 0
+        np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1 : num_reqs + 1])
+        return replace(
+            input_batch,
+            num_reqs_after_padding=num_reqs_padded,
+            num_tokens_after_padding=num_tokens_padded,
+            num_scheduled_tokens=num_scheduled_tokens,
+            query_start_loc=input_buffers.query_start_loc[: num_reqs_padded + 1],
+            query_start_loc_np=query_start_loc_np,
+            seq_lens=input_buffers.seq_lens[:num_reqs_padded],
+            seq_lens_cpu_upper_bound=torch.full(
+                (num_reqs_padded,), max_model_len, dtype=torch.int32
+            ),
+            input_ids=input_buffers.input_ids[:num_tokens_padded],
+            positions=input_buffers.positions[:num_tokens_padded],
+            is_padding=input_buffers.is_padding[:num_tokens_padded],
+            max_query_len=max_query_len,
+        )
+
     num_reqs, num_reqs_padded, num_tokens, num_tokens_padded = key
     input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
     # The padded requests are empty.
@@ -184,7 +231,10 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
             )
         if not for_capture and self.graphs.can_record(attn_groups):
             key = self.graphs.key(input_batch, cudagraph_mode)
-            if key is not None:
+            if key is not None and (
+                not is_varlen_graph_key(key)
+                or self.graphs.can_record_varlen(attn_groups)
+            ):
                 assert ubatch_idx == 0
                 self._stage_lookback(input_batch)
                 attn_metadata = self.graphs.replay(key)
@@ -214,7 +264,8 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         # serve, on dummy batches of that step's shape.
         self.graphs.release()
         if self.graphs.can_record(attn_groups):
-            for key in self.graphs.capture_keys():
+            include_varlen = self.graphs.can_record_varlen(attn_groups)
+            for key in self.graphs.capture_keys(include_varlen=include_varlen):
                 self._recording = key
                 try:
                     self.prepare_attn(
