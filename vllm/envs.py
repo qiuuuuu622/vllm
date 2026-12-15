@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
     VLLM_ENGRAM_POOL_MASTER: str | None = None
     VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
+    VLLM_ENGRAM_CUMEM_POSIX_FD: bool = True
     VLLM_KEEP_CHECKPOINT_PAGE_CACHE: str = "auto"
     VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB: float = 512.0
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
@@ -1880,6 +1881,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 skips synchronous MADV_COLLAPSE; negative disables the time budget.
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": lambda: float(
         os.getenv("VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S", "5.0")
+    ),
+    # Share DP-shared Engram host tables via host-NUMA cuMem POSIX_FD handles
+    # (2 MiB GPU pages on PCIe systems without NVLink FABRIC handles) instead
+    # of falling back to /dev/shm.
+    "VLLM_ENGRAM_CUMEM_POSIX_FD": lambda: (
+        os.environ.get("VLLM_ENGRAM_CUMEM_POSIX_FD", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # Control checkpoint page-cache eviction in drop_checkpoint_cache():
     # "auto" (default) keeps the Linux page cache when host MemAvailable >=

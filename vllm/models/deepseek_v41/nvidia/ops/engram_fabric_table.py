@@ -25,6 +25,7 @@ from typing import NamedTuple
 import torch
 from cuda.bindings import driver as cu
 
+import vllm.envs as envs
 from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.logger import init_logger
@@ -61,12 +62,7 @@ class ExportedHostTable(NamedTuple):
 
 
 def _posix_fd_enabled() -> bool:
-    return os.environ.get("VLLM_ENGRAM_CUMEM_POSIX_FD", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return envs.VLLM_ENGRAM_CUMEM_POSIX_FD
 
 
 def _chunk_ranges(padded_bytes: int) -> list[tuple[int, int]]:
