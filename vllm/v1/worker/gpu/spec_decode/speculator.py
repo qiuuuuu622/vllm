@@ -404,7 +404,7 @@ class DraftModelSpeculator(BaseSpeculator):
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
-        Under `VLLM_D27_TP8_SHARDED_VERIFY=1` (vocab-sharded verification), each
+        Under `VLLM_DSPARK_VOCAB_SHARDED_VERIFY=1` (vocab-sharded verification), each
         TP rank caches only its local `[vocab_start, vocab_start + shard_width)`
         columns for every request (`[max_num_reqs, num_steps, shard_width]`),
         avoiding both draft and target `all_to_all_vocab_shards` transfers.
@@ -889,10 +889,10 @@ class DraftModelSpeculator(BaseSpeculator):
         from vllm.v1.attention.backends.mla.sparse_swa import (
             DeepseekSparseSWAMetadataBuilder,
             batch_update_draft_decode_swa_metadata,
-            d15_batch_swa_metadata_enabled,
+            batch_swa_metadata_enabled,
         )
 
-        if d15_batch_swa_metadata_enabled():
+        if batch_swa_metadata_enabled():
             swa_entries = []
             other_groups = []
             for groups in self.attn_groups:

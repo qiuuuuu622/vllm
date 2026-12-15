@@ -3,11 +3,11 @@
 """Unit tests for D28-B (engine/vllm#23): SM120 P+D Optimizations.
 
 Covers:
-1. Env var registration (`VLLM_D28_C_LAST_SPLIT_SMS`,
-   `VLLM_D28_FUSED_FINAL_MHC_NORM`) in `vllm/envs.py` & `envs_compile_factors.py`
+1. Env var registration (`VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS`,
+   `VLLM_DSV41_FUSED_FINAL_MHC_NORM`) in `vllm/envs.py` & `envs_compile_factors.py`
    with default-OFF zero-behavior-change semantics.
 2. Decode W2 combine tail overlap with Disjoint Comm GreenCtx
-   (`VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP=1` + `VLLM_D28_C_LAST_SPLIT_SMS>0`):
+   (`VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS=1` + `VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS>0`):
    - `C(last)` runs on primary-context `c_last_stream` while `DISJOINT_COMM_GREEN_CTX=1`
      stays intact for W0/W1 (`C0` on `comb`, `C1` on `disp`, `C2` on `c_last`).
    - `shared_experts.w2` overlaps concurrently on `compute_stream` or `moe_stream`.
@@ -24,7 +24,7 @@ Covers:
      `M_SUBS=2` at `num_reqs in (72, 80, 128)` and `(sm120_num_blocks, 2)` at `130`.
    - Sub-tile indexing equivalence vs PyTorch BF16 reference across `B=72, 80, 128, 130`.
 4. Target + DSpark final `mhc_post + hc_collapse + self.norm` fusion
-   (`VLLM_D28_FUSED_FINAL_MHC_NORM=1`):
+   (`VLLM_DSV41_FUSED_FINAL_MHC_NORM=1`):
    - `supports_sm120_mhc_post_collapse_norm_final` gating matrix.
    - Target `DeepseekV4Model._collapse` + `_can_fuse_final_mhc_norm` (fused 2D
      output + optional aux, safe fallback on non-last PP / `_mtp_hidden_buffer` / OFF).
@@ -72,31 +72,31 @@ def _vllm_config_ctx():
 # ---------------------------------------------------------------------------
 
 
-def test_d28b_env_vars_registered_and_default_off(
+def test_env_vars_registered_and_default_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     envs_src = (_REPO_ROOT / "vllm" / "envs.py").read_text(encoding="utf-8")
-    assert '"VLLM_D28_C_LAST_SPLIT_SMS"' in envs_src
-    assert '"VLLM_D28_FUSED_FINAL_MHC_NORM"' in envs_src
-    assert "VLLM_D28_C_LAST_SPLIT_SMS" in COMPILE_FACTORS
-    assert "VLLM_D28_FUSED_FINAL_MHC_NORM" in COMPILE_FACTORS
+    assert '"VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS"' in envs_src
+    assert '"VLLM_DSV41_FUSED_FINAL_MHC_NORM"' in envs_src
+    assert "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS" in COMPILE_FACTORS
+    assert "VLLM_DSV41_FUSED_FINAL_MHC_NORM" in COMPILE_FACTORS
 
-    monkeypatch.delenv("VLLM_D28_C_LAST_SPLIT_SMS", raising=False)
-    monkeypatch.delenv("VLLM_D28_FUSED_FINAL_MHC_NORM", raising=False)
-    assert envs.VLLM_D28_C_LAST_SPLIT_SMS == 0
-    assert envs.VLLM_D28_FUSED_FINAL_MHC_NORM is False
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", raising=False)
+    monkeypatch.delenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", raising=False)
+    assert envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS == 0
+    assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is False
 
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "64")
-    assert envs.VLLM_D28_C_LAST_SPLIT_SMS == 64
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "-8")
-    assert envs.VLLM_D28_C_LAST_SPLIT_SMS == 0
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
+    assert envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS == 64
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "-8")
+    assert envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS == 0
 
     for truthy in ("1", "true", "TRUE", "yes", "on"):
-        monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", truthy)
-        assert envs.VLLM_D28_FUSED_FINAL_MHC_NORM is True
+        monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", truthy)
+        assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is True
     for falsy in ("0", "false", "no", "off", ""):
-        monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", falsy)
-        assert envs.VLLM_D28_FUSED_FINAL_MHC_NORM is False
+        monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", falsy)
+        assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is False
 
 
 # ---------------------------------------------------------------------------
@@ -106,13 +106,13 @@ def test_d28b_env_vars_registered_and_default_off(
 
 @pytest.mark.parametrize("split_sms", [64, 80])
 @pytest.mark.parametrize("c_last_mode", ["auto", "primary", "comm"])
-def test_d28b_3wave_disjoint_greenctx_c_last_split_overlap_and_parity(
+def test_3wave_disjoint_greenctx_c_last_split_overlap_and_parity(
     monkeypatch: pytest.MonkeyPatch,
     split_sms: int,
     c_last_mode: str,
 ) -> None:
     """With DISJOINT_COMM_GREEN_CTX=1 (`comm_disjoint=True`), setting
-    VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP=1 + VLLM_D28_C_LAST_SPLIT_SMS=64/80
+    VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS=1 + VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS=64/80
     keeps C0 on comb and C1 on disp, runs C2 on primary `c_last_stream` (NOT
     moe_stream), overlaps shared_experts.w2 on compute_stream, and produces
     exact numerical equivalence to baseline."""
@@ -130,7 +130,7 @@ def test_d28b_3wave_disjoint_greenctx_c_last_split_overlap_and_parity(
         d0_before_shared_mode="off",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", c_last_mode)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", c_last_mode)
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
 
     torch.manual_seed(2801)
@@ -138,9 +138,9 @@ def test_d28b_3wave_disjoint_greenctx_c_last_split_overlap_and_parity(
     topk_ids = torch.zeros((8, 2), dtype=torch.int32)
     topk_w = torch.ones((8, 2), dtype=torch.float32)
 
-    # Baseline (D28_C_LAST_SPLIT_SMS=0 -> disjoint falls back to unsplit full shared).
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "0")
+    # Baseline (VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS=0 -> disjoint falls back to unsplit full shared).
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "0")
     mlp_base = _SplitTrackingMLP(4096, 256, env.timeline, env.cur_stream)
     se_base = _make_shared_experts_wrapper(mlp_base)
     out_base = env.pf.run_expert_pipeline(
@@ -161,9 +161,9 @@ def test_d28b_3wave_disjoint_greenctx_c_last_split_overlap_and_parity(
     assert mlp_base.full_calls == 1
     assert mlp_base.w13_calls == 0 and mlp_base.w2_calls == 0
 
-    # D28-B active: VLLM_D28_C_LAST_SPLIT_SMS = 64 / 80
+    # D28-B active: VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS = 64 / 80
     env.timeline.clear()
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", str(split_sms))
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", str(split_sms))
     mlp_split = _SplitTrackingMLP(4096, 256, env.timeline, env.cur_stream)
     se_split = _make_shared_experts_wrapper(mlp_split)
     out_split = env.pf.run_expert_pipeline(
@@ -224,7 +224,7 @@ def test_d28b_3wave_disjoint_greenctx_c_last_split_overlap_and_parity(
     )
 
 
-def test_d28b_disjoint_greenctx_d0_before_shared_moe_stream_and_cg_safe(
+def test_disjoint_greenctx_d0_before_shared_moe_stream_and_cg_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When D0_BEFORE_SHARED=always puts shared_experts.w2 on `moe_stream`
@@ -242,10 +242,10 @@ def test_d28b_disjoint_greenctx_d0_before_shared_moe_stream_and_cg_safe(
         d0_before_shared_mode="always",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "auto")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "auto")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "64")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
     monkeypatch.setattr(rdma_mod, "_is_current_stream_capturing", lambda: True)
 
     class _Forbidden:
@@ -297,7 +297,7 @@ def test_d28b_disjoint_greenctx_d0_before_shared_moe_stream_and_cg_safe(
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
 
 
-def test_d28b_disjoint_chained_and_deferred_qkv_modes(
+def test_disjoint_chained_and_deferred_qkv_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # --- Chained mode (UNCHAIN_COMBINE=0) ---
@@ -312,10 +312,10 @@ def test_d28b_disjoint_chained_and_deferred_qkv_modes(
         unchain_mode="off",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "auto")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "auto")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "64")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
 
     torch.manual_seed(2803)
     a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
@@ -339,7 +339,9 @@ def test_d28b_disjoint_chained_and_deferred_qkv_modes(
     tl = env.timeline
     c2_idx = tl.index(("c_last", "C2:acc=1"))
     assert tl.index(("c_last", "wait:c1")) < c2_idx
-    assert c2_idx < tl.index(("compute", "shared_w2")) < tl.index(("compute", "wait:c2"))
+    assert (
+        c2_idx < tl.index(("compute", "shared_w2")) < tl.index(("compute", "wait:c2"))
+    )
     assert ("compute", "add_merge:1") in tl
     shared_ref = mlp.forward_down_proj(mlp.forward_gate_up_act(a1_cpu))
     ref = (
@@ -363,7 +365,7 @@ def test_d28b_disjoint_chained_and_deferred_qkv_modes(
         accumulate_shared=True,
         defer_last_combine=True,
     )
-    monkeypatch.setenv("VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", "1")
+    monkeypatch.setenv("VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE", "1")
     mlp2 = _SplitTrackingMLP(4096, 256, env2.timeline, env2.cur_stream)
     se2 = _make_shared_experts_wrapper(mlp2)
     try:
@@ -393,7 +395,7 @@ def test_d28b_disjoint_chained_and_deferred_qkv_modes(
         rdma_mod.flush_pending_chunk_combine()
 
 
-def test_d28b_non_greenctx_c_last_split_serializes_after_prior_combines(
+def test_non_greenctx_c_last_split_serializes_after_prior_combines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without compute GreenCtx (`moe_green_sms=None`), C2 on primary c_last
@@ -409,10 +411,10 @@ def test_d28b_non_greenctx_c_last_split_serializes_after_prior_combines(
         unchain_mode="auto",
         accumulate_shared=True,
     )
-    monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", "auto")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "auto")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "64")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
 
     a1_cpu = torch.randn((8, 4096), dtype=torch.bfloat16)
     mlp = _SplitTrackingMLP(4096, 256, env.timeline, env.cur_stream)
@@ -436,7 +438,9 @@ def test_d28b_non_greenctx_c_last_split_serializes_after_prior_combines(
     c2_idx = tl.index(("c_last", "C2:acc=0"))
     assert tl.index(("c_last", "wait:c0")) < c2_idx
     assert tl.index(("c_last", "wait:c1")) < c2_idx
-    assert c2_idx < tl.index(("compute", "shared_w2")) < tl.index(("compute", "wait:c2"))
+    assert (
+        c2_idx < tl.index(("compute", "shared_w2")) < tl.index(("compute", "wait:c2"))
+    )
 
 
 @pytest.mark.parametrize(
@@ -451,7 +455,7 @@ def test_d28b_non_greenctx_c_last_split_serializes_after_prior_combines(
         "engram_post_moe_ovl",
     ],
 )
-def test_d28b_c_last_split_safe_fallbacks(
+def test_c_last_split_safe_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
@@ -474,17 +478,17 @@ def test_d28b_c_last_split_safe_fallbacks(
         env.pf._pipeline_last_combine_stream = None
 
     monkeypatch.setenv(
-        "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP",
+        "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS",
         "0" if case == "d27_off_d28_on" else "1",
     )
     monkeypatch.setenv(
-        "VLLM_D28_C_LAST_SPLIT_SMS",
+        "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS",
         "0"
         if case == "d28_zero"
         else ("160" if case == "buf_sms_gt_moe_green" else "64"),
     )
     monkeypatch.setenv(
-        "VLLM_D25_RDMA_C_LAST_STREAM",
+        "VLLM_FLASHINFER_RDMA_C_LAST_STREAM",
         "moe" if case == "c_last_mode_moe" else "auto",
     )
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
@@ -520,12 +524,12 @@ def test_d28b_c_last_split_safe_fallbacks(
     assert mlp.w13_calls == 0 and mlp.w2_calls == 0
 
 
-def test_d28b_all2all_utils_c_last_split_sms_override(
+def test_all2all_utils_c_last_split_sms_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify all2all_utils sets buf[N-1] combine_num_sms to
-    VLLM_D28_C_LAST_SPLIT_SMS ONLY when BOTH VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP=1
-    and VLLM_D28_C_LAST_SPLIT_SMS > 0, keeping DISJOINT_COMM_GREEN_CTX=1 intact."""
+    VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS ONLY when BOTH VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS=1
+    and VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS > 0, keeping DISJOINT_COMM_GREEN_CTX=1 intact."""
     from vllm.model_executor.layers.fused_moe import all2all_utils
     from vllm.utils import cuda_green_ctx
 
@@ -554,9 +558,7 @@ def test_d28b_all2all_utils_c_last_split_sms_override(
             comm_sms, 188 - comm_sms, comm_group_sms or (16, 16)
         ),
     )
-    monkeypatch.setattr(
-        all2all_utils, "get_or_create_compute_aux_stream", lambda: None
-    )
+    monkeypatch.setattr(all2all_utils, "get_or_create_compute_aux_stream", lambda: None)
     monkeypatch.setattr(
         all2all_utils,
         "get_or_create_comm_green_streams",
@@ -570,9 +572,7 @@ def test_d28b_all2all_utils_c_last_split_sms_override(
     monkeypatch.setattr(
         all2all_utils,
         "get_current_vllm_config",
-        lambda: SimpleNamespace(
-            parallel_config=SimpleNamespace(use_ubatching=False)
-        ),
+        lambda: SimpleNamespace(parallel_config=SimpleNamespace(use_ubatching=False)),
     )
 
     class _FakeA2A:
@@ -628,8 +628,8 @@ def test_d28b_all2all_utils_c_last_split_sms_override(
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS", "128")
 
     # D27=0, D28=64 -> zero change (full_sms remains 128).
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "0")
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "64")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
     pf0 = all2all_utils.maybe_make_prepare_finalize(
         moe,  # type: ignore[arg-type]
         quant_config=None,
@@ -642,8 +642,8 @@ def test_d28b_all2all_utils_c_last_split_sms_override(
 
     # D27=1, D28=64 -> buf[2] combine_num_sms overridden to 64, disjoint stays True!
     captured_handles.clear()
-    monkeypatch.setenv("VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", "1")
-    monkeypatch.setenv("VLLM_D28_C_LAST_SPLIT_SMS", "64")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
     pf1 = all2all_utils.maybe_make_prepare_finalize(
         moe,  # type: ignore[arg-type]
         quant_config=None,
@@ -682,7 +682,7 @@ def test_d28b_all2all_utils_c_last_split_sms_override(
         (256, (64, 2, 8, 2)),
     ],
 )
-def test_d28b_fused_markov_tile_config_eliminates_b64_cliff(
+def test_fused_markov_tile_config_eliminates_b64_cliff(
     num_reqs: int,
     expected: tuple[int, int, int, int],
 ) -> None:
@@ -694,7 +694,7 @@ def test_d28b_fused_markov_tile_config_eliminates_b64_cliff(
 
 
 @pytest.mark.parametrize("num_reqs", [64, 72, 80, 128, 130])
-def test_d28b_fused_markov_sampler_launch_grid_and_subtile_math(
+def test_fused_markov_sampler_launch_grid_and_subtile_math(
     monkeypatch: pytest.MonkeyPatch,
     num_reqs: int,
 ) -> None:
@@ -707,7 +707,7 @@ def test_d28b_fused_markov_sampler_launch_grid_and_subtile_math(
         monkeypatch.setattr(
             nv_mk.triton, "next_power_of_2", next_power_of_2, raising=False
         )
-    monkeypatch.setenv("VLLM_D15_FUSED_MARKOV_SM120", "1")
+    monkeypatch.setenv("VLLM_DSPARK_FUSED_MARKOV", "1")
     vocab = 512
     rank = 64
     n_spec = 2
@@ -906,7 +906,7 @@ class _FakeTensorMeta:
         self.is_cuda = is_cuda
 
 
-def test_d28b_supports_sm120_mhc_post_collapse_norm_final_gating(
+def test_supports_sm120_mhc_post_collapse_norm_final_gating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.models.deepseek_v41.nvidia.ops import mhc as mhc_ops
@@ -934,13 +934,13 @@ def test_d28b_supports_sm120_mhc_post_collapse_norm_final_gating(
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
 
     # Default OFF -> False.
-    monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", "0")
+    monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "0")
     assert not mhc_ops.supports_sm120_mhc_post_collapse_norm_final(
         x, res, post_3d, comb, pre_2d, nw
     )
 
     # Enabled on SM120 -> True for both 2D/3D post and pre.
-    monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", "1")
+    monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "1")
     assert mhc_ops.supports_sm120_mhc_post_collapse_norm_final(
         x, res, post_3d, comb, pre_2d, nw
     )
@@ -987,12 +987,17 @@ def test_d28b_supports_sm120_mhc_post_collapse_norm_final_gating(
         nw,
     )
     assert not mhc_ops.supports_sm120_mhc_post_collapse_norm_final(
-        x, res, post_3d, comb, pre_2d, _FakeTensorMeta((5120,), dtype=bf16, is_cuda=False)
+        x,
+        res,
+        post_3d,
+        comb,
+        pre_2d,
+        _FakeTensorMeta((5120,), dtype=bf16, is_cuda=False),
     )
 
 
 @pytest.mark.parametrize("write_aux", [False, True])
-def test_d28b_target_collapse_fuses_final_mhc_norm_and_guards(
+def test_target_collapse_fuses_final_mhc_norm_and_guards(
     monkeypatch: pytest.MonkeyPatch,
     write_aux: bool,
 ) -> None:
@@ -1036,7 +1041,7 @@ def test_d28b_target_collapse_fuses_final_mhc_norm_and_guards(
     monkeypatch.setattr(
         model_mod,
         "supports_sm120_mhc_post_collapse_norm_final",
-        lambda *_a: bool(envs.VLLM_D28_FUSED_FINAL_MHC_NORM),
+        lambda *_a: bool(envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM),
     )
 
     def _fake_fused(x_t, res_t, post_t, comb_t, pre_t, nw, eps, *, write_aux=False):
@@ -1044,7 +1049,9 @@ def test_d28b_target_collapse_fuses_final_mhc_norm_and_guards(
         out, aux = _ref_mhc_post_collapse_norm(
             x_t, res_t, post_t, comb_t, pre_t, nw, eps
         )
-        return out, (aux if write_aux else torch.empty((0, hidden), dtype=torch.bfloat16))
+        return out, (
+            aux if write_aux else torch.empty((0, hidden), dtype=torch.bfloat16)
+        )
 
     def _fake_post_tilelang(x_t, res_t, post_t, comb_t):
         unfused_post_calls.append(1)
@@ -1058,7 +1065,7 @@ def test_d28b_target_collapse_fuses_final_mhc_norm_and_guards(
     monkeypatch.setattr(model_mod, "mhc_post_tilelang", _fake_post_tilelang)
 
     # 1. Flag OFF -> _can_fuse_final_mhc_norm() is False -> returns 3D [T, 4, H].
-    monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", "0")
+    monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "0")
     assert m._can_fuse_final_mhc_norm() is False
     aux_off: dict[int, torch.Tensor] = {}
     out_3d = m._collapse(
@@ -1068,7 +1075,7 @@ def test_d28b_target_collapse_fuses_final_mhc_norm_and_guards(
     assert len(fused_calls) == 0 and len(unfused_post_calls) == 1
 
     # 2. Flag ON, _mtp_hidden_buffer present -> False.
-    monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", "1")
+    monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "1")
     m._mtp_hidden_buffer = torch.empty((rows, 4 * hidden), dtype=torch.bfloat16)
     assert m._can_fuse_final_mhc_norm() is False
     m._mtp_hidden_buffer = None
@@ -1107,7 +1114,7 @@ def test_d28b_target_collapse_fuses_final_mhc_norm_and_guards(
         assert 40 not in aux_on
 
 
-def test_d28b_dspark_fused_final_norm_and_compute_logits_contract(
+def test_dspark_fused_final_norm_and_compute_logits_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify DSpark static contract: when fuse_final_mhc_norm=True
@@ -1140,7 +1147,9 @@ def test_d28b_dspark_fused_final_norm_and_compute_logits_contract(
         def forward(self, t: torch.Tensor) -> torch.Tensor:
             norm_calls.append(1)
             f = t.float()
-            rstd = torch.rsqrt(f.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon)
+            rstd = torch.rsqrt(
+                f.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon
+            )
             return (f * rstd * self.weight.float()).to(torch.bfloat16)
 
     class _StubLayer(nn.Module):
@@ -1148,7 +1157,9 @@ def test_d28b_dspark_fused_final_norm_and_compute_logits_contract(
             return x, res, post, comb, pre, None
 
     def _make_dspark(*, fuse_final: bool) -> dspark_mod.DSparkDeepseekV4ForCausalLM:
-        inner = dspark_mod.DSparkDeepseekV4Model.__new__(dspark_mod.DSparkDeepseekV4Model)
+        inner = dspark_mod.DSparkDeepseekV4Model.__new__(
+            dspark_mod.DSparkDeepseekV4Model
+        )
         nn.Module.__init__(inner)
         inner.use_sequence_parallel = False
         inner.use_mega_gate = False
@@ -1166,8 +1177,8 @@ def test_d28b_dspark_fused_final_norm_and_compute_logits_contract(
         outer.model = inner
         outer.specialized_decode = None
         outer.lm_head = SimpleNamespace(weight=lm_w)
-        outer.logits_processor = (
-            lambda head, hidden_in, skip_gather=False: hidden_in @ head.weight.t()
+        outer.logits_processor = lambda head, hidden_in, skip_gather=False: (
+            hidden_in @ head.weight.t()
         )
         return outer
 
@@ -1185,8 +1196,8 @@ def test_d28b_dspark_fused_final_norm_and_compute_logits_contract(
         dspark_mod,
         "hc_collapse_triton",
         lambda r_t, pre_t: (
-            pre_t.reshape(rows, 4, 1) * r_t.float()
-        ).sum(dim=1).to(torch.bfloat16),
+            (pre_t.reshape(rows, 4, 1) * r_t.float()).sum(dim=1).to(torch.bfloat16)
+        ),
     )
     monkeypatch.setattr(
         dspark_mod,
@@ -1238,7 +1249,7 @@ def _is_sm120_cuda() -> bool:
 @pytest.mark.skipif(not _is_sm120_cuda(), reason="Requires SM120 CUDA GPU")
 @pytest.mark.parametrize("rows", [1, 24, 80, 408])
 @pytest.mark.parametrize("write_aux", [False, True])
-def test_d28b_mhc_post_collapse_norm_final_sm120_cuda_parity(
+def test_mhc_post_collapse_norm_final_sm120_cuda_parity(
     rows: int,
     write_aux: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -1248,7 +1259,7 @@ def test_d28b_mhc_post_collapse_norm_final_sm120_cuda_parity(
         supports_sm120_mhc_post_collapse_norm_final,
     )
 
-    monkeypatch.setenv("VLLM_D28_FUSED_FINAL_MHC_NORM", "1")
+    monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "1")
     hidden = 5120
     eps = 1e-6
     torch.manual_seed(2840 + rows)
@@ -1257,7 +1268,7 @@ def test_d28b_mhc_post_collapse_norm_final_sm120_cuda_parity(
     post = torch.randn((rows, 4, 1), dtype=torch.float32, device="cuda") * 0.25
     comb = torch.randn((rows, 4, 4), dtype=torch.float32, device="cuda") * 0.25
     pre = torch.randn((rows, 4), dtype=torch.float32, device="cuda") * 0.25
-    nw = (torch.randn((hidden,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0)
+    nw = torch.randn((hidden,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
 
     assert supports_sm120_mhc_post_collapse_norm_final(x, res, post, comb, pre, nw)
     res_orig = res.clone()

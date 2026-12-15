@@ -80,7 +80,7 @@ K_FIRST = tl.constexpr(1)
 P_AFTER_K = tl.constexpr(2)
 # stride and vocab stay specialized (aligned rows load vectorized), so a vocab that is
 # not a multiple of 16 compiles a second variant. Chunks are multiples of BLOCK.
-LEVELS_INTS = ["groups", "supergroups", "has_k", "has_p", "has_temp", "splits"]  # D15_BF16_SAMPLER
+LEVELS_INTS = ["groups", "supergroups", "has_k", "has_p", "has_temp", "splits"]
 FILTER_INTS = LEVELS_INTS + ["rows", "fsplits"]
 
 
@@ -1558,7 +1558,15 @@ def _radix_row(row_ptr, vocab, k, p, use_k, use_p, temp, BLOCK: tl.constexpr):
     bound_lo = vocab.to(tl.int64) * 0
     if use_k:
         bound_hi, bound_lo = _radix_select(
-            row_ptr, vocab, bound_hi, bound_lo, k.to(tl.float64), 0.0, temp, False, BLOCK
+            row_ptr,
+            vocab,
+            bound_hi,
+            bound_lo,
+            k.to(tl.float64),
+            0.0,
+            temp,
+            False,
+            BLOCK,
         )
     if use_p:
         row_max = _plain_max(row_ptr, vocab, temp, BLOCK)
@@ -1711,7 +1719,9 @@ def _plain_max(row_ptr, vocab, temp, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _bounded_mass(row_ptr, vocab, bound_hi, bound_lo, row_max, temp, BLOCK: tl.constexpr):
+def _bounded_mass(
+    row_ptr, vocab, bound_hi, bound_lo, row_max, temp, BLOCK: tl.constexpr
+):
     offs = tl.arange(0, BLOCK)
     total = tl.zeros([BLOCK], tl.float64)
     for start in range(0, vocab, BLOCK):
@@ -1824,10 +1834,7 @@ def _warmup_inputs(vllm_config: Any) -> list[dict[str, Any]]:
         and model_dtype not in dtypes
     ):
         dtypes.append(model_dtype)
-    if (
-        envs.VLLM_D15_BF16_SAMPLER
-        and torch.bfloat16 not in dtypes
-    ):
+    if envs.VLLM_BF16_SAMPLER and torch.bfloat16 not in dtypes:
         dtypes.append(torch.bfloat16)
     return [
         dict(

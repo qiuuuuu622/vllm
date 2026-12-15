@@ -79,7 +79,7 @@ def _weak_ref_capture_arg(arg: Any) -> Any:
         and isinstance(getattr(arg, "scale_mma", None), torch.Tensor)
     ):
         weak_values = weak_ref_tensor(arg.values)
-        for attr in ("_opt16_m16_logical_m", "_opt16_scales_clean"):
+        for attr in ("_m16_logical_m", "_m16_scales_clean"):
             if hasattr(arg.values, attr):
                 setattr(weak_values, attr, getattr(arg.values, attr))
         return type(arg)(

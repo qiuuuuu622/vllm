@@ -57,10 +57,10 @@ def test_vllm_envs_and_compile_factors_registration(monkeypatch):
     envs_mod = _load_envs_module()
     cf_mod = _load_compile_factors_module()
     new_vars = (
-        "VLLM_D26_RDMA_COMBINE_MICRO_OPT",
-        "VLLM_D26_RDMA_LSA_P2P",
-        "VLLM_D27_RDMA_LSA_FAST_COPY",
-        "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_MICRO",
+        "VLLM_FLASHINFER_RDMA_LSA_P2P",
+        "VLLM_FLASHINFER_RDMA_LSA_FAST_COPY",
+        "VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS",
     )
     for name in new_vars:
         monkeypatch.delenv(name, raising=False)
@@ -68,28 +68,28 @@ def test_vllm_envs_and_compile_factors_registration(monkeypatch):
         assert name in cf_mod.COMPILE_FACTORS
         assert name not in cf_mod.NOT_COMPILE_FACTORS
 
-    assert envs_mod.VLLM_D26_RDMA_COMBINE_MICRO_OPT == "0"
-    assert envs_mod.VLLM_D26_RDMA_LSA_P2P == "0"
-    assert envs_mod.VLLM_D27_RDMA_LSA_FAST_COPY is False
-    assert envs_mod.VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS == 0
+    assert envs_mod.VLLM_FLASHINFER_RDMA_COMBINE_MICRO == "0"
+    assert envs_mod.VLLM_FLASHINFER_RDMA_LSA_P2P == "0"
+    assert envs_mod.VLLM_FLASHINFER_RDMA_LSA_FAST_COPY is False
+    assert envs_mod.VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS == 0
 
-    monkeypatch.setenv("VLLM_D26_RDMA_COMBINE_MICRO_OPT", "ALL")
-    monkeypatch.setenv("VLLM_D26_RDMA_LSA_P2P", "SAME_SWITCH")
-    monkeypatch.setenv("VLLM_D27_RDMA_LSA_FAST_COPY", "1")
-    monkeypatch.setenv("VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS", "2")
-    assert envs_mod.VLLM_D26_RDMA_COMBINE_MICRO_OPT == "all"
-    assert envs_mod.VLLM_D26_RDMA_LSA_P2P == "same_switch"
-    assert envs_mod.VLLM_D27_RDMA_LSA_FAST_COPY is True
-    assert envs_mod.VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS == 2
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_MICRO", "ALL")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_LSA_P2P", "SAME_SWITCH")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_LSA_FAST_COPY", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS", "2")
+    assert envs_mod.VLLM_FLASHINFER_RDMA_COMBINE_MICRO == "all"
+    assert envs_mod.VLLM_FLASHINFER_RDMA_LSA_P2P == "same_switch"
+    assert envs_mod.VLLM_FLASHINFER_RDMA_LSA_FAST_COPY is True
+    assert envs_mod.VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS == 2
 
 
 def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
     envs_mod = _load_envs_module()
     for name in (
-        "VLLM_D26_RDMA_COMBINE_MICRO_OPT",
-        "VLLM_D26_RDMA_LSA_P2P",
-        "VLLM_D27_RDMA_LSA_FAST_COPY",
-        "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_MICRO",
+        "VLLM_FLASHINFER_RDMA_LSA_P2P",
+        "VLLM_FLASHINFER_RDMA_LSA_FAST_COPY",
+        "VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS",
     ):
         monkeypatch.delenv(name, raising=False)
     selector, src = _extract_selector_fn(envs_mod)
@@ -111,7 +111,7 @@ def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
             "0",
             False,
             0,
-            {"FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "auto"},
+            {"FLASHINFER_RDMA_COMBINE_MICRO": "auto"},
         ),
         (
             "all",
@@ -119,8 +119,8 @@ def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
             False,
             0,
             {
-                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "all",
-                "FLASHINFER_D27_COMBINE_MICRO_W01": "1",
+                "FLASHINFER_RDMA_COMBINE_MICRO": "all",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "1",
             },
         ),
         (
@@ -129,8 +129,8 @@ def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
             False,
             0,
             {
-                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "auto",
-                "FLASHINFER_D27_COMBINE_MICRO_W01": "w01_chunk8",
+                "FLASHINFER_RDMA_COMBINE_MICRO": "auto",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "w01_chunk8",
             },
         ),
         (
@@ -139,11 +139,11 @@ def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
             True,
             2,
             {
-                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "chunk4",
-                "FLASHINFER_D27_COMBINE_MICRO_W01": "chunk4",
-                "FLASHINFER_D26_RDMA_LSA_P2P": "same_switch",
-                "FLASHINFER_D27_RDMA_LSA_FAST_COPY": "1",
-                "FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS": "2",
+                "FLASHINFER_RDMA_COMBINE_MICRO": "chunk4",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "chunk4",
+                "FLASHINFER_RDMA_LSA_P2P": "same_switch",
+                "FLASHINFER_RDMA_LSA_FAST_COPY": "1",
+                "FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS": "2",
             },
         ),
         (
@@ -152,11 +152,11 @@ def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
             True,
             2,
             {
-                "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "all",
-                "FLASHINFER_D27_COMBINE_MICRO_W01": "1",
-                "FLASHINFER_D26_RDMA_LSA_P2P": "all",
-                "FLASHINFER_D27_RDMA_LSA_FAST_COPY": "1",
-                "FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS": "2",
+                "FLASHINFER_RDMA_COMBINE_MICRO": "all",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "1",
+                "FLASHINFER_RDMA_LSA_P2P": "all",
+                "FLASHINFER_RDMA_LSA_FAST_COPY": "1",
+                "FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS": "2",
             },
         ),
     ],
@@ -179,8 +179,8 @@ def test_selector_mapping_and_explicit_flashinfer_precedence(
 
     # Explicit FLASHINFER_* env vars already present must NEVER be overwritten
     target_pre = {
-        "FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT": "off",
-        "FLASHINFER_D26_RDMA_LSA_P2P": "same_numa",
+        "FLASHINFER_RDMA_COMBINE_MICRO": "off",
+        "FLASHINFER_RDMA_LSA_P2P": "same_numa",
     }
     selector(
         target_pre,
@@ -189,11 +189,11 @@ def test_selector_mapping_and_explicit_flashinfer_precedence(
         lsa_fast_copy=True,
         lsa_max_local_peers=2,
     )
-    assert target_pre["FLASHINFER_D26_RDMA_COMBINE_MICRO_OPT"] == "off"
-    assert target_pre["FLASHINFER_D26_RDMA_LSA_P2P"] == "same_numa"
-    assert target_pre["FLASHINFER_D27_COMBINE_MICRO_W01"] == "1"
-    assert target_pre["FLASHINFER_D27_RDMA_LSA_FAST_COPY"] == "1"
-    assert target_pre["FLASHINFER_D27_RDMA_LSA_MAX_LOCAL_PEERS"] == "2"
+    assert target_pre["FLASHINFER_RDMA_COMBINE_MICRO"] == "off"
+    assert target_pre["FLASHINFER_RDMA_LSA_P2P"] == "same_numa"
+    assert target_pre["FLASHINFER_RDMA_COMBINE_MICRO_W01"] == "1"
+    assert target_pre["FLASHINFER_RDMA_LSA_FAST_COPY"] == "1"
+    assert target_pre["FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS"] == "2"
 
 
 def test_vllm_compile_factors_ast_completeness_for_touched_files():
@@ -248,10 +248,10 @@ def test_vllm_compile_factors_ast_completeness_for_touched_files():
     # envs.py, declared in COMPILE_FACTORS, and no undeclared FLASHINFER_*
     # literal env read was introduced.
     new_vars = {
-        "VLLM_D26_RDMA_COMBINE_MICRO_OPT",
-        "VLLM_D26_RDMA_LSA_P2P",
-        "VLLM_D27_RDMA_LSA_FAST_COPY",
-        "VLLM_D27_RDMA_LSA_MAX_LOCAL_PEERS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_MICRO",
+        "VLLM_FLASHINFER_RDMA_LSA_P2P",
+        "VLLM_FLASHINFER_RDMA_LSA_FAST_COPY",
+        "VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS",
     }
     assert new_vars <= reads
     assert new_vars <= set(envs_mod.environment_variables)

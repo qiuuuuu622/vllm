@@ -79,7 +79,7 @@ def _make_engram_stub(
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-def test_opt13a_engram_fused_mhc_guardrails_and_chunked_wiring(
+def test_engram_fused_mhc_guardrails_and_chunked_wiring(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify 13A eligibility guardrails, chunked `mhc_engram_fused_post_pre`
@@ -121,14 +121,14 @@ def test_opt13a_engram_fused_mhc_guardrails_and_chunked_wiring(
     assert mhc_mod.can_use_engram_fused_mhc(bf16_res, norm_w, pre_mix) is False
 
     # Chunked `mhc_engram_fused_post_pre` pops kv_head_box and runs all head
-    # chunks BEFORE invoking `compute_tail_kv()`, with VLLM_OPT13A_CHUNK_ROWS.
-    monkeypatch.setenv("VLLM_OPT13A_CHUNK_ROWS", "128")
-    assert mhc_mod._opt13a_engram_chunk_rows() == 128
-    monkeypatch.setenv("VLLM_OPT13A_CHUNK_ROWS", "64")
-    assert mhc_mod._opt13a_engram_chunk_rows() == 128  # clamped to >= 128
-    monkeypatch.setenv("VLLM_OPT13A_CHUNK_ROWS", "bad")
-    assert mhc_mod._opt13a_engram_chunk_rows() == mhc_mod.SM12X_PREFILL_MHC_CHUNK_ROWS
-    monkeypatch.setenv("VLLM_OPT13A_CHUNK_ROWS", "128")
+    # chunks BEFORE invoking `compute_tail_kv()`, with VLLM_DSV41_ENGRAM_MHC_CHUNK_ROWS.
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_MHC_CHUNK_ROWS", "128")
+    assert mhc_mod._engram_mhc_chunk_rows() == 128
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_MHC_CHUNK_ROWS", "64")
+    assert mhc_mod._engram_mhc_chunk_rows() == 128  # clamped to >= 128
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_MHC_CHUNK_ROWS", "bad")
+    assert mhc_mod._engram_mhc_chunk_rows() == mhc_mod.SM12X_PREFILL_MHC_CHUNK_ROWS
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_MHC_CHUNK_ROWS", "128")
 
     events: list[tuple[str, int, bool]] = []
     num_tokens, dim = 300, 16
@@ -256,7 +256,7 @@ def test_opt13a_engram_fused_mhc_guardrails_and_chunked_wiring(
     assert torch.all(pre_out == 3.0)
 
     # Verify DecoderLayer.forward wires into 13A when enabled and falls back
-    # when VLLM_OPT13A_ENGRAM_FUSED_MHC=0.
+    # when VLLM_DSV41_ENGRAM_FUSED_MHC=0.
     class _StopAfterBoundary(Exception):
         pass
 
@@ -323,7 +323,7 @@ def test_opt13a_engram_fused_mhc_guardrails_and_chunked_wiring(
     monkeypatch.setattr(dsv41_model, "mhc_pre_delayed_tilelang", _stop_legacy_pre)
 
     hashes = torch.zeros((4, 1, 2), dtype=torch.int64)
-    monkeypatch.setenv("VLLM_OPT13A_ENGRAM_FUSED_MHC", "1")
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_FUSED_MHC", "1")
     with pytest.raises(_StopAfterBoundary):
         layer.forward(
             x_in[:4],
@@ -338,7 +338,7 @@ def test_opt13a_engram_fused_mhc_guardrails_and_chunked_wiring(
     assert path_taken == ["wkv_unsharded:4", "opt13a_fused"]
 
     path_taken.clear()
-    monkeypatch.setenv("VLLM_OPT13A_ENGRAM_FUSED_MHC", "0")
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_FUSED_MHC", "0")
     with pytest.raises(_StopAfterBoundary):
         layer.forward(
             x_in[:4],
@@ -360,23 +360,23 @@ def test_opt13a_engram_fused_mhc_guardrails_and_chunked_wiring(
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-def test_opt13b_hybrid_wkv_split_and_env_override(
+def test_hybrid_wkv_split_and_env_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify default `head_rows=3328` split threshold (`>= head + 1024`),
     128-row alignment rounding, and `VLLM_OPT13B_*` env overrides."""
-    monkeypatch.delenv("VLLM_OPT13B_HYBRID_WKV", raising=False)
-    monkeypatch.delenv("VLLM_OPT13B_WKV_HEAD_ROWS", raising=False)
-    assert engram_mod._opt13b_hybrid_wkv_enabled() is True
-    assert engram_mod._opt13b_wkv_head_rows() == 3328
+    monkeypatch.delenv("VLLM_DSV41_ENGRAM_HYBRID_WKV", raising=False)
+    monkeypatch.delenv("VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", raising=False)
+    assert engram_mod._hybrid_wkv_enabled() is True
+    assert engram_mod._wkv_head_rows() == 3328
 
-    monkeypatch.setenv("VLLM_OPT13B_WKV_HEAD_ROWS", "3400")
-    assert engram_mod._opt13b_wkv_head_rows() == 3328
-    monkeypatch.setenv("VLLM_OPT13B_WKV_HEAD_ROWS", "64")
-    assert engram_mod._opt13b_wkv_head_rows() == 128
-    monkeypatch.setenv("VLLM_OPT13B_WKV_HEAD_ROWS", "not-an-int")
-    assert engram_mod._opt13b_wkv_head_rows() == 3328
-    monkeypatch.delenv("VLLM_OPT13B_WKV_HEAD_ROWS", raising=False)
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", "3400")
+    assert engram_mod._wkv_head_rows() == 3328
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", "64")
+    assert engram_mod._wkv_head_rows() == 128
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", "not-an-int")
+    assert engram_mod._wkv_head_rows() == 3328
+    monkeypatch.delenv("VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", raising=False)
 
     eng = _make_engram_stub(dim=16, hc_mult=4)
     out_width = 5 * 16
@@ -418,8 +418,8 @@ def test_opt13b_hybrid_wkv_split_and_env_override(
     assert tail_below is not None and tail_below.shape == (15, 16)
     assert cublas_rows[-1] == 4336
 
-    # Env override `VLLM_OPT13B_WKV_HEAD_ROWS=2048` splits M=4096 at 2048.
-    monkeypatch.setenv("VLLM_OPT13B_WKV_HEAD_ROWS", "2048")
+    # Env override `VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS=2048` splits M=4096 at 2048.
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", "2048")
     res_override = eng.try_precompute_wkv_cublas(
         _FakeCudaTensor(torch.zeros((4096, 2), dtype=torch.int64))
     )
@@ -428,8 +428,8 @@ def test_opt13b_hybrid_wkv_split_and_env_override(
     assert kv_ov.shape == (2048, out_width)
     assert tail_ov is not None and tail_ov.shape == (2048, 16)
 
-    # Disabling `VLLM_OPT13B_HYBRID_WKV=0` keeps all 11040 rows in cuBLASLt.
-    monkeypatch.setenv("VLLM_OPT13B_HYBRID_WKV", "0")
+    # Disabling `VLLM_DSV41_ENGRAM_HYBRID_WKV=0` keeps all 11040 rows in cuBLASLt.
+    monkeypatch.setenv("VLLM_DSV41_ENGRAM_HYBRID_WKV", "0")
     res_off = eng.try_precompute_wkv_cublas(
         _FakeCudaTensor(torch.zeros((11040, 2), dtype=torch.int64))
     )
@@ -440,13 +440,13 @@ def test_opt13b_hybrid_wkv_split_and_env_override(
 
 
 # ---------------------------------------------------------------------------
-# 13C: `VLLM_OPT13C_WQB_CUBLAS=engram` & `in_flight_engram_lids` tracking
+# 13C: `VLLM_DSV41_WQ_B_CUBLAS=engram` & `in_flight_engram_lids` tracking
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
+def test_wqb_cublas_routing_and_in_flight_engram_tracking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify 13C cuBLASLt `wq_b` routing (`engram`/`l0`/`all`/`0`, aligned &
@@ -458,7 +458,7 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
     )
     torch.nn.Module.__init__(attn)
     attn.layer_id = 0
-    attn._opt13c_engram_in_flight = False
+    attn._engram_in_flight = False
 
     wq_b = _make_col_linear_stub(n_out)
     attn.wq_b = wq_b
@@ -487,16 +487,16 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
     qr_aligned = _FakeCudaTensor(torch.zeros((4096, 16), dtype=torch.bfloat16))
     qr_unaligned = _FakeCudaTensor(torch.zeros((4101, 16), dtype=torch.bfloat16))
 
-    # Default mode="engram": inactive unless `_opt13c_engram_in_flight=True`.
-    monkeypatch.delenv("VLLM_OPT13C_WQB_CUBLAS", raising=False)
+    # Default mode="engram": inactive unless `_engram_in_flight=True`.
+    monkeypatch.delenv("VLLM_DSV41_WQ_B_CUBLAS", raising=False)
     out = attn._wq_b_proj(qr_aligned)
     assert cublas_calls == []
     assert wqb_fallback_calls == [4096]
     assert torch.all(out == 3.0)
 
-    # With `_opt13c_engram_in_flight=True`: M < 4096 stays on wq_b; M=4096 uses
+    # With `_engram_in_flight=True`: M < 4096 stays on wq_b; M=4096 uses
     # cuBLASLt; unaligned M=4101 splits head=4096 cuBLASLt + tail=5 wq_b.
-    attn._opt13c_engram_in_flight = True
+    attn._engram_in_flight = True
     cublas_calls.clear()
     wqb_fallback_calls.clear()
     attn._wq_b_proj(qr_small)
@@ -513,10 +513,8 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
     assert torch.all(out_unaligned == 2.0)
 
     # When apply_cublas_mxfp8_packed_linear_out declines unaligned M (e.g.,
-    # VLLM_OPT14C_M_ALIGN=0), fall back to head=4096 cuBLASLt + tail=5 wq_b.
-    def _fake_cublas_aligned_only(
-        layer, x: torch.Tensor, out: torch.Tensor
-    ) -> bool:
+    # VLLM_MXFP8_CUBLAS_UNALIGNED_M=0), fall back to head=4096 cuBLASLt + tail=5 wq_b.
+    def _fake_cublas_aligned_only(layer, x: torch.Tensor, out: torch.Tensor) -> bool:
         if (int(x.shape[0]) % 16) != 0:
             return False
         return _fake_cublas_out(layer, x, out)
@@ -536,30 +534,30 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
 
     # Mode="l0" activates only on layer 0; mode="all" activates on any layer;
     # mode="0" disables even with in-flight Engram.
-    attn._opt13c_engram_in_flight = False
-    monkeypatch.setenv("VLLM_OPT13C_WQB_CUBLAS", "l0")
+    attn._engram_in_flight = False
+    monkeypatch.setenv("VLLM_DSV41_WQ_B_CUBLAS", "l0")
     cublas_calls.clear()
     attn.layer_id = 0
-    assert attn._try_cublas_wq_b_opt13c(qr_aligned) is not None
+    assert attn._try_cublas_wq_b(qr_aligned) is not None
     attn.layer_id = 1
-    assert attn._try_cublas_wq_b_opt13c(qr_aligned) is None
+    assert attn._try_cublas_wq_b(qr_aligned) is None
 
-    monkeypatch.setenv("VLLM_OPT13C_WQB_CUBLAS", "all")
-    assert attn._try_cublas_wq_b_opt13c(qr_aligned) is not None
+    monkeypatch.setenv("VLLM_DSV41_WQ_B_CUBLAS", "all")
+    assert attn._try_cublas_wq_b(qr_aligned) is not None
 
-    attn._opt13c_engram_in_flight = True
-    monkeypatch.setenv("VLLM_OPT13C_WQB_CUBLAS", "0")
-    assert attn._try_cublas_wq_b_opt13c(qr_aligned) is None
+    attn._engram_in_flight = True
+    monkeypatch.setenv("VLLM_DSV41_WQ_B_CUBLAS", "0")
+    assert attn._try_cublas_wq_b(qr_aligned) is None
 
     # Unbound `_wq_b_proj` on a minimal SimpleNamespace works without AttributeError.
-    monkeypatch.delenv("VLLM_OPT13C_WQB_CUBLAS", raising=False)
+    monkeypatch.delenv("VLLM_DSV41_WQ_B_CUBLAS", raising=False)
     owner = cast(Any, SimpleNamespace(wq_b=wq_b))
     wqb_fallback_calls.clear()
     out_unbound = attn_mod.DeepseekV4Attention._wq_b_proj(owner, qr_aligned)
     assert wqb_fallback_calls == [4096]
     assert torch.all(out_unbound == 3.0)
 
-    # Verify `_run_layers` updates `_opt13c_engram_in_flight` accurately across
+    # Verify `_run_layers` updates `_engram_in_flight` accurately across
     # L00 (upfront L01 prefetch) and L13 (deferred L14 prefetch).
     observed_flags: dict[int, bool] = {}
 
@@ -574,7 +572,7 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
     class _FakeLayer:
         def __init__(self, lid: int) -> None:
             self.lid = lid
-            self.attn = SimpleNamespace(_opt13c_engram_in_flight=False)
+            self.attn = SimpleNamespace(_engram_in_flight=False)
 
         def __call__(
             self,
@@ -589,7 +587,7 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
             **_kwargs,
         ):
             del positions, input_ids
-            observed_flags[self.lid] = self.attn._opt13c_engram_in_flight
+            observed_flags[self.lid] = self.attn._engram_in_flight
             return hidden, residual, post_mix, res_mix, pre_mix, None
 
     model = dsv41_model.DeepseekV4Model.__new__(dsv41_model.DeepseekV4Model)
@@ -633,7 +631,7 @@ def test_opt13c_wqb_cublas_routing_and_in_flight_engram_tracking(
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("num_tokens", [64, 3000])
-def test_opt13d_skip_next_mix_skips_gemm_and_stats(
+def test_skip_next_mix_skips_gemm_and_stats(
     num_tokens: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`skip_next_mix=True` runs `mhc_post_collapse` only, skips
@@ -725,7 +723,7 @@ def test_opt13d_skip_next_mix_skips_gemm_and_stats(
         (0, 6, 10, [], []),
     ],
 )
-def test_opt13d_slot_slice_clamping_edge_cases(
+def test_slot_slice_clamping_edge_cases(
     num_slots: int,
     ready_rows: int,
     total_rows: int,
@@ -906,7 +904,7 @@ def test_opt13d_slot_slice_clamping_edge_cases(
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-def test_opt13d_encoder_boundary_split_publish_and_finally_safety(
+def test_encoder_boundary_split_publish_and_finally_safety(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify `DeepseekV4EncoderBoundaryLayer.write_global_cache` passes
@@ -979,8 +977,8 @@ def test_opt13d_encoder_boundary_split_publish_and_finally_safety(
         if fail_head[0] and row_slice == (0, 6):
             raise RuntimeError("head publish boom")
 
-    monkeypatch.setenv("VLLM_OPT13D_SKIP_NEXT_MIX", "1")
-    monkeypatch.setenv("VLLM_OPT13D_OVERLAP_WGC", "1")
+    monkeypatch.setenv("VLLM_DSV41_MHC_SKIP_NEXT_MIX", "1")
+    monkeypatch.setenv("VLLM_DSV41_MHC_OVERLAP_WGC", "1")
     monkeypatch.setattr(dsv41_model.envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 2)
     monkeypatch.setattr(dsv41_model, "in_piecewise_cudagraph", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -1011,12 +1009,12 @@ def test_opt13d_encoder_boundary_split_publish_and_finally_safety(
         layer.write_global_cache(x, pos, pre, post, comb, res)
     assert events == ["publish:(0, 6)", "finish_tail"]
 
-    # Disabling `VLLM_OPT13D_SKIP_NEXT_MIX=0` and `VLLM_OPT13D_OVERLAP_WGC=0`.
+    # Disabling `VLLM_DSV41_MHC_SKIP_NEXT_MIX=0` and `VLLM_DSV41_MHC_OVERLAP_WGC=0`.
     events.clear()
     seen_skip_next_mix.clear()
     fail_head[0] = False
-    monkeypatch.setenv("VLLM_OPT13D_SKIP_NEXT_MIX", "0")
-    monkeypatch.setenv("VLLM_OPT13D_OVERLAP_WGC", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_SKIP_NEXT_MIX", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_OVERLAP_WGC", "0")
     layer.write_global_cache(x, pos, pre, post, comb, res)
     assert seen_skip_next_mix == [False]
     assert events == ["publish:None"]

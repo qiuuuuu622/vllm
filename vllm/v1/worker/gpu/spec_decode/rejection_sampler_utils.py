@@ -73,7 +73,7 @@ def _compute_global_residual_mass(
     HAS_DRAFT_LOGITS: tl.constexpr,
     APPLY_TARGET_TEMP: tl.constexpr = False,
 ):
-    # D15_BF16_SAMPLER: optional deferred FP32-register target temperature
+    # VLLM_BF16_SAMPLER: optional deferred FP32-register target temperature
     if HAS_DRAFT_LOGITS:
         blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
         mask = blocks < vocab_num_blocks

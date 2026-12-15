@@ -24,7 +24,7 @@ from .common import (
     ROW_GROUP,
     STATS,
     VEC,
-    _d138_post_collapse_min_blocks,
+    _post_collapse_min_blocks,
 )
 from .post import (
     PostCollapse,
@@ -70,7 +70,7 @@ def _post_collapse_kernel(
 ):
     """`PostCollapse` compiled for a device and variant."""
     resolved_min_blocks = (
-        _d138_post_collapse_min_blocks(
+        _post_collapse_min_blocks(
             vecs_per_thread, hidden // (vecs_per_thread * VEC), quant_mode
         )
         if min_blocks is None
@@ -130,25 +130,25 @@ def _coefficients_mma_kernel(
         )
 
 
-def _d21_mhc_post_opt_enabled() -> bool:
+def _mhc_post_v2_prefetch_enabled() -> bool:
     return bool(
-        envs.VLLM_D21_MHC_POST_OPT
+        envs.VLLM_DSV41_MHC_POST_V2_PREFETCH
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
     )
 
 
-def _d23_mhc_opt_enabled() -> bool:
+def _mhc_post_v2_prefetch_full_m_enabled() -> bool:
     return bool(
-        envs.VLLM_D23_MHC_OPT
+        envs.VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
     )
 
 
-def _d24_mhc_post_cute_enabled() -> bool:
+def _mhc_post_cute_enabled() -> bool:
     return bool(
-        envs.VLLM_D24_MHC_POST_CUTE
+        envs.VLLM_DSV41_MHC_POST_CUTE
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
     )
@@ -249,8 +249,8 @@ def _counters(device_index: int) -> torch.Tensor:
     )
 
 
-def _d20_mhc_coeff_mode() -> str:
-    """Resolve `VLLM_D20_MHC_COEFF_SM120` mode:
+def _mhc_coeff_mode() -> str:
+    """Resolve `VLLM_DSV41_MHC_COEFF_MMA` mode:
     - "off" (default "0"): untouched stock path
     - "s64" ("1"/"s64"): Phase 1 CoefficientsMmaAtomic(slice_cols=64)
     - "s32": Phase 1 CoefficientsMmaAtomic(slice_cols=32)
@@ -262,7 +262,7 @@ def _d20_mhc_coeff_mode() -> str:
     - "p2_prepack_s64": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=64, prepacked=True)
     - "p2_prepack_s256": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=256, prepacked=True)
     """
-    raw = envs.VLLM_D20_MHC_COEFF_SM120.lower()
+    raw = envs.VLLM_DSV41_MHC_COEFF_MMA.lower()
     if not raw or raw in ("0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "yes", "on", "s64"):
@@ -281,13 +281,13 @@ def _d20_mhc_coeff_mode() -> str:
     ):
         return raw
     raise ValueError(
-        f"Unknown VLLM_D20_MHC_COEFF_SM120={raw!r}; expected "
+        f"Unknown VLLM_DSV41_MHC_COEFF_MMA={raw!r}; expected "
         "0|1|s64|s32|s128|mt_only|p2|p2_s64|p2_prepack|p2_prepack_s64|p2_prepack_s256"
     )
 
 
-def _d20_mhc_coeff_p2_flags(mode: str) -> tuple[bool, bool]:
-    """Return `(is_p2, use_prepack)` for a resolved `VLLM_D20_MHC_COEFF_SM120` mode."""
+def _mhc_coeff_p2_flags(mode: str) -> tuple[bool, bool]:
+    """Return `(is_p2, use_prepack)` for a resolved `VLLM_DSV41_MHC_COEFF_MMA` mode."""
     if mode in ("p2", "p2_s64"):
         return True, False
     if mode in ("p2_prepack", "p2_prepack_s64", "p2_prepack_s256"):
@@ -295,8 +295,8 @@ def _d20_mhc_coeff_p2_flags(mode: str) -> tuple[bool, bool]:
     return False, False
 
 
-def _d20_mhc_coeff_max_m_tiles(mode: str) -> int:
-    raw = envs.VLLM_D20_MHC_COEFF_MAX_M_TILES
+def _mhc_coeff_max_m_tiles(mode: str) -> int:
+    raw = envs.VLLM_DSV41_MHC_COEFF_MAX_M_TILES
     if raw >= 0:
         return raw
     return {
@@ -312,7 +312,7 @@ def _d20_mhc_coeff_max_m_tiles(mode: str) -> int:
     }.get(mode, 4)
 
 
-def _d20_mhc_coeff_plan(
+def _mhc_coeff_plan(
     device_index: int,
     hidden: int,
     groups: int,
@@ -323,10 +323,10 @@ def _d20_mhc_coeff_plan(
 ) -> tuple[bool, int, int]:
     """Return `(use_atomic, slice_cols, m_tiles)` for D20 SM120 mHC mode.
 
-    When `VLLM_D20_MHC_COEFF_SM120` is disabled or hardware is non-SM12x,
+    When `VLLM_DSV41_MHC_COEFF_MMA` is disabled or hardware is non-SM12x,
     returns `(False, 0, 0)` to signal the untouched stock path.
     """
-    mode = _d20_mhc_coeff_mode()
+    mode = _mhc_coeff_mode()
     if mode == "off":
         return False, 0, 0
     if is_sm12x is None:
@@ -363,7 +363,7 @@ def _d20_mhc_coeff_plan(
     cfg_cap = (
         max_m_tiles_override
         if max_m_tiles_override is not None
-        else _d20_mhc_coeff_max_m_tiles(mode)
+        else _mhc_coeff_max_m_tiles(mode)
     )
     target = hw_cap if cfg_cap == 0 else min(hw_cap, cfg_cap)
     target = max(1, min(target, groups))
@@ -420,19 +420,19 @@ def _coefficients_mma_p2_kernel(
         )
 
 
-D26_PREFILL_MHC_MODES = ("off", "fused", "fused_hilo", "tail_p2")
+PREFILL_MHC_MODES = ("off", "fused", "fused_hilo", "tail_p2")
 
-D26_FUSED_MAX_ROWS = 1536
+FUSED_MAX_ROWS = 1536
 
-D26_FUSED_MAX_ROW_GROUPS = D26_FUSED_MAX_ROWS // ROW_GROUP
+FUSED_MAX_ROW_GROUPS = FUSED_MAX_ROWS // ROW_GROUP
 
-D26_TAIL_P2_MAX_ROWS = 768
+TAIL_P2_MAX_ROWS = 768
 
-D26_FUSED_MIN_ROWS_SINGLE_CHUNK = 128
+FUSED_MIN_ROWS_SINGLE_CHUNK = 128
 
 
-def _d26_prefill_mhc_prenorm_mode() -> str:
-    """Resolve `VLLM_D26_PREFILL_MHC_PRENORM_OPT` mode:
+def _prefill_mhc_prenorm_mode() -> str:
+    """Resolve `VLLM_DSV41_PREFILL_MHC_PRENORM` mode:
     - "off" (default "0"): untouched stock / D21 / D23 / D24 path
     - "fused" ("1"/"fused"/"fused_bf16"): silicon-verified SM120 champion —
       2-kernel `PostPrenormFusedMma(bf16_1x=True, seq, allcs, mt=16)` +
@@ -444,7 +444,7 @@ def _d26_prefill_mhc_prenorm_mode() -> str:
     - "tail_p2": conservative non-fused mode keeping `tf32_hc_prenorm_gemm` for
       `chunk_rows > 768` and routing `chunk_rows <= 768` tails to PDL `p2_prepack`
     """
-    raw = envs.VLLM_D26_PREFILL_MHC_PRENORM_OPT.lower()
+    raw = envs.VLLM_DSV41_PREFILL_MHC_PRENORM.lower()
     if not raw or raw in ("0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "yes", "on", "fused", "fused_bf16"):
@@ -452,16 +452,16 @@ def _d26_prefill_mhc_prenorm_mode() -> str:
     if raw in ("fused_hilo", "tail_p2"):
         return raw
     raise ValueError(
-        f"Unknown VLLM_D26_PREFILL_MHC_PRENORM_OPT={raw!r}; expected "
+        f"Unknown VLLM_DSV41_PREFILL_MHC_PRENORM={raw!r}; expected "
         "0|off|1|fused|fused_bf16|fused_hilo|tail_p2"
     )
 
 
-def _d26_dbo_enabled() -> bool:
+def _dbo_enabled() -> bool:
     """Return True when dual-batch overlap (DBO) is active on this thread.
 
     D26-A kernels share per-device global scratch buffers
-    (`_collapsed_scratch_buf`, `_accum_buf_d26`, `_accum_buf_p2`,
+    (`_collapsed_scratch_buf`, `_prenorm_accum_buf`, `_accum_buf_p2`,
     `_counters_p2`) that are unsafe for concurrent DBO microbatch streams.
     """
     try:
@@ -471,7 +471,7 @@ def _d26_dbo_enabled() -> bool:
     return bool(dbo_enabled())
 
 
-def _d26_prefill_m_tiles(
+def _prefill_m_tiles(
     device_index: int,
     hidden: int,
     groups: int,
@@ -501,7 +501,7 @@ def _d26_prefill_m_tiles(
     if max_m_tiles_override is not None:
         cfg_cap = max_m_tiles_override
     else:
-        cfg_cap = envs.VLLM_D26_PREFILL_MHC_M_TILES
+        cfg_cap = envs.VLLM_DSV41_PREFILL_MHC_M_TILES
     if cfg_cap < 0:
         target = min(hard_cap, 16)
     elif cfg_cap == 0:
@@ -591,36 +591,34 @@ class _FastCuteLauncher:
         self._fn(*boxed)
 
 
-_D26_FUSED_CTYPES_SPEC = (
+_FUSED_CTYPES_SPEC = (
     (ctypes.c_int64,) * 5
     + (ctypes.c_int32,)
     + (ctypes.c_int64,) * 5
     + (ctypes.c_int32, ctypes.c_int32, ctypes.c_uint64)
 )
 
-_D26_FUSED_BOX_SPEC = (
-    (Int64,) * 5 + (Int32,) + (Int64,) * 5 + (Int32, Int32, cuda.CUstream)
-)
+_FUSED_BOX_SPEC = (Int64,) * 5 + (Int32,) + (Int64,) * 5 + (Int32, Int32, cuda.CUstream)
 
-_D26_FINISH_CTYPES_SPEC = (
+_FINISH_CTYPES_SPEC = (
     (ctypes.c_int64,) * 12
     + (ctypes.c_int32, ctypes.c_int32)
     + (ctypes.c_float,) * 5
     + (ctypes.c_int32, ctypes.c_uint64)
 )
 
-_D26_FINISH_BOX_SPEC = (
+_FINISH_BOX_SPEC = (
     (Int64,) * 12 + (Int32, Int32) + (Float32,) * 5 + (Int32, cuda.CUstream)
 )
 
-_D26_P2_PDL_CTYPES_SPEC = (
+_P2_PDL_CTYPES_SPEC = (
     (ctypes.c_int64,) * 12
     + (ctypes.c_int32, ctypes.c_int32)
     + (ctypes.c_float,) * 4
     + (ctypes.c_int32, ctypes.c_uint64)
 )
 
-_D26_P2_PDL_BOX_SPEC = (
+_P2_PDL_BOX_SPEC = (
     (Int64,) * 12 + (Int32, Int32) + (Float32,) * 4 + (Int32, cuda.CUstream)
 )
 
@@ -636,9 +634,7 @@ def _post_prenorm_fused_mma_launcher(
     fn = _post_prenorm_fused_mma_kernel(
         device_index, hidden, write_aux, slice_cols, bf16_1x
     )
-    return _FastCuteLauncher(
-        device_index, fn, _D26_FUSED_CTYPES_SPEC, _D26_FUSED_BOX_SPEC
-    )
+    return _FastCuteLauncher(device_index, fn, _FUSED_CTYPES_SPEC, _FUSED_BOX_SPEC)
 
 
 @cache
@@ -648,9 +644,7 @@ def _collapse_norm_stats_finish_launcher(
     quant_mode: int = QUANT_NONE,
 ) -> _FastCuteLauncher:
     fn = _collapse_norm_stats_finish_kernel(device_index, hidden, quant_mode)
-    return _FastCuteLauncher(
-        device_index, fn, _D26_FINISH_CTYPES_SPEC, _D26_FINISH_BOX_SPEC
-    )
+    return _FastCuteLauncher(device_index, fn, _FINISH_CTYPES_SPEC, _FINISH_BOX_SPEC)
 
 
 @cache
@@ -662,9 +656,7 @@ def _coefficients_mma_p2_pdl_launcher(
     fn = _coefficients_mma_p2_kernel(
         device_index, hidden, False, slice_cols, True, use_pdl=True
     )
-    return _FastCuteLauncher(
-        device_index, fn, _D26_P2_PDL_CTYPES_SPEC, _D26_P2_PDL_BOX_SPEC
-    )
+    return _FastCuteLauncher(device_index, fn, _P2_PDL_CTYPES_SPEC, _P2_PDL_BOX_SPEC)
 
 
 @cache
@@ -718,12 +710,12 @@ def _collapse_norm_stats_finish_kernel(
 
 
 @cache
-def _accum_buf_d26(device_index: int) -> torch.Tensor:
+def _prenorm_accum_buf(device_index: int) -> torch.Tensor:
     """Dedicated per-device self-resetting FP32 accumulator (`192 KB`, L2-hot,
-    supports up to `D26_FUSED_MAX_ROWS = 1536`) isolated from Decode's
+    supports up to `FUSED_MAX_ROWS = 1536`) isolated from Decode's
     `_accum_buf_p2`."""
     return torch.zeros(
-        (D26_FUSED_MAX_ROW_GROUPS, P2_ACCUM_GROUP_FLOATS),
+        (FUSED_MAX_ROW_GROUPS, P2_ACCUM_GROUP_FLOATS),
         dtype=torch.float32,
         device=torch.device("cuda", device_index),
     )
@@ -731,11 +723,11 @@ def _accum_buf_d26(device_index: int) -> torch.Tensor:
 
 @cache
 def _collapsed_scratch_buf(device_index: int, hidden: int) -> torch.Tensor:
-    """Per-device L2-hot reusable `(D26_FUSED_MAX_ROWS, hidden)` BF16 scratch
+    """Per-device L2-hot reusable `(FUSED_MAX_ROWS, hidden)` BF16 scratch
     (`15.7 MB` at `hidden=5120`, `10.49 MB` touched per `M=1024` chunk) bridging
     `PostPrenormFusedMma` and `CollapseNormStatsFinish`."""
     return torch.empty(
-        (D26_FUSED_MAX_ROWS, hidden),
+        (FUSED_MAX_ROWS, hidden),
         dtype=torch.bfloat16,
         device=torch.device("cuda", device_index),
     )

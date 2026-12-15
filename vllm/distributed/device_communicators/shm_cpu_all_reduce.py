@@ -364,11 +364,11 @@ class ShmCpuAllReduce:
 
 
 
-# --- D15_FAST_DP_SYNC ---
-import hashlib as _d15_hashlib
-import select as _d15_select
-import socket as _d15_socket
-import struct as _d15_struct
+# --- VLLM_FAST_DP_SYNC ---
+import hashlib
+import select
+import socket
+import struct
 
 # Dedicated P2P tags below _SHM_INIT_TAG (27099) for hierarchical rendezvous.
 _HSHM_TAG_NODE = 27095
@@ -378,38 +378,38 @@ _HSHM_TAG_MESH = 27098
 _HSHM_NET_SPIN_THRESHOLD_S = 0.002
 
 
-def _d15_fast_dp_sync_enabled() -> bool:
-    return envs.VLLM_D15_FAST_DP_SYNC
+def _fast_dp_sync_enabled() -> bool:
+    return envs.VLLM_FAST_DP_SYNC
 
 
-def _d15_local_node_fingerprint(rank: int, world_size: int) -> bytes:
+def _local_node_fingerprint(rank: int, world_size: int) -> bytes:
     """16-byte stable per-node fingerprint (with optional virtual-node hook
-    `VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES` for single-host L0 testing)."""
-    vnodes = envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES
+    `VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES` for single-host L0 testing)."""
+    vnodes = envs.VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES
     if vnodes > 1 and world_size >= vnodes:
         per = (world_size + vnodes - 1) // vnodes
         key = f"virtual-node-{rank // per}"
-        return _d15_hashlib.sha256(key.encode("utf-8")).digest()[:16]
+        return hashlib.sha256(key.encode("utf-8")).digest()[:16]
     boot_id = ""
     with contextlib.suppress(OSError):
         with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as f:
             boot_id = f.read().strip()
-    key = f"{boot_id}|{_d15_socket.gethostname()}"
-    return _d15_hashlib.sha256(key.encode("utf-8")).digest()[:16]
+    key = f"{boot_id}|{socket.gethostname()}"
+    return hashlib.sha256(key.encode("utf-8")).digest()[:16]
 
 
-def _d15_resolve_bind_ipv4() -> str:
+def _resolve_bind_ipv4() -> str:
     """Resolve IPv4 address for inter-node leader mesh.
 
     Priority:
-      1. `VLLM_D15_DP_SYNC_IFNAME` (e.g. RoCEv2 Ethernet interface)
+      1. `VLLM_FAST_DP_SYNC_IFNAME` (e.g. RoCEv2 Ethernet interface)
       2. `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` (first non-excluded iface)
       3. Hostname IPv4 (or 127.0.0.1 if virtual-node test mode).
     """
-    if envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1:
+    if envs.VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1:
         return "127.0.0.1"
     for raw in (
-        envs.VLLM_D15_DP_SYNC_IFNAME,
+        envs.VLLM_FAST_DP_SYNC_IFNAME,
         os.environ.get("NCCL_SOCKET_IFNAME", "").strip(),
         os.environ.get("GLOO_SOCKET_IFNAME", "").strip(),
     ):
@@ -418,49 +418,49 @@ def _d15_resolve_bind_ipv4() -> str:
         iface = raw.split(",")[0].strip()
         if not iface:
             continue
-        ip = _d15_ipv4_for_interface(iface)
+        ip = _ipv4_for_interface(iface)
         if ip is not None:
             return ip
     with contextlib.suppress(OSError):
-        ip = _d15_socket.gethostbyname(_d15_socket.gethostname())
+        ip = socket.gethostbyname(socket.gethostname())
         if ip and not ip.startswith("127."):
             return ip
     return "127.0.0.1"
 
 
-def _d15_ipv4_for_interface(ifname: str) -> str | None:
+def _ipv4_for_interface(ifname: str) -> str | None:
     if sys.platform != "linux":
         return None
     try:
         import fcntl
 
-        s = _d15_socket.socket(_d15_socket.AF_INET, _d15_socket.SOCK_DGRAM)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             res = fcntl.ioctl(
                 s.fileno(),
                 0x8915,  # SIOCGIFADDR
-                _d15_struct.pack("256s", ifname.encode("utf-8")[:15]),
+                struct.pack("256s", ifname.encode("utf-8")[:15]),
             )
-            return _d15_socket.inet_ntoa(res[20:24])
+            return socket.inet_ntoa(res[20:24])
         finally:
             s.close()
     except OSError:
         return None
 
 
-def _d15_tune_socket(sock: _d15_socket.socket) -> None:
-    sock.setsockopt(_d15_socket.IPPROTO_TCP, _d15_socket.TCP_NODELAY, 1)
-    if hasattr(_d15_socket, "TCP_QUICKACK"):
+def _tune_socket(sock: socket.socket) -> None:
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if hasattr(socket, "TCP_QUICKACK"):
         with contextlib.suppress(OSError):
-            sock.setsockopt(_d15_socket.IPPROTO_TCP, _d15_socket.TCP_QUICKACK, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
     # Linux SO_BUSY_POLL (46): reduce softirq wakeup latency on leader sockets.
     if sys.platform == "linux":
         with contextlib.suppress(OSError):
-            sock.setsockopt(_d15_socket.SOL_SOCKET, 46, 50)
+            sock.setsockopt(socket.SOL_SOCKET, 46, 50)
 
 
-def _d15_send_all(
-    sock: _d15_socket.socket, data: bytes | memoryview, deadline: float | None
+def _send_all(
+    sock: socket.socket, data: bytes | memoryview, deadline: float | None
 ) -> None:
     view = memoryview(data)
     sent = 0
@@ -477,9 +477,7 @@ def _d15_send_all(
             _sched_yield()
 
 
-def _d15_recv_exact(
-    sock: _d15_socket.socket, nbytes: int, deadline: float | None
-) -> bytes:
+def _recv_exact(sock: socket.socket, nbytes: int, deadline: float | None) -> bytes:
     buf = bytearray(nbytes)
     view = memoryview(buf)
     got = 0
@@ -518,7 +516,7 @@ class HierarchicalShmCpuAllReduce:
         local_size: int,
         node_idx: int,
         num_nodes: int,
-        peer_sockets: dict[int, _d15_socket.socket] | None = None,
+        peer_sockets: dict[int, socket.socket] | None = None,
     ) -> None:
         self._shm: shared_memory.SharedMemory | None = shm
         self.local_rank = local_rank
@@ -527,8 +525,8 @@ class HierarchicalShmCpuAllReduce:
         self.num_nodes = num_nodes
         self._generation = 0
         self._closed = False
-        self._peer_sockets: dict[int, _d15_socket.socket] = peer_sockets or {}
-        self._quickack = getattr(_d15_socket, "TCP_QUICKACK", None)
+        self._peer_sockets: dict[int, socket.socket] = peer_sockets or {}
+        self._quickack = getattr(socket, "TCP_QUICKACK", None)
         assert shm.buf is not None
         # Layout:
         # [0..64): header (magic)
@@ -582,7 +580,7 @@ class HierarchicalShmCpuAllReduce:
         gloo_all_reduce_fn: GlooAllReduceFn,
         timeout: timedelta | None = None,
     ) -> "HierarchicalShmCpuAllReduce | None":
-        if os.name != "posix" or not _d15_fast_dp_sync_enabled():
+        if os.name != "posix" or not _fast_dp_sync_enabled():
             return None
         world_size = group.size()
         if world_size <= 1:
@@ -595,7 +593,7 @@ class HierarchicalShmCpuAllReduce:
         )
 
         # Step 1: Discover node grouping via rank 0 over P2P.
-        fp = _d15_local_node_fingerprint(rank, world_size)
+        fp = _local_node_fingerprint(rank, world_size)
         fp_t = torch.tensor(list(fp), dtype=torch.uint8)
         if rank == 0:
             all_fps = [fp]
@@ -668,8 +666,8 @@ class HierarchicalShmCpuAllReduce:
         )
         shm: shared_memory.SharedMemory | None = None
         created_shm = False
-        listen_sock: _d15_socket.socket | None = None
-        peer_sockets: dict[int, _d15_socket.socket] = {}
+        listen_sock: socket.socket | None = None
+        peer_sockets: dict[int, socket.socket] = {}
         local_ok = False
 
         try:
@@ -735,18 +733,14 @@ class HierarchicalShmCpuAllReduce:
             mesh_ok = True
             if local_rank == 0:
                 try:
-                    bind_ip = _d15_resolve_bind_ipv4()
-                    listen_sock = _d15_socket.socket(
-                        _d15_socket.AF_INET, _d15_socket.SOCK_STREAM
-                    )
-                    listen_sock.setsockopt(
-                        _d15_socket.SOL_SOCKET, _d15_socket.SO_REUSEADDR, 1
-                    )
+                    bind_ip = _resolve_bind_ipv4()
+                    listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     listen_sock.bind((bind_ip, 0))
                     listen_sock.listen(num_nodes)
                     port = int(listen_sock.getsockname()[1])
-                    ip_bytes = _d15_socket.inet_aton(bind_ip)
-                    ep = _d15_struct.pack("!4sH", ip_bytes, port)
+                    ip_bytes = socket.inet_aton(bind_ip)
+                    ep = struct.pack("!4sH", ip_bytes, port)
                 except OSError:
                     ep = bytes(6)
                     mesh_ok = False
@@ -770,11 +764,11 @@ class HierarchicalShmCpuAllReduce:
                     w.wait(_remaining_timeout(deadline))
                 for ni, rbuf in recv_bufs.items():
                     raw_ep = bytes(rbuf.tolist())
-                    peer_ip_b, peer_port = _d15_struct.unpack("!4sH", raw_ep)
+                    peer_ip_b, peer_port = struct.unpack("!4sH", raw_ep)
                     if peer_port == 0:
                         mesh_ok = False
                     else:
-                        endpoints[ni] = (_d15_socket.inet_ntoa(peer_ip_b), peer_port)
+                        endpoints[ni] = (socket.inet_ntoa(peer_ip_b), peer_port)
 
                 if mesh_ok and listen_sock is not None:
                     # Connect to higher-indexed leaders; accept from lower-indexed.
@@ -789,7 +783,7 @@ class HierarchicalShmCpuAllReduce:
                         )
                         for peer_ni in range(node_idx + 1, num_nodes):
                             pip, pport = endpoints[peer_ni]
-                            cs = _d15_socket.create_connection(
+                            cs = socket.create_connection(
                                 (pip, pport),
                                 timeout=(
                                     max(1.0, deadline - time.monotonic())
@@ -797,16 +791,16 @@ class HierarchicalShmCpuAllReduce:
                                     else 15.0
                                 ),
                             )
-                            _d15_tune_socket(cs)
-                            cs.sendall(_d15_struct.pack("!I", node_idx))
+                            _tune_socket(cs)
+                            cs.sendall(struct.pack("!I", node_idx))
                             cs.setblocking(False)
                             peer_sockets[peer_ni] = cs
                         for _ in range(node_idx):
                             conn, _ = listen_sock.accept()
-                            _d15_tune_socket(conn)
+                            _tune_socket(conn)
                             conn.setblocking(False)
-                            hdr = _d15_recv_exact(conn, 4, deadline)
-                            (peer_ni,) = _d15_struct.unpack("!I", hdr)
+                            hdr = _recv_exact(conn, 4, deadline)
+                            (peer_ni,) = struct.unpack("!I", hdr)
                             peer_sockets[peer_ni] = conn
                         if len(peer_sockets) != num_nodes - 1:
                             mesh_ok = False
@@ -861,17 +855,15 @@ class HierarchicalShmCpuAllReduce:
         raw = local_sum.view(np.uint8)
         nbytes = int(raw.size)
         msg_len = 8 + nbytes
-        _d15_struct.pack_into("<Q", self._send_buf, 0, generation)
+        struct.pack_into("<Q", self._send_buf, 0, generation)
         if nbytes:
             self._send_buf[8:msg_len] = raw.tobytes()
         send_mv = memoryview(self._send_buf)[:msg_len]
 
-        deadline = (
-            time.monotonic() + timeout_s if timeout_s is not None else None
-        )
+        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
         # Blast all sends simultaneously (1 RTT across all peer leaders).
         for peer_ni in sorted(self._peer_sockets):
-            _d15_send_all(self._peer_sockets[peer_ni], send_mv, deadline)
+            _send_all(self._peer_sockets[peer_ni], send_mv, deadline)
 
         # Busy-poll non-blocking recvs from all peer leaders; fall back to
         # select() after _HSHM_NET_SPIN_THRESHOLD_S to avoid CPU burn on stalls.
@@ -898,9 +890,7 @@ class HierarchicalShmCpuAllReduce:
                         break
                 if self._quickack is not None and progressed:
                     with contextlib.suppress(OSError):
-                        sock.setsockopt(
-                            _d15_socket.IPPROTO_TCP, self._quickack, 1
-                        )
+                        sock.setsockopt(socket.IPPROTO_TCP, self._quickack, 1)
                 pending[peer_ni] = got
                 if got >= msg_len:
                     done_peers.append(peer_ni)
@@ -929,7 +919,7 @@ class HierarchicalShmCpuAllReduce:
                 wait = _IDLE_POLL_SLEEP_S
                 if deadline is not None:
                     wait = min(wait, max(0.0, deadline - now))
-                _d15_select.select(socks, [], [], wait)
+                select.select(socks, [], [], wait)
 
         # Sum in fixed node_idx order (0..num_nodes-1) for bitwise determinism.
         total = np.zeros_like(local_sum)
@@ -938,7 +928,7 @@ class HierarchicalShmCpuAllReduce:
                 total += local_sum
             else:
                 buf = self._peer_bufs[ni]
-                (peer_gen,) = _d15_struct.unpack_from("<Q", buf, 0)
+                (peer_gen,) = struct.unpack_from("<Q", buf, 0)
                 if peer_gen != generation:
                     raise RuntimeError(
                         f"DP sync generation mismatch from node {ni}: "
@@ -1098,15 +1088,13 @@ def get_shm_cpu_all_reduce(
             return None
 
     # Skip single-node SHM when virtual-node test mode forces multi-node path.
-    force_vnodes = (
-        envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1
-    )
+    force_vnodes = envs.VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1
     shm: ShmCpuAllReduce | HierarchicalShmCpuAllReduce | None = (
         None
         if force_vnodes
         else ShmCpuAllReduce.try_create(group, gloo_all_reduce_fn, timeout=timeout)
     )
-    if shm is None and _d15_fast_dp_sync_enabled():
+    if shm is None and _fast_dp_sync_enabled():
         shm = HierarchicalShmCpuAllReduce.try_create(
             group, gloo_all_reduce_fn, timeout=timeout
         )

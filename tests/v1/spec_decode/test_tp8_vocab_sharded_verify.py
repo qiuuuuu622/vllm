@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU numerical-parity and communication-byte tests for Pure-TP8 DSpark
 vocab-sharded verification, 2-launch split-row Top-P, and vocab-sharded Markov
-drafting (`VLLM_D27_TP8_SHARDED_VERIFY`).
+drafting (`VLLM_DSPARK_VOCAB_SHARDED_VERIFY`).
 
 Runs all TP ranks concurrently in-process via barrier-synchronized collectives so
 every rank only sees its own `[N, shard_width]` slice of the vocabulary.
@@ -1037,7 +1037,7 @@ def test_tp8_dsv41_real_vocab_comm_bytes_reduction() -> None:
 
 def test_vocab_sharded_single_token_sample_and_gating(monkeypatch) -> None:
     """Single-token sampling parity + opt-in env default + fallback gating."""
-    assert envs.VLLM_D27_TP8_SHARDED_VERIFY is False
+    assert envs.VLLM_DSPARK_VOCAB_SHARDED_VERIFY is False
 
     tp_size = 4
     vocab_size = 512
@@ -1096,7 +1096,7 @@ def test_vocab_sharded_single_token_sample_and_gating(monkeypatch) -> None:
         )
         is None
     )
-    monkeypatch.setenv("VLLM_D27_TP8_SHARDED_VERIFY", "1")
+    monkeypatch.setenv("VLLM_DSPARK_VOCAB_SHARDED_VERIFY", "1")
     lay = resolve_dspark_vocab_shard_layout(
         fake_vllm_cfg, fake_model, None, tp_rank=0, tp_size=8
     )

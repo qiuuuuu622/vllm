@@ -362,7 +362,7 @@ def launch_boundary_cache_load(
     pm_u8 = pre_mix.view(torch.uint8)
     num_tokens = int(slot_mapping.shape[0])
     if split_mode is None:
-        split_mode = envs.VLLM_D20_BOUNDARY_LOAD_SPLIT
+        split_mode = envs.VLLM_DSV41_BOUNDARY_LOAD_SPLIT
     if split_mode <= 0:
         _load_boundary_cache_kernel[(num_tokens, local_shards)](
             kv_cache,
@@ -944,7 +944,7 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
             )
         assert self.kv_cache.numel() > 0, "DeepseekV4BoundaryCache is not bound."
         num_tokens = int(slot_mapping.shape[0])
-        use_fused = envs.VLLM_D19_BOUNDARY_LOAD_FUSED
+        use_fused = envs.VLLM_DSV41_BOUNDARY_LOAD_FUSED
         if (
             use_fused
             and HAS_TRITON
@@ -997,9 +997,7 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
                 from vllm.models.common.ops.sequence_parallel import tp_all_gather
 
                 gathered = tp_all_gather(
-                    res_shard.reshape(
-                        num_tokens, self.hc_mult * self.local_hidden_size
-                    )
+                    res_shard.reshape(num_tokens, self.hc_mult * self.local_hidden_size)
                 )
                 residual = (
                     gathered.view(
@@ -1028,7 +1026,7 @@ class DeepseekV4BoundaryCache(nn.Module, AttentionLayerBase):
         without reading or mutating any live KV-cache block."""
         if (
             self.kv_cache.numel() == 0
-            or not envs.VLLM_D19_BOUNDARY_LOAD_FUSED
+            or not envs.VLLM_DSV41_BOUNDARY_LOAD_FUSED
             or not HAS_TRITON
             or not self.kv_cache.is_cuda
             or self.kv_cache.ndim != 4

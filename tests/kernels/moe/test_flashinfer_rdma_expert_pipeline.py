@@ -2721,7 +2721,7 @@ def test_dsv41_moe_take_mxfp8_rows_enables_prequant_for_expert_pipeline(
     assert gate_up.prequantized_input is expect_prequant
 
 
-def test_expert_pipeline_d10_accumulate_shared_and_deferred_mhc(monkeypatch) -> None:
+def test_expert_pipeline_accumulate_shared_and_deferred_mhc(monkeypatch) -> None:
     """D10A + D10B: verify C0/C1 accumulate directly into `shared_experts`
     ready output (eliminating post-C1 add) and deferred `mhc_coefficients`
     fires during D0 right after `shared_experts`."""

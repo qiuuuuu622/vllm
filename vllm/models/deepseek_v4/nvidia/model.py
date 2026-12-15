@@ -204,12 +204,12 @@ class DeepseekV4MLP(nn.Module):
         self._fused_gated_mlp: bool = False
         self._can_fuse_down_proj_mxfp8: bool = False
 
-    def _d18_shared_silu_mxfp8_enabled(self) -> bool:
-        # D18_PREFILL_QUANT_FUSION
+    def _shared_experts_silu_mxfp8_enabled(self) -> bool:
+        # VLLM_PREFILL_QUANT_FUSION
 
-        if not envs.VLLM_D18_PREFILL_QUANT_FUSION:
+        if not envs.VLLM_PREFILL_QUANT_FUSION:
             return False
-        return envs.VLLM_D18_SHARED_SILU_MXFP8
+        return envs.VLLM_SHARED_EXPERTS_SILU_MXFP8
 
     def process_weights_after_loading(self) -> None:
         act = self.act_fn
@@ -230,12 +230,12 @@ class DeepseekV4MLP(nn.Module):
         )
         self._can_fuse_down_proj_mxfp8 = False
         allow_padded_k_mxfp8 = (
-            envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
+            envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
             and self._down_proj_padded_k > 0
             and padded_k_weight is not None
         )
         if (
-            self._d18_shared_silu_mxfp8_enabled()
+            self._shared_experts_silu_mxfp8_enabled()
             and (self._down_proj_padded_k == 0 or allow_padded_k_mxfp8)
             and type(self.down_proj) is RowParallelLinear
             and self.down_proj.input_is_parallel
@@ -295,11 +295,11 @@ class DeepseekV4MLP(nn.Module):
             else int(x.shape[0])
         )
         padded_k_mxfp8 = (
-            self._down_proj_padded_k > 0 and envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
+            self._down_proj_padded_k > 0 and envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
         )
         use_fused_silu_mxfp8 = (
             self._can_fuse_down_proj_mxfp8
-            and self._d18_shared_silu_mxfp8_enabled()
+            and self._shared_experts_silu_mxfp8_enabled()
             and (self._down_proj_padded_k == 0 or padded_k_mxfp8)
             and num_rows > SM12X_DECODE_GEMV.max_rows
             and not torch.compiler.is_compiling()
@@ -325,20 +325,18 @@ class DeepseekV4MLP(nn.Module):
         fused_padded_w = self._down_proj_padded_k if padded_k_mxfp8 else 0
         striped_act: QuantizedActivation | None = None
         if (
-            envs.VLLM_D26_PREFILL_QUANT_OPT
+            envs.VLLM_PREFILL_POST_GEMM_QUANT
             and use_fused_silu_mxfp8
             and num_rows >= 9216
-            and not getattr(
-                self.gate_up_proj, "requires_unquantized_input", False
-            )
+            and not getattr(self.gate_up_proj, "requires_unquantized_input", False)
             and not getattr(self.gate_up_proj, "gather_output", False)
         ):
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                try_d26_l2_striped_gate_up_silu_mxfp8,
+                try_l2_striped_gate_up_silu_mxfp8,
             )
 
             if isinstance(self.act_fn, SiluAndMulWithClamp):
-                striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
+                striped_act = try_l2_striped_gate_up_silu_mxfp8(
                     self.gate_up_proj,
                     x,
                     clamped=True,
@@ -348,7 +346,7 @@ class DeepseekV4MLP(nn.Module):
                     padded_width=fused_padded_w,
                 )
             else:
-                striped_act = try_d26_l2_striped_gate_up_silu_mxfp8(
+                striped_act = try_l2_striped_gate_up_silu_mxfp8(
                     self.gate_up_proj,
                     x,
                     clamped=False,
@@ -429,9 +427,7 @@ class DeepseekV4MLP(nn.Module):
             use_fused_silu_mxfp8=use_fused_silu_mxfp8,
         )
 
-    def forward_down_proj(
-        self, x: torch.Tensor | QuantizedActivation
-    ) -> torch.Tensor:
+    def forward_down_proj(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         """Phase 2 of split shared-expert overlap: `down_proj` (w2)."""
         out, _ = self.down_proj(x)
         return out

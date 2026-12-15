@@ -208,7 +208,7 @@ def test_pace_peer_async_kv_load_suppresses_solo_escalation():
         ([8192, 8192, 8192, 8192], 0, None, "saturated"),
     ],
 )
-def test_pace_dp4_skew_matrix_and_d22_c2_preservation(
+def test_pace_dp4_skew_matrix_and_c2_preservation(
     demands: list[int],
     dp_rank: int,
     expected_cap: int | None,
@@ -220,7 +220,7 @@ def test_pace_dp4_skew_matrix_and_d22_c2_preservation(
     assert cap == expected_cap
     assert reason == expected_reason
 
-    # Verify effective global tokens preserve D22_HUMMING_PREFILL_C2 (sum >= 6401
+    # Verify effective global tokens preserve VLLM_HUMMING_MASKED_PREFILL_2CTA (sum >= 6401
     # for E_local=100, prefill_cut=12801) whenever at least 2 ranks have >=2K work.
     if sum(1 for d in demands if d >= 2048) >= 2:
         effective = []
@@ -320,12 +320,30 @@ def test_pacer_local_row_is_strictly_read_only_and_tracks_async_loads():
     # Running prefill (1500 rem) + running decode + in-flight remote KV +
     # finished remote KV (700 rem) + waiting async load + waiting compute (1000).
     sched.running = [
-        _FakeReq("run_pf", num_tokens=5000, num_computed_tokens=3500, status=RequestStatus.RUNNING),
-        _FakeReq("run_dec", num_tokens=100, num_computed_tokens=99, status=RequestStatus.RUNNING, is_prefill_chunk=False),
+        _FakeReq(
+            "run_pf",
+            num_tokens=5000,
+            num_computed_tokens=3500,
+            status=RequestStatus.RUNNING,
+        ),
+        _FakeReq(
+            "run_dec",
+            num_tokens=100,
+            num_computed_tokens=99,
+            status=RequestStatus.RUNNING,
+            is_prefill_chunk=False,
+        ),
     ]
     sched.kv_holding_waiting = [
-        _FakeReq("kv_inflight", num_tokens=4000, status=RequestStatus.WAITING_FOR_REMOTE_KVS),
-        _FakeReq("kv_done", num_tokens=4000, num_computed_tokens=3300, status=RequestStatus.WAITING_FOR_REMOTE_KVS),
+        _FakeReq(
+            "kv_inflight", num_tokens=4000, status=RequestStatus.WAITING_FOR_REMOTE_KVS
+        ),
+        _FakeReq(
+            "kv_done",
+            num_tokens=4000,
+            num_computed_tokens=3300,
+            status=RequestStatus.WAITING_FOR_REMOTE_KVS,
+        ),
     ]
     sched.finished_recving_kv_req_ids = {"kv_done"}
     sched.waiting = [
@@ -394,8 +412,7 @@ def test_dp4_lockstep_simulation_eliminates_barrier_skew_without_deadlock():
         arr_idx = 0
         queues: list[list[list[int]]] = [[] for _ in range(4)]
         policies = [
-            dpp.DPPrefillPacePolicy(max_budget=8192, chunk_unit=2048)
-            for _ in range(4)
+            dpp.DPPrefillPacePolicy(max_budget=8192, chunk_unit=2048) for _ in range(4)
         ]
         now_s = 0.0
         step_skews_tok: list[int] = []
@@ -721,8 +738,12 @@ def test_residual_sjf_adaptive_aged_cures_cold_p90_starvation(monkeypatch):
         2000,
         rsjf.AdaptiveAgedConfig(max_fraction=0.80, ramp_mult=2.0, starvation_mult=2.0),
     )
-    assert p99_opt < p99_base * 0.70, f"P99 did not drop: {p99_opt:.0f} vs {p99_base:.0f}"
-    assert max_opt < max_base * 0.75, f"Max did not drop: {max_opt:.0f} vs {max_base:.0f}"
+    assert p99_opt < p99_base * 0.70, (
+        f"P99 did not drop: {p99_opt:.0f} vs {p99_base:.0f}"
+    )
+    assert max_opt < max_base * 0.75, (
+        f"Max did not drop: {max_opt:.0f} vs {max_base:.0f}"
+    )
     assert p50_opt < 3770.0, f"P50 breached 3770ms SLO: {p50_opt:.0f}"
     assert p90_opt < 10000.0, f"P90 breached 10000ms SLO: {p90_opt:.0f}"
 
@@ -736,11 +757,17 @@ def test_residual_sjf_adaptive_aged_express_warm_turn_not_blocked_by_multi_chunk
     now = 100.0
     monkeypatch.setattr(rsjf.time, "time", lambda: now)
     c1 = _FakeReq(
-        "c1", num_tokens=91000, num_computed_tokens=8192, arrival_time=94.0,
+        "c1",
+        num_tokens=91000,
+        num_computed_tokens=8192,
+        arrival_time=94.0,
         status=RequestStatus.RUNNING,
     )
     c2 = _FakeReq(
-        "c2", num_tokens=91000, num_computed_tokens=8192, arrival_time=95.0,
+        "c2",
+        num_tokens=91000,
+        num_computed_tokens=8192,
+        arrival_time=95.0,
         status=RequestStatus.RUNNING,
     )
     warm = _FakeReq("warm", num_tokens=3072, arrival_time=99.9)
@@ -797,7 +824,7 @@ def test_pacer_and_hold_dp_state_row_composition():
 # ---------------------------------------------------------------------------
 
 
-def test_d24_env_vars_registered_default_off_and_classified():
+def test_env_vars_registered_default_off_and_classified():
     envs_src = (_REPO_ROOT / "vllm/envs.py").read_text()
     envs_tree = ast.parse(envs_src)
     env_dict_keys: set[str] = set()
@@ -818,12 +845,12 @@ def test_d24_env_vars_registered_default_off_and_classified():
                     env_dict_keys.add(k.value)
 
     cf = _load_direct("_d24_compile_factors", "vllm/envs_compile_factors.py")
-    expected_compile = {"VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK"}
+    expected_compile = {"VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK"}
     expected_not_compile = {
-        "VLLM_D24_DP_PREFILL_PACE",
-        "VLLM_D24_DP_PREFILL_PACE_CONFIG",
-        "VLLM_D24_SJF_ADAPTIVE_AGED",
-        "VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG",
+        "VLLM_DP_PREFILL_PACE",
+        "VLLM_DP_PREFILL_PACE_CONFIG",
+        "VLLM_SJF_ADAPTIVE_AGED",
+        "VLLM_SJF_ADAPTIVE_AGED_CONFIG",
     }
     all_new = expected_compile | expected_not_compile
     assert all_new <= env_dict_keys
@@ -834,6 +861,9 @@ def test_d24_env_vars_registered_default_off_and_classified():
     # Verify every new env var is actually read in vllm/ and defaults to OFF/empty.
     for name in all_new:
         assert f'"{name}"' in envs_src
-    assert 'os.environ.get("VLLM_D24_DP_PREFILL_PACE", "0")' in envs_src
-    assert 'os.environ.get("VLLM_D24_CHUNK_PIPELINE_SINGLE_CHUNK", "0")' in envs_src
-    assert 'os.environ.get("VLLM_D24_SJF_ADAPTIVE_AGED", "0")' in envs_src
+    assert 'os.environ.get("VLLM_DP_PREFILL_PACE", "0")' in envs_src
+    assert (
+        'os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK", "0")'
+        in envs_src
+    )
+    assert 'os.environ.get("VLLM_SJF_ADAPTIVE_AGED", "0")' in envs_src

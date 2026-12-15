@@ -237,7 +237,7 @@ def get_adaptive_spec_profile(name: str) -> AdaptiveSpecLadderConfig:
     canonical = _PROFILE_ALIASES.get(norm, norm)
     if canonical not in ADAPTIVE_SPEC_PROFILES:
         raise ValueError(
-            f"Unknown VLLM_D23_ADAPTIVE_SPEC_CONFIG profile {name!r}. "
+            f"Unknown VLLM_ADAPTIVE_SPEC_LADDER_CONFIG profile {name!r}. "
             f"Supported profiles: {sorted(ADAPTIVE_SPEC_PROFILES)}."
         )
     return ADAPTIVE_SPEC_PROFILES[canonical]
@@ -278,14 +278,12 @@ def check_multi_dp_adaptive_safety(
         if allow_multi_dp_async:
             return (
                 True,
-                msg
-                + "Proceeding because allow_multi_dp_async=1 was explicitly set.",
+                msg + "Proceeding because allow_multi_dp_async=1 was explicitly set.",
             )
         return (
             False,
-            msg
-            + "Falling back to static schedule (set allow_multi_dp_async=1 in "
-            "VLLM_D23_ADAPTIVE_SPEC_CONFIG to override, or use a uniform static K "
+            msg + "Falling back to static schedule (set allow_multi_dp_async=1 in "
+            "VLLM_ADAPTIVE_SPEC_LADDER_CONFIG to override, or use a uniform static K "
             "from recommend_uniform_k()).",
         )
     return (
@@ -397,7 +395,7 @@ def recommend_uniform_k(
 
 
 def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
-    """Parse ``VLLM_D23_ADAPTIVE_SPEC_CONFIG`` from ``key=val,...`` or JSON.
+    """Parse ``VLLM_ADAPTIVE_SPEC_LADDER_CONFIG`` from ``key=val,...`` or JSON.
 
     Supports ``profile=pure_tp8_sm120|ep24_sm120|ep16_sm120`` as a base preset
     combined with explicit numeric or boolean overrides.
@@ -409,7 +407,7 @@ def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
     if text.startswith("{"):
         parsed = json.loads(text)
         if not isinstance(parsed, dict):
-            raise ValueError("VLLM_D23_ADAPTIVE_SPEC_CONFIG JSON must be an object.")
+            raise ValueError("VLLM_ADAPTIVE_SPEC_LADDER_CONFIG JSON must be an object.")
         items: dict[str, Any] = parsed
     else:
         items = {}
@@ -419,7 +417,7 @@ def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
                 continue
             if "=" not in entry:
                 raise ValueError(
-                    f"Invalid VLLM_D23_ADAPTIVE_SPEC_CONFIG entry {entry!r}; "
+                    f"Invalid VLLM_ADAPTIVE_SPEC_LADDER_CONFIG entry {entry!r}; "
                     "expected key=value."
                 )
             key, val = entry.split("=", 1)
@@ -428,7 +426,7 @@ def parse_adaptive_spec_config(raw: str) -> AdaptiveSpecLadderConfig:
     unknown = sorted(set(items) - _ALL_CONFIG_KEYS)
     if unknown:
         raise ValueError(
-            f"Unknown VLLM_D23_ADAPTIVE_SPEC_CONFIG keys: {unknown}. "
+            f"Unknown VLLM_ADAPTIVE_SPEC_LADDER_CONFIG keys: {unknown}. "
             f"Supported keys: {sorted(_ALL_CONFIG_KEYS)}."
         )
 
@@ -617,7 +615,9 @@ class AdaptiveSpecLadderController:
         return self._num_transitions
 
     def allowed_depths(self, active_batch_size: int) -> tuple[int, ...]:
-        return self._allowed_by_batch[max(1, min(active_batch_size, self.max_batch_size))]
+        return self._allowed_by_batch[
+            max(1, min(active_batch_size, self.max_batch_size))
+        ]
 
     def observe_acceptance(
         self,
@@ -639,7 +639,9 @@ class AdaptiveSpecLadderController:
         self._num_observations += 1
         return self._p_ema
 
-    def _pick_best_k(self, batch_size: int, allowed: tuple[int, ...]) -> tuple[int, float]:
+    def _pick_best_k(
+        self, batch_size: int, allowed: tuple[int, ...]
+    ) -> tuple[int, float]:
         best_k = allowed[0]
         best_tpot = self.cost_model.expected_tpot(batch_size, best_k, self._p_ema)
         for k in allowed[1:]:
@@ -666,7 +668,11 @@ class AdaptiveSpecLadderController:
         bs = min(active_batch_size, self.max_batch_size)
         allowed = self._allowed_by_batch[bs]
         if not allowed:
-            return self._commit(self.static_lookup[bs]) if self.static_lookup[bs] != self._current_k else self._current_k
+            return (
+                self._commit(self.static_lookup[bs])
+                if self.static_lookup[bs] != self._current_k
+                else self._current_k
+            )
 
         # Hard CG invariant: clamp immediately if current_k is not captured for B.
         if self._current_k not in allowed:

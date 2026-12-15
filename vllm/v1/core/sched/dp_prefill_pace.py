@@ -13,7 +13,7 @@ Each DP rank piggybacks a compact 3-float `_PaceRankRow` onto the existing
 syncs, zero KV pin mutations). From the gathered peer demand, every rank
 deterministically bounds its next step's prefill token budget when peers are
 idle or light, stays completely uncapped under saturated balanced load (so full
-8K/12K batches hit large-M MoE kernels such as D22_HUMMING_PREFILL_C2), and
+8K/12K batches hit large-M MoE kernels such as VLLM_HUMMING_MASKED_PREFILL_2CTA), and
 escalates cleanly for persistent solo C=1 traffic.
 """
 
@@ -101,7 +101,7 @@ class DPPrefillPaceConfig:
 
 
 def parse_dp_prefill_pace_config(raw: str) -> DPPrefillPaceConfig:
-    """Parse ``VLLM_D24_DP_PREFILL_PACE_CONFIG`` from ``key=val,...`` or JSON."""
+    """Parse ``VLLM_DP_PREFILL_PACE_CONFIG`` from ``key=val,...`` or JSON."""
     text = raw.strip()
     if not text:
         return DPPrefillPaceConfig()
@@ -109,7 +109,7 @@ def parse_dp_prefill_pace_config(raw: str) -> DPPrefillPaceConfig:
     if text.startswith(("{", "[")):
         parsed = json.loads(text)
         if not isinstance(parsed, dict):
-            raise ValueError("VLLM_D24_DP_PREFILL_PACE_CONFIG JSON must be an object.")
+            raise ValueError("VLLM_DP_PREFILL_PACE_CONFIG JSON must be an object.")
         items: dict[str, Any] = parsed
     else:
         items = {}
@@ -119,7 +119,7 @@ def parse_dp_prefill_pace_config(raw: str) -> DPPrefillPaceConfig:
                 continue
             if "=" not in entry:
                 raise ValueError(
-                    f"Invalid VLLM_D24_DP_PREFILL_PACE_CONFIG entry {entry!r}; "
+                    f"Invalid VLLM_DP_PREFILL_PACE_CONFIG entry {entry!r}; "
                     "expected key=value."
                 )
             key, val = entry.split("=", 1)
@@ -128,7 +128,7 @@ def parse_dp_prefill_pace_config(raw: str) -> DPPrefillPaceConfig:
     unknown = sorted(set(items) - _ALL_CONFIG_KEYS)
     if unknown:
         raise ValueError(
-            f"Unknown VLLM_D24_DP_PREFILL_PACE_CONFIG keys: {unknown}. "
+            f"Unknown VLLM_DP_PREFILL_PACE_CONFIG keys: {unknown}. "
             f"Supported keys: {sorted(_ALL_CONFIG_KEYS)}."
         )
 
@@ -198,7 +198,9 @@ class DPPrefillPacePolicy:
         self._num_ranks = num_ranks
 
         parsed = [_PaceRankRow(*r) for r in rows]
-        demands = [max(0.0, min(float(self.max_budget), r.ready_tokens)) for r in parsed]
+        demands = [
+            max(0.0, min(float(self.max_budget), r.ready_tokens)) for r in parsed
+        ]
         my_demand = demands[dp_rank]
         peer_demands = [demands[i] for i in range(num_ranks) if i != dp_rank]
         peer_pending_loads = sum(
@@ -208,7 +210,7 @@ class DPPrefillPacePolicy:
         active_ranks = sum(1 for d in demands if d > 0.0)
 
         # Saturated balanced load: disengage completely so full batches hit
-        # peak throughput and large-M MoE kernels (e.g. D22_HUMMING_PREFILL_C2).
+        # peak throughput and large-M MoE kernels (e.g. VLLM_HUMMING_MASKED_PREFILL_2CTA).
         if peer_mean >= self.max_budget * self.config.saturate_ratio:
             self._solo_steps = 0
             self.step_token_cap = None

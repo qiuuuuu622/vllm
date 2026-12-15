@@ -209,8 +209,8 @@ def build_weight_cache_key(
             engram_config and engram_config.embedding_across_dp
         ),
         indexer_kv_dtype=vllm_config.attention_config.indexer_kv_dtype,
-        humming_w13_paired_gate_up=envs.VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8,
-        humming_w2_k288=envs.VLLM_D20_HUMMING_W2_K288,
+        humming_w13_paired_gate_up=envs.VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8,
+        humming_w2_k288=envs.VLLM_HUMMING_W2_EXACT_PAD_K,
     )
 
 

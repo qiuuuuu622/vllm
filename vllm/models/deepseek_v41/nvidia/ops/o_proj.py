@@ -122,7 +122,7 @@ def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
 
 
 def _is_b12x_mxfp8_rows(obj: Any) -> bool:
-    """OPT14B_CAKE_FUSED_MXFP8: fast check whether `obj` is a b12x `MXFP8Rows` bundle."""
+    """VLLM_CAKE_FUSED_MXFP8: fast check whether `obj` is a b12x `MXFP8Rows` bundle."""
     if isinstance(obj, torch.Tensor):
         return False
     wo = get_b12x_wo_mxfp8()
@@ -144,16 +144,16 @@ def dsv41_o_proj(
     use_default_wo_b = wo_b_proj is None
     wo_b_proj = wo_b_proj or layer._wo_b_proj
     if _is_b12x_mxfp8_rows(attn_out):
-        # OPT14B_CAKE_FUSED_MXFP8: fused CAKE epilogue already applied inv-RoPE and
+        # VLLM_CAKE_FUSED_MXFP8: fused CAKE epilogue already applied inv-RoPE and
         # quantized directly into grouped MXFP8Rows; skip
         # `_quantize_attention_inv_rope_to_tdg`.
         attn_layer: Any = layer
         mxfp8_rows: Any = attn_out
         rows_values: torch.Tensor = mxfp8_rows.values
         packed_a = attn_layer.wo_a.b12x_mxfp8_packed_weight
-        # OPT16_M16_ZEROPAD: recover logical token count when OPT14-B allocated
+        # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: recover logical token count when OPT14-B allocated
         # m_pad rows.
-        tokens = int(getattr(rows_values, "_opt16_m16_logical_m", rows_values.shape[0]))
+        tokens = int(getattr(rows_values, "_m16_logical_m", rows_values.shape[0]))
         if tokens == 0:
             z_empty = rows_values.new_empty(
                 (0, packed_a.num_groups * packed_a.out_features),

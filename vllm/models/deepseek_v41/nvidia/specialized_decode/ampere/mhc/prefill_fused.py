@@ -77,7 +77,7 @@ class PostPrenormFusedMma:
        `fn` (`hi + lo` 16-bit mantissa when `bf16_1x=False`, or single-BF16
        `hi` when `bf16_1x=True`) plus `sqrsum`, then reduces across 8 warps
        with zero-BC `STS.64`/`LDS.64` and `red.relaxed.gpu.global.add.f32`
-       into L2-hot `_accum_buf_d26` (`128 KB`).
+       into L2-hot `_prenorm_accum_buf` (`128 KB`).
     3. Drops `fence.acq_rel.gpu`, `ticket` atomics, and in-kernel Sinkhorn
        (`2` barriers/group instead of `3`), delegating deterministic RMSNorm,
        optional MXFP8 quantization, Sinkhorn, and `accum` self-reset to the
@@ -588,7 +588,7 @@ class CollapseNormStatsFinish:
       exact deterministic 10-warp tree-sum RMSNorm + optional MXFP8 quantization
       of `PostCollapseV2Prefetch` (`0-ULP` bit-exact `layer_input` & `mxfp8`).
     - In the same CTA (Warp 0, all 32 lanes convergent, predicated stores on
-      lanes `0..15`), reads and self-resets L2-hot `_accum_buf_d26` (`100 B/row`)
+      lanes `0..15`), reads and self-resets L2-hot `_prenorm_accum_buf` (`100 B/row`)
       and finishes `sigmoid` + 20-step Sinkhorn, eliminating `StatsFinishV2`.
     """
 
@@ -815,7 +815,7 @@ class CollapseNormStatsFinish:
                 store_u32(mxfp8_scales_swizzled + Int64(pad_off), fill_val)
                 word = word + stride_words
 
-        # Warp 0 finishes this row's Sinkhorn + self-resets `_accum_buf_d26`
+        # Warp 0 finishes this row's Sinkhorn + self-resets `_prenorm_accum_buf`
         # (warp-uniform branch; all 32 lanes execute shuffles/votes convergently).
         if tid < Int32(32):
             e = tid % Int32(16)

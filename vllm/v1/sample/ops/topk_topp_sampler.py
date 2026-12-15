@@ -214,7 +214,7 @@ def apply_top_k_top_p(
     p: torch.Tensor | None,
     temperature: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply top-k and/or top-p masking to logits.  # D15_BF16_SAMPLER"""
+    """Apply top-k and/or top-p masking to logits."""
     if p is None and k is None:
         return logits
 

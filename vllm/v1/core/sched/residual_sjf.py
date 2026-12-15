@@ -64,7 +64,7 @@ class AdaptiveAgedConfig:
 
 
 def parse_adaptive_aged_config(raw: str) -> AdaptiveAgedConfig:
-    """Parse ``VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG`` from ``key=val,...`` or JSON."""
+    """Parse ``VLLM_SJF_ADAPTIVE_AGED_CONFIG`` from ``key=val,...`` or JSON."""
     text = raw.strip()
     if not text:
         return AdaptiveAgedConfig()
@@ -72,7 +72,7 @@ def parse_adaptive_aged_config(raw: str) -> AdaptiveAgedConfig:
     if text.startswith(("{", "[")):
         parsed = json.loads(text)
         if not isinstance(parsed, dict):
-            raise ValueError("VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG JSON must be an object.")
+            raise ValueError("VLLM_SJF_ADAPTIVE_AGED_CONFIG JSON must be an object.")
         items: dict[str, Any] = parsed
     else:
         items = {}
@@ -82,7 +82,7 @@ def parse_adaptive_aged_config(raw: str) -> AdaptiveAgedConfig:
                 continue
             if "=" not in entry:
                 raise ValueError(
-                    f"Invalid VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG entry {entry!r}; "
+                    f"Invalid VLLM_SJF_ADAPTIVE_AGED_CONFIG entry {entry!r}; "
                     "expected key=value."
                 )
             key, val = entry.split("=", 1)
@@ -91,7 +91,7 @@ def parse_adaptive_aged_config(raw: str) -> AdaptiveAgedConfig:
     unknown = sorted(set(items) - _ADAPTIVE_AGED_KEYS)
     if unknown:
         raise ValueError(
-            f"Unknown VLLM_D24_SJF_ADAPTIVE_AGED_CONFIG keys: {unknown}. "
+            f"Unknown VLLM_SJF_ADAPTIVE_AGED_CONFIG keys: {unknown}. "
             f"Supported keys: {sorted(_ADAPTIVE_AGED_KEYS)}."
         )
 

@@ -7,7 +7,7 @@
 3. Startup JIT warmups for all 5 scoring-window spikes (D16 LMHead, topk_topp
    BF16 _levels/_filter/_CAPACITY, BF16 rejection _resample, boundary_cache load).
 4. 3-Wave RDMA asymmetric Comm GreenCtx, C_last stream selection, and
-   VLLM_D16_OVERLAP_INDEXER_WQB=4 3-stream DAG overlap.
+   VLLM_DSV41_OVERLAP_INDEXER_WQ_B=4 3-stream DAG overlap.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ class _FakeMXFP8Rows:
     scale_mma: torch.Tensor
 
 
-def test_cake_d25b_max_chunks_fallback_and_detection(
+def test_cake_max_chunks_fallback_and_detection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Without D25-B export: safely falls back to 16.
@@ -60,20 +60,20 @@ def test_cake_d25b_max_chunks_fallback_and_detection(
     monkeypatch.setitem(
         sys.modules, "flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed", fake_cake
     )
-    assert fs_mod._d25_cake_fused_mxfp8_max_chunks() == 16
-    assert fs_mod._d25_cake_fused_mxfp8_width_ok(128, 512, 16)
-    assert not fs_mod._d25_cake_fused_mxfp8_width_ok(128, 1024, 16)
-    assert not fs_mod._d25_cake_fused_mxfp8_width_ok(256, 512, 16)
+    assert fs_mod._cake_fused_mxfp8_max_chunks() == 16
+    assert fs_mod._cake_fused_mxfp8_width_ok(128, 512, 16)
+    assert not fs_mod._cake_fused_mxfp8_width_ok(128, 1024, 16)
+    assert not fs_mod._cake_fused_mxfp8_width_ok(256, 512, 16)
 
-    # With D25-B FLASHINFER_D25_CAKE_FUSED_LONG_TOPK=1 returning 128:
+    # With D25-B FLASHINFER_CAKE_FUSED_LONG_TOPK=1 returning 128:
     fake_cake.cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_max_chunks = (  # type: ignore[attr-defined]
         lambda: 128
     )
-    assert fs_mod._d25_cake_fused_mxfp8_max_chunks() == 128
-    assert fs_mod._d25_cake_fused_mxfp8_width_ok(128, 2048, 128)
-    assert fs_mod._d25_cake_fused_mxfp8_width_ok(256, 4096, 128)
-    assert not fs_mod._d25_cake_fused_mxfp8_width_ok(128, 8192, 128)  # 2+128=130 > 128
-    assert not fs_mod._d25_cake_fused_mxfp8_width_ok(126, 512, 128)  # %4 != 0
+    assert fs_mod._cake_fused_mxfp8_max_chunks() == 128
+    assert fs_mod._cake_fused_mxfp8_width_ok(128, 2048, 128)
+    assert fs_mod._cake_fused_mxfp8_width_ok(256, 4096, 128)
+    assert not fs_mod._cake_fused_mxfp8_width_ok(128, 8192, 128)  # 2+128=130 > 128
+    assert not fs_mod._cake_fused_mxfp8_width_ok(126, 512, 128)  # %4 != 0
 
 
 def test_cake_splits_ok_respects_min_tokens_override(
@@ -85,28 +85,28 @@ def test_cake_splits_ok_respects_min_tokens_override(
             return (2, 5)
         return (1, 10)
 
-    monkeypatch.delenv("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", raising=False)
-    assert not fs_mod._d25_cake_fused_mxfp8_splits_ok(
+    monkeypatch.delenv("VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS", raising=False)
+    assert not fs_mod._cake_fused_mxfp8_splits_ok(
         210, 128, 512, 188, False, _fake_plan_splits, max_chunks=16
     )
-    assert fs_mod._d25_cake_fused_mxfp8_splits_ok(
+    assert fs_mod._cake_fused_mxfp8_splits_ok(
         240, 128, 512, 188, False, _fake_plan_splits, max_chunks=16
     )
 
-    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
     # T=210, 228, 128 now stay on fused_mxfp8; tiny T=32 still splits.
-    assert fs_mod._d25_cake_fused_mxfp8_splits_ok(
+    assert fs_mod._cake_fused_mxfp8_splits_ok(
         210, 128, 512, 188, False, _fake_plan_splits, max_chunks=16
     )
-    assert fs_mod._d25_cake_fused_mxfp8_splits_ok(
+    assert fs_mod._cake_fused_mxfp8_splits_ok(
         128, 128, 512, 188, False, _fake_plan_splits, max_chunks=16
     )
-    assert not fs_mod._d25_cake_fused_mxfp8_splits_ok(
+    assert not fs_mod._cake_fused_mxfp8_splits_ok(
         32, 128, 512, 188, False, _fake_plan_splits, max_chunks=16
     )
     # allow_small_for_min_tokens=True must override MIN_TOKENS=64 so PIECEWISE /
     # mixed small batches are not silently blocked by MIN_TOKENS.
-    assert fs_mod._d25_cake_fused_mxfp8_splits_ok(
+    assert fs_mod._cake_fused_mxfp8_splits_ok(
         32,
         128,
         512,
@@ -161,8 +161,8 @@ def test_breakable_cudagraph_weak_ref_mxfp8_rows(
         "vllm.compilation.breakable_cudagraph.weak_ref_tensor", _fake_weak_ref
     )
     vals = torch.zeros((16, 4096, 8), dtype=torch.float8_e4m3fn)
-    vals._opt16_m16_logical_m = 10  # type: ignore[attr-defined]
-    vals._opt16_scales_clean = True  # type: ignore[attr-defined]
+    vals._m16_logical_m = 10  # type: ignore[attr-defined]
+    vals._m16_scales_clean = True  # type: ignore[attr-defined]
     s_rows = torch.empty((0,), dtype=torch.uint8)
     s_mma = torch.zeros((32, 4, 1, 4, 32, 8), dtype=torch.uint8)
     rows = _FakeMXFP8Rows(values=vals, scale_rows=s_rows, scale_mma=s_mma)
@@ -170,8 +170,8 @@ def test_breakable_cudagraph_weak_ref_mxfp8_rows(
     weak_rows = _weak_ref_capture_arg(rows)
     assert isinstance(weak_rows, _FakeMXFP8Rows)
     assert len(seen_ptrs) == 3
-    assert getattr(weak_rows.values, "_opt16_m16_logical_m", None) == 10
-    assert getattr(weak_rows.values, "_opt16_scales_clean", None) is True
+    assert getattr(weak_rows.values, "_m16_logical_m", None) == 10
+    assert getattr(weak_rows.values, "_m16_scales_clean", None) is True
 
 
 def test_cake_mixed_forward_sparse_impl_offsets_and_tail_zeroing(
@@ -195,7 +195,9 @@ def test_cake_mixed_forward_sparse_impl_offsets_and_tail_zeroing(
         scale_mma=scale_mma,
     )
 
-    monkeypatch.setattr(fs_mod, "_is_b12x_mxfp8_rows", lambda obj: isinstance(obj, _FakeMXFP8Rows))
+    monkeypatch.setattr(
+        fs_mod, "_is_b12x_mxfp8_rows", lambda obj: isinstance(obj, _FakeMXFP8Rows)
+    )
 
     fused_calls: list[dict[str, Any]] = []
 
@@ -204,8 +206,13 @@ def test_cake_mixed_forward_sparse_impl_offsets_and_tail_zeroing(
 
     monkeypatch.setattr(
         fs_mod,
-        "_opt14b_get_cake_fused_fns",
-        lambda: (lambda: True, _fake_fused_fn, lambda **kw: (1, 10), lambda *a, **kw: (1, 64, 1)),
+        "_get_cake_fused_fns",
+        lambda: (
+            lambda: True,
+            _fake_fused_fn,
+            lambda **kw: (1, 10),
+            lambda *a, **kw: (1, 64, 1),
+        ),
     )
     monkeypatch.setattr(
         fs_mod,
@@ -227,7 +234,9 @@ def test_cake_mixed_forward_sparse_impl_offsets_and_tail_zeroing(
     layer.swa_cache_layer = SimpleNamespace(
         kv_cache=torch.zeros((2, 64, 528), dtype=torch.uint8)
     )
-    layer.rotary_emb = SimpleNamespace(cos_sin_cache=torch.zeros((1024, 64), dtype=torch.float32))
+    layer.rotary_emb = SimpleNamespace(
+        cos_sin_cache=torch.zeros((1024, 64), dtype=torch.float32)
+    )
     layer.scale = 1.0
     layer.attn_sink = torch.zeros(64, dtype=torch.float32)
     layer._as_sparse_cache = lambda x: x  # type: ignore[method-assign]
@@ -376,8 +385,8 @@ def test_metadata_graphs_dp1_stays_compact_and_respects_cap(
     assert (1, 8, 1, 8) in keys_dp1
     assert (35, 48, 35, 48) in keys_dp1
 
-    # Huge max_num_seqs under DP=16 respects VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS.
-    monkeypatch.setenv("VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS", "2000")
+    # Huge max_num_seqs under DP=16 respects VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS.
+    monkeypatch.setenv("VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS", "2000")
     cfg_big = _make_vllm_config(
         dp_size=16,
         max_num_seqs=256,
@@ -408,20 +417,18 @@ def test_metadata_graphs_empty_batch_key_returns_none() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfgs_m2 = sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=2)
-    cfgs_m3 = sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=3)
+def test_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfgs_m2 = sm120_bf16_lmhead.bf16_lm_head_tile_configs(129280, 7168, mode=2)
+    cfgs_m3 = sm120_bf16_lmhead.bf16_lm_head_tile_configs(129280, 7168, mode=3)
     assert len(cfgs_m2) == 8
     assert len(cfgs_m3) == 7
-    assert sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(129280, 7168, mode=1) == []
+    assert sm120_bf16_lmhead.bf16_lm_head_tile_configs(129280, 7168, mode=1) == []
 
-    # Verify warm_d16_bf16_lm_head compiles every unique config via mock.
-    monkeypatch.setattr(sm120_bf16_lmhead, "_d16_lmhead_registered_layers", [])
-    monkeypatch.setattr(sm120_bf16_lmhead, "_d16_lmhead_registered_shapes", set())
+    # Verify warm_bf16_lm_head compiles every unique config via mock.
+    monkeypatch.setattr(sm120_bf16_lmhead, "_lmhead_registered_layers", [])
+    monkeypatch.setattr(sm120_bf16_lmhead, "_lmhead_registered_shapes", set())
     monkeypatch.setattr(sm120_bf16_lmhead, "_cute_compiled_cache", {})
-    monkeypatch.setattr(
-        sm120_bf16_lmhead, "is_cutedsl_available", lambda _name: True
-    )
+    monkeypatch.setattr(sm120_bf16_lmhead, "is_cutedsl_available", lambda _name: True)
 
     fake_weight = SimpleNamespace(
         ndim=2,
@@ -432,13 +439,17 @@ def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> 
         is_contiguous=lambda: True,
     )
     # Register standalone shape directly and mock allocations + kernel launch.
-    sm120_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 129280, 7168, 2))
+    sm120_bf16_lmhead._lmhead_registered_shapes.add((0, 129280, 7168, 2))
     launched_cfgs: list[Any] = []
     monkeypatch.setattr(
-        torch, "empty", lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.bfloat16))
+        torch,
+        "empty",
+        lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.bfloat16)),
     )
     monkeypatch.setattr(
-        torch, "zeros", lambda shape, **kw: torch.ones(shape, dtype=kw.get("dtype", torch.bfloat16))
+        torch,
+        "zeros",
+        lambda shape, **kw: torch.ones(shape, dtype=kw.get("dtype", torch.bfloat16)),
     )
 
     def _fake_run(x: Any, w: Any, *, cfg: Any = None, out: Any = None) -> Any:
@@ -448,23 +459,25 @@ def test_d16_lmhead_tile_configs_and_warmup(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(sm120_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run)
     # Keep tiny shape so CPU allocation is instant.
-    sm120_bf16_lmhead._d16_lmhead_registered_shapes.clear()
-    sm120_bf16_lmhead._d16_lmhead_registered_shapes.add((0, 256, 64, 2))
+    sm120_bf16_lmhead._lmhead_registered_shapes.clear()
+    sm120_bf16_lmhead._lmhead_registered_shapes.add((0, 256, 64, 2))
 
     def _fake_run_small(x: Any, w: Any, *, cfg: Any = None, out: Any = None) -> Any:
         launched_cfgs.append(cfg)
         sm120_bf16_lmhead._cute_compiled_cache[(256, 64, cfg)] = object()
         return out
 
-    monkeypatch.setattr(sm120_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run_small)
-    compiled = sm120_bf16_lmhead.warm_d16_bf16_lm_head()
-    assert compiled == len(sm120_bf16_lmhead.d16_bf16_lm_head_tile_configs(256, 64, 2))
+    monkeypatch.setattr(
+        sm120_bf16_lmhead, "run_sm120_cute_bf16_lmhead", _fake_run_small
+    )
+    compiled = sm120_bf16_lmhead.warm_bf16_lm_head()
+    assert compiled == len(sm120_bf16_lmhead.bf16_lm_head_tile_configs(256, 64, 2))
     assert len(launched_cfgs) == compiled
     # Second call is a zero-work cache hit.
-    assert sm120_bf16_lmhead.warm_d16_bf16_lm_head() == 0
+    assert sm120_bf16_lmhead.warm_bf16_lm_head() == 0
     # Opt-out flag disables warmup.
-    monkeypatch.setenv("VLLM_D25_WARMUP_D16_LMHEAD", "0")
-    assert sm120_bf16_lmhead.warm_d16_bf16_lm_head() == 0
+    monkeypatch.setenv("VLLM_SM120_BF16_LMHEAD_WARMUP", "0")
+    assert sm120_bf16_lmhead.warm_bf16_lm_head() == 0
     del fake_weight
 
 
@@ -481,8 +494,8 @@ def test_topk_topp_warmup_inputs_include_bf16(monkeypatch: pytest.MonkeyPatch) -
     assert torch.float32 in dtypes
     assert torch.bfloat16 in dtypes
 
-    # Even with float32 model_config.dtype, VLLM_D15_BF16_SAMPLER=1 warms bf16.
-    monkeypatch.setenv("VLLM_D15_BF16_SAMPLER", "1")
+    # Even with float32 model_config.dtype, VLLM_BF16_SAMPLER=1 warms bf16.
+    monkeypatch.setenv("VLLM_BF16_SAMPLER", "1")
     cfg_fp32 = SimpleNamespace(
         model_config=SimpleNamespace(get_vocab_size=lambda: 129280, dtype=torch.float32)
     )
@@ -515,7 +528,7 @@ def test_boundary_cache_warmup_load_uses_pad_slot_and_both_dtypes(
     cache.model_dtype = torch.bfloat16
 
     monkeypatch.setattr(bc_mod, "HAS_TRITON", True)
-    monkeypatch.setattr(bc_mod.envs, "VLLM_D19_BOUNDARY_LOAD_FUSED", True)
+    monkeypatch.setattr(bc_mod.envs, "VLLM_DSV41_BOUNDARY_LOAD_FUSED", True)
     calls: list[tuple[torch.dtype, int]] = []
 
     def _fake_launch(kv, res_shard, pre_mix, slot_mapping, **kw: Any) -> None:
@@ -629,9 +642,7 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
         is_pooling_model=False,
         sampler=SimpleNamespace(use_fp64_gumbel=False),
         device=fake_device,
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16, get_vocab_size=lambda: 128
-        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, get_vocab_size=lambda: 128),
         scheduler_config=SimpleNamespace(max_num_seqs=64),
         speculative_config=SimpleNamespace(prefill_context_kv_only=False),
         speculator=SimpleNamespace(draft_logits=None),
@@ -651,7 +662,9 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
     assert compiled == 5
     assert cap_calls == [(fake_device, 128, (torch.float32, torch.bfloat16))]
     assert topk_calls == [(torch.bfloat16, True), (torch.bfloat16, False)]
-    assert [(c["apply_target_temp"], c["skip_masked_vocab_blocks"]) for c in rej_calls] == [
+    assert [
+        (c["apply_target_temp"], c["skip_masked_vocab_blocks"]) for c in rej_calls
+    ] == [
         (True, True),
         (False, True),
         (True, False),
@@ -664,7 +677,7 @@ def test_warmup_bf16_sampler_and_rejection_covers_all_variants(
 
 
 # ---------------------------------------------------------------------------
-# 4. 3-Wave RDMA asymmetric Comm GreenCtx & VLLM_D16_OVERLAP_INDEXER_WQB=4
+# 4. 3-Wave RDMA asymmetric Comm GreenCtx & VLLM_DSV41_OVERLAP_INDEXER_WQ_B=4
 # ---------------------------------------------------------------------------
 
 
@@ -706,7 +719,7 @@ def test_plan_disjoint_comm_group_sms_asymmetric(
     )
 
 
-def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
+def test_overlap_v4_3stream_dag_ordering_and_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     timeline: list[tuple[str, str]] = []
@@ -785,6 +798,7 @@ def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
         __call__=_op("compressor", torch.zeros(4, 16)),
         insert_cache=_op("compressor.insert_cache"),
     )
+
     # Callable SimpleNamespace requires a tiny class wrapper.
     class _FakeCompressor:
         def __call__(self, kv_score, positions):
@@ -836,19 +850,23 @@ def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
     pos = torch.arange(4)
 
     # Guard off when env != 4.
-    monkeypatch.setenv("VLLM_D16_OVERLAP_INDEXER_WQB", "2")
-    assert not layer._can_use_d16_overlap_v4(h)
+    monkeypatch.setenv("VLLM_DSV41_OVERLAP_INDEXER_WQ_B", "2")
+    assert not layer._can_use_overlap_v4(h)
 
     # Guard on when env == 4 and outside BreakableCUDAGraphCapture.
-    monkeypatch.setenv("VLLM_D16_OVERLAP_INDEXER_WQB", "4")
-    assert layer._can_use_d16_overlap_v4(h)
+    monkeypatch.setenv("VLLM_DSV41_OVERLAP_INDEXER_WQ_B", "4")
+    assert layer._can_use_overlap_v4(h)
 
     # Guard off inside BreakableCUDAGraphCapture (PIECEWISE safety).
-    monkeypatch.setattr(BreakableCUDAGraphCapture, "current", staticmethod(lambda: object()))
-    assert not layer._can_use_d16_overlap_v4(h)
-    monkeypatch.setattr(BreakableCUDAGraphCapture, "current", staticmethod(lambda: None))
+    monkeypatch.setattr(
+        BreakableCUDAGraphCapture, "current", staticmethod(lambda: object())
+    )
+    assert not layer._can_use_overlap_v4(h)
+    monkeypatch.setattr(
+        BreakableCUDAGraphCapture, "current", staticmethod(lambda: None)
+    )
 
-    out = layer._forward_d16_overlap_v4(h, pos)
+    out = layer._forward_overlap_v4(h, pos)
     assert out.shape == (4, 16)
 
     # Verify strict causal ordering on each stream:
@@ -895,7 +913,7 @@ def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
     timeline.clear()
     layer.compressor = None
     layer.indexer.owns_k = False
-    layer._forward_d16_overlap_v4(h, pos)
+    layer._forward_overlap_v4(h, pos)
     assert [op for s, op in timeline if s == "aux0"] == []
     assert [op for s, op in timeline if s == "aux1"] == [
         "wait:ev0",
@@ -908,13 +926,13 @@ def test_d16_overlap_v4_3stream_dag_ordering_and_guards(
     assert "wait:ev1" not in [op for s, op in timeline if s == "main"]
 
 
-def test_cake_mixed_piecewise_vl_guard_and_d25b_expansion(
+def test_cake_mixed_piecewise_vl_guard_and_expansion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VLLM_OPT14B_CAKE_FUSED_MXFP8", "1")
-    monkeypatch.setenv("VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE", "1")
-    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIXED", "1")
-    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_DECODE", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_MIXED", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
 
     layer = object.__new__(fs_mod.DeepseekV4FlashInferSM120Attention)
     torch.nn.Module.__init__(layer)
@@ -922,11 +940,16 @@ def test_cake_mixed_piecewise_vl_guard_and_d25b_expansion(
     layer.swa_cache_layer = SimpleNamespace(prefix="swa")
     layer.compressed_cache_prefix = "mla"
 
-    fake_fns = (lambda: True, lambda **kw: None, lambda **kw: (1, 10), lambda *a, **kw: (1, 64, 1))
+    fake_fns = (
+        lambda: True,
+        lambda **kw: None,
+        lambda **kw: (1, 10),
+        lambda *a, **kw: (1, 64, 1),
+    )
     monkeypatch.setattr(
         layer, "_can_use_cake_fused_mxfp8_static", lambda n, h: (fake_fns, 512)
     )
-    monkeypatch.setattr(fs_mod, "_opt14b_get_device_facts", lambda _dev: (188, False))
+    monkeypatch.setattr(fs_mod, "_get_device_facts", lambda _dev: (188, False))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     monkeypatch.setattr(
         fs_mod,
@@ -940,7 +963,7 @@ def test_cake_mixed_piecewise_vl_guard_and_d25b_expansion(
     h = torch.zeros((256, 512), dtype=torch.bfloat16)
 
     # Text-only model: allowed in PIECEWISE at max_chunks=16.
-    monkeypatch.setattr(fs_mod, "_d25_cake_fused_mxfp8_max_chunks", lambda: 16)
+    monkeypatch.setattr(fs_mod, "_cake_fused_mxfp8_max_chunks", lambda: 16)
     monkeypatch.setattr(
         fs_mod,
         "get_current_vllm_config_or_none",
@@ -963,7 +986,7 @@ def test_cake_mixed_piecewise_vl_guard_and_d25b_expansion(
     assert not layer._can_use_cake_fused_mxfp8_mixed(256, h)
 
     # With D25-B max_chunks=128: VL prefill width 384 (6 chunks) + 512 (8 chunks) = 14 <= 128 -> allowed!
-    monkeypatch.setattr(fs_mod, "_d25_cake_fused_mxfp8_max_chunks", lambda: 128)
+    monkeypatch.setattr(fs_mod, "_cake_fused_mxfp8_max_chunks", lambda: 128)
     assert layer._can_use_cake_fused_mxfp8_mixed(256, h)
 
 
@@ -972,10 +995,10 @@ def test_cake_mixed_rejects_full_warmup_and_matches_piecewise_warmup(
 ) -> None:
     from vllm.forward_context import cudagraph_capture_warmup
 
-    monkeypatch.setenv("VLLM_OPT14B_CAKE_FUSED_MXFP8", "1")
-    monkeypatch.setenv("VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE", "1")
-    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIXED", "1")
-    monkeypatch.setenv("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_DECODE", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_MIXED", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS", "64")
 
     layer = object.__new__(fs_mod.DeepseekV4FlashInferSM120Attention)
     torch.nn.Module.__init__(layer)
@@ -993,8 +1016,8 @@ def test_cake_mixed_rejects_full_warmup_and_matches_piecewise_warmup(
     monkeypatch.setattr(
         layer, "_can_use_cake_fused_mxfp8_static", lambda n, h: (fake_fns, 512)
     )
-    monkeypatch.setattr(fs_mod, "_opt14b_get_device_facts", lambda _dev: (188, False))
-    monkeypatch.setattr(fs_mod, "_d25_cake_fused_mxfp8_max_chunks", lambda: 16)
+    monkeypatch.setattr(fs_mod, "_get_device_facts", lambda _dev: (188, False))
+    monkeypatch.setattr(fs_mod, "_cake_fused_mxfp8_max_chunks", lambda: 16)
     monkeypatch.setattr(
         fs_mod,
         "get_current_vllm_config_or_none",
@@ -1075,7 +1098,7 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
     )
 
     # Verify FlashInferRdmaPrepareAndFinalize stores pipeline_comm_green_sms cleanly
-    # and routes C_last according to VLLM_D25_RDMA_C_LAST_STREAM ("auto"|"primary"|"comm").
+    # and routes C_last according to VLLM_FLASHINFER_RDMA_C_LAST_STREAM ("auto"|"primary"|"comm").
     timeline: list[tuple[str, str]] = []
     cur_stream = ["compute"]
 
@@ -1143,7 +1166,9 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
             return torch.bfloat16
 
         def apply_expert_slice(self, **kw):
-            timeline.append((cur_stream[0], f"MoE:{kw['expert_start']}..{kw['expert_end']}"))
+            timeline.append(
+                (cur_stream[0], f"MoE:{kw['expert_start']}..{kw['expert_end']}")
+            )
 
     compute_s = _FakeStream("compute")
     disp_s = _FakeStream("disp")
@@ -1154,8 +1179,8 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
     monkeypatch.setattr(rdma_mod, "current_stream", lambda: compute_s)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.setattr(rdma_mod, "_add_wave_combine_outputs", lambda out, stages: None)
-    monkeypatch.setattr(rdma_mod, "_d15_unchain_combine_mode", lambda: "all")
-    monkeypatch.setattr(rdma_mod, "_d15_d0_before_shared_mode", lambda: "off")
+    monkeypatch.setattr(rdma_mod, "_unchain_combine_mode", lambda: "all")
+    monkeypatch.setattr(rdma_mod, "_dispatch_before_shared_mode", lambda: "off")
     monkeypatch.setattr(rdma_mod.current_platform, "is_cuda", lambda: False)
 
     bufs = (_FakeBuf(0, 20), _FakeBuf(1, 20), _FakeBuf(2, 32))
@@ -1202,7 +1227,8 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
         pf,
         "_get_combine_stage_outs",
         lambda num_stages, num_tokens, hidden_size, dtype, device: tuple(
-            torch.zeros((num_tokens, hidden_size), dtype=dtype) for _ in range(num_stages)
+            torch.zeros((num_tokens, hidden_size), dtype=dtype)
+            for _ in range(num_stages)
         ),
     )
     monkeypatch.setattr(pf, "_supports_expert_slice_num_sms", lambda _fe: False)
@@ -1220,7 +1246,7 @@ def test_rdma_c_last_stream_mode_selection_and_comm_sync(
 
     def _run_mode(mode: str) -> list[tuple[str, str]]:
         timeline.clear()
-        monkeypatch.setenv("VLLM_D25_RDMA_C_LAST_STREAM", mode)
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", mode)
         pf.run_expert_pipeline(
             fused_experts=_FakeExperts(),  # type: ignore[arg-type]
             output=out,
@@ -1283,7 +1309,10 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
             self.disjoint_comm_streams = tuple(object() for _ in disjoint)
 
     def _fake_create_green_ctx(
-        *, comm_sms: int, comm_group_sms: tuple[int, ...] | None = None, force_enable: bool = False
+        *,
+        comm_sms: int,
+        comm_group_sms: tuple[int, ...] | None = None,
+        force_enable: bool = False,
     ) -> _FakeGreenCtx:
         captured_green_calls.append(
             {"comm_sms": comm_sms, "comm_group_sms": comm_group_sms}
@@ -1295,16 +1324,16 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
     monkeypatch.setattr(
         cuda_green_ctx,
         "resolve_disjoint_comm_group_sms",
-        lambda total, *, disp_sms=None, comb_sms=None, device=None: plan_disjoint_comm_group_sms(
-            total, disp_sms=disp_sms, comb_sms=comb_sms, major=12, minor=0
+        lambda total, *, disp_sms=None, comb_sms=None, device=None: (
+            plan_disjoint_comm_group_sms(
+                total, disp_sms=disp_sms, comb_sms=comb_sms, major=12, minor=0
+            )
         ),
     )
     monkeypatch.setattr(
         cuda_green_ctx, "maybe_create_comm_compute_green_ctx", _fake_create_green_ctx
     )
-    monkeypatch.setattr(
-        all2all_utils, "get_or_create_compute_aux_stream", lambda: None
-    )
+    monkeypatch.setattr(all2all_utils, "get_or_create_compute_aux_stream", lambda: None)
     monkeypatch.setattr(
         all2all_utils,
         "get_or_create_comm_green_streams",
@@ -1318,9 +1347,7 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
     monkeypatch.setattr(
         all2all_utils,
         "get_current_vllm_config",
-        lambda: SimpleNamespace(
-            parallel_config=SimpleNamespace(use_ubatching=False)
-        ),
+        lambda: SimpleNamespace(parallel_config=SimpleNamespace(use_ubatching=False)),
     )
 
     class _FakeA2A:
@@ -1336,7 +1363,9 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
                 communication_dtype="nvfp4",
                 combine_reduction="nvfp4_local_partial_planned",
                 dispatch_dtype="mxfp8",
-                num_max_dispatch_tokens_per_rank=args["num_max_dispatch_tokens_per_rank"],
+                num_max_dispatch_tokens_per_rank=args[
+                    "num_max_dispatch_tokens_per_rank"
+                ],
             )
 
         def get_pipeline_comm_stream(self, priority: int = -1, slot: int = 0) -> Any:
@@ -1366,14 +1395,16 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES", "3")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX", "32")
-    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX", "1")
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX", "1"
+    )
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS", "12")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS", "20")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS", "64")
-    monkeypatch.setenv("VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "1")
 
     # Mode 0 (default): uses hardware-disjoint (8, 24) GreenCtx -> disp clamped to 8, comb=20.
-    monkeypatch.setenv("VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXACT_ASYM_SHARED_COMM", "0")
     pf_disjoint = all2all_utils.maybe_make_prepare_finalize(
         moe,  # type: ignore[arg-type]
         quant_config=None,
@@ -1390,7 +1421,7 @@ def test_all2all_utils_exact_asym_shared_comm_switch(
     # Mode 1: switches to shared 32-SM Comm GreenCtx so exact (12, 20) runs unclamped!
     captured_green_calls.clear()
     captured_handles.clear()
-    monkeypatch.setenv("VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXACT_ASYM_SHARED_COMM", "1")
     pf_shared = all2all_utils.maybe_make_prepare_finalize(
         moe,  # type: ignore[arg-type]
         quant_config=None,
@@ -1425,33 +1456,29 @@ def test_wqb4_guards_b12x_splitk_zero_elim_without_per_stream_sem(
         "vllm.models.deepseek_v41.attention.dbo_should_serialize_comm",
         lambda: False,
     )
-    monkeypatch.setenv("VLLM_D16_OVERLAP_INDEXER_WQB", "4")
+    monkeypatch.setenv("VLLM_DSV41_OVERLAP_INDEXER_WQ_B", "4")
     x = torch.empty((16, 64))
 
-    # 1. Default B12X_D21_SPLITK_ZERO_ELIM=off -> allowed regardless of b12x flag.
-    monkeypatch.setenv("B12X_D21_SPLITK_ZERO_ELIM", "off")
-    monkeypatch.setattr(
-        b12x_mod, "_get_b12x_dense_gemm_mod", lambda: SimpleNamespace()
-    )
-    assert DeepseekV4Attention._can_use_d16_overlap_v4(_DummyAttn(), x) is True
+    # 1. Default B12X_SPLITK_ZERO_ELIM=off -> allowed regardless of b12x flag.
+    monkeypatch.setenv("B12X_SPLITK_ZERO_ELIM", "off")
+    monkeypatch.setattr(b12x_mod, "_get_b12x_dense_gemm_mod", lambda: SimpleNamespace())
+    assert DeepseekV4Attention._can_use_overlap_v4(_DummyAttn(), x) is True
 
     # 2. Active zero-elim with legacy b12x (no per-stream sem) -> safely rejected.
-    monkeypatch.setenv("B12X_D21_SPLITK_ZERO_ELIM", "k0_early_reset")
-    monkeypatch.setattr(
-        b12x_mod, "_get_b12x_dense_gemm_mod", lambda: SimpleNamespace()
-    )
-    assert DeepseekV4Attention._can_use_d16_overlap_v4(_DummyAttn(), x) is False
+    monkeypatch.setenv("B12X_SPLITK_ZERO_ELIM", "k0_early_reset")
+    monkeypatch.setattr(b12x_mod, "_get_b12x_dense_gemm_mod", lambda: SimpleNamespace())
+    assert DeepseekV4Attention._can_use_overlap_v4(_DummyAttn(), x) is False
 
-    # 3. Active zero-elim with patched b12x (_D21_SPLITK_PER_STREAM_SEM=True) -> allowed.
+    # 3. Active zero-elim with patched b12x (_SPLITK_PER_STREAM_SEM=True) -> allowed.
     monkeypatch.setattr(
         b12x_mod,
         "_get_b12x_dense_gemm_mod",
-        lambda: SimpleNamespace(_D21_SPLITK_PER_STREAM_SEM=True),
+        lambda: SimpleNamespace(_SPLITK_PER_STREAM_SEM=True),
     )
-    assert DeepseekV4Attention._can_use_d16_overlap_v4(_DummyAttn(), x) is True
+    assert DeepseekV4Attention._can_use_overlap_v4(_DummyAttn(), x) is True
 
 
-def test_d18_gate_gemm_workspace_per_stream_isolation(
+def test_gate_gemm_workspace_per_stream_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl import sm120_gate_gemm as gate

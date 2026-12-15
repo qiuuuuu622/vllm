@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for D26-C Prefill EP4 RDMA chunk pipeline optimizations (#18):
-- Adaptive 128-aligned balanced chunk planning (VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS)
-- split_w2 chunk-size threshold gating (VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS)
+- Adaptive 128-aligned balanced chunk planning (VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS)
+- split_w2 chunk-size threshold gating (VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS)
 - 3-way hardware disjoint GreenCtx for full-duplex chunk pipeline
-  (VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX)
+  (VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX)
 - Env var & compile-factor registration completeness
 """
 
@@ -20,13 +20,13 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-_D26_ENV_NAMES = (
-    "VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS",
-    "VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS",
-    "VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS",
-    "VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS",
-    "VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS",
-    "VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX",
+_CHUNK_PIPELINE_ENV_NAMES = (
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX",
 )
 
 
@@ -39,7 +39,10 @@ def _extract_plan_adaptive_rdma_chunks():
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     ns: dict = {"_ADAPTIVE_CHUNK_ALIGNMENT": 128}
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "plan_adaptive_rdma_chunks":
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "plan_adaptive_rdma_chunks"
+        ):
             mod = ast.Module(body=[node], type_ignores=[])
             exec(compile(mod, str(src_path), "exec"), ns)
             return ns["plan_adaptive_rdma_chunks"]
@@ -49,12 +52,12 @@ def _extract_plan_adaptive_rdma_chunks():
 _PLAN_CHUNKS = _extract_plan_adaptive_rdma_chunks()
 
 
-def test_d26_env_vars_registered_in_envs_and_compile_factors():
+def test_env_vars_registered_in_envs_and_compile_factors():
     envs_src = (_REPO_ROOT / "vllm/envs.py").read_text(encoding="utf-8")
     factors_src = (_REPO_ROOT / "vllm/envs_compile_factors.py").read_text(
         encoding="utf-8"
     )
-    for name in _D26_ENV_NAMES:
+    for name in _CHUNK_PIPELINE_ENV_NAMES:
         assert f'"{name}"' in envs_src, f"{name} missing from vllm/envs.py"
         assert f'"{name}"' in factors_src, (
             f"{name} missing from vllm/envs_compile_factors.py"
@@ -146,19 +149,19 @@ def _has_torch() -> bool:
 
 
 @pytest.mark.skipif(not _has_torch(), reason="Requires PyTorch runtime")
-def test_d26_envs_defaults_runtime():
+def test_envs_defaults_runtime():
     import vllm.envs as envs
 
-    assert envs.VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS is False
-    assert envs.VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS == 3
-    assert envs.VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS == 1536
-    assert envs.VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS == 512
-    assert envs.VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS == -1
-    assert envs.VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX is False
+    assert envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS is False
+    assert envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS == 3
+    assert envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS == 1536
+    assert envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS == 512
+    assert envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS == -1
+    assert envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX is False
 
 
 @pytest.mark.skipif(not _has_torch(), reason="Requires PyTorch runtime")
-def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch):
+def test_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch):
     import torch
 
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -198,14 +201,20 @@ def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch)
 
         def dispatch(self, x, topk_idx, **kwargs):
             m = x.shape[0]
-            data = torch.zeros((self.num_experts, self.num_max_dispatch_tokens_per_rank, self.hidden), dtype=x.dtype)
+            data = torch.zeros(
+                (self.num_experts, self.num_max_dispatch_tokens_per_rank, self.hidden),
+                dtype=x.dtype,
+            )
             if m > 0:
                 data[0, :m] = x
             counts = torch.zeros((self.num_experts,), dtype=torch.int32)
             counts[0] = m
             return SimpleNamespace(
                 data=data,
-                scales=torch.empty((self.num_experts, self.num_max_dispatch_tokens_per_rank, 0), dtype=torch.uint8),
+                scales=torch.empty(
+                    (self.num_experts, self.num_max_dispatch_tokens_per_rank, 0),
+                    dtype=torch.uint8,
+                ),
                 counts=counts,
                 handle=("h", m),
                 recv_hook=None,
@@ -231,10 +240,30 @@ def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch)
             self.cur_stream = "compute"
 
         def moe_problem_size(self, a1, w1, w2, topk_ids):
-            return (w1.shape[0], a1.shape[1], w1.shape[1], w1.shape[2], topk_ids.shape[1])
+            return (
+                w1.shape[0],
+                a1.shape[1],
+                w1.shape[1],
+                w1.shape[2],
+                topk_ids.shape[1],
+            )
 
-        def workspace_shapes(self, M, N, K, topk, global_num_experts, local_num_experts, expert_tokens_meta, activation):
-            return ((local_num_experts, M, N), (local_num_experts, M, N // 2), (local_num_experts, M, K))
+        def workspace_shapes(
+            self,
+            M,
+            N,
+            K,
+            topk,
+            global_num_experts,
+            local_num_experts,
+            expert_tokens_meta,
+            activation,
+        ):
+            return (
+                (local_num_experts, M, N),
+                (local_num_experts, M, N // 2),
+                (local_num_experts, M, K),
+            )
 
         def workspace_dtype(self, in_dtype):
             return in_dtype
@@ -251,7 +280,13 @@ def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch)
         def apply_w13_and_prepare_w2(self, *, hidden_states, **kwargs):
             self.split_calls += 1
             self.streams_seen.append(self.cur_stream)
-            return (hidden_states, None, None, hidden_states.shape[0], hidden_states.shape[-1])
+            return (
+                hidden_states,
+                None,
+                None,
+                hidden_states.shape[0],
+                hidden_states.shape[-1],
+            )
 
         def apply_w2(self, *, output, w2_inputs, **kwargs):
             output.copy_(w2_inputs)
@@ -261,7 +296,9 @@ def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch)
     import contextlib
 
     def _run_case(*, full_duplex: bool, disjoint: bool, split_min: int, chunk_cap: int):
-        monkeypatch.setenv("VLLM_D26_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS", str(split_min))
+        monkeypatch.setenv(
+            "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS", str(split_min)
+        )
         monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE", "0")
         hidden = 4096
         bufs = tuple(_FakeBuf(2048, hidden, 4) for _ in range(3 if full_duplex else 2))
@@ -333,7 +370,9 @@ def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch)
         return experts
 
     # 1. Legacy (-1): splits c=0 and c=2 on 2-slot GreenCtx
-    ex_legacy = _run_case(full_duplex=False, disjoint=False, split_min=-1, chunk_cap=128)
+    ex_legacy = _run_case(
+        full_duplex=False, disjoint=False, split_min=-1, chunk_cap=128
+    )
     assert ex_legacy.split_calls == 2 and ex_legacy.apply_calls == 1
     assert all(s == "moe_green" for s in ex_legacy.streams_seen)
 
@@ -342,19 +381,23 @@ def test_d26_split_w2_threshold_and_disjoint_full_duplex_moe_stream(monkeypatch)
     assert ex_off.split_calls == 0 and ex_off.apply_calls == 3
 
     # 3. split_min=256 gates by chunk_cap
-    ex_small = _run_case(full_duplex=False, disjoint=False, split_min=256, chunk_cap=128)
+    ex_small = _run_case(
+        full_duplex=False, disjoint=False, split_min=256, chunk_cap=128
+    )
     assert ex_small.split_calls == 0 and ex_small.apply_calls == 3
     ex_big = _run_case(full_duplex=False, disjoint=False, split_min=256, chunk_cap=256)
     assert ex_big.split_calls == 2 and ex_big.apply_calls == 1
 
     # 4. 3-way disjoint GreenCtx full_duplex runs MoE on moe_green with 0 split_w2!
-    ex_disjoint = _run_case(full_duplex=True, disjoint=True, split_min=-1, chunk_cap=128)
+    ex_disjoint = _run_case(
+        full_duplex=True, disjoint=True, split_min=-1, chunk_cap=128
+    )
     assert ex_disjoint.split_calls == 0 and ex_disjoint.apply_calls == 3
     assert ex_disjoint.streams_seen == ["moe_green", "moe_green", "moe_green"]
 
 
 @pytest.mark.skipif(not _has_torch(), reason="Requires PyTorch runtime")
-def test_d26_disjoint_green_ctx_wiring_in_all2all_utils(monkeypatch):
+def test_disjoint_green_ctx_wiring_in_all2all_utils(monkeypatch):
     import torch
 
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -371,7 +414,7 @@ def test_d26_disjoint_green_ctx_wiring_in_all2all_utils(monkeypatch):
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_GREEN_CTX", "32")
-    monkeypatch.setenv("VLLM_D26_CHUNK_PIPELINE_DISJOINT_GREEN_CTX", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS", "32")
     monkeypatch.delenv("VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS", raising=False)
     monkeypatch.delenv("VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS", raising=False)
@@ -474,7 +517,9 @@ def test_d26_disjoint_green_ctx_wiring_in_all2all_utils(monkeypatch):
         )
 
     assert len(seen_handles) == 3
-    assert all(h["dispatch_num_sms"] == 16 and h["combine_num_sms"] == 16 for h in seen_handles)
+    assert all(
+        h["dispatch_num_sms"] == 16 and h["combine_num_sms"] == 16 for h in seen_handles
+    )
     assert pf._pipeline_comm_disjoint is True
     assert pf._pipeline_comm_stream is disp_s
     assert pf._pipeline_combine_stream is comb_s
@@ -484,7 +529,7 @@ def test_d26_disjoint_green_ctx_wiring_in_all2all_utils(monkeypatch):
 
 
 @pytest.mark.skipif(not _has_torch(), reason="Requires PyTorch runtime")
-def test_d26_modular_kernel_adaptive_chunks_dp_lockstep(monkeypatch):
+def test_modular_kernel_adaptive_chunks_dp_lockstep(monkeypatch):
     import torch
 
     import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -492,10 +537,10 @@ def test_d26_modular_kernel_adaptive_chunks_dp_lockstep(monkeypatch):
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import FUSED_MOE_UNQUANTIZED_CONFIG
 
-    monkeypatch.setenv("VLLM_D26_CHUNK_PIPELINE_ADAPTIVE_CHUNKS", "1")
-    monkeypatch.setenv("VLLM_D26_CHUNK_PIPELINE_TARGET_CHUNKS", "3")
-    monkeypatch.setenv("VLLM_D26_CHUNK_PIPELINE_MIN_SPLIT_TOKENS", "1536")
-    monkeypatch.setenv("VLLM_D26_CHUNK_PIPELINE_MIN_CHUNK_TOKENS", "512")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS", "3")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS", "1536")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS", "512")
 
     calls: list[tuple[int, int, int]] = []
 
@@ -623,7 +668,9 @@ def test_d26_modular_kernel_adaptive_chunks_dp_lockstep(monkeypatch):
 
     kernel = mk.FusedMoEKernelModularImpl(_StubPF(), _StubExperts())
     dp_meta = SimpleNamespace(
-        num_tokens_across_dp_cpu=torch.tensor([4096, 1024, 2048, 512], dtype=torch.int32),
+        num_tokens_across_dp_cpu=torch.tensor(
+            [4096, 1024, 2048, 512], dtype=torch.int32
+        ),
     )
     fwd_ctx = ForwardContext(
         no_compile_layers={},

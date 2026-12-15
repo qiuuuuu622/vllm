@@ -464,7 +464,7 @@ def _compiled_kernel(
 
 
 def _configured_slot_bytes() -> int:
-    mb = envs.VLLM_D20_SHARDED_COMM_SLOT_MB
+    mb = envs.VLLM_VOCAB_ALL_TO_ALL_SLOT_MB
     return max(1, _DEFAULT_SLOT_MB if mb is None else mb) * 1024 * 1024
 
 
@@ -623,14 +623,14 @@ class PcieIpcVocabAllToAll:
 _WORKSPACES: dict[int, PcieIpcVocabAllToAll] = {}
 
 
-def _d20_sharded_comm_pcie_ipc_enabled() -> bool:
-    return envs.VLLM_D20_SHARDED_COMM_PCIE_IPC
+def _vocab_all_to_all_pcie_ipc_enabled() -> bool:
+    return envs.VLLM_VOCAB_ALL_TO_ALL_PCIE_IPC
 
 
 def warmup_pcie_ipc_vocab_all_to_all(tp_group: Any) -> PcieIpcVocabAllToAll | None:
     """Eagerly allocate & compile the PCIe-IPC vocab all-to-all workspace before
-    CUDA Graph capture when `VLLM_D20_SHARDED_COMM_PCIE_IPC=1`."""
-    if not _d20_sharded_comm_pcie_ipc_enabled():
+    CUDA Graph capture when `VLLM_VOCAB_ALL_TO_ALL_PCIE_IPC=1`."""
+    if not _vocab_all_to_all_pcie_ipc_enabled():
         return None
     if tp_group is None or getattr(tp_group, "world_size", 1) <= 1:
         return None
@@ -650,7 +650,7 @@ def maybe_pcie_ipc_all_to_all_vocab_shards(
 ) -> torch.Tensor | None:
     """Run direct PCIe-IPC vocab all-to-all + fused transpose when enabled and
     eligible; returns `None` to fall back cleanly to PyNCCL."""
-    if not _d20_sharded_comm_pcie_ipc_enabled():
+    if not _vocab_all_to_all_pcie_ipc_enabled():
         return None
     key = id(tp_group)
     ws = _WORKSPACES.get(key)

@@ -292,7 +292,7 @@ class RejectionSampler:
         *,
         allow_bf16_inplace: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # D15_BF16_SAMPLER: in-place BF16 verification with deferred FP32 temperature
+        # VLLM_BF16_SAMPLER: in-place BF16 verification with deferred FP32 temperature
         draft_allowed = None
         if self.synthetic_conditional_rates is not None:
             draft_allowed = _draft_allowed(logits, draft_sampled)

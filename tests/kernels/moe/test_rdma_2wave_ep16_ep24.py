@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU unit tests for EP16 / EP24 2-Wave vs 3-Wave RDMA expert pipeline wave
-planning and EPLB wave-cap alignment (`VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN`)."""
+planning and EPLB wave-cap alignment (`VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN`)."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ pytestmark = pytest.mark.cpu_test
         # Legacy default (allow_uneven=False) preserves exact prior behavior.
         (26, 16, 8, 3, "0", False, None),
         (26, 16, 8, 3, "1", False, (13, 13)),
-        # Opt-in VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN=1 unlocks balanced 3-wave.
+        # Opt-in VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN=1 unlocks balanced 3-wave.
         (26, 16, 8, 3, "0", True, (9, 9, 8)),
         (26, 16, 8, 3, "1", True, (9, 9, 8)),
         # EP16 Target (384+48)/16 = 27 local experts:
@@ -91,7 +91,7 @@ def test_eplb_hierarchical_wave_alignment_ep16(monkeypatch: pytest.MonkeyPatch) 
     # 2-wave symmetric (13+13): works identically with default env (allow_uneven=0).
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES", "2")
-    monkeypatch.setenv("VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "0")
     phy2log_2w, _, _ = DefaultEplbPolicy.rebalance_experts_hierarchical(
         weights, num_replicas, num_groups, num_nodes, num_gpus
     )
@@ -101,7 +101,7 @@ def test_eplb_hierarchical_wave_alignment_ep16(monkeypatch: pytest.MonkeyPatch) 
 
     # 3-wave uneven (9+9+8) on E_local=26 with opt-in flag enabled.
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES", "3")
-    monkeypatch.setenv("VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", "1")
     phy2log_3w, _, _ = DefaultEplbPolicy.rebalance_experts_hierarchical(
         weights, num_replicas, num_groups, num_nodes, num_gpus
     )

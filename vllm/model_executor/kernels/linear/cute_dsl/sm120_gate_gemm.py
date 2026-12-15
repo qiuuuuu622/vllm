@@ -11,7 +11,7 @@ Tensor Core accumulation (`mma.sync.m16n8k16`) and direct FP32 or BF16 output
 `splitKreduce_kernel` (`4.44 MB` DRAM round-trip, `5.57-5.76 us` = 36.5% of total
 on `[288, 5120] x [5120, 384]`).
 
-Backends controlled by `VLLM_D18_SM120_GATE_GEMM`:
+Backends controlled by `VLLM_SM120_GATE_GEMM`:
   - `"0"` / `"off"`: disabled (stock vLLM dispatch).
   - `"1"` / `"cute"` / `"streamk"` / `"tma"`: SM120 CuTe-DSL Persistent TMA
     Single-Launch Deterministic L2-Hot Turnstile Split-K (FP32 or BF16 output).
@@ -39,26 +39,26 @@ from ._ll_router_common import current_cuda_stream, is_cutedsl_available
 logger = init_logger(__name__)
 
 # D19_P1_D18_UNIFIED_GATES_V1
-D18_GATE_MIN_K = 512
-D18_GATE_MIN_N = 16
-D18_GATE_MAX_N = 1024
-D18_GATE_DEFAULT_MAX_DECODE_M = 384
-D18_GATE_ATOMIC_DEFAULT_MAX_DECODE_M = 768
-D18_GATE_DEFAULT_MIN_PREFILL_M = 3072
-D18_GATE_CUBLASLT_MAX_DECODE_M = 320
-D18_COUNTER_STRIDE_INTS = 64  # 256 B/tile: arr (+0 B) & done (+128 B) on distinct L2 lines
-D18_DEFAULT_MAX_TILES = 4096
-D18_DEFAULT_MAX_COUNTERS = D18_DEFAULT_MAX_TILES * D18_COUNTER_STRIDE_INTS
-D18_DEFAULT_PARTIALS_FLOATS = 4 * 1024 * 1024  # 16 MiB persistent L2-hot scratch
+GATE_MIN_K = 512
+GATE_MIN_N = 16
+GATE_MAX_N = 1024
+GATE_DEFAULT_MAX_DECODE_M = 384
+GATE_ATOMIC_DEFAULT_MAX_DECODE_M = 768
+GATE_DEFAULT_MIN_PREFILL_M = 3072
+GATE_CUBLASLT_MAX_DECODE_M = 320
+COUNTER_STRIDE_INTS = 64  # 256 B/tile: arr (+0 B) & done (+128 B) on distinct L2 lines
+DEFAULT_MAX_TILES = 4096
+DEFAULT_MAX_COUNTERS = DEFAULT_MAX_TILES * COUNTER_STRIDE_INTS
+DEFAULT_PARTIALS_FLOATS = 4 * 1024 * 1024  # 16 MiB persistent L2-hot scratch
 
 # ---------------------------------------------------------------------------
 # Env / Mode Parsing
 # ---------------------------------------------------------------------------
 
 
-def d18_gate_mode() -> str:
+def gate_mode() -> str:
     """Return normalized D18 gate mode: `'off'`, `'cute'`, or `'cublaslt'`."""
-    raw = envs.VLLM_D18_SM120_GATE_GEMM
+    raw = envs.VLLM_SM120_GATE_GEMM
     val = raw.strip().lower()
     if val in ("1", "true", "auto", "cute", "cutedsl", "streamk", "tma", "on"):
         return "cute"
@@ -69,7 +69,7 @@ def d18_gate_mode() -> str:
     return "off"
 
 
-def _d18_ll_bf16_cutoff(n: int, k: int) -> int:
+def _ll_bf16_cutoff(n: int, k: int) -> int:
     """Silicon-verified upper bound (exclusive) where LLBf16SplitK beats D18/mm."""
     if n >= 256 and k >= 4096:
         return 49
@@ -78,9 +78,9 @@ def _d18_ll_bf16_cutoff(n: int, k: int) -> int:
     return 1
 
 
-def d18_gate_min_m(n: int, k: int, *, atomic_mode: bool = False) -> int:
+def gate_min_m(n: int, k: int, *, atomic_mode: bool = False) -> int:
     """Minimum M routed to D18 (below this, `GateLinear` keeps `LLBf16SplitK` or `mm`)."""
-    override = envs.VLLM_D18_SM120_GATE_MIN_M
+    override = envs.VLLM_SM120_GATE_GEMM_MIN_M
     if override > 0:
         return override
     # D23 silicon-verified: deadlock-free atomic-FP32 split-K beats LLBf16SplitK
@@ -93,27 +93,27 @@ def d18_gate_min_m(n: int, k: int, *, atomic_mode: bool = False) -> int:
     #     degrades to 9.54 us at M=64 where D18 COOP runs in 6.64 us (-2.90 us).
     #   - Draft N=128, K=5120: LLBf16SplitK runs in 3.3-4.24 us for M<=64, and
     #     D18 COOP beats torch.mm across M>=65 (e.g. 5.98 us vs 7.21 us at M=288).
-    return _d18_ll_bf16_cutoff(n, k)
+    return _ll_bf16_cutoff(n, k)
 
 
-def d18_gate_max_decode_m(*, atomic_mode: bool = False) -> int:
+def gate_max_decode_m(*, atomic_mode: bool = False) -> int:
     """Upper Decode M bound for D18 CuTe-DSL Split-K (384 COOP / 768 atomic)."""
-    if atomic_mode and not envs.is_set("VLLM_D18_SM120_GATE_MAX_DECODE_M"):
-        return D18_GATE_ATOMIC_DEFAULT_MAX_DECODE_M
-    return max(0, envs.VLLM_D18_SM120_GATE_MAX_DECODE_M)
+    if atomic_mode and not envs.is_set("VLLM_SM120_GATE_GEMM_MAX_DECODE_M"):
+        return GATE_ATOMIC_DEFAULT_MAX_DECODE_M
+    return max(0, envs.VLLM_SM120_GATE_GEMM_MAX_DECODE_M)
 
 
-def d18_gate_min_prefill_m() -> int:
+def gate_min_prefill_m() -> int:
     """Lower Prefill M bound for D18 CuTe-DSL Persistent TMA (default 3072)."""
-    val = envs.VLLM_D18_SM120_GATE_MIN_PREFILL_M
+    val = envs.VLLM_SM120_GATE_GEMM_MIN_PREFILL_M
     return max(1, val)
 
 
-def d18_gate_config_override() -> str:
-    return envs.VLLM_D18_SM120_GATE_CONFIG.strip()
+def gate_config_override() -> str:
+    return envs.VLLM_SM120_GATE_GEMM_CONFIG.strip()
 
 
-def d18_cute_gate_shape_eligible(
+def cute_gate_shape_eligible(
     m: int,
     n: int,
     k: int,
@@ -132,42 +132,42 @@ def d18_cute_gate_shape_eligible(
     Bypasses Decode boundary replay (`M=448..2048`, e.g. `M=576..704`) where
     `GATE_64x64x64_W2x2_S4_SK2` regresses (`20.0 us` vs stock `10.2 us`).
     """
-    eff_min_m = d18_gate_min_m(n, k) if min_m is None else min_m
+    eff_min_m = gate_min_m(n, k) if min_m is None else min_m
     if m < eff_min_m:
         return False
     has_ov = (
-        bool(d18_gate_config_override())
+        bool(gate_config_override())
         if has_config_override is None
         else has_config_override
     )
     if has_ov:
         return True
-    eff_max_dec = d18_gate_max_decode_m() if max_decode_m is None else max_decode_m
-    eff_min_pf = d18_gate_min_prefill_m() if min_prefill_m is None else min_prefill_m
+    eff_max_dec = gate_max_decode_m() if max_decode_m is None else max_decode_m
+    eff_min_pf = gate_min_prefill_m() if min_prefill_m is None else min_prefill_m
     return m <= eff_max_dec or (n > 128 and m >= eff_min_pf)
 
 
-def d18_gate_autotune_enabled() -> bool:
-    return envs.VLLM_D18_SM120_GATE_AUTOTUNE
+def gate_autotune_enabled() -> bool:
+    return envs.VLLM_SM120_GATE_GEMM_AUTOTUNE
 
 
-def d18_gate_aux_enabled() -> bool:
-    return envs.VLLM_D18_SM120_GATE_AUX
+def gate_aux_enabled() -> bool:
+    return envs.VLLM_SM120_GATE_GEMM_AUX
 
 
-def supports_d18_sm120_gate_gemm(k: int, n: int) -> bool:
+def supports_sm120_gate_gemm(k: int, n: int) -> bool:
     return (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
-        and D18_GATE_MIN_N <= n <= D18_GATE_MAX_N
+        and GATE_MIN_N <= n <= GATE_MAX_N
         and n % 16 == 0
-        and k >= D18_GATE_MIN_K
+        and k >= GATE_MIN_K
         and k % 64 == 0
     )
 
 
 # ---------------------------------------------------------------------------
-# Verified cuBLASLt Pinned Engine (`VLLM_D18_SM120_GATE_GEMM=cublaslt`)
+# Verified cuBLASLt Pinned Engine (`VLLM_SM120_GATE_GEMM=cublaslt`)
 # ---------------------------------------------------------------------------
 
 _CUDA_R_32F = 0
@@ -305,22 +305,15 @@ class _CublasLtGateEngine:
         b_desc = ctypes.c_void_p()
         c_desc = ctypes.c_void_p()
         assert (
-            lib.cublasLtMatrixLayoutCreate(
-                ctypes.byref(a_desc), _CUDA_R_16BF, k, n, k
-            )
+            lib.cublasLtMatrixLayoutCreate(ctypes.byref(a_desc), _CUDA_R_16BF, k, n, k)
             == 0
         )
         assert (
-            lib.cublasLtMatrixLayoutCreate(
-                ctypes.byref(b_desc), _CUDA_R_16BF, k, m, k
-            )
+            lib.cublasLtMatrixLayoutCreate(ctypes.byref(b_desc), _CUDA_R_16BF, k, m, k)
             == 0
         )
         assert (
-            lib.cublasLtMatrixLayoutCreate(
-                ctypes.byref(c_desc), c_type, n, m, n
-            )
-            == 0
+            lib.cublasLtMatrixLayoutCreate(ctypes.byref(c_desc), c_type, n, m, n) == 0
         )
         entry = (op_desc, a_desc, b_desc, c_desc)
         self._descs[key] = entry
@@ -470,7 +463,7 @@ class _CublasLtGateEngine:
 
         # Fast-path explicit verified pins before running heuristic sweep.
         if not autotune and k == 5120 and n == 384:
-            if 64 < m <= D18_GATE_CUBLASLT_MAX_DECODE_M:
+            if 64 < m <= GATE_CUBLASLT_MAX_DECODE_M:
                 for stg in (15, 12, 10):
                     pinned = self._try_explicit_algo(
                         op_desc,
@@ -564,7 +557,7 @@ class _CublasLtGateEngine:
                 return None
 
             if not autotune:
-                if 64 < m <= D18_GATE_CUBLASLT_MAX_DECODE_M and n == 384:
+                if 64 < m <= GATE_CUBLASLT_MAX_DECODE_M and n == 384:
                     for cand in candidates:
                         if cand.tile_id == 18 and cand.splitk == 12:
                             return cand
@@ -704,7 +697,7 @@ def run_sm120_cublaslt_gate_gemm(
     eng = _get_cublaslt_gate_engine(x.device.index or 0)
     if eng is None:
         return None
-    use_at = d18_gate_autotune_enabled() if autotune is None else autotune
+    use_at = gate_autotune_enabled() if autotune is None else autotune
     return eng.matmul(
         x,
         weight,
@@ -778,10 +771,7 @@ class Sm120GateTileConfig:
     @property
     def smem_bytes(self) -> int:
         # 1024 B alignment header (mbar + last flag) + sA + sB
-        return (
-            1024
-            + (self.tile_m + self.tile_n) * self.tile_k * 2 * self.num_stages
-        )
+        return 1024 + (self.tile_m + self.tile_n) * self.tile_k * 2 * self.num_stages
 
     @property
     def tag(self) -> str:
@@ -816,45 +806,103 @@ GATE_48x64x64_W1x4_S5_SK5 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 5, 1, False
 GATE_48x64x32_W1x4_S6_SK5 = Sm120GateTileConfig(48, 64, 32, 1, 4, 6, 5, 1, False, True)
 GATE_48x64x64_W1x4_S5_SK4 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 4, 1, False, True)
 GATE_48x64x64_W1x4_S5_SK6 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 6, 1, False, True)
-GATE_48x64x64_W1x4_S5_SK8 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 8, 1, False, False, True)
-GATE_48x64x64_W1x4_S5_SK10 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 10, 1, False, False, True)
-GATE_48x64x64_W1x4_S5_SK16 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 16, 1, False, False, True)
-GATE_48x64x64_W1x4_S5_SK20 = Sm120GateTileConfig(48, 64, 64, 1, 4, 5, 20, 1, False, False, True)
-GATE_48x128x64_W1x4_S3_SK10 = Sm120GateTileConfig(48, 128, 64, 1, 4, 3, 10, 1, False, True)
-GATE_80x64x64_W1x4_S4_SK7 = Sm120GateTileConfig(80, 64, 64, 1, 4, 4, 7, 1, False, False, True)
-GATE_80x64x64_W1x4_S4_SK10 = Sm120GateTileConfig(80, 64, 64, 1, 4, 4, 10, 1, False, False, True)
-GATE_96x64x64_W2x2_S4_SK7 = Sm120GateTileConfig(96, 64, 64, 2, 2, 4, 7, 1, False, False, True)
-GATE_96x64x64_W2x2_S4_SK8 = Sm120GateTileConfig(96, 64, 64, 2, 2, 4, 8, 1, False, False, True)
-GATE_96x64x64_W2x2_S4_SK10 = Sm120GateTileConfig(96, 64, 64, 2, 2, 4, 10, 1, False, True)
-GATE_96x64x32_W2x2_S6_SK10 = Sm120GateTileConfig(96, 64, 32, 2, 2, 6, 10, 1, False, True)
-GATE_96x128x32_W2x4_S5_SK20 = Sm120GateTileConfig(96, 128, 32, 2, 4, 5, 20, 1, False, True)
-GATE_64x64x64_W2x2_S4_SK10 = Sm120GateTileConfig(64, 64, 64, 2, 2, 4, 10, 1, False, False, True)
-GATE_64x64x64_W2x2_S4_SK8 = Sm120GateTileConfig(64, 64, 64, 2, 2, 4, 8, 1, False, False, True)
+GATE_48x64x64_W1x4_S5_SK8 = Sm120GateTileConfig(
+    48, 64, 64, 1, 4, 5, 8, 1, False, False, True
+)
+GATE_48x64x64_W1x4_S5_SK10 = Sm120GateTileConfig(
+    48, 64, 64, 1, 4, 5, 10, 1, False, False, True
+)
+GATE_48x64x64_W1x4_S5_SK16 = Sm120GateTileConfig(
+    48, 64, 64, 1, 4, 5, 16, 1, False, False, True
+)
+GATE_48x64x64_W1x4_S5_SK20 = Sm120GateTileConfig(
+    48, 64, 64, 1, 4, 5, 20, 1, False, False, True
+)
+GATE_48x128x64_W1x4_S3_SK10 = Sm120GateTileConfig(
+    48, 128, 64, 1, 4, 3, 10, 1, False, True
+)
+GATE_80x64x64_W1x4_S4_SK7 = Sm120GateTileConfig(
+    80, 64, 64, 1, 4, 4, 7, 1, False, False, True
+)
+GATE_80x64x64_W1x4_S4_SK10 = Sm120GateTileConfig(
+    80, 64, 64, 1, 4, 4, 10, 1, False, False, True
+)
+GATE_96x64x64_W2x2_S4_SK7 = Sm120GateTileConfig(
+    96, 64, 64, 2, 2, 4, 7, 1, False, False, True
+)
+GATE_96x64x64_W2x2_S4_SK8 = Sm120GateTileConfig(
+    96, 64, 64, 2, 2, 4, 8, 1, False, False, True
+)
+GATE_96x64x64_W2x2_S4_SK10 = Sm120GateTileConfig(
+    96, 64, 64, 2, 2, 4, 10, 1, False, True
+)
+GATE_96x64x32_W2x2_S6_SK10 = Sm120GateTileConfig(
+    96, 64, 32, 2, 2, 6, 10, 1, False, True
+)
+GATE_96x128x32_W2x4_S5_SK20 = Sm120GateTileConfig(
+    96, 128, 32, 2, 4, 5, 20, 1, False, True
+)
+GATE_64x64x64_W2x2_S4_SK10 = Sm120GateTileConfig(
+    64, 64, 64, 2, 2, 4, 10, 1, False, False, True
+)
+GATE_64x64x64_W2x2_S4_SK8 = Sm120GateTileConfig(
+    64, 64, 64, 2, 2, 4, 8, 1, False, False, True
+)
 GATE_64x64x64_W2x2_S4_SK6 = Sm120GateTileConfig(64, 64, 64, 2, 2, 4, 6, 1, False, True)
 GATE_64x64x64_W2x2_S4_SK5 = Sm120GateTileConfig(64, 64, 64, 2, 2, 4, 5, 1, False, True)
 GATE_64x64x64_W2x2_S4_SK4 = Sm120GateTileConfig(64, 64, 64, 2, 2, 4, 4, 1, False, True)
 GATE_64x64x64_W2x2_S4_SK2 = Sm120GateTileConfig(64, 64, 64, 2, 2, 4, 2, 1, False, True)
-GATE_32x64x64_W2x2_S4_SK10 = Sm120GateTileConfig(32, 64, 64, 2, 2, 4, 10, 1, False, False, True)
-GATE_32x64x64_W2x2_S4_SK20 = Sm120GateTileConfig(32, 64, 64, 2, 2, 4, 20, 1, False, False, True)
-GATE_32x64x32_W2x2_S5_SK20 = Sm120GateTileConfig(32, 64, 32, 2, 2, 5, 20, 1, False, True)
-GATE_16x64x64_W1x4_S4_SK10 = Sm120GateTileConfig(16, 64, 64, 1, 4, 4, 10, 1, False, False, True)
-GATE_16x64x64_W1x4_S4_SK20 = Sm120GateTileConfig(16, 64, 64, 1, 4, 4, 20, 1, False, False, True)
-GATE_16x64x32_W1x4_S5_SK10 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 10, 1, False, True)
-GATE_16x64x32_W1x4_S5_SK20 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 20, 1, False, False, True)
-GATE_16x64x32_W1x4_S5_SK32 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 32, 1, False, True)
-GATE_16x64x32_W1x4_S5_SK40 = Sm120GateTileConfig(16, 64, 32, 1, 4, 5, 40, 1, False, True)
+GATE_32x64x64_W2x2_S4_SK10 = Sm120GateTileConfig(
+    32, 64, 64, 2, 2, 4, 10, 1, False, False, True
+)
+GATE_32x64x64_W2x2_S4_SK20 = Sm120GateTileConfig(
+    32, 64, 64, 2, 2, 4, 20, 1, False, False, True
+)
+GATE_32x64x32_W2x2_S5_SK20 = Sm120GateTileConfig(
+    32, 64, 32, 2, 2, 5, 20, 1, False, True
+)
+GATE_16x64x64_W1x4_S4_SK10 = Sm120GateTileConfig(
+    16, 64, 64, 1, 4, 4, 10, 1, False, False, True
+)
+GATE_16x64x64_W1x4_S4_SK20 = Sm120GateTileConfig(
+    16, 64, 64, 1, 4, 4, 20, 1, False, False, True
+)
+GATE_16x64x32_W1x4_S5_SK10 = Sm120GateTileConfig(
+    16, 64, 32, 1, 4, 5, 10, 1, False, True
+)
+GATE_16x64x32_W1x4_S5_SK20 = Sm120GateTileConfig(
+    16, 64, 32, 1, 4, 5, 20, 1, False, False, True
+)
+GATE_16x64x32_W1x4_S5_SK32 = Sm120GateTileConfig(
+    16, 64, 32, 1, 4, 5, 32, 1, False, True
+)
+GATE_16x64x32_W1x4_S5_SK40 = Sm120GateTileConfig(
+    16, 64, 32, 1, 4, 5, 40, 1, False, True
+)
 # D23 EP24 decode high-M atomic-FP32 winners (true 1-wave serialized cold-L2,
 # 120-180 CTAs on 188 SMs; tile_n=128 halves A loads while keeping full SM occupancy):
 #   E=384, K=5120: M=192 -> 7.68us (vs mm 8.15), M=256 -> 8.86us (vs 11.03),
 #                  M=288 -> 9.59us (vs 11.44), M=384 -> 10.76us (vs 11.85),
 #                  M=448 -> 11.74us (vs 12.90), M=512 -> 12.10us (vs 14.87),
 #                  M=704 -> 14.60us (vs 15.81), M=768 -> 15.60us (vs 16.54).
-GATE_64x128x64_W2x4_S3_SK10 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 10, 1, False, True, True)
-GATE_64x128x64_W2x4_S3_SK8 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 8, 1, False, True, True)
-GATE_64x128x64_W2x4_S3_SK5 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 5, 1, False, True, True)
-GATE_64x128x64_W2x4_S3_SK4 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 4, 1, False, True, True)
-GATE_64x128x64_W2x4_S3_SK2 = Sm120GateTileConfig(64, 128, 64, 2, 4, 3, 2, 1, False, True, True)
-GATE_96x128x32_W2x4_S5_SK4 = Sm120GateTileConfig(96, 128, 32, 2, 4, 5, 4, 1, False, True, True)
+GATE_64x128x64_W2x4_S3_SK10 = Sm120GateTileConfig(
+    64, 128, 64, 2, 4, 3, 10, 1, False, True, True
+)
+GATE_64x128x64_W2x4_S3_SK8 = Sm120GateTileConfig(
+    64, 128, 64, 2, 4, 3, 8, 1, False, True, True
+)
+GATE_64x128x64_W2x4_S3_SK5 = Sm120GateTileConfig(
+    64, 128, 64, 2, 4, 3, 5, 1, False, True, True
+)
+GATE_64x128x64_W2x4_S3_SK4 = Sm120GateTileConfig(
+    64, 128, 64, 2, 4, 3, 4, 1, False, True, True
+)
+GATE_64x128x64_W2x4_S3_SK2 = Sm120GateTileConfig(
+    64, 128, 64, 2, 4, 3, 2, 1, False, True, True
+)
+GATE_96x128x32_W2x4_S5_SK4 = Sm120GateTileConfig(
+    96, 128, 32, 2, 4, 5, 4, 1, False, True, True
+)
 
 # Prefill (M > 768): Persistent TMA with split_k=1, m_outer L2 swizzle (all n_tiles
 # share each A row-tile concurrently -> 122 MB DRAM instead of 307 MB!) and
@@ -945,7 +993,7 @@ def select_sm120_gate_config(
     m: int, n: int, k: int, *, atomic_mode: bool = False
 ) -> Sm120GateTileConfig:
     """Pick the zero-pad, 1-wave SM120 TMA Turnstile Split-K tile for `(M, N, K)`."""
-    override = envs.VLLM_D18_SM120_GATE_CONFIG.strip()
+    override = envs.VLLM_SM120_GATE_GEMM_CONFIG.strip()
     if override:
         return _clamp_split_k_for_k(parse_sm120_gate_config(override), k)
     # D22 deadlock-free atomic-FP32 split-K winners on SM120 Target N=384, K=5120
@@ -964,7 +1012,13 @@ def select_sm120_gate_config(
         if m <= 160:
             return GATE_80x64x64_W1x4_S4_SK10
         return GATE_64x64x64_W2x2_S4_SK10
-    if atomic_mode and 256 <= n <= 512 and n % 128 == 0 and k >= 2048 and 161 <= m <= 768:
+    if (
+        atomic_mode
+        and 256 <= n <= 512
+        and n % 128 == 0
+        and k >= 2048
+        and 161 <= m <= 768
+    ):
         if m <= 192:
             return _clamp_split_k_for_k(GATE_64x64x64_W2x2_S4_SK10, k)
         if m <= 256:
@@ -1070,7 +1124,7 @@ def select_sm120_gate_config(
 
 
 def _build_sm120_gate_kernel_cls():
-    """Lazily define `D18Sm120Bf16GateKernel` so CPU-only imports stay fast."""
+    """Lazily define `Sm120Bf16GateKernel` so CPU-only imports stay fast."""
     import cutlass
     import cutlass.cute as cute
     import cutlass.pipeline as pipeline
@@ -1270,7 +1324,7 @@ def _build_sm120_gate_kernel_cls():
             tensor.iterator, cute.make_layout(tensor.shape, stride=(row_stride, 1))
         )
 
-    class D18Sm120Bf16GateKernel:
+    class Sm120Bf16GateKernel:
         """SM120 Persistent TMA + Cooperative / Turnstile Split-K BF16 GEMM.
 
         Computes `out[M, N] = x[M, K] @ weight[N, K]^T` directly on `[N, K]`
@@ -1304,8 +1358,12 @@ def _build_sm120_gate_kernel_cls():
             self.k = int(k)
             self.out_is_fp32 = bool(out_is_fp32)
             self.cfg = cfg
-            self.use_atomic_fp32 = bool(use_atomic_fp32 and out_is_fp32 and cfg.split_k > 1)
-            self.use_coop = bool(use_coop and cfg.split_k > 1 and not self.use_atomic_fp32)
+            self.use_atomic_fp32 = bool(
+                use_atomic_fp32 and out_is_fp32 and cfg.split_k > 1
+            )
+            self.use_coop = bool(
+                use_coop and cfg.split_k > 1 and not self.use_atomic_fp32
+            )
             self.tile_m = cfg.tile_m
             self.tile_n = cfg.tile_n
             self.tile_k = cfg.tile_k
@@ -1396,10 +1454,9 @@ def _build_sm120_gate_kernel_cls():
                     coord = coordinates[index]
                     token = m_tile * Int32(self.tile_m) + coord[0]
                     column = n_tile * Int32(self.tile_n) + coord[1]
-                    addr = (
-                        out_ptr
-                        + (Int64(token) * Int64(self.n) + Int64(column)) * Int64(4)
-                    )
+                    addr = out_ptr + (
+                        Int64(token) * Int64(self.n) + Int64(column)
+                    ) * Int64(4)
                     _red_add_f32(addr, acc[index])
             else:
                 for index in cutlass.range_constexpr(cute.size(acc)):
@@ -1407,10 +1464,9 @@ def _build_sm120_gate_kernel_cls():
                     token = m_tile * Int32(self.tile_m) + coord[0]
                     column = n_tile * Int32(self.tile_n) + coord[1]
                     if token < num_tokens and column < Int32(self.n):
-                        addr = (
-                            out_ptr
-                            + (Int64(token) * Int64(self.n) + Int64(column)) * Int64(4)
-                        )
+                        addr = out_ptr + (
+                            Int64(token) * Int64(self.n) + Int64(column)
+                        ) * Int64(4)
                         _red_add_f32(addr, acc[index])
 
         @cute.jit
@@ -1567,10 +1623,7 @@ def _build_sm120_gate_kernel_cls():
             last_flag = storage.last.get_tensor(cute.make_layout(1))
 
             tma_copy_bytes = (
-                (self.tile_m + self.tile_n)
-                * self.tile_k
-                * cutlass.BFloat16.width
-                // 8
+                (self.tile_m + self.tile_n) * self.tile_k * cutlass.BFloat16.width // 8
             )
             load_pipeline = pipeline.PipelineTmaAsync.create(
                 num_stages=self.num_stages,
@@ -1677,9 +1730,7 @@ def _build_sm120_gate_kernel_cls():
                             ):
                                 for k_blk in cutlass.range_constexpr(k_blocks):
                                     r_cur = k_blk & 1
-                                    k_next = (
-                                        0 if k_blk == k_blocks - 1 else k_blk + 1
-                                    )
+                                    k_next = 0 if k_blk == k_blocks - 1 else k_blk + 1
                                     r_next = k_next & 1
                                     if const_expr(k_blk == k_blocks - 1):
                                         cute.arch.barrier(
@@ -1729,9 +1780,9 @@ def _build_sm120_gate_kernel_cls():
                         k_start = (split_idx * Int32(self.k_tiles)) // Int32(
                             self.split_k
                         )
-                        k_end = (
-                            (split_idx + Int32(1)) * Int32(self.k_tiles)
-                        ) // Int32(self.split_k)
+                        k_end = ((split_idx + Int32(1)) * Int32(self.k_tiles)) // Int32(
+                            self.split_k
+                        )
                         k_rem = k_end - k_start - Int32(1)
                         k_step = Int32(0)
                         while k_step < k_rem:
@@ -1824,7 +1875,13 @@ def _build_sm120_gate_kernel_cls():
                     #      last-CTA fast turnstile (deadlock-free for any grid size).
                     if const_expr(self.split_k == 1):
                         self._write_output(
-                            acc, output, thr_mma, coordinates, m_tile, n_tile, num_tokens
+                            acc,
+                            output,
+                            thr_mma,
+                            coordinates,
+                            m_tile,
+                            n_tile,
+                            num_tokens,
                         )
                     elif const_expr(self.use_atomic_fp32):
                         # Wait for PDL-overlapped zero kernel to finish before atomic add!
@@ -1847,10 +1904,9 @@ def _build_sm120_gate_kernel_cls():
                             barrier_id=1,
                             number_of_threads=self.num_compute_threads,
                         )
-                        arr_addr = (
-                            counters_ptr
-                            + Int64(tile_idx * Int32(D18_COUNTER_STRIDE_INTS)) * Int64(4)
-                        )
+                        arr_addr = counters_ptr + Int64(
+                            tile_idx * Int32(COUNTER_STRIDE_INTS)
+                        ) * Int64(4)
                         done_addr = arr_addr + Int64(128)
                         if tidx == Int32(0):
                             _atomic_ticket_u32(arr_addr)
@@ -1869,12 +1925,9 @@ def _build_sm120_gate_kernel_cls():
                         total_v4 = (self.tile_m * self.tile_n) // 4
                         n_v4 = self.tile_n // 4
                         coop_threads = self.split_k * self.num_compute_threads
-                        global_tid = (
-                            split_idx * Int32(self.num_compute_threads) + tidx
-                        )
-                        tile_p_base = (
-                            partials_ptr
-                            + Int64(tile_idx) * Int64(self.tile_stride_bytes)
+                        global_tid = split_idx * Int32(self.num_compute_threads) + tidx
+                        tile_p_base = partials_ptr + Int64(tile_idx) * Int64(
+                            self.tile_stride_bytes
                         )
                         full_m = (m_tile + Int32(1)) * Int32(self.tile_m) <= num_tokens
                         full_n = (n_tile + Int32(1)) * Int32(self.tile_n) <= Int32(
@@ -1888,8 +1941,7 @@ def _build_sm120_gate_kernel_cls():
                                 b0_end = min(4, self.split_k)
                                 batch0 = [
                                     _load_partials_v4(
-                                        v_base
-                                        + Int64(sp * self.split_stride_bytes)
+                                        v_base + Int64(sp * self.split_stride_bytes)
                                     )
                                     for sp in range(b0_end)
                                 ]
@@ -1908,14 +1960,11 @@ def _build_sm120_gate_kernel_cls():
                                     b_end = min(sp_base + 4, self.split_k)
                                     batch = [
                                         _load_partials_v4(
-                                            v_base
-                                            + Int64(sp * self.split_stride_bytes)
+                                            v_base + Int64(sp * self.split_stride_bytes)
                                         )
                                         for sp in range(sp_base, b_end)
                                     ]
-                                    for j in cutlass.range_constexpr(
-                                        b_end - sp_base
-                                    ):
+                                    for j in cutlass.range_constexpr(b_end - sp_base):
                                         s0 = s0 + batch[j][0]
                                         s1 = s1 + batch[j][1]
                                         s2 = s2 + batch[j][2]
@@ -1926,50 +1975,32 @@ def _build_sm120_gate_kernel_cls():
                                 gn_col = n_tile * Int32(self.tile_n) + ln4 * Int32(4)
                                 if full_m and full_n:
                                     if const_expr(self.out_is_fp32):
-                                        out_addr = (
-                                            out_ptr
-                                            + (
-                                                Int64(gm_row) * Int64(self.n)
-                                                + Int64(gn_col)
-                                            )
-                                            * Int64(4)
-                                        )
+                                        out_addr = out_ptr + (
+                                            Int64(gm_row) * Int64(self.n)
+                                            + Int64(gn_col)
+                                        ) * Int64(4)
                                         _store_partials_v4(out_addr, s0, s1, s2, s3)
                                     else:
-                                        out_addr = (
-                                            out_ptr
-                                            + (
-                                                Int64(gm_row) * Int64(self.n)
-                                                + Int64(gn_col)
-                                            )
-                                            * Int64(2)
-                                        )
+                                        out_addr = out_ptr + (
+                                            Int64(gm_row) * Int64(self.n)
+                                            + Int64(gn_col)
+                                        ) * Int64(2)
                                         _store_bf16x4(out_addr, s0, s1, s2, s3)
                                 else:
                                     if gm_row < num_tokens and gn_col + Int32(
                                         3
                                     ) < Int32(self.n):
                                         if const_expr(self.out_is_fp32):
-                                            out_addr = (
-                                                out_ptr
-                                                + (
-                                                    Int64(gm_row) * Int64(self.n)
-                                                    + Int64(gn_col)
-                                                )
-                                                * Int64(4)
-                                            )
-                                            _store_partials_v4(
-                                                out_addr, s0, s1, s2, s3
-                                            )
+                                            out_addr = out_ptr + (
+                                                Int64(gm_row) * Int64(self.n)
+                                                + Int64(gn_col)
+                                            ) * Int64(4)
+                                            _store_partials_v4(out_addr, s0, s1, s2, s3)
                                         else:
-                                            out_addr = (
-                                                out_ptr
-                                                + (
-                                                    Int64(gm_row) * Int64(self.n)
-                                                    + Int64(gn_col)
-                                                )
-                                                * Int64(2)
-                                            )
+                                            out_addr = out_ptr + (
+                                                Int64(gm_row) * Int64(self.n)
+                                                + Int64(gn_col)
+                                            ) * Int64(2)
                                             _store_bf16x4(out_addr, s0, s1, s2, s3)
                                     elif gm_row < num_tokens:
                                         if const_expr(self.out_is_fp32):
@@ -2026,10 +2057,9 @@ def _build_sm120_gate_kernel_cls():
                             barrier_id=1,
                             number_of_threads=self.num_compute_threads,
                         )
-                        counter_addr = (
-                            counters_ptr
-                            + Int64(tile_idx * Int32(D18_COUNTER_STRIDE_INTS)) * Int64(4)
-                        )
+                        counter_addr = counters_ptr + Int64(
+                            tile_idx * Int32(COUNTER_STRIDE_INTS)
+                        ) * Int64(4)
                         if tidx == Int32(0):
                             old = _atomic_ticket_u32(counter_addr)
                             if old == Uint32(self.split_k - 1):
@@ -2049,8 +2079,7 @@ def _build_sm120_gate_kernel_cls():
                                 b0_end = min(4, self.split_k)
                                 batch0 = [
                                     _load_partials_v4(
-                                        chunk_base
-                                        + Int64(sp * self.split_stride_bytes)
+                                        chunk_base + Int64(sp * self.split_stride_bytes)
                                     )
                                     for sp in range(b0_end)
                                 ]
@@ -2166,9 +2195,9 @@ def _build_sm120_gate_kernel_cls():
                         k_start = (split_idx * Int32(self.k_tiles)) // Int32(
                             self.split_k
                         )
-                        k_end = (
-                            (split_idx + Int32(1)) * Int32(self.k_tiles)
-                        ) // Int32(self.split_k)
+                        k_end = ((split_idx + Int32(1)) * Int32(self.k_tiles)) // Int32(
+                            self.split_k
+                        )
                         k_tile = k_start
                         while k_tile < k_end:
                             load_pipeline.producer_acquire(producer_state)
@@ -2217,7 +2246,7 @@ def _build_sm120_gate_kernel_cls():
                     work_idx = work_idx + num_ctas
                 load_pipeline.producer_tail(producer_state)
 
-    return D18Sm120Bf16GateKernel
+    return Sm120Bf16GateKernel
 
 
 _cute_gate_kernel_cls: Any = None
@@ -2245,14 +2274,14 @@ def _sm_count(device_index: int) -> int:
 def ensure_gate_workspace(
     device_index: int,
     *,
-    needed_partials_floats: int = D18_DEFAULT_PARTIALS_FLOATS,
-    needed_counters: int = D18_DEFAULT_MAX_COUNTERS,
+    needed_partials_floats: int = DEFAULT_PARTIALS_FLOATS,
+    needed_counters: int = DEFAULT_MAX_COUNTERS,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return persistent per-(device, stream) `(partials, counters)` tensors (CG-safe).
 
     Per-stream isolation guarantees concurrent aux-stream gate GEMMs (e.g.
-    compressor + indexer weights under `VLLM_D18_SM120_GATE_AUX=1` /
-    `VLLM_D16_OVERLAP_INDEXER_WQB=4`) never race on shared split-K counters or
+    compressor + indexer weights under `VLLM_SM120_GATE_GEMM_AUX=1` /
+    `VLLM_DSV41_OVERLAP_INDEXER_WQ_B=4`) never race on shared split-K counters or
     partial reduction buffers.
 
     Returns `None` if an allocation/resize is needed while a CUDA Graph is
@@ -2269,11 +2298,11 @@ def ensure_gate_workspace(
             return None
         with torch.cuda.device(dev):
             if need_p:
-                alloc_floats = max(D18_DEFAULT_PARTIALS_FLOATS, needed_partials_floats)
+                alloc_floats = max(DEFAULT_PARTIALS_FLOATS, needed_partials_floats)
                 partials = torch.empty(alloc_floats, dtype=torch.float32, device=dev)
                 _gate_partials_cache[key] = partials
             if need_c:
-                alloc_cnt = max(D18_DEFAULT_MAX_COUNTERS, needed_counters)
+                alloc_cnt = max(DEFAULT_MAX_COUNTERS, needed_counters)
                 counters = torch.zeros(alloc_cnt, dtype=torch.int32, device=dev)
                 _gate_counters_cache[key] = counters
     assert partials is not None and counters is not None
@@ -2382,7 +2411,12 @@ def _run_zero_out_pdl(out: torch.Tensor) -> None:
     if numel % 4 == 0:
         nv4 = numel // 4
         ctas = max(1, min(16, (nv4 + 255) // 256))
-        fn(cutlass.Int64(out.data_ptr()), Int32(nv4), Int32(ctas), current_cuda_stream())
+        fn(
+            cutlass.Int64(out.data_ptr()),
+            Int32(nv4),
+            Int32(ctas),
+            current_cuda_stream(),
+        )
     else:
         out.zero_()
 
@@ -2421,9 +2455,7 @@ def run_sm120_cute_gate_gemm(
     m, k = int(x.shape[0]), int(x.shape[1])
     n = int(weight.shape[0])
     if m == 0:
-        return (
-            x.new_empty((0, n), dtype=out_dtype) if out is None else out
-        )
+        return x.new_empty((0, n), dtype=out_dtype) if out is None else out
     if int(weight.shape[1]) != k:
         return None
     if cfg is None:
@@ -2434,11 +2466,7 @@ def run_sm120_cute_gate_gemm(
         return None
     if out is None:
         out = torch.empty((m, n), dtype=out_dtype, device=x.device)
-    if (
-        out.dtype != out_dtype
-        or not out.is_contiguous()
-        or out.data_ptr() % 16 != 0
-    ):
+    if out.dtype != out_dtype or not out.is_contiguous() or out.data_ptr() % 16 != 0:
         return None
 
     dev_idx = x.device.index or 0
@@ -2463,7 +2491,7 @@ def run_sm120_cute_gate_gemm(
         ws = ensure_gate_workspace(
             dev_idx,
             needed_partials_floats=needed_floats,
-            needed_counters=total_tiles_py * D18_COUNTER_STRIDE_INTS,
+            needed_counters=total_tiles_py * COUNTER_STRIDE_INTS,
         )
         if ws is None:
             return None
@@ -2478,7 +2506,7 @@ def run_sm120_cute_gate_gemm(
         ws = ensure_gate_workspace(
             dev_idx,
             needed_partials_floats=dummy_floats,
-            needed_counters=D18_COUNTER_STRIDE_INTS,
+            needed_counters=COUNTER_STRIDE_INTS,
         )
         if ws is None:
             return None
@@ -2539,7 +2567,7 @@ def run_sm120_cute_gate_gemm(
 # ---------------------------------------------------------------------------
 
 
-def d18_sm120_gate_gemm_forward(
+def sm120_gate_gemm_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
     *,
@@ -2557,14 +2585,14 @@ def d18_sm120_gate_gemm_forward(
     if not x.is_contiguous():
         x = x.contiguous()
 
-    eff_mode = d18_gate_mode() if mode is None else mode
+    eff_mode = gate_mode() if mode is None else mode
     if eff_mode == "atomic" and out_is_fp32:
-        if d18_cute_gate_shape_eligible(
+        if cute_gate_shape_eligible(
             m,
             n,
             k,
-            min_m=d18_gate_min_m(n, k, atomic_mode=True),
-            max_decode_m=d18_gate_max_decode_m(atomic_mode=True),
+            min_m=gate_min_m(n, k, atomic_mode=True),
+            max_decode_m=gate_max_decode_m(atomic_mode=True),
         ):
             out = run_sm120_cute_gate_gemm(
                 x,
@@ -2577,8 +2605,8 @@ def d18_sm120_gate_gemm_forward(
                 return out
 
     # Preserve LLBf16SplitK strictly within its winning low-M cutoff (<=48 / <=64),
-    # never routing M > 64 into ll_bf16_gemm when VLLM_D18_SM120_GATE_MIN_M > 64.
-    if allow_ll_bf16 and m < _d18_ll_bf16_cutoff(n, k):
+    # never routing M > 64 into ll_bf16_gemm when VLLM_SM120_GATE_GEMM_MIN_M > 64.
+    if allow_ll_bf16 and m < _ll_bf16_cutoff(n, k):
         from .ll_bf16 import ll_bf16_gemm
 
         return ll_bf16_gemm(x, weight, output_dtype=out_dtype)
@@ -2586,17 +2614,17 @@ def d18_sm120_gate_gemm_forward(
     if eff_mode == "cute":
         # Route strictly verified Decode COOP (M in [min_m, 384]) and Prefill TMA
         # (N > 128, M >= 3072); bypass Decode boundary M=385..3071 (e.g. M=704).
-        if d18_cute_gate_shape_eligible(m, n, k):
+        if cute_gate_shape_eligible(m, n, k):
             out = run_sm120_cute_gate_gemm(x, weight, out_dtype=out_dtype)
             if out is not None:
                 return out
     elif eff_mode == "cublaslt":
-        if d18_gate_min_m(n, k) <= m <= D18_GATE_CUBLASLT_MAX_DECODE_M:
+        if gate_min_m(n, k) <= m <= GATE_CUBLASLT_MAX_DECODE_M:
             out = run_sm120_cublaslt_gate_gemm(x, weight, out_dtype=out_dtype)
             if out is not None:
                 return out
     elif eff_mode == "atomic":
-        if d18_cute_gate_shape_eligible(m, n, k):
+        if cute_gate_shape_eligible(m, n, k):
             out = run_sm120_cute_gate_gemm(
                 x,
                 weight,

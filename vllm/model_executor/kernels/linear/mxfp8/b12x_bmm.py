@@ -46,15 +46,15 @@ from .b12x import (
     _SCALING_TYPE,
     _SWIZZLE_TYPE,
     B12xMxfp8LinearKernel,
-    _attach_opt16_grouped_meta,
-    _attach_opt16_padded_2d,
-    _d26_opt16_bmm_min_tokens,
-    _d26_opt16_m16_min_tokens,
+    _attach_m16_grouped_meta,
+    _attach_m16_padded_2d,
+    _m16_zeropad_bmm_min_tokens,
+    _m16_zeropad_min_tokens,
     _fill_swizzled_scale_pad_rows,
     _get_b12x_row_quantizers,
-    _opt14c_m_align_enabled,
-    _opt16_m16_zeropad_enabled,
-)  # OPT14C_CUBLAS_M_ALIGN OPT16_M16_ZEROPAD
+    _cublas_unaligned_m_enabled,
+    _m16_zeropad_enabled,
+)  # VLLM_MXFP8_CUBLAS_UNALIGNED_M, VLLM_MXFP8_CUBLAS_M16_ZEROPAD
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _GROUPED_DENSE_ALIGN = 128
@@ -270,12 +270,12 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
     m_pad = tokens
     if (
         out_mng.is_cuda
-        and envs.VLLM_D26_PREFILL_QUANT_OPT
-        and tokens >= _d26_opt16_m16_min_tokens()
+        and envs.VLLM_PREFILL_POST_GEMM_QUANT
+        and tokens >= _m16_zeropad_min_tokens()
         and (tokens % 16) != 0
         and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
-        and _opt16_m16_zeropad_enabled()
+        and _m16_zeropad_enabled()
     ):
         m_pad = (tokens + 15) & ~15
 
@@ -337,7 +337,7 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
     )
     if m_pad > tokens:
         codes = codes_full[:tokens]
-        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
     else:
         codes = codes_full
     return QuantizedActivation(
@@ -349,11 +349,11 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
     )
 
 
-def _d18_wo_a_l2_stripe_quant_enabled() -> bool:
-    # D18_PREFILL_QUANT_FUSION
-    if not envs.VLLM_D18_PREFILL_QUANT_FUSION:
+def _wo_a_l2_stripe_quant_enabled() -> bool:
+    # VLLM_PREFILL_QUANT_FUSION
+    if not envs.VLLM_PREFILL_QUANT_FUSION:
         return False
-    return envs.VLLM_D18_WO_A_L2_STRIPE_QUANT
+    return envs.VLLM_WO_A_L2_STRIPE_QUANT
 
 
 _B12X_DENSE_GEMM_MOD_PROBED = False
@@ -378,15 +378,15 @@ def _get_b12x_dense_gemm_mod() -> Any:
     return _B12X_DENSE_GEMM_MOD
 
 
-def _d19_prefill_woa_opt_enabled() -> bool:
-    raw = envs.VLLM_D19_PREFILL_WOA_OPT.lower()
+def _prefill_wo_a_plan_enabled() -> bool:
+    raw = envs.VLLM_PREFILL_WO_A_PLAN.lower()
     if not raw:
         return False
     return raw not in ("0", "false", "no", "off")
 
 
-def _d19_prefill_woa_tile_plan() -> tuple[tuple[int, int], int]:
-    raw = os.environ.get("B12X_D19_PREFILL_WOA_TILE", "128x128_bk64").strip().lower()
+def _prefill_wo_a_tile_plan() -> tuple[tuple[int, int], int]:
+    raw = os.environ.get("B12X_PREFILL_WO_A_TILE", "128x128_bk64").strip().lower()
     if raw in ("128x64_bk128", "128x64"):
         return (128, 64), 128
     if raw in ("64x128_bk128", "64x128"):
@@ -405,7 +405,7 @@ def _try_b12x_prefill_wo_a_opt(
 ) -> torch.Tensor | QuantizedActivation | None:
     """Single persistent grouped b12x MXFP8 launch + fused `quantize_c` epilogue.
 
-    Gated on `VLLM_D19_PREFILL_WOA_OPT=1` (default OFF). Eliminates 8-stripe
+    Gated on `VLLM_PREFILL_WO_A_PLAN=1` (default OFF). Eliminates 8-stripe
     cuBLASLt wave quantization (`8 x 704 CTAs = 8 x 3.745 waves` on 188 SMs)
     via one persistent 188-CTA grouped launch (`5,632 CTAs = 29.957 waves` at
     `128x128_bk64`, `99.86%` wave efficiency) and fuses downstream `wo_b` MXFP8
@@ -413,7 +413,7 @@ def _try_b12x_prefill_wo_a_opt(
     eliminating 100% of BF16 scratch (`-45.8 MB` VRAM, `-366.4 MB/layer` L2
     traffic) and all 8 separate Triton quantization launches per layer.
     """
-    if not _d19_prefill_woa_opt_enabled():
+    if not _prefill_wo_a_plan_enabled():
         return None
     if tokens < 2048:
         return None
@@ -430,9 +430,10 @@ def _try_b12x_prefill_wo_a_opt(
     ):
         return None
     dense_mod = _get_b12x_dense_gemm_mod()
-    if dense_mod is None or not getattr(
-        dense_mod, "_d19_prefill_woa_opt_supported", lambda: False
-    )():
+    if (
+        dense_mod is None
+        or not getattr(dense_mod, "_d19_prefill_woa_opt_supported", lambda: False)()
+    ):
         return None
 
     x_val = getattr(x_q, "values", None)
@@ -459,11 +460,11 @@ def _try_b12x_prefill_wo_a_opt(
     m_pad = (tokens + 15) & ~15
     use_m16_pad = (
         (tokens % 16) != 0
-        and _opt16_m16_zeropad_enabled()
+        and _m16_zeropad_enabled()
         and x_val.ndim == 3
         and x_val.shape == (m_pad, k_dim, g_count)
         and x_val.stride() == (k_dim, 1, m_pad * k_dim)
-        and getattr(x_val, "_opt16_m16_logical_m", None) == tokens
+        and getattr(x_val, "_m16_logical_m", None) == tokens
     )
     m_exec = m_pad if use_m16_pad else tokens
     if (
@@ -499,7 +500,7 @@ def _try_b12x_prefill_wo_a_opt(
             return None
         _fill_swizzled_scale_pad_rows(a_sf_all.view(torch.uint8), tokens, m_pad)
 
-    mma_tiler_mn, tile_k = _d19_prefill_woa_tile_plan()
+    mma_tiler_mn, tile_k = _prefill_wo_a_tile_plan()
     bucket_m = _next_power_of_two(m_exec)
     large_m_unroll_override = (
         False if (mma_tiler_mn == (128, 128) and tile_k == 64) else None
@@ -526,9 +527,7 @@ def _try_b12x_prefill_wo_a_opt(
 
     total_k = g_count * n_dim
     total_k_tiles = total_k // 128
-    m_pad_out = (
-        m_pad if (tokens % 16) != 0 and _opt16_m16_zeropad_enabled() else tokens
-    )
+    m_pad_out = m_pad if (tokens % 16) != 0 and _m16_zeropad_enabled() else tokens
     codes_full = torch.empty(
         (m_pad_out, total_k), dtype=MXFP8_VALUE_DTYPE, device=device
     )
@@ -564,7 +563,7 @@ def _try_b12x_prefill_wo_a_opt(
         scales_5d[-1, :, :, 2:, :].view(torch.uint8).fill_(127)
     if m_pad_out > tokens:
         codes = codes_full[:tokens]
-        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
     else:
         codes = codes_full
     return QuantizedActivation(
@@ -627,9 +626,7 @@ def _quantize_wo_a_stripe_mxfp8_kernel(
     inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
     inv_scale = inv_bits.to(tl.float32, bitcast=True)
     codes_g = (
-        (vals_g * inv_scale[:, :, None])
-        .to(tl.float8e4nv)
-        .to(tl.uint8, bitcast=True)
+        (vals_g * inv_scale[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     )
     codes = tl.reshape(codes_g, [BLOCK_M, 128])
 
@@ -676,7 +673,7 @@ def _try_cublas_grouped_dense_gemm(
     ):
         return None
     if tokens < _CUBLAS_BMM_MIN_M or (
-        (tokens % 16) != 0 and not _opt14c_m_align_enabled()
+        (tokens % 16) != 0 and not _cublas_unaligned_m_enabled()
     ):
         return None
     g_count = packed.num_groups
@@ -717,11 +714,11 @@ def _try_cublas_grouped_dense_gemm(
     m_pad = (tokens + 15) & ~15
     use_m16_pad = (
         (tokens % 16) != 0
-        and _opt16_m16_zeropad_enabled()
+        and _m16_zeropad_enabled()
         and x_val.ndim == 3
         and x_val.shape == (m_pad, k_dim, g_count)
         and x_val.stride() == (k_dim, 1, m_pad * k_dim)
-        and getattr(x_val, "_opt16_m16_logical_m", None) == tokens
+        and getattr(x_val, "_m16_logical_m", None) == tokens
     )
     m_exec = m_pad if use_m16_pad else tokens
     if (
@@ -774,9 +771,7 @@ def _try_cublas_grouped_dense_gemm(
 
     total_k = g_count * n_dim
     use_l2_stripe_quant = (
-        return_mxfp8_mma
-        and (m_exec % 16) == 0
-        and _d18_wo_a_l2_stripe_quant_enabled()
+        return_mxfp8_mma and (m_exec % 16) == 0 and _wo_a_l2_stripe_quant_enabled()
     )
     # 5. Resolve row quantizer before launching any GEMM when returning MMA.
     empty_rows_fn: Any = None
@@ -786,11 +781,7 @@ def _try_cublas_grouped_dense_gemm(
         if empty_rows_fn is None or quant_rows_fn is None:
             return None
 
-    m_pad_out = (
-        m_pad
-        if (tokens % 16) != 0 and _opt16_m16_zeropad_enabled()
-        else tokens
-    )
+    m_pad_out = m_pad if (tokens % 16) != 0 and _m16_zeropad_enabled() else tokens
     codes_full_l2: torch.Tensor | None = None
     scales_u8_l2: torch.Tensor | None = None
     if use_l2_stripe_quant:
@@ -933,7 +924,7 @@ def _try_cublas_grouped_dense_gemm(
                 cur_stream.wait_stream(aux_stream)
             if m_pad_out > tokens:
                 codes = codes_full[:tokens]
-                _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+                _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
             else:
                 codes = codes_full
             return QuantizedActivation(
@@ -1098,11 +1089,7 @@ def _try_cublas_grouped_dense_gemm(
     if not return_mxfp8_mma:
         return out_valid
 
-    m_pad_out = (
-        m_pad
-        if (tokens % 16) != 0 and _opt16_m16_zeropad_enabled()
-        else tokens
-    )
+    m_pad_out = m_pad if (tokens % 16) != 0 and _m16_zeropad_enabled() else tokens
     rows = empty_rows_fn(m_pad_out, total_k, device=device)
     quant_rows_fn(
         out_valid, rows.values, rows.scale_rows, rows.scale_mma, expected_m=tokens
@@ -1125,7 +1112,7 @@ def _try_cublas_grouped_dense_gemm(
     if m_pad_out > tokens:
         codes_full[tokens:].zero_()
         codes = codes_full[:tokens]
-        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
     else:
         codes = codes_full
     return QuantizedActivation(
@@ -1234,14 +1221,14 @@ def apply_grouped_mxfp8_bmm(
     x_c = x.contiguous()
     x_q = None
     if (
-        tokens >= _d26_opt16_bmm_min_tokens()
+        tokens >= _m16_zeropad_bmm_min_tokens()
         and (tokens % 16) != 0
         and x_c.is_cuda
         and x_c.dtype == torch.bfloat16
         and packed.num_groups >= 2
         and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
-        and _opt16_m16_zeropad_enabled()
+        and _m16_zeropad_enabled()
     ):
         x_q = _quantize_wo_a_input_mxfp8_padded(wo, x_c, (tokens + 15) & ~15)
     if x_q is None:
@@ -1337,7 +1324,7 @@ def _quantize_wo_a_input_mxfp8_padded(
         CHUNKS_PER_PROGRAM=chunks_per_program,
         num_warps=4,
     )
-    _attach_opt16_grouped_meta(x_q.values, tokens, scales_clean=True)
+    _attach_m16_grouped_meta(x_q.values, tokens, scales_clean=True)
     return x_q
 
 
@@ -1399,7 +1386,7 @@ def _quantize_inv_rope_mxfp8_padded(
         nope_dim,
         rope_dim,
     )
-    _attach_opt16_grouped_meta(x_q.values, tokens, scales_clean=True)
+    _attach_m16_grouped_meta(x_q.values, tokens, scales_clean=True)
     return x_q
 
 
@@ -1413,7 +1400,7 @@ def _quantize_inv_rope_mxfp8_padded(
         "cs_stride",
     ]
 )
-def _d26_inv_rope_quantize_grouped_contig_kernel(
+def _inv_rope_quantize_grouped_contig_kernel(
     o_ptr,
     pos_ptr,
     cs_ptr,
@@ -1549,7 +1536,9 @@ def _d26_inv_rope_quantize_grouped_contig_kernel(
     p32 = tl.arange(0, 32)
     cs_b = cs_ptr + pos[:, None] * cs_stride
     cv = tl.load(cs_b + p32[None, :], mask=valid[:, None], other=1.0).to(tl.float32)
-    sv = tl.load(cs_b + 32 + p32[None, :], mask=valid[:, None], other=0.0).to(tl.float32)
+    sv = tl.load(cs_b + 32 + p32[None, :], mask=valid[:, None], other=0.0).to(
+        tl.float32
+    )
     ef, of = tl.split(tl.reshape(r64, (ROWS_PER_CTA * 32, 2)))
     ev, od = tl.reshape(ef, (ROWS_PER_CTA, 32)), tl.reshape(of, (ROWS_PER_CTA, 32))
     rrot = tl.reshape(
@@ -1604,7 +1593,7 @@ def _d26_inv_rope_quantize_grouped_contig_kernel(
     )
 
 
-def d26_quantize_inv_rope_grouped_contig(
+def quantize_inv_rope_grouped_contig(
     wo: Any,
     o: torch.Tensor,
     positions: torch.Tensor,
@@ -1657,7 +1646,7 @@ def d26_quantize_inv_rope_grouped_contig(
     if m_exec > 0:
         rows_per_cta = 4
         grid = (triton.cdiv(m_tiles * 128, rows_per_cta), groups * heads_per_group)
-        _d26_inv_rope_quantize_grouped_contig_kernel[grid](
+        _inv_rope_quantize_grouped_contig_kernel[grid](
             o,
             positions,
             cos_sin_cache,
@@ -1684,7 +1673,7 @@ def d26_quantize_inv_rope_grouped_contig(
             (m_exec, group_width, groups), (group_width, 1, m_exec * group_width)
         )
     if m_exec > tokens and groups > 1:
-        _attach_opt16_grouped_meta(values, tokens, scales_clean=True)
+        _attach_m16_grouped_meta(values, tokens, scales_clean=True)
     scale_rows = scales_phys_u8.new_empty((0,), dtype=torch.float8_e8m0fnu)
     scale_mma = scales_phys_u8.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
     return wo.MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
@@ -1821,17 +1810,17 @@ def apply_b12x_mxfp8_inv_rope(
             return o.new_empty((0, packed.num_groups, packed.out_features))
         x_q = None
         want_m16_pad = (
-            tokens >= _d26_opt16_bmm_min_tokens()
+            tokens >= _m16_zeropad_bmm_min_tokens()
             and (tokens % 16) != 0
             and o.is_cuda
             and o.dtype == torch.bfloat16
             and packed.num_groups >= 2
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
-            and _opt16_m16_zeropad_enabled()
+            and _m16_zeropad_enabled()
         )
         if (
-            envs.VLLM_D26_PREFILL_QUANT_OPT
+            envs.VLLM_PREFILL_POST_GEMM_QUANT
             and tokens >= 1024
             and o.is_cuda
             and o.dtype == torch.bfloat16
@@ -1840,7 +1829,7 @@ def apply_b12x_mxfp8_inv_rope(
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
         ):
-            x_q = d26_quantize_inv_rope_grouped_contig(
+            x_q = quantize_inv_rope_grouped_contig(
                 wo,
                 o,
                 positions,

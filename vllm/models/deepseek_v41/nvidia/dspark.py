@@ -261,7 +261,7 @@ class DSparkDeepseekV4Model(nn.Module):
         # hidden states via single-kernel mhc_post + hc_collapse + RMSNorm and
         # compute_logits skips redundant self.model.norm().
         self.fuse_final_mhc_norm = bool(
-            envs.VLLM_D28_FUSED_FINAL_MHC_NORM
+            envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM
             and not self._use_confidence_head
             and decode_backend(vllm_config) != "latency_specialized"
             and current_platform.is_cuda()
@@ -549,9 +549,9 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
             or (
                 _is_sm120()
                 and spec_config.draft_sample_method == "greedy"
-                and envs.VLLM_D15_FUSED_MARKOV_SM120
+                and envs.VLLM_DSPARK_FUSED_MARKOV
             )
-        )  # D15_FUSED_MARKOV_SM120
+        )  # VLLM_DSPARK_FUSED_MARKOV
         # Adaptive verification reads the confidence head (the sampler feeds
         # it every step's Markov embedding); without the head it fits an
         # estimator on draft logits this sampler does not return.
@@ -559,7 +559,7 @@ def _uses_fused_markov(vllm_config: VllmConfig, has_confidence_head: bool) -> bo
         and not vllm_config.model_config.use_fp64_gumbel
         and getattr(vllm_config, "watermark_config", None) is None
         and not parallel_config.enable_batch_sharded_sampling
-        and not envs.VLLM_D27_TP8_SHARDED_VERIFY
+        and not envs.VLLM_DSPARK_VOCAB_SHARDED_VERIFY
     )
 
 

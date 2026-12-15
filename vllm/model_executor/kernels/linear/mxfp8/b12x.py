@@ -222,33 +222,33 @@ def _get_b12x_dense_gemm_mod() -> Any:
     return _B12X_DENSE_GEMM_MOD
 
 
-def _d19_prefill_wqb_opt_mode() -> str:
+def _prefill_wq_b_mode() -> str:
     """Return Prefill `wq_b` optimization mode (default ``"off"``).
 
-    - ``"rope"`` (`VLLM_D19_PREFILL_WQB_OPT=1|rope`): fused b12x `(128,128,64)`
+    - ``"rope"`` (`VLLM_PREFILL_WQ_B_MODE=1|rope`): fused b12x `(128,128,64)`
       swizzle-16 + in-SMEM Q-RoPE64 epilogue + KV-only insert (non-Engram
       layers) AND raises cuBLASLt wide-N cap to 32768 (fixing L1/L14 Engram).
-    - ``"cublas"`` (`VLLM_D19_PREFILL_WQB_OPT=cublas`): raises cuBLASLt wide-N
+    - ``"cublas"`` (`VLLM_PREFILL_WQ_B_MODE=cublas`): raises cuBLASLt wide-N
       cap to 32768 (zero-risk floor for L1/L14).
-    - ``"l2_stripe"`` (`VLLM_D19_PREFILL_WQB_OPT=l2_stripe` or
-      `VLLM_D19_PREFILL_WQB_L2_STRIPE=1`): L2-striped cuBLASLt `wq_b` +
+    - ``"l2_stripe"`` (`VLLM_PREFILL_WQ_B_MODE=l2_stripe` or
+      `VLLM_PREFILL_WQ_B_L2_STRIPE=1`): L2-striped cuBLASLt `wq_b` +
       immediate in-place Q-RoPE64 per 128-row-aligned stripe + KV-only insert.
     """
-    raw = envs.VLLM_D19_PREFILL_WQB_OPT.lower()
+    raw = envs.VLLM_PREFILL_WQ_B_MODE.lower()
     if raw in ("1", "true", "yes", "on", "rope", "epilogue_rope"):
         return "rope"
     if raw in ("cublas", "wide_n"):
         return "cublas"
     if raw in ("l2_stripe", "stripe"):
         return "l2_stripe"
-    l2_raw = envs.VLLM_D19_PREFILL_WQB_L2_STRIPE
+    l2_raw = envs.VLLM_PREFILL_WQ_B_L2_STRIPE
     if l2_raw and l2_raw not in ("0", "false", "no", "off"):
         return "l2_stripe"
     return "off"
 
 
-def _d19_prefill_wqb_l2_stripe_rows() -> int:
-    raw = envs.VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS
+def _prefill_wq_b_l2_stripe_rows() -> int:
+    raw = envs.VLLM_PREFILL_WQ_B_L2_STRIPE_ROWS
     try:
         rows = int(raw)
     except ValueError:
@@ -256,32 +256,33 @@ def _d19_prefill_wqb_l2_stripe_rows() -> int:
     return max(128, (rows // 128) * 128)
 
 
-def _opt14c_m_align_enabled() -> bool:
+def _cublas_unaligned_m_enabled() -> bool:
     # OPT14C_CUBLAS_M_ALIGN: allow cuBLASLt MXFP8 on unaligned M % 16 != 0 via zero-copy padding/tiling.
-    return envs.VLLM_OPT14C_M_ALIGN
+    return envs.VLLM_MXFP8_CUBLAS_UNALIGNED_M
 
-def _opt16_m16_zeropad_enabled() -> bool:
-    # OPT16_M16_ZEROPAD: eliminate cuBLASLt MXFP8 unaligned-M tail splits via localized
+
+def _m16_zeropad_enabled() -> bool:
+    # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: eliminate cuBLASLt MXFP8 unaligned-M tail splits via localized
     # m_pad = (m + 15) & ~15 zero-padding at producers + [:m] output slice.
-    return _opt14c_m_align_enabled() and envs.VLLM_OPT16_M16_ZEROPAD
+    return _cublas_unaligned_m_enabled() and envs.VLLM_MXFP8_CUBLAS_M16_ZEROPAD
 
 
-def _d26_opt16_m16_min_tokens() -> int:
+def _m16_zeropad_min_tokens() -> int:
     """Minimum M for producer-side OPT16 M16 zero-padding on dense cuBLASLt linears.
 
-    Matches `_CUBLAS_MXFP8_MIN_M = 1024` when `VLLM_D26_PREFILL_QUANT_OPT=1`
+    Matches `_CUBLAS_MXFP8_MIN_M = 1024` when `VLLM_PREFILL_POST_GEMM_QUANT=1`
     (closing the 1024 <= M < 4096 unaligned-M split gap), preserving 4096 when OFF.
     """
-    return _CUBLAS_MXFP8_MIN_M if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
+    return _CUBLAS_MXFP8_MIN_M if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096
 
 
-def _d26_opt16_bmm_min_tokens() -> int:
+def _m16_zeropad_bmm_min_tokens() -> int:
     """Minimum M for producer-side OPT16 M16 zero-padding on grouped `wo_a` inputs.
 
-    Matches `VLLM_D19_PREFILL_WOA_OPT=1` (`tokens >= 2048`) when
-    `VLLM_D26_PREFILL_QUANT_OPT=1`, preserving 4096 when OFF.
+    Matches `VLLM_PREFILL_WO_A_PLAN=1` (`tokens >= 2048`) when
+    `VLLM_PREFILL_POST_GEMM_QUANT=1`, preserving 4096 when OFF.
     """
-    return 2048 if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
+    return 2048 if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096
 
 
 def _fill_swizzled_scale_pad_rows(
@@ -303,7 +304,7 @@ def _fill_swizzled_scale_pad_rows(
     scale_phys_u8[..., -1, :, r32_start:r32_end, r4, :].fill_(127)
 
 
-def _attach_opt16_padded_2d(
+def _attach_m16_padded_2d(
     view: torch.Tensor,
     padded: torch.Tensor,
     *,
@@ -318,9 +319,7 @@ def _attach_opt16_padded_2d(
         pass
 
 
-def _get_opt16_padded_2d(
-    tensor: torch.Tensor, m_pad: int, k: int
-) -> torch.Tensor | None:
+def _get_m16_padded_2d(tensor: torch.Tensor, m_pad: int, k: int) -> torch.Tensor | None:
     padded = getattr(tensor, "_opt16_m16_padded", None)
     if (
         isinstance(padded, torch.Tensor)
@@ -337,7 +336,7 @@ def _get_opt16_padded_2d(
     return None
 
 
-def _attach_opt16_padded_out(
+def _attach_m16_padded_out(
     out_view: torch.Tensor,
     out_padded: torch.Tensor,
 ) -> None:
@@ -348,9 +347,7 @@ def _attach_opt16_padded_out(
         pass
 
 
-def _get_opt16_padded_out(
-    out: torch.Tensor, m_pad: int, n: int
-) -> torch.Tensor | None:
+def _get_m16_padded_out(out: torch.Tensor, m_pad: int, n: int) -> torch.Tensor | None:
     padded = getattr(out, "_opt16_m16_padded_out", None)
     if (
         isinstance(padded, torch.Tensor)
@@ -367,7 +364,7 @@ def _get_opt16_padded_out(
     return None
 
 
-def _attach_opt16_grouped_meta(
+def _attach_m16_grouped_meta(
     values: torch.Tensor,
     logical_m: int,
     *,
@@ -375,7 +372,7 @@ def _attach_opt16_grouped_meta(
 ) -> None:
     """Tag padded `[m_pad, k, g]` grouped MXFP8 values with logical row count."""
     try:
-        setattr(values, "_opt16_m16_logical_m", int(logical_m))
+        setattr(values, "_m16_logical_m", int(logical_m))
         if scales_clean:
             setattr(values, "_opt16_m16_scales_clean", True)
     except (AttributeError, TypeError):
@@ -435,7 +432,7 @@ def _get_cublas_mxfp8_weight_views(
         return None
     if (
         m < _CUBLAS_MXFP8_MIN_M
-        or ((m % 16) != 0 and not _opt14c_m_align_enabled())
+        or ((m % 16) != 0 and not _cublas_unaligned_m_enabled())
         or (k % 128) != 0
     ):
         return None
@@ -444,7 +441,7 @@ def _get_cublas_mxfp8_weight_views(
     padded_in_features = getattr(packed_weight, "padded_in_features", None)
     max_n = (
         _CUBLAS_MXFP8_WIDE_N_MAX
-        if _d19_prefill_wqb_opt_mode() != "off"
+        if _prefill_wq_b_mode() != "off"
         else _CUBLAS_MXFP8_MAX_N
     )
     if (
@@ -517,15 +514,15 @@ def _try_cublas_mxfp8_packed(
         return None
     m_pad = (m + 15) & ~15
     if (
-        envs.VLLM_D26_PREFILL_QUANT_OPT
+        envs.VLLM_PREFILL_POST_GEMM_QUANT
         and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-            d26_quantize_mxfp8_rows_swizzled,
+            quantize_mxfp8_rows_swizzled,
         )
 
-        a_val, scales_u8 = d26_quantize_mxfp8_rows_swizzled(input_2d, m_pad=m_pad)
+        a_val, scales_u8 = quantize_mxfp8_rows_swizzled(input_2d, m_pad=m_pad)
         if (a_val.data_ptr() % 16) != 0:
             return None
         a_sf = scales_u8.view(_E8M0_DTYPE)
@@ -558,9 +555,7 @@ def _try_cublas_mxfp8_packed(
         or (a_val.data_ptr() % 16) != 0
     ):
         return None
-    quant_rows_fn(
-        input_2d, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
-    )
+    quant_rows_fn(input_2d, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
     if m_pad > m:
         a_val[m:].zero_()
     expected_a_smma = (32, 4, (m_pad + 127) // 128, 4, k // 128, 1)
@@ -603,7 +598,7 @@ def _try_cublas_mxfp8_prequantized(
     packed_weight = layer.b12x_mxfp8_packed_weight
     padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
     if (
-        envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
+        envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
         and padded_k_weight is not None
         and k == int(padded_k_weight.in_features)
     ):
@@ -617,7 +612,7 @@ def _try_cublas_mxfp8_prequantized(
     scale = x.scale
     if not isinstance(scale, torch.Tensor) or not scale.is_cuda:
         return None
-    # D18_PREFILL_QUANT_FUSION: accept 1D F8_128x4 swizzled scales zero-copy
+    # VLLM_PREFILL_QUANT_FUSION: accept 1D F8_128x4 swizzled scales zero-copy
     # alongside 5D `(m_tiles, k_tiles, 32, 4, 4)` and 2D compact scales.
     m_tiles = (m + 127) // 128
     k_tiles = k // 128
@@ -657,9 +652,9 @@ def _try_cublas_mxfp8_prequantized(
             output_dtype=x.orig_dtype,
         )
 
-    if _opt16_m16_zeropad_enabled():
+    if _m16_zeropad_enabled():
         m_pad = (m + 15) & ~15
-        a_padded = _get_opt16_padded_2d(a_val, m_pad, k)
+        a_padded = _get_m16_padded_2d(a_val, m_pad, k)
         if a_padded is not None:
             if is_5d:
                 if not getattr(a_val, "_opt16_m16_scales_clean", False):
@@ -736,11 +731,11 @@ def _try_cublas_mxfp8_prequantized(
     return out
 
 
-_D26_SHARED_STRIPE_MIN_M = 9216
-_D26_SHARED_STRIPE_ROWS = 5888
+_SHARED_STRIPE_MIN_M = 9216
+_SHARED_STRIPE_ROWS = 5888
 
 
-def try_d26_l2_striped_gate_up_silu_mxfp8(
+def try_l2_striped_gate_up_silu_mxfp8(
     gate_up_proj: torch.nn.Module,
     x: torch.Tensor | QuantizedActivation,
     *,
@@ -749,7 +744,7 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
     alpha: float = 1.0,
     beta: float = 0.0,
     padded_width: int = 0,
-    stripe_rows: int = _D26_SHARED_STRIPE_ROWS,
+    stripe_rows: int = _SHARED_STRIPE_ROWS,
 ) -> QuantizedActivation | None:
     """D26-B: L2-hot 2-stripe cuBLASLt `gate_up_proj` + `silu_and_mul_mxfp8`.
 
@@ -797,10 +792,10 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
         return None
 
     m, k = int(x_tensor.shape[0]), int(x_tensor.shape[1])
-    if m < _D26_SHARED_STRIPE_MIN_M or m <= stripe_rows or (k % 128) != 0:
+    if m < _SHARED_STRIPE_MIN_M or m <= stripe_rows or (k % 128) != 0:
         return None
     unaligned_m = (m % 16) != 0
-    if unaligned_m and not _opt16_m16_zeropad_enabled():
+    if unaligned_m and not _m16_zeropad_enabled():
         return None
 
     w_views = _get_cublas_mxfp8_weight_views(
@@ -842,7 +837,7 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
         else:
             return None
         if m_pad > m:
-            a_full = _get_opt16_padded_2d(x_tensor, m_pad, k)
+            a_full = _get_m16_padded_2d(x_tensor, m_pad, k)
             if a_full is None:
                 return None
             if not getattr(x_tensor, "_opt16_m16_scales_clean", False):
@@ -853,10 +848,10 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
         if x_tensor.dtype != torch.bfloat16:
             return None
         from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-            d26_quantize_mxfp8_rows_swizzled,
+            quantize_mxfp8_rows_swizzled,
         )
 
-        a_full, a_sf_u8 = d26_quantize_mxfp8_rows_swizzled(x_tensor, m_pad=m_pad)
+        a_full, a_sf_u8 = quantize_mxfp8_rows_swizzled(x_tensor, m_pad=m_pad)
         if (a_full.data_ptr() % 16) != 0:
             return None
         a_sf_5d = a_sf_u8.view(m_tiles, k_tiles_in, 32, 4, 4)
@@ -868,7 +863,9 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
     device = x_tensor.device
     scratch_gu = torch.empty((stripe_rows, n2), dtype=torch.bfloat16, device=device)
     codes_full = torch.empty((m_pad, padded_n), dtype=MXFP8_VALUE_DTYPE, device=device)
-    scales_u8 = torch.empty((m_tiles * k_tiles_out * 512,), dtype=torch.uint8, device=device)
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles_out * 512,), dtype=torch.uint8, device=device
+    )
     if (scratch_gu.data_ptr() % 16) != 0 or (codes_full.data_ptr() % 16) != 0:
         return None
 
@@ -919,7 +916,7 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
 
     if m_pad > m:
         codes = codes_full[:m]
-        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
     else:
         codes = codes_full
     return QuantizedActivation(
@@ -933,9 +930,7 @@ def try_d26_l2_striped_gate_up_silu_mxfp8(
 
 _ATEN_SCALED_MM_V2 = getattr(torch.ops.aten, "_scaled_mm_v2", None)
 _ATEN_SCALED_MM_V2_OUT = (
-    getattr(_ATEN_SCALED_MM_V2, "out", None)
-    if _ATEN_SCALED_MM_V2 is not None
-    else None
+    getattr(_ATEN_SCALED_MM_V2, "out", None) if _ATEN_SCALED_MM_V2 is not None else None
 )
 _CUBLAS_MXFP8_WARMED_DEVICES: set[int] = set()
 
@@ -994,7 +989,7 @@ def apply_cublas_mxfp8_packed_linear_out(
     if (
         int(out.shape[0]) != m
         or m < 16
-        or ((m % 16) != 0 and not _opt14c_m_align_enabled())
+        or ((m % 16) != 0 and not _cublas_unaligned_m_enabled())
         or (k % 128) != 0
         or n < _CUBLAS_MXFP8_MIN_N
         or (n % 16) != 0
@@ -1006,9 +1001,7 @@ def apply_cublas_mxfp8_packed_linear_out(
         if x_tensor.device.index is not None
         else torch.accelerator.current_device_index()
     )
-    if capturing and (
-        not allow_capture or dev_idx not in _CUBLAS_MXFP8_WARMED_DEVICES
-    ):
+    if capturing and (not allow_capture or dev_idx not in _CUBLAS_MXFP8_WARMED_DEVICES):
         return False
 
     packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
@@ -1106,15 +1099,13 @@ def apply_cublas_mxfp8_packed_linear_out(
             if not capturing:
                 _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
             return True
-        if not capturing and _opt16_m16_zeropad_enabled():
+        if not capturing and _m16_zeropad_enabled():
             m_pad = (m + 15) & ~15
-            a_pad = _get_opt16_padded_2d(x_tensor, m_pad, k)
-            out_padded = _get_opt16_padded_out(out, m_pad, n)
+            a_pad = _get_m16_padded_2d(x_tensor, m_pad, k)
+            out_padded = _get_m16_padded_out(out, m_pad, n)
             if a_pad is not None and out_padded is not None:
                 if is_swiz and not getattr(x_tensor, "_opt16_m16_scales_clean", False):
-                    _fill_swizzled_scale_pad_rows(
-                        scale_5d.view(torch.uint8), m, m_pad
-                    )
+                    _fill_swizzled_scale_pad_rows(scale_5d.view(torch.uint8), m, m_pad)
                 a_sf_p = scale_5d.view(-1).view(_E8M0_DTYPE)
                 _ATEN_SCALED_MM_V2_OUT(
                     a_pad,
@@ -1178,19 +1169,19 @@ def apply_cublas_mxfp8_packed_linear_out(
     assert isinstance(x, torch.Tensor)
     head = (m // 16) * 16
     tail = m - head
-    use_d26_4band = (
-        envs.VLLM_D26_PREFILL_QUANT_OPT
+    use_4band = (
+        envs.VLLM_PREFILL_POST_GEMM_QUANT
         and m >= _CUBLAS_MXFP8_MIN_M
         and not torch.compiler.is_compiling()
         and not capturing
     )
     if tail == 0:
-        if use_d26_4band:
+        if use_4band:
             from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-                d26_quantize_mxfp8_rows_swizzled,
+                quantize_mxfp8_rows_swizzled,
             )
 
-            a_val, scales_u8 = d26_quantize_mxfp8_rows_swizzled(x, m_pad=m)
+            a_val, scales_u8 = quantize_mxfp8_rows_swizzled(x, m_pad=m)
             if (a_val.data_ptr() % 16) != 0:
                 return False
             a_sf = scales_u8.view(_E8M0_DTYPE)
@@ -1237,16 +1228,16 @@ def apply_cublas_mxfp8_packed_linear_out(
             _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
         return True
 
-    if not torch.cuda.is_current_stream_capturing() and _opt16_m16_zeropad_enabled():
+    if not torch.cuda.is_current_stream_capturing() and _m16_zeropad_enabled():
         m_pad = (m + 15) & ~15
-        out_padded = _get_opt16_padded_out(out, m_pad, n)
+        out_padded = _get_m16_padded_out(out, m_pad, n)
         if out_padded is not None:
-            if use_d26_4band:
+            if use_4band:
                 from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-                    d26_quantize_mxfp8_rows_swizzled,
+                    quantize_mxfp8_rows_swizzled,
                 )
 
-                a_pad, scales_u8 = d26_quantize_mxfp8_rows_swizzled(x, m_pad=m_pad)
+                a_pad, scales_u8 = quantize_mxfp8_rows_swizzled(x, m_pad=m_pad)
                 if (a_pad.data_ptr() % 16) == 0:
                     _ATEN_SCALED_MM_V2_OUT(
                         a_pad,
@@ -1319,12 +1310,12 @@ def apply_cublas_mxfp8_packed_linear_out(
         return False
     if head > 0:
         x_head = x[:head]
-        if use_d26_4band and head >= _CUBLAS_MXFP8_MIN_M:
+        if use_4band and head >= _CUBLAS_MXFP8_MIN_M:
             from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
-                d26_quantize_mxfp8_rows_swizzled,
+                quantize_mxfp8_rows_swizzled,
             )
 
-            a_head, scales_h_u8 = d26_quantize_mxfp8_rows_swizzled(x_head, m_pad=head)
+            a_head, scales_h_u8 = quantize_mxfp8_rows_swizzled(x_head, m_pad=head)
             if (a_head.data_ptr() % 16) != 0:
                 return False
             a_sf_h = scales_h_u8.view(_E8M0_DTYPE)
@@ -1432,9 +1423,10 @@ def apply_b12x_mxfp8_wqb_rope_out(
     if torch.compiler.is_compiling() or envs.VLLM_BATCH_INVARIANT:
         return False
     dense_mod = _get_b12x_dense_gemm_mod()
-    if dense_mod is None or not getattr(
-        dense_mod, "_d19_prefill_wqb_rope_supported", lambda: False
-    )():
+    if (
+        dense_mod is None
+        or not getattr(dense_mod, "_d19_prefill_wqb_rope_supported", lambda: False)()
+    ):
         return False
     if isinstance(x, QuantizedActivation):
         is_prequant = True
@@ -1543,9 +1535,7 @@ def apply_b12x_mxfp8_wqb_rope_out(
             return False
         a_3d = x_tensor.unsqueeze(-1)
         sfa_6d = (
-            scale_5d.view(torch.float8_e8m0fnu)
-            .unsqueeze(0)
-            .permute(3, 4, 1, 5, 2, 0)
+            scale_5d.view(torch.float8_e8m0fnu).unsqueeze(0).permute(3, 4, 1, 5, 2, 0)
         )
     else:
         empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
@@ -1694,7 +1684,7 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
         setattr(layer, "_cublas_mxfp8_weight_cache", (pw_id, w_val, w_sf))
 
     from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
-        d19_qrope64_inplace_only,
+        qrope64_inplace_only,
     )
 
     m_tiles = (m + 127) // 128
@@ -1724,7 +1714,7 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
         else:
             return False
         m_pad = (m + 15) & ~15
-        a_pad = _get_opt16_padded_2d(x_tensor, m_pad, k) if (m % 16) != 0 else None
+        a_pad = _get_m16_padded_2d(x_tensor, m_pad, k) if (m % 16) != 0 else None
         a_all = a_pad if a_pad is not None else x_tensor
     else:
         empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
@@ -1747,7 +1737,7 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
             return False
 
     s_rows = (
-        _d19_prefill_wqb_l2_stripe_rows()
+        _prefill_wq_b_l2_stripe_rows()
         if stripe_rows is None
         else max(128, (int(stripe_rows) // 128) * 128)
     )
@@ -1806,7 +1796,7 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
                 output_dtype=torch.bfloat16,
             )
             out[m0:m1].copy_(tail_res[:rows_s])
-        d19_qrope64_inplace_only(
+        qrope64_inplace_only(
             out[m0:m1].view(rows_s, num_heads, head_dim),
             positions[m0:m1],
             cos_sin_cache,
@@ -1860,7 +1850,7 @@ def _apply_b12x_mxfp8_prequantized_linear(
     packed_weight = layer.b12x_mxfp8_packed_weight
     padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
     if (
-        envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
+        envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
         and padded_k_weight is not None
         and int(x.data.shape[1]) == int(padded_k_weight.in_features)
     ):
@@ -2066,7 +2056,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                         stream=current_stream().cuda_stream,
                     )
                     if (
-                        envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
+                        envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
                         and padded_k_weight is not None
                     ):
                         padded_in_features = int(padded_k_weight.in_features)
@@ -2076,8 +2066,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                             device=device,
                         )
                         padded_k_sf = (
-                            int(padded_k_weight.padded_in_features)
-                            // MXFP8_BLOCK_SIZE
+                            int(padded_k_weight.padded_in_features) // MXFP8_BLOCK_SIZE
                         )
                         padded_swizzled_bytes = (
                             ((tokens + 127) // 128)
@@ -2110,7 +2099,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                 output_dtype,
                 prequantized,
                 bool(
-                    envs.VLLM_D19_TP8_SHARED_SILU_MXFP8
+                    envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
                     and prequantized
                     and padded_k_weight is not None
                 ),

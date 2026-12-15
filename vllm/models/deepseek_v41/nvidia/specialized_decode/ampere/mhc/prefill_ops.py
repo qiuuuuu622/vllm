@@ -16,15 +16,15 @@ from .common import (
     _mxfp8_scale_bytes,
 )
 from .kernels import (
-    D26_FUSED_MAX_ROWS,
-    _accum_buf_d26,
+    FUSED_MAX_ROWS,
+    _prenorm_accum_buf,
     _accum_buf_p2,
     _coefficients_mma_p2_pdl_launcher,
     _collapse_norm_stats_finish_launcher,
     _collapsed_scratch_buf,
     _counters_p2,
-    _d26_dbo_enabled,
-    _d26_prefill_m_tiles,
+    _dbo_enabled,
+    _prefill_m_tiles,
     _post_prenorm_fused_mma_launcher,
     _select_first_stream,
 )
@@ -56,7 +56,7 @@ def mhc_prenorm_mma_pdl(
     `None` on a CUDA-graph capture-time cache miss (or under DBO) so the caller
     falls back without allocating or racing on shared scratch buffers.
     """
-    if _d26_dbo_enabled():
+    if _dbo_enabled():
         return None
     rows, streams, hidden = residual.shape
     assert (
@@ -99,7 +99,7 @@ def mhc_prenorm_mma_pdl(
     if fn_packed is None:
         return None
     groups = (rows + ROW_GROUP - 1) // ROW_GROUP
-    m_tiles = _d26_prefill_m_tiles(
+    m_tiles = _prefill_m_tiles(
         device.index,
         hidden,
         groups,
@@ -131,7 +131,7 @@ def mhc_prenorm_mma_pdl(
     return post, comb, pre
 
 
-def mhc_post_pre_fused_d26(
+def mhc_post_pre_fused(
     x: torch.Tensor,
     residual: torch.Tensor,
     post_mix: torch.Tensor,
@@ -177,17 +177,17 @@ def mhc_post_pre_fused_d26(
     | None
 ):
     """D26-A 2-kernel SM120 Prefill mHC boundary (`PostPrenormFusedMma` +
-    `CollapseNormStatsFinish`, up to `D26_FUSED_MAX_ROWS = 1536`).
+    `CollapseNormStatsFinish`, up to `FUSED_MAX_ROWS = 1536`).
 
     Returns `(residual_cur, post.unsqueeze(-1), comb, layer_input, next_pre, aux)`,
     or `None` on a capture-time weight-pack miss (or under DBO) so the caller
     falls back cleanly.
     """
-    if _d26_dbo_enabled():
+    if _dbo_enabled():
         return None
     rows, hc, hidden = residual.shape
     assert hc == HC and residual.dtype == torch.bfloat16 and residual.is_contiguous()
-    assert hidden % (2 * VEC * 32) == 0 and rows <= D26_FUSED_MAX_ROWS
+    assert hidden % (2 * VEC * 32) == 0 and rows <= FUSED_MAX_ROWS
     assert x.shape == (rows, hidden) and x.dtype == torch.bfloat16 and x.is_contiguous()
     assert post_mix.dtype == comb_mix.dtype == torch.float32
     post_in = post_mix.reshape(rows, HC).contiguous()
@@ -333,7 +333,7 @@ def mhc_post_pre_fused_d26(
 
     assert fn_packed is not None
     groups = (rows + ROW_GROUP - 1) // ROW_GROUP
-    m_tiles = _d26_prefill_m_tiles(
+    m_tiles = _prefill_m_tiles(
         device.index,
         hidden,
         groups,
@@ -341,7 +341,7 @@ def mhc_post_pre_fused_d26(
         max_m_tiles_override=max_m_tiles,
     )
     collapsed = _collapsed_scratch_buf(device.index, hidden)
-    accum = _accum_buf_d26(device.index)
+    accum = _prenorm_accum_buf(device.index)
     st_ptr = torch.cuda.current_stream(device).cuda_stream
     _post_prenorm_fused_mma_launcher(
         device.index, hidden, capture_aux, MMA_SLICE, bf16_1x
@@ -387,7 +387,7 @@ def mhc_post_pre_fused_d26(
     return out, post.unsqueeze(-1), comb, layer_input, next_pre, aux
 
 
-def mhc_post_pre_fused_d26_range(
+def mhc_post_pre_fused_range(
     x: torch.Tensor,
     residual: torch.Tensor,
     post_mix: torch.Tensor,
@@ -431,10 +431,10 @@ def mhc_post_pre_fused_d26_range(
     """
     if r_start >= r_end:
         return True
-    if _d26_dbo_enabled():
+    if _dbo_enabled():
         return False
     _, hc, hidden = residual.shape
-    assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= D26_FUSED_MAX_ROWS
+    assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= FUSED_MAX_ROWS
     device = residual.device
     if bf16_1x:
         fn_packed, _ = _get_or_pack_mhc_fn_bf16(fn, MMA_SLICE)
@@ -453,7 +453,7 @@ def mhc_post_pre_fused_d26_range(
     )
     l2 = _collapse_norm_stats_finish_launcher(dev_idx, hidden, eff_qmode)
     collapsed_ptr = _collapsed_scratch_buf(dev_idx, hidden).data_ptr()
-    accum_ptr = _accum_buf_d26(dev_idx).data_ptr()
+    accum_ptr = _prenorm_accum_buf(dev_idx).data_ptr()
     st_ptr = torch.cuda.current_stream(device).cuda_stream
 
     x_base = x.data_ptr()
@@ -499,7 +499,7 @@ def mhc_post_pre_fused_d26_range(
         end = min(start + chunk, r_end)
         cr = end - start
         groups = (cr + ROW_GROUP - 1) // ROW_GROUP
-        m_tiles = _d26_prefill_m_tiles(dev_idx, hidden, groups, bf16_1x=bf16_1x)
+        m_tiles = _prefill_m_tiles(dev_idx, hidden, groups, bf16_1x=bf16_1x)
         if emit_mx:
             rel_start = start - seg_base
             rel_end = end - seg_base

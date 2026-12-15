@@ -224,19 +224,19 @@ class Sampler:
         return sampler_output
 
     @staticmethod
-    def _d15_bf16_sampler_enabled() -> bool:
-        return envs.VLLM_D15_BF16_SAMPLER
+    def _bf16_sampler_enabled() -> bool:
+        return envs.VLLM_BF16_SAMPLER
 
-    def _can_use_d15_bf16_inplace(
+    def _can_use_bf16_inplace(
         self,
         logits: torch.Tensor,
         idx_mapping_np: np.ndarray,
         skip_top_k_top_p: bool,
     ) -> bool:
-        # D15_BF16_SAMPLER: keep BF16 logits in place with FP32-register math
+        # VLLM_BF16_SAMPLER: keep BF16 logits in place with FP32-register math
         # and deferred temperature whenever no value-mutating processor is active.
         if (
-            not self._d15_bf16_sampler_enabled()
+            not self._bf16_sampler_enabled()
             or not logits.is_cuda
             or logits.dtype != torch.bfloat16
             or self.return_sampling_mask
@@ -277,7 +277,7 @@ class Sampler:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits, False
 
-        if allow_bf16_inplace and self._can_use_d15_bf16_inplace(
+        if allow_bf16_inplace and self._can_use_bf16_inplace(
             logits, idx_mapping_np, skip_top_k_top_p
         ):
             # Keep original BF16 logits in-place; skip 70MB->140MB FP32 copy and
@@ -390,19 +390,17 @@ class Sampler:
         # Allow in-place BF16 only when raw logprobs won't be read after and
         # fused FlashInfer/XPU sampler won't require pre-scaled FP32 logits.
         allow_bf16 = (not return_logprobs) and (not use_fused_sampler)
-        processed_logits, deferred_temp = (
-            self.apply_sampling_params_with_deferred_temp(
-                logits,
-                expanded_idx_mapping,
-                idx_mapping,
-                idx_mapping_np,
-                pos,
-                input_ids,
-                expanded_local_pos,
-                seq_lens_upper_bound_np,
-                skip_top_k_top_p=True,
-                allow_bf16_inplace=allow_bf16,
-            )
+        processed_logits, deferred_temp = self.apply_sampling_params_with_deferred_temp(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=True,
+            allow_bf16_inplace=allow_bf16,
         )
 
         return self._sample_random(

@@ -1532,52 +1532,52 @@ _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL = ComputeDSparkNoncausalSWAIndicesK
 # D15-HeavyOpt Target #10-C: Batched 2D Triton SWA Metadata Kernels
 # ---------------------------------------------------------------------------
 
-import threading as _d15_swa_threading
+import threading
 
-_D15_SWA_PTR_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
-_D15_SHARED_T2R_TLS = _d15_swa_threading.local()
-
-
-def d15_batch_swa_metadata_enabled() -> bool:
-    return envs.VLLM_D15_BATCH_SWA_METADATA
+_SWA_PTR_CACHE: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+_SHARED_T2R_TLS = threading.local()
 
 
-_D15_SHARED_T2R_EMPTY = object()
-_D15_SHARED_T2R_FROZEN_EMPTY = object()
+def batch_swa_metadata_enabled() -> bool:
+    return envs.VLLM_SPARSE_SWA_BATCH_METADATA
 
 
-def d15_enter_shared_token_to_req() -> Any:
-    prev = getattr(_D15_SHARED_T2R_TLS, "state", None)
-    _D15_SHARED_T2R_TLS.state = _D15_SHARED_T2R_EMPTY
+_SHARED_T2R_EMPTY = object()
+_SHARED_T2R_FROZEN_EMPTY = object()
+
+
+def enter_shared_token_to_req() -> Any:
+    prev = getattr(_SHARED_T2R_TLS, "state", None)
+    _SHARED_T2R_TLS.state = _SHARED_T2R_EMPTY
     return prev
 
 
-def d15_exit_shared_token_to_req(prev: Any) -> None:
-    _D15_SHARED_T2R_TLS.state = prev
+def exit_shared_token_to_req(prev: Any) -> None:
+    _SHARED_T2R_TLS.state = prev
 
 
-def d15_has_shared_token_to_req() -> bool:
-    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
+def has_shared_token_to_req() -> bool:
+    state = getattr(_SHARED_T2R_TLS, "state", None)
     return isinstance(state, tuple)
 
 
-def d15_freeze_shared_token_to_req() -> None:
+def freeze_shared_token_to_req() -> None:
     """Freeze the active shared token_to_req_indices scope to read-only before
     forking side streams so no side stream can publish a tensor that sibling
     side streams would read without cross-stream synchronization."""
-    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
-    if state is _D15_SHARED_T2R_EMPTY:
-        _D15_SHARED_T2R_TLS.state = _D15_SHARED_T2R_FROZEN_EMPTY
+    state = getattr(_SHARED_T2R_TLS, "state", None)
+    if state is _SHARED_T2R_EMPTY:
+        _SHARED_T2R_TLS.state = _SHARED_T2R_FROZEN_EMPTY
     elif isinstance(state, tuple):
         _mode, qsl_ptr, tensor = state
-        _D15_SHARED_T2R_TLS.state = ("ro", qsl_ptr, tensor)
+        _SHARED_T2R_TLS.state = ("ro", qsl_ptr, tensor)
 
 
-def d15_get_shared_token_to_req(
+def get_shared_token_to_req(
     qsl_ptr: int | None = None,
     min_tokens: int = 0,
 ) -> torch.Tensor | None:
-    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
+    state = getattr(_SHARED_T2R_TLS, "state", None)
     if not isinstance(state, tuple):
         return None
     _mode, cached_qsl_ptr, tensor = state
@@ -1588,22 +1588,22 @@ def d15_get_shared_token_to_req(
     return tensor
 
 
-def d15_set_shared_token_to_req(
+def set_shared_token_to_req(
     tensor: torch.Tensor | None,
     qsl_ptr: int | None = None,
 ) -> None:
-    # Only publish inside an active, unfrozen `d15_enter_shared_token_to_req`
+    # Only publish inside an active, unfrozen `enter_shared_token_to_req`
     # scope (main_stream prefix before side-stream fork) so eager / warmup /
     # draft / side-stream calls never leak or race `token_to_req_indices`.
-    state = getattr(_D15_SHARED_T2R_TLS, "state", None)
-    if state is None or state is _D15_SHARED_T2R_FROZEN_EMPTY:
+    state = getattr(_SHARED_T2R_TLS, "state", None)
+    if state is None or state is _SHARED_T2R_FROZEN_EMPTY:
         return
     if isinstance(state, tuple) and state[0] == "ro":
         return
     if tensor is None:
-        _D15_SHARED_T2R_TLS.state = _D15_SHARED_T2R_EMPTY
+        _SHARED_T2R_TLS.state = _SHARED_T2R_EMPTY
     else:
-        _D15_SHARED_T2R_TLS.state = ("rw", qsl_ptr, tensor)
+        _SHARED_T2R_TLS.state = ("rw", qsl_ptr, tensor)
 
 
 @triton.jit(
@@ -1808,28 +1808,32 @@ def _batched_compute_dspark_noncausal_swa_meta_kernel(
         tl.store(out_row_ptr + offset, slot_ids, mask=offset < index_width)
 
 
-def _d15_get_cached_i64_tables(
+def _get_cached_i64_tables(
     device: torch.device,
     key: tuple[Any, ...],
     rows: list[list[int]],
 ) -> tuple[torch.Tensor, ...] | None:
-    cached = _D15_SWA_PTR_CACHE.get(key)
+    cached = _SWA_PTR_CACHE.get(key)
     if cached is not None:
         return cached
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         # Never allocate / HtoD-copy inside CUDA graph capture; warmup ran first.
         return None
-    tables = tuple(
-        torch.tensor(r, dtype=torch.int64, device=device) for r in rows
-    )
-    if len(_D15_SWA_PTR_CACHE) > 2048:
-        _D15_SWA_PTR_CACHE.clear()
-    _D15_SWA_PTR_CACHE[key] = tables
+    tables = tuple(torch.tensor(r, dtype=torch.int64, device=device) for r in rows)
+    if len(_SWA_PTR_CACHE) > 2048:
+        _SWA_PTR_CACHE.clear()
+    _SWA_PTR_CACHE[key] = tables
     return tables
 
 
 def batch_build_decode_swa_metadata(
-    entries: list[tuple[DeepseekSparseSWAMetadataBuilder, CommonAttentionMetadata, torch.Tensor | None]],
+    entries: list[
+        tuple[
+            DeepseekSparseSWAMetadataBuilder,
+            CommonAttentionMetadata,
+            torch.Tensor | None,
+        ]
+    ],
 ) -> list[DeepseekSparseSWAMetadata] | None:
     """Batch-build causal decode `DeepseekSparseSWAMetadata` for `len(entries) >= 2`
     compatible SWA builders in ONE `_batched_compute_swa_meta_kernel` launch."""
@@ -1929,7 +1933,7 @@ def batch_build_decode_swa_metadata(
         tuple(lens_ptrs),
         tuple(lens_sizes),
     )
-    tables = _d15_get_cached_i64_tables(
+    tables = _get_cached_i64_tables(
         first_b.device,
         cache_key,
         [
@@ -2148,7 +2152,7 @@ def batch_update_draft_decode_swa_metadata(
         tuple(topk_ptrs),
         tuple(oseq_ptrs),
     )
-    tables = _d15_get_cached_i64_tables(
+    tables = _get_cached_i64_tables(
         first_b.device,
         cache_key,
         [

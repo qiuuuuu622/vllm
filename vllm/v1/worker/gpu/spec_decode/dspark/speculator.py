@@ -113,11 +113,11 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Set when the sequential sampling can be batch-sharded across TP.
         self._sharded_sequential_comm: DeviceCommunicatorBase | None = None
-        # Set under VLLM_D27_TP8_SHARDED_VERIFY=1 for vocab-sharded drafting.
+        # Set under VLLM_DSPARK_VOCAB_SHARDED_VERIFY=1 for vocab-sharded drafting.
         self._vocab_sharded_layout: VocabShardLayout | None = None
         self._vocab_sharded_collective: VocabShardCollective | None = None
         # Pre-allocated owner index tables keyed by `(num_reqs, n_spec)` for
-        # `_sample_sequential_sharded` when `VLLM_D19_SHARDED_FUSED_MARKOV=1`.
+        # `_sample_sequential_sharded` when `VLLM_DSPARK_SHARDED_FUSED_MARKOV=1`.
         self._sharded_index_tables: dict[
             tuple[int, int],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -177,7 +177,7 @@ class DSparkSpeculator(DFlashSpeculator):
             self._vocab_sharded_collective = TPVocabShardCollective()
             logger.info(
                 "DSpark sequential sampling is vocab-sharded across %d TP ranks "
-                "(shard=[%d:%d], VLLM_D27_TP8_SHARDED_VERIFY=1).",
+                "(shard=[%d:%d], VLLM_DSPARK_VOCAB_SHARDED_VERIFY=1).",
                 vocab_layout.tp_size,
                 vocab_layout.vocab_start,
                 vocab_layout.vocab_start + vocab_layout.valid_width,
@@ -266,7 +266,7 @@ class DSparkSpeculator(DFlashSpeculator):
             return
 
         self._sharded_sequential_comm = comm
-        if envs.VLLM_D19_SHARDED_FUSED_MARKOV:
+        if envs.VLLM_DSPARK_SHARDED_FUSED_MARKOV:
             self._preallocate_sharded_index_tables(tp_size, tp_group.rank_in_group)
         logger.info(
             "DSpark sequential sampling is batch-sharded across %d TP ranks.",
@@ -320,9 +320,7 @@ class DSparkSpeculator(DFlashSpeculator):
         for n_spec in self.draft_block_steps:
             for num_reqs in sorted(req_sizes):
                 self._sharded_index_tables[(num_reqs, n_spec)] = (
-                    self._build_sharded_index_table(
-                        num_reqs, n_spec, tp_size, tp_rank
-                    )
+                    self._build_sharded_index_table(num_reqs, n_spec, tp_size, tp_rank)
                 )
 
     def load_draft_model(
@@ -603,12 +601,12 @@ class DSparkSpeculator(DFlashSpeculator):
         capacity = cdiv(num_reqs, tp_size)
         table = (
             self._sharded_index_tables.get((num_reqs, n_spec))
-            if envs.VLLM_D19_SHARDED_FUSED_MARKOV
+            if envs.VLLM_DSPARK_SHARDED_FUSED_MARKOV
             else None
         )
         if (
             table is None
-            and envs.VLLM_D19_SHARDED_FUSED_MARKOV
+            and envs.VLLM_DSPARK_SHARDED_FUSED_MARKOV
             and not torch.cuda.is_current_stream_capturing()
         ):
             table = self._build_sharded_index_table(num_reqs, n_spec, tp_size, tp_rank)
@@ -660,9 +658,7 @@ class DSparkSpeculator(DFlashSpeculator):
             local_hidden,
             self.input_buffers.input_ids[self._anchor_idx[local_reqs_clamped]],
             # Empty slots are inert: no draft logits cache writes.
-            torch.where(
-                local_reqs_valid, self.sample_idx_mapping[local_rows], -1
-            ),
+            torch.where(local_reqs_valid, self.sample_idx_mapping[local_rows], -1),
             self.sample_pos[local_rows],
             local_tokens,
         )

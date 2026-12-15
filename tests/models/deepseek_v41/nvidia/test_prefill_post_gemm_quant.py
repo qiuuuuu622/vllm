@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU unit tests for D26-B (`VLLM_D26_PREFILL_QUANT_OPT=1`) SM120 Prefill
+"""CPU unit tests for D26-B (`VLLM_PREFILL_POST_GEMM_QUANT=1`) SM120 Prefill
 post-GEMM quantization & activation fusion optimizations.
 
 Validates:
 1. Env flag default OFF & opt-in parsing, plus SM120 KB VETO invariants.
 2. Unified OPT16 M16 zero-pad producer thresholds (`1024` dense, `2048` grouped).
-3. L2-hot 2-stripe `shared_experts` (`try_d26_l2_striped_gate_up_silu_mxfp8`)
+3. L2-hot 2-stripe `shared_experts` (`try_l2_striped_gate_up_silu_mxfp8`)
    stripe partitioning, 128-row scale-tile alignment, and graceful fallback guards.
 4. Exhaustive IEEE-754 UE8M0 `/448.0` (`mantissa > 0x600000`) & inverse-RoPE
    64-dim-only bit-exact parity across all 32,639 positive finite BF16 values.
-5. `F8_128x4` swizzled scale layout indexing for `d26_quantize_mxfp8_rows_swizzled`
-   and `d26_quantize_inv_rope_grouped_contig` (`scale_mma` 6D permute roundtrip).
+5. `F8_128x4` swizzled scale layout indexing for `quantize_mxfp8_rows_swizzled`
+   and `quantize_inv_rope_grouped_contig` (`scale_mma` 6D permute roundtrip).
 6. Single-launch `q_kv_norm_quant` grid partitioning (`Q` + `KV_ROWS=4` KV).
-7. CPU fallback parity when `VLLM_D26_PREFILL_QUANT_OPT` is toggled.
+7. CPU fallback parity when `VLLM_PREFILL_POST_GEMM_QUANT` is toggled.
 """
 
 from __future__ import annotations
@@ -29,22 +29,22 @@ import vllm.envs as envs
 # ---------------------------------------------------------------------------
 
 
-def test_d26_prefill_quant_opt_env_default_and_parsing(
+def test_prefill_quant_opt_env_default_and_parsing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("VLLM_D26_PREFILL_QUANT_OPT", raising=False)
-    assert envs.VLLM_D26_PREFILL_QUANT_OPT is False
+    monkeypatch.delenv("VLLM_PREFILL_POST_GEMM_QUANT", raising=False)
+    assert envs.VLLM_PREFILL_POST_GEMM_QUANT is False
 
     for off_val in ("0", "false", "False", "no", "off", ""):
-        monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", off_val)
-        assert envs.VLLM_D26_PREFILL_QUANT_OPT is False
+        monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", off_val)
+        assert envs.VLLM_PREFILL_POST_GEMM_QUANT is False
 
     for on_val in ("1", "true", "True", "yes", "on", " 1 "):
-        monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", on_val)
-        assert envs.VLLM_D26_PREFILL_QUANT_OPT is True
+        monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", on_val)
+        assert envs.VLLM_PREFILL_POST_GEMM_QUANT is True
 
 
-def test_sm120_veto_invariants_and_opt16_thresholds(
+def test_sm120_veto_invariants_and_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.model_executor.kernels.linear.mxfp8 import b12x, b12x_bmm
@@ -52,21 +52,21 @@ def test_sm120_veto_invariants_and_opt16_thresholds(
     # SM120 KB VETO invariants must NEVER be mutated.
     assert b12x._CUBLAS_MXFP8_MIN_M == 1024
     assert b12x_bmm._CUBLAS_BMM_MIN_M == 4096
-    monkeypatch.delenv("VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", raising=False)
-    assert envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8 is False
-    monkeypatch.delenv("VLLM_D19_PREFILL_WQB_OPT", raising=False)
-    monkeypatch.delenv("VLLM_D19_PREFILL_WQB_L2_STRIPE", raising=False)
-    assert b12x._d19_prefill_wqb_opt_mode() == "off"
+    monkeypatch.delenv("VLLM_HUMMING_FUSED_W13_SILU_MXFP8", raising=False)
+    assert envs.VLLM_HUMMING_FUSED_W13_SILU_MXFP8 is False
+    monkeypatch.delenv("VLLM_PREFILL_WQ_B_MODE", raising=False)
+    monkeypatch.delenv("VLLM_PREFILL_WQ_B_L2_STRIPE", raising=False)
+    assert b12x._prefill_wq_b_mode() == "off"
 
     # OPT16 M16 zero-pad producer thresholds: default OFF preserves 4096.
-    monkeypatch.delenv("VLLM_D26_PREFILL_QUANT_OPT", raising=False)
-    assert b12x._d26_opt16_m16_min_tokens() == 4096
-    assert b12x._d26_opt16_bmm_min_tokens() == 4096
+    monkeypatch.delenv("VLLM_PREFILL_POST_GEMM_QUANT", raising=False)
+    assert b12x._m16_zeropad_min_tokens() == 4096
+    assert b12x._m16_zeropad_bmm_min_tokens() == 4096
 
     # Opt-in ON closes 1024..4095 (dense) and 2048..4095 (grouped wo_a) gaps.
-    monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", "1")
-    assert b12x._d26_opt16_m16_min_tokens() == 1024
-    assert b12x._d26_opt16_bmm_min_tokens() == 2048
+    monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", "1")
+    assert b12x._m16_zeropad_min_tokens() == 1024
+    assert b12x._m16_zeropad_bmm_min_tokens() == 2048
 
 
 # ---------------------------------------------------------------------------
@@ -77,16 +77,16 @@ def test_sm120_veto_invariants_and_opt16_thresholds(
 @pytest.mark.parametrize("m", [9216, 9600, 10240, 11040, 11151, 16384])
 def test_l2_striped_shared_gate_up_alignment_invariants(m: int) -> None:
     from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-        _D26_SHARED_STRIPE_MIN_M,
-        _D26_SHARED_STRIPE_ROWS,
+        _SHARED_STRIPE_MIN_M,
+        _SHARED_STRIPE_ROWS,
     )
 
-    assert _D26_SHARED_STRIPE_MIN_M == 9216
-    assert _D26_SHARED_STRIPE_ROWS == 5888
-    assert _D26_SHARED_STRIPE_ROWS % 128 == 0
-    assert _D26_SHARED_STRIPE_ROWS % 16 == 0
+    assert _SHARED_STRIPE_MIN_M == 9216
+    assert _SHARED_STRIPE_ROWS == 5888
+    assert _SHARED_STRIPE_ROWS % 128 == 0
+    assert _SHARED_STRIPE_ROWS % 16 == 0
 
-    sr = _D26_SHARED_STRIPE_ROWS
+    sr = _SHARED_STRIPE_ROWS
     m_pad = (m + 15) & ~15
     m_tiles = (m_pad + 127) // 128
 
@@ -113,12 +113,12 @@ def test_l2_striped_shared_gate_up_alignment_invariants(m: int) -> None:
 
 def test_l2_striped_shared_gate_up_cpu_guards_return_none() -> None:
     from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-        try_d26_l2_striped_gate_up_silu_mxfp8,
+        try_l2_striped_gate_up_silu_mxfp8,
     )
 
     dummy_linear = torch.nn.Linear(5120, 4608, bias=False)
     x_cpu = torch.zeros((11040, 5120), dtype=torch.bfloat16)
-    assert try_d26_l2_striped_gate_up_silu_mxfp8(dummy_linear, x_cpu) is None
+    assert try_l2_striped_gate_up_silu_mxfp8(dummy_linear, x_cpu) is None
 
 
 # ---------------------------------------------------------------------------
@@ -137,9 +137,9 @@ def test_ieee_ue8m0_wo_inv_rope_exhaustive_bf16_bit_exact() -> None:
         ((bits >> 23) & 0xFF) - 135 + ((bits & 0x7FFFFF) > 0x600000).to(torch.int64)
     ).clamp(-127, 127)
     sf_ieee = (exp_ieee + 127).to(torch.uint8)
-    sf_div = (
-        torch.ceil(torch.log2(f32_pos / 448.0)).clamp(-127, 127) + 127
-    ).to(torch.uint8)
+    sf_div = (torch.ceil(torch.log2(f32_pos / 448.0)).clamp(-127, 127) + 127).to(
+        torch.uint8
+    )
     assert torch.equal(sf_ieee, sf_div)
 
     inv_bits = torch.where(
@@ -195,7 +195,7 @@ def test_grouped_inv_rope_scale_mma_layout_bijection(
         .contiguous()
     )
 
-    # Verify flat offset formula used by `_d26_inv_rope_quantize_grouped_contig_kernel`.
+    # Verify flat offset formula used by `_inv_rope_quantize_grouped_contig_kernel`.
     out_phys = torch.zeros_like(ref_phys)
     flat = out_phys.view(-1)
     rows = torch.arange(m_tiles * 128, dtype=torch.int64)
@@ -232,14 +232,16 @@ def test_q_kv_norm_1launch_grid_partition_exact(m: int, kv_rows: int) -> None:
     kv_visited = [
         r
         for pid in range(padded_tokens, total_ctas)
-        for r in range((pid - padded_tokens) * kv_rows, (pid - padded_tokens + 1) * kv_rows)
+        for r in range(
+            (pid - padded_tokens) * kv_rows, (pid - padded_tokens + 1) * kv_rows
+        )
         if r < m
     ]
     assert kv_visited == list(range(m))
 
 
 # ---------------------------------------------------------------------------
-# 6. CPU fallback parity when VLLM_D26_PREFILL_QUANT_OPT is toggled
+# 6. CPU fallback parity when VLLM_PREFILL_POST_GEMM_QUANT is toggled
 # ---------------------------------------------------------------------------
 
 
@@ -253,31 +255,31 @@ def test_cpu_fallback_parity_with_flag_toggle(monkeypatch: pytest.MonkeyPatch) -
 
     torch.manual_seed(7)
     x = torch.randn((32, 256), dtype=torch.bfloat16)
-    monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", "0")
+    monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", "0")
     c0, s0 = quantize_mxfp8_rows(x)
-    monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", "1")
+    monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", "1")
     c1, s1 = quantize_mxfp8_rows(x)
     assert torch.equal(c0.view(torch.uint8), c1.view(torch.uint8))
     assert torch.equal(s0, s1)
 
     phys = torch.randn((2, 32, 128), dtype=torch.bfloat16)
     out_mng = phys.permute(1, 2, 0)
-    monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", "0")
+    monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", "0")
     q0 = quantize_grouped_mxfp8_to_mma(out_mng)
-    monkeypatch.setenv("VLLM_D26_PREFILL_QUANT_OPT", "1")
+    monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", "1")
     q1 = quantize_grouped_mxfp8_to_mma(out_mng)
     assert torch.equal(q0.data.view(torch.uint8), q1.data.view(torch.uint8))
     assert torch.equal(q0.scale.view(torch.uint8), q1.scale.view(torch.uint8))
 
 
-def test_d26_prefill_quant_opt_registered_in_compile_factors() -> None:
+def test_prefill_quant_opt_registered_in_compile_factors() -> None:
     from vllm.envs_compile_factors import COMPILE_FACTORS, NOT_COMPILE_FACTORS
 
-    assert "VLLM_D26_PREFILL_QUANT_OPT" in COMPILE_FACTORS
-    assert "VLLM_D26_PREFILL_QUANT_OPT" not in NOT_COMPILE_FACTORS
+    assert "VLLM_PREFILL_POST_GEMM_QUANT" in COMPILE_FACTORS
+    assert "VLLM_PREFILL_POST_GEMM_QUANT" not in NOT_COMPILE_FACTORS
 
 
-def test_d26b_mlp_and_is_compiling_guards(
+def test_mlp_and_is_compiling_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import inspect
@@ -326,7 +328,7 @@ def test_d26b_mlp_and_is_compiling_guards(
         gather_output=False,
         b12x_mxfp8_packed_weight=object(),
     )
-    assert b12x.try_d26_l2_striped_gate_up_silu_mxfp8(layer_unq, qa_bad_scale) is None
+    assert b12x.try_l2_striped_gate_up_silu_mxfp8(layer_unq, qa_bad_scale) is None
 
     # 2. gather_output=True -> must decline.
     layer_gather = SimpleNamespace(
@@ -335,9 +337,7 @@ def test_d26b_mlp_and_is_compiling_guards(
         gather_output=True,
         b12x_mxfp8_packed_weight=object(),
     )
-    assert (
-        b12x.try_d26_l2_striped_gate_up_silu_mxfp8(layer_gather, qa_bad_scale) is None
-    )
+    assert b12x.try_l2_striped_gate_up_silu_mxfp8(layer_gather, qa_bad_scale) is None
 
     # 3. Pre-quantized scale with element_size() != 1 -> must decline before view().
     layer_ok = SimpleNamespace(
@@ -350,7 +350,7 @@ def test_d26b_mlp_and_is_compiling_guards(
     monkeypatch.setattr(
         b12x, "_get_cublas_mxfp8_weight_views", lambda *a, **k: (fake_w, fake_w)
     )
-    assert b12x.try_d26_l2_striped_gate_up_silu_mxfp8(layer_ok, qa_bad_scale) is None
+    assert b12x.try_l2_striped_gate_up_silu_mxfp8(layer_ok, qa_bad_scale) is None
 
     # 4. torch.compiler.is_compiling() guards present on D26-B dispatch paths.
     assert "torch.compiler.is_compiling()" in inspect.getsource(
@@ -363,7 +363,7 @@ def test_d26b_mlp_and_is_compiling_guards(
         b12x._try_cublas_mxfp8_packed
     )
     assert "torch.compiler.is_compiling()" in inspect.getsource(
-        b12x.try_d26_l2_striped_gate_up_silu_mxfp8
+        b12x.try_l2_striped_gate_up_silu_mxfp8
     )
     assert "torch.compiler.is_compiling()" in inspect.getsource(
         b12x_bmm.quantize_grouped_mxfp8_to_mma

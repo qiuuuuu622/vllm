@@ -65,15 +65,15 @@ class DecodeGemvPolicy:
             return False, None
         key = (n, k, gated)
         pins = self.pins.get(key, ())
-        if self.tp8_opt_pins and _d23_tp8_gemv_opt_enabled():
+        if self.tp8_opt_pins and _tp8_gemv_pins_enabled():
             opt = self.tp8_opt_pins.get(key)
             if opt is not None:
                 pins = opt
         return True, pinned("decode GEMV", key, rows, pins, model)
 
 
-def _d23_tp8_gemv_opt_enabled() -> bool:
-    return envs.VLLM_D23_TP8_GEMV_OPT
+def _tp8_gemv_pins_enabled() -> bool:
+    return envs.VLLM_DECODE_GEMV_TP8_PINS
 
 
 # RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us
@@ -101,7 +101,7 @@ SM12X_DECODE_GEMV = DecodeGemvPolicy(
             Pin(7, 12, GemvConfig(2, 4, 8)),
         ),
     },
-    # Opt-in SM120 Pure-TP8 pin table (`VLLM_D23_TP8_GEMV_OPT=1`, default OFF):
+    # Opt-in SM120 Pure-TP8 pin table (`VLLM_DECODE_GEMV_TP8_PINS=1`, default OFF):
     # - (1792, 5120, False) fused_wqa_wkv: extend 1-wave 5-split (4,2,16) across
     #   both x_tiles=1..2 (rows 1..16), eliminating the M=13..16 cliff to 560-CTA
     #   (2,8,2) and cutting L2-hot latency across M=1..16.

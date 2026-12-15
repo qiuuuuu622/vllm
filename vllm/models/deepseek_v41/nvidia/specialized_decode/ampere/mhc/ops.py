@@ -29,15 +29,15 @@ from .common import (
     SM12X_SIDE_OVERLAP_ROWS,
     STATS,
     VEC,
-    _d18_q0_v2_min_rows,
+    _post_v2_unquant_min_rows,
     _mxfp8_scale_bytes,
 )
 from .kernels import (
-    D26_FUSED_MAX_ROWS,
-    D26_FUSED_MIN_ROWS_SINGLE_CHUNK,
-    D26_TAIL_P2_MAX_ROWS,
+    FUSED_MAX_ROWS,
+    FUSED_MIN_ROWS_SINGLE_CHUNK,
+    TAIL_P2_MAX_ROWS,
     _accum_buf,
-    _accum_buf_d26,
+    _prenorm_accum_buf,
     _accum_buf_p2,
     _address,
     _coefficients_kernel,
@@ -49,14 +49,14 @@ from .kernels import (
     _collapsed_scratch_buf,
     _counters,
     _counters_p2,
-    _d20_mhc_coeff_mode,
-    _d20_mhc_coeff_p2_flags,
-    _d20_mhc_coeff_plan,
-    _d21_mhc_post_opt_enabled,
-    _d23_mhc_opt_enabled,
-    _d24_mhc_post_cute_enabled,
-    _d26_dbo_enabled,
-    _d26_prefill_mhc_prenorm_mode,
+    _mhc_coeff_mode,
+    _mhc_coeff_p2_flags,
+    _mhc_coeff_plan,
+    _mhc_post_v2_prefetch_enabled,
+    _mhc_post_v2_prefetch_full_m_enabled,
+    _mhc_post_cute_enabled,
+    _dbo_enabled,
+    _prefill_mhc_prenorm_mode,
     _post_collapse_kernel,
     _post_collapse_v2_prefetch_kernel,
     _post_only_v2_prefetch_kernel,
@@ -70,7 +70,7 @@ from .packing import (
     _get_or_pack_mhc_fn,
 )
 from .prefill_ops import (
-    mhc_post_pre_fused_d26,
+    mhc_post_pre_fused,
     mhc_prenorm_mma_pdl,
 )
 
@@ -165,30 +165,30 @@ def prepare(device_index: int, hidden: int) -> None:
     _select_first_stream(device_index)
     for has_post, write_aux in ((True, False), (True, True), (False, False)):
         _post_collapse_kernel(device_index, hidden, has_post, write_aux)
-    d20_mode = _d20_mhc_coeff_mode()
-    d20_is_p2, d20_prepack = _d20_mhc_coeff_p2_flags(d20_mode)
-    d20_atomic, d20_slice, _ = _d20_mhc_coeff_plan(device_index, hidden, 1)
-    if d20_atomic:
-        if d20_is_p2:
+    coeff_mode = _mhc_coeff_mode()
+    coeff_is_p2, coeff_prepack = _mhc_coeff_p2_flags(coeff_mode)
+    coeff_atomic, coeff_slice, _ = _mhc_coeff_plan(device_index, hidden, 1)
+    if coeff_atomic:
+        if coeff_is_p2:
             _accum_buf_p2(device_index)
             _counters_p2(device_index)
         else:
             _accum_buf(device_index)
     for has_post in (True, False):
         if _uses_mma(HC, hidden):
-            if d20_atomic and d20_is_p2:
+            if coeff_atomic and coeff_is_p2:
                 _coefficients_mma_p2_kernel(
-                    device_index, hidden, has_post, d20_slice, d20_prepack
+                    device_index, hidden, has_post, coeff_slice, coeff_prepack
                 )
-                if d20_prepack:
+                if coeff_prepack:
                     # Capture-time fallback kernel (unpacked `fn`) for unseen weights.
-                    fb_slice = MMA_SLICE if d20_slice == 256 else d20_slice
+                    fb_slice = MMA_SLICE if coeff_slice == 256 else coeff_slice
                     _coefficients_mma_p2_kernel(
                         device_index, hidden, has_post, fb_slice, False
                     )
-            elif d20_atomic:
+            elif coeff_atomic:
                 _coefficients_mma_atomic_kernel(
-                    device_index, hidden, has_post, d20_slice
+                    device_index, hidden, has_post, coeff_slice
                 )
             else:
                 _coefficients_mma_kernel(
@@ -216,8 +216,9 @@ def prepare(device_index: int, hidden: int) -> None:
                     write_aux,
                     quant_mode=qmode,
                 )
-                if envs.VLLM_D18_PREFILL_QUANT_FUSION and (
-                    envs.VLLM_D18_PREFILL_MHC_MXFP8 or envs.VLLM_D18_DECODE_MHC_V2_MXFP8
+                if envs.VLLM_PREFILL_QUANT_FUSION and (
+                    envs.VLLM_DSV41_PREFILL_MHC_MXFP8
+                    or envs.VLLM_DSV41_DECODE_MHC_POST_V2_MXFP8
                 ):
                     _post_collapse_kernel(
                         device_index,
@@ -228,9 +229,13 @@ def prepare(device_index: int, hidden: int) -> None:
                         quant_mode=qmode,
                     )
         _stats_finish_kernel(device_index)
-        if _d21_mhc_post_opt_enabled() or _d23_mhc_opt_enabled():
+        if _mhc_post_v2_prefetch_enabled() or _mhc_post_v2_prefetch_full_m_enabled():
             if hidden % (2 * VEC * 32) == 0:
-                write_aux_modes = (False, True) if _d23_mhc_opt_enabled() else (False,)
+                write_aux_modes = (
+                    (False, True)
+                    if _mhc_post_v2_prefetch_full_m_enabled()
+                    else (False,)
+                )
                 for wa in write_aux_modes:
                     _post_collapse_v2_prefetch_kernel(
                         device_index, hidden, QUANT_NONE, wa
@@ -242,12 +247,12 @@ def prepare(device_index: int, hidden: int) -> None:
                         _post_collapse_v2_prefetch_kernel(
                             device_index, hidden, QUANT_HUMMING_COMPACT, wa
                         )
-            if _d21_mhc_post_opt_enabled():
+            if _mhc_post_v2_prefetch_enabled():
                 _stats_finish_v2_kernel(device_index)
-        if _d24_mhc_post_cute_enabled() and hidden % (2 * VEC * 32) == 0:
+        if _mhc_post_cute_enabled() and hidden % (2 * VEC * 32) == 0:
             for wa in (False, True):
                 _post_only_v2_prefetch_kernel(device_index, hidden, wa)
-        if envs.VLLM_D28_FUSED_FINAL_MHC_NORM and hidden % (2 * VEC * 32) == 0:
+        if envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM and hidden % (2 * VEC * 32) == 0:
             for wa in (False, True):
                 _post_collapse_v2_prefetch_kernel(
                     device_index,
@@ -256,12 +261,12 @@ def prepare(device_index: int, hidden: int) -> None:
                     wa,
                     write_residual=False,
                 )
-        d26_mode = _d26_prefill_mhc_prenorm_mode()
-        if d26_mode != "off" and hidden % (2 * VEC * 32) == 0:
-            if d26_mode in ("fused", "fused_hilo"):
-                _accum_buf_d26(device_index)
+        prenorm_mode = _prefill_mhc_prenorm_mode()
+        if prenorm_mode != "off" and hidden % (2 * VEC * 32) == 0:
+            if prenorm_mode in ("fused", "fused_hilo"):
+                _prenorm_accum_buf(device_index)
                 _collapsed_scratch_buf(device_index, hidden)
-                bf16_1x = d26_mode == "fused"
+                bf16_1x = prenorm_mode == "fused"
                 for wa in (False, True):
                     _post_prenorm_fused_mma_launcher(
                         device_index, hidden, wa, MMA_SLICE, bf16_1x
@@ -335,7 +340,7 @@ def mhc_stats_finish(
         return post, comb, pre
     sf_kernel = (
         _stats_finish_v2_kernel(device.index)
-        if _d21_mhc_post_opt_enabled()
+        if _mhc_post_v2_prefetch_enabled()
         else _stats_finish_kernel(device.index)
     )
     sf_kernel(
@@ -442,8 +447,8 @@ def mhc_post_collapse(
     # D21-2: Gate PostCollapseV2Prefetch (REG:78, 2 CTA/SM, 0 spill) for
     # M <= 256 and M >= 1024 (keeping v1 at 256 < M < 1024 to avoid M=384
     # cold delta) and for explicit vecs_per_thread=2 Prefill calls.
-    use_d21_v2_pf = (
-        _d21_mhc_post_opt_enabled()
+    use_v2_pf_edge_m = (
+        _mhc_post_v2_prefetch_enabled()
         and has_post
         and not write_aux
         and hidden % (2 * VEC * 32) == 0
@@ -455,8 +460,8 @@ def mhc_post_collapse(
     # D23-W1: Close the 256 < M < 1024 V1 fallback hole on 156-SM GreenCtx
     # (3D EP24 Decode) and enable register-mean write_aux=True for
     # M <= 64 or M >= 160 (avoiding the 1-wave M=128 warm regression).
-    use_d23_v2_pf = (
-        _d23_mhc_opt_enabled()
+    use_v2_pf_full_m = (
+        _mhc_post_v2_prefetch_full_m_enabled()
         and has_post
         and hidden % (2 * VEC * 32) == 0
         and (
@@ -466,7 +471,7 @@ def mhc_post_collapse(
             )
         )
     )
-    use_v2_pf = use_d21_v2_pf or use_d23_v2_pf
+    use_v2_pf = use_v2_pf_edge_m or use_v2_pf_full_m
     if vecs_per_thread is None:
         if use_v2_pf:
             vecs_per_thread = 2
@@ -475,12 +480,12 @@ def mhc_post_collapse(
                 current_platform.is_cuda()
                 and current_platform.is_device_capability_family(120)
                 and hidden % (2 * VEC * 32) == 0
-                and rows >= _d18_q0_v2_min_rows()
-                and envs.VLLM_D18_PREFILL_QUANT_FUSION
+                and rows >= _post_v2_unquant_min_rows()
+                and envs.VLLM_PREFILL_QUANT_FUSION
                 and (
-                    envs.VLLM_D18_MHC_Q0_V2_MB2
+                    envs.VLLM_DSV41_MHC_POST_V2_UNQUANT_2CTA
                     if mxfp8_mode == QUANT_NONE
-                    else envs.VLLM_D18_DECODE_MHC_V2_MXFP8
+                    else envs.VLLM_DSV41_DECODE_MHC_POST_V2_MXFP8
                 )
             )
             vecs_per_thread = 2 if use_v2_sm120 else 1
@@ -795,10 +800,10 @@ def mhc_coefficients(
     assert rows <= MAX_ROWS
     groups = (rows + ROW_GROUP - 1) // ROW_GROUP
     mma = _uses_mma(streams, hidden)
-    d20_mode = _d20_mhc_coeff_mode() if mma else "off"
-    d20_is_p2, d20_prepack = _d20_mhc_coeff_p2_flags(d20_mode)
-    d20_atomic, d20_slice, d20_m_tiles = (
-        _d20_mhc_coeff_plan(
+    coeff_mode = _mhc_coeff_mode() if mma else "off"
+    coeff_is_p2, coeff_prepack = _mhc_coeff_p2_flags(coeff_mode)
+    coeff_atomic, coeff_slice, coeff_m_tiles = (
+        _mhc_coeff_plan(
             device.index,
             hidden,
             groups,
@@ -809,23 +814,23 @@ def mhc_coefficients(
     )
     fn_packed: torch.Tensor | None = None
     fn_newly_packed = False
-    if d20_atomic and d20_is_p2 and d20_prepack:
-        fn_packed, fn_newly_packed = _get_or_pack_mhc_fn(fn, d20_slice)
+    if coeff_atomic and coeff_is_p2 and coeff_prepack:
+        fn_packed, fn_newly_packed = _get_or_pack_mhc_fn(fn, coeff_slice)
         if fn_packed is None:
             # Capture-time cache miss: fall back cleanly to unpacked P2 without allocating.
-            d20_prepack = False
-            if d20_slice == 256:
-                d20_slice = MMA_SLICE
+            coeff_prepack = False
+            if coeff_slice == 256:
+                coeff_slice = MMA_SLICE
                 fb_target = max(1, min(4, groups))
                 fb_per_tile = (groups + fb_target - 1) // fb_target
-                d20_m_tiles = (groups + fb_per_tile - 1) // fb_per_tile
+                coeff_m_tiles = (groups + fb_per_tile - 1) // fb_per_tile
     slice_cols = (
-        d20_slice
-        if d20_slice > 0
+        coeff_slice
+        if coeff_slice > 0
         else (_mma_slice(device.index, hidden) if mma else SLICE)
     )
     ctas = hidden // slice_cols
-    if not d20_atomic:
+    if not coeff_atomic:
         if partials is None:
             partials = torch.empty(
                 (groups, ctas, ROW_GROUP, STATS), dtype=torch.float32, device=device
@@ -852,8 +857,8 @@ def mhc_coefficients(
             if tensor is not None:
                 tensor.record_stream(stream)
     if mma:
-        if d20_slice > 0:
-            m_tiles = d20_m_tiles
+        if coeff_slice > 0:
+            m_tiles = coeff_m_tiles
         else:
             m_tiles = _mma_m_tiles(device.index, hidden, slice_cols, groups)
             if stream is not None:
@@ -865,10 +870,10 @@ def mhc_coefficients(
                 if side_cap > 0 and m_tiles > side_cap:
                     max_per_tile = (groups + side_cap - 1) // side_cap
                     m_tiles = (groups + max_per_tile - 1) // max_per_tile
-        if d20_atomic and d20_is_p2:
-            fn_arg = fn_packed if (d20_prepack and fn_packed is not None) else fn
+        if coeff_atomic and coeff_is_p2:
+            fn_arg = fn_packed if (coeff_prepack and fn_packed is not None) else fn
             _coefficients_mma_p2_kernel(
-                device.index, hidden, has_post, slice_cols, d20_prepack
+                device.index, hidden, has_post, slice_cols, coeff_prepack
             )(
                 _address(x),
                 Int64(residual.data_ptr()),
@@ -891,7 +896,7 @@ def mhc_coefficients(
                 Int32(sinkhorn_repeat),
                 cu_stream,
             )
-        elif d20_atomic:
+        elif coeff_atomic:
             _coefficients_mma_atomic_kernel(device.index, hidden, has_post, slice_cols)(
                 _address(x),
                 Int64(residual.data_ptr()),
@@ -1013,26 +1018,26 @@ def mhc_post_pre(
             and residual.is_contiguous()
             and not torch.compiler.is_compiling()
         )
-        d26_mode = (
-            _d26_prefill_mhc_prenorm_mode()
+        prenorm_mode = (
+            _prefill_mhc_prenorm_mode()
             if (
                 stream is None
                 and defer_coefficients_out is None
                 and rows > 0
-                and not _d26_dbo_enabled()
+                and not _dbo_enabled()
                 and current_platform.is_cuda()
                 and current_platform.is_device_capability_family(120)
             )
             else "off"
         )
         if (
-            d26_mode in ("fused", "fused_hilo")
-            and D26_FUSED_MIN_ROWS_SINGLE_CHUNK <= rows <= D26_FUSED_MAX_ROWS
+            prenorm_mode in ("fused", "fused_hilo")
+            and FUSED_MIN_ROWS_SINGLE_CHUNK <= rows <= FUSED_MAX_ROWS
             and residual.ndim == 3
             and residual.shape[1] == HC
             and residual.shape[-1] % (2 * VEC * 32) == 0
         ):
-            fused_res = mhc_post_pre_fused_d26(
+            fused_res = mhc_post_pre_fused(
                 x,
                 residual,
                 post_mix,
@@ -1049,7 +1054,7 @@ def mhc_post_pre(
                 norm_weight,
                 norm_eps,
                 capture_aux,
-                bf16_1x=(d26_mode == "fused"),
+                bf16_1x=(prenorm_mode == "fused"),
                 residual_out=residual if use_inplace else None,
                 mxfp8_mode=mxfp8_mode,
                 mxfp8_out=mxfp8_out,
@@ -1057,7 +1062,9 @@ def mhc_post_pre(
             if fused_res is not None:
                 return fused_res
         fallback_inplace = use_inplace and (
-            stream is not None or _d21_mhc_post_opt_enabled() or _d23_mhc_opt_enabled()
+            stream is not None
+            or _mhc_post_v2_prefetch_enabled()
+            or _mhc_post_v2_prefetch_full_m_enabled()
         )
         streams, layer_input, aux = mhc_post_collapse(
             x,
@@ -1073,8 +1080,8 @@ def mhc_post_pre(
             mxfp8_out=mxfp8_out,
         )
         if (
-            d26_mode == "tail_p2"
-            and rows <= D26_TAIL_P2_MAX_ROWS
+            prenorm_mode == "tail_p2"
+            and rows <= TAIL_P2_MAX_ROWS
             and streams.ndim == 3
             and streams.shape[1] == HC
             and streams.shape[-1] % MMA_SLICE == 0
@@ -1101,17 +1108,15 @@ def mhc_post_pre(
             pre = torch.empty((rows, HC), dtype=torch.float32, device=device)
             groups = (rows + ROW_GROUP - 1) // ROW_GROUP
             mma = _uses_mma(HC, hidden)
-            d20_atomic, d20_slice, _ = (
-                _d20_mhc_coeff_plan(device.index, hidden, groups)
-                if mma
-                else (False, 0, 0)
+            coeff_atomic, coeff_slice, _ = (
+                _mhc_coeff_plan(device.index, hidden, groups) if mma else (False, 0, 0)
             )
-            if d20_atomic:
+            if coeff_atomic:
                 partials = None
             else:
                 slice_cols = (
-                    d20_slice
-                    if d20_slice > 0
+                    coeff_slice
+                    if coeff_slice > 0
                     else (_mma_slice(device.index, hidden) if mma else SLICE)
                 )
                 ctas = hidden // slice_cols

@@ -524,7 +524,7 @@ def test_b12x_warmup_merges_inner_cudagraph_capture_sizes(monkeypatch) -> None:
         assert expected in seen_counts[0]
 
 
-def test_b12x_warmup_merges_prefill_capture_sizes_and_bounds_d135_sizes(
+def test_b12x_warmup_merges_prefill_capture_sizes_and_bounds_sizes(
     monkeypatch,
 ) -> None:
     import vllm.model_executor.warmup.b12x_warmup as warmup_mod

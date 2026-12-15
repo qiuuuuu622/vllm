@@ -119,7 +119,7 @@ def quantize_mxfp8_rows(
 
 
 @triton.jit
-def _d26_mxfp8_quantize_b12x_128(vals_f32, N_ROWS: tl.constexpr):
+def _mxfp8_quantize_b12x_128(vals_f32, N_ROWS: tl.constexpr):
     """Bit-exact `b12x` MXFP8 quantization for `[N_ROWS, 128]` FP32 values.
 
     Matches `b12x._lib.intrinsics.pow2_ceil_ue8m0(amax * (1/448))` +
@@ -137,15 +137,13 @@ def _d26_mxfp8_quantize_b12x_128(vals_f32, N_ROWS: tl.constexpr):
     inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
     inv_scale = inv_bits.to(tl.float32, bitcast=True)
     codes_g = (
-        (vals_g * inv_scale[:, :, None])
-        .to(tl.float8e4nv)
-        .to(tl.uint8, bitcast=True)
+        (vals_g * inv_scale[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     )
     return tl.reshape(codes_g, [N_ROWS, 128]), sf
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
-def _d26_quantize_mxfp8_rows_swizzled_kernel(
+def _quantize_mxfp8_rows_swizzled_kernel(
     x_ptr,
     codes_ptr,
     scales_ptr,
@@ -184,7 +182,7 @@ def _d26_quantize_mxfp8_rows_swizzled_kernel(
         other=0.0,
         eviction_policy="evict_first",
     ).to(tl.float32)
-    codes, sf = _d26_mxfp8_quantize_b12x_128(vals, BLOCK_M)
+    codes, sf = _mxfp8_quantize_b12x_128(vals, BLOCK_M)
     tl.store(
         codes_ptr + rows_i64[:, None] * K + cols[None, :],
         codes,
@@ -198,7 +196,7 @@ def _d26_quantize_mxfp8_rows_swizzled_kernel(
     tl.store(scales_ptr + scale_offs, scale_u8)
 
 
-def d26_quantize_mxfp8_rows_swizzled(
+def quantize_mxfp8_rows_swizzled(
     x: torch.Tensor,
     *,
     m_pad: int | None = None,
@@ -213,12 +211,12 @@ def d26_quantize_mxfp8_rows_swizzled(
     m_tiles = (m_out + 127) // 128 if m_out > 0 else 0
     k_tiles = k // 128
     codes_full = torch.empty((m_out, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
-    scales_u8 = torch.empty((m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device)
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
+    )
     if m_out > 0:
         block_m = 8
-        _d26_quantize_mxfp8_rows_swizzled_kernel[
-            (m_tiles * (128 // block_m), k_tiles)
-        ](
+        _quantize_mxfp8_rows_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
             x,
             codes_full.view(torch.uint8),
             scales_u8,
@@ -235,7 +233,7 @@ def d26_quantize_mxfp8_rows_swizzled(
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
 def _silu_and_mul_mxfp8_swizzled_kernel(
-    # D18_PREFILL_QUANT_FUSION
+    # VLLM_PREFILL_QUANT_FUSION
     x_ptr,
     codes_ptr,
     scales_ptr,
@@ -300,9 +298,7 @@ def _silu_and_mul_mxfp8_swizzled_kernel(
         out_f32 = (a * tl.sigmoid(a)) * b
     # Preserve the BF16 rounding boundary of unfused `act_and_mul_kernel`.
     # Padded columns (`N <= cols < PADDED_N`) stay 0.0 -> FP8 0 and UE8M0 127.
-    val = tl.where(
-        load_mask, out_f32.to(tl.bfloat16).to(tl.float32), 0.0
-    )
+    val = tl.where(load_mask, out_f32.to(tl.bfloat16).to(tl.float32), 0.0)
     vals_g = tl.reshape(val, [BLOCK_M, 4, 32])
     amax = tl.max(tl.abs(vals_g), axis=-1)
     scaled = amax * (1.0 / 448.0)
@@ -314,9 +310,7 @@ def _silu_and_mul_mxfp8_swizzled_kernel(
     inv_bits = tl.where((sf == 0) | (sf >= 255), 0, (254 - sf) << 23)
     inv_scale = inv_bits.to(tl.float32, bitcast=True)
     codes_g = (
-        (vals_g * inv_scale[:, :, None])
-        .to(tl.float8e4nv)
-        .to(tl.uint8, bitcast=True)
+        (vals_g * inv_scale[:, :, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     )
     codes = tl.reshape(codes_g, [BLOCK_M, 128])
     tl.store(
@@ -367,7 +361,7 @@ def silu_and_mul_mxfp8_swizzled(
     k_tiles = padded_n // 128
     m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
     m_pad = num_tokens
-    min_pad_tokens = 1024 if envs.VLLM_D26_PREFILL_QUANT_OPT else 4096
+    min_pad_tokens = 1024 if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096
     if (
         num_tokens >= min_pad_tokens
         and (num_tokens % 16) != 0
@@ -375,10 +369,10 @@ def silu_and_mul_mxfp8_swizzled(
         and not torch.cuda.is_current_stream_capturing()
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            _opt16_m16_zeropad_enabled,
+            _m16_zeropad_enabled,
         )
 
-        if _opt16_m16_zeropad_enabled():
+        if _m16_zeropad_enabled():
             m_pad = (num_tokens + 15) & ~15
     codes_full = torch.empty(
         (m_pad, padded_n), dtype=MXFP8_VALUE_DTYPE, device=x.device
@@ -407,11 +401,11 @@ def silu_and_mul_mxfp8_swizzled(
         )
     if m_pad > num_tokens:
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            _attach_opt16_padded_2d,
+            _attach_m16_padded_2d,
         )
 
         codes = codes_full[:num_tokens]
-        _attach_opt16_padded_2d(codes, codes_full, scales_clean=True)
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
     else:
         codes = codes_full
     return QuantizedActivation(

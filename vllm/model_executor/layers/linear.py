@@ -224,14 +224,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
             maybe_use_skinny_gemm(layer)
             if not getattr(layer, "use_skinny_gemm", False):
                 from vllm.model_executor.layers.utils import (
-                    maybe_use_d16_bf16_lm_head,
+                    maybe_use_bf16_lm_head,
                 )
                 from vllm.model_executor.layers.vocab_parallel_embedding import (
                     ParallelLMHead,
                 )
 
                 if isinstance(layer, ParallelLMHead):
-                    maybe_use_d16_bf16_lm_head(layer)
+                    maybe_use_bf16_lm_head(layer)
 
     def apply(
         self,

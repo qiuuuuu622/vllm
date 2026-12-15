@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM120 L0 Cold-L2 A-B-A + Energy (mJ/call) + Accuracy + 3x CUDA Graph bench
-for D26-A Prefill mHC prenorm & post-collapse (`VLLM_D26_PREFILL_MHC_PRENORM_OPT`).
+for D26-A Prefill mHC prenorm & post-collapse (`VLLM_DSV41_PREFILL_MHC_PRENORM`).
 
 Measures BOTH:
   1. Pure-GPU Cold-L2 Ring (CUDA Graph replay over >=640 MiB buffer ring with
@@ -224,15 +224,13 @@ def _make_inputs(
 
 
 def _set_mode_env(mode: str, m_tiles: int = -1) -> None:
-    os.environ["VLLM_D21_MHC_POST_OPT"] = "1"
-    os.environ["VLLM_D23_MHC_OPT"] = "1"
+    os.environ["VLLM_DSV41_MHC_POST_V2_PREFETCH"] = "1"
+    os.environ["VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M"] = "1"
     os.environ["VLLM_DSV41_MHC_INPLACE_RESIDUAL"] = "1"
-    os.environ["VLLM_D18_PREFILL_QUANT_FUSION"] = "1"
-    os.environ["VLLM_D18_PREFILL_MHC_MXFP8"] = "1"
-    os.environ["VLLM_D26_PREFILL_MHC_M_TILES"] = str(m_tiles)
-    os.environ["VLLM_D26_PREFILL_MHC_PRENORM_OPT"] = (
-        "0" if mode == "base_d21" else mode
-    )
+    os.environ["VLLM_PREFILL_QUANT_FUSION"] = "1"
+    os.environ["VLLM_DSV41_PREFILL_MHC_MXFP8"] = "1"
+    os.environ["VLLM_DSV41_PREFILL_MHC_M_TILES"] = str(m_tiles)
+    os.environ["VLLM_DSV41_PREFILL_MHC_PRENORM"] = "0" if mode == "base_d21" else mode
 
 
 def _run_boundary_hot(
@@ -377,7 +375,7 @@ def verify_accuracy_and_cudagraph(
             inp = _make_inputs(rows, seed=777 + rows)
             _set_mode_env(mode)
             if mode in ("fused", "fused_hilo"):
-                ref_out = ampere_mhc.mhc_post_pre_fused_d26(
+                ref_out = ampere_mhc.mhc_post_pre_fused(
                     inp["x"],
                     inp["residual"].clone(),
                     inp["post"],
@@ -418,7 +416,7 @@ def verify_accuracy_and_cudagraph(
                 torch.accelerator.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    cap_res = ampere_mhc.mhc_post_pre_fused_d26(
+                    cap_res = ampere_mhc.mhc_post_pre_fused(
                         inp["x"],
                         g_res_in,
                         inp["post"],
@@ -611,8 +609,7 @@ def print_cupti_breakdown(
     from vllm.models.deepseek_v41.nvidia.ops import mhc as ops_mhc
 
     print(
-        f"\n=== 4. CUPTI Per-Kernel Breakdown "
-        f"(Cold-L2 CG Ring, mxfp8={mxfp8_mode}) ==="
+        f"\n=== 4. CUPTI Per-Kernel Breakdown (Cold-L2 CG Ring, mxfp8={mxfp8_mode}) ==="
     )
     for rows in shapes:
         slot_bytes = rows * (HC * HIDDEN * 2 + HIDDEN * 2)
@@ -837,8 +834,7 @@ def main() -> int:
         default=1,
         choices=(0, 1, 2),
         help=(
-            "PostCollapse MXFP8 mode "
-            "(0=BF16 only, 1=b12x swizzled, 2=Humming compact)."
+            "PostCollapse MXFP8 mode (0=BF16 only, 1=b12x swizzled, 2=Humming compact)."
         ),
     )
     ap.add_argument("--rounds", type=int, default=4, help="Interleaved A-B-A rounds.")

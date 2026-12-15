@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for SM120 CuTe DSL standalone mHC post-mix (`VLLM_D24_MHC_POST_CUTE`)."""
+"""Unit tests for SM120 CuTe DSL standalone mHC post-mix (`VLLM_DSV41_MHC_POST_CUTE`)."""
 
 from __future__ import annotations
 
@@ -50,11 +50,11 @@ def test_supports_sm120_mhc_post_cute_gating(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
 
     # Default OFF -> zero behavior change.
-    monkeypatch.setenv("VLLM_D24_MHC_POST_CUTE", "0")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_CUTE", "0")
     assert not mhc_ops.supports_sm120_mhc_post_cute(x, res, post_3d, comb)
 
     # Enabled on SM120 with valid shapes -> True for both [M,4,1] and [M,4].
-    monkeypatch.setenv("VLLM_D24_MHC_POST_CUTE", "1")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_CUTE", "1")
     assert mhc_ops.supports_sm120_mhc_post_cute(x, res, post_3d, comb)
     assert mhc_ops.supports_sm120_mhc_post_cute(x, res, post_2d, comb)
 
@@ -121,7 +121,7 @@ def test_mhc_post_cute_numerical_equivalence_sm120(
 
     from vllm.models.deepseek_v41.nvidia.ops.mhc import mhc_post_cute
 
-    monkeypatch.setenv("VLLM_D24_MHC_POST_CUTE", "1")
+    monkeypatch.setenv("VLLM_DSV41_MHC_POST_CUTE", "1")
     hidden = 5120
     torch.manual_seed(42)
     x = torch.randn((rows, hidden), dtype=torch.bfloat16, device="cuda")
@@ -130,8 +130,7 @@ def test_mhc_post_cute_numerical_equivalence_sm120(
     comb = torch.randn((rows, 4, 4), dtype=torch.float32, device="cuda") * 0.25
 
     ref = (
-        post * x.float().unsqueeze(1)
-        + torch.einsum("mjk,mjd->mkd", comb, res.float())
+        post * x.float().unsqueeze(1) + torch.einsum("mjk,mjd->mkd", comb, res.float())
     ).to(torch.bfloat16)
     ref_aux = ref.mean(dim=1)
 

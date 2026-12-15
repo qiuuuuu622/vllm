@@ -33,7 +33,7 @@ from .common import (
     QUANT_HUMMING_COMPACT,
     QUANT_NONE,
     VEC,
-    _d138_post_collapse_min_blocks,
+    _post_collapse_min_blocks,
     _mxfp8_scale_offset_128x4,
     _post_pair,
     _tree_sum,
@@ -66,7 +66,7 @@ class PostCollapse:
         self.write_aux = write_aux
         self.quant_mode = quant_mode
         self.min_blocks = (
-            _d138_post_collapse_min_blocks(vecs_per_thread, self.threads, quant_mode)
+            _post_collapse_min_blocks(vecs_per_thread, self.threads, quant_mode)
             if min_blocks is None
             else int(min_blocks)
         )

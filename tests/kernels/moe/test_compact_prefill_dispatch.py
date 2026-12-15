@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """L0 correctness, memory math, and wiring tests for Issue #24
-(`VLLM_D28_COMPACT_PREFILL_DISPATCH=1`)."""
+(`VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1`)."""
 
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -144,9 +144,7 @@ def _sim_ep_dispatch_and_combine(
             recv_s = torch.empty((compact_cap, scale_cols), dtype=rank_scales[0].dtype)
             src_info = torch.full((compact_cap,), -1, dtype=torch.int32)
         else:
-            recv_x = torch.empty(
-                (local_experts, cap, hidden), dtype=rank_xs[0].dtype
-            )
+            recv_x = torch.empty((local_experts, cap, hidden), dtype=rank_xs[0].dtype)
             recv_s = torch.empty(
                 (local_experts, cap, scale_cols), dtype=rank_scales[0].dtype
             )
@@ -181,25 +179,19 @@ def _sim_ep_dispatch_and_combine(
                 if hi > lo:
                     ge = dst_rank * local_experts + le
                     # Deterministic nonlinear expert transform using data + scales.
-                    scale_factor = (
-                        recv_s[lo:hi, :1].to(torch.float32) * 0.01 + 1.0
-                    )
+                    scale_factor = recv_s[lo:hi, :1].to(torch.float32) * 0.01 + 1.0
                     expert_out[lo:hi] = (
                         recv_x[lo:hi].to(torch.float32)
                         * expert_scales[ge]
                         * scale_factor
                     ).to(torch.bfloat16)
         else:
-            expert_out = torch.zeros(
-                (local_experts, cap, hidden), dtype=torch.bfloat16
-            )
+            expert_out = torch.zeros((local_experts, cap, hidden), dtype=torch.bfloat16)
             for le in range(local_experts):
                 c = int(counts[le].item())
                 if c > 0:
                     ge = dst_rank * local_experts + le
-                    scale_factor = (
-                        recv_s[le, :c, :1].to(torch.float32) * 0.01 + 1.0
-                    )
+                    scale_factor = recv_s[le, :c, :1].to(torch.float32) * 0.01 + 1.0
                     expert_out[le, :c] = (
                         recv_x[le, :c].to(torch.float32)
                         * expert_scales[ge]
@@ -329,9 +321,7 @@ class _SimCompactRdmaBuffer:
                 )
                 counts = torch.empty((local_experts,), dtype=torch.int32)
                 src_info = torch.empty((compact_cap,), dtype=torch.int32)
-                ranges = torch.empty(
-                    (local_experts, self.num_ranks), dtype=torch.int64
-                )
+                ranges = torch.empty((local_experts, self.num_ranks), dtype=torch.int64)
                 offsets = (
                     expert_offsets
                     if expert_offsets is not None
@@ -343,9 +333,7 @@ class _SimCompactRdmaBuffer:
                 data, scales, counts, src_info, ranges = out
                 assert data.shape == (local_experts, cap, *x.shape[1:])
             else:
-                data = torch.empty(
-                    (local_experts, cap, *x.shape[1:]), dtype=x.dtype
-                )
+                data = torch.empty((local_experts, cap, *x.shape[1:]), dtype=x.dtype)
                 scales = (
                     torch.empty(
                         (local_experts, cap, *x_scales.shape[1:]),
@@ -356,9 +344,7 @@ class _SimCompactRdmaBuffer:
                 )
                 counts = torch.empty((local_experts,), dtype=torch.int32)
                 src_info = torch.empty((local_experts, cap), dtype=torch.int32)
-                ranges = torch.empty(
-                    (local_experts, self.num_ranks), dtype=torch.int64
-                )
+                ranges = torch.empty((local_experts, self.num_ranks), dtype=torch.int64)
             offsets = None
 
         counts.zero_()
@@ -429,9 +415,7 @@ class _SimCompactRdmaBuffer:
             compact_rows=compact_cap if compact else None,
             sim_meta=dict(
                 planned_rows=planned_rows,
-                topk_weights=(
-                    None if topk_weights is None else topk_weights.clone()
-                ),
+                topk_weights=(None if topk_weights is None else topk_weights.clone()),
                 topk_idx=topk_idx.clone(),
                 compact=compact,
                 compact_cap=compact_cap,
@@ -462,11 +446,7 @@ class _SimCompactRdmaBuffer:
             assert x.shape == (local_experts, cap, self.hidden)
 
         planned_rows = meta["planned_rows"]
-        wts = (
-            meta["topk_weights"]
-            if meta["topk_weights"] is not None
-            else topk_weights
-        )
+        wts = meta["topk_weights"] if meta["topk_weights"] is not None else topk_weights
         assert wts is not None
         num_tokens, top_k = planned_rows.shape
         dest = (
@@ -494,9 +474,7 @@ class _SimCompactRdmaBuffer:
                 for k in range(top_k):
                     row = int(planned_rows[tok, k].item())
                     if row >= 0:
-                        acc += flat_x[row].to(torch.float32) * float(
-                            wts[tok, k].item()
-                        )
+                        acc += flat_x[row].to(torch.float32) * float(wts[tok, k].item())
                 dest[tok] = acc.to(torch.bfloat16)
 
         if self._defer_combine:
@@ -661,23 +639,19 @@ class _SimCompactAwareExperts(mk.FusedMoEExpertsModular):
 
 
 def test_default_env_flag_is_off():
-    assert envs.VLLM_D28_COMPACT_PREFILL_DISPATCH is False
+    assert envs.VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH is False
 
 
 def test_adaptive_chunk_plan_3way_ablation():
     # Track 1A EP4 Prefill max_num_batched_tokens=11151, target_chunks=3:
     # 1) 3-chunk compact mode (chunk_cap=3840) -> 3840 + 3840 + 3471
-    n3, cap3 = plan_adaptive_rdma_chunks(
-        11151, 3840, adaptive=True, target_chunks=3
-    )
+    n3, cap3 = plan_adaptive_rdma_chunks(11151, 3840, adaptive=True, target_chunks=3)
     assert (n3, cap3) == (3, 3840)
     sizes3 = [min((c + 1) * cap3, 11151) - min(c * cap3, 11151) for c in range(n3)]
     assert sizes3 == [3840, 3840, 3471]
 
     # 2) 4-chunk baseline / compact-4chunk mode (chunk_cap=2816) -> 2816*3 + 2703
-    n4, cap4 = plan_adaptive_rdma_chunks(
-        11151, 2816, adaptive=True, target_chunks=3
-    )
+    n4, cap4 = plan_adaptive_rdma_chunks(11151, 2816, adaptive=True, target_chunks=3)
     assert (n4, cap4) == (4, 2816)
     sizes4 = [min((c + 1) * cap4, 11151) - min(c * cap4, 11151) for c in range(n4)]
     assert sizes4 == [2816, 2816, 2816, 2703]
@@ -705,11 +679,11 @@ def test_compact_vram_math_ep4_prefill():
         legacy_disp_gib = legacy_rows * dispatch_row_bytes / (1024**3)
         compact_disp_gib = compact_rows * dispatch_row_bytes / (1024**3)
         legacy_ws_gib = (
-            legacy_rows * (2 * humming_eo_row_bytes + humming_ws2_row_bytes)
-            / (1024**3)
+            legacy_rows * (2 * humming_eo_row_bytes + humming_ws2_row_bytes) / (1024**3)
         )
         compact_ws_gib = (
-            compact_rows * (2 * humming_eo_row_bytes + humming_ws2_row_bytes)
+            compact_rows
+            * (2 * humming_eo_row_bytes + humming_ws2_row_bytes)
             / (1024**3)
         )
         # Verify 3840 top_k=6 exact memory budget matches engineering estimates.
@@ -812,8 +786,7 @@ def test_compact_vs_legacy_bit_exact_scenarios(top_k: int, scenario: str):
         assert int(rec_compact[0]["counts"][0].item()) == world_size * capacity
     if scenario == "single_rank_full_saturation_worst_case":
         assert (
-            int(rec_compact[2]["offsets"][-1].item())
-            == world_size * capacity * top_k
+            int(rec_compact[2]["offsets"][-1].item()) == world_size * capacity * top_k
         )
         assert int(rec_compact[0]["offsets"][-1].item()) == 0
     for r in range(world_size):
@@ -862,9 +835,7 @@ def test_compact_chunk_pipeline_2slot_and_3slot_reuse(num_slots: int):
 
     def _run(
         compact: bool,
-    ) -> tuple[
-        torch.Tensor, list[_SimCompactRdmaBuffer], _SimCompactAwareExperts
-    ]:
+    ) -> tuple[torch.Tensor, list[_SimCompactRdmaBuffer], _SimCompactAwareExperts]:
         bufs = tuple(
             _SimCompactRdmaBuffer(
                 capacity=capacity,
@@ -940,8 +911,7 @@ def test_compact_chunk_pipeline_2slot_and_3slot_reuse(num_slots: int):
                 assert c["data_shape"] == (expected_rows, hidden)
     assert all(c["has_offsets"] for c in compact_experts.apply_calls)
     assert all(
-        c["input_shape"] == (expected_rows, hidden)
-        for c in compact_experts.apply_calls
+        c["input_shape"] == (expected_rows, hidden) for c in compact_experts.apply_calls
     )
     assert all(not c["has_offsets"] for c in legacy_experts.apply_calls)
 
@@ -1039,7 +1009,7 @@ def test_compact_monolithic_small_batch_consistency():
 
 
 def test_post_init_setup_fallback_for_non_humming_experts():
-    """If VLLM_D28_COMPACT_PREFILL_DISPATCH=1 is paired with an experts backend
+    """If VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 is paired with an experts backend
     that does not implement enable_compact_grouped_contiguous, post_init_setup
     must cleanly fall back to padded 5-tensor dispatch buffers."""
     hidden, num_experts, capacity, top_k = 4096, 16, 16, 6

@@ -585,7 +585,7 @@ class FusedMarkovChainSampler:
         self.sm120_partial_max: torch.Tensor | None = None
         self.sm120_partial_sum: torch.Tensor | None = None
         if (
-            envs.VLLM_D19_SHARDED_FUSED_MARKOV
+            envs.VLLM_DSPARK_SHARDED_FUSED_MARKOV
             and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
         ):
@@ -722,7 +722,7 @@ class FusedMarkovChainSampler:
         w2 = (
             model.markov_bias_weight()
             if (
-                envs.VLLM_D19_SHARDED_FUSED_MARKOV
+                envs.VLLM_DSPARK_SHARDED_FUSED_MARKOV
                 and self.sm120_partial_max is not None
                 and self.sm120_partial_sum is not None
                 and hasattr(model, "markov_bias_weight")
@@ -781,9 +781,7 @@ class FusedMarkovChainSampler:
                 assert self.sm120_partial_sum is not None
                 if markov_embed.stride(-1) != 1:
                     markov_embed = markov_embed.contiguous()
-                _sm120_fused_markov_w2_sample_kernel[
-                    (self.sm120_num_blocks, grid_m)
-                ](
+                _sm120_fused_markov_w2_sample_kernel[(self.sm120_num_blocks, grid_m)](
                     markov_embed,
                     markov_embed.stride(0),
                     w2,

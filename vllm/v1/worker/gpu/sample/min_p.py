@@ -16,7 +16,7 @@ def _min_p_kernel(
     HAS_TEMP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # D15_BF16_SAMPLER: FP32 compute, exact in-place BF16/FP32 masking.
+    # VLLM_BF16_SAMPLER: FP32 compute, exact in-place BF16/FP32 masking.
     token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
     min_p = tl.load(min_p_ptr + req_state_idx).to(tl.float32)
