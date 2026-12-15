@@ -14,7 +14,6 @@ the activation (`apply_gated_silu`).
 
 from __future__ import annotations
 
-import os
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -22,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
@@ -73,12 +73,7 @@ class DecodeGemvPolicy:
 
 
 def _d23_tp8_gemv_opt_enabled() -> bool:
-    return os.getenv("VLLM_D23_TP8_GEMV_OPT", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return envs.VLLM_D23_TP8_GEMV_OPT
 
 
 # RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us

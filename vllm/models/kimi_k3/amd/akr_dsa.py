@@ -34,6 +34,7 @@ from typing import Any
 import regex as re
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 from . import akr_config
@@ -398,7 +399,7 @@ def score_topk(
 
 
 def _zero_ready_counts() -> bool:
-    return os.environ.get("VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS", "1") != "0"
+    return envs.VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS
 
 
 def preallocate_score_topk_scratch(w, device, cache, out_indices) -> None:
@@ -734,7 +735,7 @@ def warm_up(w, lw: LayerWeights) -> None:
     from amd_kernels.indexer import mxfp4_indexer_common as ix
 
     # eight ranks each start one compile worker per CPU by default
-    akr_warm_up.set_workers(int(os.environ.get("VLLM_KIMI_AKR_WARM_WORKERS", "8")))
+    akr_warm_up.set_workers(envs.VLLM_KIMI_AKR_WARM_WORKERS)
     dev = w.fused_qkv_a_proj.weight.device
     ind = w.indexer
     d = _dims(w)

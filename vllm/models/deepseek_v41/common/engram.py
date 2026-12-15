@@ -1706,9 +1706,7 @@ class ParallelEngramEmbedding(nn.Module):
         # SM120 ncu on 24.3 GiB 100% 2 MiB THP proved 12K-24K huge pages still
         # overflow GPU TLB: unsorted overlap stretches 11.79 -> 17.55 ms vs
         # sorted 6.35 ms (2.76x faster, -57% GEMM drag, 0.10 ms sort cost).
-        _d17_always_sort = os.environ.get(
-            "VLLM_D17_ENGRAM_ALWAYS_SORT", "1"
-        ).strip().lower() not in ("0", "false", "no", "off")
+        _d17_always_sort = envs.VLLM_D17_ENGRAM_ALWAYS_SORT
         sort = (
             (self._uses_small_host_pages or _d17_always_sort)
             and sort_min_rows is not None
@@ -1792,16 +1790,11 @@ class ParallelEngramEmbedding(nn.Module):
 
 
 def _opt13b_hybrid_wkv_enabled() -> bool:
-    return os.environ.get("VLLM_OPT13B_HYBRID_WKV", "1").lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return envs.VLLM_OPT13B_HYBRID_WKV
 
 
 def _opt13b_wkv_head_rows() -> int:
-    raw = os.environ.get("VLLM_OPT13B_WKV_HEAD_ROWS", "3328")
+    raw = envs.VLLM_OPT13B_WKV_HEAD_ROWS
     try:
         val = int(raw)
     except ValueError:

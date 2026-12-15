@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from collections.abc import Sequence
 from typing import cast
 
@@ -226,12 +225,7 @@ class Sampler:
 
     @staticmethod
     def _d15_bf16_sampler_enabled() -> bool:
-        return os.environ.get("VLLM_D15_BF16_SAMPLER", "0").lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
+        return envs.VLLM_D15_BF16_SAMPLER
 
     def _can_use_d15_bf16_inplace(
         self,

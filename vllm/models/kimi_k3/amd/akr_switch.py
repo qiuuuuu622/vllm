@@ -9,6 +9,7 @@ Every wired kernel is on only when its route is on (`akr_config.on(route)`: conf
 
 import os
 
+import vllm.envs as envs
 from vllm.models.kimi_k3.amd import akr_config
 
 # name -> route
@@ -69,5 +70,5 @@ def shared_mode() -> str:
     projection's XCC-independent slab exchange). `inline`: no aux stream."""
     if not on("SHARED_AUX"):
         return "inline"
-    v = os.environ.get("VLLM_KIMI_AKR_SHARED_AT", "experts").strip().lower()
+    v = envs.VLLM_KIMI_AKR_SHARED_AT
     return v if v in ("experts", "start") else "experts"

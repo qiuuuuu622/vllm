@@ -869,7 +869,7 @@ def fused_qrope_kv_mxfp8_footer_insert(
 
     from vllm import envs
 
-    if int(getattr(envs, "VLLM_D16_FAST_QROPE_FOOTER", 0)) > 0:
+    if envs.VLLM_D16_FAST_QROPE_FOOTER > 0:
         _d16_launch_kwargs = (
             {"launch_pdl": False} if current_platform.is_cuda() else {}
         )
@@ -1407,7 +1407,7 @@ def _d16_fused_qrope_kv_mxfp8_footer_insert(
     if evict_q_first is None:
         from vllm import envs
 
-        evict_q_first = bool(getattr(envs, "VLLM_D16_QROPE_PREFILL_EVICT", False))
+        evict_q_first = envs.VLLM_D16_QROPE_PREFILL_EVICT
 
     if q_head_padded == num_heads_q:
         if num_tokens_full == 0:

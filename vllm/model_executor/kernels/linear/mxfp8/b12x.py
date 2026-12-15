@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
@@ -235,21 +234,21 @@ def _d19_prefill_wqb_opt_mode() -> str:
       `VLLM_D19_PREFILL_WQB_L2_STRIPE=1`): L2-striped cuBLASLt `wq_b` +
       immediate in-place Q-RoPE64 per 128-row-aligned stripe + KV-only insert.
     """
-    raw = os.environ.get("VLLM_D19_PREFILL_WQB_OPT", "0").strip().lower()
+    raw = envs.VLLM_D19_PREFILL_WQB_OPT.lower()
     if raw in ("1", "true", "yes", "on", "rope", "epilogue_rope"):
         return "rope"
     if raw in ("cublas", "wide_n"):
         return "cublas"
     if raw in ("l2_stripe", "stripe"):
         return "l2_stripe"
-    l2_raw = os.environ.get("VLLM_D19_PREFILL_WQB_L2_STRIPE", "0").strip().lower()
+    l2_raw = envs.VLLM_D19_PREFILL_WQB_L2_STRIPE
     if l2_raw and l2_raw not in ("0", "false", "no", "off"):
         return "l2_stripe"
     return "off"
 
 
 def _d19_prefill_wqb_l2_stripe_rows() -> int:
-    raw = os.environ.get("VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS", "1024").strip()
+    raw = envs.VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS
     try:
         rows = int(raw)
     except ValueError:
@@ -259,24 +258,12 @@ def _d19_prefill_wqb_l2_stripe_rows() -> int:
 
 def _opt14c_m_align_enabled() -> bool:
     # OPT14C_CUBLAS_M_ALIGN: allow cuBLASLt MXFP8 on unaligned M % 16 != 0 via zero-copy padding/tiling.
-    return os.environ.get("VLLM_OPT14C_M_ALIGN", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return envs.VLLM_OPT14C_M_ALIGN
 
 def _opt16_m16_zeropad_enabled() -> bool:
     # OPT16_M16_ZEROPAD: eliminate cuBLASLt MXFP8 unaligned-M tail splits via localized
     # m_pad = (m + 15) & ~15 zero-padding at producers + [:m] output slice.
-    return _opt14c_m_align_enabled() and os.environ.get(
-        "VLLM_OPT16_M16_ZEROPAD", "1"
-    ).strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return _opt14c_m_align_enabled() and envs.VLLM_OPT16_M16_ZEROPAD
 
 
 def _d26_opt16_m16_min_tokens() -> int:

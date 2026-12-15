@@ -1574,7 +1574,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         if table.num_chunks == 0:
             return None
 
-        if bool(getattr(envs, "VLLM_D16_L2_PREFETCH_STREAM", False)):
+        if envs.VLLM_D16_L2_PREFETCH_STREAM:
             side_stream = getattr(self, "_d16_l2_prefetch_stream", None)
             if side_stream is None:
                 if torch.cuda.is_current_stream_capturing():
@@ -1641,7 +1641,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             prefetch.launch("attention")
         elif (
             residual is not None
-            and int(getattr(envs, "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", 0)) > 0
+            and envs.VLLM_D15_DECODE_OVERLAP_QKV_COMBINE > 0
             and has_pending_chunk_combine()
             and self.ampere_mhc
             and not self.fuse_mhc_all_reduce
@@ -1779,9 +1779,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             assert post_mix is not None and res_mix is not None
             layer_hash_ids = engram_hashes[:, self.engram.layer_hash_index]
             try:
-                _d15_dec_ovl = int(
-                    getattr(envs, "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", 0)
-                )
+                _d15_dec_ovl = envs.VLLM_D15_DECODE_OVERLAP_QKV_COMBINE
                 _allow_prefill_engram_ovl = (
                     envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2 and mhc_stream is None
                 )
@@ -2789,7 +2787,7 @@ def defer_last_chunk_combine(
             and successor is not None
             and (
                 successor_engram is None
-                or int(getattr(envs, "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", 0)) > 0
+                or envs.VLLM_D15_DECODE_OVERLAP_QKV_COMBINE > 0
                 or (
                     envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
                     and hasattr(successor_engram, "try_precompute_wkv_cublas")
@@ -4060,7 +4058,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
     def _can_fuse_final_mhc_norm(self) -> bool:
         return (
-            bool(getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False))
+            envs.VLLM_D28_FUSED_FINAL_MHC_NORM
             and get_pp_group().is_last_rank
             and self._mtp_hidden_buffer is None
             and isinstance(self.norm, RMSNorm)

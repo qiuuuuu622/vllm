@@ -36,6 +36,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed.engram_pool import proxy, verbs
 from vllm.distributed.engram_pool.memory import (
     CuMem,
@@ -138,7 +139,7 @@ def pick_device() -> str:
     devices = verbs.active_devices()
     if not devices:
         raise RuntimeError("Engram pool RDMA transport found no active RDMA device")
-    hca_env = os.environ.get("VLLM_ENGRAM_RDMA_HCA") or os.environ.get("NCCL_IB_HCA")
+    hca_env = envs.VLLM_ENGRAM_RDMA_HCA or os.environ.get("NCCL_IB_HCA")
     if hca_env:
         wanted = [
             tok.strip().lstrip("=").split(":", 1)[0]

@@ -27,6 +27,8 @@ from ctypes import (
 )
 from functools import cache
 
+import vllm.envs as envs
+
 IBV_ACCESS_LOCAL_WRITE = 1 << 0
 IBV_ACCESS_REMOTE_WRITE = 1 << 1
 IBV_ACCESS_REMOTE_READ = 1 << 2
@@ -350,7 +352,7 @@ def local_cpus(device: str) -> set[int]:
 
 def _pick_gid_index(device: str) -> int:
     """RoCE v2 with an IPv4-mapped address if present, else index 0 (IB)."""
-    gid_env = os.environ.get("VLLM_ENGRAM_RDMA_GID_INDEX") or os.environ.get(
+    gid_env = envs.VLLM_ENGRAM_RDMA_GID_INDEX or os.environ.get(
         "NCCL_IB_GID_INDEX"
     )
     if gid_env is not None and gid_env.strip() != "":
@@ -403,7 +405,7 @@ class Device:
         self.is_ib = port.link_layer == IBV_LINK_LAYER_INFINIBAND
         self.gid_index = _pick_gid_index(name)
         tc_env = (
-            os.environ.get("VLLM_ENGRAM_RDMA_TC")
+            envs.VLLM_ENGRAM_RDMA_TC
             or os.environ.get("NCCL_IB_TC")
             or os.environ.get("UCX_IB_TRAFFIC_CLASS")
             or "0"

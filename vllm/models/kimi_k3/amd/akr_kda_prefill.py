@@ -28,10 +28,10 @@ the stock `causal_conv1d_update` + packed decode recurrence (+ gated norm); the 
 sequences take this kernel.
 """
 
-import os
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 from . import akr_config
@@ -54,7 +54,7 @@ MIXED_MIN_PREFILL_TOKENS = 10240
 
 def _env_on() -> bool:
     """VLLM_KIMI_AKR_KDA_PREFILL: on unless set to 0/false/off/no/none."""
-    v = os.environ.get("VLLM_KIMI_AKR_KDA_PREFILL", "").strip().lower()
+    v = envs.VLLM_KIMI_AKR_KDA_PREFILL
     return v not in ("0", "false", "off", "no", "none")
 
 
@@ -65,7 +65,7 @@ def mixed_prefill_enabled() -> bool:
     spec-decode + prefill batch when `akr_config.on("kda")` and
     `VLLM_KIMI_AKR_KDA_PREFILL` are also enabled.
     """
-    v = os.environ.get("VLLM_ROCM_KDA_MIXED_PREFILL_AKR", "").strip().lower()
+    v = envs.VLLM_ROCM_KDA_MIXED_PREFILL_AKR
     return v not in ("0", "false", "off", "no", "none")
 
 
@@ -77,7 +77,7 @@ def is_supported(m) -> bool:
 def _impl() -> str | None:
     """VLLM_KIMI_AKR_KDA_PREFILL_IMPL: auto (default: the kernel's uses_mega choice),
     mega or staged."""
-    v = os.environ.get("VLLM_KIMI_AKR_KDA_PREFILL_IMPL", "auto").strip().lower()
+    v = envs.VLLM_KIMI_AKR_KDA_PREFILL_IMPL
     return v if v in ("mega", "staged") else None
 
 

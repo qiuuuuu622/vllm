@@ -772,7 +772,7 @@ def maybe_use_d16_bf16_lm_head(layer: torch.nn.Module) -> None:
     """Mark an unquantized pure-BF16 LM head for D16 SM120 dispatch."""
     if envs.VLLM_BATCH_INVARIANT:
         return
-    if int(getattr(envs, "VLLM_D16_LMHEAD_BF16_NN", 0)) <= 0:
+    if envs.VLLM_D16_LMHEAD_BF16_NN <= 0:
         return
     from vllm.model_executor.kernels.linear.cute_dsl.d16_bf16_lmhead import (
         prepare_d16_bf16_lm_head,

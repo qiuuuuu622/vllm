@@ -151,7 +151,7 @@ MMA_SM12X_CTAS_PER_SM = 2
 MMA_SM12X_MAX_M_TILES = 4
 MMA_SM12X_LARGE_GROUPS = 12
 # --- D17_MHC_SM120_TUNE ---
-MMA_SM12X_LARGE_MAX_M_TILES = 9 if os.environ.get("VLLM_D17_MHC_COEFF_MT9", "1").strip().lower() not in ("0", "false", "no", "off") else 8
+MMA_SM12X_LARGE_MAX_M_TILES = 9 if envs.VLLM_D17_MHC_COEFF_MT9 else 8
 PARTIAL_LOAD_BATCH = 8
 MMA_WARP_K = HC * MMA_SLICE // COEF_WARPS
 MMA_K_TILES = MMA_WARP_K // 16
@@ -891,12 +891,7 @@ def _mxfp8_scale_bytes(rows: int, hidden: int) -> int:
 
 def _d18_flag(name: str, *, default_inherit_master: bool = True) -> bool:
     # D18_PREFILL_QUANT_FUSION
-    master = os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    master = envs.VLLM_D18_PREFILL_QUANT_FUSION
     if not master:
         return False
     raw = os.environ.get(name)
@@ -906,11 +901,7 @@ def _d18_flag(name: str, *, default_inherit_master: bool = True) -> bool:
 
 
 def _d18_q0_v2_min_rows() -> int:
-    raw = os.environ.get("VLLM_D18_MHC_Q0_V2_MIN_ROWS", "192").strip()
-    try:
-        return max(1, int(raw)) if raw else 192
-    except ValueError:
-        return 192
+    return max(1, envs.VLLM_D18_MHC_Q0_V2_MIN_ROWS)
 
 
 def _d138_post_collapse_min_blocks(
@@ -928,20 +919,12 @@ def _d138_post_collapse_min_blocks(
             return 1
         if quant_mode == QUANT_NONE:
             return 2 if _d18_flag("VLLM_D18_MHC_Q0_V2_MB2") else 1
-        raw_v2 = os.environ.get("VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS", "1").strip()
-        try:
-            val_v2 = int(raw_v2) if raw_v2 else 1
-        except ValueError:
-            val_v2 = 1
-        return max(1, min(val_v2, 1536 // max(1, threads)))
+        min_blocks = envs.VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS
+        return max(1, min(min_blocks, 1536 // max(1, threads)))
     if vecs_per_thread != 1 or threads > 768:
         return 1
-    raw = os.environ.get("VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS", "1").strip()
-    try:
-        val = int(raw) if raw else 1
-    except ValueError:
-        val = 1
-    return max(1, min(val, 1536 // max(1, threads)))
+    min_blocks = envs.VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS
+    return max(1, min(min_blocks, 1536 // max(1, threads)))
 
 
 @cute.jit
@@ -5955,7 +5938,7 @@ def _coefficients_mma_kernel(
 
 def _d21_mhc_post_opt_enabled() -> bool:
     return bool(
-        getattr(envs, "VLLM_D21_MHC_POST_OPT", False)
+        envs.VLLM_D21_MHC_POST_OPT
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
     )
@@ -5963,7 +5946,7 @@ def _d21_mhc_post_opt_enabled() -> bool:
 
 def _d23_mhc_opt_enabled() -> bool:
     return bool(
-        getattr(envs, "VLLM_D23_MHC_OPT", False)
+        envs.VLLM_D23_MHC_OPT
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
     )
@@ -5971,7 +5954,7 @@ def _d23_mhc_opt_enabled() -> bool:
 
 def _d24_mhc_post_cute_enabled() -> bool:
     return bool(
-        getattr(envs, "VLLM_D24_MHC_POST_CUTE", False)
+        envs.VLLM_D24_MHC_POST_CUTE
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
     )
@@ -6085,13 +6068,7 @@ def _d20_mhc_coeff_mode() -> str:
     - "p2_prepack_s64": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=64, prepacked=True)
     - "p2_prepack_s256": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=256, prepacked=True)
     """
-    raw = str(
-        getattr(
-            envs,
-            "VLLM_D20_MHC_COEFF_SM120",
-            os.environ.get("VLLM_D20_MHC_COEFF_SM120", "0"),
-        )
-    ).strip().lower()
+    raw = envs.VLLM_D20_MHC_COEFF_SM120.lower()
     if not raw or raw in ("0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "yes", "on", "s64"):
@@ -6125,13 +6102,7 @@ def _d20_mhc_coeff_p2_flags(mode: str) -> tuple[bool, bool]:
 
 
 def _d20_mhc_coeff_max_m_tiles(mode: str) -> int:
-    raw = int(
-        getattr(
-            envs,
-            "VLLM_D20_MHC_COEFF_MAX_M_TILES",
-            int(os.environ.get("VLLM_D20_MHC_COEFF_MAX_M_TILES", "-1")),
-        )
-    )
+    raw = envs.VLLM_D20_MHC_COEFF_MAX_M_TILES
     if raw >= 0:
         return raw
     return {
@@ -6272,13 +6243,7 @@ def _d26_prefill_mhc_prenorm_mode() -> str:
     - "tail_p2": conservative non-fused mode keeping `tf32_hc_prenorm_gemm` for
       `chunk_rows > 768` and routing `chunk_rows <= 768` tails to PDL `p2_prepack`
     """
-    raw = str(
-        getattr(
-            envs,
-            "VLLM_D26_PREFILL_MHC_PRENORM_OPT",
-            os.environ.get("VLLM_D26_PREFILL_MHC_PRENORM_OPT", "0"),
-        )
-    ).strip().lower()
+    raw = envs.VLLM_D26_PREFILL_MHC_PRENORM_OPT.lower()
     if not raw or raw in ("0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "yes", "on", "fused", "fused_bf16"):
@@ -6335,13 +6300,7 @@ def _d26_prefill_m_tiles(
     if max_m_tiles_override is not None:
         cfg_cap = max_m_tiles_override
     else:
-        cfg_cap = int(
-            getattr(
-                envs,
-                "VLLM_D26_PREFILL_MHC_M_TILES",
-                int(os.environ.get("VLLM_D26_PREFILL_MHC_M_TILES", "-1")),
-            )
-        )
+        cfg_cap = envs.VLLM_D26_PREFILL_MHC_M_TILES
     if cfg_cap < 0:
         target = min(hard_cap, 16)
     elif cfg_cap == 0:
@@ -6949,7 +6908,7 @@ def prepare(device_index: int, hidden: int) -> None:
             for wa in (False, True):
                 _post_only_v2_prefetch_kernel(device_index, hidden, wa)
         if (
-            getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+            envs.VLLM_D28_FUSED_FINAL_MHC_NORM
             and hidden % (2 * VEC * 32) == 0
         ):
             for wa in (False, True):

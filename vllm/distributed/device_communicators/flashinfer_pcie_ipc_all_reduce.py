@@ -12,7 +12,6 @@ hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
 import inspect
-import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -22,6 +21,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+import vllm.envs as envs
 from vllm.distributed.device_communicators.custom_all_reduce import (
     _all_ranks_true,
     _can_p2p,
@@ -78,7 +78,7 @@ _PCIE_IPC_TP8_STAGED_INT8_MAX_BYTES = 2 << 20
 
 
 def _d23_tp8_comm_opt_enabled() -> bool:
-    raw = os.environ.get("VLLM_D23_TP8_COMM_OPT", "0").strip().lower()
+    raw = envs.VLLM_D23_TP8_COMM_OPT
     if not raw:
         return False
     return raw not in ("0", "false", "no", "off")

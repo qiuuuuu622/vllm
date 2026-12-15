@@ -15,9 +15,8 @@ from collections.abc import Iterable
 
 import torch
 
+import vllm.envs as envs
 from vllm.triton_utils import tl, triton
-
-import os
 
 CHUNK_BYTES = 1 << 16
 # D16 Target 3: default 32 chunks (2 MiB/CTA, 1 warp: 15.9 us issue, 87.5% DRAM,
@@ -39,12 +38,7 @@ def resolve_l2_prefetch_block_and_warps(
       - `8192 KiB` or `0` -> `BLOCK=128, num_warps=4` (legacy 8 MiB/SM, 59 us issue)
     """
     if block_kb is None:
-        try:
-            from vllm import envs
-
-            block_kb = int(getattr(envs, "VLLM_D16_L2_PREFETCH_BLOCK_KB", 2048))
-        except Exception:
-            block_kb = int(os.getenv("VLLM_D16_L2_PREFETCH_BLOCK_KB", "2048"))
+        block_kb = envs.VLLM_D16_L2_PREFETCH_BLOCK_KB
     if block_kb <= 0:
         return 128, 4
     raw_chunks = max(4, min(128, block_kb // 64))

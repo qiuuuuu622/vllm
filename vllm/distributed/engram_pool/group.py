@@ -24,11 +24,11 @@ class PeerGroup:
             host_port = path[len("tcp://") :].rstrip("/")
             host, port_s = host_port.rsplit(":", 1)
             port = int(port_s)
-            master_env = os.environ.get("VLLM_ENGRAM_POOL_MASTER")
+            master_env = envs.VLLM_ENGRAM_POOL_MASTER
             if master_env is not None:
                 is_master = master_env.lower() in ("1", "true")
             else:
-                local_ip = os.environ.get("NODE_IP") or os.environ.get("VLLM_HOST_IP")
+                local_ip = os.environ.get("NODE_IP") or envs.VLLM_HOST_IP
                 dev_idx = (
                     torch.accelerator.current_device_index()
                     if torch.cuda.is_available()

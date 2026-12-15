@@ -19,11 +19,11 @@ stock FlashMLA and indexer builders they keep
 
 from collections.abc import Callable, Sequence
 from functools import cache
-import os
 from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.compilation import (
@@ -172,13 +172,7 @@ class AttnMetadataCudaGraphs:
             )
             or 1
         )
-        raw_max_dp = os.environ.get(
-            "VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS", "4096"
-        ).strip()
-        try:
-            max_dp_keys = max(0, int(raw_max_dp))
-        except ValueError:
-            max_dp_keys = 4096
+        max_dp_keys = max(0, envs.VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS)
 
         keys: list[GraphKey] = []
         seen: set[GraphKey] = set()

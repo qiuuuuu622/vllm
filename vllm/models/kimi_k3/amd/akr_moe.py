@@ -40,7 +40,6 @@ comm buffers (AttnRes mailboxes 14 MiB, latent tail 3.5 MiB).
 """
 
 import dataclasses
-import os
 import re
 import sys
 from typing import Any
@@ -246,7 +245,7 @@ def down_quant_max_rows(moe: Any | None = None) -> int:
     to the live kernel cap from `_down_quant_max_rows(moe)`).
     """
     live = _down_quant_max_rows(moe)
-    raw = os.environ.get("VLLM_KIMI_AKR_DOWN_QUANT_MAX_M")
+    raw = envs.VLLM_KIMI_AKR_DOWN_QUANT_MAX_M
     if raw is None or not raw.strip():
         return live
     try:
@@ -303,7 +302,7 @@ def router_max_rows(moe: Any | None = None) -> int:
     the installed amd_kernels ceiling).
     """
     live = _router_max_rows(moe)
-    raw = os.environ.get("VLLM_KIMI_AKR_ROUTER_MAX_M")
+    raw = envs.VLLM_KIMI_AKR_ROUTER_MAX_M
     if raw is None or not raw.strip():
         return live
     try:
@@ -762,10 +761,8 @@ def max_rows() -> int:
     1.0x uniform) and win up to 128 (1.1-1.4x), so `VLLM_KIMI_AKR_MOE_MAX_M=128` hands
     129..192 rows to the stock experts (their latent all-reduce tail still runs the akr
     kernel)."""
-    try:
-        return max(1, min(MAX_M, int(os.environ.get("VLLM_KIMI_AKR_MOE_MAX_M", MAX_M))))
-    except ValueError:
-        return MAX_M
+    rows = envs.VLLM_KIMI_AKR_MOE_MAX_M
+    return MAX_M if rows is None else max(1, min(MAX_M, rows))
 
 
 def eligible(moe, x: torch.Tensor) -> bool:

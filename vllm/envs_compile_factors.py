@@ -179,15 +179,24 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_D18_SM120_GATE_AUX": "Also route _LowBatchReplicatedLinear above "
     "ll_bf16 range through D18 SM120 gate GEMM.",
     "VLLM_D18_SM120_GATE_CONFIG": "Optional tile/split-K override for D18 gate GEMM.",
-    "VLLM_D18_SM120_GATE_MAX_DECODE_M": "Upper Decode token bound for D18 SM120 gate GEMM (D19_P1_D18_UNIFIED_GATES_V1).",
-    "VLLM_D18_SM120_GATE_MIN_PREFILL_M": "Lower Prefill token bound for D18 SM120 gate GEMM.",
-    "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8": "D18 Humming W13 fused SiLU*Mul+MXFP8 epilogue mode.",
-    "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE": "Automatic regime gating for D18 Humming W13 fused epilogue.",
-    "VLLM_D21_HUMMING_MASKED_TUNE": "D21-1 SM120 Humming GROUPED_MASKED Track 1A + Prefill tile/stage refinement.",
-    "VLLM_D22_HUMMING_PREFILL_C2": "D22 SM120 Humming large-E GROUPED_MASKED Prefill 48x256x128 2-CTA/SM tma_c=False override.",
-    "VLLM_D21_MHC_POST_OPT": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, Prefill in-place residual and chunk=1024.",
-    "VLLM_D22_TP8_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for Pure-TP8 decode up to 256 rows.",
-    "VLLM_D23_MHC_OPT": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux Decode dispatch and Prefill Engram in-place residual.",
+    "VLLM_D18_SM120_GATE_MAX_DECODE_M": "Upper Decode token bound for D18 SM120 gate "
+    "GEMM (D19_P1_D18_UNIFIED_GATES_V1).",
+    "VLLM_D18_SM120_GATE_MIN_PREFILL_M": "Lower Prefill token bound for D18 SM120 "
+    "gate GEMM.",
+    "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8": "D18 Humming W13 fused SiLU*Mul+MXFP8 "
+    "epilogue mode.",
+    "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE": "Automatic regime gating for D18 Humming "
+    "W13 fused epilogue.",
+    "VLLM_D21_HUMMING_MASKED_TUNE": "D21-1 SM120 Humming GROUPED_MASKED Track 1A + "
+    "Prefill tile/stage refinement.",
+    "VLLM_D22_HUMMING_PREFILL_C2": "D22 SM120 Humming large-E GROUPED_MASKED Prefill "
+    "48x256x128 2-CTA/SM tma_c=False override.",
+    "VLLM_D21_MHC_POST_OPT": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, "
+    "Prefill in-place residual and chunk=1024.",
+    "VLLM_D22_TP8_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for "
+    "Pure-TP8 decode up to 256 rows.",
+    "VLLM_D23_MHC_OPT": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux "
+    "Decode dispatch and Prefill Engram in-place residual.",
     "VLLM_D24_MHC_POST_CUTE": "D24 SM120 CuTe DSL PostOnlyV2Prefetch "
     "replacement for standalone mhc_post_tilelang boundaries.",
     "VLLM_D28_FUSED_FINAL_MHC_NORM": "D28-B SM120 CuTe DSL single-kernel "
@@ -246,37 +255,111 @@ COMPILE_FACTORS: dict[str, str] = {
     "prefill.",
     "VLLM_ROCM_DSA_MULTISTREAM": "Multi-stream DSA attention.",
     "VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM": "Runs the router on an overlap stream.",
-    "VLLM_ROCM_KDA_MIXED_PREFILL_AKR": "AKR kernels for mixed KDA prefill "
-    "(unregistered).",
-    "VLLM_ROCM_KDA_MIXED_SPEC_FUSED": "Fused KDA path for mixed spec-decode "
-    "batches (unregistered).",
+    "VLLM_ROCM_KDA_MIXED_PREFILL_AKR": "AKR kernels for mixed KDA prefill .",
+    "VLLM_ROCM_KDA_MIXED_SPEC_FUSED": "Fused KDA path for mixed spec-decode batches.",
     "VLLM_KIMI_AKR": "AKR kernel routes (unregistered; also in "
     "`AmdKernelsConfig.compile_factors`).",
     "VLLM_KIMI_AKR_DOWN_QUANT_MAX_M": "Row threshold of the AKR MoE down-proj "
-    "quantization (unregistered).",
-    "VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS": "Row threshold of the AKR drafter "
-    "all-reduce (unregistered).",
-    "VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M": "Row range of the AKR KDA input "
-    "projection (unregistered).",
-    "VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M": "Row range of the AKR KDA input "
-    "projection (unregistered).",
+    "quantization.",
+    "VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS": "Row threshold of the AKR drafter all-reduce.",
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M": "Row range of the AKR KDA input projection.",
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M": "Row range of the AKR KDA input projection.",
     "VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT": "Kernel variant of the AKR KDA input "
-    "projection (unregistered).",
-    "VLLM_KIMI_AKR_KDA_PREFILL": "AKR kernels for KDA prefill (unregistered).",
-    "VLLM_KIMI_AKR_KDA_PREFILL_IMPL": "Implementation of AKR KDA prefill "
-    "(unregistered).",
-    "VLLM_KIMI_AKR_MOE_MAX_M": "Row threshold of the AKR MoE kernels (unregistered).",
-    "VLLM_KIMI_AKR_ROUTER_MAX_M": "Row threshold of the AKR router kernel "
-    "(unregistered).",
+    "projection.",
+    "VLLM_KIMI_AKR_KDA_PREFILL": "AKR kernels for KDA prefill.",
+    "VLLM_KIMI_AKR_KDA_PREFILL_IMPL": "Implementation of AKR KDA prefill .",
+    "VLLM_KIMI_AKR_MOE_MAX_M": "Row threshold of the AKR MoE kernels.",
+    "VLLM_KIMI_AKR_ROUTER_MAX_M": "Row threshold of the AKR router kernel .",
     "VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS": "Count zeroing in the AKR DSA "
-    "score top-k kernel (unregistered).",
-    "VLLM_KIMI_AKR_SHARED_AT": "Where AKR runs the shared expert (unregistered).",
+    "score top-k kernel.",
+    "VLLM_KIMI_AKR_SHARED_AT": "Where AKR runs the shared expert.",
     "AITER_CONFIG_FMOE": "AITER tuned fused-MoE configuration: selects the "
     "fused MoE kernel (unregistered).",
     "AITER_SITUV2_A4W4": "AITER SituV2 A4W4 MoE kernel override (unregistered).",
     "AITER_SITUV2_A4W4_FP8_INTER": "AITER SituV2 A4W4 MoE kernel with FP8 "
     "intermediates (unregistered).",
     "AITER_SITUV2_A8W4": "AITER SituV2 A8W4 MoE kernel override (unregistered).",
+    # SM120 kernel selection, fusion and tuning switches of the DeepSeek-V4.1 stack.
+    "B12X_D19_PREFILL_WOA_TILE": "Tile of the b12x prefill wo_a MXFP8 GEMM "
+    "(unregistered).",
+    "B12X_D21_SPLITK_ZERO_ELIM": "Split-K zero elimination in the b12x attention "
+    "projections (unregistered).",
+    "VLLM_D15_BF16_SAMPLER": "BF16 top-k/top-p sampler kernels.",
+    "VLLM_D15_FUSED_MARKOV_SM120": "Fused DSpark Markov draft kernel on SM120.",
+    "VLLM_D15_FUSED_TOPK_EPLB_SPLIT": "Fused DeepSeek-V4 top-k routing with the EPLB "
+    "split.",
+    "VLLM_D16_GROUPED_CANDIDATE_DECODE": "Grouped candidate path of the sparse "
+    "indexer decode.",
+    "VLLM_D16_OVERLAP_INDEXER_WQB": "Stream overlap of the indexer with wq_b in "
+    "DeepSeek-V4.1 attention.",
+    "VLLM_D16_OVERLAP_MAX_TOKENS": "Token bound of the indexer/wq_b stream overlap.",
+    "VLLM_D16_SKIP_REDUNDANT_TOPK_FILL": "Skips the top-k buffer fill in decode-only "
+    "indexer steps.",
+    "VLLM_D17_ENGRAM_ALWAYS_SORT": "Sorted Engram lookup.",
+    "VLLM_D17_HUMMING_SM120_TUNE": "SM120 tuning configs of the Humming MoE kernels.",
+    "VLLM_D17_MHC_COEFF_MT9": "m-tile count of the mHC coefficient kernel.",
+    "VLLM_D18_DECODE_MHC_V2_MXFP8": "MXFP8 output of the decode mHC PostCollapse V2 "
+    "kernel.",
+    "VLLM_D18_HUMMING_FUSED_W13_ROUND_BF16": "BF16 rounding in the fused W13 "
+    "SiLU*Mul+MXFP8 epilogue.",
+    "VLLM_D18_MHC_Q0_V2_MB2": "Occupancy of the mHC PostCollapse V2 kernel.",
+    "VLLM_D18_MHC_Q0_V2_MIN_ROWS": "Row threshold of the mHC PostCollapse V2 kernel.",
+    "VLLM_D18_MHC_V2_MXFP8_MIN_BLOCKS": "Occupancy of the MXFP8 mHC PostCollapse V2 "
+    "kernel.",
+    "VLLM_D18_PREFILL_MHC_MXFP8": "MXFP8 output of the prefill mHC kernels.",
+    "VLLM_D18_PREFILL_QUANT_FUSION": "Master switch of the prefill quantization "
+    "fusions.",
+    "VLLM_D18_Q_KV_NORM_MXFP8": "Fused Q/KV norm and MXFP8 quantization.",
+    "VLLM_D18_SHARED_SILU_MXFP8": "Fused shared-expert SiLU*Mul and MXFP8 "
+    "quantization.",
+    "VLLM_D18_WO_A_L2_STRIPE_QUANT": "L2-striped quantization of the wo_a GEMM input.",
+    "VLLM_D19_BOUNDARY_LOAD_FUSED": "Fused boundary cache load kernel.",
+    "VLLM_D19_HUMMING_INDEXED_SM120_TUNE": "SM120 tuning of the INDEXED Humming MoE "
+    "kernels.",
+    "VLLM_D19_PREFILL_WOA_OPT": "Prefill wo_a GEMM variant.",
+    "VLLM_D19_PREFILL_WQB_L2_STRIPE": "L2-striped prefill wq_b GEMM.",
+    "VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS": "Stripe rows of the L2-striped prefill "
+    "wq_b GEMM.",
+    "VLLM_D19_PREFILL_WQB_OPT": "Prefill wq_b GEMM variant.",
+    "VLLM_D19_SHARDED_FUSED_MARKOV": "Vocab-sharded fused DSpark Markov kernel.",
+    "VLLM_D19_SM120_INDEXER_TP_SPLIT": "TP-split sparse indexer on SM120.",
+    "VLLM_D19_TP8_AG_8MB": "TP8 PCIe-IPC all-gather workspace; kept as a factor "
+    "conservatively.",
+    "VLLM_D19_TP8_MHC_FFN_MXFP8": "TP8 mHC/FFN MXFP8 fusion.",
+    "VLLM_D19_TP8_SHARED_SILU_MXFP8": "TP8 shared-expert SiLU*Mul and MXFP8 fusion.",
+    "VLLM_D20_BOUNDARY_LOAD_SPLIT": "Grid split of the boundary cache load kernel.",
+    "VLLM_D20_HUMMING_INDEXED_PROFILE": "Profile of the INDEXED Humming MoE kernels.",
+    "VLLM_D20_HUMMING_INDEXED_W13_2CTA": "2-CTA INDEXED Humming W13 kernel.",
+    "VLLM_D20_HUMMING_INDEXED_W2_2CTA": "2-CTA INDEXED Humming W2 kernel.",
+    "VLLM_D20_HUMMING_W2_K288": "Exact K=288 Humming W2 weights: changes processed "
+    "weights.",
+    "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8": "Fused W13 SiLU*Mul+MXFP8 for INDEXED "
+    "Humming MoE: changes processed weights.",
+    "VLLM_D20_MHC_COEFF_MAX_M_TILES": "m-tile cap of the SM120 mHC coefficient kernel.",
+    "VLLM_D20_MHC_COEFF_SM120": "SM120 mHC coefficient kernel variant.",
+    "VLLM_D20_SHARDED_COMM_PCIE_IPC": "PCIe-IPC vocab all-to-all for batch-sharded "
+    "sampling.",
+    "VLLM_D23_TP8_COMM_OPT": "TP8 PCIe-IPC workspace cap, choosing INT8 IPC or BF16 "
+    "NCCL; kept as a factor conservatively.",
+    "VLLM_D23_TP8_GEMV_OPT": "TP8 decode GEMV configuration.",
+    "VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS": "Token threshold of the CAKE fused "
+    "inv-RoPE+MXFP8 path.",
+    "VLLM_D25_CAKE_FUSED_MXFP8_MIXED": "CAKE fused inv-RoPE+MXFP8 for mixed "
+    "decode+prefill steps.",
+    "VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS": "Number of FULL decode metadata graph "
+    "keys; kept as a factor conservatively.",
+    "VLLM_D25_RDMA_C_LAST_STREAM": "Stream of the last RDMA combine wave; kept as a "
+    "factor conservatively.",
+    "VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM": "Exact asymmetric SM split of the shared "
+    "RDMA comm green context; kept as a factor conservatively.",
+    "VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS": "Occupancy of the SM120 mHC "
+    "PostCollapse kernel.",
+    "VLLM_OPT13A_CHUNK_ROWS": "Chunk rows of the fused Engram+mHC prefill kernel.",
+    "VLLM_OPT13B_HYBRID_WKV": "Hybrid Engram wkv split.",
+    "VLLM_OPT13B_WKV_HEAD_ROWS": "Head rows of the hybrid Engram wkv split.",
+    "VLLM_OPT13C_WQB_CUBLAS": "cuBLASLt wq_b path in DeepSeek-V4.1 attention.",
+    "VLLM_OPT14B_CAKE_FUSED_MXFP8": "CAKE fused inv-RoPE+MXFP8 attention path.",
+    "VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE": "CAKE fused inv-RoPE+MXFP8 in decode.",
 }
 
 NOT_COMPILE_FACTORS: dict[str, str] = {
@@ -381,8 +464,28 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_CUTE_DSL_AOT_CACHE": "Whether CuTe DSL AOT results are cached; the "
     "kernels are the same.",
     "VLLM_KIMI_AKR_WARM_WORKERS": "Number of AKR warm-up compile workers; the "
-    "kernels are the same (unregistered).",
+    "kernels are the same.",
     "CUTE_DSL_CACHE_DIR": "Cache directory location (unregistered).",
     "TILELANG_CACHE_DIR": "Cache directory location (unregistered).",
     "DG_JIT_CACHE_DIR": "Cache directory location (unregistered).",
+    # Host-side DP sync, Engram RDMA transport and startup warm-up.
+    "NCCL_IB_GID_INDEX": "RoCE GID index of the Engram RDMA pool (unregistered).",
+    "NCCL_IB_TC": "RoCE traffic class of the Engram RDMA pool and the FlashInfer GIN "
+    "transport (unregistered).",
+    "NODE_IP": "Node address used to elect the Engram pool master (unregistered).",
+    "UCX_IB_TRAFFIC_CLASS": "RoCE traffic class fallback of the Engram RDMA pool "
+    "(unregistered).",
+    "VLLM_D15_DP_SYNC_IFNAME": "Network interface of the host-side DP sync.",
+    "VLLM_D15_FAST_DP_SYNC": "Host-side shared-memory DP sync instead of the gloo "
+    "all-reduce.",
+    "VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES": "Test knob that splits one host into "
+    "virtual nodes for the host-side DP sync.",
+    "VLLM_D20_SHARDED_COMM_SLOT_MB": "Slot size of the PCIe-IPC vocab all-to-all "
+    "workspace.",
+    "VLLM_D25_WARMUP_D16_LMHEAD": "Startup warm-up of the BF16 lm_head kernel tiles; "
+    "the kernels are the same.",
+    "VLLM_ENGRAM_POOL_MASTER": "Engram pool master election.",
+    "VLLM_ENGRAM_RDMA_GID_INDEX": "RoCE GID index of the Engram RDMA pool.",
+    "VLLM_ENGRAM_RDMA_HCA": "HCA of the Engram RDMA pool.",
+    "VLLM_ENGRAM_RDMA_TC": "RoCE traffic class of the Engram RDMA pool.",
 }

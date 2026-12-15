@@ -261,7 +261,7 @@ class DSparkDeepseekV4Model(nn.Module):
         # hidden states via single-kernel mhc_post + hc_collapse + RMSNorm and
         # compute_logits skips redundant self.model.norm().
         self.fuse_final_mhc_norm = bool(
-            getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+            envs.VLLM_D28_FUSED_FINAL_MHC_NORM
             and not self._use_confidence_head
             and decode_backend(vllm_config) != "latency_specialized"
             and current_platform.is_cuda()

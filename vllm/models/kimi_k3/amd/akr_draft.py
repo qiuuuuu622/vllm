@@ -44,13 +44,13 @@ Each piece is checked at set-up with its entry's `*_unsupported_reason` (communi
 weights, the largest call it takes) and stays on the stock path otherwise.
 """
 
-import os
 from collections.abc import Callable
 from typing import Any
 
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import (
     akr_config,
@@ -82,7 +82,7 @@ def _route_host(mod: Any, key: tuple[Any, ...], routes_attr: str = "_ROUTES") ->
 
 def _ar_max_rows() -> int:
     """Row cutoff for fused draft AR+RMSNorm (`VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS`)."""
-    raw = os.environ.get("VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS")
+    raw = envs.VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS
     if raw is None or not raw.strip():
         return AR_MAX_ROWS
     try:

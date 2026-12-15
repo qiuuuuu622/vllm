@@ -7,7 +7,6 @@ import dataclasses
 import json
 import math
 import struct
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -407,7 +406,7 @@ def _d17_validate_sm120_mxfp8_mxfp4_cfg(
         return False
     block_m, block_n, block_k = bs
     allow_partial_k = (
-        bool(getattr(envs, "VLLM_D20_HUMMING_W2_K288", False))
+        envs.VLLM_D20_HUMMING_W2_K288
         and block_k == 64
         and layer_config.shape_k % 32 == 0
         and not getattr(layer_config, "use_raw_weight", False)
@@ -567,8 +566,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
         return _merge_tuning_intervals(refined)
 
     num_experts = int(layer_config.num_experts)
-    d21_masked_on = bool(getattr(envs, "VLLM_D21_HUMMING_MASKED_TUNE", False))
-    d22_prefill_c2_on = bool(getattr(envs, "VLLM_D22_HUMMING_PREFILL_C2", False))
+    d21_masked_on = envs.VLLM_D21_HUMMING_MASKED_TUNE
+    d22_prefill_c2_on = envs.VLLM_D22_HUMMING_PREFILL_C2
     enable_decode = mode in ("all", "decode_only") and (
         gemm_type == HummingGemmType.GROUPED_MASKED
     )
@@ -1031,7 +1030,7 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
 
         bm, bn, bk = map(int, bs)
         allow_partial_k = (
-            getattr(envs, "VLLM_D20_HUMMING_W2_K288", False)
+            envs.VLLM_D20_HUMMING_W2_K288
             and bk == 64
             and shape_k % 32 == 0
             and not getattr(layer_config, "use_raw_weight", False)
@@ -1532,16 +1531,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             )
         clamped, limit, alpha, beta = params
         self._w13_fused_silu_mxfp8 = True
-        self._w13_fused_auto_gate = bool(
-            getattr(envs, "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE", True)
-        )
+        self._w13_fused_auto_gate = envs.VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE
         # Harmonize P1 EP>1 auto-gate with D20-1a INDEXED fused W13:
         # keep pure TP8 (ep_size==1) and D20-1a INDEXED-only runs always fused,
         # while EP>1 D18-1 runs retain P1's multi-wave skew auto-gate.
         d20_indexed_only = (
-            bool(getattr(envs, "VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8", False))
+            envs.VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8
             and self.humming_gemm_type() == _hm.GemmType.INDEXED
-            and not bool(getattr(envs, "VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8", False))
+            and not envs.VLLM_D18_HUMMING_FUSED_W13_SILU_MXFP8
         )
         self._w13_fused_can_bypass = (
             self._w13_fused_auto_gate
@@ -1575,13 +1572,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             return False
         if not self._w13_fused_can_bypass:
             return True
-        auto_gate = bool(
-            getattr(envs, "VLLM_D18_HUMMING_FUSED_W13_AUTO_GATE", self._w13_fused_auto_gate)
-        )
         return should_use_d18_w13_fused_silu_mxfp8(
             ep_size=self._ep_size,
             valid_shape_m=valid_shape_m,
-            auto_gate=auto_gate,
+            auto_gate=self._w13_fused_auto_gate,
         )
 
     def init_humming_moe(self):

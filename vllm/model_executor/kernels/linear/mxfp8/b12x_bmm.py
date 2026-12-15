@@ -351,16 +351,9 @@ def quantize_grouped_mxfp8_to_mma(out_mng: torch.Tensor) -> QuantizedActivation:
 
 def _d18_wo_a_l2_stripe_quant_enabled() -> bool:
     # D18_PREFILL_QUANT_FUSION
-    if os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
+    if not envs.VLLM_D18_PREFILL_QUANT_FUSION:
         return False
-    return os.environ.get(
-        "VLLM_D18_WO_A_L2_STRIPE_QUANT", "1"
-    ).strip().lower() not in ("0", "false", "no", "off")
+    return envs.VLLM_D18_WO_A_L2_STRIPE_QUANT
 
 
 _B12X_DENSE_GEMM_MOD_PROBED = False
@@ -386,7 +379,7 @@ def _get_b12x_dense_gemm_mod() -> Any:
 
 
 def _d19_prefill_woa_opt_enabled() -> bool:
-    raw = os.environ.get("VLLM_D19_PREFILL_WOA_OPT", "0").strip().lower()
+    raw = envs.VLLM_D19_PREFILL_WOA_OPT.lower()
     if not raw:
         return False
     return raw not in ("0", "false", "no", "off")

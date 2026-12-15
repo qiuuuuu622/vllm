@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import os
 import statistics
 import weakref
 from dataclasses import dataclass
@@ -35,6 +34,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -1020,12 +1020,7 @@ def register_d16_bf16_lm_head_layer(layer: torch.nn.Module, mode: int) -> None:
 def warm_d16_bf16_lm_head() -> int:
     """Pre-compile every reachable `D16Sm120Bf16LmHeadKernel` tile config so
     live decode steps never trigger CuTe-DSL JIT compilation."""
-    if os.getenv("VLLM_D25_WARMUP_D16_LMHEAD", "1").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
+    if not envs.VLLM_D25_WARMUP_D16_LMHEAD:
         return 0
     if not is_cutedsl_available("d16_bf16_lmhead"):
         return 0
@@ -1203,22 +1198,12 @@ def run_sm120_cute_bf16_lmhead(
 
 @functools.lru_cache(maxsize=1)
 def d16_lmhead_mode() -> int:
-    try:
-        from vllm import envs
-
-        val = int(getattr(envs, "VLLM_D16_LMHEAD_BF16_NN", 0))
-    except Exception:
-        val = int(os.getenv("VLLM_D16_LMHEAD_BF16_NN", "0"))
+    val = envs.VLLM_D16_LMHEAD_BF16_NN
     return val if val in (0, 1, 2, 3) else 0
 
 
 def d16_lmhead_autotune_enabled() -> bool:
-    try:
-        from vllm import envs
-
-        return bool(getattr(envs, "VLLM_D16_LMHEAD_AUTOTUNE", False))
-    except Exception:
-        return os.getenv("VLLM_D16_LMHEAD_AUTOTUNE", "0").lower() in ("1", "true")
+    return envs.VLLM_D16_LMHEAD_AUTOTUNE
 
 
 def supports_d16_bf16_lm_head(k: int, n: int) -> bool:
@@ -1256,10 +1241,7 @@ def prepare_d16_bf16_lm_head(layer: torch.nn.Module) -> bool:
     if mode in (1, 3):
         w_t = weight.detach().t().contiguous()
         layer._d16_weight_t = w_t
-        replace_w = os.getenv("VLLM_D16_LMHEAD_REPLACE_WEIGHT", "0").lower() in (
-            "1",
-            "true",
-        )
+        replace_w = envs.VLLM_D16_LMHEAD_REPLACE_WEIGHT
         if mode == 1 and replace_w:
             # Drop the [N, K] backing storage via a zero-copy transposed view;
             # weight.shape stays (N, K) and F.linear/torch.mm both hit NN.

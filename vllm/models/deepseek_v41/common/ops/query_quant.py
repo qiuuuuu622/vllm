@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 
 import torch
 
@@ -38,19 +37,9 @@ def mxfp8_scale_bytes(tokens: int, width: int) -> int:
 
 def _d18_q_kv_norm_mxfp8_enabled() -> bool:
     # D18_PREFILL_QUANT_FUSION
-    if os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
+    if not envs.VLLM_D18_PREFILL_QUANT_FUSION:
         return False
-    return os.environ.get("VLLM_D18_Q_KV_NORM_MXFP8", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return envs.VLLM_D18_Q_KV_NORM_MXFP8
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "q_stride", "kv_stride"])

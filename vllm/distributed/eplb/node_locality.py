@@ -124,12 +124,10 @@ def resolve_wave_caps(
         return None
     num_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
     draft_pipe_mode = (
-        str(getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0")).strip().lower()
+        envs.VLLM_D15_DRAFT_EXPERT_PIPELINE
     )
     draft_pipe_on = draft_pipe_mode not in ("", "0", "false", "no", "off")
-    allow_uneven_target = bool(
-        getattr(envs, "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", False)
-    )
+    allow_uneven_target = envs.VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
     is_draft_layer = phy_experts_per_gpu <= 8 and num_logical_experts <= 192
     uniform_ok = (
         phy_experts_per_gpu >= num_waves and phy_experts_per_gpu % num_waves == 0

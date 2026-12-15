@@ -26,7 +26,6 @@ Design:
 from __future__ import annotations
 
 import ctypes
-import os
 from functools import cache
 from typing import Any
 
@@ -465,9 +464,8 @@ def _compiled_kernel(
 
 
 def _configured_slot_bytes() -> int:
-    raw = os.environ.get("VLLM_D20_SHARDED_COMM_SLOT_MB", str(_DEFAULT_SLOT_MB)).strip()
-    mb = max(1, int(raw)) if raw else _DEFAULT_SLOT_MB
-    return mb * 1024 * 1024
+    mb = envs.VLLM_D20_SHARDED_COMM_SLOT_MB
+    return max(1, _DEFAULT_SLOT_MB if mb is None else mb) * 1024 * 1024
 
 
 class PcieIpcVocabAllToAll:
@@ -626,14 +624,7 @@ _WORKSPACES: dict[int, PcieIpcVocabAllToAll] = {}
 
 
 def _d20_sharded_comm_pcie_ipc_enabled() -> bool:
-    return bool(
-        getattr(
-            envs,
-            "VLLM_D20_SHARDED_COMM_PCIE_IPC",
-            os.environ.get("VLLM_D20_SHARDED_COMM_PCIE_IPC", "0").strip().lower()
-            in ("1", "true", "yes", "on"),
-        )
-    )
+    return envs.VLLM_D20_SHARDED_COMM_PCIE_IPC
 
 
 def warmup_pcie_ipc_vocab_all_to_all(tp_group: Any) -> PcieIpcVocabAllToAll | None:

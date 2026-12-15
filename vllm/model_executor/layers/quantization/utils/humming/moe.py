@@ -404,7 +404,7 @@ def _can_use_d20_humming_w2_pad_k32(
 ) -> bool:
     """Whether D20 exact K=288 (pad_k=32 via 4D TMA-B OOB zero-fill) applies."""
     if (
-        not getattr(envs, "VLLM_D20_HUMMING_W2_K288", False)
+        not envs.VLLM_D20_HUMMING_W2_K288
         or sublayer_name != "w2"
         or shape_k is None
         or shape_k <= 0

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sparse-indexer custom-op execution."""
 
-import os
 
 import torch
 
@@ -231,7 +230,7 @@ def sparse_attn_indexer(
         and has_decode
         and not has_prefill
         and dcp_world_size == 1
-        and os.environ.get("VLLM_D16_SKIP_REDUNDANT_TOPK_FILL", "0") == "1"
+        and envs.VLLM_D16_SKIP_REDUNDANT_TOPK_FILL
     ):
         _dm = attn_metadata_narrowed.decode
         if (

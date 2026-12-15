@@ -13,11 +13,11 @@ Sub-switch: VLLM_KIMI_AKR_KDA_DECODE=0 turns it off.
 """
 
 import inspect
-import os
 from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.kimi_k3.amd import akr_config, akr_switch
@@ -305,7 +305,7 @@ def _in_proj_lib() -> Any | None:
 
 def in_proj_min_rows() -> int:
     """Minimum token count routed to `bf16_kda_in_proj_n6288_k7168` (default 1)."""
-    raw = os.environ.get("VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M")
+    raw = envs.VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M
     if raw is None or not raw.strip():
         return 1
     try:
@@ -321,7 +321,7 @@ def in_proj_max_rows(lib: Any | None = None) -> int:
         return 0
     live = int(getattr(mod, "MAX_M", KDA_IN_PROJ_MAX_M))
     live = min(KDA_IN_PROJ_MAX_M, live) if live > 0 else 0
-    raw = os.environ.get("VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M")
+    raw = envs.VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M
     if raw is None or not raw.strip():
         return live
     try:
@@ -335,7 +335,7 @@ def in_proj_max_rows(lib: Any | None = None) -> int:
 
 def in_proj_variant(lib: Any | None = None) -> str:
     """Variant (`auto`, `tn256_s8`, `tn128_s4`) for `bf16_kda_in_proj_n6288_k7168`."""
-    raw = os.environ.get("VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT", "").strip().lower()
+    raw = envs.VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT
     if not raw:
         return "auto"
     mod = _in_proj_lib() if lib is None else lib

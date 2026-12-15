@@ -23,7 +23,6 @@ Backends controlled by `VLLM_D18_SM120_GATE_GEMM`:
 from __future__ import annotations
 
 import ctypes
-import os
 import re
 import statistics
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -58,12 +58,7 @@ D18_DEFAULT_PARTIALS_FLOATS = 4 * 1024 * 1024  # 16 MiB persistent L2-hot scratc
 
 def d18_gate_mode() -> str:
     """Return normalized D18 gate mode: `'off'`, `'cute'`, or `'cublaslt'`."""
-    try:
-        from vllm import envs
-
-        raw = str(getattr(envs, "VLLM_D18_SM120_GATE_GEMM", "0"))
-    except Exception:
-        raw = os.getenv("VLLM_D18_SM120_GATE_GEMM", "0")
+    raw = envs.VLLM_D18_SM120_GATE_GEMM
     val = raw.strip().lower()
     if val in ("1", "true", "auto", "cute", "cutedsl", "streamk", "tma", "on"):
         return "cute"
@@ -85,16 +80,7 @@ def _d18_ll_bf16_cutoff(n: int, k: int) -> int:
 
 def d18_gate_min_m(n: int, k: int, *, atomic_mode: bool = False) -> int:
     """Minimum M routed to D18 (below this, `GateLinear` keeps `LLBf16SplitK` or `mm`)."""
-    raw_override = os.getenv("VLLM_D18_SM120_GATE_MIN_M")
-    if raw_override is not None and raw_override.strip():
-        override = int(raw_override)
-    else:
-        try:
-            from vllm import envs
-
-            override = int(getattr(envs, "VLLM_D18_SM120_GATE_MIN_M", 0))
-        except Exception:
-            override = 0
+    override = envs.VLLM_D18_SM120_GATE_MIN_M
     if override > 0:
         return override
     # D23 silicon-verified: deadlock-free atomic-FP32 split-K beats LLBf16SplitK
@@ -112,47 +98,19 @@ def d18_gate_min_m(n: int, k: int, *, atomic_mode: bool = False) -> int:
 
 def d18_gate_max_decode_m(*, atomic_mode: bool = False) -> int:
     """Upper Decode M bound for D18 CuTe-DSL Split-K (384 COOP / 768 atomic)."""
-    raw_override = os.getenv("VLLM_D18_SM120_GATE_MAX_DECODE_M")
-    if raw_override is not None and raw_override.strip():
-        return max(0, int(raw_override))
-    if atomic_mode:
+    if atomic_mode and not envs.is_set("VLLM_D18_SM120_GATE_MAX_DECODE_M"):
         return D18_GATE_ATOMIC_DEFAULT_MAX_DECODE_M
-    try:
-        from vllm import envs
-
-        val = int(
-            getattr(envs, "VLLM_D18_SM120_GATE_MAX_DECODE_M", D18_GATE_DEFAULT_MAX_DECODE_M)
-        )
-    except Exception:
-        val = D18_GATE_DEFAULT_MAX_DECODE_M
-    return max(0, val)
+    return max(0, envs.VLLM_D18_SM120_GATE_MAX_DECODE_M)
 
 
 def d18_gate_min_prefill_m() -> int:
     """Lower Prefill M bound for D18 CuTe-DSL Persistent TMA (default 3072)."""
-    try:
-        from vllm import envs
-
-        val = int(
-            getattr(envs, "VLLM_D18_SM120_GATE_MIN_PREFILL_M", D18_GATE_DEFAULT_MIN_PREFILL_M)
-        )
-    except Exception:
-        val = int(
-            os.getenv(
-                "VLLM_D18_SM120_GATE_MIN_PREFILL_M",
-                str(D18_GATE_DEFAULT_MIN_PREFILL_M),
-            )
-        )
+    val = envs.VLLM_D18_SM120_GATE_MIN_PREFILL_M
     return max(1, val)
 
 
 def d18_gate_config_override() -> str:
-    try:
-        from vllm import envs
-
-        return str(getattr(envs, "VLLM_D18_SM120_GATE_CONFIG", "") or "").strip()
-    except Exception:
-        return os.getenv("VLLM_D18_SM120_GATE_CONFIG", "").strip()
+    return envs.VLLM_D18_SM120_GATE_CONFIG.strip()
 
 
 def d18_cute_gate_shape_eligible(
@@ -190,21 +148,11 @@ def d18_cute_gate_shape_eligible(
 
 
 def d18_gate_autotune_enabled() -> bool:
-    try:
-        from vllm import envs
-
-        return bool(getattr(envs, "VLLM_D18_SM120_GATE_AUTOTUNE", False))
-    except Exception:
-        return os.getenv("VLLM_D18_SM120_GATE_AUTOTUNE", "0").lower() in ("1", "true")
+    return envs.VLLM_D18_SM120_GATE_AUTOTUNE
 
 
 def d18_gate_aux_enabled() -> bool:
-    try:
-        from vllm import envs
-
-        return bool(getattr(envs, "VLLM_D18_SM120_GATE_AUX", False))
-    except Exception:
-        return os.getenv("VLLM_D18_SM120_GATE_AUX", "0").lower() in ("1", "true")
+    return envs.VLLM_D18_SM120_GATE_AUX
 
 
 def supports_d18_sm120_gate_gemm(k: int, n: int) -> bool:
@@ -997,12 +945,7 @@ def select_sm120_gate_config(
     m: int, n: int, k: int, *, atomic_mode: bool = False
 ) -> Sm120GateTileConfig:
     """Pick the zero-pad, 1-wave SM120 TMA Turnstile Split-K tile for `(M, N, K)`."""
-    try:
-        from vllm import envs
-
-        override = str(getattr(envs, "VLLM_D18_SM120_GATE_CONFIG", "") or "").strip()
-    except Exception:
-        override = os.getenv("VLLM_D18_SM120_GATE_CONFIG", "").strip()
+    override = envs.VLLM_D18_SM120_GATE_CONFIG.strip()
     if override:
         return _clamp_split_k_for_k(parse_sm120_gate_config(override), k)
     # D22 deadlock-free atomic-FP32 split-K winners on SM120 Target N=384, K=5120

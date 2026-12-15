@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
-import os
 from collections.abc import Callable
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast
@@ -156,7 +155,7 @@ def supports_sm120_mhc_post_cute(
     `PostOnlyV2Prefetch` (opt-in via `VLLM_D24_MHC_POST_CUTE=1`) instead of
     TileLang `mhc_post_tilelang`."""
     if (
-        not getattr(envs, "VLLM_D24_MHC_POST_CUTE", False)
+        not envs.VLLM_D24_MHC_POST_CUTE
         or not current_platform.is_cuda()
         or not current_platform.is_device_capability_family(120)
         or torch.compiler.is_compiling()
@@ -219,7 +218,7 @@ def supports_sm120_mhc_post_collapse_norm_final(
     single SM120 CuTe DSL `PostCollapseV2Prefetch(write_residual=False)` kernel
     (opt-in via `VLLM_D28_FUSED_FINAL_MHC_NORM=1`)."""
     if (
-        not getattr(envs, "VLLM_D28_FUSED_FINAL_MHC_NORM", False)
+        not envs.VLLM_D28_FUSED_FINAL_MHC_NORM
         or not current_platform.is_cuda()
         or not current_platform.is_device_capability_family(120)
         or torch.compiler.is_compiling()
@@ -588,7 +587,7 @@ def _sm12x_prefill_shifted_post_pre(
         mhc_post_pre_fused_d26_range,
     )
 
-    d21_post_opt = bool(getattr(envs, "VLLM_D21_MHC_POST_OPT", False))
+    d21_post_opt = envs.VLLM_D21_MHC_POST_OPT
     d26_mode = "off" if _d26_dbo_enabled() else _d26_prefill_mhc_prenorm_mode()
     if d21_post_opt or d26_mode != "off":
         # Respect KB VETO against chunk >= 1408 for multi-chunk Prefill
@@ -1010,12 +1009,8 @@ def _sm12x_prefill_shifted_post_pre(
 
 
 def _opt13a_engram_chunk_rows() -> int:
-    raw = os.environ.get("VLLM_OPT13A_CHUNK_ROWS", str(SM12X_PREFILL_MHC_CHUNK_ROWS))
-    try:
-        val = int(raw)
-    except ValueError:
-        val = SM12X_PREFILL_MHC_CHUNK_ROWS
-    return max(128, val)
+    rows = envs.VLLM_OPT13A_CHUNK_ROWS
+    return max(128, SM12X_PREFILL_MHC_CHUNK_ROWS if rows is None else rows)
 
 
 def can_use_engram_fused_mhc(

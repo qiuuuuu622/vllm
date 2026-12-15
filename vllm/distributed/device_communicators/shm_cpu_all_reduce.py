@@ -25,6 +25,8 @@ import numpy as np
 import torch
 from torch.distributed import ProcessGroup
 
+import vllm.envs as envs
+
 # Dedicated P2P tag immediately preceding _CPU_ALL_REDUCE_TAG_BASE (27100)
 # used once per ProcessGroup to rendezvous and verify shared-memory visibility.
 _SHM_INIT_TAG = 27099
@@ -377,18 +379,13 @@ _HSHM_NET_SPIN_THRESHOLD_S = 0.002
 
 
 def _d15_fast_dp_sync_enabled() -> bool:
-    return os.environ.get("VLLM_D15_FAST_DP_SYNC", "0").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return envs.VLLM_D15_FAST_DP_SYNC
 
 
 def _d15_local_node_fingerprint(rank: int, world_size: int) -> bytes:
     """16-byte stable per-node fingerprint (with optional virtual-node hook
     `VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES` for single-host L0 testing)."""
-    vnodes = int(os.environ.get("VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES", "0") or 0)
+    vnodes = envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES
     if vnodes > 1 and world_size >= vnodes:
         per = (world_size + vnodes - 1) // vnodes
         key = f"virtual-node-{rank // per}"
@@ -409,7 +406,7 @@ def _d15_resolve_bind_ipv4() -> str:
       2. `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` (first non-excluded iface)
       3. Hostname IPv4 (or 127.0.0.1 if virtual-node test mode).
     """
-    if int(os.environ.get("VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES", "0") or 0) > 1:
+    if envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1:
         return "127.0.0.1"
     for env_key in (
         "VLLM_D15_DP_SYNC_IFNAME",
@@ -1103,7 +1100,7 @@ def get_shm_cpu_all_reduce(
 
     # Skip single-node SHM when virtual-node test mode forces multi-node path.
     force_vnodes = (
-        int(os.environ.get("VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES", "0") or 0) > 1
+        envs.VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES > 1
     )
     shm: ShmCpuAllReduce | HierarchicalShmCpuAllReduce | None = (
         None

@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
-import os
 from collections.abc import Hashable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.forward_context import (
@@ -37,7 +37,6 @@ from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     dsv41_o_proj,
     register_dsv41_o_proj_warmup,
 )
-from vllm.utils.b12x import get_b12x_wo_mxfp8
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
@@ -46,6 +45,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.b12x import get_b12x_wo_mxfp8
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
@@ -74,36 +74,30 @@ _OPT14B_CAKE_FUSED_RESOLVED = False
 
 
 def _opt14b_cake_fused_mxfp8_enabled() -> bool:
-    raw = os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8", "0").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return envs.VLLM_OPT14B_CAKE_FUSED_MXFP8
 
 
 def _opt14b_cake_fused_mxfp8_decode_enabled() -> bool:
     # OPT14B_CAKE_FUSED_MXFP8_DECODE: defaults ON whenever VLLM_OPT14B_CAKE_FUSED_MXFP8=1 unless
     # explicitly disabled via VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE=0.
-    if not _opt14b_cake_fused_mxfp8_enabled():
-        return False
-    raw = os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE", "1").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return (
+        _opt14b_cake_fused_mxfp8_enabled() and envs.VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE
+    )
 
 
 def _d25_cake_fused_mxfp8_min_tokens() -> int:
     """Minimum token count to allow single-split CAKE fused inv-RoPE + MXFP8
     even when `plan_splits` recommends `splits > 1` (opt-in; 0 disables)."""
-    raw = os.environ.get("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "0").strip()
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 0
+    return max(0, envs.VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS)
 
 
 def _d25_cake_fused_mxfp8_mixed_enabled() -> bool:
     """Opt-in support for mixed decode+prefill and PIECEWISE Boundary Decoder
     steps on CAKE fused inv-RoPE + MXFP8."""
-    if not _opt14b_cake_fused_mxfp8_decode_enabled():
-        return False
-    raw = os.environ.get("VLLM_D25_CAKE_FUSED_MXFP8_MIXED", "0").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return (
+        _opt14b_cake_fused_mxfp8_decode_enabled()
+        and envs.VLLM_D25_CAKE_FUSED_MXFP8_MIXED
+    )
 
 
 def _d25_cake_fused_mxfp8_max_chunks() -> int:

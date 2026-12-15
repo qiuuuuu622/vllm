@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Paged decode scoring and deferred DCP aggregation."""
 
-import os
 from dataclasses import dataclass
 
 import torch
@@ -458,7 +457,7 @@ def run_decode_indexer_local(
             grouped = decode_metadata.flattened and (
                 candidate_blocks is None
                 or candidate_write
-                or os.environ.get("VLLM_D16_GROUPED_CANDIDATE_DECODE", "0") == "1"
+                or envs.VLLM_D16_GROUPED_CANDIDATE_DECODE
             )
             if dbo_enabled():
                 # Drain any peer collectives queued on comm_stream before the

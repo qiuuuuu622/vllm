@@ -362,7 +362,7 @@ def launch_boundary_cache_load(
     pm_u8 = pre_mix.view(torch.uint8)
     num_tokens = int(slot_mapping.shape[0])
     if split_mode is None:
-        split_mode = int(getattr(envs, "VLLM_D20_BOUNDARY_LOAD_SPLIT", 0))
+        split_mode = envs.VLLM_D20_BOUNDARY_LOAD_SPLIT
     if split_mode <= 0:
         _load_boundary_cache_kernel[(num_tokens, local_shards)](
             kv_cache,

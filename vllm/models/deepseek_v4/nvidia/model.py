@@ -206,21 +206,10 @@ class DeepseekV4MLP(nn.Module):
 
     def _d18_shared_silu_mxfp8_enabled(self) -> bool:
         # D18_PREFILL_QUANT_FUSION
-        import os
 
-        if os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower() in (
-            "0",
-            "false",
-            "no",
-            "off",
-        ):
+        if not envs.VLLM_D18_PREFILL_QUANT_FUSION:
             return False
-        return os.environ.get("VLLM_D18_SHARED_SILU_MXFP8", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
+        return envs.VLLM_D18_SHARED_SILU_MXFP8
 
     def process_weights_after_loading(self) -> None:
         act = self.act_fn

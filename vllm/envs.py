@@ -176,10 +176,13 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_FP8_PADDING: bool = True
+    VLLM_ROCM_KDA_MIXED_PREFILL_AKR: str = ""
+    VLLM_ROCM_KDA_MIXED_SPEC_FUSED: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
+    VLLM_ENGRAM_POOL_MASTER: str | None = None
     VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
     VLLM_KEEP_CHECKPOINT_PAGE_CACHE: str = "auto"
     VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB: float = 512.0
@@ -245,6 +248,19 @@ if TYPE_CHECKING:
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
+    VLLM_KIMI_AKR: str = ""
+    VLLM_KIMI_AKR_DOWN_QUANT_MAX_M: str | None = None
+    VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS: str | None = None
+    VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M: str | None = None
+    VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M: str | None = None
+    VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT: str = ""
+    VLLM_KIMI_AKR_KDA_PREFILL: str = ""
+    VLLM_KIMI_AKR_KDA_PREFILL_IMPL: str = "auto"
+    VLLM_KIMI_AKR_MOE_MAX_M: int | None = None
+    VLLM_KIMI_AKR_ROUTER_MAX_M: str | None = None
+    VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS: bool = True
+    VLLM_KIMI_AKR_SHARED_AT: str = "experts"
+    VLLM_KIMI_AKR_WARM_WORKERS: int = 8
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
@@ -343,7 +359,6 @@ if TYPE_CHECKING:
     VLLM_D19_TP8_SHARED_SILU_MXFP8: bool = False
     VLLM_D19_BOUNDARY_LOAD_FUSED: bool = False
     VLLM_D19_TP8_AG_8MB: bool = False
-    VLLM_D19_TP8_WOA_FUSED_MXFP8: bool = False
     VLLM_D19_SHARDED_FUSED_MARKOV: bool = False
     VLLM_D20_INDEXED_FUSED_W13_SILU_MXFP8: bool = False
     VLLM_D20_HUMMING_INDEXED_W13_2CTA: bool = False
@@ -352,6 +367,7 @@ if TYPE_CHECKING:
     VLLM_D20_HUMMING_W2_K288: bool = False
     VLLM_D20_BOUNDARY_LOAD_SPLIT: int = 0
     VLLM_D20_SHARDED_COMM_PCIE_IPC: bool = False
+    VLLM_D20_SHARDED_COMM_SLOT_MB: int | None = None
     VLLM_D20_MHC_COEFF_SM120: str = "0"
     VLLM_D20_MHC_COEFF_MAX_M_TILES: int = -1
     VLLM_D21_HUMMING_MASKED_TUNE: bool = False
@@ -389,10 +405,12 @@ if TYPE_CHECKING:
     VLLM_D15_BF16_SAMPLER: bool = False
     VLLM_D15_DP_SYNC_IFNAME: str = ""
     VLLM_D15_FAST_DP_SYNC: bool = False
+    VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES: int = 0
     VLLM_D15_FUSED_MARKOV_SM120: bool = False
     VLLM_D15_FUSED_TOPK_EPLB_SPLIT: bool = False
     VLLM_D16_GROUPED_CANDIDATE_DECODE: bool = False
     VLLM_D16_OVERLAP_INDEXER_WQB: int = 0
+    VLLM_D16_OVERLAP_MAX_TOKENS: int = 1024
     VLLM_D16_SKIP_REDUNDANT_TOPK_FILL: bool = False
     VLLM_D17_ENGRAM_ALWAYS_SORT: bool = True
     VLLM_D17_MHC_COEFF_MT9: bool = True
@@ -407,15 +425,24 @@ if TYPE_CHECKING:
     VLLM_D18_WO_A_L2_STRIPE_QUANT: bool = True
     VLLM_D19_PREFILL_WOA_OPT: str = "0"
     VLLM_D19_PREFILL_WQB_OPT: str = "0"
+    VLLM_D19_PREFILL_WQB_L2_STRIPE: str = "0"
+    VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS: str = "1024"
     VLLM_D23_TP8_GEMV_OPT: bool = False
+    VLLM_D23_TP8_COMM_OPT: str = "0"
     VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS: int = 0
     VLLM_D25_CAKE_FUSED_MXFP8_MIXED: bool = False
     VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS: int = 4096
+    VLLM_D25_RDMA_C_LAST_STREAM: str = "auto"
+    VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM: bool = False
     VLLM_D25_WARMUP_D16_LMHEAD: bool = True
     VLLM_DSV41_MHC_POST_COLLAPSE_MIN_BLOCKS: int = 1
     VLLM_ENGRAM_RDMA_GID_INDEX: str = ""
+    VLLM_ENGRAM_RDMA_HCA: str | None = None
     VLLM_ENGRAM_RDMA_TC: str = ""
     VLLM_OPT13C_WQB_CUBLAS: str = "engram"
+    VLLM_OPT13A_CHUNK_ROWS: int | None = None
+    VLLM_OPT13B_HYBRID_WKV: bool = True
+    VLLM_OPT13B_WKV_HEAD_ROWS: str = "3328"
     VLLM_OPT14B_CAKE_FUSED_MXFP8: bool = False
     VLLM_OPT14B_CAKE_FUSED_MXFP8_DECODE: bool = True
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
@@ -1773,6 +1800,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),
+    "VLLM_ROCM_KDA_MIXED_PREFILL_AKR": lambda: (
+        os.environ.get("VLLM_ROCM_KDA_MIXED_PREFILL_AKR", "").strip().lower()
+    ),
+    "VLLM_ROCM_KDA_MIXED_SPEC_FUSED": lambda: (
+        os.environ.get("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "1").strip().lower()
+        in ("1", "true")
+    ),
     # Pad the weights for the moe kernel
     "VLLM_ROCM_MOE_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_MOE_PADDING", "1"))),
     # Whether to use the shuffled kv cache layout
@@ -1793,6 +1827,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENGRAM_PREFETCH_MAX_CTAS": lambda: int(
         os.getenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
     ),
+    "VLLM_ENGRAM_POOL_MASTER": lambda: os.environ.get("VLLM_ENGRAM_POOL_MASTER"),
     # Maximum wall-clock seconds spent per table in synchronous MADV_COLLAPSE
     # during startup before falling back to MADV_HUGEPAGE (async khugepaged).
     # 0 skips synchronous MADV_COLLAPSE; negative disables the time budget.
@@ -2097,6 +2132,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # serving.
     "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0"))
+    ),
+    "VLLM_KIMI_AKR": lambda: os.environ.get("VLLM_KIMI_AKR", "").strip().lower(),
+    "VLLM_KIMI_AKR_DOWN_QUANT_MAX_M": lambda: os.environ.get(
+        "VLLM_KIMI_AKR_DOWN_QUANT_MAX_M"
+    ),
+    "VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS": lambda: os.environ.get(
+        "VLLM_KIMI_AKR_DRAFT_AR_MAX_ROWS"
+    ),
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M": lambda: os.environ.get(
+        "VLLM_KIMI_AKR_KDA_IN_PROJ_MAX_M"
+    ),
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M": lambda: os.environ.get(
+        "VLLM_KIMI_AKR_KDA_IN_PROJ_MIN_M"
+    ),
+    "VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT": lambda: (
+        os.environ.get("VLLM_KIMI_AKR_KDA_IN_PROJ_VARIANT", "").strip().lower()
+    ),
+    "VLLM_KIMI_AKR_KDA_PREFILL": lambda: (
+        os.environ.get("VLLM_KIMI_AKR_KDA_PREFILL", "").strip().lower()
+    ),
+    "VLLM_KIMI_AKR_KDA_PREFILL_IMPL": lambda: (
+        os.environ.get("VLLM_KIMI_AKR_KDA_PREFILL_IMPL", "auto").strip().lower()
+    ),
+    "VLLM_KIMI_AKR_MOE_MAX_M": lambda: maybe_convert_int(
+        os.environ.get("VLLM_KIMI_AKR_MOE_MAX_M")
+    ),
+    "VLLM_KIMI_AKR_ROUTER_MAX_M": lambda: os.environ.get("VLLM_KIMI_AKR_ROUTER_MAX_M"),
+    "VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS": lambda: (
+        os.environ.get("VLLM_KIMI_AKR_SCORE_TOPK_ZERO_COUNTS", "1") != "0"
+    ),
+    "VLLM_KIMI_AKR_SHARED_AT": lambda: (
+        os.environ.get("VLLM_KIMI_AKR_SHARED_AT", "experts").strip().lower()
+    ),
+    "VLLM_KIMI_AKR_WARM_WORKERS": lambda: int(
+        os.environ.get("VLLM_KIMI_AKR_WARM_WORKERS", "8")
     ),
     # Kimi K3 hybrid decode (TP attention + sequence-parallel MegaMoE layers with a
     # replicated shared expert): run each MoE layer through the DEP MoE schedule
@@ -2836,10 +2906,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1", "yes", "on")
     ),
     # D19-TP8 P7: Reserved toggle for single-group wo_a -> wo_b MXFP8 handoff.
-    "VLLM_D19_TP8_WOA_FUSED_MXFP8": lambda: (
-        os.environ.get("VLLM_D19_TP8_WOA_FUSED_MXFP8", "0").strip().lower()
-        in ("true", "1", "yes", "on")
-    ),
     # D19-TP8 P8: Fuse SM120 markov_w2 GEMM+sample with row_mapping support in
     # FusedMarkovChainSampler and pre-allocate sharded owner index tables.
     "VLLM_D19_SHARDED_FUSED_MARKOV": lambda: (
@@ -2900,6 +2966,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D20_SHARDED_COMM_PCIE_IPC": lambda: (
         os.environ.get("VLLM_D20_SHARDED_COMM_PCIE_IPC", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    "VLLM_D20_SHARDED_COMM_SLOT_MB": lambda: maybe_convert_int(
+        os.environ.get("VLLM_D20_SHARDED_COMM_SLOT_MB")
     ),
     # D20-4: SM120 mhcCoefficientsMma (0|1|s64|s32|s128|mt_only|p2|p2_s64|p2_prepack|p2_prepack_s64|p2_prepack_s256).
     "VLLM_D20_MHC_COEFF_SM120": lambda: os.environ.get(
@@ -3021,6 +3090,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_D15_FAST_DP_SYNC", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
+    "VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES": lambda: int(
+        os.environ.get("VLLM_D15_FAST_DP_SYNC_FORCE_VIRTUAL_NODES", "0") or 0
+    ),
     "VLLM_D15_FUSED_MARKOV_SM120": lambda: (
         os.environ.get("VLLM_D15_FUSED_MARKOV_SM120", "0").strip().lower()
         in ("1", "true", "yes", "on")
@@ -3035,6 +3107,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_D16_OVERLAP_INDEXER_WQB": lambda: int(
         os.environ.get("VLLM_D16_OVERLAP_INDEXER_WQB", "0") or "0"
+    ),
+    "VLLM_D16_OVERLAP_MAX_TOKENS": lambda: int(
+        os.environ.get("VLLM_D16_OVERLAP_MAX_TOKENS", "1024") or "1024"
     ),
     "VLLM_D16_SKIP_REDUNDANT_TOPK_FILL": lambda: (
         os.environ.get("VLLM_D16_SKIP_REDUNDANT_TOPK_FILL", "0").strip().lower()
@@ -3088,9 +3163,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D19_PREFILL_WQB_OPT": lambda: os.environ.get(
         "VLLM_D19_PREFILL_WQB_OPT", "0"
     ).strip(),
+    "VLLM_D19_PREFILL_WQB_L2_STRIPE": lambda: (
+        os.environ.get("VLLM_D19_PREFILL_WQB_L2_STRIPE", "0").strip().lower()
+    ),
+    "VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS": lambda: os.environ.get(
+        "VLLM_D19_PREFILL_WQB_L2_STRIPE_ROWS", "1024"
+    ).strip(),
     "VLLM_D23_TP8_GEMV_OPT": lambda: (
         os.environ.get("VLLM_D23_TP8_GEMV_OPT", "0").strip().lower()
         in ("1", "true", "yes", "on")
+    ),
+    "VLLM_D23_TP8_COMM_OPT": lambda: (
+        os.environ.get("VLLM_D23_TP8_COMM_OPT", "0").strip().lower()
     ),
     "VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS": lambda: int(
         os.environ.get("VLLM_D25_CAKE_FUSED_MXFP8_MIN_TOKENS", "0").strip() or "0"
@@ -3102,6 +3186,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS": lambda: int(
         os.environ.get("VLLM_D25_METADATA_GRAPH_MAX_DP_KEYS", "4096").strip() or "4096"
     ),
+    "VLLM_D25_RDMA_C_LAST_STREAM": lambda: (
+        os.environ.get("VLLM_D25_RDMA_C_LAST_STREAM", "auto").strip().lower()
+    ),
+    "VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM": lambda: (
+        os.environ.get("VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
     "VLLM_D25_WARMUP_D16_LMHEAD": lambda: (
         os.environ.get("VLLM_D25_WARMUP_D16_LMHEAD", "1").strip().lower()
         not in ("0", "false", "no", "off")
@@ -3112,12 +3203,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENGRAM_RDMA_GID_INDEX": lambda: os.environ.get(
         "VLLM_ENGRAM_RDMA_GID_INDEX", ""
     ).strip(),
+    "VLLM_ENGRAM_RDMA_HCA": lambda: os.environ.get("VLLM_ENGRAM_RDMA_HCA"),
     "VLLM_ENGRAM_RDMA_TC": lambda: os.environ.get(
         "VLLM_ENGRAM_RDMA_TC", ""
     ).strip(),
     "VLLM_OPT13C_WQB_CUBLAS": lambda: os.environ.get(
         "VLLM_OPT13C_WQB_CUBLAS", "engram"
     ).strip(),
+    "VLLM_OPT13A_CHUNK_ROWS": lambda: maybe_convert_int(
+        os.environ.get("VLLM_OPT13A_CHUNK_ROWS")
+    ),
+    "VLLM_OPT13B_HYBRID_WKV": lambda: (
+        os.environ.get("VLLM_OPT13B_HYBRID_WKV", "1").lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_OPT13B_WKV_HEAD_ROWS": lambda: os.environ.get(
+        "VLLM_OPT13B_WKV_HEAD_ROWS", "3328"
+    ),
     "VLLM_OPT14B_CAKE_FUSED_MXFP8": lambda: (
         os.environ.get("VLLM_OPT14B_CAKE_FUSED_MXFP8", "0").strip().lower()
         in ("1", "true", "yes", "on")

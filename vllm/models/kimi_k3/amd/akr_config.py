@@ -8,11 +8,11 @@ default on ROCm gfx950 with the package installed.
 """
 
 import importlib.util
-import os
 from typing import get_args
 
 import regex as re
 
+import vllm.envs as envs
 from vllm.config.kernel import AmdKernelsRoute
 from vllm.logger import init_logger
 
@@ -30,7 +30,7 @@ _warned: set[str] = set()
 
 def _env_routes() -> set[str] | None:
     """Routes allowed by VLLM_KIMI_AKR, or None when it does not restrict."""
-    v = os.environ.get("VLLM_KIMI_AKR", "").strip().lower()
+    v = envs.VLLM_KIMI_AKR
     if v in ("", "1", "true", "on", "yes"):
         return None
     if v in ("0", "false", "off", "no", "none"):

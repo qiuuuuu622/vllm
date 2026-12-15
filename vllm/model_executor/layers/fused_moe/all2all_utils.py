@@ -667,10 +667,8 @@ def maybe_make_prepare_finalize(
         pipeline_wave_local_counts: tuple[int, ...] | None = None
         pipeline_comm_disjoint = False
         pipeline_disp_can_run_combine = True
-        draft_pipe_mode = str(getattr(envs, "VLLM_D15_DRAFT_EXPERT_PIPELINE", "0"))
-        allow_uneven_target = bool(
-            getattr(envs, "VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN", False)
-        )
+        draft_pipe_mode = envs.VLLM_D15_DRAFT_EXPERT_PIPELINE
+        allow_uneven_target = envs.VLLM_D24_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN
         if envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE:
             planned_waves = _plan_expert_pipeline_waves(
                 num_local_experts=moe.num_local_experts,
@@ -754,10 +752,7 @@ def maybe_make_prepare_finalize(
             )
             ep_green_ctx = None
             prefer_exact_asym_shared = (
-                os.environ.get("VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM", "0")
-                .strip()
-                .lower()
-                in ("1", "true", "yes", "on")
+                envs.VLLM_D25_RDMA_EXACT_ASYM_SHARED_COMM
             )
             if ep_green_req > 0:
                 if want_disjoint_comm_ctx:
@@ -1070,8 +1065,8 @@ def maybe_make_prepare_finalize(
                 actual_disp_sms,
                 full_sms,
                 full_duplex_comm,
-                getattr(envs, "VLLM_D15_UNCHAIN_COMBINE", "0"),
-                getattr(envs, "VLLM_D15_D0_BEFORE_SHARED", "0"),
+                envs.VLLM_D15_UNCHAIN_COMBINE,
+                envs.VLLM_D15_D0_BEFORE_SHARED,
                 (
                     f"hardware disjoint GreenCtx "
                     f"disp={ep_green_ctx.disjoint_comm_sms[0]}/"

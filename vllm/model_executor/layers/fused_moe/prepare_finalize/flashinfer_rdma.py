@@ -672,7 +672,7 @@ _D15_SHARED_ON_MOE_STREAM_MAX_TOKENS = 64
 
 
 def _d15_unchain_combine_mode() -> str:
-    raw = str(getattr(envs, "VLLM_D15_UNCHAIN_COMBINE", "0")).strip().lower()
+    raw = envs.VLLM_D15_UNCHAIN_COMBINE
     if raw in ("", "0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "on", "auto"):
@@ -685,7 +685,7 @@ def _d15_unchain_combine_mode() -> str:
 
 
 def _d15_d0_before_shared_mode() -> str:
-    raw = str(getattr(envs, "VLLM_D15_D0_BEFORE_SHARED", "0")).strip().lower()
+    raw = envs.VLLM_D15_D0_BEFORE_SHARED
     if raw in ("", "0", "false", "no", "off"):
         return "off"
     if raw in ("1", "true", "on", "auto"):
@@ -1796,10 +1796,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # D18_PREFILL_QUANT_FUSION
         allow_chunk = (
             getattr(self, "_chunk_pipeline", False)
-            and os.environ.get("VLLM_D18_PREFILL_QUANT_FUSION", "1").strip().lower()
-            not in ("0", "false", "no", "off")
-            and os.environ.get("VLLM_D18_PREFILL_MHC_MXFP8", "1").strip().lower()
-            not in ("0", "false", "no", "off")
+            and envs.VLLM_D18_PREFILL_QUANT_FUSION
+            and envs.VLLM_D18_PREFILL_MHC_MXFP8
         )
         return (
             (getattr(self, "_expert_pipeline", False) or allow_chunk)
@@ -2643,8 +2641,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and c_last_stream is not None
             and c_last_stream is not comb_stream
         )
-        split_c_last = need_c_prev_sync and bool(
-            getattr(envs, "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1", False)
+        split_c_last = (
+            need_c_prev_sync and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1
         )
         c_mid_return_recv_hook = split_c_last or not use_moe_green_stream
 
@@ -2708,7 +2706,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             else (int(se_input.shape[0]) if se_input is not None else -1)
         )
         can_split_shared_experts = (
-            bool(getattr(envs, "VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP", False))
+            envs.VLLM_D27_SPLIT_SHARED_EXPERTS_OVERLAP
             and allow_split_shared_experts
             and not torch.compiler.is_compiling()
             and shared_experts is not None
@@ -2722,7 +2720,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             getattr(self.buffers[-1], "config", None), "combine_num_sms", None
         )
         c_last_stream_mode = (
-            os.environ.get("VLLM_D25_RDMA_C_LAST_STREAM", "auto").strip().lower()
+            envs.VLLM_D25_RDMA_C_LAST_STREAM
         )
         comm_c_last_eligible = (
             c_last_stream_mode == "comm"
@@ -2739,7 +2737,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # primary-context `c_last_stream` with `VLLM_D28_C_LAST_SPLIT_SMS` SMs
         # (e.g. 64 or 80) while keeping DISJOINT_COMM_GREEN_CTX=1 intact for
         # earlier waves and overlapping shared_experts.w2 on compute/moe stream.
-        c_last_split_sms = int(getattr(envs, "VLLM_D28_C_LAST_SPLIT_SMS", 0))
+        c_last_split_sms = envs.VLLM_D28_C_LAST_SPLIT_SMS
         c_last_split_eligible = (
             can_split_shared_experts
             and c_last_split_sms > 0
@@ -2973,13 +2971,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         want_accumulate_shared = (
             (
                 getattr(self, "_expert_pipeline_accumulate_shared_output", False)
-                and bool(
-                    getattr(
-                        envs,
-                        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED",
-                        False,
-                    )
-                )
+                and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED
             )
             if accumulate_shared_output is None
             else accumulate_shared_output
@@ -3414,7 +3406,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             want_decode_defer = (
                 bool(getattr(self, "_expert_pipeline_defer_last_combine", False))
-                and int(getattr(envs, "VLLM_D15_DECODE_OVERLAP_QKV_COMBINE", 0)) > 0
+                and envs.VLLM_D15_DECODE_OVERLAP_QKV_COMBINE > 0
                 and c_last_off_compute
                 and (c0_accumulate or merge_split_shared or shared_experts is None)
             )

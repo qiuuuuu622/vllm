@@ -28,12 +28,12 @@ every batch size and k/p mix.
 """
 
 import functools
-import os
 from collections.abc import Callable
 from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     DispatchSpec,
     TritonWarmupTensor,
@@ -1825,8 +1825,7 @@ def _warmup_inputs(vllm_config: Any) -> list[dict[str, Any]]:
     ):
         dtypes.append(model_dtype)
     if (
-        os.getenv("VLLM_D15_BF16_SAMPLER", "0").strip().lower()
-        in ("1", "true", "yes", "on")
+        envs.VLLM_D15_BF16_SAMPLER
         and torch.bfloat16 not in dtypes
     ):
         dtypes.append(torch.bfloat16)

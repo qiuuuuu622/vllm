@@ -139,7 +139,7 @@ class _LowBatchReplicatedLinear(ReplicatedLinear):
         self._use_d18_aux_gate = False
         if (
             not envs.VLLM_BATCH_INVARIANT
-            and getattr(envs, "VLLM_D18_SM120_GATE_AUX", False)
+            and envs.VLLM_D18_SM120_GATE_AUX
             and self.weight.dtype == torch.bfloat16
         ):
             from vllm.model_executor.kernels.linear.cute_dsl.d18_sm120_gate_gemm import (
@@ -1826,13 +1826,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             and not self.use_pcp
             and aux_stream is not None
             and (
-                _d16_ov_mode := int(
-                    os.environ.get("VLLM_D16_OVERLAP_INDEXER_WQB", "0") or "0"
-                )
+                _d16_ov_mode := envs.VLLM_D16_OVERLAP_INDEXER_WQB
             )
             > 0
             and hidden_states.shape[0]
-            <= int(os.environ.get("VLLM_D16_OVERLAP_MAX_TOKENS", "1024") or "1024")
+            <= envs.VLLM_D16_OVERLAP_MAX_TOKENS
         ):
             # --- D17_BREAKABLE_CG_GUARD ---
             from vllm.compilation.breakable_cudagraph import (
@@ -2030,7 +2028,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """Opt13C: route large-M `wq_b` (`N=32768`) to non-persistent cuBLASLt
         to prevent 188-CTA persistent `b12x` 2-wave cliffs when `_engram_lookup_kernel`
         occupies 8 SMs concurrently (e.g. L00 and unaligned L13)."""
-        mode = os.environ.get("VLLM_OPT13C_WQB_CUBLAS", "engram").strip().lower()
+        mode = envs.VLLM_OPT13C_WQB_CUBLAS.lower()
         if mode in ("0", "false", "no", "off"):
             return None
         if mode == "l0" and self.layer_id != 0:
@@ -2295,7 +2293,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             or dbo_should_serialize_comm()
         ):
             return False
-        ov_mode = int(os.environ.get("VLLM_D16_OVERLAP_INDEXER_WQB", "0") or "0")
+        ov_mode = envs.VLLM_D16_OVERLAP_INDEXER_WQB
         if ov_mode != 4:
             return False
         # Multi-stream b12x split-K zero-elim (`B12X_D21_SPLITK_ZERO_ELIM != off`)
@@ -2311,9 +2309,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             dg = _get_b12x_dense_gemm_mod()
             if not getattr(dg, "_D21_SPLITK_PER_STREAM_SEM", False):
                 return False
-        max_tokens = int(
-            os.environ.get("VLLM_D16_OVERLAP_MAX_TOKENS", "1024") or "1024"
-        )
+        max_tokens = envs.VLLM_D16_OVERLAP_MAX_TOKENS
         if hidden_states.shape[0] > max_tokens:
             return False
         aux_streams = self.aux_stream_list

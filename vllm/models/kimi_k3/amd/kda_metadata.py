@@ -7,12 +7,12 @@ The request classification and cudagraph staging intentionally mirror
 differently on device rather than on the host.
 """
 
-import os
 from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
@@ -149,10 +149,7 @@ def mixed_spec_fused_enabled() -> bool:
     Controlled by ``VLLM_ROCM_KDA_MIXED_SPEC_FUSED`` (default ``1``); set to
     ``0`` for silicon A/B against the stock ``index_select`` unfused path.
     """
-    return os.environ.get("VLLM_ROCM_KDA_MIXED_SPEC_FUSED", "1").strip().lower() in (
-        "1",
-        "true",
-    )
+    return envs.VLLM_ROCM_KDA_MIXED_SPEC_FUSED
 
 
 def attach_contiguous_spec_slices(
