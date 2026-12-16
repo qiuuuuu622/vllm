@@ -84,6 +84,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # Match the group name exactly so ETP does not enable TP-only backends.
         group_kind = unique_name.split(":")[0]
         self._is_dcp = group_kind == "dcp"
+        parallel_config = (
+            getattr(vllm_config, "parallel_config", None)
+            if vllm_config is not None
+            else None
+        )
+        is_intranode_dp_only = False
+        if (
+            group_kind == "dp"
+            and tcp_store_group is None
+            and parallel_config is not None
+            and parallel_config.tensor_parallel_size == 1
+            and self.world_size in (2, 4, 8)
+            and current_platform.is_cuda()
+            and not envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_AG_RS_PCIE_DMA_MIN_MB > 0
+            and self.cpu_group is not None
+        ):
+            from vllm.distributed import parallel_state
+
+            is_intranode_dp_only = all(
+                parallel_state.in_the_same_node_as(self.cpu_group, source_rank=0)
+            )
         if group_kind != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
@@ -93,10 +115,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_aiter_allreduce = False
             dma_allreduce_min_bytes = 0
             # DCP and token-parallel groups mirror TP's ranks, so their gathers
-            # and scatters share TP's PCIe DMA ring.
+            # and scatters share TP's PCIe DMA ring; single-node TP=1 DP groups
+            # own a dedicated sharded PCIe DMA ring for AG/RS MoE dispatch/combine.
             dma_ag_rs_min_mb = (
                 envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
-                if group_kind in ("dcp", "tpc") and not envs.VLLM_BATCH_INVARIANT
+                if (group_kind in ("dcp", "tpc") or is_intranode_dp_only)
+                and not envs.VLLM_BATCH_INVARIANT
                 else 0
             )
         else:
@@ -262,8 +286,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if not shared_dma_ring and group_kind != "tpc":
                 from vllm.distributed.device_communicators import pcie_dma_ring
 
+                token_multiplier = self.world_size if is_intranode_dp_only else 1
                 dma_max_bytes = pcie_dma_ring.resolve_pcie_dma_max_bytes(
-                    config, max_mb_override=envs.VLLM_PCIE_DMA_MAX_MB
+                    config,
+                    max_mb_override=envs.VLLM_PCIE_DMA_MAX_MB,
+                    token_multiplier=token_multiplier,
                 )
                 replay_numels: tuple[int, ...] = ()
                 shard_numels: tuple[int, ...] = ()
@@ -277,10 +304,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     and config.scheduler_config.max_num_batched_tokens
                 ):
                     hidden = config.model_config.get_hidden_size()
-                    tokens = config.scheduler_config.max_num_batched_tokens
-                    replay_numels = tuple(
-                        hidden * (1 << i) for i in range(tokens.bit_length())
-                    ) + (hidden * tokens,)
+                    tokens = (
+                        config.scheduler_config.max_num_batched_tokens
+                        * token_multiplier
+                    )
+                    if dma_allreduce_min_bytes > 0:
+                        replay_numels = tuple(
+                            hidden * (1 << i) for i in range(tokens.bit_length())
+                        ) + (hidden * tokens,)
                     shard_numels = dma_shard_capacities(
                         hidden,
                         tokens,

@@ -8,6 +8,9 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
+    moe_permute_unpermute_supported,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
@@ -17,12 +20,80 @@ from vllm.model_executor.layers.fused_moe.utils import (
     moe_kernel_quantize_input,
     restore_dispatched_scale_layout,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+    quantize_mxfp8_rows,
+)
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_switch_to_comm_sync,
     dbo_yield_and_switch_from_comm_to_compute,
 )
+
+
+_HUMMING_MXFP8_GROUP_SIZE = 32
+
+
+def _takes_humming_mxfp8_input(quant_config: FusedMoEQuantConfig | None) -> bool:
+    """Whether Humming experts consume dynamic group-32 UE8M0 MXFP8 inputs."""
+    if quant_config is None:
+        return False
+    w1_cfg = getattr(quant_config, "w1_humming_config", None)
+    if w1_cfg is None:
+        return False
+    hadamard = getattr(quant_config, "w1_hadamard_block_size", 1)
+    if hadamard is not None and hadamard > 1:
+        return False
+    if (
+        getattr(quant_config, "w1_input_scale", None) is not None
+        or getattr(quant_config, "w1_input_scale_2", None) is not None
+    ):
+        return False
+    mode = getattr(w1_cfg, "input_quant_mode", None)
+    if mode is None or not (
+        getattr(mode, "should_quantize", False)
+        and getattr(mode, "has_group_scale", False)
+        and not getattr(mode, "has_secondary_scale", False)
+    ):
+        return False
+    return (
+        str(getattr(w1_cfg, "a_dtype", "")) == "float8e4m3"
+        and str(getattr(w1_cfg, "as_dtype", "")) == "float8e8m0"
+        and getattr(w1_cfg, "input_scale_group_size", 0) == _HUMMING_MXFP8_GROUP_SIZE
+    )
+
+
+def _can_prequant_humming_mxfp8(
+    a1: torch.Tensor,
+    quant_config: FusedMoEQuantConfig | None,
+) -> bool:
+    """Whether BF16 `a1` can be losslessly pre-quantized to Humming MXFP8 before
+    the EP all-gather to halve dispatch wire bytes."""
+    return (
+        a1.is_cuda
+        and a1.dtype == torch.bfloat16
+        and a1.ndim == 2
+        and a1.shape[-1] % (_HUMMING_MXFP8_GROUP_SIZE * 4) == 0
+        and _takes_humming_mxfp8_input(quant_config)
+        and bool(moe_permute_unpermute_supported())
+    )
+
+
+def _quantize_humming_mxfp8_packed(
+    a1: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[M, H]` BF16 tokens into Humming's MXFP8 layout:
+    `float8_e4m3fn [M, H]` + packed `int32 [M, H // 128]` (4 UE8M0 bytes
+    per int32, low byte first)."""
+    src = a1 if a1.stride(1) == 1 else a1.contiguous()
+    num_rows, hidden = src.shape
+    packed_groups = hidden // (_HUMMING_MXFP8_GROUP_SIZE * 4)
+    a1q = torch.empty((num_rows, hidden), dtype=torch.float8_e4m3fn, device=src.device)
+    a1q_scale = torch.empty(
+        (num_rows, packed_groups), dtype=torch.int32, device=src.device
+    )
+    quantize_mxfp8_rows(src, a1q, a1q_scale.view(torch.uint8))
+    return a1q, a1q_scale
 
 
 def _quantize_and_setup_dispatch(
@@ -147,6 +218,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             output = torch.empty(shape, dtype=dtype, device=device)
         return output
 
+    def supports_prequantized_input(self) -> bool:
+        return True
+
     def supports_dbo(self) -> bool:
         # prepare()/finalize() hand the collective to the comm stream
         # themselves (see _comm_region), so the synchronous path is DBO-safe.
@@ -186,18 +260,67 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         apply_router_weight_on_input: bool,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
     ) -> mk.PrepareResultType:
         """Quantize and Dispatch Topk Weights and Topk Ids."""
-        if apply_router_weight_on_input:
-            topk = topk_ids.size(1)
-            assert topk == 1, (
-                "apply_router_weight_on_input is only implemented for topk=1"
+        raw_scale_passthrough = False
+        restore_scale_dtype: torch.dtype | None = None
+        if a1_scale is not None:
+            assert not apply_router_weight_on_input, (
+                "Cannot apply router weight on pre-quantized input"
             )
-            a1 = a1 * topk_weights.to(a1.dtype)
+            a1q = a1
+            if a1_scale.ndim == 0:
+                scales = None
+                a1q_scale_orig = a1_scale
+            else:
+                assert a1_scale.shape[0] == a1.shape[0], (
+                    f"Pre-quantized a1_scale leading dim {a1_scale.shape[0]} "
+                    f"!= a1 leading dim {a1.shape[0]}"
+                )
+                dispatch_scale = a1_scale
+                if (
+                    _takes_humming_mxfp8_input(quant_config)
+                    and dispatch_scale.ndim == 2
+                    and dispatch_scale.element_size() == 1
+                    and dispatch_scale.shape[1] % 4 == 0
+                ):
+                    # Pack 1-byte UE8M0 group-32 scales into int32 [M, H//128]
+                    # (zero-copy when contiguous) so Path A matches Path B's
+                    # wire dtype/shape across mixed DP rank batch sizes and
+                    # stays PyNCCL-compatible for float8_e8m0fnu inputs.
+                    dispatch_scale = (
+                        dispatch_scale.contiguous()
+                        .view(torch.uint8)
+                        .view(torch.int32)
+                    )
+                elif dispatch_scale.dtype == getattr(torch, "float8_e8m0fnu", None):
+                    restore_scale_dtype = dispatch_scale.dtype
+                    dispatch_scale = dispatch_scale.contiguous().view(torch.uint8)
+                scales = [dispatch_scale]
+                a1q_scale_orig = None
+                raw_scale_passthrough = True
+        else:
+            if apply_router_weight_on_input:
+                topk = topk_ids.size(1)
+                assert topk == 1, (
+                    "apply_router_weight_on_input is only implemented for topk=1"
+                )
+                a1 = a1 * topk_weights.to(a1.dtype)
 
-        a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
-            a1, quant_config, defer_input_quant
-        )
+            if (
+                defer_input_quant
+                and self._lora_context is None
+                and _can_prequant_humming_mxfp8(a1, quant_config)
+            ):
+                a1q, a1q_scale_packed = _quantize_humming_mxfp8_packed(a1)
+                scales = [a1q_scale_packed]
+                a1q_scale_orig = None
+                raw_scale_passthrough = True
+            else:
+                a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                    a1, quant_config, defer_input_quant
+                )
 
         # When LoRA is active, dispatch the per-token LoRA id along with
         # hidden_states so every rank receives the correct mapping for the
@@ -243,9 +366,15 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 assert lora_ctx is not None
                 lora_ctx.local_token_lora_mapping = dispatched_lora_mapping
             if scales is not None:
-                a1q_scale = _unwrap_scale_and_prepare_for_moe(
-                    gathered_extras, quant_config
-                )
+                if raw_scale_passthrough:
+                    assert len(gathered_extras) == 1
+                    a1q_scale = gathered_extras[0]
+                    if restore_scale_dtype is not None:
+                        a1q_scale = a1q_scale.view(restore_scale_dtype)
+                else:
+                    a1q_scale = _unwrap_scale_and_prepare_for_moe(
+                        gathered_extras, quant_config
+                    )
             else:
                 a1q_scale = a1q_scale_orig
 

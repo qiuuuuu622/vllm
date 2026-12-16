@@ -2060,6 +2060,11 @@ class FusedMoEKernelModularImpl:
         output: torch.Tensor,
         accumulate_output: bool,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
+        if a1_scale2 is not None:
+            assert self.prepare_finalize.num_dispatchers() == 1, (
+                f"{type(self.prepare_finalize).__name__} does not dispatch "
+                "secondary activation scales (a1_scale2)."
+            )
         # The experts read w1 first: fetch its leading bytes during dispatch.
         quant_config = self.fused_experts.quant_config
         prefetching = self._l2_prefetch(
@@ -2075,6 +2080,13 @@ class FusedMoEKernelModularImpl:
             eplb_state=eplb_state,
             a1_scale=a1_scale,
         )
+        if a1_scale2 is not None and (
+            a1_scale2.ndim > 1 or (a1_scale2.ndim == 1 and a1_scale2.numel() != 1)
+        ):
+            assert a1q.shape[0] == a1_scale2.shape[0], (
+                f"{type(self.prepare_finalize).__name__} does not dispatch "
+                "secondary activation scales (a1_scale2)."
+            )
 
         # Stash the original unquantized hidden states on the LoRA context
         # so apply_w13_lora sees correct-magnitude activations instead of
