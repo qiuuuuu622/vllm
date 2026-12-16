@@ -645,3 +645,140 @@ def test_encoder_only_decode_dbo_boundary_skip_gate_and_config() -> None:
         )
         is True
     )
+
+
+def test_boundary_skip_piggybacked_dp_sync_and_pinned_staging() -> None:
+    """Verify Part A idle-gap fixes in `DeepseekV41ModelState` and `buffer_utils`:
+    1. `get_extra_dp_sync_values` + `on_dp_sync` eliminate the redundant second
+       DP `cpu_all_reduce_` in `_prepare_boundary_skip_batch` (both boundary-active
+       single-batch and all-zero multi-ubatch DBO steps).
+    2. `_upload_replay_start` skips redundant GPU copies on clean all-zero steps
+       and zeroes cleanly when transitioning back from a nonzero replay step.
+    3. `PinnedH2DBufferPool` handles 1D/2D arrays, tensors, sequences, empty
+       inputs, `out=`, and dynamic growth with exact parity.
+    """
+    import numpy as np
+    import torch
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.buffer_utils import PinnedH2DBufferPool
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+
+    # 1. PinnedH2DBufferPool round-robin & growth parity.
+    pool = PinnedH2DBufferPool(size=4, dtype=torch.int64, max_concurrency=3)
+    dev = torch.device("cpu")
+    a = np.array([10, 20, 30], dtype=np.int64)
+    assert torch.equal(pool.copy_to_device(a, device=dev), torch.tensor([10, 20, 30]))
+    b = np.arange(12, dtype=np.int64).reshape(3, 4)
+    assert torch.equal(
+        pool.copy_to_device(b, device=dev), torch.arange(12).reshape(3, 4)
+    )
+    out_buf = torch.zeros(2, dtype=torch.int64)
+    pool.copy_to_device([7, 9], out=out_buf)
+    assert out_buf.tolist() == [7, 9]
+    empty = pool.copy_to_device(np.empty(0, dtype=np.int64), device=dev)
+    assert empty.shape == (0,) and empty.dtype == torch.int64
+
+    # 2. Piggybacked DP sync eliminates 2nd _dp_cpu_all_reduce_.
+    state = object.__new__(ms_mod.DeepseekV41ModelState)
+    state.device = dev
+    state._boundary_cache = object()  # type: ignore[assignment]
+    state._boundary_group_id = 0
+    state._boundary_replay_end_np = np.array([0, 128], dtype=np.int32)
+    state.vllm_config = SimpleNamespace(
+        is_dsv41_encoder_only_prefill=False,
+        parallel_config=SimpleNamespace(data_parallel_size=2, data_parallel_rank=0),
+    )  # type: ignore[assignment]
+    state._dp_boundary_skip_agreed = None
+    state._dp_boundary_skip_remaining = 0
+
+    batch_req_state = SimpleNamespace(
+        req_ids=["r0", "r1"],
+        num_scheduled_tokens=np.array([4, 32], dtype=np.int32),
+        num_draft_tokens_np=np.array([3, 0], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([64, 0], dtype=np.int32),
+        is_prefilling_np=np.array([False, True], dtype=bool),
+    )
+    vote = state.get_extra_dp_sync_values(
+        batch_req_state, num_tokens=36, dummy_run=False
+    )
+    assert vote == (1, 1, 4, 36, 0, 1, 4, 4, 0)
+
+    # All-zero 2-ubatch DBO sync skips _agree_boundary_skip_across_dp on BOTH ubatches.
+    all_zero_extra = torch.zeros((9, 2), dtype=torch.int32)
+    state.on_dp_sync(
+        DPSyncState(
+            num_tokens_across_dp=torch.tensor([8, 8], dtype=torch.int32),
+            uniform_token_count=None,
+            max_query_len=None,
+            eager=True,
+            num_reqs=2,
+            extra_dp_sync=all_zero_extra,
+        ),
+        num_ubatches=2,
+    )
+    called_fallback = False
+
+    def fail_fallback(*args, **kwargs):
+        nonlocal called_fallback
+        called_fallback = True
+        raise AssertionError("redundant 2nd DP all-reduce should not be called")
+
+    state._agree_boundary_skip_across_dp = fail_fallback  # type: ignore[method-assign]
+    fake_batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=4,
+        is_dummy=False,
+        is_prefilling_np=np.array([False], dtype=bool),
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        query_start_loc_np=np.array([0, 4], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([64], dtype=np.int32),
+        num_draft_tokens_per_req=np.array([3], dtype=np.int32),
+        num_scheduled_tokens=np.array([4], dtype=np.int32),
+        req_ids=["r0"],
+    )
+    assert (
+        state._prepare_boundary_skip_batch(
+            fake_batch, CUDAGraphMode.NONE, (), torch.empty((1, 4)), [], None, None
+        )
+        is None
+    )
+    assert (
+        state._prepare_boundary_skip_batch(
+            fake_batch, CUDAGraphMode.NONE, (), torch.empty((1, 4)), [], None, None
+        )
+        is None
+    )
+    assert not called_fallback
+    assert state._dp_boundary_skip_agreed is None
+    assert state._dp_boundary_skip_remaining == 0
+
+    # 3. _upload_replay_start dirty-flag skips clean all-zero decode uploads.
+    copy_calls = 0
+
+    class _CountingStaging:
+        def copy_to_gpu(self, values, *, out):
+            nonlocal copy_calls
+            copy_calls += 1
+            return out.copy_(torch.from_numpy(values))
+
+    state._replay_start = [torch.zeros(8, dtype=torch.int32)]
+    state._replay_start_staging = [_CountingStaging()]  # type: ignore[assignment]
+    state._replay_start_dirty = [False]
+
+    zeros = np.zeros(4, dtype=np.int32)
+    out0 = state._upload_replay_start(zeros, 4, 0)
+    assert copy_calls == 0 and out0.tolist() == [0, 0, 0, 0]
+
+    nonzero = np.array([0, 12, 0, 32], dtype=np.int32)
+    out1 = state._upload_replay_start(nonzero, 4, 0)
+    assert copy_calls == 1 and out1.tolist() == [0, 12, 0, 32]
+    assert state._replay_start_dirty[0] is True
+
+    out2 = state._upload_replay_start(zeros, 4, 0)
+    assert copy_calls == 1 and out2.tolist() == [0, 0, 0, 0]
+    assert state._replay_start_dirty[0] is False
+
+    out3 = state._upload_replay_start(zeros, 4, 0)
+    assert copy_calls == 1 and out3.tolist() == [0, 0, 0, 0]

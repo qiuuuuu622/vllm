@@ -1786,3 +1786,125 @@ def test_fused_q_kv_rmsnorm_out_kwargs_validation() -> None:
             qr_out=torch.empty((1, 64), dtype=torch.bfloat16),
             kv_out=kv_out,
         )
+
+
+def test_b12x_nvfp4_gather_and_precomputed_scale_handoff(monkeypatch) -> None:
+    """Verify fused NVFP4 gather+scale parity, one-shot precomputed scale
+    handoff in `B12xNvFp4W4A16LinearKernel.apply_weights`, and DSpark routing."""
+    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    torch.manual_seed(42)
+    hidden = torch.randn((96, 128), dtype=torch.bfloat16)
+    indices = torch.tensor([17, 0, 95, 3, -1, 42] * 8, dtype=torch.int64)
+
+    gathered, scale = b12x_mod.gather_and_compute_dynamic_nvfp4_act_scale_inv(
+        hidden, indices
+    )
+    expected_hidden = hidden[indices]
+    expected_scale = b12x_mod._compute_dynamic_nvfp4_act_scale_inv(expected_hidden)
+    assert torch.equal(gathered, expected_hidden)
+    torch.testing.assert_close(scale, expected_scale)
+
+    # All-zero input clamps cleanly to 1 / 1e-12 without NaN/Inf.
+    zero_hidden = torch.zeros((40, 128), dtype=torch.bfloat16)
+    zero_gathered, zero_scale = b12x_mod.gather_and_compute_dynamic_nvfp4_act_scale_inv(
+        zero_hidden, torch.arange(36, dtype=torch.int64)
+    )
+    assert torch.equal(zero_gathered, zero_hidden[:36])
+    torch.testing.assert_close(zero_scale, torch.tensor([1e12], dtype=torch.float32))
+
+    # Empty indices returns empty rows + safe finite scale.
+    empty_hidden, empty_scale = b12x_mod.gather_and_compute_dynamic_nvfp4_act_scale_inv(
+        hidden, torch.empty((0,), dtype=torch.int64)
+    )
+    assert empty_hidden.shape == (0, 128)
+    torch.testing.assert_close(empty_scale, torch.tensor([1e12], dtype=torch.float32))
+
+    # Verify apply_weights consumes precomputed scale on exact match and skips
+    # recomputing amax, while bypassing safely on tensor copy or wrong layer.
+    mm_scales: list[torch.Tensor] = []
+    api = types.SimpleNamespace(
+        mm=lambda source, packed, *, plan, activation_global_scale: (
+            mm_scales.append(activation_global_scale),
+            torch.zeros((source.shape[0], 48), dtype=source.dtype),
+        )[1]
+    )
+    monkeypatch.setattr(b12x_mod, "_import_b12x_blockscaled", lambda: api)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.empty((48, 64), dtype=torch.uint8), requires_grad=False
+    )
+    layer.b12x_nvfp4_packed_weight = object()
+    layer.b12x_nvfp4_plan = object()
+    layer.b12x_nvfp4_plan_query = types.SimpleNamespace(num_tokens=64)
+    layer.b12x_nvfp4_use_dynamic_a4 = True
+    layer.b12x_nvfp4_a16_max_tokens = 31
+    layer.b12x_nvfp4_dummy_act_scale = torch.ones((1,), dtype=torch.float32)
+    other_layer = torch.nn.Module()
+    other_layer.weight = layer.weight
+    other_layer.b12x_nvfp4_packed_weight = layer.b12x_nvfp4_packed_weight
+    other_layer.b12x_nvfp4_plan = layer.b12x_nvfp4_plan
+    other_layer.b12x_nvfp4_plan_query = layer.b12x_nvfp4_plan_query
+    other_layer.b12x_nvfp4_use_dynamic_a4 = True
+    other_layer.b12x_nvfp4_a16_max_tokens = 31
+    other_layer.b12x_nvfp4_dummy_act_scale = layer.b12x_nvfp4_dummy_act_scale
+
+    kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
+    compute_calls = 0
+    orig_compute = b12x_mod._compute_dynamic_nvfp4_act_scale_inv
+
+    def counting_compute(x_2d, *, state_buf=None):
+        nonlocal compute_calls
+        compute_calls += 1
+        return orig_compute(x_2d, state_buf=state_buf)
+
+    monkeypatch.setattr(
+        b12x_mod, "_compute_dynamic_nvfp4_act_scale_inv", counting_compute
+    )
+
+    sentinel_scale = torch.tensor([123.5], dtype=torch.float32)
+    with b12x_mod.precomputed_nvfp4_act_scale_inv(layer, gathered, sentinel_scale):
+        kernel.apply_weights(layer, gathered)
+    assert compute_calls == 0
+    assert mm_scales[-1] is sentinel_scale
+
+    # Cloned tensor (different data_ptr, e.g. after unfused RMSNorm) must NOT
+    # reuse the precomputed scale.
+    with b12x_mod.precomputed_nvfp4_act_scale_inv(layer, gathered, sentinel_scale):
+        kernel.apply_weights(layer, gathered.clone())
+    assert compute_calls == 1
+    assert mm_scales[-1] is not sentinel_scale
+
+    # Different layer must NOT reuse the precomputed scale.
+    with b12x_mod.precomputed_nvfp4_act_scale_inv(layer, gathered, sentinel_scale):
+        kernel.apply_weights(other_layer, gathered)
+    assert compute_calls == 2
+    assert mm_scales[-1] is not sentinel_scale
+
+    # DSparkSpeculator helper routes fused only when fuse_final_mhc_norm and
+    # M > a16_max_tokens both hold.
+    spec = object.__new__(DSparkSpeculator)
+    spec.model = types.SimpleNamespace(
+        lm_head=layer,
+        model=types.SimpleNamespace(fuse_final_mhc_norm=True),
+    )
+    out_h, out_s = spec._gather_sample_hidden_for_logits(hidden, indices)
+    assert torch.equal(out_h, expected_hidden)
+    assert out_s is not None
+    torch.testing.assert_close(out_s, expected_scale)
+
+    # Small batch (M <= a16_max_tokens = 31) skips scale computation.
+    out_small_h, out_small_s = spec._gather_sample_hidden_for_logits(
+        hidden, indices[:16]
+    )
+    assert torch.equal(out_small_h, hidden[indices[:16]])
+    assert out_small_s is None
+
+    # Unfused final norm skips precomputed scale.
+    spec.model.model.fuse_final_mhc_norm = False
+    out_unfused_h, out_unfused_s = spec._gather_sample_hidden_for_logits(
+        hidden, indices
+    )
+    assert torch.equal(out_unfused_h, expected_hidden)
+    assert out_unfused_s is None

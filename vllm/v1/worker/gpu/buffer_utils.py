@@ -86,6 +86,75 @@ class NonUvaBuffer:
         return self._uva[:n].copy_(self.cpu[:n], non_blocking=True)
 
 
+class PinnedH2DBufferPool:
+    """Round-robin pool of pre-allocated pinned CPU buffers for zero-alloc async H2D.
+
+    Replaces per-step `async_tensor_h2d(...)` calls on hot decode paths so
+    PyTorch's CachingHostAllocator never allocates fresh pinned pages
+    (`cudaHostAlloc`, which triggers a host/device sync stall).
+    """
+
+    def __init__(
+        self,
+        size: int,
+        dtype: torch.dtype,
+        max_concurrency: int | None = None,
+    ):
+        if max_concurrency is None:
+            max_concurrency = _DEFAULT_MAX_CONCURRENCY
+        self.dtype = dtype
+        self.max_concurrency = max(2, max_concurrency)
+        self._pin_memory = is_pin_memory_available()
+        init_cap = max(1, int(size))
+        self._bufs = [self._alloc(init_cap) for _ in range(self.max_concurrency)]
+        self._curr = 0
+
+    def _alloc(self, cap: int) -> tuple[torch.Tensor, np.ndarray]:
+        cpu = torch.zeros(
+            cap, dtype=self.dtype, device="cpu", pin_memory=self._pin_memory
+        )
+        return cpu, cpu.numpy()
+
+    def _next_buf(self, n: int) -> tuple[torch.Tensor, np.ndarray]:
+        self._curr = (self._curr + 1) % self.max_concurrency
+        cpu, arr = self._bufs[self._curr]
+        if n > cpu.shape[0]:
+            capacity = 1 << (n - 1).bit_length()
+            cpu, arr = self._alloc(capacity)
+            self._bufs[self._curr] = (cpu, arr)
+        return cpu, arr
+
+    def copy_to_device(
+        self,
+        x: torch.Tensor | np.ndarray | Sequence[Any],
+        device: torch.device | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if isinstance(x, (np.ndarray, torch.Tensor)):
+            shape = x.shape
+            flat = x.reshape(-1)
+            n = int(flat.shape[0])
+        else:
+            n = len(x)
+            shape = (n,)
+            flat = x
+        if n == 0:
+            if out is not None:
+                return out
+            assert device is not None
+            return torch.empty(shape, dtype=self.dtype, device=device)
+        cpu, arr = self._next_buf(n)
+        if isinstance(flat, torch.Tensor):
+            cpu[:n].copy_(flat)
+        else:
+            arr[:n] = flat
+        src = cpu[:n].view(shape)
+        if out is not None:
+            return out.copy_(src, non_blocking=True)
+        assert device is not None
+        return src.to(device=device, non_blocking=True)
+
+
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
 
@@ -213,7 +282,15 @@ class StagedWriteTensor:
         self.write_indices = new_buffer(self.num_rows, dtype=torch.int32)
         self.write_starts = new_buffer(self.num_rows, dtype=torch.int32)
         self.write_cu_lens = new_buffer(self.num_rows, dtype=torch.int32)
-        self.write_contents = new_buffer(1, dtype=dtype)
+        # Pre-size staging contents to avoid mid-run cudaHostAlloc growth stalls
+        # when new long-context requests arrive on decode ranks.
+        col_dim = 1 if isinstance(size, int) or len(size) < 2 else int(size[1])
+        init_contents_cap = (
+            min(max(col_dim, 1024), 65536)
+            if col_dim > 1
+            else max(self.num_rows, 256)
+        )
+        self.write_contents = new_buffer(init_contents_cap, dtype=dtype)
 
     def stage_write(
         self, index: int, start: int, x: Collection[int] | Collection[float]
@@ -311,7 +388,9 @@ class FusedStagedWriter:
         self.indices = new_pool(max_writes)
         self.starts = new_pool(max_writes)
         self.cu_lens = new_pool(max_writes)
-        self.contents = new_pool(1)
+        # Pre-size fused block-table contents pool so new arrivals do not
+        # trigger cudaHostAlloc growth stalls on the critical path.
+        self.contents = new_pool(max(4096, max_writes * 8))
         self.device = device
 
     def apply(

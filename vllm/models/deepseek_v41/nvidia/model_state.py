@@ -70,7 +70,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     build_slot_mappings_by_layer,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.buffer_utils import PinnedH2DBufferPool, UvaBufferPool
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -358,6 +358,28 @@ class _TokenParallelStaging:
             )
             self.compressor_links[tail_size] = pools
         return pools
+
+
+@dataclass
+class _BoundarySkipStaging:
+    """Pre-allocated pinned H2D staging pools for boundary-skip and replay
+    request index uploads, eliminating pageable H2D stream-drain stalls."""
+
+    is_boundary_req: PinnedH2DBufferPool
+    full_req_idx: PinnedH2DBufferPool
+    dummy_qsl: PinnedH2DBufferPool
+    active_replay_reqs: PinnedH2DBufferPool
+    active_replay_qsl: PinnedH2DBufferPool
+
+    @classmethod
+    def allocate(cls, max_reqs: int) -> "_BoundarySkipStaging":
+        return cls(
+            is_boundary_req=PinnedH2DBufferPool(max_reqs, torch.bool),
+            full_req_idx=PinnedH2DBufferPool(max_reqs, torch.int64),
+            dummy_qsl=PinnedH2DBufferPool(2, torch.int32),
+            active_replay_reqs=PinnedH2DBufferPool(max_reqs, torch.int64),
+            active_replay_qsl=PinnedH2DBufferPool(max_reqs + 1, torch.int32),
+        )
 
 
 def _upload_np(
@@ -750,6 +772,7 @@ class DeepseekV41ModelState(DefaultModelState):
         self._replay_start_staging = [
             UvaBufferPool(max_local_reqs, torch.int32) for _ in range(num_ubatches)
         ]
+        self._replay_start_dirty: list[bool] = [False] * num_ubatches
         self._boundary_replay_end_np = np.zeros(self.max_num_reqs, dtype=np.int32)
         self._boundary_replay_end = [
             torch.zeros(max_local_reqs, dtype=torch.int32, device=device)
@@ -758,6 +781,19 @@ class DeepseekV41ModelState(DefaultModelState):
         self._boundary_replay_end_staging = [
             UvaBufferPool(max_local_reqs, torch.int32) for _ in range(num_ubatches)
         ]
+        self._boundary_skip_staging = _BoundarySkipStaging.allocate(max_local_reqs)
+        self._arange_tokens = torch.arange(
+            self.max_num_tokens, dtype=torch.int64, device=device
+        )
+        self._arange_tokens_i32 = torch.arange(
+            self.max_num_tokens, dtype=torch.int32, device=device
+        )
+        self._arange_reqs = torch.arange(
+            max_local_reqs, dtype=torch.int64, device=device
+        )
+        self._dummy_qsl_one = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        self._dp_boundary_skip_agreed: torch.Tensor | None = None
+        self._dp_boundary_skip_remaining: int = 0
         self._boundary_cache: DeepseekV4BoundaryCache | None = getattr(
             model, "boundary_cache", None
         )
@@ -1002,6 +1038,159 @@ class DeepseekV41ModelState(DefaultModelState):
             num_computed_prefill_tokens, is_prefilling, idx_mapping
         )
 
+    def _compute_boundary_skip_local_vote(
+        self,
+        *,
+        is_dummy_batch: bool,
+        num_tokens: int,
+        num_reqs: int,
+        prefilling: np.ndarray | None = None,
+        idx_mapping_np: np.ndarray | None = None,
+        start_pos: np.ndarray | None = None,
+        num_drafts: np.ndarray | None = None,
+        scheduled_upper: np.ndarray | None = None,
+        q_lens: np.ndarray | None = None,
+        req_ids: Sequence[str] | None = None,
+    ) -> tuple[int, ...]:
+        """Compute the 9-element int32 DP vote vector for boundary-skip."""
+        if is_dummy_batch:
+            return (0, 0, 1, max(num_tokens, 1), 0, 1, 0, 0, 0)
+        assert prefilling is not None
+        assert idx_mapping_np is not None
+        assert start_pos is not None
+        assert scheduled_upper is not None
+        b_end = self._boundary_replay_end_np[idx_mapping_np]
+        has_drafts = (
+            num_drafts[:num_reqs] > 0
+            if num_drafts is not None
+            else np.zeros(num_reqs, dtype=bool)
+        )
+        is_boundary_req = (
+            prefilling
+            & ~has_drafts
+            & (b_end > 0)
+            & (start_pos + scheduled_upper <= b_end)
+        )
+        has_boundary = bool(is_boundary_req.any())
+        full_req_idx_np = np.flatnonzero(~is_boundary_req)
+        has_full = full_req_idx_np.size > 0
+        if q_lens is not None:
+            num_full_tokens = int(q_lens[full_req_idx_np].sum()) if has_full else 0
+            local_full_max_q = (
+                max(
+                    int(q_lens[full_req_idx_np].max()),
+                    int(scheduled_upper[full_req_idx_np].max()),
+                )
+                if has_full
+                else 0
+            )
+        else:
+            boundary_req_idx_np = np.flatnonzero(is_boundary_req)
+            num_boundary_tokens = (
+                int(scheduled_upper[boundary_req_idx_np].sum())
+                if boundary_req_idx_np.size > 0
+                else 0
+            )
+            num_full_tokens = (num_tokens - num_boundary_tokens) if has_full else 0
+            local_full_max_q = (
+                int(scheduled_upper[full_req_idx_np].max()) if has_full else 0
+            )
+        local_full_num_reqs = int(full_req_idx_np.size)
+        local_full_has_prefill = (
+            bool(prefilling[full_req_idx_np].any()) if has_full else False
+        )
+        local_enc_pure_decode = has_full and not local_full_has_prefill
+        local_enc_uniform_q = get_uniform_decode_token_count(
+            local_full_num_reqs,
+            num_full_tokens,
+            local_full_max_q,
+            local_enc_pure_decode,
+        )
+        local_full_has_mm = False
+        encoder_cache = (
+            getattr(self, "encoder_cache", None)
+            if getattr(self, "supports_mm_inputs", False)
+            else None
+        )
+        if (
+            has_full
+            and local_full_has_prefill
+            and encoder_cache is not None
+            and req_ids is not None
+        ):
+            for req_i in full_req_idx_np:
+                if not prefilling[req_i]:
+                    continue
+                mm_features = encoder_cache.mm_features.get(req_ids[req_i])
+                if not mm_features:
+                    continue
+                s = int(start_pos[req_i])
+                e = s + int(scheduled_upper[req_i])
+                if s < e:
+                    lo, hi = get_mm_features_in_window(mm_features, start=s, end=e)
+                    if lo < hi:
+                        local_full_has_mm = True
+                        break
+        return (
+            int(has_boundary),
+            int(has_full),
+            max(num_full_tokens, 1),
+            max(num_tokens, 1),
+            int(local_full_has_prefill),
+            max(local_full_num_reqs, 1),
+            local_enc_uniform_q or 0,
+            local_full_max_q,
+            int(local_full_has_mm),
+        )
+
+    def get_extra_dp_sync_values(
+        self,
+        batch_req_state: Any,
+        num_tokens: int,
+        dummy_run: bool,
+    ) -> tuple[int, ...] | None:
+        """Piggyback the 9 boundary-skip DP agreement values onto the step's
+        primary `dispatch_cg_and_sync_dp` collective so `_prepare_boundary_skip_batch`
+        never pays a second cross-node DP `cpu_all_reduce_` barrier."""
+        if (
+            getattr(self, "_boundary_cache", None) is None
+            or getattr(self, "_boundary_group_id", None) is None
+            or self.vllm_config.is_dsv41_encoder_only_prefill
+            or self.vllm_config.parallel_config.data_parallel_size <= 1
+        ):
+            return None
+        if dummy_run or batch_req_state is None:
+            return self._compute_boundary_skip_local_vote(
+                is_dummy_batch=True,
+                num_tokens=num_tokens,
+                num_reqs=0,
+            )
+        num_reqs = len(batch_req_state.req_ids)
+        return self._compute_boundary_skip_local_vote(
+            is_dummy_batch=False,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            prefilling=batch_req_state.is_prefilling_np[:num_reqs],
+            idx_mapping_np=batch_req_state.idx_mapping_np[:num_reqs],
+            start_pos=batch_req_state.num_computed_prefill_tokens_np[:num_reqs],
+            num_drafts=batch_req_state.num_draft_tokens_np,
+            scheduled_upper=batch_req_state.num_scheduled_tokens[:num_reqs],
+            req_ids=batch_req_state.req_ids,
+        )
+
+    def on_dp_sync(self, dp_sync_state: Any, num_ubatches: int = 1) -> None:
+        extra = (
+            getattr(dp_sync_state, "extra_dp_sync", None)
+            if dp_sync_state is not None
+            else None
+        )
+        if extra is not None and extra.shape[0] == 9:
+            self._dp_boundary_skip_agreed = extra
+            self._dp_boundary_skip_remaining = max(1, int(num_ubatches))
+        else:
+            self._dp_boundary_skip_agreed = None
+            self._dp_boundary_skip_remaining = 0
+
     def requires_eager(
         self,
         prefill_len: np.ndarray,
@@ -1195,18 +1384,22 @@ class DeepseekV41ModelState(DefaultModelState):
                 self._boundary_replay_end_np[input_batch.idx_mapping_np[:num_reqs]],
                 0,
             ).astype(np.int32)
+            replay_has_nonzero = bool(replay_start_np.any())
+            boundary_has_nonzero = bool(boundary_end_np.any())
             replay_start = self._upload_replay_start(
-                replay_start_np, num_reqs, ubatch_idx
-            )
-            boundary_end = self._upload_boundary_replay_end(
-                boundary_end_np, num_reqs, ubatch_idx
+                replay_start_np,
+                num_reqs,
+                ubatch_idx,
             )
             local_slot_mappings = slot_mappings
             if window and self.pcp_size > 1:
                 local_slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
                     get_pcp_group().rank_in_group
                 ]
-            if window and (replay_start_np.any() or boundary_end_np.any()):
+            if window and (replay_has_nonzero or boundary_has_nonzero):
+                boundary_end = self._upload_boundary_replay_end(
+                    boundary_end_np, num_reqs, ubatch_idx
+                )
                 # The replayed tokens rebuild window KV only: their slots in the
                 # prefix-cacheable groups are padded so the cached KV stays as is.
                 _pad_replayed_slots_kernel[(num_reqs,)](
@@ -1588,12 +1781,68 @@ class DeepseekV41ModelState(DefaultModelState):
             md.token_parallel_rows = built[id(md)]
 
     def _upload_replay_start(
-        self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
+        self,
+        values: np.ndarray,
+        num_reqs: int,
+        ubatch_idx: int = 0,
     ) -> torch.Tensor:
         """Copy the batch's replay starts to their device buffer."""
-        return self._replay_start_staging[ubatch_idx].copy_to_gpu(
-            values, out=self._replay_start[ubatch_idx][:num_reqs]
+        out = self._replay_start[ubatch_idx][:num_reqs]
+        dirty_flags = getattr(self, "_replay_start_dirty", None)
+        if dirty_flags is not None and not bool(values.any()):
+            if not dirty_flags[ubatch_idx]:
+                return out
+            self._replay_start[ubatch_idx].zero_()
+            dirty_flags[ubatch_idx] = False
+            return out
+        if dirty_flags is not None:
+            dirty_flags[ubatch_idx] = True
+        return self._replay_start_staging[ubatch_idx].copy_to_gpu(values, out=out)
+
+    def _get_arange_tokens(
+        self, n: int, *, dtype: torch.dtype = torch.int64
+    ) -> torch.Tensor:
+        buf = getattr(
+            self,
+            "_arange_tokens_i32" if dtype == torch.int32 else "_arange_tokens",
+            None,
         )
+        if buf is not None and n <= buf.shape[0] and buf.device == self.device:
+            return buf[:n]
+        return torch.arange(n, dtype=dtype, device=self.device)
+
+    def _get_arange_reqs(self, n: int) -> torch.Tensor:
+        buf = getattr(self, "_arange_reqs", None)
+        if buf is not None and n <= buf.shape[0] and buf.device == self.device:
+            return buf[:n]
+        return torch.arange(n, dtype=torch.int64, device=self.device)
+
+    def _get_dummy_qsl(self, dummy_q: int) -> torch.Tensor:
+        if dummy_q == 1:
+            buf = getattr(self, "_dummy_qsl_one", None)
+            if buf is not None and buf.device == self.device:
+                return buf
+        staging = getattr(self, "_boundary_skip_staging", None)
+        if staging is not None:
+            return staging.dummy_qsl.copy_to_device([0, dummy_q], device=self.device)
+        return torch.tensor([0, dummy_q], dtype=torch.int32, device=self.device)
+
+    def _upload_boundary_staged(
+        self,
+        pool_name: str,
+        arr: np.ndarray,
+        dtype: torch.dtype,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        staging = getattr(self, "_boundary_skip_staging", None)
+        if staging is not None:
+            pool: PinnedH2DBufferPool = getattr(staging, pool_name)
+            return pool.copy_to_device(arr, device=self.device, out=out)
+        t = torch.from_numpy(arr)
+        if out is not None:
+            return out.copy_(t, non_blocking=True)
+        return t.to(dtype=dtype, device=self.device, non_blocking=True)
 
     def _upload_boundary_replay_end(
         self, values: np.ndarray, num_reqs: int, ubatch_idx: int = 0
@@ -1696,6 +1945,51 @@ class DeepseekV41ModelState(DefaultModelState):
         else:
             dist.all_reduce(tensor, group=dp_group.cpu_group)
 
+    @staticmethod
+    def _parse_boundary_skip_agreement(
+        agreed: torch.Tensor,
+    ) -> tuple[
+        bool,
+        bool,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        bool,
+        int,
+        int | None,
+        int | None,
+        bool,
+    ]:
+        if not bool(agreed[0].any()):
+            return False, False, None, None, False, 0, None, None, False
+        any_runs_encoder = bool(agreed[1].any())
+        active_full = agreed[1] == 1
+        enc_pure_decode = any_runs_encoder and not bool(agreed[4].any())
+        enc_max_reqs = (
+            max(int(agreed[5][active_full].max()), 1) if any_runs_encoder else 0
+        )
+        enc_uniform_q: int | None
+        enc_max_q: int | None
+        if enc_pure_decode:
+            active_q = agreed[6][active_full]
+            q0 = int(active_q[0])
+            enc_uniform_q = q0 if q0 > 0 and bool((active_q == q0).all()) else None
+            enc_max_q = int(agreed[7][active_full].max())
+        else:
+            enc_uniform_q = None
+            enc_max_q = None
+        enc_has_mm = bool(agreed[8].any())
+        return (
+            True,
+            any_runs_encoder,
+            agreed[2] if any_runs_encoder else None,
+            agreed[3],
+            enc_pure_decode,
+            enc_max_reqs,
+            enc_uniform_q,
+            enc_max_q,
+            enc_has_mm,
+        )
+
     def _agree_boundary_skip_across_dp(
         self,
         has_boundary: bool,
@@ -1738,36 +2032,7 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         if not should_skip_dp_coordination():
             self._dp_cpu_all_reduce_(agreed)
-        if not bool(agreed[0].any()):
-            return False, False, None, None, False, 0, None, None, False
-        any_runs_encoder = bool(agreed[1].any())
-        active_full = agreed[1] == 1
-        enc_pure_decode = any_runs_encoder and not bool(agreed[4].any())
-        enc_max_reqs = (
-            max(int(agreed[5][active_full].max()), 1) if any_runs_encoder else 0
-        )
-        enc_uniform_q: int | None
-        enc_max_q: int | None
-        if enc_pure_decode:
-            active_q = agreed[6][active_full]
-            q0 = int(active_q[0])
-            enc_uniform_q = q0 if q0 > 0 and bool((active_q == q0).all()) else None
-            enc_max_q = int(agreed[7][active_full].max())
-        else:
-            enc_uniform_q = None
-            enc_max_q = None
-        enc_has_mm = bool(agreed[8].any())
-        return (
-            True,
-            any_runs_encoder,
-            agreed[2] if any_runs_encoder else None,
-            agreed[3],
-            enc_pure_decode,
-            enc_max_reqs,
-            enc_uniform_q,
-            enc_max_q,
-            enc_has_mm,
-        )
+        return self._parse_boundary_skip_agreement(agreed)
 
     def _prepare_boundary_decoder_graph(
         self,
@@ -1941,6 +2206,15 @@ class DeepseekV41ModelState(DefaultModelState):
     ) -> BoundarySkipBatch | None:
         """Build `BoundarySkipBatch` on Decode when any request replays tokens
         whose `h_20` + L0..19 SWA KV were loaded from encoder-only P."""
+        remaining = getattr(self, "_dp_boundary_skip_remaining", 0)
+        if remaining > 0:
+            pre_agreed = getattr(self, "_dp_boundary_skip_agreed", None)
+            self._dp_boundary_skip_remaining = remaining - 1
+            if self._dp_boundary_skip_remaining == 0:
+                self._dp_boundary_skip_agreed = None
+        else:
+            pre_agreed = None
+            self._dp_boundary_skip_agreed = None
         if self._boundary_cache is None or self._boundary_group_id is None:
             return None
         if cudagraph_mode != CUDAGraphMode.NONE:
@@ -2045,28 +2319,46 @@ class DeepseekV41ModelState(DefaultModelState):
 
         dp_full_tokens: torch.Tensor | None = None
         dp_decoder_tokens: torch.Tensor | None = None
-        if self.vllm_config.parallel_config.data_parallel_size > 1:
-            (
-                any_boundary,
-                any_runs_encoder,
-                dp_full_tokens,
-                dp_decoder_tokens,
-                enc_pure_decode,
-                enc_dispatch_reqs,
-                enc_uniform_q,
-                enc_dispatch_max_q,
-                enc_has_mm,
-            ) = self._agree_boundary_skip_across_dp(
-                has_boundary,
-                has_full,
-                num_full_tokens,
-                input_batch.num_tokens,
-                local_full_has_prefill,
-                local_full_num_reqs,
-                local_enc_uniform_q or 0,
-                local_full_max_q,
-                local_full_has_mm,
-            )
+        dp_size = self.vllm_config.parallel_config.data_parallel_size
+        if dp_size > 1:
+            if (
+                pre_agreed is not None
+                and pre_agreed.shape == (9, dp_size)
+                and not should_skip_dp_coordination()
+            ):
+                (
+                    any_boundary,
+                    any_runs_encoder,
+                    dp_full_tokens,
+                    dp_decoder_tokens,
+                    enc_pure_decode,
+                    enc_dispatch_reqs,
+                    enc_uniform_q,
+                    enc_dispatch_max_q,
+                    enc_has_mm,
+                ) = self._parse_boundary_skip_agreement(pre_agreed)
+            else:
+                (
+                    any_boundary,
+                    any_runs_encoder,
+                    dp_full_tokens,
+                    dp_decoder_tokens,
+                    enc_pure_decode,
+                    enc_dispatch_reqs,
+                    enc_uniform_q,
+                    enc_dispatch_max_q,
+                    enc_has_mm,
+                ) = self._agree_boundary_skip_across_dp(
+                    has_boundary,
+                    has_full,
+                    num_full_tokens,
+                    input_batch.num_tokens,
+                    local_full_has_prefill,
+                    local_full_num_reqs,
+                    local_enc_uniform_q or 0,
+                    local_full_max_q,
+                    local_full_has_mm,
+                )
             if not any_boundary:
                 return None
         else:
@@ -2086,43 +2378,39 @@ class DeepseekV41ModelState(DefaultModelState):
             else 0
         )
         total_tokens = input_batch.num_tokens
+        is_contiguous_full_prefix = (
+            has_full and int(full_req_idx_np[-1]) == full_req_idx_np.size - 1
+        )
         full_rows_gpu: torch.Tensor | None = None
         if boundary_req_idx_np.size > 0 and not has_full:
-            boundary_rows = torch.arange(
-                num_boundary_tokens, dtype=torch.int64, device=self.device
-            )
-            boundary_slots = slot_mappings[self._boundary_group_id].index_select(
-                0, boundary_rows
-            )
+            boundary_rows = self._get_arange_tokens(num_boundary_tokens)
+            boundary_slots = slot_mappings[
+                self._boundary_group_id, :num_boundary_tokens
+            ]
         elif boundary_req_idx_np.size > 0 and has_full:
             # Fast path: boundary requests sit contiguously after all full
             # requests, so even under adaptive verification (which preserves
             # the sum of full decode tokens) row spans are exact prefix/suffix.
-            if (
-                int(full_req_idx_np[-1]) == full_req_idx_np.size - 1
-                and int(boundary_req_idx_np[0]) == full_req_idx_np.size
-            ):
-                full_rows_gpu = torch.arange(
-                    num_full_tokens, dtype=torch.int64, device=self.device
+            if is_contiguous_full_prefix:
+                arange_rows = self._get_arange_tokens(
+                    num_full_tokens + num_boundary_tokens
                 )
-                boundary_rows = torch.arange(
-                    num_full_tokens,
-                    num_full_tokens + num_boundary_tokens,
-                    dtype=torch.int64,
-                    device=self.device,
-                )
+                full_rows_gpu = arange_rows[:num_full_tokens]
+                boundary_rows = arange_rows[num_full_tokens:]
+                boundary_slots = slot_mappings[
+                    self._boundary_group_id,
+                    num_full_tokens : num_full_tokens + num_boundary_tokens,
+                ]
             else:
                 # General interleaved path (e.g. a chunked boundary replay in
                 # `running` ahead of decode reqs under adaptive verification):
                 # derive exact token-to-request ownership from device
-                # `query_start_loc` with zero host sync.
+                # `query_start_loc` with zero host sync (pinned staging).
                 qsl_gpu = input_batch.query_start_loc[: num_reqs + 1]
-                tok_arange = torch.arange(
-                    total_tokens, dtype=qsl_gpu.dtype, device=self.device
-                )
+                tok_arange = self._get_arange_tokens(total_tokens, dtype=qsl_gpu.dtype)
                 tok_req = torch.searchsorted(qsl_gpu[1:], tok_arange, right=True)
-                is_b_req_gpu = torch.from_numpy(is_boundary_req).to(
-                    device=self.device, non_blocking=True
+                is_b_req_gpu = self._upload_boundary_staged(
+                    "is_boundary_req", is_boundary_req, torch.bool
                 )
                 order = torch.argsort(
                     is_b_req_gpu.index_select(0, tok_req).to(torch.int8),
@@ -2132,16 +2420,14 @@ class DeepseekV41ModelState(DefaultModelState):
                 boundary_rows = order[
                     num_full_tokens : num_full_tokens + num_boundary_tokens
                 ]
-            boundary_slots = slot_mappings[self._boundary_group_id].index_select(
-                0, boundary_rows
-            )
-        else:
-            boundary_rows = torch.empty(0, dtype=torch.int64, device=self.device)
-            boundary_slots = torch.empty(0, dtype=torch.int64, device=self.device)
-            if has_full:
-                full_rows_gpu = torch.arange(
-                    num_full_tokens, dtype=torch.int64, device=self.device
+                boundary_slots = slot_mappings[self._boundary_group_id].index_select(
+                    0, boundary_rows
                 )
+        else:
+            boundary_rows = self._get_arange_tokens(0)
+            boundary_slots = slot_mappings[self._boundary_group_id, :0]
+            if has_full:
+                full_rows_gpu = self._get_arange_tokens(num_full_tokens)
 
         decoder_forward_context, decoder_run_graph = (
             self._prepare_boundary_decoder_graph(
@@ -2177,46 +2463,65 @@ class DeepseekV41ModelState(DefaultModelState):
             full_lens = q_lens[full_req_idx_np]
             full_q_start_np = np.zeros(full_req_idx_np.size + 1, dtype=np.int32)
             np.cumsum(full_lens, out=full_q_start_np[1:])
-            full_req_idx_gpu = torch.from_numpy(full_req_idx_np).to(
-                dtype=torch.int64, device=self.device, non_blocking=True
-            )
-            # Under adaptive verification, `input_batch.query_start_loc` holds
-            # the real device-reallocated per-request boundaries while
-            # `query_start_loc_np` holds the host even-split budget. Derive
-            # `full_q_start_gpu` from the device tensor so L0..19 attention,
-            # indexer, and Engram see exact request spans.
-            gpu_q_lens = (
-                input_batch.query_start_loc[1 : num_reqs + 1]
-                - input_batch.query_start_loc[:num_reqs]
-            )
-            full_q_start_gpu = torch.zeros(
-                full_req_idx_np.size + 1, dtype=torch.int32, device=self.device
-            )
-            torch.cumsum(
-                gpu_q_lens.index_select(0, full_req_idx_gpu),
-                dim=0,
-                out=full_q_start_gpu[1:],
-            )
-            full_slot_mappings = slot_mappings.index_select(
-                1, full_rows_gpu
-            ).contiguous()
-            full_replay_start = (
-                None
-                if replay_start is None
-                else replay_start.index_select(0, full_req_idx_gpu)
-            )
-            full_positions = input_batch.positions.index_select(0, full_rows_gpu)
-            full_seq_lens = input_batch.seq_lens.index_select(0, full_req_idx_gpu)
+            if is_contiguous_full_prefix:
+                # Contiguous-prefix fast path (the common Decode layout where
+                # decode/verify requests precede boundary-replay prefills):
+                # zero pageable H2D upload, zero index_select, zero cumsum.
+                k_full = local_full_num_reqs
+                full_req_idx_gpu = self._get_arange_reqs(k_full)
+                full_q_start_gpu = input_batch.query_start_loc[: k_full + 1]
+                full_slot_mappings = slot_mappings[:, :num_full_tokens]
+                full_replay_start = (
+                    None if replay_start is None else replay_start[:k_full]
+                )
+                full_positions = input_batch.positions[:num_full_tokens]
+                full_seq_lens = input_batch.seq_lens[:k_full]
+                full_prompt_lens = (
+                    None
+                    if input_batch.prompt_lens is None
+                    else input_batch.prompt_lens[:k_full]
+                )
+            else:
+                full_req_idx_gpu = self._upload_boundary_staged(
+                    "full_req_idx", full_req_idx_np, torch.int64
+                )
+                # Under adaptive verification, `input_batch.query_start_loc` holds
+                # the real device-reallocated per-request boundaries while
+                # `query_start_loc_np` holds the host even-split budget. Derive
+                # `full_q_start_gpu` from the device tensor so L0..19 attention,
+                # indexer, and Engram see exact request spans.
+                gpu_q_lens = (
+                    input_batch.query_start_loc[1 : num_reqs + 1]
+                    - input_batch.query_start_loc[:num_reqs]
+                )
+                full_q_start_gpu = torch.zeros(
+                    full_req_idx_np.size + 1, dtype=torch.int32, device=self.device
+                )
+                torch.cumsum(
+                    gpu_q_lens.index_select(0, full_req_idx_gpu),
+                    dim=0,
+                    out=full_q_start_gpu[1:],
+                )
+                full_slot_mappings = slot_mappings.index_select(
+                    1, full_rows_gpu
+                ).contiguous()
+                full_replay_start = (
+                    None
+                    if replay_start is None
+                    else replay_start.index_select(0, full_req_idx_gpu)
+                )
+                full_positions = input_batch.positions.index_select(0, full_rows_gpu)
+                full_seq_lens = input_batch.seq_lens.index_select(0, full_req_idx_gpu)
+                full_prompt_lens = (
+                    None
+                    if input_batch.prompt_lens is None
+                    else input_batch.prompt_lens.index_select(
+                        0, full_req_idx_gpu.to(input_batch.prompt_lens.device)
+                    )
+                )
             full_seq_lens_cpu = input_batch.seq_lens_cpu_upper_bound[full_req_idx_np]
             full_is_prefilling = torch.from_numpy(
                 input_batch.is_prefilling_np[full_req_idx_np]
-            )
-            full_prompt_lens = (
-                None
-                if input_batch.prompt_lens is None
-                else input_batch.prompt_lens.index_select(
-                    0, full_req_idx_gpu.to(input_batch.prompt_lens.device)
-                )
             )
             mm_req_doc_ranges = (
                 {
@@ -2242,9 +2547,7 @@ class DeepseekV41ModelState(DefaultModelState):
             full_max_q = 1
             full_max_seq = 1
             full_q_start_np = np.array([0, 1], dtype=np.int32)
-            full_q_start_gpu = torch.tensor(
-                [0, 1], dtype=torch.int32, device=self.device
-            )
+            full_q_start_gpu = self._get_dummy_qsl(1)
             full_req_idx_gpu = None
             full_rows_gpu = None
             full_slot_mappings = slot_mappings.new_full(
@@ -2320,9 +2623,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     empty_slots = slot_mappings.new_full(
                         (slot_mappings.shape[0], 0), PAD_SLOT_ID
                     )
-                    dummy_qsl = torch.tensor(
-                        [0, dummy_q], dtype=torch.int32, device=self.device
-                    )
+                    dummy_qsl = self._get_dummy_qsl(dummy_q)
                     full_block_tables = encoder_cg.set_block_tables(
                         block_tables,
                         enc_padded_reqs,
@@ -2362,12 +2663,20 @@ class DeepseekV41ModelState(DefaultModelState):
                     full_is_prefilling = torch.zeros(enc_padded_reqs, dtype=torch.bool)
                     full_req_idx_arg = np.zeros(enc_padded_reqs, dtype=np.int32)
                 else:
-                    full_block_tables = encoder_cg.set_block_tables(
-                        block_tables,
-                        enc_padded_reqs,
-                        row_indices=full_req_idx_gpu,
-                        active_groups=active_groups,
-                    )
+                    if is_contiguous_full_prefix:
+                        full_block_tables = encoder_cg.set_block_tables(
+                            tuple(t[:full_num_reqs] for t in block_tables),
+                            enc_padded_reqs,
+                            row_indices=None,
+                            active_groups=active_groups,
+                        )
+                    else:
+                        full_block_tables = encoder_cg.set_block_tables(
+                            block_tables,
+                            enc_padded_reqs,
+                            row_indices=full_req_idx_gpu,
+                            active_groups=active_groups,
+                        )
                     full_slot_mappings = encoder_cg.set_slot_mappings(
                         full_slot_mappings, enc_padded
                     )
@@ -2428,10 +2737,13 @@ class DeepseekV41ModelState(DefaultModelState):
 
         if full_block_tables is None:
             if has_full:
-                assert full_req_idx_gpu is not None
-                full_block_tables = tuple(
-                    t.index_select(0, full_req_idx_gpu) for t in block_tables
-                )
+                if is_contiguous_full_prefix:
+                    full_block_tables = tuple(t[:full_num_reqs] for t in block_tables)
+                else:
+                    assert full_req_idx_gpu is not None
+                    full_block_tables = tuple(
+                        t.index_select(0, full_req_idx_gpu) for t in block_tables
+                    )
             else:
                 full_block_tables = tuple(
                     t.new_zeros((1, t.shape[1])) for t in block_tables
@@ -3148,11 +3460,13 @@ class DeepseekV41ModelState(DefaultModelState):
                 None if kept_batch.prompt_lens is None else kept_batch.prompt_lens[:k]
             )
         else:
-            active_t = torch.from_numpy(active).to(
-                device=self.device, dtype=torch.int64
+            active_t = self._upload_boundary_staged(
+                "active_replay_reqs", active, torch.int64
             )
             kept_qsl = buffers.query_start_loc[: k + 1]
-            kept_qsl.copy_(torch.from_numpy(kept_qsl_np))
+            self._upload_boundary_staged(
+                "active_replay_qsl", kept_qsl_np, torch.int32, out=kept_qsl
+            )
             kv_start = buffers.kv_start.index_select(0, active_t)
             replay_start_arg = replay_start.index_select(0, active_t)
             replay_bt = tuple(t.index_select(0, active_t) for t in block_tables)

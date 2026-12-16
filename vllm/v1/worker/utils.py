@@ -141,6 +141,18 @@ class KVBlockZeroer:
         self._meta: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
         ) = None
+        self._block_ids_pool: Any = None
+        if (
+            current_platform.is_cuda_alike()
+            and device.type == current_platform.device_type
+        ):
+            from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+
+            self._block_ids_pool = UvaBufferPool(
+                max(1024, min(int(num_blocks), 16384)),
+                dtype=torch.int64,
+                max_concurrency=8,
+            )
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
@@ -242,7 +254,24 @@ class KVBlockZeroer:
             n_segs,
         ) = self._meta
         n_blocks = len(block_ids)
-        idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+        pool = getattr(self, "_block_ids_pool", None)
+        if (
+            pool is None
+            and current_platform.is_cuda_alike()
+            and self.device.type == current_platform.device_type
+        ):
+            from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+
+            pool = UvaBufferPool(
+                max(256, n_blocks),
+                dtype=torch.int64,
+                max_concurrency=8,
+            )
+            self._block_ids_pool = pool
+        if pool is not None:
+            idx = pool.copy_to_uva(block_ids)
+        else:
+            idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
         grid = (n_blocks, n_segs, max_chunks)
         _zero_kv_blocks_kernel[grid](
             seg_addrs,

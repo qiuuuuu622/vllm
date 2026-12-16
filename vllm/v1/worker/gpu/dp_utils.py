@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 import torch
@@ -48,6 +49,9 @@ class DPSyncState:
     # Agreed speculative-token draft depth across active DP ranks, or None when
     # speculative decoding is disabled or no active rank voted a depth.
     num_spec_tokens: int | None = None
+    # Optional model-specific integer rows piggybacked onto the single DP
+    # cpu_all_reduce_ collective (shape `[extra_rows, dp_size]`, full width).
+    extra_dp_sync: torch.Tensor | None = None
 
 
 def sync_cudagraph_and_dp_padding(
@@ -66,13 +70,15 @@ def sync_cudagraph_and_dp_padding(
     allow_skip_drafts: bool = False,
     num_spec_tokens: int | None = None,
     sync_num_spec_tokens_max: bool = False,
+    extra_dp_sync_values: Sequence[int] | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(8, dp_size, dtype=torch.int32, device="cpu")
+    extra_rows = len(extra_dp_sync_values) if extra_dp_sync_values else 0
+    tensor = torch.zeros(8 + extra_rows, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -86,6 +92,10 @@ def sync_cudagraph_and_dp_padding(
         if num_tokens > 0 and num_spec_tokens is not None and not allow_skip_drafts
         else -1
     )
+    if extra_rows:
+        assert extra_dp_sync_values is not None
+        for idx, val in enumerate(extra_dp_sync_values):
+            tensor[8 + idx][dp_rank] = int(val)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -94,6 +104,7 @@ def sync_cudagraph_and_dp_padding(
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
+    extra_dp_sync_full = tensor[8:] if extra_rows else None
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -228,6 +239,7 @@ def sync_cudagraph_and_dp_padding(
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
                 num_spec_tokens=synced_num_spec_tokens,
+                extra_dp_sync=extra_dp_sync_full,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -283,6 +295,7 @@ def sync_cudagraph_and_dp_padding(
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
                 num_spec_tokens=synced_num_spec_tokens,
+                extra_dp_sync=extra_dp_sync_full,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -303,6 +316,7 @@ def sync_cudagraph_and_dp_padding(
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
             num_spec_tokens=synced_num_spec_tokens,
+            extra_dp_sync=extra_dp_sync_full,
         ),
     )
 
@@ -324,6 +338,7 @@ def dispatch_cg_and_sync_dp(
     num_spec_tokens: int | None = None,
     sync_num_spec_tokens_max: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    extra_dp_sync_values: Sequence[int] | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -372,6 +387,9 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        extra_dp_sync_values: Optional model-specific integer vector piggybacked
+            onto the single DP `cpu_all_reduce_` collective and returned in
+            `DPSyncState.extra_dp_sync`.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -464,4 +482,5 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts=allow_skip_drafts,
         num_spec_tokens=num_spec_tokens,
         sync_num_spec_tokens_max=sync_num_spec_tokens_max,
+        extra_dp_sync_values=extra_dp_sync_values,
     )

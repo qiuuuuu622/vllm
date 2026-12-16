@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.buffer_utils import PinnedH2DBufferPool
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
@@ -357,6 +358,16 @@ class AdaptiveVerificationManager:
         )
         self._num_non_draft_tokens = torch.empty_like(query_start_loc[:-1])
         self._cu_num_logits = torch.empty_like(query_start_loc)
+        self._scheduled_drafts_h2d_pool = PinnedH2DBufferPool(
+            max_num_reqs,
+            dtype=torch.int32,
+            max_concurrency=max(2, max_concurrent_batches),
+        )
+        self._non_draft_tokens_h2d_pool = PinnedH2DBufferPool(
+            max_num_reqs,
+            dtype=torch.int32,
+            max_concurrency=max(2, max_concurrent_batches),
+        )
 
         # Batch-sharded sampling sizes its all-to-all from host counts, so it
         # needs the admitted split on the host.
@@ -801,7 +812,11 @@ class AdaptiveVerificationManager:
         if draft_budget == 0:
             capacities.zero_()
         else:
-            async_tensor_h2d(scheduled_drafts, out=capacities)
+            draft_pool = getattr(self, "_scheduled_drafts_h2d_pool", None)
+            if draft_pool is not None:
+                draft_pool.copy_to_device(scheduled_drafts, out=capacities)
+            else:
+                async_tensor_h2d(scheduled_drafts, out=capacities)
             if draft_budget < int(scheduled_drafts.sum()):
                 assign_draft_token_budget(
                     self._confidence_probs,
@@ -814,7 +829,13 @@ class AdaptiveVerificationManager:
                 get_tp_group().broadcast(capacities, src=0)
 
         num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
-        async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
+        non_draft_pool = getattr(self, "_non_draft_tokens_h2d_pool", None)
+        if non_draft_pool is not None:
+            non_draft_pool.copy_to_device(
+                num_non_draft_tokens, out=num_non_draft_tokens_gpu
+            )
+        else:
+            async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
         self._cu_num_logits[:1].zero_()
         torch.cumsum(
             capacities + self.num_bonus_tokens,
