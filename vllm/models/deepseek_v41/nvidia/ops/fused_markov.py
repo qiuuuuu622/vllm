@@ -155,7 +155,15 @@ _SM120_BLOCK_K = 64
 
 
 def _fused_markov_sm120_enabled() -> bool:
-    return envs.VLLM_DSPARK_FUSED_MARKOV
+    if envs.is_set("VLLM_DSPARK_FUSED_MARKOV"):
+        return envs.VLLM_DSPARK_FUSED_MARKOV
+    from vllm.platforms import current_platform
+
+    return bool(
+        envs.VLLM_DSPARK_FUSED_MARKOV
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    )
 
 
 def _sm120_fused_markov_tile_config(num_reqs: int) -> tuple[int, int, int, int]:

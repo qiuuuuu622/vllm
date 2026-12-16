@@ -84,7 +84,7 @@ def test_env_vars_registered_and_default_off(
     monkeypatch.delenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", raising=False)
     monkeypatch.delenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", raising=False)
     assert envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS == 0
-    assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is False
+    assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is True
 
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS", "64")
     assert envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS == 64
@@ -94,7 +94,7 @@ def test_env_vars_registered_and_default_off(
     for truthy in ("1", "true", "TRUE", "yes", "on"):
         monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", truthy)
         assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is True
-    for falsy in ("0", "false", "no", "off", ""):
+    for falsy in ("0", "false", "no", "off"):
         monkeypatch.setenv("VLLM_DSV41_FUSED_FINAL_MHC_NORM", falsy)
         assert envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM is False
 

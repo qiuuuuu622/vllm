@@ -407,10 +407,10 @@ def _try_b12x_prefill_wo_a_opt(
 ) -> torch.Tensor | QuantizedActivation | None:
     """Single persistent grouped b12x MXFP8 launch + fused `quantize_c` epilogue.
 
-    Gated on `VLLM_PREFILL_WO_A_PLAN=1` (default OFF). Eliminates 8-stripe
-    cuBLASLt wave quantization (`8 x 704 CTAs = 8 x 3.745 waves` on 188 SMs)
-    via one persistent 188-CTA grouped launch (`5,632 CTAs = 29.957 waves` at
-    `128x128_bk64`, `99.86%` wave efficiency) and fuses downstream `wo_b` MXFP8
+    Gated on `VLLM_PREFILL_WO_A_PLAN` (default ON on SM120; set 0 to disable).
+    Eliminates 8-stripe cuBLASLt wave quantization (`8 x 704 CTAs = 8 x 3.745 waves`
+    on 188 SMs) via one persistent 188-CTA grouped launch (`5,632 CTAs = 29.957 waves`
+    at `128x128_bk64`, `99.86%` wave efficiency) and fuses downstream `wo_b` MXFP8
     quantization + `F8_128x4` scale swizzling directly inside the epilogue,
     eliminating 100% of BF16 scratch (`-45.8 MB` VRAM, `-366.4 MB/layer` L2
     traffic) and all 8 separate Triton quantization launches per layer.
