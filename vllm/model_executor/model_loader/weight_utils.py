@@ -37,6 +37,7 @@ from vllm.config.load import (
     LoadConfig,
 )
 from vllm.distributed import (
+    get_local_node_rank_and_size,
     get_node_count,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -868,6 +869,9 @@ def _node_rank() -> tuple[int, int]:
     """This rank's index among the world group's ranks on its node, and their
     count: the ranks that share the node's page cache."""
     world = get_world_group()
+    exact = get_local_node_rank_and_size(world)
+    if exact is not None:
+        return exact
     local_world_size = max(world.world_size // get_node_count(), 1)
     return world.local_rank % local_world_size, local_world_size
 

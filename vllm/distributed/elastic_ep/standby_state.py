@@ -4,8 +4,8 @@ import torch
 
 from vllm.distributed.device_communicators.pynccl import defer_comm_warmup_on_rocm
 from vllm.distributed.parallel_state import (
+    _discover_node_ranks,
     _init_stateless_group,
-    _node_count,
     get_pcp_group,
     get_pp_group,
     get_tp_group,
@@ -15,6 +15,7 @@ from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 _STANDBY_WORLD: StatelessGroupCoordinator | None = None
 _STANDBY_WORLD_NODE_COUNT: int | None = None
+_STANDBY_WORLD_NODE_RANKS: tuple[tuple[int, ...], ...] | None = None
 _STANDBY_DP: StatelessGroupCoordinator | None = None
 _STANDBY_EP: StatelessGroupCoordinator | None = None
 _STANDBY_EPLB: StatelessGroupCoordinator | None = None
@@ -48,6 +49,7 @@ def create_standby_groups(
     global \
         _STANDBY_WORLD, \
         _STANDBY_WORLD_NODE_COUNT, \
+        _STANDBY_WORLD_NODE_RANKS, \
         _STANDBY_DP, \
         _STANDBY_EP, \
         _STANDBY_EPLB
@@ -70,7 +72,8 @@ def create_standby_groups(
         use_device_communicator=False,
         coord_store=coord_store,
     )
-    _STANDBY_WORLD_NODE_COUNT = _node_count(_STANDBY_WORLD.tcp_store_group)
+    _STANDBY_WORLD_NODE_RANKS = _discover_node_ranks(_STANDBY_WORLD.tcp_store_group)
+    _STANDBY_WORLD_NODE_COUNT = len(_STANDBY_WORLD_NODE_RANKS)
 
     tp_size = get_tp_group().world_size
     pcp_size = get_pcp_group().world_size
@@ -118,6 +121,7 @@ def pop_standby_groups() -> dict:
     global \
         _STANDBY_WORLD, \
         _STANDBY_WORLD_NODE_COUNT, \
+        _STANDBY_WORLD_NODE_RANKS, \
         _STANDBY_DP, \
         _STANDBY_EP, \
         _STANDBY_EPLB
@@ -128,9 +132,11 @@ def pop_standby_groups() -> dict:
         ep=_STANDBY_EP,
         eplb=_STANDBY_EPLB,
         node_count=_STANDBY_WORLD_NODE_COUNT,
+        node_ranks=_STANDBY_WORLD_NODE_RANKS,
     )
     _STANDBY_WORLD = None
     _STANDBY_WORLD_NODE_COUNT = None
+    _STANDBY_WORLD_NODE_RANKS = None
     _STANDBY_DP = None
     _STANDBY_EP = None
     _STANDBY_EPLB = None

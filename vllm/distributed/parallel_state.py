@@ -29,7 +29,7 @@ import os
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -1630,6 +1630,7 @@ class GroupCoordinator:
 _WORLD: GroupCoordinator | None = None
 _INNER_DP_WORLD: GroupCoordinator | None = None
 _NODE_COUNT: int | None = None
+_NODE_RANKS: tuple[tuple[int, ...], ...] | None = None
 
 
 def get_world_group() -> GroupCoordinator:
@@ -1708,6 +1709,7 @@ def _replace_active_groups(
     ep: GroupCoordinator | None,
     eplb: GroupCoordinator | None,
     node_count: int | None,
+    node_ranks: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[GroupCoordinator | None, ...]:
     """Replace the active groups and return the groups they replaced.
 
@@ -1715,13 +1717,14 @@ def _replace_active_groups(
     collectively and in that order. Pass all-`None` to remove the active
     groups without replacement.
     """
-    global _WORLD, _DP, _EP, _EPLB, _NODE_COUNT
+    global _WORLD, _DP, _EP, _EPLB, _NODE_COUNT, _NODE_RANKS
     old_groups = _DP, _EP, _WORLD, _EPLB
     _WORLD = world
     _DP = dp
     _EP = ep
     _EPLB = eplb
     _NODE_COUNT = node_count
+    _NODE_RANKS = node_ranks
     return old_groups
 
 
@@ -2006,7 +2009,7 @@ def _init_elastic_ep_world(
 ) -> None:
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _NODE_COUNT, _NODE_RANKS
     assert _WORLD is None, "world group already initialized"
     parallel_config = config.parallel_config
     global_rank = parallel_config.data_parallel_rank * world_size + rank
@@ -2032,7 +2035,8 @@ def _init_elastic_ep_world(
     assert parallel_config.nnodes_within_dp == 1, (
         "Elastic EP is not supported with multi-node TP/PP"
     )
-    _NODE_COUNT = _node_count(world.tcp_store_group)
+    _NODE_RANKS = _discover_node_ranks(world.tcp_store_group)
+    _NODE_COUNT = len(_NODE_RANKS)
     _WORLD = world
 
 
@@ -2215,7 +2219,7 @@ def init_distributed_environment(
         # setting, where we can use rank as local rank
         local_rank = envs.LOCAL_RANK if distributed_init_method == "env://" else rank
 
-    global _WORLD, _NODE_COUNT, _INNER_DP_WORLD
+    global _WORLD, _NODE_COUNT, _NODE_RANKS, _INNER_DP_WORLD
     if enable_elastic_ep:
         _init_elastic_ep_world(config, local_rank, backend, rank, world_size)
         return
@@ -2224,8 +2228,10 @@ def init_distributed_environment(
         _WORLD = init_world_group(ranks, local_rank, backend)
         if config is not None and config.parallel_config.nnodes > 1:
             _NODE_COUNT = config.parallel_config.nnodes
+            _NODE_RANKS = None
         else:
-            _NODE_COUNT = _node_count(_WORLD.cpu_group)
+            _NODE_RANKS = _discover_node_ranks(_WORLD.cpu_group)
+            _NODE_COUNT = len(_NODE_RANKS)
         logger.debug("Detected %d nodes in the distributed environment", _NODE_COUNT)
     else:
         assert _WORLD.world_size == torch.distributed.get_world_size(), (
@@ -2754,6 +2760,87 @@ def get_node_count() -> int:
     return _NODE_COUNT
 
 
+def get_node_ranks() -> tuple[tuple[int, ...], ...] | None:
+    """Return discovered per-node global rank groups, or None if unavailable.
+
+    Each inner tuple contains the sorted global ranks residing on one physical
+    node, e.g. ``((0..7), (8..15), (16..23), (24..27))`` for heterogeneous
+    4-node EP28 ``(8, 8, 8, 4)``.
+    """
+    return _NODE_RANKS
+
+
+def get_local_node_rank_and_size(
+    world: GroupCoordinator | None = None,
+) -> tuple[int, int] | None:
+    """Return ``(local_index_in_node, node_world_size)`` from discovered node
+    membership, or ``None`` when exact per-node ranks were not discovered."""
+    node_ranks = _NODE_RANKS
+    if node_ranks is None:
+        return None
+    group = world if world is not None else _WORLD
+    if group is None:
+        return None
+    rank = getattr(group, "rank", None)
+    if rank is None:
+        rank = getattr(group, "rank_in_group", None)
+    if rank is None:
+        return None
+    for ranks in node_ranks:
+        if rank in ranks:
+            return ranks.index(rank), len(ranks)
+    return None
+
+
+def is_uniform_contiguous_node_layout(
+    group_ranks: Sequence[int],
+    node_ranks: Sequence[Sequence[int]],
+) -> tuple[bool, int, tuple[int, ...]]:
+    """Check whether ``group_ranks`` form uniform, contiguous per-node blocks.
+
+    Algorithms that partition ranks via ``rank // gpus_per_node`` (hierarchical
+    EPLB, wave-minmax node grouping, min-migration matching) require both equal
+    rank counts per node and contiguous node blocks. Simple divisibility
+    ``len(group_ranks) % num_nodes == 0`` is insufficient because heterogeneous
+    topologies such as ``(8, 8, 8, 4)`` have ``28 % 4 == 0``.
+
+    Returns:
+        ``(is_uniform_contiguous, num_nodes, per_node_counts)``.
+    """
+    if not group_ranks:
+        return False, 0, ()
+    rank_to_node = {
+        r: node_idx
+        for node_idx, ranks in enumerate(node_ranks)
+        for r in ranks
+    }
+    node_to_positions: dict[int, list[int]] = {}
+    for pos, r in enumerate(group_ranks):
+        node_id = rank_to_node.get(r)
+        if node_id is None:
+            return False, 0, ()
+        node_to_positions.setdefault(node_id, []).append(pos)
+
+    ordered_blocks = [
+        positions
+        for _, positions in sorted(
+            node_to_positions.items(), key=lambda kv: kv[1][0]
+        )
+    ]
+    counts = tuple(len(block) for block in ordered_blocks)
+    num_nodes = len(counts)
+    if num_nodes <= 1:
+        return True, num_nodes, counts
+    if len(set(counts)) != 1:
+        return False, num_nodes, counts
+    block_size = counts[0]
+    contiguous = all(
+        block == list(range(i * block_size, (i + 1) * block_size))
+        for i, block in enumerate(ordered_blocks)
+    )
+    return contiguous, num_nodes, counts
+
+
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _TP, _ETP, _TPC
@@ -2808,11 +2895,12 @@ def destroy_model_parallel():
 
 
 def destroy_distributed_environment():
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _NODE_COUNT, _NODE_RANKS
     if _WORLD:
         _WORLD.destroy()
     _WORLD = None
     _NODE_COUNT = None
+    _NODE_RANKS = None
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
 
@@ -3005,6 +3093,39 @@ def is_local_first_rank() -> bool:
         return True
 
 
+def _discover_node_ranks(
+    pg: ProcessGroup | StatelessProcessGroup,
+) -> tuple[tuple[int, ...], ...]:
+    """Discover sorted per-node rank tuples in ``pg`` via shared memory."""
+    if isinstance(pg, ProcessGroup):
+        world_size = torch.distributed.get_world_size(group=pg)
+    else:
+        world_size = pg.world_size
+
+    if world_size == 1:
+        return ((0,),)
+
+    assigned = [False] * world_size
+    nodes: list[tuple[int, ...]] = []
+
+    for current_rank in range(world_size):
+        if assigned[current_rank]:
+            continue
+
+        same_node_flags = in_the_same_node_as(pg, current_rank)
+        node_members = [
+            other_rank
+            for other_rank, is_same_node in enumerate(same_node_flags)
+            if (is_same_node or other_rank == current_rank)
+            and not assigned[other_rank]
+        ]
+        for member in node_members:
+            assigned[member] = True
+        nodes.append(tuple(node_members))
+
+    return tuple(nodes)
+
+
 def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
     """Returns the total number of nodes in the process group.
 
@@ -3015,30 +3136,4 @@ def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
         int: The total number of nodes
 
     """
-    if isinstance(pg, ProcessGroup):
-        world_size = torch.distributed.get_world_size(group=pg)
-    else:
-        world_size = pg.world_size
-
-    if world_size == 1:
-        return 1
-
-    # Build node assignment map
-    node_assignment = [0] * world_size  # rank -> node_id
-    next_node_id = 0
-
-    for current_rank in range(world_size):
-        if node_assignment[current_rank] != 0:
-            continue  # Already assigned to a node
-
-        # Assign current rank to a new node
-        next_node_id += 1
-        node_assignment[current_rank] = next_node_id
-
-        # Find all ranks on the same node as current_rank
-        same_node_flags = in_the_same_node_as(pg, current_rank)
-        for other_rank, is_same_node in enumerate(same_node_flags):
-            if is_same_node and node_assignment[other_rank] == 0:
-                node_assignment[other_rank] = next_node_id
-
-    return next_node_id
+    return len(_discover_node_ranks(pg))

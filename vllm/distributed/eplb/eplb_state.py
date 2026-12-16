@@ -42,7 +42,9 @@ from vllm.distributed.parallel_state import (
     get_ep_group,
     get_eplb_group,
     get_node_count,
+    get_node_ranks,
     in_the_same_node_as,
+    is_uniform_contiguous_node_layout,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import StatelessProcessGroup
@@ -1551,6 +1553,26 @@ class EplbState:
         else:
             num_nodes = get_node_count()
             num_gpus = ep_group.size()
+            if num_nodes > 1:
+                node_ranks = get_node_ranks()
+                ep_ranks = getattr(get_ep_group(), "ranks", None)
+                if node_ranks is not None and ep_ranks is not None:
+                    uniform, actual_nodes, per_node_counts = (
+                        is_uniform_contiguous_node_layout(ep_ranks, node_ranks)
+                    )
+                    if uniform:
+                        num_nodes = actual_nodes
+                    else:
+                        logger.warning_once(
+                            "Non-uniform or non-contiguous per-node EP ranks "
+                            "(per_node_counts=%s, num_gpus=%d, num_nodes=%d); "
+                            "falling back to global EPLB rearrangement "
+                            "(num_nodes=1).",
+                            per_node_counts,
+                            num_gpus,
+                            actual_nodes,
+                        )
+                        num_nodes = 1
 
         if num_gpus % num_nodes != 0:
             num_nodes = 1
@@ -2080,9 +2102,11 @@ def _node_count_with_rank_mapping(
     if world_size == 1:
         return 1
 
-    # Build node assignment map
+    # Build node assignment map over surviving ranks and verify uniform,
+    # contiguous per-node new_rank blocks before enabling hierarchical EPLB.
     node_assignment = [0] * world_size  # rank -> node_id
     next_node_id = 0
+    node_new_ranks: dict[int, list[int]] = {}
 
     for current_rank in range(world_size):
         if node_assignment[current_rank] != 0:
@@ -2095,14 +2119,31 @@ def _node_count_with_rank_mapping(
         # Assign current rank to a new node
         next_node_id += 1
         node_assignment[current_rank] = next_node_id
+        members = [rank_mapping[current_rank]]
 
         # Find all ranks on the same node as current_rank
         same_node_flags = in_the_same_node_as(pg, current_rank)
         for other_rank, is_same_node in enumerate(same_node_flags):
             if is_same_node and node_assignment[other_rank] == 0:
                 node_assignment[other_rank] = next_node_id
+                if other_rank in rank_mapping and rank_mapping[other_rank] != -1:
+                    members.append(rank_mapping[other_rank])
 
-    return next_node_id
+        node_new_ranks[next_node_id] = sorted(members)
+
+    if next_node_id <= 1:
+        return 1
+
+    ordered_blocks = sorted(node_new_ranks.values(), key=lambda ranks: ranks[0])
+    counts = {len(block) for block in ordered_blocks}
+    if len(counts) != 1:
+        return 1
+    block_size = next(iter(counts))
+    contiguous = all(
+        block == list(range(i * block_size, (i + 1) * block_size))
+        for i, block in enumerate(ordered_blocks)
+    )
+    return next_node_id if contiguous else 1
 
 
 def compute_logical_maps(

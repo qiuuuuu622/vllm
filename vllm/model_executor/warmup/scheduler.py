@@ -49,6 +49,9 @@ def get_local_rank_and_world_size() -> tuple[int, int]:
 
         lws = getattr(world, "local_world_size", None)
         if lws is None:
+            exact = parallel_state.get_local_node_rank_and_size(world)
+            if exact is not None:
+                return exact
             ws = int(getattr(world, "world_size", 1))
             try:
                 nodes = max(int(parallel_state.get_node_count()), 1)

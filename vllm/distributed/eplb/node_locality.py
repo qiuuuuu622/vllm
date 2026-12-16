@@ -41,6 +41,7 @@ from vllm.distributed.eplb.replica_routing import (
 from vllm.distributed.parallel_state import (
     get_ep_group,
     get_node_count,
+    get_node_ranks,
     get_world_group,
 )
 from vllm.logger import init_logger
@@ -64,7 +65,8 @@ class EpNodeTopology:
 
 
 def resolve_ep_node_topology() -> EpNodeTopology | None:
-    """Resolve this rank's multi-node EP topology, or None if single-node."""
+    """Resolve this rank's uniform multi-node EP topology, or None if single-node
+    or heterogeneous across nodes."""
     try:
         ep_group = get_ep_group()
         world_num_nodes = get_node_count()
@@ -79,31 +81,52 @@ def resolve_ep_node_topology() -> EpNodeTopology | None:
 
     world_size = world_group.world_size
     ep_ranks = getattr(ep_group, "ranks", None)
+    node_ranks = get_node_ranks()
+
+    rank_nodes: list[int] | None = None
+    if node_ranks is not None:
+        effective_ep_ranks = (
+            ep_ranks
+            if ep_ranks is not None and len(ep_ranks) == ep_size
+            else (list(range(ep_size)) if world_size == ep_size else None)
+        )
+        if effective_ep_ranks is not None:
+            rank_to_node = {
+                r: nid for nid, grp in enumerate(node_ranks) for r in grp
+            }
+            if all(r in rank_to_node for r in effective_ep_ranks):
+                rank_nodes = [rank_to_node[r] for r in effective_ep_ranks]
+
     if (
-        ep_ranks is not None
+        rank_nodes is None
+        and ep_ranks is not None
         and len(ep_ranks) == ep_size
         and world_size > 0
         and world_size % world_num_nodes == 0
     ):
         world_gpus_per_node = world_size // world_num_nodes
         rank_nodes = [r // world_gpus_per_node for r in ep_ranks]
-        unique_nodes = sorted(set(rank_nodes))
+
+    if rank_nodes is not None:
+        node_to_ep_indices: dict[int, list[int]] = {}
+        for idx, nid in enumerate(rank_nodes):
+            node_to_ep_indices.setdefault(nid, []).append(idx)
+        unique_nodes = sorted(
+            node_to_ep_indices, key=lambda nid: node_to_ep_indices[nid][0]
+        )
         num_nodes = len(unique_nodes)
         if num_nodes <= 1 or ep_size % num_nodes != 0:
             return None
+        gpus_per_node = ep_size // num_nodes
+        # Require uniform EP rank count on every node so all ranks agree.
+        if any(len(idxs) != gpus_per_node for idxs in node_to_ep_indices.values()):
+            return None
         my_node = rank_nodes[ep_rank]
         node_rank = unique_nodes.index(my_node)
-        same_node_ep_ranks = tuple(
-            idx for idx, nid in enumerate(rank_nodes) if nid == my_node
-        )
-        if len(same_node_ep_ranks) != ep_size // num_nodes:
-            return None
+        same_node_ep_ranks = tuple(node_to_ep_indices[my_node])
         local_rank_in_node = same_node_ep_ranks.index(ep_rank)
         contiguous = same_node_ep_ranks == tuple(
-            range(
-                node_rank * len(same_node_ep_ranks),
-                (node_rank + 1) * len(same_node_ep_ranks),
-            )
+            range(node_rank * gpus_per_node, (node_rank + 1) * gpus_per_node)
         )
         return EpNodeTopology(
             ep_rank=ep_rank,
