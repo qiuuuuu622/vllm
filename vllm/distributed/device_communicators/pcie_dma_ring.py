@@ -63,15 +63,20 @@ def resolve_pcie_dma_max_bytes(
     vllm_config: Any | None = None,
     *,
     max_mb_override: int = 0,
+    token_multiplier: int = 1,
 ) -> int:
     """Size the PCIe DMA ring byte bound tightly to the workload's peak BF16 tensor.
 
     When `max_mb_override > 0`, returns `max_mb_override << 20`. Otherwise uses
-    `min(256 MiB, max(16 MiB, next_pow2(max_num_batched_tokens * hidden_size * 2)))`
-    when `vllm_config` exposes both dimensions, falling back to `256 MiB`.
+    `min(256 MiB, max(16 MiB, next_pow2(max_num_batched_tokens * token_multiplier
+    * hidden_size * 2)))` when `vllm_config` exposes both dimensions, falling
+    back to `256 MiB`. DP groups pass `token_multiplier=world_size` because
+    `max_num_batched_tokens` is per DP rank while gathered payloads span all ranks.
     """
     if max_mb_override < 0:
         raise ValueError(f"VLLM_PCIE_DMA_MAX_MB must be >= 0, got {max_mb_override}")
+    if token_multiplier <= 0:
+        raise ValueError(f"token_multiplier must be >= 1, got {token_multiplier}")
     if max_mb_override > 0:
         return max_mb_override << 20
     if vllm_config is None:
@@ -84,7 +89,7 @@ def resolve_pcie_dma_max_bytes(
     tokens = getattr(scheduler_config, "max_num_batched_tokens", None)
     if not hidden or hidden <= 0 or not tokens or tokens <= 0:
         return DEFAULT_MAX_BYTES
-    peak_bytes = int(tokens) * int(hidden) * 2
+    peak_bytes = int(tokens) * int(token_multiplier) * int(hidden) * 2
     next_pow2 = 1 << (peak_bytes - 1).bit_length()
     return min(DEFAULT_MAX_BYTES, max(MIN_AUTO_MAX_BYTES, next_pow2))
 
@@ -618,35 +623,54 @@ class PcieDmaRing:
 
 
 def warmup_pcie_dma_ring(worker: "Worker") -> None:
-    """Calibrate the TP group's DMA ring against NCCL at the model's hidden
-    width, before CUDA graph capture and before the PCIe IPC envelopes, which
-    time against it."""
-    from vllm.distributed.parallel_state import get_tp_group
+    """Calibrate owned PCIe DMA rings (TP, and single-node TP=1 DP) against
+    NCCL at the model's hidden width, before CUDA graph capture and before the
+    PCIe IPC envelopes, which time against it."""
+    from vllm.distributed import parallel_state
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
         flashinfer_autotune_root,
     )
 
-    tp_group = get_tp_group()
-    communicator = tp_group.device_communicator
-    ring = getattr(communicator, "pcie_dma_ring", None)
-    pynccl_comm = getattr(communicator, "pynccl_comm", None)
-    if (
-        ring is None
-        or ring.disabled
-        or not getattr(communicator, "_owns_pcie_dma_ring", False)
-        or pynccl_comm is None
-        or pynccl_comm.disabled
-    ):
-        return
-    tune_dir = flashinfer_autotune_root() / "pcie_ipc"
-    tune_dir.mkdir(parents=True, exist_ok=True)
-    ranks = "-".join(str(rank) for rank in tp_group.ranks)
     config = worker.vllm_config
-    ring.calibrate(
-        pynccl_comm,
-        tp_group.cpu_group,
-        tp_group.rank_in_group,
-        tune_dir / f"pcie_dma_ring_tp_{ranks}.json",
-        row_numel=config.model_config.get_hidden_size(),
-        max_rows=config.scheduler_config.max_num_batched_tokens,
-    )
+    row_numel = config.model_config.get_hidden_size()
+    base_max_rows = config.scheduler_config.max_num_batched_tokens
+    tune_dir: Path | None = None
+    calibrated_rings: set[int] = set()
+    for group_kind, getter in (
+        ("tp", parallel_state.get_tp_group),
+        ("dp", parallel_state.get_dp_group),
+    ):
+        try:
+            group = getter()
+        except AssertionError:
+            continue
+        if group is None:
+            continue
+        communicator = group.device_communicator
+        ring = getattr(communicator, "pcie_dma_ring", None)
+        pynccl_comm = getattr(communicator, "pynccl_comm", None)
+        if (
+            ring is None
+            or ring.disabled
+            or not getattr(communicator, "_owns_pcie_dma_ring", False)
+            or id(ring) in calibrated_rings
+            or pynccl_comm is None
+            or pynccl_comm.disabled
+        ):
+            continue
+        if tune_dir is None:
+            tune_dir = flashinfer_autotune_root() / "pcie_ipc"
+            tune_dir.mkdir(parents=True, exist_ok=True)
+        ranks = "-".join(str(rank) for rank in group.ranks)
+        max_rows = (
+            base_max_rows * group.world_size if group_kind == "dp" else base_max_rows
+        )
+        ring.calibrate(
+            pynccl_comm,
+            group.cpu_group,
+            group.rank_in_group,
+            tune_dir / f"pcie_dma_ring_{group_kind}_{ranks}.json",
+            row_numel=row_numel,
+            max_rows=max_rows,
+        )
+        calibrated_rings.add(id(ring))
