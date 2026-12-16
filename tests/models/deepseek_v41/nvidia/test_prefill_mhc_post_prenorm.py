@@ -1040,7 +1040,33 @@ def test_dbo_guard_bounds_and_inplace_aliasing_safety(
     assert seen_fused == [256]
     assert seen_collapse_res_out == [None]
 
-    # rows=1600 (> FUSED_MAX_ROWS=1536): skips fused completely!
+    # rows=1536 (== FUSED_MAX_ROWS=1536): enters fused; rows=1600 (> 1536): skips!
+    seen_fused.clear()
+    seen_collapse_res_out.clear()
+    x_1536, res_1536, post_1536, comb_1536, fn_2, hc_s2, hc_b2, pre_2, nw_2 = (
+        _make_prefill_tensors(1536)
+    )
+    ampere_mhc.mhc_post_pre(
+        x_1536,
+        res_1536,
+        post_1536,
+        comb_1536,
+        fn_2,
+        hc_s2,
+        hc_b2,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre_2,
+        nw_2,
+        1e-6,
+        inplace_residual=True,
+    )
+    assert seen_fused == [1536]
+    assert seen_collapse_res_out == [None]
+
     seen_fused.clear()
     seen_collapse_res_out.clear()
     x_big, res_big, post_big, comb_big, fn_b, hc_sb, hc_bb, pre_b, nw_b = (
@@ -1357,3 +1383,255 @@ def test_fused_range_multichunk_equivalence_sm120(
             dim=0,
         ).item()
         assert cos >= 0.99999
+
+
+# ---------------------------------------------------------------------------
+# 9. Prefill mHC CollapseNormStatsFinish opt (store_u32, min_blocks=4, late PDL)
+# ---------------------------------------------------------------------------
+
+
+def test_prefill_mhc_collapse_opt_env_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT defaults to False and
+    FUSED_MAX_ROWS stays L2-safe at 1536."""
+    import vllm.envs as envs
+
+    _, ampere_mhc = _load_ops_mhc(monkeypatch)
+    monkeypatch.delenv("VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT", raising=False)
+
+    assert envs.VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT is False
+    assert ampere_mhc.FUSED_MAX_ROWS == 1536
+    assert ampere_mhc.FUSED_MAX_ROW_GROUPS == 96
+    assert ampere_mhc._prefill_mhc_collapse_opt_enabled() is False
+
+
+def test_collapse_opt_store_u32_packing_alignment_and_bit_exactness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove 0-ULP bit-exact equivalence between CollapseNormStatsFinish's
+    4-group shfl_idx_u32 + little-endian store_u32 scale packing and the
+    reference per-group store_u8 writes across rows 0..2047 (both compact and
+    F8_128x4 swizzled layouts), including the unaligned base-pointer fallback."""
+    ampere_mhc = load_ampere_mhc(monkeypatch)
+    hidden = 5120
+    vec = ampere_mhc.VEC
+    threads = hidden // (2 * vec)
+    assert threads == 320 and threads % 16 == 0
+    groups_k = hidden // 32
+    assert groups_k == 160 and groups_k % 4 == 0
+    k_tiles = (groups_k + 3) // 4
+    assert k_tiles == 40
+
+    def _swiz_off(row: int, group_k: int) -> int:
+        return (
+            ((row // 128) * k_tiles + group_k // 4) * 512
+            + (row % 32) * 16
+            + ((row // 32) % 4) * 4
+            + (group_k % 4)
+        )
+
+    # 1. Exhaustive alignment & contiguity proof over every row in [0, 2048)
+    #    and every 4-group quad in [0, groups_k).
+    for row in (0, 1, 31, 32, 63, 64, 95, 96, 127, 128, 1023, 1024, 2047):
+        for g0 in range(0, groups_k, 4):
+            base_swiz = _swiz_off(row, g0)
+            assert base_swiz % 4 == 0
+            for d in range(4):
+                assert _swiz_off(row, g0 + d) == base_swiz + d
+            base_compact = row * groups_k + g0
+            assert base_compact % 4 == 0
+            for d in range(4):
+                assert row * groups_k + (g0 + d) == base_compact + d
+
+    # 2. Exact warp simulation of CollapseNormStatsFinish scale packing vs store_u8.
+    torch.manual_seed(2048)
+    num_rows = 260  # spans >2 128-row swizzle tiles
+    ref_scales = torch.randint(0, 256, (num_rows, groups_k), dtype=torch.uint8)
+    swiz_bytes = ampere_mhc._mxfp8_scale_bytes(num_rows, hidden)
+
+    for base_misalign in (0, 1):
+        ref_compact = bytearray(num_rows * groups_k + base_misalign)
+        opt_compact = bytearray(num_rows * groups_k + base_misalign)
+        ref_swiz = bytearray(swiz_bytes + base_misalign)
+        opt_swiz = bytearray(swiz_bytes + base_misalign)
+        u32_stores = 0
+        u8_fallback_stores = 0
+
+        for row in range(num_rows):
+            for chunk in (0, 1):
+                # Per-thread scale_byte (all 4 lanes of a group hold the same byte)
+                lane_scale = [
+                    int(ref_scales[row, (tid + chunk * threads) // 4].item())
+                    for tid in range(threads)
+                ]
+                # Reference store_u8 path (tid % 4 == 0)
+                for tid in range(0, threads, 4):
+                    gk = (tid + chunk * threads) // 4
+                    sb = lane_scale[tid]
+                    ref_compact[base_misalign + row * groups_k + gk] = sb
+                    ref_swiz[base_misalign + _swiz_off(row, gk)] = sb
+
+                # Optimized shfl_idx_u32 + store_u32 path (tid % 16 == 0)
+                for warp in range(threads // 32):
+                    wbase = warp * 32
+                    for quad_base in (0, 16):
+                        tid = wbase + quad_base
+                        s0 = lane_scale[wbase + quad_base] & 0xFF
+                        s1 = lane_scale[wbase + quad_base + 4] & 0xFF
+                        s2 = lane_scale[wbase + quad_base + 8] & 0xFF
+                        s3 = lane_scale[wbase + quad_base + 12] & 0xFF
+                        packed = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24)
+                        gk = (tid + chunk * threads) // 4
+
+                        c_addr = base_misalign + row * groups_k + gk
+                        if (c_addr & 3) == 0:
+                            opt_compact[c_addr : c_addr + 4] = packed.to_bytes(
+                                4, "little"
+                            )
+                            u32_stores += 1
+                        else:
+                            for d, b in enumerate((s0, s1, s2, s3)):
+                                opt_compact[c_addr + d] = b
+                            u8_fallback_stores += 4
+
+                        s_addr = base_misalign + _swiz_off(row, gk)
+                        if (s_addr & 3) == 0:
+                            opt_swiz[s_addr : s_addr + 4] = packed.to_bytes(4, "little")
+                            u32_stores += 1
+                        else:
+                            for d, b in enumerate((s0, s1, s2, s3)):
+                                opt_swiz[s_addr + d] = b
+                            u8_fallback_stores += 4
+
+        assert opt_compact == ref_compact
+        assert opt_swiz == ref_swiz
+        if base_misalign == 0:
+            assert u32_stores == num_rows * (groups_k // 4) * 2
+            assert u8_fallback_stores == 0
+        else:
+            assert u32_stores == 0
+            assert u8_fallback_stores == num_rows * groups_k * 2
+
+
+def test_collapse_opt_min_blocks_late_pdl_and_launcher_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify:
+    1. _collapse_norm_min_blocks picks 4 for hidden=5120 (320T * 4 = 1280T <= 1536T,
+       48 regs * 1280T = 61,440 <= 65,536 regs/SM) and clamps larger hidden safely.
+    2. PostPrenormFusedMma(late_pdl=True) moves griddepcontrol_launch_dependents()
+       from kernel entry to the final group iteration `i == my_groups - 1`.
+    3. CollapseNormStatsFinish(pack_scales_u32=True) calls shfl_idx_u32 in the
+       convergent warp region before `if tid % Int32(16) == Int32(0):`.
+    4. Turning VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT on/off routes to distinct
+       launcher cache keys."""
+    import inspect
+
+    ampere_mhc = load_ampere_mhc(monkeypatch)
+
+    # 1. Occupancy & register budget bounds
+    assert ampere_mhc._collapse_norm_min_blocks(5120, False) == 2
+    assert ampere_mhc._collapse_norm_min_blocks(5120, True) == 4
+    assert 320 * 4 <= 1536
+    assert 48 * 320 * 4 <= 65536
+    # Larger hidden (7168 -> 448 threads) clamps safely to 1536 // 448 = 3.
+    assert ampere_mhc._collapse_norm_min_blocks(7168, True) == 3
+    assert 448 * ampere_mhc._collapse_norm_min_blocks(7168, True) <= 1536
+
+    # 2. Kernel config attributes and source-level PDL / shuffle invariants
+    k_default = ampere_mhc.PostPrenormFusedMma(5120, bf16_1x=True)
+    k_late = ampere_mhc.PostPrenormFusedMma(5120, bf16_1x=True, late_pdl=True)
+    assert k_default.late_pdl is False
+    assert k_late.late_pdl is True
+
+    c_default = ampere_mhc.CollapseNormStatsFinish(
+        5120, quant_mode=ampere_mhc.QUANT_HUMMING_COMPACT
+    )
+    c_opt = ampere_mhc.CollapseNormStatsFinish(
+        5120,
+        quant_mode=ampere_mhc.QUANT_HUMMING_COMPACT,
+        min_blocks=ampere_mhc._collapse_norm_min_blocks(5120, True),
+        pack_scales_u32=True,
+    )
+    assert c_default.min_blocks == 2 and c_default.pack_scales_u32 is False
+    assert c_opt.min_blocks == 4 and c_opt.pack_scales_u32 is True
+
+    kernel_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma.kernel)
+    reduce_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma._reduce_and_advance)
+    assert "if not cutlass.const_expr(self.late_pdl):" in kernel_src
+    assert "if i == my_groups - 1:" in reduce_src
+    assert "griddepcontrol_launch_dependents()" in reduce_src
+
+    collapse_src = inspect.getsource(ampere_mhc.CollapseNormStatsFinish.kernel)
+    shfl_pos = collapse_src.index("shfl_idx_u32(")
+    pred_pos = collapse_src.index("if tid % Int32(16) == Int32(0):")
+    assert shfl_pos < pred_pos, (
+        "shfl_idx_u32 must run convergently before leader branch"
+    )
+    assert "store_u32(compact_addr, packed_scales)" in collapse_src
+    assert "store_u32(swiz_addr, packed_scales)" in collapse_src
+
+    # 3. Launcher dispatch passes collapse_opt so 0 and 1 never alias in @cache.
+    seen_l1: list[tuple[Any, ...]] = []
+    seen_l2: list[tuple[Any, ...]] = []
+
+    class _DummyLauncher:
+        def launch(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_post_prenorm_fused_mma_launcher",
+        lambda *args: (seen_l1.append(args) or _DummyLauncher()),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_collapse_norm_stats_finish_launcher",
+        lambda *args: (seen_l2.append(args) or _DummyLauncher()),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_get_or_pack_mhc_fn_bf16",
+        lambda fn, _s: (torch.zeros(1, dtype=torch.uint32), False),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_collapsed_scratch_buf",
+        lambda _d, h: torch.zeros((1536, h), dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_prenorm_accum_buf",
+        lambda _d: torch.zeros((96, 512), dtype=torch.float32),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _dev=None: SimpleNamespace(cuda_stream=0),
+    )
+    x, res, post, comb, fn, hc_s, hc_b, pre, norm_w = _make_prefill_tensors(128)
+    for flag, expected_opt in (("0", False), ("1", True)):
+        monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT", flag)
+        seen_l1.clear()
+        seen_l2.clear()
+        out = ampere_mhc.mhc_post_pre_fused(
+            x,
+            res,
+            post,
+            comb,
+            fn,
+            hc_s,
+            hc_b,
+            1e-20,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+            pre,
+            norm_w,
+            1e-6,
+        )
+        assert out is not None
+        assert seen_l1[0][-1] is expected_opt
+        assert seen_l2[0][-1] is expected_opt

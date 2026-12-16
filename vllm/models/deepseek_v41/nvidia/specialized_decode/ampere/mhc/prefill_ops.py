@@ -25,6 +25,7 @@ from .kernels import (
     _counters_p2,
     _dbo_enabled,
     _prefill_m_tiles,
+    _prefill_mhc_collapse_opt_enabled,
     _post_prenorm_fused_mma_launcher,
     _select_first_stream,
 )
@@ -343,8 +344,9 @@ def mhc_post_pre_fused(
     collapsed = _collapsed_scratch_buf(device.index, hidden)
     accum = _prenorm_accum_buf(device.index)
     st_ptr = torch.cuda.current_stream(device).cuda_stream
+    collapse_opt = _prefill_mhc_collapse_opt_enabled()
     _post_prenorm_fused_mma_launcher(
-        device.index, hidden, capture_aux, MMA_SLICE, bf16_1x
+        device.index, hidden, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
     ).launch(
         x.data_ptr(),
         residual.data_ptr(),
@@ -361,7 +363,9 @@ def mhc_post_pre_fused(
         m_tiles,
         st_ptr,
     )
-    _collapse_norm_stats_finish_launcher(device.index, hidden, mxfp8_mode).launch(
+    _collapse_norm_stats_finish_launcher(
+        device.index, hidden, mxfp8_mode, collapse_opt
+    ).launch(
         collapsed.data_ptr(),
         norm_weight.data_ptr(),
         accum.data_ptr(),
@@ -448,10 +452,11 @@ def mhc_post_pre_fused_range(
         seg_codes_buf is not None and seg_swiz is not None and mxfp8_mode != QUANT_NONE
     )
     eff_qmode = mxfp8_mode if emit_mx else QUANT_NONE
+    collapse_opt = _prefill_mhc_collapse_opt_enabled()
     l1 = _post_prenorm_fused_mma_launcher(
-        dev_idx, hidden, capture_aux, MMA_SLICE, bf16_1x
+        dev_idx, hidden, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
     )
-    l2 = _collapse_norm_stats_finish_launcher(dev_idx, hidden, eff_qmode)
+    l2 = _collapse_norm_stats_finish_launcher(dev_idx, hidden, eff_qmode, collapse_opt)
     collapsed_ptr = _collapsed_scratch_buf(dev_idx, hidden).data_ptr()
     accum_ptr = _prenorm_accum_buf(dev_idx).data_ptr()
     st_ptr = torch.cuda.current_stream(device).cuda_stream

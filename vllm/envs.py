@@ -384,6 +384,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = False
     VLLM_DSV41_PREFILL_MHC_PRENORM: str = "0"
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
+    VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER_CONFIG: str = ""
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
@@ -3113,6 +3114,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional row-tile override for D26-A SM120 Prefill mHC kernels (-1 = auto).
     "VLLM_DSV41_PREFILL_MHC_M_TILES": lambda: int(
         os.environ.get("VLLM_DSV41_PREFILL_MHC_M_TILES", "-1")
+    ),
+    # Opt-in SM120 Prefill mHC fused kernel micro-optimizations (default OFF):
+    # 4-byte packed store_u32 for MXFP8 scales, min_blocks_per_mp=4 for
+    # CollapseNormStatsFinish (with register-light chunk unpack), and delayed
+    # PDL launch_dependents on the final group iteration of PostPrenormFusedMma.
+    "VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT": lambda: (
+        os.environ.get("VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # D26-B: SM120 Prefill post-GEMM quantization & activation fusion
     # optimizations (L2-hot 2-stripe shared_experts, unified M16 zero-pad,

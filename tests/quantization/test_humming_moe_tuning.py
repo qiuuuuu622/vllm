@@ -9,6 +9,8 @@ from unittest import mock
 import pytest
 
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    _SM120_MAX_SMEM_BYTES,
+    _disable_pdl_in_tuning_config,
     _fit_sm120_indexed_tma_b_config,
     _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config,
     _refine_sm120_grouped_masked_w4a16_tuning_config,
@@ -723,6 +725,7 @@ def test_sm120_indexed_refinement_skips_other_configs(
 def test_sm120_grouped_masked_mxfp8_mxfp4_large_m_s6_sk0(monkeypatch) -> None:
     """SM120 GROUPED_MASKED MXFP8xMXFP4 promotes valid_shape_m > 8192 to
     num_stages=6 and use_stream_k=False while leaving <=8192 (Decode) intact."""
+    monkeypatch.setenv("VLLM_HUMMING_SM120_TUNE", "0")
     monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
     monkeypatch.setattr(
         "vllm.utils.humming.estimate_smem_size_layer",
@@ -1078,3 +1081,379 @@ def test_sm120_grouped_masked_mxfp8_mxfp4_e6_preserves_single_wave_sk0(
     assert _lookup(refined, 289)["use_stream_k"] is False
     assert _lookup(refined, 290)["use_stream_k"] is True
     assert _lookup(refined, 290)["num_stages"] == 6
+
+
+def _exact_humming_mxfp8_mxfp4_smem_bytes(
+    layer_config,
+    block_shape: tuple[int, int, int],
+    gemm_type: _FakeGemmType,
+    num_stages: int,
+    *,
+    warp_shape: tuple[int, int, int] | None = None,
+    smem_reuse_mode: str = "all_stages",
+    use_tma: bool = False,
+    use_warp_spec: bool = False,
+    use_tma_c: bool = False,
+) -> int:
+    """Faithful replica of humming.utils.smem.estimate_smem_size_layer for
+    SM120 MXFP8xMXFP4 (group=32, UE8M0) grouped MoE kernels."""
+
+    def _ceil_div(a: int, b: int) -> int:
+        return (a + b - 1) // b
+
+    def _round_up(a: int, b: int) -> int:
+        return _ceil_div(a, b) * b
+
+    def _struct_size(fields: list[tuple[int, int]], align: int) -> int:
+        off = 0
+        for nbytes, a in fields:
+            if nbytes <= 0:
+                continue
+            off = _round_up(off, a) + nbytes
+        return 0 if off == 0 else _round_up(off, align)
+
+    bm, bn, bk = block_shape
+    is_grouped = gemm_type in (
+        _FakeGemmType.GROUPED_CONTIGUOUS,
+        _FakeGemmType.GROUPED_MASKED,
+    )
+    scale_bm = bm + (4 if is_grouped else 0)
+    ng_a = _ceil_div(bk, 32)
+    as_bytes = _round_up(_round_up(ng_a, 4) * scale_bm, 16)
+    bs_bytes = _ceil_div(bk, 32) * bn
+    stage_bytes = _struct_size(
+        [
+            (bm * bk, 1024),
+            (bn * bk // 2, 128),
+            (as_bytes, 128),
+            (bs_bytes, 128),
+        ],
+        1024,
+    )
+    stage_storage = stage_bytes * num_stages
+
+    n_warps_k = (bk // warp_shape[2]) if warp_shape else 1
+    warp_reduce = 0
+    if warp_shape and n_warps_k >= 2:
+        m_warps = bm // warp_shape[0]
+        red_bufs = n_warps_k - 1 if n_warps_k <= 4 else n_warps_k // 2
+        warp_reduce = m_warps * 16 * bn * 32 // 128 * red_bufs
+    reduce_bytes = max(warp_reduce, bm * bn // 8) * 16
+
+    skipped = {
+        "none": num_stages,
+        "last_stage": num_stages - 1,
+        "all_stages": 0,
+    }[smem_reuse_mode]
+    union_bytes = _round_up(
+        max(stage_storage, stage_bytes * skipped + reduce_bytes), 1024
+    )
+    offset = union_bytes
+
+    def _add(nbytes: int, align: int) -> None:
+        nonlocal offset
+        if nbytes <= 0:
+            return
+        offset = _round_up(offset, align) + nbytes
+
+    if is_grouped:
+        _add(128, 64)  # tensor_map_buffer[1]
+        _add(layer_config.num_experts * 4, 4)  # expert_tokens
+        _add(4, 4)  # total_m_blocks
+        if gemm_type == _FakeGemmType.GROUPED_CONTIGUOUS:
+            _add((layer_config.num_experts + 1) * 4, 4)  # expert_offset
+    if use_warp_spec or use_tma:
+        _add((num_stages + 2) * 8, 128)  # load_mbar
+    if use_warp_spec:
+        _add((num_stages + 1) * 8, 8)  # math_mbar
+    return _round_up(offset, 1024)
+
+
+def _exact_humming_register_budget_error(
+    _layer_config, tuning_cfg, use_f16_accum: bool = False, regs_per_sm: int = 65536
+) -> str | None:
+    bm, bn, bk = tuning_cfg.block_shape
+    wm, wn, wk = tuning_cfg.warp_shape
+    num_math = (bm // wm) * (bn // wn) * (bk // wk) * 32
+    num_threads = num_math + (128 if tuning_cfg.use_warp_spec else 0)
+    launch = regs_per_sm // (num_threads * tuning_cfg.num_ctas_per_sm) // 8 * 8
+    if launch < 56:
+        return f"launch budget {launch} < 56"
+    math_budget = min(255, launch)
+    if tuning_cfg.use_warp_spec:
+        prod_regs = 40 if (tuning_cfg.num_ctas_per_sm == 1 or num_math > 256) else 24
+        avail = launch * num_threads - prod_regs * 128
+        math_budget = min(248, avail // num_math // 8 * 8)
+    acc = wm * wn / (64 if use_f16_accum else 32)
+    buf = (wm + wn) / 4
+    if acc + buf >= math_budget - 8:
+        return f"demand {acc + buf} >= {math_budget - 8}"
+    return None
+
+
+@pytest.mark.parametrize("num_experts", [96, 100, 104])
+@pytest.mark.parametrize(
+    ("shape_n", "shape_k"),
+    [(4608, 5120), (5120, 2304), (2304, 5120)],
+)
+def test_sm120_grouped_contiguous_5p_prefill_2cta_smem_and_tail_stg6(
+    monkeypatch, num_experts: int, shape_n: int, shape_k: int
+) -> None:
+    """Compact GROUPED_CONTIGUOUS 5P Prefill (E=96/100/104) falls back cleanly
+    to 8-warp 80x256x128 w80x32 stg=3 c=1 TMA when 48x256x128 TMA c=2 exceeds
+    50,688 B/CTA (never picking the VETO'd cp.async 48x256 c=2), while clearing
+    stale use_tma_* keys and preserving sub-prefill_cut tail-chunk stg=6."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        _exact_humming_mxfp8_mxfp4_smem_bytes,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.TuningConfig",
+        lambda **kw: SimpleNamespace(**kw),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.get_register_budget_error",
+        _exact_humming_register_budget_error,
+        raising=False,
+    )
+    monkeypatch.setenv("VLLM_HUMMING_SM120_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_PREFILL_2CTA", "1")
+
+    lc = SimpleNamespace(
+        num_experts=num_experts,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=1_000_000_000,
+    )
+
+    # Confirm why Tier 1 TMA 48x256x128 c=2 does not fit GC at E>=96.
+    smem_tma = _exact_humming_mxfp8_mxfp4_smem_bytes(
+        lc,
+        (48, 256, 128),
+        _FakeGemmType.GROUPED_CONTIGUOUS,
+        2,
+        warp_shape=(48, 64, 128),
+        smem_reuse_mode="last_stage",
+        use_tma=True,
+        use_warp_spec=False,
+        use_tma_c=False,
+    )
+    assert smem_tma == 51_200
+    assert smem_tma * 2 > _SM120_MAX_SMEM_BYTES
+
+    bm48_ws = {
+        "mma_type": "mxmma",
+        "block_shape": (48, 256, 64),
+        "warp_shape": (48, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": False,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "use_tma_b": True,
+        "use_tma_bs": True,
+        "use_pdl": True,
+        "evict_weights_first": False,
+    }
+    bm64_ws = {
+        **bm48_ws,
+        "block_shape": (64, 256, 64),
+        "warp_shape": (64, 32, 64),
+    }
+    raw: list[list] = [
+        [0, 6000, bm48_ws],
+        [6000, 1 << 30, bm64_ws],
+    ]
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined = _refine_sm120_w4a16_tuning_config(
+            lc,
+            raw,
+            gemm_type=_FakeGemmType.GROUPED_CONTIGUOUS,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            l2_cache_size=134_217_728,
+            num_sms=188,
+        )
+
+    _assert_contiguous(refined)
+
+    # Full 5P chunks (3471*6=20826, 3840*6=23040, 4480*6=26880, 11151*6=66906)
+    # must fall back cleanly to 8-warp 80x256x128 w80x32 stg=3 c=1 TMA.
+    for vm in (20_826, 23_040, 26_880, 66_906):
+        cfg = _lookup(refined, vm)
+        assert cfg["block_shape"] == (80, 256, 128)
+        assert cfg["warp_shape"] == (80, 32, 128)
+        assert cfg["num_ctas_per_sm"] == 1
+        assert cfg["num_stages"] == 3
+        assert cfg["use_tma"] is True
+        assert "use_tma_b" not in cfg
+        assert "use_tma_bs" not in cfg
+        assert "use_tma_c" not in cfg
+        smem = _exact_humming_mxfp8_mxfp4_smem_bytes(
+            lc,
+            cfg["block_shape"],
+            _FakeGemmType.GROUPED_CONTIGUOUS,
+            cfg["num_stages"],
+            warp_shape=cfg["warp_shape"],
+            smem_reuse_mode=cfg["smem_reuse_mode"],
+            use_tma=cfg["use_tma"],
+            use_warp_spec=cfg["use_warp_spec"],
+            use_tma_c=cfg.get("use_tma_c", True),
+        )
+        assert smem * cfg["num_ctas_per_sm"] <= _SM120_MAX_SMEM_BYTES
+
+    # Sub-prefill_cut tail chunks (vm=3840/4480/11151 <= 128*E+1) recover stg=6
+    # and evict_weights_first=True when tokens/expert <= bm.
+    for vm in (3_840, 4_480):
+        tail_cfg = _lookup(refined, vm)
+        assert tail_cfg["block_shape"] == (48, 256, 64)
+        assert tail_cfg["num_stages"] == 6
+        assert tail_cfg["evict_weights_first"] is True
+    mid_cfg = _lookup(refined, 11_151)
+    assert mid_cfg["block_shape"] == (64, 256, 64)
+    assert mid_cfg["num_stages"] == 6
+
+
+def test_sm120_grouped_contiguous_prefill_2cta_e_tiers_and_gm_unchanged(
+    monkeypatch,
+) -> None:
+    """Verify Tier 1 2-CTA TMA gating and clean 80x256x128 fallback:
+    - GROUPED_MASKED (E=104) and GROUPED_CONTIGUOUS (E=64) keep Tier 1 TMA 48x256x128;
+    - GROUPED_CONTIGUOUS (E=104, E=128) fall back cleanly to 80x256x128 c=1 TMA
+      (no cp.async Tier 2 and no 32x256 Tier 3);
+    - VLLM_HUMMING_MASKED_PREFILL_2CTA=0 keeps 80x256x128 c=1;
+    - GROUPED_CONTIGUOUS E=4 does not apply Track 1B GROUPED_MASKED low-M template."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        _exact_humming_mxfp8_mxfp4_smem_bytes,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.TuningConfig",
+        lambda **kw: SimpleNamespace(**kw),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.get_register_budget_error",
+        _exact_humming_register_budget_error,
+        raising=False,
+    )
+    monkeypatch.setenv("VLLM_HUMMING_SM120_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_PREFILL_2CTA", "1")
+
+    base_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (64, 256, 64),
+        "warp_shape": (64, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": False,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "use_pdl": True,
+        "evict_weights_first": False,
+    }
+    raw: list[list] = [
+        [0, 4, base_cfg],
+        [4, 1 << 30, base_cfg],
+    ]
+
+    def _run(num_experts: int, gemm_type: _FakeGemmType) -> list[list]:
+        lc = SimpleNamespace(
+            num_experts=num_experts,
+            shape_n=4608,
+            shape_k=5120,
+            a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+            b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+            weight_nbytes=1_000_000_000,
+        )
+        with (
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "has_humming",
+                return_value=True,
+            ),
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "current_platform.is_cuda",
+                return_value=True,
+            ),
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "current_platform.is_device_capability_family",
+                side_effect=lambda fam: fam == 120,
+            ),
+        ):
+            return _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+                lc,
+                raw,
+                gemm_type=gemm_type,
+                use_f16_accum=False,
+                use_batch_invariant=False,
+            )
+
+    # GROUPED_MASKED E=104 keeps Tier 1 TMA 48x256x128 c=2 unchanged.
+    gm_104 = _lookup(_run(104, _FakeGemmType.GROUPED_MASKED), 23_040)
+    assert gm_104["block_shape"] == (48, 256, 128)
+    assert gm_104["num_ctas_per_sm"] == 2
+    assert gm_104["use_tma"] is True
+    assert gm_104["use_tma_c"] is False
+
+    # PDL stays enabled for Tier 1 TMA c=2 since use_tma_c=False.
+    pdl_guarded = _disable_pdl_in_tuning_config(
+        _run(104, _FakeGemmType.GROUPED_MASKED), only_tma_c=True
+    )
+    assert _lookup(pdl_guarded, 23_040)["use_pdl"] is True
+
+    # GROUPED_CONTIGUOUS E=64 (<=95) also fits Tier 1 TMA 48x256x128 c=2.
+    gc_64 = _lookup(_run(64, _FakeGemmType.GROUPED_CONTIGUOUS), 23_040)
+    assert gc_64["block_shape"] == (48, 256, 128)
+    assert gc_64["num_ctas_per_sm"] == 2
+    assert gc_64["use_tma"] is True
+
+    # GROUPED_CONTIGUOUS E=104 and E=128 fall back to 80x256x128 w80x32 stg=3 c=1 TMA.
+    for e_cnt, vm in ((104, 23_040), (128, 30_000)):
+        gc_fb = _lookup(_run(e_cnt, _FakeGemmType.GROUPED_CONTIGUOUS), vm)
+        assert gc_fb["block_shape"] == (80, 256, 128)
+        assert gc_fb["warp_shape"] == (80, 32, 128)
+        assert gc_fb["num_ctas_per_sm"] == 1
+        assert gc_fb["num_stages"] == 3
+        assert gc_fb["use_tma"] is True
+
+    # GROUPED_CONTIGUOUS E=4 does not apply GROUPED_MASKED low-M template.
+    gc_4_low = _lookup(_run(4, _FakeGemmType.GROUPED_CONTIGUOUS), 16)
+    assert gc_4_low["block_shape"] == (64, 256, 64)
+    gm_4_low = _lookup(_run(4, _FakeGemmType.GROUPED_MASKED), 16)
+    assert gm_4_low["block_shape"] == (16, 128, 128)
+
+    # Disabling VLLM_HUMMING_MASKED_PREFILL_2CTA falls back to 80x256x128 c=1.
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_PREFILL_2CTA", "0")
+    gc_off = _lookup(_run(104, _FakeGemmType.GROUPED_CONTIGUOUS), 23_040)
+    assert gc_off["block_shape"] == (80, 256, 128)
+    assert gc_off["num_ctas_per_sm"] == 1
+    assert gc_off["num_stages"] == 3
