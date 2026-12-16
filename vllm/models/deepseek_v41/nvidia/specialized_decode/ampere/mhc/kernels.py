@@ -422,6 +422,8 @@ def _coefficients_mma_p2_kernel(
 
 PREFILL_MHC_MODES = ("off", "fused", "fused_hilo", "tail_p2")
 
+PREFILL_MHC_WEIGHT_MODES = ("stream", "persist")
+
 FUSED_MAX_ROWS = 1536
 
 FUSED_MAX_ROW_GROUPS = FUSED_MAX_ROWS // ROW_GROUP
@@ -461,6 +463,18 @@ def _prefill_mhc_collapse_opt_enabled() -> bool:
     """Whether `VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT` micro-optimizations
     (4-byte packed `store_u32` scales, `min_blocks_per_mp=4`, late PDL) are on."""
     return bool(envs.VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT)
+
+
+def _prefill_mhc_weight_mode() -> str:
+    """Resolve `VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE` (`stream` | `persist`)."""
+    raw = envs.VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE.lower()
+    if not raw or raw in ("stream", "0", "default"):
+        return "stream"
+    if raw == "persist":
+        return "persist"
+    raise ValueError(
+        f"Unknown VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE={raw!r}; expected stream|persist"
+    )
 
 
 def _collapse_norm_min_blocks(hidden: int, collapse_opt: bool) -> int:
@@ -651,9 +665,10 @@ def _post_prenorm_fused_mma_launcher(
     slice_cols: int = MMA_SLICE,
     bf16_1x: bool = True,
     late_pdl: bool = False,
+    weight_mode: str = "stream",
 ) -> _FastCuteLauncher:
     fn = _post_prenorm_fused_mma_kernel(
-        device_index, hidden, write_aux, slice_cols, bf16_1x, late_pdl
+        device_index, hidden, write_aux, slice_cols, bf16_1x, late_pdl, weight_mode
     )
     return _FastCuteLauncher(device_index, fn, _FUSED_CTYPES_SPEC, _FUSED_BOX_SPEC)
 
@@ -691,6 +706,7 @@ def _post_prenorm_fused_mma_kernel(
     slice_cols: int = MMA_SLICE,
     bf16_1x: bool = True,
     late_pdl: bool = False,
+    weight_mode: str = "stream",
 ):
     """D26-A SM120 `PostPrenormFusedMma` compiled per device and variant."""
     with torch.accelerator.device_index(device_index):
@@ -702,6 +718,7 @@ def _post_prenorm_fused_mma_kernel(
                 bf16_1x=bf16_1x,
                 min_blocks=2,
                 late_pdl=late_pdl,
+                weight_mode=weight_mode,
             ),
             *(Int64(0),) * 5,
             Int32(4),

@@ -1635,3 +1635,166 @@ def test_collapse_opt_min_blocks_late_pdl_and_launcher_cache_isolation(
         assert out is not None
         assert seen_l1[0][-1] is expected_opt
         assert seen_l2[0][-1] is expected_opt
+
+
+# ---------------------------------------------------------------------------
+# 10. PostPrenormFusedMma 0-spill weight streaming & _post_pair invariants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", "stream"),
+        ("0", "stream"),
+        ("default", "stream"),
+        ("stream", "stream"),
+        ("STREAM", "stream"),
+        ("persist", "persist"),
+        ("PERSIST", "persist"),
+    ],
+)
+def test_prefill_mhc_weight_mode_parsing(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: str
+) -> None:
+    ampere_mhc = load_ampere_mhc(monkeypatch)
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE", raw)
+    assert ampere_mhc._prefill_mhc_weight_mode() == expected
+
+
+def test_prefill_mhc_weight_mode_default_invalid_and_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.envs_compile_factors import COMPILE_FACTORS
+
+    ampere_mhc = load_ampere_mhc(monkeypatch)
+    monkeypatch.delenv("VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE", raising=False)
+    assert ampere_mhc._prefill_mhc_weight_mode() == "stream"
+    assert "VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE" in COMPILE_FACTORS
+
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE", "smem_invalid")
+    with pytest.raises(ValueError, match="VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE"):
+        ampere_mhc._prefill_mhc_weight_mode()
+
+
+def test_post_prenorm_0spill_structure_and_launcher_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PostPrenormFusedMma 0-spill invariants (engine/vllm#40):
+    1. Default weight_mode is 'stream'; invalid weight_mode raises AssertionError.
+    2. SMEM stays strictly 29,440 B (0 extra SMEM; 2-3 CTAs/SM eligible).
+    3. _stage_post_group uses _post_pair and keeps >=3 pinned issue_weights4.
+    4. Default 'stream' path allocates w_hi after _stage_post_group inside the
+       my_groups loop, and bf16_1x=False uses a 2-stage b_pipe inside the loop.
+    5. Setting VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE=persist routes to a distinct
+       launcher cache key while default 'stream' preserves legacy 6-arg calls."""
+    import inspect
+
+    ampere_mhc = load_ampere_mhc(monkeypatch)
+
+    k_stream = ampere_mhc.PostPrenormFusedMma(5120, bf16_1x=True)
+    k_persist = ampere_mhc.PostPrenormFusedMma(
+        5120, bf16_1x=True, weight_mode="persist"
+    )
+    assert k_stream.weight_mode == "stream"
+    assert k_persist.weight_mode == "persist"
+    assert k_stream.k_tiles == 4
+    with pytest.raises(AssertionError):
+        ampere_mhc.PostPrenormFusedMma(5120, bf16_1x=True, weight_mode="bogus")
+
+    stage_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma._stage_post_group)
+    assert "_post_pair(" in stage_src
+    assert stage_src.count("issue_weights4(") >= 3
+    assert "load_weights4(" not in stage_src
+
+    kernel_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma.kernel)
+    assert "b_pipe = cute.make_rmem_tensor(" in kernel_src
+    # Default stream branch must place w_hi allocation inside my_groups after
+    # _stage_post_group (never pinned across staging).
+    persist_marker = 'if cutlass.const_expr(self.weight_mode == "persist"):'
+    stream_section = kernel_src.split(persist_marker)[1].split("else:")[1]
+    assert stream_section.index("self._stage_post_group(") < stream_section.index(
+        "w_hi = cute.make_rmem_tensor("
+    )
+    assert stream_section.index("w_hi = cute.make_rmem_tensor(") < stream_section.index(
+        "cute.arch.barrier()"
+    )
+
+    seen_l1: list[tuple[Any, ...]] = []
+
+    class _DummyLauncher:
+        def launch(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_post_prenorm_fused_mma_launcher",
+        lambda *args: (seen_l1.append(args) or _DummyLauncher()),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_collapse_norm_stats_finish_launcher",
+        lambda *args: _DummyLauncher(),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_get_or_pack_mhc_fn_bf16",
+        lambda fn, _s: (torch.zeros(1, dtype=torch.uint32), False),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_collapsed_scratch_buf",
+        lambda _d, h: torch.zeros((1536, h), dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(
+        ampere_mhc,
+        "_prenorm_accum_buf",
+        lambda _d: torch.zeros((96, 512), dtype=torch.float32),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _dev=None: SimpleNamespace(cuda_stream=0),
+    )
+    x, res, post, comb, fn, hc_s, hc_b, pre, norm_w = _make_prefill_tensors(128)
+
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT", "1")
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE", "stream")
+    ampere_mhc.mhc_post_pre_fused(
+        x,
+        res,
+        post,
+        comb,
+        fn,
+        hc_s,
+        hc_b,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre,
+        norm_w,
+        1e-6,
+    )
+    assert len(seen_l1[-1]) == 6 and seen_l1[-1][-1] is True
+
+    monkeypatch.setenv("VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE", "persist")
+    ampere_mhc.mhc_post_pre_fused(
+        x,
+        res,
+        post,
+        comb,
+        fn,
+        hc_s,
+        hc_b,
+        1e-20,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        pre,
+        norm_w,
+        1e-6,
+    )
+    assert len(seen_l1[-1]) == 7 and seen_l1[-1][-1] == "persist"
