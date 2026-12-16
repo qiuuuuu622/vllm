@@ -1445,6 +1445,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self._maybe_enable_b12x_wo_b_prequantized()
         self._maybe_enable_b12x_wqa_prequantized()
         self._maybe_enable_b12x_wqb_prequantized()
+        self._prepare_c_last_l2_prefetch()
         if self.hc_attn_boundary_weight is None:
             return
         from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
@@ -1519,13 +1520,98 @@ class DeepseekV4DecoderLayer(nn.Module):
         _add(getattr(self, "hc_attn_fn", None))
         return tensors
 
+    def _resolve_l2_prefetch_side_stream(
+        self, device: torch.device
+    ) -> torch.cuda.Stream:
+        """Select a CUDA-graph-safe side stream for `C(last)` TMA L2 prefetch.
+
+        When a hardware compute GreenCtx is active and `C(last)` is not placed
+        on `moe_stream` (`UNCHAIN_COMBINE=0` or `C_LAST_STREAM` in
+        `("comm", "primary")`), reuse `gctx.compute_stream` (156 compute SMs,
+        idle between `MoE(last)` and next-layer `MoE(0)`) so TMA prefetch has
+        zero SM contention with comm GreenCtx `C(1)/C(2)` and zero contention
+        with Engram's `compute_aux_stream`.
+        """
+        unchain_off = envs.VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE in (
+            "",
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        c_last_not_moe = unchain_off or envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM in (
+            "comm",
+            "primary",
+        )
+        if c_last_not_moe:
+            from vllm.utils.cuda_green_ctx import get_comm_compute_green_ctx
+
+            gctx = get_comm_compute_green_ctx(device)
+            if gctx is not None and gctx.compute_stream is not None:
+                return gctx.compute_stream
+        dev_idx = device.index or 0
+        cls_streams = type(self)._shared_pf_streams
+        side_stream = cls_streams.get(dev_idx)
+        if side_stream is None:
+            side_stream = torch.cuda.Stream(device)
+            cls_streams[dev_idx] = side_stream
+        return side_stream
+
+    def _prepare_c_last_l2_prefetch(self) -> None:
+        """Pre-build both SM120 L2Prefetch buckets (GEMV `<= max_rows` and
+        MXFP8 `> max_rows`) and optional side-stream events outside CUDA Graph
+        capture so FULL CG capture never skips `bucket=0` or falls back inline."""
+        if (
+            not envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE
+            or self.weight_prefetch is not None
+            or not self.ampere_mhc
+            or self.fuse_mhc_all_reduce
+            or self.use_sequence_parallel
+            or self.token_parallel
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability_family(120)
+            or not torch.cuda.is_available()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
+        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+
+        cache = getattr(self, "_l2_prefetch_tables", None)
+        if cache is None:
+            cache = {}
+            self._l2_prefetch_tables = cache
+        dev: torch.device | None = None
+        for bucket, probe_tokens in (
+            (0, SM12X_DECODE_GEMV.max_rows),
+            (1, SM12X_DECODE_GEMV.max_rows + 1),
+        ):
+            if bucket in cache:
+                if dev is None and getattr(cache[bucket], "_addrs", None) is not None:
+                    dev = cache[bucket]._addrs.device
+                continue
+            tensors = self._collect_attn_prefetch_tensors(probe_tokens)
+            if not tensors:
+                continue
+            dev = tensors[0].device
+            cache[bucket] = L2Prefetch(tensors, dev)
+        if (
+            envs.VLLM_DSV41_L2_PREFETCH_STREAM
+            and dev is not None
+            and getattr(self, "_l2_prefetch_stream", None) is None
+        ):
+            self._l2_prefetch_stream = self._resolve_l2_prefetch_side_stream(dev)
+            self._l2_pf_start_ev = torch.cuda.Event()
+            self._l2_pf_done_ev = torch.cuda.Event()
+
     def _launch_c_last_l2_prefetch(self, num_tokens: int) -> torch.cuda.Event | None:
         """Issue fast TMA `cp.async.bulk.prefetch.L2.global` while `C(last)` is
         in flight (`~8-12 us` issue time at `BLOCK_KB=1024`).
 
         When `VLLM_DSV41_L2_PREFETCH_STREAM=1`, launches on a persistent side
-        stream and returns a completion event that the caller MUST join on the
-        current stream before `self.attn` (100% FULL CG capture/replay safe).
+        stream (reusing the hardware compute GreenCtx `compute_stream` when
+        active and idle) and returns a completion event that the caller MUST
+        join on the current stream before `self.attn` (100% FULL CG safe).
         """
         if (
             not current_platform.is_cuda()
@@ -1563,16 +1649,14 @@ class DeepseekV4DecoderLayer(nn.Module):
                     table.launch()
                     return None
                 dev = table._addrs.device
-                dev_idx = dev.index or 0
-                cls_streams = type(self)._shared_pf_streams
-                side_stream = cls_streams.get(dev_idx)
-                if side_stream is None:
-                    side_stream = torch.cuda.Stream(dev)
-                    cls_streams[dev_idx] = side_stream
+                side_stream = self._resolve_l2_prefetch_side_stream(dev)
                 self._l2_prefetch_stream = side_stream
                 self._l2_pf_start_ev = torch.cuda.Event()
                 self._l2_pf_done_ev = torch.cuda.Event()
             cur = torch.cuda.current_stream()
+            if side_stream is cur:
+                table.launch()
+                return None
             start_ev = self._l2_pf_start_ev
             done_ev = self._l2_pf_done_ev
             start_ev.record(cur)
