@@ -2854,8 +2854,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_L2_PREFETCH_BLOCK_KB": lambda: int(
         os.getenv("VLLM_L2_PREFETCH_BLOCK_KB", "2048")
     ),
-    # D16 Target 3: Offload Mode-1 TMA L2Prefetch onto a CG-safe side
-    # stream (joins before self.attn) so compute_stream adds 0 us issue stall.
+    # D16 Target 3: Offload Mode-1/2 TMA L2Prefetch onto a CG-safe side stream
+    # (reusing the 156-SM compute GreenCtx stream when active and idle, joining
+    # before self.attn) so compute_stream adds 0 us issue stall and zero SM
+    # contention with comm GreenCtx C(1)/C(2).
     "VLLM_DSV41_L2_PREFETCH_STREAM": lambda: (
         os.environ.get("VLLM_DSV41_L2_PREFETCH_STREAM", "0").lower() in ("true", "1")
     ),
@@ -3283,6 +3285,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS", "4096").strip()
         or "4096"
     ),
+    # Stream placement for expert-pipeline tail-wave C(last) RDMA combine:
+    # "auto" (default: primary c_last_stream when chained, moe_stream when
+    # unchained), "primary", "moe", or "comm" (routes C(last) onto hardware
+    # comm GreenCtx — full shared comm_sms or disjoint comb_ctx_sms — across
+    # all layers in both UNCHAIN_COMBINE=0 chained mode and unchained mode,
+    # strictly serialized behind prior wave combines for zero RoCEv2 ECN).
     "VLLM_FLASHINFER_RDMA_C_LAST_STREAM": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "auto").strip().lower()
     ),

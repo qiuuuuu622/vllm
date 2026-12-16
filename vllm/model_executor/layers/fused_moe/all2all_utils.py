@@ -910,9 +910,30 @@ def maybe_make_prepare_finalize(
                     if ep_green_ctx is not None:
                         disp_sms = max(1, min(disp_sms, ep_green_ctx.comm_sms))
                         comb_sms = max(1, min(comb_sms, ep_green_ctx.comm_sms))
+            c_last_stream_mode = envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM
+            last_wave_comb_sms = full_sms
+            if (
+                c_last_stream_mode == "comm"
+                and not use_c_last_split_sms
+                and ep_green_ctx is not None
+            ):
+                comm_c_last_cap = (
+                    int(ep_green_ctx.disjoint_comm_sms[1])
+                    if ep_green_ctx.has_disjoint_comm_ctxs
+                    else int(ep_green_ctx.comm_sms)
+                )
+                if full_sms > comm_c_last_cap:
+                    logger.info_once(
+                        "Capping tail-wave C(last) combine_num_sms from %d to %d "
+                        "to fit hardware comm GreenCtx under "
+                        "VLLM_FLASHINFER_RDMA_C_LAST_STREAM=comm.",
+                        full_sms,
+                        comm_c_last_cap,
+                    )
+                last_wave_comb_sms = max(1, min(full_sms, comm_c_last_cap))
             # buf[0..N-2] use overlapped (disp_sms, comb_sms); buf[N-1] keeps
-            # disp_sms for D(N-1) and reserves full_sms for C(N-1). Each wave
-            # may hold a distinct expert count (e.g. Draft 4+3 -> 96 & 72).
+            # disp_sms for D(N-1) and reserves last_wave_comb_sms for C(N-1).
+            # Each wave may hold a distinct expert count (e.g. Draft 4+3 -> 96 & 72).
             buffers: Any = tuple(
                 all2all_manager.get_handle(
                     {
@@ -922,7 +943,9 @@ def maybe_make_prepare_finalize(
                         "use_ubatching": False,
                         "dispatch_num_sms": disp_sms,
                         "combine_num_sms": (
-                            full_sms if slot_id == num_expert_waves - 1 else comb_sms
+                            last_wave_comb_sms
+                            if slot_id == num_expert_waves - 1
+                            else comb_sms
                         ),
                     }
                 )
@@ -1050,6 +1073,13 @@ def maybe_make_prepare_finalize(
                     pipeline_comb_green_sms = int(ep_green_ctx.disjoint_comm_sms[1])
                 else:
                     pipeline_comb_green_sms = int(ep_green_ctx.comm_sms)
+            last_buf_cfg = getattr(buffers[-1], "config", None)
+            last_buf_comb_sms = getattr(last_buf_cfg, "combine_num_sms", None)
+            actual_last_comb_sms = (
+                int(last_buf_comb_sms)
+                if isinstance(last_buf_comb_sms, int) and last_buf_comb_sms > 0
+                else last_wave_comb_sms
+            )
             if (
                 envs.VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX
                 and ep_green_ctx is not None
@@ -1057,16 +1087,12 @@ def maybe_make_prepare_finalize(
                 and pipeline_combine_stream is not None
                 and comb_sms <= pipeline_comb_green_sms
             ):
-                last_buf_cfg = getattr(buffers[-1], "config", None)
-                last_buf_comb_sms = getattr(last_buf_cfg, "combine_num_sms", None)
-                eff_last_comb_sms = (
-                    int(last_buf_comb_sms)
-                    if isinstance(last_buf_comb_sms, int) and last_buf_comb_sms > 0
-                    else full_sms
-                )
-                if eff_last_comb_sms <= pipeline_comb_green_sms:
+                if actual_last_comb_sms <= pipeline_comb_green_sms:
                     pipeline_comm_last_buffer = buffers[-1]
                 else:
+                    pre_engram_comb_sms = max(
+                        1, min(full_sms, pipeline_comb_green_sms)
+                    )
                     cand_comm_last = all2all_manager.get_handle(
                         {
                             **base_args,
@@ -1074,7 +1100,7 @@ def maybe_make_prepare_finalize(
                             "slot_id": num_expert_waves,
                             "use_ubatching": False,
                             "dispatch_num_sms": disp_sms,
-                            "combine_num_sms": comb_sms,
+                            "combine_num_sms": pre_engram_comb_sms,
                         }
                     )
                     cand_cfg = getattr(cand_comm_last, "config", None)
@@ -1082,7 +1108,7 @@ def maybe_make_prepare_finalize(
                     eff_cand_comb_sms = (
                         int(cand_comb_sms)
                         if isinstance(cand_comb_sms, int) and cand_comb_sms > 0
-                        else comb_sms
+                        else pre_engram_comb_sms
                     )
                     if eff_cand_comb_sms <= pipeline_comb_green_sms:
                         pipeline_comm_last_buffer = cand_comm_last
@@ -1099,10 +1125,18 @@ def maybe_make_prepare_finalize(
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
+            c_last_desc = (
+                f"comm-GreenCtx C{num_expert_waves - 1}={actual_last_comb_sms}"
+                if c_last_stream_mode == "comm"
+                and pipeline_comb_green_sms is not None
+                and actual_last_comb_sms <= pipeline_comb_green_sms
+                else f"full-SM C{num_expert_waves - 1}"
+            )
             logger.info_once(
                 "Enabled FlashInfer RDMA %d-wave expert pipeline "
                 "(E_waves=%s, E_local_waves=%s, buf[0..%d] D=%d/C=%d SMs, "
-                "buf[%d] D=%d/C=%d SMs, full_duplex=%s, unchain=%s, d0_first=%s, %s).",
+                "buf[%d] D=%d/C=%d SMs, full_duplex=%s, unchain=%s, c_last=%s, "
+                "d0_first=%s, %s).",
                 num_expert_waves,
                 wave_global_counts,
                 pipeline_wave_local_counts,
@@ -1111,21 +1145,20 @@ def maybe_make_prepare_finalize(
                 actual_comb_sms,
                 num_expert_waves - 1,
                 actual_disp_sms,
-                full_sms,
+                actual_last_comb_sms,
                 full_duplex_comm,
                 envs.VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE,
+                c_last_stream_mode,
                 envs.VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED,
                 (
                     f"hardware disjoint GreenCtx "
                     f"disp={ep_green_ctx.disjoint_comm_sms[0]}/"
                     f"comb={ep_green_ctx.disjoint_comm_sms[1]}/"
-                    f"compute={ep_green_ctx.compute_sms} SMs + "
-                    f"full-SM C{num_expert_waves - 1}"
+                    f"compute={ep_green_ctx.compute_sms} SMs + {c_last_desc}"
                     if ep_green_ctx is not None and disjoint_comm_active
                     else (
                         f"hardware GreenCtx comm={ep_green_ctx.comm_sms}/"
-                        f"compute={ep_green_ctx.compute_sms} SMs + "
-                        f"full-SM C{num_expert_waves - 1}"
+                        f"compute={ep_green_ctx.compute_sms} SMs + {c_last_desc}"
                         if ep_green_ctx is not None
                         else "high-priority comm streams"
                     )

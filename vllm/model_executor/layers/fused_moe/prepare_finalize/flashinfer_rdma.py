@@ -2830,9 +2830,36 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
         planned = tuple(self._is_planned_reduction(b) for b in active_buffers)
 
+        buf_last_comb_sms = getattr(
+            getattr(active_buffers[-1], "config", None), "combine_num_sms", None
+        )
+        c_last_stream_mode = envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM
+        # Under hardware-disjoint comm GreenCtx (e.g. 16+16 or 8+24), allow
+        # VLLM_FLASHINFER_RDMA_C_LAST_STREAM=comm to run C(last) on `comb_stream`
+        # whenever buf[N-1]'s combine_num_sms fits `pipeline_comb_green_sms`.
+        # In chained mode (UNCHAIN_COMBINE=0), same-stream FIFO strictly orders
+        # C(0)->C(1)->C(last) with zero concurrent combines (ECN-safe) while
+        # isolating C(last) from compute SMs for L2 prefetch / Engram overlap.
+        use_disjoint_comm_c_last = (
+            not use_pre_engram_comm_c_last
+            and c_last_stream_mode == "comm"
+            and use_cuda_streams
+            and num_waves >= 2
+            and self._pipeline_comm_disjoint
+            and comb_stream is not None
+            and comb_stream is not compute_stream
+            and comb_stream is not moe_stream
+            and self._pipeline_comb_green_sms is not None
+            and isinstance(buf_last_comb_sms, int)
+            and buf_last_comb_sms <= self._pipeline_comb_green_sms
+        )
+        use_comb_stream_for_c_last = (
+            use_pre_engram_comm_c_last or use_disjoint_comm_c_last
+        )
+
         c_last_stream = (
             comb_stream
-            if use_pre_engram_comm_c_last
+            if use_comb_stream_for_c_last
             else (
                 self._pipeline_last_combine_stream
                 if use_cuda_streams and self._pipeline_last_combine_stream is not None
@@ -2911,16 +2938,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and shared_experts.supports_split_forward(se_input)
         )
 
-        buf_last_comb_sms = getattr(
-            getattr(active_buffers[-1], "config", None), "combine_num_sms", None
-        )
-        c_last_stream_mode = envs.VLLM_FLASHINFER_RDMA_C_LAST_STREAM
         comm_c_last_eligible = (
-            not use_pre_engram_comm_c_last
+            not use_comb_stream_for_c_last
             and c_last_stream_mode == "comm"
             and use_cuda_streams
             and num_waves >= 2
-            and not _has_post_moe1_ovl
             and not self._pipeline_comm_disjoint
             and disp_stream is not None
             and self._pipeline_comm_green_sms is not None
@@ -2933,7 +2955,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # and overlapping shared_experts.w2 on compute/moe stream.
         c_last_split_sms = envs.VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS
         c_last_split_eligible = (
-            not use_pre_engram_comm_c_last
+            not use_comb_stream_for_c_last
             and can_split_shared_experts
             and c_last_split_sms > 0
             and not comm_c_last_eligible
@@ -2954,18 +2976,24 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        split_shared_overlap = can_split_shared_experts and (
-            comm_c_last_eligible or c_last_split_eligible
+        split_shared_overlap = (
+            can_split_shared_experts
+            and not _has_post_moe1_ovl
+            and (comm_c_last_eligible or c_last_split_eligible)
         )
         use_comm_stream_for_c_last = comm_c_last_eligible and unchain_active
+        # Honor VLLM_FLASHINFER_RDMA_C_LAST_STREAM=comm in chained mode
+        # (UNCHAIN_COMBINE=0) even without SPLIT_SHARED_EXPERTS=1: waits on all
+        # prior wave combines so C(last) stays strictly serialized on RoCEv2
+        # (zero ECN incast) while freeing 156 compute SMs for L2 prefetch / Engram.
         use_comm_stream_for_c_last_chained = (
-            split_shared_overlap and comm_c_last_eligible and not unchain_active
+            comm_c_last_eligible and not unchain_active
         )
         c_last_split_needs_prev_sync = (
             c_last_split_eligible and self._pipeline_moe_green_sms is None
         )
         use_moe_stream_for_c_last = (
-            not use_pre_engram_comm_c_last
+            not use_comb_stream_for_c_last
             and c_last_stream_mode in ("auto", "moe")
             and not use_comm_stream_for_c_last
             and not c_last_split_eligible
@@ -2977,7 +3005,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        if use_pre_engram_comm_c_last:
+        if use_comb_stream_for_c_last:
             effective_c_last_stream = comb_stream
         elif use_comm_stream_for_c_last:
             effective_c_last_stream = disp_stream
@@ -3551,7 +3579,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             if pending_c_last_overlap is not None:
                 compute_stream.wait_event(self._ev_wave_moe[num_waves - 1])
-                if not unchain_active and need_c_prev_sync:
+                if (
+                    not unchain_active
+                    and need_c_prev_sync
+                    and not use_comm_stream_for_c_last_chained
+                ):
                     compute_stream.wait_event(self._ev_wave_c[num_waves - 2])
                 pending_c_last_overlap()
 
@@ -3671,9 +3703,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                 )
             elif want_decode_defer:
+                # C(last) already strictly waits on C(N-2) before recording
+                # _ev_wave_c[N-1] (awaited by flush_pending_chunk_combine before
+                # any combine_out consumer). Avoiding a redundant wait on C(N-2)
+                # here lets next-layer read-only L2Prefetch launch immediately
+                # after MoE(N-1) finishes, filling any C(N-2) tail gap instead
+                # of stalling compute_stream and colliding with C(last) launch.
                 compute_stream.wait_event(self._ev_wave_moe[num_waves - 1])
-                if need_c_prev_sync and num_waves >= 2:
-                    compute_stream.wait_event(self._ev_wave_c[num_waves - 2])
                 register_pending_chunk_combine(
                     PendingChunkCombine(
                         tensor_data_ptr=combine_out.data_ptr(),
