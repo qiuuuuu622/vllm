@@ -1681,8 +1681,13 @@ class DeepseekV4DecoderLayer(nn.Module):
             and positions.shape[0] >= FUSED_MIN_ROWS_SINGLE_CHUNK
             and _prefill_mhc_prenorm_mode() in ("fused", "fused_hilo")
         )
+        sm120_post_v2_prefetch = (
+            envs.VLLM_DSV41_MHC_POST_V2_PREFETCH
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        )
         can_inplace_residual_prefill = (
-            (envs.VLLM_DSV41_MHC_POST_V2_PREFETCH or prefill_mhc_active)
+            (sm120_post_v2_prefetch or prefill_mhc_active)
             and mhc_stream is None
             and capture is None
             and not in_piecewise_cudagraph()
@@ -2258,6 +2263,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             mhc_stream = None
         can_inplace_wgc = (
             envs.VLLM_DSV41_MHC_POST_V2_PREFETCH
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
             and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
             and mhc_stream is None
             and not in_piecewise_cudagraph()
@@ -2595,6 +2602,8 @@ class DeepseekV4EncoderBoundaryLayer(nn.Module):
         )
         can_inplace_wgc = (
             envs.VLLM_DSV41_MHC_POST_V2_PREFETCH
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
             and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
             and mhc_stream is None
             and not in_piecewise_cudagraph()

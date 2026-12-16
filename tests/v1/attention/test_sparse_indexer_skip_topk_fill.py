@@ -192,7 +192,7 @@ def test_prefill_skip_fill_enabled_single_and_multi_chunk(monkeypatch) -> None:
 
 
 def test_prefill_skip_fill_respects_env_off(monkeypatch) -> None:
-    """Default VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL=0 preserves -1 fill."""
+    """Explicit VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL=0 preserves -1 fill."""
     assert not _run_prefill_case(
         monkeypatch,
         num_tokens=64,

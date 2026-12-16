@@ -340,12 +340,12 @@ if TYPE_CHECKING:
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
     VLLM_L2_PREFETCH_BLOCK_KB: int = 2048
     VLLM_DSV41_L2_PREFETCH_STREAM: bool = False
-    VLLM_DSV41_FAST_QROPE_FOOTER: int = 0
+    VLLM_DSV41_FAST_QROPE_FOOTER: int = 1
     VLLM_DSV41_QROPE_PREFILL_EVICT: bool = False
     VLLM_SM120_BF16_LMHEAD: int = 0
     VLLM_SM120_BF16_LMHEAD_AUTOTUNE: bool = False
     VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT: bool = False
-    VLLM_SM120_GATE_GEMM: str = "0"
+    VLLM_SM120_GATE_GEMM: str = "atomic"
     VLLM_SM120_GATE_GEMM_MIN_M: int = 0
     VLLM_SM120_GATE_GEMM_MAX_DECODE_M: int = 384
     VLLM_SM120_GATE_GEMM_MIN_PREFILL_M: int = 3072
@@ -375,13 +375,13 @@ if TYPE_CHECKING:
     VLLM_VOCAB_ALL_TO_ALL_SLOT_MB: int | None = None
     VLLM_DSV41_MHC_COEFF_MMA: str = "0"
     VLLM_DSV41_MHC_COEFF_MAX_M_TILES: int = -1
-    VLLM_HUMMING_MASKED_TUNE: bool = False
+    VLLM_HUMMING_MASKED_TUNE: bool = True
     VLLM_HUMMING_MASKED_PREFILL_2CTA: bool = False
-    VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = False
+    VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
-    VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = False
+    VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
     VLLM_DSV41_MHC_POST_CUTE: bool = False
-    VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = False
+    VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = True
     VLLM_DSV41_PREFILL_MHC_PRENORM: str = "0"
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
@@ -414,12 +414,12 @@ if TYPE_CHECKING:
     VLLM_FAST_DP_SYNC_IFNAME: str = ""
     VLLM_FAST_DP_SYNC: bool = False
     VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES: int = 0
-    VLLM_DSPARK_FUSED_MARKOV: bool = False
+    VLLM_DSPARK_FUSED_MARKOV: bool = True
     VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT: bool = False
-    VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE: bool = False
+    VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE: bool = True
     VLLM_DSV41_OVERLAP_INDEXER_WQ_B: int = 0
     VLLM_DSV41_OVERLAP_INDEXER_WQ_B_MAX_TOKENS: int = 1024
-    VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL: bool = False
+    VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL: bool = True
     VLLM_DSV41_ENGRAM_ALWAYS_SORT: bool = True
     VLLM_DSV41_MHC_COEFF_M_TILES_9: bool = True
     VLLM_DSV41_DECODE_MHC_POST_V2_MXFP8: bool = False
@@ -431,7 +431,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_Q_KV_NORM_MXFP8: bool = True
     VLLM_SHARED_EXPERTS_SILU_MXFP8: bool = True
     VLLM_WO_A_L2_STRIPE_QUANT: bool = True
-    VLLM_PREFILL_WO_A_PLAN: str = "0"
+    VLLM_PREFILL_WO_A_PLAN: str = "1"
     VLLM_PREFILL_WQ_B_MODE: str = "0"
     VLLM_PREFILL_WQ_B_L2_STRIPE: str = "0"
     VLLM_PREFILL_WQ_B_L2_STRIPE_ROWS: str = "1024"
@@ -454,7 +454,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_MHC_OVERLAP_WGC: bool = True
     VLLM_DSV41_MHC_SKIP_NEXT_MIX: bool = True
     VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS: str = "3328"
-    VLLM_CAKE_FUSED_MXFP8: bool = False
+    VLLM_CAKE_FUSED_MXFP8: bool = True
     VLLM_CAKE_FUSED_MXFP8_DECODE: bool = True
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
@@ -528,7 +528,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
-    VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 0
+    VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 180
     VLLM_PCIE_DMA_MAX_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
@@ -2859,10 +2859,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_L2_PREFETCH_STREAM": lambda: (
         os.environ.get("VLLM_DSV41_L2_PREFETCH_STREAM", "0").lower() in ("true", "1")
     ),
-    # D16 Target 2: Vectorized 2D Q-RoPE + fast IEEE-754 KV MXFP8 footer insert
-    # (0=stock, 1=enabled: 1-CTA fused Prefill + 2D vec in-place Decode + fast pad).
+    # Vectorized 2D Q-RoPE + fast IEEE-754 KV MXFP8 footer insert on SM12x
+    # (0=stock, 1=enabled [default]: 1-CTA Prefill + 2D vec Decode + fast pad).
     "VLLM_DSV41_FAST_QROPE_FOOTER": lambda: int(
-        os.getenv("VLLM_DSV41_FAST_QROPE_FOOTER", "0")
+        os.getenv("VLLM_DSV41_FAST_QROPE_FOOTER", "1")
     ),
     # Use evict_first on streaming Prefill Q (M >= 1024) in D16 Q-RoPE footer kernel.
     "VLLM_DSV41_QROPE_PREFILL_EVICT": lambda: (
@@ -2879,10 +2879,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT", "0").lower()
         in ("true", "1")
     ),
-    # D18 Target 3: SM120 CuTe-DSL Persistent TMA Turnstile Split-K BF16
-    # ffn.gate router GEMM ("0"=stock, "1"/"cute"=SM120 CuTe-DSL TMA Turnstile
-    # Split-K, "cublaslt"=verified cuBLASLt tile=18 sk=12 fallback).
-    "VLLM_SM120_GATE_GEMM": lambda: os.getenv("VLLM_SM120_GATE_GEMM", "0"),
+    # SM120 CuTe-DSL Persistent TMA Split-K BF16 ffn.gate router GEMM
+    # ("0"=stock, "1"/"cute"=SM120 CuTe-DSL TMA Turnstile Split-K,
+    # "atomic"=deadlock-free atomic-FP32 split-K [default on SM120],
+    # "cublaslt"=verified cuBLASLt tile=18 sk=12 fallback).
+    "VLLM_SM120_GATE_GEMM": lambda: os.getenv("VLLM_SM120_GATE_GEMM", "atomic"),
     "VLLM_SM120_GATE_GEMM_MIN_M": lambda: int(
         os.getenv("VLLM_SM120_GATE_GEMM_MIN_M", "0")
     ),
@@ -3047,12 +3048,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_MHC_COEFF_MAX_M_TILES": lambda: int(
         os.environ.get("VLLM_DSV41_MHC_COEFF_MAX_M_TILES", "-1")
     ),
-    # D21-1: SM120 Humming GROUPED_MASKED Track 1A + 1P/5P Prefill tuning
+    # SM120 Humming GROUPED_MASKED Track 1A + 1P/5P Prefill tuning
     # refinement (raises prefill_cut to 128*E+1, fixes E<=18 sawtooth 48->64,
-    # extends 4->6 stage warp-spec upgrade to E<=128).
+    # extends 4->6 stage warp-spec upgrade to E<=128). Default ON on SM120.
     "VLLM_HUMMING_MASKED_TUNE": lambda: (
-        os.environ.get("VLLM_HUMMING_MASKED_TUNE", "0").strip().lower()
-        in ("true", "1", "yes", "on")
+        os.environ.get("VLLM_HUMMING_MASKED_TUNE", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # D22: SM120 large-E (E>=32) GROUPED_MASKED Prefill 48x256x128 2-CTA/SM
     # (ws=False, stg=2, use_tma_c=False): eliminates 3rd-tile quantization cliff
@@ -3062,12 +3063,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_HUMMING_MASKED_PREFILL_2CTA", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
-    # D21-2: SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
+    # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,
-    # and Prefill chunk threshold=1536 / chunk_rows=1024.
+    # and Prefill chunk threshold=1536 / chunk_rows=1024. Default ON on SM120.
     "VLLM_DSV41_MHC_POST_V2_PREFETCH": lambda: (
-        os.environ.get("VLLM_DSV41_MHC_POST_V2_PREFETCH", "0").strip().lower()
-        in ("true", "1", "yes", "on")
+        os.environ.get("VLLM_DSV41_MHC_POST_V2_PREFETCH", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # D22: PDL-chained FastTopk (1-CTA/row, 4-warp CuTe DSL) + FastAlign (1-CTA
     # SMEM-atomic block alignment) for Pure-TP8 SM120 decode up to 256 rows.
@@ -3075,13 +3076,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_TP_FAST_ROUTING", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
-    # D23-W1: SM120 mHC PostCollapseV2Prefetch full-M Decode dispatch
+    # SM120 mHC PostCollapseV2Prefetch full-M Decode dispatch
     # (closes 256 < M < 1024 V1 fallback on 156-SM GreenCtx, adds register-mean
     # write_aux=True for M <= 64 or M >= 160) and in-place residual in
-    # Prefill mhc_engram_fused_post_pre.
+    # Prefill mhc_engram_fused_post_pre. Default ON on SM120.
     "VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M": lambda: (
-        os.environ.get("VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M", "0").strip().lower()
-        in ("true", "1", "yes", "on")
+        os.environ.get("VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # D24 (#16): SM120 CuTe DSL PostOnlyV2Prefetch fast path for standalone
     # mhc_post sites (Engram layers, Target final _collapse, Boundary Encoder
@@ -3092,14 +3093,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_MHC_POST_CUTE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
-    # D28-B (#23): SM120 CuTe DSL single-kernel fusion of final-layer
+    # SM120 CuTe DSL single-kernel fusion of final-layer
     # mhc_post + hc_collapse + RMSNorm (PostCollapseV2Prefetch with
     # write_residual=False) for Target (PP last rank, no _mtp_hidden_buffer)
     # and DSpark (use_confidence_head=False), skipping dead [T, 4, H] DRAM
-    # round-trip. Default OFF.
+    # round-trip. Default ON on SM120.
     "VLLM_DSV41_FUSED_FINAL_MHC_NORM": lambda: (
-        os.environ.get("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "0").strip().lower()
-        in ("true", "1", "yes", "on")
+        os.environ.get("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # D26-A: SM120 Prefill mHC prenorm & post-collapse optimization.
     # Modes: 0|off (default, untouched), 1|fused|fused_bf16 (silicon-verified
@@ -3184,18 +3185,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES", "0") or 0
     ),
     "VLLM_DSPARK_FUSED_MARKOV": lambda: (
-        os.environ.get("VLLM_DSPARK_FUSED_MARKOV", "0").strip().lower()
-        in ("1", "true", "yes", "on")
+        os.environ.get("VLLM_DSPARK_FUSED_MARKOV", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": lambda: (
         os.environ.get("VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
     "VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE": lambda: (
-        os.environ.get("VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE", "0")
+        os.environ.get("VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE", "1")
         .strip()
         .lower()
-        in ("1", "true", "yes", "on")
+        not in ("0", "false", "no", "off")
     ),
     "VLLM_DSV41_OVERLAP_INDEXER_WQ_B": lambda: int(
         os.environ.get("VLLM_DSV41_OVERLAP_INDEXER_WQ_B", "0") or "0"
@@ -3204,10 +3205,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_OVERLAP_INDEXER_WQ_B_MAX_TOKENS", "1024") or "1024"
     ),
     "VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL": lambda: (
-        os.environ.get("VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL", "0")
+        os.environ.get("VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL", "1")
         .strip()
         .lower()
-        in ("1", "true", "yes", "on")
+        not in ("0", "false", "no", "off")
     ),
     "VLLM_DSV41_ENGRAM_ALWAYS_SORT": lambda: (
         os.environ.get("VLLM_DSV41_ENGRAM_ALWAYS_SORT", "1").strip().lower()
@@ -3253,7 +3254,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         not in ("0", "false", "no", "off")
     ),
     "VLLM_PREFILL_WO_A_PLAN": lambda: os.environ.get(
-        "VLLM_PREFILL_WO_A_PLAN", "0"
+        "VLLM_PREFILL_WO_A_PLAN", "1"
     ).strip(),
     "VLLM_PREFILL_WQ_B_MODE": lambda: os.environ.get(
         "VLLM_PREFILL_WQ_B_MODE", "0"
@@ -3329,8 +3330,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_DSV41_ENGRAM_WKV_HEAD_ROWS", "3328"
     ),
     "VLLM_CAKE_FUSED_MXFP8": lambda: (
-        os.environ.get("VLLM_CAKE_FUSED_MXFP8", "0").strip().lower()
-        in ("1", "true", "yes", "on")
+        os.environ.get("VLLM_CAKE_FUSED_MXFP8", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     "VLLM_CAKE_FUSED_MXFP8_DECODE": lambda: (
         os.environ.get("VLLM_CAKE_FUSED_MXFP8_DECODE", "1").strip().lower()
@@ -3709,7 +3710,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # routed to the split-K decode path (packed-KV sharded DCP calls routed to
     # the single-launch `sg` kernel run as one call).
     "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK": lambda: int(
-        os.getenv("VLLM_SPARSE_MLA_SM120_DECODE_CHUNK", "0")
+        os.getenv("VLLM_SPARSE_MLA_SM120_DECODE_CHUNK", "180")
     ),
     # Optional explicit cap in MiB for the FlashInfer B12X PCIe DMA ring slab.
     # 0 auto-sizes from max_num_batched_tokens * hidden_size * 2 rounded up to
