@@ -597,6 +597,86 @@ def test_b12x_warmup_merges_prefill_capture_sizes_and_bounds_sizes(
     assert 128 in seen_counts[0]
 
 
+def test_b12x_warmup_includes_decode_request_spec_ladder_sizes(monkeypatch) -> None:
+    import vllm.model_executor.warmup.b12x_warmup as warmup_mod
+    from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
+
+    seen_counts: list[tuple[int, ...]] = []
+
+    class Provider:
+        def get_b12x_warmup_unit(self, layer, token_counts, output_dtype):
+            seen_counts.append(token_counts)
+            return B12xWarmupUnit(
+                name="engram_wkv",
+                key=(type(self), layer.name, output_dtype),
+                compile=lambda: None,
+            )
+
+    layer = SimpleNamespace(name="engram_wkv", b12x_warmup_provider=Provider())
+    model = SimpleNamespace(modules=lambda: iter([layer]))
+    monkeypatch.setattr(
+        warmup_mod,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability_family=lambda family: family == 120,
+        ),
+    )
+    monkeypatch.setattr(warmup_mod.torch.accelerator, "synchronize", lambda: None)
+
+    worker_spec = SimpleNamespace(
+        get_model=lambda: model,
+        get_draft_model=lambda: None,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=512,
+            max_num_scheduled_tokens=None,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model_runner=SimpleNamespace(model_state=None),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                compile_sizes=None,
+                prefill_cudagraph_capture_token_sizes=[128, 256],
+                decode_cudagraph_capture_request_sizes=[28, 42, 160],
+            ),
+            speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        ),
+    )
+    b12x_warmup(cast(Any, worker_spec), [1, 8])
+    assert len(seen_counts) == 1
+    counts = seen_counts[0]
+    # 28 * (1..6) = [28, 56, 84, 112, 140, 168]; 42 * (1..6) = [42, 84, 126, 168, 210, 252]
+    for expected in (28, 42, 56, 84, 112, 126, 140, 160, 168, 210, 252, 320, 480):
+        assert expected in counts
+    # 160 * 4 = 640 > max_tokens (512) must be excluded.
+    assert 640 not in counts
+
+    # Without speculative_config, decode request sizes themselves (k=0) still warm.
+    seen_counts.clear()
+    worker_no_spec = SimpleNamespace(
+        get_model=lambda: model,
+        get_draft_model=lambda: None,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=200,
+            max_num_scheduled_tokens=None,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model_runner=SimpleNamespace(model_state=None),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                compile_sizes=None,
+                prefill_cudagraph_capture_token_sizes=None,
+                decode_cudagraph_capture_request_sizes=[42, 256],
+            ),
+            speculative_config=None,
+        ),
+    )
+    b12x_warmup(cast(Any, worker_no_spec), [1, 8])
+    assert len(seen_counts) == 1
+    assert 42 in seen_counts[0]
+    assert 256 not in seen_counts[0]
+
+
 def test_retain_b12x_programs_and_triton_kernels(monkeypatch) -> None:
     import contextlib
 

@@ -34,6 +34,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_ENGRAM_SHARD_WKV": "Shards the Engram `wkv` projection across "
     "TP ranks: changes layer construction.",
     "VLLM_ENGRAM_PREFETCH_MAX_CTAS": "Launch width of the Engram lookup kernel.",
+    "VLLM_ENGRAM_PREFETCH_BLOCK_R": "Per-CTA row tile size for background "
+    "host-offloaded Engram lookups.",
+    "VLLM_ENGRAM_SORT_MIN_ROWS": "Row threshold from which host-offloaded "
+    "Engram lookups sort indices before gather.",
+    "VLLM_ENGRAM_DEFER_MIN_TOKENS": "Minimum prefill token count to defer late "
+    "Engram prefetch to max(start_layer + 2, lid - 2) entry.",
     "VLLM_SPARSE_INDEXER_TP_SPLIT": "TP-split sparse attention indexer: changes "
     "indexer construction and decode.",
     "VLLM_SPARSE_MLA_SM120_DECODE_CHUNK": "Row chunking of the SM120 sparse MLA "
@@ -169,8 +175,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "copy and RDMA-first hybrid EP16/EP24 combine scheduling.",
     "VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS": "Symmetric degree cap on local LSA P2P "
     "peers per rank in FlashInfer RDMA buffers to guard against cross-switch cliffs.",
+    "VLLM_FLASHINFER_RDMA_GIN": "Bridges opt-in FlashInfer RDMA GIN optimization "
+    "level to FLASHINFER_RDMA_GIN for RDMA MoE buffers.",
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": "Overlaps next-layer mHC and QKV head "
     "projections with the deferred last chunk RDMA combine.",
+    "VLLM_D16_C_LAST_L2_PREFETCH": "Gates SM120 Mode-1 TMA L2 attention weight "
+    "prefetch during C(last) overlap (default enabled; 0 skips launch).",
     "VLLM_L2_PREFETCH_BLOCK_KB": "Per-CTA TMA bulk L2 prefetch block "
     "size in KiB (default 2048 KiB = 32 chunks, 1 warp).",
     "VLLM_DSV41_L2_PREFETCH_STREAM": "CG-safe side-stream offload for "
@@ -491,6 +501,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "host tables into huge pages.",
     "VLLM_ENGRAM_CUMEM_POSIX_FD": "Whether DP-shared Engram host tables use "
     "cuMem POSIX_FD sharing instead of /dev/shm; GPU views and graphs are the same.",
+    "VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA": "Selects per-NUMA vs node-wide "
+    "/dev/shm placement for DP-shared Engram host tables at startup; does not "
+    "alter compiled graphs, kernels, or processed weights.",
     "VLLM_KEEP_CHECKPOINT_PAGE_CACHE": "Controls Linux page-cache eviction of "
     "checkpoint shards during model loading; does not affect graphs or weights.",
     "VLLM_KEEP_CHECKPOINT_PAGE_CACHE_MIN_AVAIL_GIB": "Host MemAvailable GiB "

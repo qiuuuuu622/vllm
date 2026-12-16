@@ -183,6 +183,10 @@ if TYPE_CHECKING:
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
+    VLLM_ENGRAM_PREFETCH_BLOCK_R: int | None = None
+    VLLM_ENGRAM_SORT_MIN_ROWS: int | None = None
+    VLLM_ENGRAM_DEFER_MIN_TOKENS: int = 512
+    VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA: bool = False
     VLLM_ENGRAM_POOL_MASTER: str | None = None
     VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S: float = 5.0
     VLLM_ENGRAM_CUMEM_POSIX_FD: bool = True
@@ -338,6 +342,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE: bool = True
     VLLM_DSV41_OVERLAP_QKV_COMBINE: int = 0
+    VLLM_D16_C_LAST_L2_PREFETCH: bool = True
     VLLM_L2_PREFETCH_BLOCK_KB: int = 2048
     VLLM_DSV41_L2_PREFETCH_STREAM: bool = False
     VLLM_DSV41_FAST_QROPE_FOOTER: int = 1
@@ -402,6 +407,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_LSA_P2P: str = "0"
     VLLM_FLASHINFER_RDMA_LSA_FAST_COPY: bool = False
     VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS: int = 0
+    VLLM_FLASHINFER_RDMA_GIN: int = 0
     VLLM_SJF_ADAPTIVE_AGED: bool = False
     VLLM_SJF_ADAPTIVE_AGED_CONFIG: str = ""
     VLLM_PREFILL_POST_GEMM_QUANT: bool = False
@@ -1890,6 +1896,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENGRAM_PREFETCH_MAX_CTAS": lambda: int(
         os.getenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
     ),
+    # Optional override for the per-CTA row tile (`BLOCK_R`) of background
+    # host-offloaded Engram lookups. When unset, uses 32 (8 warps) on SM120 to
+    # double PCIe in-flight MLP at cap=8 without reserving extra SMs, else 16.
+    "VLLM_ENGRAM_PREFETCH_BLOCK_R": lambda: (
+        int(v)
+        if (v := os.getenv("VLLM_ENGRAM_PREFETCH_BLOCK_R")) is not None
+        and v.strip() != ""
+        else None
+    ),
+    # Optional override for the minimum host-offloaded Engram lookup row count
+    # from which indices are sorted before lookup. When unset, uses the
+    # platform default (8192 on SM120, 36864 on GB200, 32768 on ROCm).
+    # Negative values disable sorting.
+    "VLLM_ENGRAM_SORT_MIN_ROWS": lambda: (
+        int(v)
+        if (v := os.getenv("VLLM_ENGRAM_SORT_MIN_ROWS")) is not None and v.strip() != ""
+        else None
+    ),
+    # Minimum prefill token count to defer late Engram layers (e.g. L14) to
+    # `max(start_layer + 2, lid - 2)` entry instead of launching before L0.
+    "VLLM_ENGRAM_DEFER_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_ENGRAM_DEFER_MIN_TOKENS", "512")
+    ),
+    # Opt-in per-NUMA /dev/shm backing for DP-shared Engram host tables
+    # (one shared copy per host NUMA socket instead of one per node).
+    # Equivalent to EngramConfig.dp_shared_memory_per_numa=True.
+    "VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA": lambda: (
+        os.environ.get("VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     "VLLM_ENGRAM_POOL_MASTER": lambda: os.environ.get("VLLM_ENGRAM_POOL_MASTER"),
     # Maximum wall-clock seconds spent per table in synchronous MADV_COLLAPSE
     # during startup before falling back to MADV_HUGEPAGE (async khugepaged).
@@ -2847,6 +2883,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_OVERLAP_QKV_COMBINE": lambda: int(
         os.getenv("VLLM_DSV41_OVERLAP_QKV_COMBINE", "0")
     ),
+    # D16 Target 3: Enable SM120 TMA L2 attention-weight prefetch during C(last)
+    # overlap (default ON for backward compatibility; set 0 to skip cleanly).
+    "VLLM_D16_C_LAST_L2_PREFETCH": lambda: (
+        os.environ.get("VLLM_D16_C_LAST_L2_PREFETCH", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
     # D16 Target 3: Per-CTA TMA L2Prefetch block size in KiB (default
     # 2048 KiB = 32x64KiB chunks = 2 MiB/CTA, 1 warp: 15.9 us issue, 87.5% DRAM,
     # 0 regressions across C=22..86 us on M=12..288; 4096 KiB = max Track 1B
@@ -3469,6 +3511,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Turin cross-switch 40x P2P cliff even if NCCL_P2P_LEVEL=SYS. Default 0.
     "VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS": lambda: max(
         0, int(os.getenv("VLLM_FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS", "0"))
+    ),
+    # Opt-in FlashInfer RDMA GIN optimization selector bridged to
+    # FLASHINFER_RDMA_GIN before RdmaMoeAlltoAll construction when > 0
+    # and FLASHINFER_RDMA_GIN is not explicitly set. Default 0.
+    "VLLM_FLASHINFER_RDMA_GIN": lambda: max(
+        0, int(os.getenv("VLLM_FLASHINFER_RDMA_GIN", "0"))
     ),
     # D24 (#15): SLO-aware adaptive aged-lane escalation for residual_sjf
     # prefill scheduling. Smoothly ramps aged-lane budget share from

@@ -282,19 +282,34 @@ def test_engram_sm120_thresholds_and_default_cap(
         "is_device_capability_family",
         lambda fam, *_args: fam == 120,
     )
+    monkeypatch.delenv("VLLM_ENGRAM_SORT_MIN_ROWS", raising=False)
+    assert _engram_lookup_thresholds(torch.device("cpu")) == (8192, None)
+
+    monkeypatch.setenv("VLLM_ENGRAM_SORT_MIN_ROWS", "32768")
     assert _engram_lookup_thresholds(torch.device("cpu")) == (32768, None)
 
+    monkeypatch.setenv("VLLM_ENGRAM_SORT_MIN_ROWS", "-1")
+    assert _engram_lookup_thresholds(torch.device("cpu")) == (None, None)
+    monkeypatch.delenv("VLLM_ENGRAM_SORT_MIN_ROWS", raising=False)
+
     monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", raising=False)
+    monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_BLOCK_R", raising=False)
     assert _engram_lookup_launch_config(
         rows=264960, num_sms=188, cpu_offload=True, background=True
-    ) == (8, 16, 4)
+    ) == (8, 32, 8)
 
-    # Explicit environment override still takes precedence.
+    # Explicit environment overrides still take precedence.
     monkeypatch.setenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
     monkeypatch.setattr(engram_mod.envs, "VLLM_ENGRAM_PREFETCH_MAX_CTAS", 16)
     assert _engram_lookup_launch_config(
         rows=264960, num_sms=188, cpu_offload=True, background=True
-    ) == (16, 16, 4)
+    ) == (16, 32, 8)
+
+    monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", raising=False)
+    monkeypatch.setenv("VLLM_ENGRAM_PREFETCH_BLOCK_R", "16")
+    assert _engram_lookup_launch_config(
+        rows=264960, num_sms=188, cpu_offload=True, background=True
+    ) == (8, 16, 4)
 
 
 def test_run_layers_fires_deferred_engram_prep_before_layer(
@@ -303,13 +318,19 @@ def test_run_layers_fires_deferred_engram_prep_before_layer(
     events: list[str] = []
 
     class _FakeEngram:
-        def __init__(self, idx: int) -> None:
+        def __init__(self, idx: int, layer_id: int | None = None) -> None:
             self.layer_hash_index = idx
+            self.layer_id = layer_id
+            self._prefetch_stream = object() if layer_id is not None else None
 
         def prepare_embeddings(self, hashes: torch.Tensor) -> None:
             events.append(f"prep_{self.layer_hash_index}_{hashes.shape[0]}")
 
+    attn_in_flight: list[tuple[int, bool]] = []
+
     def _make_layer(lid: int):
+        attn = SimpleNamespace(_engram_in_flight=False)
+
         def _call(
             hidden,
             positions,
@@ -321,13 +342,16 @@ def test_run_layers_fires_deferred_engram_prep_before_layer(
             *_args,
             **_kwargs,
         ):
+            attn_in_flight.append((lid, bool(attn._engram_in_flight)))
             events.append(f"layer_{lid}")
             return hidden, residual, post_mix, res_mix, pre_mix, None
 
+        _call.attn = attn  # type: ignore[attr-defined]
         return _call
 
     model = DeepseekV4Model.__new__(DeepseekV4Model)
-    model.layers = [_make_layer(i) for i in range(4)]  # type: ignore[assignment]
+    torch.nn.Module.__init__(model)
+    model.layers = [_make_layer(i) for i in range(5)]  # type: ignore[assignment]
     model.aux_hidden_state_layers = ()
     model.use_sequence_parallel = False
     model.token_parallel_step = False
@@ -336,8 +360,10 @@ def test_run_layers_fires_deferred_engram_prep_before_layer(
 
     t = torch.zeros((2, 4))
     gathered = torch.zeros((2, 2, 3), dtype=torch.int64)
+    # Schedule layer_id=4 two layers early at idx=2: layers 2 & 3 see
+    # _engram_in_flight=True, and layer 4 clears it upon consumption.
     model._run_layers(
-        range(0, 4),
+        range(0, 5),
         t,
         torch.arange(2),
         None,
@@ -346,10 +372,17 @@ def test_run_layers_fires_deferred_engram_prep_before_layer(
         t,
         t,
         {},
-        deferred_engram_prep={2: [_FakeEngram(1)]},
+        deferred_engram_prep={2: [_FakeEngram(1, layer_id=4)]},
         gathered_engram_hashes=gathered,
     )
-    assert events == ["layer_0", "layer_1", "prep_1_2", "layer_2", "layer_3"]
+    assert events == ["layer_0", "layer_1", "prep_1_2", "layer_2", "layer_3", "layer_4"]
+    assert attn_in_flight == [
+        (0, False),
+        (1, False),
+        (2, True),
+        (3, True),
+        (4, False),
+    ]
 
 
 def test_engram_try_precompute_wkv_cublas_and_finish_from_precomputed_wkv(
@@ -401,7 +434,10 @@ def test_engram_try_precompute_wkv_cublas_and_finish_from_precomputed_wkv(
     cublas_calls: list[tuple[int, int]] = []
     cublas_result = [True]
 
-    def _fake_cublas_out(layer, x: torch.Tensor, out: torch.Tensor) -> bool:
+    def _fake_cublas_out(
+        layer, x: torch.Tensor, out: torch.Tensor, *, allow_capture: bool = False
+    ) -> bool:
+        del allow_capture
         assert layer is eng.wkv
         cublas_calls.append((int(x.shape[0]), int(out.shape[1])))
         if not cublas_result[0]:
@@ -632,7 +668,10 @@ def test_nvidia_model_engram_defer_last_combine_and_overlap_ordering(
     class _MockEngram:
         layer_hash_index = 0
 
-        def try_precompute_wkv_cublas(self, hash_ids: torch.Tensor):
+        def try_precompute_wkv_cublas(
+            self, hash_ids: torch.Tensor, *, allow_capture: bool = False
+        ):
+            del allow_capture
             events.append(f"precompute:{hash_ids.shape[0]}")
             if raise_in_precompute[0]:
                 raise RuntimeError("boom")
@@ -654,6 +693,7 @@ def test_nvidia_model_engram_defer_last_combine_and_overlap_ordering(
     layer.weight_prefetch = None
     layer.ampere_mhc = False
     layer.mhc_overlap_max_tokens = 0
+    layer._mhc_fuse_attn_mxfp8 = False
     layer.mhc_stream = None
     layer.fuse_mhc_all_reduce = False
     layer.use_sequence_parallel = False
@@ -666,6 +706,7 @@ def test_nvidia_model_engram_defer_last_combine_and_overlap_ordering(
     layer.hc_sinkhorn_iters = 1
     layer.attn_norm = SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-6)
 
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(dsv41_model, "has_pending_chunk_combine", lambda: True)
     monkeypatch.setattr(
         dsv41_model,

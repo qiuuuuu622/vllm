@@ -606,7 +606,16 @@ def _sm12x_prefill_shifted_post_pre(
 
     num_tokens, hc_mult, hidden_size = residual.shape
     pending = pop_pending_chunk_combine(x)
-    if pending is not None and (not x.is_contiguous() or num_tokens <= chunk_threshold):
+    can_defer_split = (
+        defer_tail_out is not None
+        and pending is not None
+        and x.is_contiguous()
+        and 0 < pending.ready_rows < num_tokens
+    )
+    if pending is not None and (
+        not x.is_contiguous()
+        or (num_tokens <= chunk_threshold and not can_defer_split)
+    ):
         wait_pending_chunk_combine(pending)
         pending = None
 
@@ -640,7 +649,7 @@ def _sm12x_prefill_shifted_post_pre(
         and envs.VLLM_PREFILL_QUANT_FUSION
         and envs.VLLM_DSV41_PREFILL_MHC_MXFP8
     )
-    if num_tokens <= chunk_threshold:
+    if num_tokens <= chunk_threshold and not can_defer_split:
         return _sm12x_prefill_shifted_post_pre_chunk(
             x_c,
             residual_c,

@@ -32,7 +32,7 @@ import zlib
 from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 import numpy as np
 import torch
@@ -122,25 +122,30 @@ ROW_PARALLEL_WKV_MAX_ROWS = 12
 def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | None]:
     """Host lookup thresholds on `device`: the rows from which to sort, and the
     tokens (max over DP ranks) from which to run inline. None disables that path."""
+    sort_min: int | None = None
+    inline_min: int | None = None
     if current_platform.is_cuda() and current_platform.is_device_capability_family(
         100, device.index or 0
     ):
         # Measured on GB200.
-        return 36864, 4096
-    if current_platform.is_cuda() and current_platform.is_device_capability_family(
+        sort_min, inline_min = 36864, 4096
+    elif current_platform.is_cuda() and current_platform.is_device_capability_family(
         120, device.index or 0
     ):
         # Measured on RTX PRO 6000 SM120 with a 94 GiB /dev/shm THP table:
         # sorting cuts lookup 11.6 -> 6.7 ms (-42%) and reduces concurrent
-        # b12x persistent GEMM drag +11.3 -> +1.7 ms at cap=8; Decode
-        # (<=12288 rows) stays unsorted.
-        return 32768, None
-    if current_platform.is_rocm():
+        # b12x persistent GEMM drag +11.3 -> +1.7 ms at cap=8. Lowering the
+        # sort floor to 8192 rows also covers mid-size prefill batches while
+        # keeping decode unsorted.
+        sort_min, inline_min = 8192, None
+    elif current_platform.is_rocm():
         # Measured on MI355X with a 94 GiB table: unsorted lookups from 49K rows
         # take 4x longer than sorted ones; never inline.
-        return 32768, None
-    # TODO: Add hand-tuned thresholds for other GPU families.
-    return None, None
+        sort_min, inline_min = 32768, None
+
+    if (override := envs.VLLM_ENGRAM_SORT_MIN_ROWS) is not None:
+        sort_min = override if override >= 0 else None
+    return sort_min, inline_min
 
 
 def _engram_lookup_launch_config(
@@ -155,19 +160,21 @@ def _engram_lookup_launch_config(
 
     Background lookups from host-offloaded UVA tables saturate GPU L2 MSHRs
     and stall concurrent main-stream kernels when launched across half the SMs
-    with 128-row tiles. Capping background host-table concurrency to
-    `block_r=16` and a small persistent grid keeps ~256 PCIe reads in flight
-    while leaving >90% of SMs and L2 MSHRs free for concurrent compute.
+    with 128-row tiles. Capping background host-table concurrency to a small
+    persistent grid keeps PCIe reads near the Little's Law knee while leaving
+    >90% of SMs and L2 MSHRs free for concurrent compute. On SM120, using
+    `block_r=32, num_warps=8` at `cap=8` doubles in-flight PCIe MLP (128 ->
+    256 rows) with zero extra SMs reserved.
     """
     half_sms = max(1, num_sms // 2)
     if background and cpu_offload:
+        is_sm120 = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        )
         if prefetch_max_ctas is not None:
             cap = prefetch_max_ctas
-        elif (
-            "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
-        ):
+        elif "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ and is_sm120:
             # Measured on RTX PRO 6000 SM120 with sorted 94 GiB /dev/shm lookup:
             # cap=8 cuts 4x b12x persistent GEMM drag +4.08 -> +1.69 ms (vs
             # +11.33 ms unsorted cap=16) and Cake Attention drag to +0.53 ms.
@@ -176,9 +183,16 @@ def _engram_lookup_launch_config(
             cap = envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
         if cap > 0:
             max_grid = min(half_sms, cap)
-            block_r = 16
+            block_r_override = envs.VLLM_ENGRAM_PREFETCH_BLOCK_R
+            if block_r_override is not None and block_r_override > 0:
+                block_r = block_r_override
+            elif is_sm120:
+                block_r = 32
+            else:
+                block_r = 16
+            num_warps = 8 if block_r >= 32 else 4
             grid = min(triton.cdiv(rows, block_r), max_grid)
-            return grid, block_r, 4
+            return grid, block_r, num_warps
     max_grid = half_sms if background else max(1, num_sms)
     block_r = 128 if rows >= 128 * max_grid else 16
     grid = min(triton.cdiv(rows, block_r), max_grid)
@@ -922,6 +936,15 @@ def _engram_lookup_kernel(
                 out_row[:, None] + scale_words[None, :], scale, mask=valid[:, None]
             )
         else:
+            # Issue BOTH row_weight and row_scales UVA loads BEFORE decoding
+            # `values`, so both PCIe host reads overlap in a single round-trip
+            # instead of serializing two ~160-cycle L1TEX scoreboard stalls.
+            scale = _triton_load_table_rows(
+                row_scales[:, None] + scale_idx[None, :],
+                owned[:, None],
+                0,
+                EVICT_FIRST,
+            )
             if PACKED_FP4:
                 # Even column in the low nibble. Load each packed byte once
                 # with coalesced vector reads, then interleave nibbles.
@@ -958,14 +981,6 @@ def _engram_lookup_kernel(
                     decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
                 else:
                     decoded = values.to(tl.float32)
-            # Load each block scale once (contiguous vector load) and broadcast
-            # in registers instead of repeating scalar scale loads QUANT_BLOCKx.
-            scale = _triton_load_table_rows(
-                row_scales[:, None] + scale_idx[None, :],
-                owned[:, None],
-                0,
-                EVICT_FIRST,
-            )
             # ue8m0 is a power of two, so its byte *is* the fp32 exponent field.
             scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
             scaled = tl.reshape(
@@ -1137,7 +1152,169 @@ def _format_numa_distribution(
     return dist
 
 
-def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
+def _bind_numa_node(address: int, num_bytes: int, numa_node: int) -> None:
+    """Prefer `numa_node` for pages faulted into a shared mapping.
+
+    Uses `mbind(MPOL_PREFERRED, nodemask={numa_node})` so pages faulted during
+    THP collapse or CUDA registration land on the GPU's local NUMA socket even
+    without `--numa-bind`, while avoiding hard OOM-kills if that socket runs
+    tight on memory.
+    """
+    if numa_node < 0:
+        return
+    sys_mbind = {"aarch64": 235, "x86_64": 237}.get(platform.machine())
+    if sys_mbind is None:
+        return
+    bits_per_ulong = ctypes.sizeof(ctypes.c_ulong) * 8
+    num_words = (numa_node // bits_per_ulong) + 1
+    nodemask = (ctypes.c_ulong * num_words)()
+    nodemask[numa_node // bits_per_ulong] = 1 << (numa_node % bits_per_ulong)
+    # Linux mbind evaluates (maxnode - 1) bits from nodemask.
+    maxnode = numa_node + 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if libc.syscall(
+        ctypes.c_long(sys_mbind),
+        ctypes.c_void_p(address),
+        ctypes.c_ulong(num_bytes),
+        ctypes.c_int(1),  # MPOL_PREFERRED
+        nodemask,
+        ctypes.c_ulong(maxnode),
+        ctypes.c_uint(0),
+    ):
+        logger.warning_once(
+            "Engram mbind(MPOL_PREFERRED, node=%d) failed; /dev/shm tables "
+            "follow the process memory policy: %s",
+            numa_node,
+            os.strerror(ctypes.get_errno()),
+        )
+
+
+def _read_sysfs_pci_numa_node(pci_bus_id: str) -> int | None:
+    """Read `/sys/bus/pci/devices/<bdf>/numa_node`, returning None if invalid."""
+    bdf = pci_bus_id.strip().lower()
+    if not bdf:
+        return None
+    parts = bdf.split(":")
+    if len(parts) == 3 and len(parts[0]) > 4:
+        bdf = f"{parts[0][-4:]}:{parts[1]}:{parts[2]}"
+    try:
+        node = int(Path(f"/sys/bus/pci/devices/{bdf}/numa_node").read_text().strip())
+        return node if node >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _local_gpu_numa_node() -> int:
+    """Determine this rank's local host NUMA node id, falling back to 0."""
+    device_idx = 0
+    try:
+        if torch.accelerator.is_available():
+            device_idx = int(torch.accelerator.current_device_index())
+    except Exception:
+        device_idx = 0
+
+    get_node = getattr(current_platform, "get_device_numa_node", None)
+    if callable(get_node):
+        try:
+            node = get_node(device_idx)
+            if isinstance(node, int) and node >= 0:
+                return node
+        except Exception:
+            pass
+
+    get_all_nodes = getattr(current_platform, "get_all_device_numa_nodes", None)
+    if callable(get_all_nodes):
+        try:
+            nodes = get_all_nodes()
+            if (
+                nodes is not None
+                and 0 <= device_idx < len(nodes)
+                and isinstance(nodes[device_idx], int)
+                and nodes[device_idx] >= 0
+            ):
+                return nodes[device_idx]
+        except Exception:
+            pass
+
+    if current_platform.is_cuda():
+        try:
+            props = torch.cuda.get_device_properties(device_idx)
+            domain = getattr(props, "pci_domain_id", None)
+            bus = getattr(props, "pci_bus_id", None)
+            dev = getattr(props, "pci_device_id", None)
+            if (
+                isinstance(domain, int)
+                and isinstance(bus, int)
+                and isinstance(dev, int)
+            ):
+                bdf = f"{domain:04x}:{bus:02x}:{dev:02x}.0"
+                node = _read_sysfs_pci_numa_node(bdf)
+                if node is not None:
+                    return node
+        except Exception:
+            pass
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is not None:
+        numa_bind_nodes = getattr(vllm_config.parallel_config, "numa_bind_nodes", None)
+        if (
+            numa_bind_nodes
+            and 0 <= device_idx < len(numa_bind_nodes)
+            and isinstance(numa_bind_nodes[device_idx], int)
+            and numa_bind_nodes[device_idx] >= 0
+        ):
+            return numa_bind_nodes[device_idx]
+
+    return 0
+
+
+class _NumaGroupInfo(NamedTuple):
+    """Per-rank membership within its host-NUMA slice of an Engram DP group."""
+
+    numa_node: int
+    rank_in_numa: int
+    world_size_in_numa: int
+    leader_rank: int
+    num_numa_nodes: int
+
+
+def _gather_group_numa_nodes(group: GroupCoordinator) -> list[int]:
+    """Gather each rank's local NUMA node across `group`."""
+    local_numa = _local_gpu_numa_node()
+    gathered: list[int] = [0] * group.world_size
+    torch.distributed.all_gather_object(gathered, local_numa, group=group.cpu_group)
+    return [int(n) for n in gathered]
+
+
+def _resolve_numa_group(group: GroupCoordinator) -> _NumaGroupInfo:
+    """Resolve this rank's NUMA-local group membership deterministically."""
+    numa_nodes = _gather_group_numa_nodes(group)
+    local_numa = numa_nodes[group.rank_in_group]
+    members = [r for r, node in enumerate(numa_nodes) if node == local_numa]
+    return _NumaGroupInfo(
+        numa_node=local_numa,
+        rank_in_numa=members.index(group.rank_in_group),
+        world_size_in_numa=len(members),
+        leader_rank=members[0],
+        num_numa_nodes=len(set(numa_nodes)),
+    )
+
+
+def _use_per_numa_dp_shm(per_numa: bool | None = None) -> bool:
+    """Whether DP-shared Engram tables should use one /dev/shm file per NUMA node."""
+    if per_numa is not None:
+        return bool(per_numa)
+    vllm_config = get_current_vllm_config_or_none()
+    engram_config = vllm_config.engram_config if vllm_config is not None else None
+    if engram_config is not None and engram_config.dp_shared_memory_per_numa:
+        return True
+    return bool(envs.VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA)
+
+
+def _log_shared_huge_pages(
+    mapping: memoryview, num_bytes: int, *, numa_node: int | None = None
+) -> None:
     """Report the share of a pinned /dev/shm table that huge pages back."""
     coverage = huge_page_mapped_bytes(mapping) / num_bytes
     numa_info = ""
@@ -1145,22 +1322,28 @@ def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
         addr = buffer_address(mapping)
         nodes = _parse_numa_maps_nodes(addr)
         if nodes:
-            numa_info = _format_numa_distribution(nodes, _current_device_numa_node())
+            local_node = (
+                numa_node if numa_node is not None else _current_device_numa_node()
+            )
+            numa_info = _format_numa_distribution(nodes, local_node)
     except (TypeError, ValueError):
         pass
+    scope = f" (NUMA {numa_node})" if numa_node is not None else ""
     numa_suffix = f" ({numa_info})" if numa_info else ""
     if coverage >= 0.99:
         logger.info(
-            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB%s",
+            "Engram /dev/shm table%s: huge pages back %.0f%% of %.1f GiB%s",
+            scope,
             100 * coverage,
             num_bytes / 2**30,
             numa_suffix,
         )
     else:
         logger.warning(
-            "Engram /dev/shm table: huge pages back %.0f%% of %.1f GiB%s; "
+            "Engram /dev/shm table%s: huge pages back %.0f%% of %.1f GiB%s; "
             "the rest uses base pages (MADV_COLLAPSE needs Linux 6.1+ and "
             "unfragmented per-NUMA headroom)",
+            scope,
             100 * coverage,
             num_bytes / 2**30,
             numa_suffix,
@@ -1168,9 +1351,10 @@ def _log_shared_huge_pages(mapping: memoryview, num_bytes: int) -> None:
 
 
 class DPSharedEngramStorage:
-    """Host weights shared by a node-local DP group with one writer: host-NUMA
-    cuMem (FABRIC or POSIX_FD) where supported, opt-in HIP VMM host memory on
-    ROCm, else a registered /dev/shm mapping."""
+    """Host weights shared by a node-local DP group with one writer per backing
+    table: host-NUMA cuMem (FABRIC or POSIX_FD) where supported, opt-in HIP VMM
+    host memory on ROCm, else a registered /dev/shm mapping (node-wide or per
+    host NUMA)."""
 
     def __init__(
         self,
@@ -1180,8 +1364,10 @@ class DPSharedEngramStorage:
         group: GroupCoordinator,
         packed_fp4: bool = False,
         use_thp: bool = False,
+        per_numa: bool = False,
     ) -> None:
         self.group = group
+        self.numa_node: int | None = None
         row_bytes = dim // 2 if packed_fp4 else dim
         weight_dtype = torch.uint8 if packed_fp4 else torch.float8_e4m3fn
         weight_bytes = num_rows * row_bytes
@@ -1191,22 +1377,34 @@ class DPSharedEngramStorage:
             weight = table[:weight_bytes].view(weight_dtype).view(-1, row_bytes)
             return weight, table[weight_bytes:].view(-1, dim // block_size)
 
+        numa_info = _resolve_numa_group(group) if per_numa else None
+        if numa_info is not None:
+            self.numa_node = numa_info.numa_node
+            self._is_writer = numa_info.rank_in_numa == 0
+        else:
+            self._is_writer = group.rank_in_group == 0
+
         views = None
-        if current_platform.is_cuda():
-            from vllm.models.deepseek_v41.nvidia.ops import engram_fabric_table
+        if not per_numa:
+            if current_platform.is_cuda():
+                from vllm.models.deepseek_v41.nvidia.ops import engram_fabric_table
 
-            views = engram_fabric_table.share_host_table(num_bytes, group)
-        elif current_platform.is_rocm():
-            from vllm.models.deepseek_v41.amd.ops import engram_host_table
+                views = engram_fabric_table.share_host_table(num_bytes, group)
+            elif current_platform.is_rocm():
+                from vllm.models.deepseek_v41.amd.ops import engram_host_table
 
-            views = engram_host_table.share_host_table(num_bytes, group)
+                views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
         # Weight cache daemons serve a /dev/shm table to engines by this file.
         self.backing_file: BinaryIO | None = None
         if views is None:
             host, gpu, self.backing_file = self.share_shm_file(
-                num_bytes, group, use_thp=use_thp
+                num_bytes,
+                group,
+                use_thp=use_thp,
+                per_numa=per_numa,
+                _numa_info=numa_info,
             )
         else:
             host, gpu = views
@@ -1215,41 +1413,127 @@ class DPSharedEngramStorage:
 
     @staticmethod
     def share_shm_file(
-        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
+        num_bytes: int,
+        group: GroupCoordinator,
+        *,
+        use_thp: bool = False,
+        per_numa: bool = False,
+        _numa_info: _NumaGroupInfo | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
-        """Map and register one /dev/shm file across a node-local DP group.
+        """Map and register one /dev/shm file across a node-local DP group
+        (or one backing file per host NUMA node when `per_numa=True`).
 
         Returns CPU and GPU views plus the open backing file handle (whose
         inode survives unlink). Raises on every rank, leaving nothing mapped
         or open, if any rank fails.
         """
+        numa_info = (
+            (_numa_info if _numa_info is not None else _resolve_numa_group(group))
+            if per_numa
+            else None
+        )
+        is_leader = (
+            numa_info.rank_in_numa == 0
+            if numa_info is not None
+            else group.rank_in_group == 0
+        )
+        slice_rank = (
+            numa_info.rank_in_numa if numa_info is not None else group.rank_in_group
+        )
+        slice_world_size = (
+            numa_info.world_size_in_numa if numa_info is not None else group.world_size
+        )
+
         with ExitStack() as stack:
-            path = error = None
+            path: str | None = None
+            error: str | None = None
             backing_file = None
-            if group.rank_in_group == 0 and not (error := _shm_shortfall(num_bytes)):
-                try:
-                    backing_file = stack.enter_context(
-                        tempfile.NamedTemporaryFile(prefix="vllm_engram_", dir=SHM_PATH)
-                    )
-                    backing_file.truncate(num_bytes)
-                    path = backing_file.name
-                except Exception as exc:
-                    error = describe_error(exc)
-            path, error = group.broadcast_object((path, error))
-            if error is not None:
-                raise RuntimeError(
-                    "Engram shared-memory creation failed on EDP rank 0: " + error
+            if numa_info is not None:
+                capacity_error = (
+                    _shm_shortfall(num_bytes * numa_info.num_numa_nodes)
+                    if group.rank_in_group == 0
+                    else None
                 )
+                capacity_error = group.broadcast_object(capacity_error)
+                if capacity_error is not None:
+                    raise RuntimeError(
+                        "Engram per-NUMA shared-memory creation failed on EDP rank 0: "
+                        + capacity_error
+                    )
+                if is_leader:
+                    try:
+                        backing_file = stack.enter_context(
+                            tempfile.NamedTemporaryFile(
+                                prefix="vllm_engram_",
+                                suffix=f"_numa{numa_info.numa_node}",
+                                dir=SHM_PATH,
+                            )
+                        )
+                        backing_file.truncate(num_bytes)
+                        path = backing_file.name
+                    except Exception as exc:
+                        error = describe_error(exc)
+                created: list[tuple[int, str | None, str | None]] = [
+                    (0, None, None)
+                ] * group.world_size
+                torch.distributed.all_gather_object(
+                    created,
+                    (numa_info.numa_node, path, error),
+                    group=group.cpu_group,
+                )
+                create_failures = "; ".join(
+                    f"EDP rank {rank} (NUMA {node}): {err}"
+                    for rank, (node, _, err) in enumerate(created)
+                    if err
+                )
+                if create_failures:
+                    raise RuntimeError(
+                        "Engram per-NUMA shared-memory creation failed: "
+                        + create_failures
+                    )
+                path = created[numa_info.leader_rank][1]
+                if path is None:
+                    raise RuntimeError(
+                        f"Engram per-NUMA shared-memory path missing for NUMA "
+                        f"{numa_info.numa_node} leader rank {numa_info.leader_rank}"
+                    )
+            else:
+                if group.rank_in_group == 0 and not (
+                    error := _shm_shortfall(num_bytes)
+                ):
+                    try:
+                        backing_file = stack.enter_context(
+                            tempfile.NamedTemporaryFile(
+                                prefix="vllm_engram_", dir=SHM_PATH
+                            )
+                        )
+                        backing_file.truncate(num_bytes)
+                        path = backing_file.name
+                    except Exception as exc:
+                        error = describe_error(exc)
+                path, error = group.broadcast_object((path, error))
+                if error is not None:
+                    raise RuntimeError(
+                        "Engram shared-memory creation failed on EDP rank 0: " + error
+                    )
+                assert path is not None
 
             mapping = None
             file: BinaryIO | None = None
+            error = None
             try:
                 file = stack.enter_context(open(path, "r+b"))
                 # Aligned, so huge pages back the table even with shmem THP off.
                 mapping = map_huge_page_aligned(file.fileno(), num_bytes)
+                if numa_info is not None:
+                    # Bind the shmem range to this rank's local NUMA node before
+                    # faulting or collapsing pages so every page stays socket-local.
+                    _bind_numa_node(
+                        buffer_address(mapping), num_bytes, numa_info.numa_node
+                    )
                 if use_thp:
                     # The collapse ends before any rank pins pages below.
-                    collapse_slice(mapping, group.rank_in_group, group.world_size)
+                    collapse_slice(mapping, slice_rank, slice_world_size)
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -1267,7 +1551,8 @@ class DPSharedEngramStorage:
             try:
                 owner = np.frombuffer(mapping, dtype=np.uint8)
                 pointer = owner.ctypes.data
-                _allow_any_numa_node(pointer, num_bytes)
+                if numa_info is None:
+                    _allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
                 result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
                 if result.value != 0:
@@ -1291,23 +1576,32 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            if use_thp and group.rank_in_group == 0:
-                _log_shared_huge_pages(mapping, num_bytes)
+            if use_thp and is_leader:
+                _log_shared_huge_pages(
+                    mapping,
+                    num_bytes,
+                    numa_node=numa_info.numa_node if numa_info is not None else None,
+                )
             gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
             stack.pop_all()
             return tensor, gpu_view, file
 
     @staticmethod
     def share_shm_table(  # unref: ignore[unused-method]
-        num_bytes: int, group: GroupCoordinator, *, use_thp: bool = False
+        num_bytes: int,
+        group: GroupCoordinator,
+        *,
+        use_thp: bool = False,
+        per_numa: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Map and register one /dev/shm file across a node-local DP group.
+        """Map and register one /dev/shm file across a node-local DP group
+        (or one per host NUMA node when `per_numa=True`).
 
         Returns CPU and GPU views of the file. Raises on every rank, leaving
         nothing mapped, if any rank fails.
         """
         host, gpu, backing = DPSharedEngramStorage.share_shm_file(
-            num_bytes, group, use_thp=use_thp
+            num_bytes, group, use_thp=use_thp, per_numa=per_numa
         )
         backing.close()
         return host, gpu
@@ -1323,7 +1617,7 @@ class DPSharedEngramStorage:
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
-        if self.group.rank_in_group == 0:
+        if self._is_writer:
             _engram_head_shard_weight_loader(param, loaded_weight)
         # Read order may differ across ranks. Equal load counts ensure all shared
         # weights are ready after the last weight-loader call returns.
@@ -1340,7 +1634,9 @@ class DPSharedEngramStorage:
         return self._views
 
 
-def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
+def can_share_engram_tables(
+    layout: EngramLayout, block_size: int = 32, *, per_numa: bool | None = None
+) -> bool:
     """Whether co-located DP replicas exist and can hold the full tables."""
     if get_engram_dp_size() == 1:
         logger.warning_once(
@@ -1353,9 +1649,14 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
     )
     group = get_engram_dp_group()
     assert group is not None
+    num_copies = (
+        len(set(_gather_group_numa_nodes(group)))
+        if _use_per_numa_dp_shm(per_numa)
+        else 1
+    )
     # Only the leader allocates, so every replica follows its check. /dev/shm
     # must fit even where cuMem will, since it is the fallback.
-    error = _shm_shortfall(num_bytes) if group.rank_in_group == 0 else None
+    error = _shm_shortfall(num_bytes * num_copies) if group.rank_in_group == 0 else None
     error = group.broadcast_object(error)
     if error is not None:
         logger.warning_once(
@@ -1448,6 +1749,7 @@ class ParallelEngramEmbedding(nn.Module):
         block_size: int = 32,
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
+        dp_shared_memory_per_numa: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
     ) -> None:
@@ -1459,6 +1761,7 @@ class ParallelEngramEmbedding(nn.Module):
         self.row_bytes = dim // 2 if packed_fp4 else dim
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
+        self.dp_shared_memory_per_numa = dp_shared_memory and dp_shared_memory_per_numa
         self.use_thp = use_thp
         self.dp_size = get_engram_dp_size()
         if dp_shared_memory:
@@ -1568,7 +1871,11 @@ class ParallelEngramEmbedding(nn.Module):
                 + (
                     ("HIP VMM" if current_platform.is_rocm() else "cuMem")
                     if self._shared_memory.huge_pages
-                    else "/dev/shm"
+                    else (
+                        f"/dev/shm (per-NUMA node {self._shared_memory.numa_node})"
+                        if self._shared_memory.numa_node is not None
+                        else "/dev/shm"
+                    )
                 ),
             )
 
@@ -1622,6 +1929,7 @@ class ParallelEngramEmbedding(nn.Module):
                 group,
                 self.packed_fp4,
                 use_thp=self.use_thp,
+                per_numa=self.dp_shared_memory_per_numa,
             )
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
@@ -3085,6 +3393,7 @@ class Engram(nn.Module):
         # take turns instead of jointly starving decoder compute of SMs.
         self._prefetch_stream = prefetch_stream
         self.layer_hash_index = layer_hash_index
+        self.layer_id = layout.layer_ids[layer_hash_index]
         self.dim = config.hidden_size
         self.hc_mult = config.hc_mult
         self.eps = config.rms_norm_eps
@@ -3198,12 +3507,18 @@ class Engram(nn.Module):
     ) -> ParallelEngramEmbedding:
         engram_config = get_current_vllm_config().engram_config
         assert engram_config is not None
+        dp_shared_memory = bool(engram_config.dp_shared_memory)
+        dp_shared_memory_per_numa = dp_shared_memory and (
+            bool(engram_config.dp_shared_memory_per_numa)
+            or bool(envs.VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA)
+        )
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
             cpu_offload=engram_config.cpu_offload,
-            dp_shared_memory=bool(engram_config.dp_shared_memory),
+            dp_shared_memory=dp_shared_memory,
+            dp_shared_memory_per_numa=dp_shared_memory_per_numa,
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
         )

@@ -575,6 +575,9 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
         allow_split_shared_experts: bool = True,
+        merge_shared_into_output: bool = False,
+        defer_output: torch.Tensor | None = None,
+        defer_ready_rows: int = 0,
         a1_scale: torch.Tensor | None = None,
         in_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
@@ -1414,6 +1417,78 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a_start < b_end and b_start < a_end
 
 
+def _can_slice_shared_experts_input(
+    se_input: torch.Tensor | QuantizedActivation | None,
+    num_local_tokens: int,
+    chunk_cap: int,
+) -> bool:
+    """Whether `se_input` can be sliced along row ranges `[start:end]` of size
+    `chunk_cap` for per-chunk expert-pipeline shared_experts overlap."""
+    if se_input is None:
+        return True
+    if isinstance(se_input, torch.Tensor):
+        return se_input.ndim >= 1 and se_input.size(0) == num_local_tokens
+    if not isinstance(se_input, QuantizedActivation):
+        return False
+    if (
+        se_input.data.ndim != 2
+        or se_input.data.size(0) != num_local_tokens
+        or len(se_input.orig_shape) < 1
+        or se_input.orig_shape[0] != num_local_tokens
+    ):
+        return False
+    if chunk_cap <= 0 or chunk_cap % 128 != 0:
+        return False
+    if se_input.scale2 is not None and not (
+        se_input.scale2.ndim == 0
+        or (se_input.scale2.ndim >= 1 and se_input.scale2.size(0) == num_local_tokens)
+    ):
+        return False
+    scale = se_input.scale
+    m_tiles = cdiv(num_local_tokens, 128)
+    m_padded = m_tiles * 128
+    if scale.ndim == 2 and scale.size(0) in (num_local_tokens, m_padded):
+        return True
+    if scale.ndim == 1 and scale.numel() > 0 and scale.numel() % m_tiles == 0:
+        return True
+    return False
+
+
+def _slice_shared_experts_input(
+    se_input: torch.Tensor | QuantizedActivation | None,
+    start: int,
+    end: int,
+    num_local_tokens: int,
+) -> torch.Tensor | QuantizedActivation | None:
+    """Slice a validated `shared_experts_input` onto `[start:end]`."""
+    if se_input is None:
+        return None
+    if isinstance(se_input, torch.Tensor):
+        return se_input[start:end]
+    assert isinstance(se_input, QuantizedActivation)
+    scale = se_input.scale
+    m_tiles = cdiv(num_local_tokens, 128)
+    if scale.ndim == 2:
+        if scale.size(0) == num_local_tokens:
+            sliced_scale = scale[start:end]
+        else:
+            sliced_scale = scale[start : cdiv(end, 128) * 128]
+    else:
+        tile_elems = scale.numel() // m_tiles
+        sliced_scale = scale[(start // 128) * tile_elems : cdiv(end, 128) * tile_elems]
+    scale2 = se_input.scale2
+    if scale2 is not None and scale2.ndim >= 1 and scale2.size(0) == num_local_tokens:
+        scale2 = scale2[start:end]
+    return QuantizedActivation(
+        data=se_input.data[start:end],
+        scale=sliced_scale,
+        orig_dtype=se_input.orig_dtype,
+        orig_shape=torch.Size((end - start, *se_input.orig_shape[1:])),
+        quant_key=se_input.quant_key,
+        scale2=scale2,
+    )
+
+
 @final
 class FusedMoEKernelModularImpl:
     def __init__(
@@ -2225,10 +2300,53 @@ class FusedMoEKernelModularImpl:
             if num_chunks > 1:
                 assert chunk_cap is not None
                 num_local_tokens = a1.size(0)
+                se_probe_input = (
+                    shared_experts_input if shared_experts_input is not None else a1
+                )
+                split_per_chunk_shared = (
+                    shared_experts is not None
+                    and bool(
+                        getattr(
+                            self.prepare_finalize,
+                            "_expert_pipeline_accumulate_shared_output",
+                            False,
+                        )
+                    )
+                    and _can_slice_shared_experts_input(
+                        shared_experts_input, num_local_tokens, chunk_cap
+                    )
+                    and shared_experts.uses_mk_internal_overlap(se_probe_input)
+                )
                 for chunk_idx in range(num_chunks):
                     start = min(chunk_idx * chunk_cap, num_local_tokens)
                     end = min((chunk_idx + 1) * chunk_cap, num_local_tokens)
                     is_last_chunk = chunk_idx == num_chunks - 1
+                    has_tokens = end > start
+                    chunk_se_input: torch.Tensor | QuantizedActivation | None
+                    if split_per_chunk_shared:
+                        chunk_se = shared_experts if has_tokens else None
+                        chunk_se_input = (
+                            _slice_shared_experts_input(
+                                shared_experts_input, start, end, num_local_tokens
+                            )
+                            if has_tokens
+                            else None
+                        )
+                        chunk_allow_split = has_tokens
+                        chunk_merge_shared = has_tokens
+                    else:
+                        chunk_se = shared_experts if is_last_chunk else None
+                        chunk_se_input = (
+                            shared_experts_input if is_last_chunk else None
+                        )
+                        chunk_allow_split = False
+                        chunk_merge_shared = False
+                    can_defer_last = (
+                        is_last_chunk
+                        and start > 0
+                        and has_tokens
+                        and (split_per_chunk_shared or shared_experts is None)
+                    )
                     self.prepare_finalize.run_expert_pipeline(
                         output=output[start:end],
                         a1=a1[start:end],
@@ -2241,13 +2359,14 @@ class FusedMoEKernelModularImpl:
                         local_num_experts=local_num_experts,
                         expert_map=expert_map,
                         fused_experts=self.fused_experts,
-                        shared_experts=shared_experts if is_last_chunk else None,
-                        shared_experts_input=(
-                            shared_experts_input if is_last_chunk else None
-                        ),
+                        shared_experts=chunk_se,
+                        shared_experts_input=chunk_se_input,
                         l2_prefetcher=pipeline_l2_prefetcher,
                         accumulate_shared_output=False,
-                        allow_split_shared_experts=False,
+                        allow_split_shared_experts=chunk_allow_split,
+                        merge_shared_into_output=chunk_merge_shared,
+                        defer_output=output if can_defer_last else None,
+                        defer_ready_rows=start if can_defer_last else 0,
                         a1_scale=None if a1_scale is None else a1_scale[start:end],
                         in_dtype=in_dtype,
                     )

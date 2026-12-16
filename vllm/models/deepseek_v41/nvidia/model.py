@@ -1612,9 +1612,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         stream (reusing the hardware compute GreenCtx `compute_stream` when
         active and idle) and returns a completion event that the caller MUST
         join on the current stream before `self.attn` (100% FULL CG safe).
+        Set `VLLM_D16_C_LAST_L2_PREFETCH=0` to skip cleanly.
         """
         if (
-            not current_platform.is_cuda()
+            not envs.VLLM_D16_C_LAST_L2_PREFETCH
+            or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
         ):
             return None
@@ -1643,28 +1645,35 @@ class DeepseekV4DecoderLayer(nn.Module):
             return None
 
         if envs.VLLM_DSV41_L2_PREFETCH_STREAM:
-            side_stream = getattr(self, "_l2_prefetch_stream", None)
-            if side_stream is None:
-                if torch.cuda.is_current_stream_capturing():
+            from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+            from vllm.forward_context import in_piecewise_cudagraph
+
+            if (
+                not in_piecewise_cudagraph()
+                and BreakableCUDAGraphCapture.current() is None
+            ):
+                side_stream = getattr(self, "_l2_prefetch_stream", None)
+                if side_stream is None:
+                    if torch.cuda.is_current_stream_capturing():
+                        table.launch()
+                        return None
+                    dev = table._addrs.device
+                    side_stream = self._resolve_l2_prefetch_side_stream(dev)
+                    self._l2_prefetch_stream = side_stream
+                    self._l2_pf_start_ev = torch.cuda.Event()
+                    self._l2_pf_done_ev = torch.cuda.Event()
+                cur = torch.cuda.current_stream()
+                if side_stream is cur:
                     table.launch()
                     return None
-                dev = table._addrs.device
-                side_stream = self._resolve_l2_prefetch_side_stream(dev)
-                self._l2_prefetch_stream = side_stream
-                self._l2_pf_start_ev = torch.cuda.Event()
-                self._l2_pf_done_ev = torch.cuda.Event()
-            cur = torch.cuda.current_stream()
-            if side_stream is cur:
-                table.launch()
-                return None
-            start_ev = self._l2_pf_start_ev
-            done_ev = self._l2_pf_done_ev
-            start_ev.record(cur)
-            side_stream.wait_event(start_ev)
-            with torch.cuda.stream(side_stream):
-                table.launch()
-                done_ev.record(side_stream)
-            return done_ev
+                start_ev = self._l2_pf_start_ev
+                done_ev = self._l2_pf_done_ev
+                start_ev.record(cur)
+                side_stream.wait_event(start_ev)
+                with torch.cuda.stream(side_stream):
+                    table.launch()
+                    done_ev.record(side_stream)
+                return done_ev
 
         table.launch()
         return None
@@ -3691,7 +3700,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     )
                     # --- D17_DEFER_LATE_ENGRAM ---
                     # Any Engram layer with an active `_prefetch_stream` can
-                    # defer L14 lookup to L13 entry (not only dp_shared_memory).
+                    # defer L14 lookup to L12 entry (max(start_layer + 2, lid - 2))
+                    # for 2x overlap slack (not only dp_shared_memory).
                     can_defer_late_engram = (
                         decode_step is None
                         and not dbo_enabled()
@@ -3700,7 +3710,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             and torch.cuda.is_current_stream_capturing()
                         )
                         and not in_piecewise_cudagraph()
-                        and positions.shape[0] >= 1024
+                        and positions.shape[0] >= envs.VLLM_ENGRAM_DEFER_MIN_TOKENS
                     )
                     engram_layer_end = (
                         self.encoder_only_boundary_layer
@@ -3725,9 +3735,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 if deferred_engram_prep is None:
                                     deferred_engram_prep = {}
                                     gathered_engram_hashes = gathered_hashes
-                                deferred_engram_prep.setdefault(lid - 1, []).append(
-                                    engram
-                                )
+                                defer_start_lid = max(self.start_layer + 2, lid - 2)
+                                deferred_engram_prep.setdefault(
+                                    defer_start_lid, []
+                                ).append(engram)
                             else:
                                 engram.prepare_embeddings(
                                     gathered_hashes[:, engram.layer_hash_index]
@@ -3985,10 +3996,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         engram.prepare_embeddings(
                             gathered_engram_hashes[:, engram.layer_hash_index]
                         )
-                        if engram._prefetch_stream is not None:
+                        if getattr(engram, "_prefetch_stream", None) is not None:
                             if in_flight_engram_lids is None:
                                 in_flight_engram_lids = set()
-                            in_flight_engram_lids.add(idx + 1)
+                            engram_lid = getattr(engram, "layer_id", None)
+                            in_flight_engram_lids.add(
+                                engram_lid if engram_lid is not None else idx + 1
+                            )
             if in_flight_engram_lids is not None:
                 in_flight_engram_lids.discard(idx)
             if not torch.compiler.is_compiling():

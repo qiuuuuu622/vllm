@@ -852,8 +852,9 @@ def apply_rdma_combine_micro_and_lsa_env(
     lsa_p2p: str | None = None,
     lsa_fast_copy: bool | None = None,
     lsa_max_local_peers: int | None = None,
+    rdma_gin: int | None = None,
 ) -> dict[str, str]:
-    """Bridge opt-in vLLM D26/D27 RDMA combine micro & LSA P2P selectors to
+    """Bridge opt-in vLLM RDMA combine micro, LSA P2P, and GIN selectors to
     FlashInfer env vars before ``RdmaMoeAlltoAll`` construction.
 
     Explicit ``FLASHINFER_*`` env vars already set in ``env`` always take
@@ -885,6 +886,7 @@ def apply_rdma_combine_micro_and_lsa_env(
         if lsa_max_local_peers is None
         else int(lsa_max_local_peers)
     )
+    gin_val = int(envs.VLLM_FLASHINFER_RDMA_GIN) if rdma_gin is None else int(rdma_gin)
 
     desired: dict[str, str] = {}
     if micro_val in ("1", "true", "on", "yes", "auto"):
@@ -914,6 +916,8 @@ def apply_rdma_combine_micro_and_lsa_env(
         desired["FLASHINFER_RDMA_LSA_FAST_COPY"] = "1"
     if max_local_peers_val > 0:
         desired["FLASHINFER_RDMA_LSA_MAX_LOCAL_PEERS"] = str(max_local_peers_val)
+    if gin_val > 0:
+        desired["FLASHINFER_RDMA_GIN"] = str(gin_val)
 
     applied: dict[str, str] = {}
     for key, value in desired.items():
@@ -2677,6 +2681,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
         allow_split_shared_experts: bool = True,
+        merge_shared_into_output: bool = False,
+        defer_output: torch.Tensor | None = None,
+        defer_ready_rows: int = 0,
         a1_scale: torch.Tensor | None = None,
         in_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
@@ -3614,7 +3621,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                 shared_mid = None
                 if (
-                    want_accumulate_shared
+                    (want_accumulate_shared or merge_shared_into_output)
                     and split_shared_out.shape == combine_out.shape
                     and split_shared_out.dtype == combine_out.dtype
                     and split_shared_out.device == combine_out.device
@@ -3624,6 +3631,23 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 else:
                     shared_experts.restore_output(split_shared_out)
                     split_shared_out = None
+            elif (
+                merge_shared_into_output
+                and shared_experts is not None
+                and not c0_accumulate
+            ):
+                ready_shared = shared_experts.pop_ready_output()
+                if ready_shared is not None:
+                    if (
+                        ready_shared.shape == combine_out.shape
+                        and ready_shared.dtype == combine_out.dtype
+                        and ready_shared.device == combine_out.device
+                        and ready_shared.is_contiguous()
+                    ):
+                        split_shared_out = ready_shared
+                        merge_split_shared = True
+                    else:
+                        shared_experts.restore_output(ready_shared)
 
             c_last_off_compute = (
                 (unchain_active and effective_c_last_stream is not compute_stream)
@@ -3639,11 +3663,20 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     and c_last_stream is not compute_stream
                 )
             )
+            defer_env_on = envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0 or (
+                defer_ready_rows > 0 and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE > 0
+            )
             want_decode_defer = (
                 bool(getattr(self, "_expert_pipeline_defer_last_combine", False))
-                and envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
+                and defer_env_on
                 and c_last_off_compute
                 and (c0_accumulate or merge_split_shared or shared_experts is None)
+            )
+            pending_tensor = defer_output if defer_output is not None else combine_out
+            pending_ready_rows = (
+                defer_ready_rows
+                if (defer_output is not None and defer_ready_rows > 0)
+                else 0
             )
             if want_decode_defer and (unchain_active or merge_split_shared):
                 if not split_shared_overlap or run_shared_on_moe_stream:
@@ -3663,6 +3696,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
                 _keepalive: tuple[Any, ...] = (
                     combine_out,
+                    pending_tensor,
                     stage_outs,
                     wave_ids,
                     weights_f32,
@@ -3694,8 +3728,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
                 register_pending_chunk_combine(
                     PendingChunkCombine(
-                        tensor_data_ptr=combine_out.data_ptr(),
-                        ready_rows=0,
+                        tensor_data_ptr=pending_tensor.data_ptr(),
+                        ready_rows=pending_ready_rows,
                         done_event=_UnchainDeferredJoin(
                             _join_events, combine_out, _reduce_extras
                         ),
@@ -3712,11 +3746,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 compute_stream.wait_event(self._ev_wave_moe[num_waves - 1])
                 register_pending_chunk_combine(
                     PendingChunkCombine(
-                        tensor_data_ptr=combine_out.data_ptr(),
-                        ready_rows=0,
+                        tensor_data_ptr=pending_tensor.data_ptr(),
+                        ready_rows=pending_ready_rows,
                         done_event=self._ev_wave_c[num_waves - 1],
                         keepalive=(
                             combine_out,
+                            pending_tensor,
                             wave_ids,
                             weights_f32,
                             d_results,

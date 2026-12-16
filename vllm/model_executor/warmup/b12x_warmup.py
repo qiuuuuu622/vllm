@@ -75,6 +75,14 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
     prefill_capture_sizes = (
         getattr(compilation_config, "prefill_cudagraph_capture_token_sizes", None) or ()
     )
+    decode_req_sizes = (
+        getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+        or ()
+    )
+    speculative_config = getattr(worker.vllm_config, "speculative_config", None)
+    max_spec = max(
+        0, int(getattr(speculative_config, "num_speculative_tokens", None) or 0)
+    )
     model_state = getattr(getattr(worker, "model_runner", None), "model_state", None)
     inner_sizes = (
         model_state.inner_cudagraph_capture_sizes()
@@ -87,10 +95,18 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
     max_num_scheduled_tokens = worker.scheduler_config.max_num_scheduled_tokens
     if max_num_scheduled_tokens is not None:
         max_tokens = max(max_tokens, max_num_scheduled_tokens)
+    decode_spec_token_sizes = [
+        req * (1 + k)
+        for req in decode_req_sizes
+        if isinstance(req, int) and not isinstance(req, bool) and req > 0
+        for k in range(0, max_spec + 1)
+        if 0 < req * (1 + k) <= max_tokens
+    ]
     serving_sizes = [
         max_num_batched_tokens,
         *cudagraph_capture_sizes,
         *prefill_capture_sizes,
+        *decode_spec_token_sizes,
         *inner_sizes,
         *(size for size in (320, 384) if size <= max_tokens),
         *(size for size in compile_sizes if isinstance(size, int)),
