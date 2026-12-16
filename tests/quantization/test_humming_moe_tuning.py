@@ -1072,8 +1072,9 @@ def test_sm120_grouped_masked_mxfp8_mxfp4_e6_preserves_single_wave_sk0(
             use_f16_accum=False,
             use_batch_invariant=False,
         )
-    # 0.75 * 6 * 64 = 288 -> M=288 disables Stream-K, M=289 keeps Stream-K.
+    # 0.75 * 6 * 64 + 1 = 289 -> M<=289 disables Stream-K, M=290 keeps Stream-K.
     assert _lookup(refined, 288)["use_stream_k"] is False
     assert _lookup(refined, 288)["num_stages"] == 6
-    assert _lookup(refined, 289)["use_stream_k"] is True
-    assert _lookup(refined, 289)["num_stages"] == 6
+    assert _lookup(refined, 289)["use_stream_k"] is False
+    assert _lookup(refined, 290)["use_stream_k"] is True
+    assert _lookup(refined, 290)["num_stages"] == 6
