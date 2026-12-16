@@ -329,3 +329,56 @@ def test_dp_sync_full_overflow_to_piecewise_clears_decode_hints():
     assert full_sync is not None
     assert full_sync.uniform_token_count == 1
     assert full_sync.max_query_len == 1
+
+
+def test_sync_cudagraph_extra_dp_sync_values() -> None:
+    """Piggybacked `extra_dp_sync_values` ride inside the single DP
+    `cpu_all_reduce_` collective and are returned full-width on `DPSyncState`."""
+    manager = _FakeFullAndPiecewiseManager(
+        full_sizes=(4, 8), piecewise_sizes=(4, 8, 64)
+    )
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def fake_all_reduce(tensor) -> None:
+        seen_shapes.append(tuple(tensor.shape))
+        tensor[0][1] = 12
+        tensor[1][1] = CUDAGraphMode.NONE.value
+        tensor[2][1] = 0
+        tensor[3][1] = 12
+        tensor[4][1] = 0
+        tensor[5][1] = 1
+        tensor[6][1] = 0
+        tensor[7][1] = -1
+        # Peer rank 1 votes boundary-skip rows 8..16.
+        peer_extra = [1, 0, 1, 12, 0, 1, 0, 0, 0]
+        for idx, val in enumerate(peer_extra):
+            tensor[8 + idx][1] = val
+
+    local_extra = [0, 1, 4, 4, 0, 4, 1, 1, 0]
+    local_full = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=4,
+        num_reqs=4,
+        uniform_token_count=1,
+        max_query_len=1,
+    )
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = fake_all_reduce
+        desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=manager,  # type: ignore[arg-type]
+            desired_batch_desc=local_full,
+            num_tokens=4,
+            num_reqs=4,
+            uniform_token_count=1,
+            max_query_len=1,
+            dp_size=2,
+            dp_rank=0,
+            extra_dp_sync_values=local_extra,
+        )
+    assert seen_shapes == [(17, 2)]
+    assert desc.cg_mode == CUDAGraphMode.NONE
+    assert sync is not None
+    assert sync.extra_dp_sync is not None
+    assert sync.extra_dp_sync.shape == (9, 2)
+    assert sync.extra_dp_sync[:, 0].tolist() == local_extra
+    assert sync.extra_dp_sync[:, 1].tolist() == [1, 0, 1, 12, 0, 1, 0, 0, 0]

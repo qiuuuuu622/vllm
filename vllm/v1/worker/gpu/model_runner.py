@@ -120,7 +120,10 @@ from vllm.v1.worker.gpu.attn_utils import (
     supports_varlen_decode_cudagraphs,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.buffer_utils import (
+    PinnedH2DBufferPool,
+    set_default_max_concurrency,
+)
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -376,6 +379,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
+        )
+        # Pre-allocated pinned H2D ring buffers for per-step batch metadata,
+        # avoiding per-step CachingHostAllocator / cudaHostAlloc stalls.
+        self._idx_mapping_h2d_pool = PinnedH2DBufferPool(
+            self.max_num_reqs, dtype=torch.int64
+        )
+        self._cu_num_logits_h2d_pool = PinnedH2DBufferPool(
+            self.max_num_reqs + 1, dtype=torch.int32
+        )
+        self._query_start_loc_h2d_pool = PinnedH2DBufferPool(
+            self.max_num_reqs + 1, dtype=torch.int32
         )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
@@ -1704,8 +1718,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
+        idx_pool = getattr(self, "_idx_mapping_h2d_pool", None)
+        idx_mapping = (
+            idx_pool.copy_to_device(idx_mapping_np, device=self.device)
+            if idx_pool is not None
+            else async_tensor_h2d(idx_mapping_np, device=self.device, dtype=torch.int64)
         )
         num_reqs = len(req_ids)
 
@@ -1739,7 +1756,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            cu_pool = getattr(self, "_cu_num_logits_h2d_pool", None)
+            cu_num_logits = (
+                cu_pool.copy_to_device(cu_num_logits_np, device=self.device)
+                if cu_pool is not None
+                else async_tensor_h2d(cu_num_logits_np, device=self.device)
+            )
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1773,7 +1795,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        qsl_pool = getattr(self, "_query_start_loc_h2d_pool", None)
+        if qsl_pool is not None:
+            qsl_pool.copy_to_device(query_start_loc_np, out=query_start_loc)
+        else:
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -2242,6 +2268,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else scheduler_output.num_spec_tokens_to_schedule
         )
         scheduler_config = getattr(self, "scheduler_config", None)
+        extra_dp_sync_values = (
+            self.model_state.get_extra_dp_sync_values(
+                batch_req_state, num_toks, dummy_run
+            )
+            if self.dp_size > 1 and self.pcp_manager is None and not is_profile
+            else None
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2266,6 +2299,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sync_num_spec_tokens_max=bool(
                 scheduler_config is not None and scheduler_config.async_scheduling
             ),
+            extra_dp_sync_values=extra_dp_sync_values,
+        )
+        self.model_state.on_dp_sync(
+            dp_sync_state, num_ubatches=batch_desc.num_ubatches
         )
 
         if batch_desc.num_tokens == 0:

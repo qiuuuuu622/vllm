@@ -1808,6 +1808,9 @@ def _batched_compute_dspark_noncausal_swa_meta_kernel(
         tl.store(out_row_ptr + offset, slot_ids, mask=offset < index_width)
 
 
+_SWA_I64_UPLOAD_POOLS: dict[int | None, Any] = {}
+
+
 def _get_cached_i64_tables(
     device: torch.device,
     key: tuple[Any, ...],
@@ -1819,7 +1822,20 @@ def _get_cached_i64_tables(
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         # Never allocate / HtoD-copy inside CUDA graph capture; warmup ran first.
         return None
-    tables = tuple(torch.tensor(r, dtype=torch.int64, device=device) for r in rows)
+    if rows and device.type == "cuda":
+        # Pack all pointer/stride rows into ONE pinned async H2D transfer
+        # instead of 10 sequential pageable `torch.tensor(..., device=device)`
+        # calls that drain the CUDA stream on every cache miss.
+        from vllm.v1.worker.gpu.buffer_utils import PinnedH2DBufferPool
+
+        packed = np.asarray(rows, dtype=np.int64)
+        pool = _SWA_I64_UPLOAD_POOLS.get(device.index)
+        if pool is None:
+            pool = PinnedH2DBufferPool(max(256, int(packed.size)), dtype=torch.int64)
+            _SWA_I64_UPLOAD_POOLS[device.index] = pool
+        tables = tuple(pool.copy_to_device(packed, device=device).unbind(0))
+    else:
+        tables = tuple(torch.tensor(r, dtype=torch.int64, device=device) for r in rows)
     if len(_SWA_PTR_CACHE) > 2048:
         _SWA_PTR_CACHE.clear()
     _SWA_PTR_CACHE[key] = tables

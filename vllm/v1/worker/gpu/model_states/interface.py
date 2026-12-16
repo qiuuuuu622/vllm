@@ -151,6 +151,20 @@ class ModelState(ABC):
         """Whether a step must run single-batch instead of DBO microbatching."""
         return False
 
+    def get_extra_dp_sync_values(
+        self,
+        batch_req_state: Any,
+        num_tokens: int,
+        dummy_run: bool,
+    ) -> tuple[int, ...] | None:
+        """Optional per-rank int32 vector to piggyback onto the step's primary
+        DP `cpu_all_reduce_` collective, avoiding a second cross-node barrier."""
+        return None
+
+    def on_dp_sync(self, dp_sync_state: Any, num_ubatches: int = 1) -> None:
+        """Receive the step's `DPSyncState` right after DP coordination."""
+        return None
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 

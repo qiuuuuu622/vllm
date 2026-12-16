@@ -27,6 +27,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -432,6 +433,58 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
+    def _gather_sample_hidden_for_logits(
+        self,
+        head_hidden: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Gather `head_hidden[indices]` and, when the draft LM head uses the
+        b12x dynamic NVFP4 W4A4 fast path directly on `head_hidden`, fuse the
+        dynamic activation scale reduction into the same pass."""
+        lm_head = getattr(self.model, "lm_head", None)
+        if (
+            lm_head is not None
+            and getattr(lm_head, "b12x_nvfp4_use_dynamic_a4", False)
+            and getattr(
+                getattr(self.model, "model", None), "fuse_final_mhc_norm", False
+            )
+            and head_hidden.dtype == torch.bfloat16
+            and head_hidden.ndim == 2
+            and head_hidden.stride(1) == 1
+            and indices.ndim == 1
+            and int(indices.shape[0])
+            > int(getattr(lm_head, "b12x_nvfp4_a16_max_tokens", 0))
+            and not torch.compiler.is_compiling()
+        ):
+            from vllm.model_executor.kernels.linear.nvfp4.b12x import (
+                _get_nvfp4_amax_state,
+                gather_and_compute_dynamic_nvfp4_act_scale_inv,
+            )
+            from vllm.triton_utils import HAS_TRITON
+
+            if not head_hidden.is_cuda or HAS_TRITON:
+                return gather_and_compute_dynamic_nvfp4_act_scale_inv(
+                    head_hidden,
+                    indices,
+                    state_buf=_get_nvfp4_amax_state(lm_head, head_hidden.device),
+                )
+        return head_hidden[indices], None
+
+    def _draft_lm_head_act_scale_ctx(
+        self,
+        sample_hidden: torch.Tensor,
+        act_scale_inv: torch.Tensor | None,
+    ):
+        if act_scale_inv is None:
+            return nullcontext()
+        from vllm.model_executor.kernels.linear.nvfp4.b12x import (
+            precomputed_nvfp4_act_scale_inv,
+        )
+
+        return precomputed_nvfp4_act_scale_inv(
+            self.model.lm_head, sample_hidden, act_scale_inv
+        )
+
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
@@ -461,9 +514,12 @@ class DSparkSpeculator(DFlashSpeculator):
         # Sequential Markov sampling over the backbone's output hidden states.
         num_sample = num_reqs * n_spec
         # Per-(req, position) head hidden, ordered (req, step).
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        sample_hidden, act_scale_inv = self._gather_sample_hidden_for_logits(
+            head_hidden, self.sample_indices[:num_sample]
+        )
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
+        with self._draft_lm_head_act_scale_ctx(sample_hidden, act_scale_inv):
+            base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
@@ -643,8 +699,11 @@ class DSparkSpeculator(DFlashSpeculator):
         # Re-shard the draft logits from the vocab dimension to the batch dimension.
         # Afterwards, each rank holds the full-vocab logits of its own requests.
         # Padding slots read request 0's rows, and their results are discarded.
-        send_hidden = head_hidden[self.sample_indices[send_rows_flat]]
-        local_logits = self.compute_draft_logits_local(send_hidden, 0)
+        send_hidden, act_scale_inv = self._gather_sample_hidden_for_logits(
+            head_hidden, self.sample_indices[send_rows_flat]
+        )
+        with self._draft_lm_head_act_scale_ctx(send_hidden, act_scale_inv):
+            local_logits = self.compute_draft_logits_local(send_hidden, 0)
         num_local_rows = capacity * n_spec
         base_logits = all_to_all_vocab_shards(
             local_logits, [num_local_rows] * tp_size, num_local_rows
@@ -690,8 +749,11 @@ class DSparkSpeculator(DFlashSpeculator):
         assert self._draft_topk is not None
         n_spec = getattr(self, "num_draft_steps", self.num_speculative_steps)
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
-        base_logits = self.model.compute_draft_logits(sample_hidden)
+        sample_hidden, act_scale_inv = self._gather_sample_hidden_for_logits(
+            head_hidden, self.sample_indices[:num_sample]
+        )
+        with self._draft_lm_head_act_scale_ctx(sample_hidden, act_scale_inv):
+            base_logits = self.model.compute_draft_logits(sample_hidden)
         base_logits = base_logits.view(num_reqs, n_spec, -1)
         base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
         # Reuse the dense backbone output as the normal sampler's input. Fill
@@ -750,10 +812,13 @@ class DSparkSpeculator(DFlashSpeculator):
         collective = self._vocab_sharded_collective
         n_spec = getattr(self, "num_draft_steps", self.num_speculative_steps)
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
-        base_logits = self.compute_draft_logits_local(sample_hidden, 0).view(
-            num_reqs, n_spec, layout.shard_width
+        sample_hidden, act_scale_inv = self._gather_sample_hidden_for_logits(
+            head_hidden, self.sample_indices[:num_sample]
         )
+        with self._draft_lm_head_act_scale_ctx(sample_hidden, act_scale_inv):
+            base_logits = self.compute_draft_logits_local(sample_hidden, 0).view(
+                num_reqs, n_spec, layout.shard_width
+            )
         w2 = self.model.markov_bias_weight()
         assert w2 is not None
         w2_shard = w2[layout.vocab_start : layout.vocab_start + layout.valid_width]

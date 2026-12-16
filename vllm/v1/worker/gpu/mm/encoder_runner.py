@@ -60,6 +60,22 @@ class EncoderRunner:
         self.inputs_embeds = torch.zeros(
             max_num_tokens, hidden_size, dtype=dtype, device=device
         )
+        # Pre-allocated pinned all-False mask returned on text-only decode and
+        # boundary-replay steps, avoiding per-step cudaHostAlloc stalls.
+        self._empty_is_mm_embed = torch.zeros(
+            max_num_tokens, dtype=torch.bool, device="cpu", pin_memory=PIN_MEMORY
+        )
+
+    def _get_empty_is_mm_embed(self, total_num_scheduled_tokens: int) -> torch.Tensor:
+        buf = getattr(self, "_empty_is_mm_embed", None)
+        if buf is not None and total_num_scheduled_tokens <= buf.shape[0]:
+            return buf[:total_num_scheduled_tokens]
+        return torch.zeros(
+            total_num_scheduled_tokens,
+            dtype=torch.bool,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
 
     def has_cudagraph(self) -> bool:
         return self.cudagraph_manager is not None
@@ -259,21 +275,16 @@ class EncoderRunner:
             else num_computed_tokens
         )
 
-        is_mm_embed = torch.zeros(
-            total_num_scheduled_tokens,
-            dtype=torch.bool,
-            device="cpu",
-            pin_memory=PIN_MEMORY,
-        )
-
-        # Whether to gather media embeddings this step.
+        # Whether to gather media embeddings this step. Check BEFORE allocating
+        # any pinned CPU mask so text-only decode / boundary-replay steps incur
+        # zero CachingHostAllocator / cudaHostAlloc overhead.
         exclude_embeddings: list[bool] | None = None
         if not self.is_realtime:
             # Non-realtime models only have media embeddings within the prompt.
             is_decode = effective_start >= prefill_lens
             if is_decode.all():
                 # All decode (or boundary-skipped) requests, so no need to gather.
-                return [], is_mm_embed
+                return [], self._get_empty_is_mm_embed(total_num_scheduled_tokens)
             exclude_embeddings = is_decode.tolist()
 
         raw_query_start = num_computed_tokens.tolist()
@@ -281,6 +292,7 @@ class EncoderRunner:
         query_end = (num_computed_tokens + num_scheduled_tokens).tolist()
 
         mm_embeds: list[torch.Tensor] = []
+        is_mm_embed: torch.Tensor | None = None
         for i, req_id in enumerate(req_ids):
             if exclude_embeddings is not None and exclude_embeddings[i]:
                 continue
@@ -337,11 +349,20 @@ class EncoderRunner:
                     mm_feature.modality,
                     (req_start_pos + start_idx, req_start_pos + end_idx, is_embed),
                 )
+                if is_mm_embed is None:
+                    is_mm_embed = torch.zeros(
+                        total_num_scheduled_tokens,
+                        dtype=torch.bool,
+                        device="cpu",
+                        pin_memory=PIN_MEMORY,
+                    )
                 is_mm_embed[req_start_pos + start_idx : req_start_pos + end_idx] |= (
                     True if is_embed is None else is_embed
                 )
                 mm_embeds.append(mm_embeds_item)
 
+        if is_mm_embed is None:
+            return mm_embeds, self._get_empty_is_mm_embed(total_num_scheduled_tokens)
         return mm_embeds, is_mm_embed
 
     @torch.inference_mode()

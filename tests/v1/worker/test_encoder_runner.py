@@ -633,3 +633,47 @@ def test_gather_attaches_batch_placement():
         mm_embeds, (masks["image"], masks["video"], masks["audio"])
     ):
         assert embeds.shape[0] == int(mask.sum())
+
+
+def test_gather_mm_embeddings_reuses_preallocated_empty_mask_on_text_only_and_decode():
+    """Pure decode and text-only prefill steps reuse `_empty_is_mm_embed`
+    instead of allocating a fresh pinned tensor per step."""
+    cache = EncoderCache()
+    cache.mm_features["req0"] = []
+    cache.mm_features["req1"] = []
+    runner = EncoderRunner(
+        model=None,
+        max_num_tokens=64,
+        hidden_size=HIDDEN,
+        encoder_cache=cache,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+
+    # Pure decode (effective_start >= prefill_lens).
+    mm_embeds_dec, is_mm_dec = runner.gather_mm_embeddings(
+        req_ids=["req0", "req1"],
+        total_num_scheduled_tokens=6,
+        num_scheduled_tokens=np.array([3, 3]),
+        query_start_loc=np.array([0, 3]),
+        prefill_lens=np.array([10, 20]),
+        num_computed_tokens=np.array([15, 25]),
+    )
+    assert mm_embeds_dec == []
+    assert is_mm_dec.shape == (6,)
+    assert not bool(is_mm_dec.any())
+    assert is_mm_dec.data_ptr() == runner._empty_is_mm_embed.data_ptr()
+
+    # Text-only prefill (no MM features in cache).
+    mm_embeds_txt, is_mm_txt = runner.gather_mm_embeddings(
+        req_ids=["req0"],
+        total_num_scheduled_tokens=12,
+        num_scheduled_tokens=np.array([12]),
+        query_start_loc=np.array([0]),
+        prefill_lens=np.array([12]),
+        num_computed_tokens=np.array([0]),
+    )
+    assert mm_embeds_txt == []
+    assert is_mm_txt.shape == (12,)
+    assert not bool(is_mm_txt.any())
+    assert is_mm_txt.data_ptr() == runner._empty_is_mm_embed.data_ptr()

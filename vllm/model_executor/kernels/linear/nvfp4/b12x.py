@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -12,6 +15,7 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.b12x import (
     B12xWarmupUnit,
     plan_b12x_blockscaled,
@@ -21,6 +25,7 @@ from vllm.utils.b12x import (
     get_b12x_blockscaled as _import_b12x_blockscaled,
 )
 from vllm.utils.b12x import get_b12x_intrinsics as _import_b12x_intrinsics
+from vllm.utils.math_utils import next_power_of_2
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
@@ -149,19 +154,318 @@ class B12xNvFp4LinearKernel(NvFp4LinearKernel):
 _NVFP4_GLOBAL_SCALE_MAX = 6.0 * 448.0
 _NVFP4_GLOBAL_SCALE_MIN = 1e-12
 _DEFAULT_DYNAMIC_A4_MIN_TOKENS = 32
+_MAX_AMAX_REDUCE_CTAS = 384
+
+_FALLBACK_NVFP4_AMAX_STATE: dict[torch.device, torch.Tensor] = {}
+_PRECOMPUTED_SCALE_STATE = threading.local()
 
 
-def _compute_dynamic_nvfp4_act_scale_inv(x_2d: torch.Tensor) -> torch.Tensor:
+@triton.jit
+def _reduce_cta_amax_to_nvfp4_scale_inv(
+    cta_amax,
+    state_ptr,
+    out_scale_ptr,
+    num_progs,
+    NVFP4_GLOBAL_SCALE_MAX: tl.constexpr,
+    NVFP4_GLOBAL_SCALE_MIN: tl.constexpr,
+):
+    """Single-kernel self-resetting GPU reduction of per-CTA FP32 amax to
+    `(6*448) / clamp(amax / (6*448), min=1e-12)`.
+
+    Non-negative IEEE 754 FP32 bit patterns are strictly monotonic as signed
+    int32, so `atomic_max` on `bits & 0x7fffffff` computes the exact global
+    amax. The `acq_rel` atomic counter guarantees every CTA's `atomic_max`
+    happens-before the last CTA reads and resets `[amax_bits, done_counter]`
+    back to `[0, 0]` for the next CUDA Graph replay.
+    """
+    bits = cta_amax.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    tl.atomic_max(state_ptr, bits, sem="relaxed", scope="gpu")
+    prev = tl.atomic_add(state_ptr + 1, 1, sem="acq_rel", scope="gpu")
+    if prev == num_progs - 1:
+        final_bits = tl.atomic_xchg(state_ptr, 0, sem="relaxed", scope="gpu")
+        tl.atomic_xchg(state_ptr + 1, 0, sem="relaxed", scope="gpu")
+        amax = final_bits.to(tl.float32, bitcast=True)
+        scale_max = tl.full((), NVFP4_GLOBAL_SCALE_MAX, dtype=tl.float32)
+        scale_min = tl.full((), NVFP4_GLOBAL_SCALE_MIN, dtype=tl.float32)
+        one = tl.full((), 1.0, dtype=tl.float32)
+        act_global_scale = tl.maximum(tl.div_rn(amax, scale_max), scale_min)
+        tl.store(out_scale_ptr, tl.div_rn(one, act_global_scale))
+
+
+@triton.jit
+def _dynamic_nvfp4_act_scale_inv_kernel(
+    x_ptr,
+    state_ptr,
+    out_scale_ptr,
+    M,
+    K,
+    stride_m,
+    BLOCK_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    NVFP4_GLOBAL_SCALE_MAX: tl.constexpr,
+    NVFP4_GLOBAL_SCALE_MIN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    local_amax = tl.zeros((BLOCK_K,), dtype=tl.float32)
+
+    for row in range(pid, M, num_progs):
+        row_ptr = x_ptr + row.to(tl.int64) * stride_m
+        for k_start in range(0, K, BLOCK_K):
+            cols = k_start + offs_k
+            if EVEN_K:
+                x = tl.load(row_ptr + cols)
+            else:
+                x = tl.load(row_ptr + cols, mask=cols < K, other=0.0)
+            local_amax = tl.maximum(local_amax, tl.abs(x.to(tl.float32)))
+
+    cta_amax = tl.max(local_amax, axis=0)
+    _reduce_cta_amax_to_nvfp4_scale_inv(
+        cta_amax,
+        state_ptr,
+        out_scale_ptr,
+        num_progs,
+        NVFP4_GLOBAL_SCALE_MAX=NVFP4_GLOBAL_SCALE_MAX,
+        NVFP4_GLOBAL_SCALE_MIN=NVFP4_GLOBAL_SCALE_MIN,
+    )
+
+
+@triton.jit
+def _gather_and_nvfp4_act_scale_inv_kernel(
+    src_ptr,
+    indices_ptr,
+    out_ptr,
+    state_ptr,
+    out_scale_ptr,
+    M,
+    src_rows,
+    K,
+    stride_src_m,
+    stride_out_m,
+    BLOCK_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    NVFP4_GLOBAL_SCALE_MAX: tl.constexpr,
+    NVFP4_GLOBAL_SCALE_MIN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    local_amax = tl.zeros((BLOCK_K,), dtype=tl.float32)
+
+    for row in range(pid, M, num_progs):
+        row_i64 = row.to(tl.int64)
+        src_row = tl.load(indices_ptr + row_i64).to(tl.int64)
+        src_row = tl.where(src_row < 0, src_row + src_rows, src_row)
+        src_row_ptr = src_ptr + src_row * stride_src_m
+        out_row_ptr = out_ptr + row_i64 * stride_out_m
+        for k_start in range(0, K, BLOCK_K):
+            cols = k_start + offs_k
+            if EVEN_K:
+                x = tl.load(src_row_ptr + cols)
+                tl.store(out_row_ptr + cols, x)
+            else:
+                mask = cols < K
+                x = tl.load(src_row_ptr + cols, mask=mask, other=0.0)
+                tl.store(out_row_ptr + cols, x, mask=mask)
+            local_amax = tl.maximum(local_amax, tl.abs(x.to(tl.float32)))
+
+    cta_amax = tl.max(local_amax, axis=0)
+    _reduce_cta_amax_to_nvfp4_scale_inv(
+        cta_amax,
+        state_ptr,
+        out_scale_ptr,
+        num_progs,
+        NVFP4_GLOBAL_SCALE_MAX=NVFP4_GLOBAL_SCALE_MAX,
+        NVFP4_GLOBAL_SCALE_MIN=NVFP4_GLOBAL_SCALE_MIN,
+    )
+
+
+def _select_amax_block_k(k: int) -> tuple[int, int]:
+    if k >= 1024:
+        return 1024, 4
+    block_k = max(128, next_power_of_2(k))
+    return block_k, 4 if block_k >= 512 else 2
+
+
+def _get_nvfp4_amax_state(
+    layer: torch.nn.Module | None, device: torch.device
+) -> torch.Tensor:
+    if layer is not None:
+        state = getattr(layer, "b12x_nvfp4_amax_state", None)
+        if state is not None and state.device == device:
+            return state
+        state = torch.zeros((2,), dtype=torch.int32, device=device)
+        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            layer.b12x_nvfp4_amax_state = state  # type: ignore[assignment]
+        return state
+    state = _FALLBACK_NVFP4_AMAX_STATE.get(device)
+    if state is not None:
+        return state
+    state = torch.zeros((2,), dtype=torch.int32, device=device)
+    if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+        _FALLBACK_NVFP4_AMAX_STATE[device] = state
+    return state
+
+
+@contextmanager
+def precomputed_nvfp4_act_scale_inv(
+    layer: torch.nn.Module,
+    tensor: torch.Tensor,
+    act_scale_inv: torch.Tensor,
+) -> Iterator[None]:
+    """Attach a precomputed dynamic NVFP4 `act_scale_inv` to the next matching
+    `B12xNvFp4W4A16LinearKernel.apply_weights(layer, tensor)` call.
+
+    Consumed only when `(layer, data_ptr, shape)` all match identically, so
+    intervening transforms (e.g. an unfused final RMSNorm) safely bypass it.
+    """
+    prev = getattr(_PRECOMPUTED_SCALE_STATE, "entry", None)
+    _PRECOMPUTED_SCALE_STATE.entry = (
+        layer,
+        tensor.data_ptr(),
+        tensor.shape,
+        act_scale_inv,
+    )
+    try:
+        yield
+    finally:
+        _PRECOMPUTED_SCALE_STATE.entry = prev
+
+
+def _consume_precomputed_nvfp4_act_scale_inv(
+    layer: torch.nn.Module, x_2d: torch.Tensor
+) -> torch.Tensor | None:
+    entry = getattr(_PRECOMPUTED_SCALE_STATE, "entry", None)
+    if (
+        entry is not None
+        and entry[0] is layer
+        and entry[1] == x_2d.data_ptr()
+        and entry[2] == x_2d.shape
+    ):
+        _PRECOMPUTED_SCALE_STATE.entry = None
+        return entry[3]
+    return None
+
+
+def _compute_dynamic_nvfp4_act_scale_inv(
+    x_2d: torch.Tensor,
+    *,
+    state_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Compute dynamic NVFP4 inverse activation global scale `(6*448)/amax`.
 
-    Zero CPU sync and CUDA-Graph / `torch.compile` safe. Returns a contiguous
-    1-element FP32 tensor on `x_2d.device` matching b12x
-    `activation_global_scale` semantics.
+    Zero CPU sync and CUDA-Graph / `torch.compile` safe. On CUDA, fuses the
+    `abs().amax()` reduction and scalar reciprocal chain into a single
+    self-resetting Triton kernel. Returns a contiguous 1-element FP32 tensor on
+    `x_2d.device` matching b12x `activation_global_scale` semantics.
     """
+    if (
+        HAS_TRITON
+        and x_2d.is_cuda
+        and not torch.compiler.is_compiling()
+        and x_2d.ndim == 2
+        and x_2d.numel() > 0
+    ):
+        if x_2d.stride(1) != 1:
+            x_2d = x_2d.contiguous()
+        m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+        block_k, num_warps = _select_amax_block_k(k)
+        num_progs = min(m, _MAX_AMAX_REDUCE_CTAS)
+        out_scale = torch.empty((1,), dtype=torch.float32, device=x_2d.device)
+        state = (
+            state_buf
+            if state_buf is not None
+            else _get_nvfp4_amax_state(None, x_2d.device)
+        )
+        _dynamic_nvfp4_act_scale_inv_kernel[(num_progs,)](
+            x_2d,
+            state,
+            out_scale,
+            m,
+            k,
+            x_2d.stride(0),
+            BLOCK_K=block_k,
+            EVEN_K=(k % block_k == 0),
+            NVFP4_GLOBAL_SCALE_MAX=_NVFP4_GLOBAL_SCALE_MAX,
+            NVFP4_GLOBAL_SCALE_MIN=_NVFP4_GLOBAL_SCALE_MIN,
+            num_warps=num_warps,
+        )
+        return out_scale
+
     act_global_scale = (x_2d.abs().amax().float() / _NVFP4_GLOBAL_SCALE_MAX).clamp(
         min=_NVFP4_GLOBAL_SCALE_MIN
     )
     return (1.0 / act_global_scale).reshape((1,))
+
+
+def gather_and_compute_dynamic_nvfp4_act_scale_inv(
+    hidden_states: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    state_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused row gather `hidden_states[indices]` + dynamic NVFP4 `act_scale_inv`.
+
+    Replaces the 8-kernel unfused sequence (`vectorized_gather` + `abs` +
+    `amax` + cast + 4× 1-CTA scalar ops) before b12x NVFP4 quantization with a
+    single pass over `hidden_states`. CUDA-Graph safe with zero host sync.
+    """
+    m = int(indices.shape[0])
+    k = int(hidden_states.shape[1])
+    if m == 0 or k == 0:
+        return (
+            hidden_states.new_empty((m, k)),
+            torch.full(
+                (1,),
+                1.0 / _NVFP4_GLOBAL_SCALE_MIN,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            ),
+        )
+    if (
+        HAS_TRITON
+        and hidden_states.is_cuda
+        and not torch.compiler.is_compiling()
+        and hidden_states.ndim == 2
+        and hidden_states.stride(1) == 1
+        and indices.ndim == 1
+    ):
+        idx_1d = indices.contiguous()
+        out_hidden = torch.empty(
+            (m, k), dtype=hidden_states.dtype, device=hidden_states.device
+        )
+        out_scale = torch.empty((1,), dtype=torch.float32, device=hidden_states.device)
+        state = (
+            state_buf
+            if state_buf is not None
+            else _get_nvfp4_amax_state(None, hidden_states.device)
+        )
+        block_k, num_warps = _select_amax_block_k(k)
+        num_progs = min(m, _MAX_AMAX_REDUCE_CTAS)
+        _gather_and_nvfp4_act_scale_inv_kernel[(num_progs,)](
+            hidden_states,
+            idx_1d,
+            out_hidden,
+            state,
+            out_scale,
+            m,
+            int(hidden_states.shape[0]),
+            k,
+            hidden_states.stride(0),
+            out_hidden.stride(0),
+            BLOCK_K=block_k,
+            EVEN_K=(k % block_k == 0),
+            NVFP4_GLOBAL_SCALE_MAX=_NVFP4_GLOBAL_SCALE_MAX,
+            NVFP4_GLOBAL_SCALE_MIN=_NVFP4_GLOBAL_SCALE_MIN,
+            num_warps=num_warps,
+        )
+        return out_hidden, out_scale
+
+    out_hidden = hidden_states[indices].contiguous()
+    return out_hidden, _compute_dynamic_nvfp4_act_scale_inv(
+        out_hidden, state_buf=state_buf
+    )
 
 
 class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
@@ -243,6 +547,13 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 layer.b12x_nvfp4_dummy_act_scale = torch.ones(
                     (1,), dtype=torch.float32, device=weight.device
                 )
+            amax_state = getattr(layer, "b12x_nvfp4_amax_state", None)
+            if amax_state is None or amax_state.device != weight.device:
+                layer.b12x_nvfp4_amax_state = torch.zeros(
+                    (2,), dtype=torch.int32, device=weight.device
+                )
+            else:
+                amax_state.zero_()
         layer.b12x_nvfp4_use_dynamic_a4 = use_dynamic_a4  # type: ignore[assignment]
 
     def get_b12x_warmup_unit(
@@ -277,6 +588,32 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                     device=layer.weight.device,
                 )
                 self.apply_weights(layer, source)
+            if (
+                use_dynamic_a4
+                and HAS_TRITON
+                and layer.weight.is_cuda
+                and output_dtype == torch.bfloat16
+            ):
+                # Warm the fused gather+amax+scale Triton kernel once before
+                # CUDA Graph capture (its constexprs depend only on K, not M).
+                a16_max = int(getattr(layer, "b12x_nvfp4_a16_max_tokens", 0))
+                warmup_m = max(a16_max + 1, 1)
+                if capacity is not None:
+                    warmup_m = min(warmup_m, capacity)
+                if warmup_m > 0:
+                    source = torch.zeros(
+                        (warmup_m, layer.weight.shape[1] * 2),
+                        dtype=output_dtype,
+                        device=layer.weight.device,
+                    )
+                    warmup_idx = torch.zeros(
+                        (warmup_m,), dtype=torch.int64, device=layer.weight.device
+                    )
+                    gather_and_compute_dynamic_nvfp4_act_scale_inv(
+                        source,
+                        warmup_idx,
+                        state_buf=_get_nvfp4_amax_state(layer, layer.weight.device),
+                    )
 
         return B12xWarmupUnit(
             name="NVFP4 W4A4/W4A16" if use_dynamic_a4 else "NVFP4 W4A16",
@@ -316,7 +653,20 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 # reduction on small batches (and guard M == 0).
                 act_scale_inv = layer.b12x_nvfp4_dummy_act_scale
             else:
-                act_scale_inv = _compute_dynamic_nvfp4_act_scale_inv(x_2d)
+                act_scale_inv = (
+                    None
+                    if torch.compiler.is_compiling()
+                    else _consume_precomputed_nvfp4_act_scale_inv(layer, x_2d)
+                )
+                if act_scale_inv is None:
+                    act_scale_inv = _compute_dynamic_nvfp4_act_scale_inv(
+                        x_2d,
+                        state_buf=(
+                            None
+                            if torch.compiler.is_compiling()
+                            else _get_nvfp4_amax_state(layer, x_2d.device)
+                        ),
+                    )
             output = blockscaled.mm(
                 x_2d,
                 layer.b12x_nvfp4_packed_weight,
@@ -335,4 +685,9 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         return output.view(*x.shape[:-1], layer.weight.shape[0])
 
 
-__all__ = ["B12xNvFp4LinearKernel", "B12xNvFp4W4A16LinearKernel"]
+__all__ = [
+    "B12xNvFp4LinearKernel",
+    "B12xNvFp4W4A16LinearKernel",
+    "gather_and_compute_dynamic_nvfp4_act_scale_inv",
+    "precomputed_nvfp4_act_scale_inv",
+]
