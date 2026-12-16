@@ -64,15 +64,20 @@ def load_words_nc(address: Int64, count: int, *, loc=None, ip=None) -> list:
 
 
 @dsl_user_op
-def issue_words_nc(address: Int64, count: int, *, loc=None, ip=None) -> list:
+def issue_words_nc(
+    address: Int64, count: int, offset: int = 0, *, loc=None, ip=None
+) -> list:
     """`count` (2 or 4) consecutive read-only 32-bit words pinned where
     written (`has_side_effects=True`) so LLVM/ptxas cannot hoist the load above
-    `barrier()` or `griddepcontrol_wait()` into a higher-register region."""
+    `barrier()` or `griddepcontrol_wait()` into a higher-register region.
+    Optional compile-time byte `offset` folds into PTX `[addr+offset]` so LLVM
+    LICM cannot materialize and hoist separate 64-bit pointers across loops."""
     registers = ", ".join(f"${i}" for i in range(count))
+    addr_expr = f"[${count}+{offset}]" if offset else f"[${count}]"
     loaded = _asm(
         llvm.StructType.get_literal([T.i32()] * count),
         [Int64(address).ir_value(loc=loc, ip=ip)],
-        f"ld.global.nc.v{count}.u32 {{{registers}}}, [${count}];",
+        f"ld.global.nc.v{count}.u32 {{{registers}}}, {addr_expr};",
         ",".join(["=r"] * count + ["l"]),
         True,
         loc,
@@ -85,15 +90,19 @@ def issue_words_nc(address: Int64, count: int, *, loc=None, ip=None) -> list:
 
 
 @dsl_user_op
-def issue_words_cs(address: Int64, count: int, *, loc=None, ip=None) -> list:
+def issue_words_cs(
+    address: Int64, count: int, offset: int = 0, *, loc=None, ip=None
+) -> list:
     """`count` (2 or 4) consecutive 32-bit words with cache-streaming
     (evict-first) hint, pinned where written (`has_side_effects=True`) so
-    LLVM/ptxas cannot hoist above `barrier()` or `griddepcontrol_wait()`."""
+    LLVM/ptxas cannot hoist above `barrier()` or `griddepcontrol_wait()`.
+    Optional compile-time byte `offset` folds into PTX `[addr+offset]`."""
     registers = ", ".join(f"${i}" for i in range(count))
+    addr_expr = f"[${count}+{offset}]" if offset else f"[${count}]"
     loaded = _asm(
         llvm.StructType.get_literal([T.i32()] * count),
         [Int64(address).ir_value(loc=loc, ip=ip)],
-        f"ld.global.cs.v{count}.u32 {{{registers}}}, [${count}];",
+        f"ld.global.cs.v{count}.u32 {{{registers}}}, {addr_expr};",
         ",".join(["=r"] * count + ["l"]),
         True,
         loc,
@@ -124,13 +133,15 @@ def load_weights4(address: Int64, *, loc=None, ip=None) -> list:
 
 
 @dsl_user_op
-def issue_weights4(address: Int64, *, loc=None, ip=None) -> list:
+def issue_weights4(address: Int64, offset: int = 0, *, loc=None, ip=None) -> list:
     """Four FP32 weights in one coalesced read-only vector load, pinned where
-    written so the batch stays in flight while the first row group stages."""
+    written so the batch stays in flight while the first row group stages.
+    Optional compile-time byte `offset` folds into PTX `[addr+offset]`."""
+    addr_expr = f"[$4+{offset}]" if offset else "[$4]"
     loaded = _asm(
         llvm.StructType.get_literal([T.f32()] * 4),
         [Int64(address).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        f"ld.global.nc.v4.f32 {{$0, $1, $2, $3}}, {addr_expr};",
         "=f,=f,=f,=f,l",
         True,
         loc,
@@ -204,17 +215,21 @@ def store_words(address: Int64, words: list, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def store_words_cs(address: Int64, words: list, *, loc=None, ip=None) -> None:
-    """Store 2 or 4 consecutive 32-bit words with cache-streaming (evict-first) hint."""
+def store_words_cs(
+    address: Int64, words: list, offset: int = 0, *, loc=None, ip=None
+) -> None:
+    """Store 2 or 4 consecutive 32-bit words with cache-streaming (evict-first)
+    hint. Optional compile-time byte `offset` folds into PTX `[addr+offset]`."""
     count = len(words)
     registers = ", ".join(f"${i + 1}" for i in range(count))
+    addr_expr = f"[$0+{offset}]" if offset else "[$0]"
     _asm(
         None,
         [
             Int64(address).ir_value(loc=loc, ip=ip),
             *(Uint32(word).ir_value(loc=loc, ip=ip) for word in words),
         ],
-        f"st.global.cs.v{count}.u32 [$0], {{{registers}}};",
+        f"st.global.cs.v{count}.u32 {addr_expr}, {{{registers}}};",
         ",".join(["l"] + ["r"] * count),
         True,
         loc,

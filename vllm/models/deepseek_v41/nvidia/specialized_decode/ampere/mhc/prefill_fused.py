@@ -189,17 +189,16 @@ class PostPrenormFusedMma:
         if raw_row < rows:
             hidden = self.hidden
             row_res = Int64(raw_row) * (HC * hidden * 2) + Int64(col) * 2
+            res_in_ptr = residual + row_res
+            res_out_ptr = residual_out + row_res
             words = [
-                issue_words_cs(residual + row_res + j * hidden * 2, 4)
-                for j in range(HC)
+                issue_words_cs(res_in_ptr, 4, j * hidden * 2) for j in range(HC)
             ]
             xs_w = issue_words_cs(x + (Int64(raw_row) * hidden + col) * 2, 4)
             p = issue_weights4(pre + Int64(raw_row) * Int64(pre_stride) * 4)
             q = issue_weights4(post + Int64(raw_row) * (HC * 4))
-            c = [
-                issue_weights4(comb + (Int64(raw_row) * HC + k) * (HC * 4))
-                for k in range(HC)
-            ]
+            comb_ptr = comb + Int64(raw_row) * (HC * HC * 4)
+            c = [issue_weights4(comb_ptr, k * HC * 4) for k in range(HC)]
             xs = unpack(xs_w)
             collapsed_vals = [Float32(0.0)] * VEC
             means = [Float32(0.0)] * VEC
@@ -210,7 +209,7 @@ class PostPrenormFusedMma:
                     ckj = c[k][j]
                     values = [fma(ckj, rk[e], values[e]) for e in range(VEC)]
                 out_words, stream_vals = rounded(values)
-                store_words_cs(residual_out + row_res + j * hidden * 2, out_words)
+                store_words_cs(res_out_ptr, out_words, j * hidden * 2)
                 for w in cutlass.range_constexpr(4):
                     sValues[
                         local * self.row_words
@@ -300,10 +299,11 @@ class PostPrenormFusedMma:
             + t
         )
 
-        w_hi = cute.make_rmem_tensor(
-            cute.make_layout((self.k_tiles, MMA_N_TILES, 2)), Uint32
-        )
         if cutlass.const_expr(self.bf16_1x):
+            # 0-spill streaming path: keep `w_hi` completely disjoint from
+            # `_stage_post_group` (`0` extra SMEM, `29.4 KB` total) and fold
+            # tile byte offsets into PTX `[warp_tile_base+offset]` so LLVM LICM
+            # holds only 1 base pointer (not 12) across the `my_groups` loop.
             warp_tile_base = (
                 fn
                 + (
@@ -312,38 +312,39 @@ class PostPrenormFusedMma:
                 )
                 * 8
             )
-            for kt in cutlass.range_constexpr(self.k_tiles):
-                for nt in cutlass.range_constexpr(MMA_N_TILES):
-                    tile_idx = kt * MMA_N_TILES + nt
-                    pair = issue_words_nc(
-                        warp_tile_base + Int64(tile_idx) * (32 * 8), 2
-                    )
-                    w_hi[kt, nt, 0] = pair[0]
-                    w_hi[kt, nt, 1] = pair[1]
             cute.arch.griddepcontrol_wait()
-            group0 = g_start
-            self._stage_post_group(
-                sValues,
-                x,
-                residual,
-                post,
-                comb,
-                pre,
-                pre_stride,
-                residual_out,
-                collapsed,
-                aux,
-                cta,
-                group0,
-                rows,
-                tid,
-                local,
-            )
-            cute.arch.barrier()
 
             for i in cutlass.range(my_groups, unroll=1):
                 group = g_start + i
                 first = group * ROW_GROUP
+                self._stage_post_group(
+                    sValues,
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    pre,
+                    pre_stride,
+                    residual_out,
+                    collapsed,
+                    aux,
+                    cta,
+                    group,
+                    rows,
+                    tid,
+                    local,
+                )
+                w_hi = cute.make_rmem_tensor(
+                    cute.make_layout((self.k_tiles, MMA_N_TILES, 2)), Uint32
+                )
+                for kt in cutlass.range_constexpr(self.k_tiles):
+                    for nt in cutlass.range_constexpr(MMA_N_TILES):
+                        tile_idx = kt * MMA_N_TILES + nt
+                        pair = issue_words_nc(warp_tile_base, 2, tile_idx * (32 * 8))
+                        w_hi[kt, nt, 0] = pair[0]
+                        w_hi[kt, nt, 1] = pair[1]
+                cute.arch.barrier()
+
                 acc = cute.make_rmem_tensor(cute.make_layout((MMA_N_TILES, 4)), Float32)
                 acc.fill(0.0)
                 squares = cute.make_rmem_tensor(cute.make_layout(2), Float32)
@@ -376,9 +377,36 @@ class PostPrenormFusedMma:
                     if t == 0:
                         sWarpSq[warp * ROW_GROUP + g + 8 * r] = total_sq
                 self._reduce_and_advance(
-                    sValues,
                     sWarpMixes,
                     sWarpSq,
+                    accum,
+                    my_groups,
+                    i,
+                    group,
+                    first,
+                    rows,
+                    tid,
+                )
+        else:
+            # Dual-BF16 (`hi + lo`) 0-spill 2-stage pipelined streaming path:
+            # overlaps `kt = 0..1` (`6 x ld.global.nc.v4.u32`, 24 regs) with the
+            # staging barrier and `kt + 2` with `kt`'s 6 MMAs, folding tile byte
+            # offsets into PTX `[warp_tile_base+offset]`.
+            warp_tile_base = (
+                fn
+                + (
+                    (Int64(cta) * COEF_WARPS + warp) * (self.k_tiles * MMA_N_TILES * 32)
+                    + lane
+                )
+                * 16
+            )
+            cute.arch.griddepcontrol_wait()
+
+            for i in cutlass.range(my_groups, unroll=1):
+                group = g_start + i
+                first = group * ROW_GROUP
+                self._stage_post_group(
+                    sValues,
                     x,
                     residual,
                     post,
@@ -388,63 +416,23 @@ class PostPrenormFusedMma:
                     residual_out,
                     collapsed,
                     aux,
-                    accum,
                     cta,
-                    g_start,
-                    my_groups,
-                    i,
                     group,
-                    first,
                     rows,
                     tid,
                     local,
                 )
-        else:
-            w_lo = cute.make_rmem_tensor(
-                cute.make_layout((self.k_tiles, MMA_N_TILES, 2)), Uint32
-            )
-            warp_tile_base = (
-                fn
-                + (
-                    (Int64(cta) * COEF_WARPS + warp) * (self.k_tiles * MMA_N_TILES * 32)
-                    + lane
+                b_pipe = cute.make_rmem_tensor(
+                    cute.make_layout((2, MMA_N_TILES, 4)), Uint32
                 )
-                * 16
-            )
-            for kt in cutlass.range_constexpr(self.k_tiles):
-                for nt in cutlass.range_constexpr(MMA_N_TILES):
-                    tile_idx = kt * MMA_N_TILES + nt
-                    quad = issue_words_nc(
-                        warp_tile_base + Int64(tile_idx) * (32 * 16), 4
-                    )
-                    w_hi[kt, nt, 0] = quad[0]
-                    w_hi[kt, nt, 1] = quad[1]
-                    w_lo[kt, nt, 0] = quad[2]
-                    w_lo[kt, nt, 1] = quad[3]
-            cute.arch.griddepcontrol_wait()
-            group0 = g_start
-            self._stage_post_group(
-                sValues,
-                x,
-                residual,
-                post,
-                comb,
-                pre,
-                pre_stride,
-                residual_out,
-                collapsed,
-                aux,
-                cta,
-                group0,
-                rows,
-                tid,
-                local,
-            )
-            cute.arch.barrier()
+                for kt_p in cutlass.range_constexpr(2):
+                    for nt in cutlass.range_constexpr(MMA_N_TILES):
+                        tile_idx = kt_p * MMA_N_TILES + nt
+                        quad = issue_words_nc(warp_tile_base, 4, tile_idx * (32 * 16))
+                        for q in cutlass.range_constexpr(4):
+                            b_pipe[kt_p, nt, q] = quad[q]
+                cute.arch.barrier()
 
-            for i in cutlass.range(my_groups, unroll=1):
-                group = g_start + i
-                first = group * ROW_GROUP
                 acc = cute.make_rmem_tensor(
                     cute.make_layout((MMA_N_TILES, 2, 4)), Float32
                 )
@@ -452,18 +440,28 @@ class PostPrenormFusedMma:
                 squares = cute.make_rmem_tensor(cute.make_layout(2), Float32)
                 squares.fill(0.0)
                 for kt in cutlass.range_constexpr(self.k_tiles):
+                    slot = kt % 2
                     a = [
                         sValues[a0 + r * 8 * self.row_words + kt * 8 + w * 4]
                         for w in range(2)
                         for r in range(2)
                     ]
                     for nt in cutlass.range_constexpr(MMA_N_TILES):
-                        hi = [w_hi[kt, nt, w] for w in range(2)]
-                        lo = [w_lo[kt, nt, w] for w in range(2)]
+                        hi = [b_pipe[slot, nt, 0], b_pipe[slot, nt, 1]]
+                        lo = [b_pipe[slot, nt, 2], b_pipe[slot, nt, 3]]
                         for term, b in ((0, hi), (1, lo)):
                             c = mma_bf16([acc[nt, term, e] for e in range(4)], a, b)
                             for e in cutlass.range_constexpr(4):
                                 acc[nt, term, e] = c[e]
+                    if cutlass.const_expr(kt + 2 < self.k_tiles):
+                        nxt_kt = kt + 2
+                        for nt in cutlass.range_constexpr(MMA_N_TILES):
+                            tile_idx = nxt_kt * MMA_N_TILES + nt
+                            quad = issue_words_nc(
+                                warp_tile_base, 4, tile_idx * (32 * 16)
+                            )
+                            for q in cutlass.range_constexpr(4):
+                                b_pipe[slot, nt, q] = quad[q]
                     for r in cutlass.range_constexpr(2):
                         for v in unpack([a[r], a[r + 2]]):
                             squares[r] = fma(v, v, squares[r])
@@ -483,58 +481,32 @@ class PostPrenormFusedMma:
                     if t == 0:
                         sWarpSq[warp * ROW_GROUP + g + 8 * r] = total_sq
                 self._reduce_and_advance(
-                    sValues,
                     sWarpMixes,
                     sWarpSq,
-                    x,
-                    residual,
-                    post,
-                    comb,
-                    pre,
-                    pre_stride,
-                    residual_out,
-                    collapsed,
-                    aux,
                     accum,
-                    cta,
-                    g_start,
                     my_groups,
                     i,
                     group,
                     first,
                     rows,
                     tid,
-                    local,
                 )
 
     @cute.jit
     def _reduce_and_advance(
         self,
-        sValues: cute.Tensor,
         sWarpMixes: cute.Tensor,
         sWarpSq: cute.Tensor,
-        x: Int64,
-        residual: Int64,
-        post: Int64,
-        comb: Int64,
-        pre: Int64,
-        pre_stride: Int32,
-        residual_out: Int64,
-        collapsed: Int64,
-        aux: Int64,
         accum: Int64,
-        cta: Int32,
-        g_start: Int32,
         my_groups: Int32,
         i: Int32,
         group: Int32,
         first: Int32,
         rows: Int32,
         tid: Int32,
-        local: Int32,
     ):
-        """Zero-BC `LDS.64` 8-warp reduction -> L2 `red_add_f32` + next-group
-        staging (`2` barriers/group, zero `fence_gpu`, zero `ticket`)."""
+        """Zero-BC `LDS.64` 8-warp reduction -> L2 `red_add_f32` (`2` barriers/group
+        paired with caller's staging barrier, zero `fence_gpu`, zero `ticket`)."""
         cute.arch.barrier()
         accum_group = accum + Int64(group) * (P2_ACCUM_GROUP_FLOATS * 4)
         valid_rows = rows - first
@@ -561,27 +533,6 @@ class PostPrenormFusedMma:
                 for w in cutlass.range_constexpr(1, COEF_WARPS):
                     total = total + sWarpSq[w * ROW_GROUP + row_s]
                 red_add_f32(accum_group + (P2_ACCUM_SQ_OFFSET + row_s) * 4, total)
-
-        if i + 1 < my_groups:
-            next_group = g_start + i + 1
-            self._stage_post_group(
-                sValues,
-                x,
-                residual,
-                post,
-                comb,
-                pre,
-                pre_stride,
-                residual_out,
-                collapsed,
-                aux,
-                cta,
-                next_group,
-                rows,
-                tid,
-                local,
-            )
-            cute.arch.barrier()
 
         if cutlass.const_expr(self.late_pdl):  # noqa: SIM102
             if i == my_groups - 1:

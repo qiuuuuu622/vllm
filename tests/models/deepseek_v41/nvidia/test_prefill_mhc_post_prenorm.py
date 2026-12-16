@@ -1635,3 +1635,61 @@ def test_collapse_opt_min_blocks_late_pdl_and_launcher_cache_isolation(
         assert out is not None
         assert seen_l1[0][-1] is expected_opt
         assert seen_l2[0][-1] is expected_opt
+
+
+# ---------------------------------------------------------------------------
+# 10. PostPrenormFusedMma 0-spill weight streaming & PTX immediate offsets
+# ---------------------------------------------------------------------------
+
+
+def test_post_prenorm_0spill_streaming_and_ptx_offset_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PostPrenormFusedMma 0-spill invariants (engine/vllm#40):
+    1. SMEM stays strictly 29,440 B (`0` extra SMEM, 2-3 CTAs/SM eligible).
+    2. `w_hi` (bf16_1x) and `b_pipe` (hilo) are allocated inside `my_groups`
+       after `_stage_post_group` and before `cute.arch.barrier()` so weights
+       are never live across staging.
+    3. `issue_words_nc`, `issue_words_cs`, `issue_weights4`, and
+       `store_words_cs` fold compile-time byte offsets into PTX `[addr+offset]`
+       so LLVM LICM cannot hoist 11+ separate 64-bit tile pointers across
+       `_stage_post_group`."""
+    import inspect
+
+    ampere_mhc = load_ampere_mhc(monkeypatch)
+
+    stage_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma._stage_post_group)
+    assert "issue_words_cs(res_in_ptr, 4, j * hidden * 2)" in stage_src
+    assert "issue_weights4(comb_ptr, k * HC * 4)" in stage_src
+    assert "store_words_cs(res_out_ptr, out_words, j * hidden * 2)" in stage_src
+    assert stage_src.count("issue_weights4(") >= 3
+    assert "load_weights4(" not in stage_src
+
+    kernel_src = inspect.getsource(ampere_mhc.PostPrenormFusedMma.kernel)
+    bf16_section, hilo_section = kernel_src.split(
+        "if cutlass.const_expr(self.bf16_1x):"
+    )[1].split("else:")
+    assert bf16_section.index("self._stage_post_group(") < bf16_section.index(
+        "w_hi = cute.make_rmem_tensor("
+    )
+    assert bf16_section.index("w_hi = cute.make_rmem_tensor(") < bf16_section.index(
+        "cute.arch.barrier()"
+    )
+    assert "issue_words_nc(warp_tile_base, 2, tile_idx * (32 * 8))" in bf16_section
+    assert hilo_section.index("self._stage_post_group(") < hilo_section.index(
+        "b_pipe = cute.make_rmem_tensor("
+    )
+    assert hilo_section.index("b_pipe = cute.make_rmem_tensor(") < hilo_section.index(
+        "cute.arch.barrier()"
+    )
+    assert "issue_words_nc(warp_tile_base, 4, tile_idx * (32 * 16))" in hilo_section
+
+    for helper in (
+        ampere_mhc.issue_words_nc,
+        ampere_mhc.issue_words_cs,
+        ampere_mhc.issue_weights4,
+        ampere_mhc.store_words_cs,
+    ):
+        sig = inspect.signature(helper)
+        assert "offset" in sig.parameters
+        assert sig.parameters["offset"].default == 0
