@@ -843,3 +843,237 @@ def test_sm120_grouped_masked_mxfp8_mxfp4_large_m_s6_sk0(monkeypatch) -> None:
         )
     assert _lookup(fallback, 17600)["num_stages"] == 4
     assert _lookup(fallback, 17600)["use_stream_k"] is False
+
+
+@pytest.mark.parametrize(
+    ("num_experts", "poison_bs", "sample_m"),
+    [
+        (2, (64, 64, 256), 96),
+        (2, (64, 128, 128), 192),
+        (3, (32, 128, 128), 64),
+        (3, (48, 128, 128), 112),
+        (3, (64, 128, 128), 144),
+        (4, (32, 128, 128), 80),
+        (4, (48, 128, 128), 144),
+        (4, (64, 128, 128), 192),
+    ],
+)
+def test_sm120_grouped_masked_mxfp8_mxfp4_eliminates_small_e_ksplit(
+    monkeypatch,
+    num_experts: int,
+    poison_bs: tuple[int, int, int],
+    sample_m: int,
+) -> None:
+    """SM120 GROUPED_MASKED MXFP8xMXFP4 replaces intra-CTA K-split tiles
+    (block_k > warp_k, bm >= 32) on small E (e.g. 2-wave Draft E=2/3/4) with
+    (bm, 256, 64) ws=(bm, 32, 64) stg=6 while keeping Stream-K enabled."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        lambda *args, **kwargs: 96_000,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.TuningConfig",
+        lambda **kw: SimpleNamespace(**kw),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.get_register_budget_error",
+        lambda *_args: None,
+        raising=False,
+    )
+    monkeypatch.setenv("VLLM_HUMMING_SM120_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_TUNE", "1")
+
+    bm = poison_bs[0]
+    lc = SimpleNamespace(
+        num_experts=num_experts,
+        shape_n=4608,
+        shape_k=5120,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=100_000_000,
+    )
+    bm16_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (16, 128, 128),
+        "warp_shape": (16, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "evict_weights_first": True,
+    }
+    poison_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": poison_bs,
+        "warp_shape": (bm, 32, 64),
+        "num_stages": 3 if poison_bs[2] == 256 else 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "evict_weights_first": False,
+    }
+    wide_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (64, 256, 64),
+        "warp_shape": (64, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "evict_weights_first": False,
+    }
+    raw: list[list] = [
+        [0, 33, bm16_cfg],
+        [33, max(sample_m + 16, num_experts * bm), poison_cfg],
+        [max(sample_m + 16, num_experts * bm), 1 << 30, wide_cfg],
+    ]
+
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined = _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+            lc,
+            raw,
+            gemm_type=_FakeGemmType.GROUPED_MASKED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+        )
+
+    _assert_contiguous(refined)
+    cfg = _lookup(refined, sample_m)
+    assert cfg["block_shape"] == (bm, 256, 64)
+    assert cfg["warp_shape"] == (bm, 32, 64)
+    assert cfg["block_shape"][2] == cfg["warp_shape"][2]
+    assert cfg["use_warp_spec"] is True
+    assert cfg["use_tma"] is True
+    assert cfg["use_stream_k"] is True
+    assert cfg["num_stages"] == 6
+    if sample_m <= num_experts * bm:
+        assert cfg["evict_weights_first"] is True
+
+    # Narrow-N shapes (not divisible by 256) fall back to matching warp_k=block_k.
+    lc_narrow = SimpleNamespace(**{**lc.__dict__, "shape_n": 384})
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined_narrow = _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+            lc_narrow,
+            raw,
+            gemm_type=_FakeGemmType.GROUPED_MASKED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+        )
+    if poison_bs[1] in (64, 128) and 384 % poison_bs[1] == 0:
+        narrow_cfg = _lookup(refined_narrow, sample_m)
+        assert narrow_cfg["block_shape"] == poison_bs
+        assert narrow_cfg["warp_shape"] == (bm, 32, poison_bs[2])
+        assert narrow_cfg["use_warp_spec"] is False
+
+
+def test_sm120_grouped_masked_mxfp8_mxfp4_e6_preserves_single_wave_sk0(
+    monkeypatch,
+) -> None:
+    """E=6 (Target 3-wave) still disables Stream-K in the single-wave low-skew
+    regime (<= 0.75 * E * bm), ensuring zero regression on Target layers."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(
+        "vllm.utils.humming.estimate_smem_size_layer",
+        lambda *args, **kwargs: 96_000,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.TuningConfig",
+        lambda **kw: SimpleNamespace(**kw),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "vllm.utils.humming.get_register_budget_error",
+        lambda *_args: None,
+        raising=False,
+    )
+    monkeypatch.setenv("VLLM_HUMMING_SM120_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_TUNE", "1")
+
+    lc = SimpleNamespace(
+        num_experts=6,
+        shape_n=4608,
+        shape_k=5120,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=200_000_000,
+    )
+    wide_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (64, 256, 64),
+        "warp_shape": (64, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "evict_weights_first": False,
+    }
+    raw: list[list] = [[0, 1 << 30, wide_cfg]]
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined = _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+            lc,
+            raw,
+            gemm_type=_FakeGemmType.GROUPED_MASKED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+        )
+    # 0.75 * 6 * 64 = 288 -> M=288 disables Stream-K, M=289 keeps Stream-K.
+    assert _lookup(refined, 288)["use_stream_k"] is False
+    assert _lookup(refined, 288)["num_stages"] == 6
+    assert _lookup(refined, 289)["use_stream_k"] is True
+    assert _lookup(refined, 289)["num_stages"] == 6

@@ -697,6 +697,36 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             bs = tuple(new_cfg.get("block_shape", ()))
             ws = tuple(new_cfg.get("warp_shape", ()))
             if len(bs) == 3 and len(ws) == 3 and new_cfg.get("mma_type") == "mxmma":
+                # Eliminate intra-CTA K-split (block_k > warp_k) on block_m >= 32:
+                # for small local expert counts (e.g. 2-wave Draft E=2/3/4/5),
+                # Humming's grid heuristic halves block_n and doubles block_k while
+                # keeping warp_k=64, triggering a 10-25x slowdown on SM120.
+                if masked_tune_on and lo >= 33 and int(bs[0]) >= 32 and bs[2] > ws[2]:
+                    bm_orig = int(bs[0])
+                    cand_wide = dict(new_cfg)
+                    cand_wide["block_shape"] = (bm_orig, 256, 64)
+                    cand_wide["warp_shape"] = (bm_orig, 32, 64)
+                    cand_wide["num_stages"] = max(4, int(new_cfg.get("num_stages", 4)))
+                    cand_wide["use_warp_spec"] = True
+                    cand_wide["use_tma"] = True
+                    cand_wide["use_stream_k"] = True
+                    if _validate_sm120_mxfp8_mxfp4_cfg(
+                        layer_config, gemm_type, cand_wide
+                    ):
+                        new_cfg = cand_wide
+                        bs = (bm_orig, 256, 64)
+                        ws = (bm_orig, 32, 64)
+                    else:
+                        cand_noks = dict(new_cfg)
+                        cand_noks["warp_shape"] = (bm_orig, int(ws[1]), int(bs[2]))
+                        cand_noks["use_warp_spec"] = False
+                        cand_noks["use_stream_k"] = False
+                        if _validate_sm120_mxfp8_mxfp4_cfg(
+                            layer_config, gemm_type, cand_noks
+                        ):
+                            new_cfg = cand_noks
+                            ws = (bm_orig, int(ws[1]), int(bs[2]))
+
                 # D21-1: Fix Sm120Heuristics sawtooth drop (64 -> 48 -> 64) for
                 # 4 <= E <= 18 in [56*E, 90*E] by upgrading (48, 256, 64) to
                 # (64, 256, 64) stg=6 evict_weights_first=True.
@@ -728,19 +758,20 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
 
                 # 2c) Track 1A Decode & Draft (and D21-1 5P/1P EP4 up to E<=128):
                 # Upgrade num_stages 4 -> 6 on warp-specialized (32/48/64, 256, 64).
+                min_2c_experts = 2 if masked_tune_on else 4
                 max_2c_experts = 128 if masked_tune_on else 18
                 if (
                     lo >= 33
-                    and 4 <= num_experts <= max_2c_experts
+                    and min_2c_experts <= num_experts <= max_2c_experts
                     and bs in ((32, 256, 64), (48, 256, 64), (64, 256, 64))
                     and bool(new_cfg.get("use_warp_spec", False))
                 ):
-                    # Disable Stream-K only in strictly single-wave low-skew regime
-                    # (E <= 8 and tokens_per_expert <= 0.75 * block_m, e.g. M=288).
-                    # Above that (M=384..896 or E=16), keep Stream-K enabled so
-                    # multi-wave skewed decode avoids 2-wave SM tail stalls.
+                    # Disable Stream-K only when the output grid is near-full
+                    # (5 <= E <= 8) and strictly single-wave low-skew.
+                    # For E <= 4 (e.g. 2-wave Draft), E * (N / 256) <= 80 tiles
+                    # underfills 156+ SMs, so keeping Stream-K enabled is faster.
                     single_wave_safe = (
-                        num_experts <= 8 and hi <= int(0.75 * num_experts * bm) + 1
+                        5 <= num_experts <= 8 and hi <= int(0.75 * num_experts * bm) + 1
                     )
                     if single_wave_safe:
                         new_cfg["use_stream_k"] = False
