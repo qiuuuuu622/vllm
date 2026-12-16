@@ -56,9 +56,7 @@ from .kernels import (
     _mhc_post_v2_prefetch_full_m_enabled,
     _mhc_post_cute_enabled,
     _dbo_enabled,
-    _prefill_mhc_collapse_opt_enabled,
     _prefill_mhc_prenorm_mode,
-    _prefill_mhc_weight_mode,
     _post_collapse_kernel,
     _post_collapse_v2_prefetch_kernel,
     _post_only_v2_prefetch_kernel,
@@ -269,27 +267,10 @@ def prepare(device_index: int, hidden: int) -> None:
                 _prenorm_accum_buf(device_index)
                 _collapsed_scratch_buf(device_index, hidden)
                 bf16_1x = prenorm_mode == "fused"
-                collapse_opt = _prefill_mhc_collapse_opt_enabled()
-                weight_mode = _prefill_mhc_weight_mode()
                 for wa in (False, True):
-                    if weight_mode == "stream" and not collapse_opt:
-                        _post_prenorm_fused_mma_launcher(
-                            device_index, hidden, wa, MMA_SLICE, bf16_1x
-                        )
-                    elif weight_mode == "stream":
-                        _post_prenorm_fused_mma_launcher(
-                            device_index, hidden, wa, MMA_SLICE, bf16_1x, collapse_opt
-                        )
-                    else:
-                        _post_prenorm_fused_mma_launcher(
-                            device_index,
-                            hidden,
-                            wa,
-                            MMA_SLICE,
-                            bf16_1x,
-                            collapse_opt,
-                            weight_mode,
-                        )
+                    _post_prenorm_fused_mma_launcher(
+                        device_index, hidden, wa, MMA_SLICE, bf16_1x
+                    )
                 _collapse_norm_stats_finish_launcher(device_index, hidden, QUANT_NONE)
                 if envs.VLLM_DSV41_MHC_FUSE_MXFP8:
                     _collapse_norm_stats_finish_launcher(

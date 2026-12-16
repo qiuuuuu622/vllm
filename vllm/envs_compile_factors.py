@@ -220,8 +220,6 @@ COMPILE_FACTORS: dict[str, str] = {
     "SM120 Prefill mHC prenorm kernels.",
     "VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT": "SM120 Prefill mHC fused kernel "
     "micro-optimizations (store_u32 scale packing, min_blocks=4, late PDL).",
-    "VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE": "SM120 Prefill mHC PostPrenormFusedMma "
-    "weight-loading strategy compiled into the CuTe DSL kernel (stream, persist).",
     "VLLM_PREFILL_POST_GEMM_QUANT": "D26-B SM120 Prefill post-GEMM quantization "
     "and activation fusion (1-launch Q/KV norm+quant, contiguous inv-RoPE "
     "grouped quant, swizzled row quant, L2-striped shared gate_up+SiLU, and "

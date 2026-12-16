@@ -385,7 +385,6 @@ if TYPE_CHECKING:
     VLLM_DSV41_PREFILL_MHC_PRENORM: str = "0"
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
-    VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE: str = "stream"
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER_CONFIG: str = ""
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
@@ -3125,14 +3124,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
-    # SM120 Prefill mHC PostPrenormFusedMma weight-loading mode:
-    # "stream" (default): 0-spill per-group streaming of pre-packed fn after
-    # _stage_post_group (overlapped with staging barrier; 29.4 KB SMEM).
-    # "persist": optional A/B override keeping bf16_1x w_hi in registers across
-    # groups with _post_pair register-trimmed staging (bf16_1x=False streams).
-    "VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE": lambda: os.environ.get(
-        "VLLM_DSV41_PREFILL_MHC_WEIGHT_MODE", "stream"
-    ).strip(),
     # D26-B: SM120 Prefill post-GEMM quantization & activation fusion
     # optimizations (L2-hot 2-stripe shared_experts, unified M16 zero-pad,
     # single-launch q_kv_norm_quant, contiguous BLOCK_M=8 standalone cuBLASLt
