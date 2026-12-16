@@ -200,8 +200,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "W13 fused epilogue.",
     "VLLM_HUMMING_MASKED_TUNE": "D21-1 SM120 Humming GROUPED_MASKED Track 1A + "
     "Prefill tile/stage refinement.",
-    "VLLM_HUMMING_MASKED_PREFILL_2CTA": "D22 SM120 Humming large-E GROUPED_MASKED Prefill "
-    "48x256x128 2-CTA/SM tma_c=False override.",
+    "VLLM_HUMMING_MASKED_PREFILL_2CTA": (
+        "D22 SM120 Humming large-E GROUPED_MASKED / "
+        "GROUPED_CONTIGUOUS Prefill 2-CTA/SM tma_c=False override."
+    ),
     "VLLM_DSV41_MHC_POST_V2_PREFETCH": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, "
     "Prefill in-place residual and chunk=1024.",
     "VLLM_DSV41_TP_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for "
@@ -216,6 +218,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
     "VLLM_DSV41_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "
     "SM120 Prefill mHC prenorm kernels.",
+    "VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT": "SM120 Prefill mHC fused kernel "
+    "micro-optimizations (store_u32 scale packing, min_blocks=4, late PDL).",
     "VLLM_PREFILL_POST_GEMM_QUANT": "D26-B SM120 Prefill post-GEMM quantization "
     "and activation fusion (1-launch Q/KV norm+quant, contiguous inv-RoPE "
     "grouped quant, swizzled row quant, L2-striped shared gate_up+SiLU, and "
@@ -308,8 +312,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_OVERLAP_INDEXER_WQ_B": "Stream overlap of the indexer with wq_b in "
     "DeepSeek-V4.1 attention.",
     "VLLM_DSV41_OVERLAP_INDEXER_WQ_B_MAX_TOKENS": "Token bound of the indexer/wq_b stream overlap.",
-    "VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL": "Skips the top-k buffer fill in decode-only "
-    "indexer steps.",
+    "VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL": (
+        "Skips the redundant top-k buffer -1 fill in SM120 fused "
+        "decode-only and prefill-only indexer steps."
+    ),
     "VLLM_DSV41_ENGRAM_ALWAYS_SORT": "Sorted Engram lookup.",
     "VLLM_HUMMING_SM120_TUNE": "SM120 tuning configs of the Humming MoE kernels.",
     "VLLM_DSV41_MHC_COEFF_M_TILES_9": "m-tile count of the mHC coefficient kernel.",

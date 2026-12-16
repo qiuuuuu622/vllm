@@ -480,7 +480,9 @@ class Sm120Bf16TileConfig:
 #   - `144x128x32_w3x4_s5_ev`: ZERO M-pad & ZERO N-pad at M=288 (2x144=288,
 #     129280/128=1010, 2.3% wave tail, 12 compute warps = 3/scheduler, 85 KiB).
 #   - `96x192x32_w2x4_s5_ev`: 3x96=288, 8 compute warps = 2/scheduler, 90 KiB.
-#   - `144x192x32_w3x4_s4_ev`: 1x144=144 exact M-tile, 12 compute warps, 84 KiB.
+#   - `144x192x32_w3x4_s4_ev`: exact M-tile for M=144 (1x144), M=385..432
+#     (3x144=432, e.g. B=68 M=408 -> -25% tiles vs 4x128), and M=513..576
+#     (4x144=576, e.g. M=536/576 -> -20% tiles vs 5x128); 12 compute warps, 84 KiB.
 #   - `96x128x32_w2x4_s6_ev`: exact for M=96, 192 (6 TMA stages, 84 KiB).
 #   - `128x128x32_w4x4_s5_ev`: exact for M=240, 256 (16 compute warps, 80 KiB).
 #   - `160x128x32_w2x4_s4_ev`: exact for M=312..320 (2x160=320, 72 KiB).
@@ -523,6 +525,12 @@ def select_sm120_bf16_tile(m: int, n: int, k: int) -> Sm120Bf16TileConfig:
     if m <= 336:
         # M=336 -> 3 tiles of 112 = 336 (0% pad)
         return TILE_112x128x32_W1x8_S5_EV
+    if 385 <= m <= 432 or 513 <= m <= 576:
+        # M=408 -> 3x144=432 (vs 4x128=512, -25% tiles); M=536/576 -> 4x144=576
+        # (vs 5x128=640, -20% tiles). Reuses the already-warmed 144x192 kernel.
+        return (
+            TILE_144x192x32_W3x4_S4_EV if n >= 192 else TILE_144x128x32_W3x4_S5_EV
+        )
     return TILE_128x192x32_W4x3_S4_EV
 
 

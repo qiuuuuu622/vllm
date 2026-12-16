@@ -2220,8 +2220,11 @@ def test_dbo_helpers_ignore_other_threads_contexts(monkeypatch):
 
 
 def test_varlen_decode_captures_logits_within_byte_budget(monkeypatch):
-    """Varlen FULL decode graphs capture in-graph logits up to the 64 MiB cap
+    """Varlen FULL decode graphs capture in-graph logits up to
+    CAPTURED_LOGITS_MAX_BYTES (128 MiB default, covering B=68 M=408 BF16)
     and cleanly skip wider buckets."""
+    assert gpu_cudagraph_utils.CAPTURED_LOGITS_MAX_BYTES == 128 << 20
+    assert (gpu_cudagraph_utils.CAPTURED_LOGITS_MAX_BYTES // (129280 * 2)) >= 408
     monkeypatch.setattr(
         gpu_cudagraph_utils,
         "get_pp_group",

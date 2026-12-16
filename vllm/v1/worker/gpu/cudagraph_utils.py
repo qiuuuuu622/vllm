@@ -82,7 +82,9 @@ logger = init_logger(__name__)
 
 # Most bytes of the persistent logits rows that FULL uniform-decode graphs
 # compute in-graph; wider decode graphs leave the LM head to the sampler.
-CAPTURED_LOGITS_MAX_BYTES = 64 << 20
+# 128 MiB accommodates up to 519 BF16 rows at vocab=129280 (e.g. B=68, M=408
+# needs ~100.6 MiB), keeping high-batch decode LM head inside the CUDA graph.
+CAPTURED_LOGITS_MAX_BYTES = 128 << 20
 
 
 class AttentionState(NamedTuple):

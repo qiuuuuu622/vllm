@@ -27,6 +27,7 @@ from .ptx import (
     red_add_f32,
     rounded,
     shfl_idx_f32,
+    shfl_idx_u32,
     store_f32,
     store_f32_cg,
     store_words,
@@ -91,6 +92,7 @@ class PostPrenormFusedMma:
         slice_cols: int = MMA_SLICE,
         bf16_1x: bool = False,
         min_blocks: int = 2,
+        late_pdl: bool = False,
     ):
         assert slice_cols == MMA_SLICE
         assert hidden % (2 * VEC * 32) == 0 and hidden % slice_cols == 0
@@ -99,6 +101,7 @@ class PostPrenormFusedMma:
         self.slice_cols = slice_cols
         self.bf16_1x = bf16_1x
         self.min_blocks = min_blocks
+        self.late_pdl = late_pdl
         self.ctas = hidden // slice_cols
         self.warp_k = HC * slice_cols // COEF_WARPS
         self.word_cols = self.warp_k // 2
@@ -260,7 +263,8 @@ class PostPrenormFusedMma:
         rows: Int32,
         Storage: cutlass.Constexpr,
     ):
-        cute.arch.griddepcontrol_launch_dependents()
+        if not cutlass.const_expr(self.late_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         cta, m_tile, _ = cute.arch.block_idx()
         _, m_tiles, _ = cute.arch.grid_dim()
@@ -579,6 +583,10 @@ class PostPrenormFusedMma:
             )
             cute.arch.barrier()
 
+        if cutlass.const_expr(self.late_pdl):  # noqa: SIM102
+            if i == my_groups - 1:
+                cute.arch.griddepcontrol_launch_dependents()
+
 
 class CollapseNormStatsFinish:
     """D26-A SM120 PDL-chained RMSNorm (+ optional bit-exact MXFP8) + fused Sinkhorn.
@@ -597,6 +605,7 @@ class CollapseNormStatsFinish:
         hidden: int,
         quant_mode: int = QUANT_NONE,
         min_blocks: int = 2,
+        pack_scales_u32: bool = False,
     ):
         assert quant_mode in (QUANT_NONE, QUANT_B12X_SWIZZLED, QUANT_HUMMING_COMPACT)
         assert hidden % (2 * VEC * 32) == 0
@@ -606,6 +615,7 @@ class CollapseNormStatsFinish:
         self.warps = self.threads // 32
         self.quant_mode = quant_mode
         self.min_blocks = min_blocks
+        self.pack_scales_u32 = pack_scales_u32
 
     @cute.jit
     def __call__(
@@ -731,7 +741,11 @@ class CollapseNormStatsFinish:
             vec_col = tid + Int32(chunk * self.threads)
             col_bytes = col0 if chunk == 0 else col1
             w = unpack(w0_raw if chunk == 0 else w1_raw)
-            c_vals = c0_vals if chunk == 0 else c1_vals
+            c_vals = (
+                unpack(c0_w if chunk == 0 else c1_w)
+                if cutlass.const_expr(self.pack_scales_u32)
+                else (c0_vals if chunk == 0 else c1_vals)
+            )
             normed = [c_vals[e] * inverse_rms * w[e] for e in range(VEC)]
             norm_words = pack(normed)
             store_words_cs(layer_input + row_base + col_bytes, norm_words)
@@ -775,17 +789,67 @@ class CollapseNormStatsFinish:
                 store_words_cs(
                     mxfp8_codes + Int64(row) * hidden + Int64(vec_col) * VEC, [w0, w1]
                 )
-                if tid % 4 == 0:
-                    group_k = vec_col // Int32(4)
-                    if cutlass.const_expr(self.quant_mode == QUANT_HUMMING_COMPACT):
-                        store_u8(
-                            mxfp8_scales_compact
-                            + Int64(row) * groups_k
-                            + Int64(group_k),
-                            scale_byte,
+                if cutlass.const_expr(
+                    self.pack_scales_u32
+                    and self.threads % 16 == 0
+                    and (self.hidden // 32) % 4 == 0
+                ):
+                    # Pack 4 consecutive group_k UE8M0 scale bytes (lanes 0/4/8/12
+                    # or 16/20/24/28) via convergent warp shfl_sync into one
+                    # little-endian u32 store; fall back to store_u8 if the base
+                    # address is ever not 4-byte aligned.
+                    lane = tid % Int32(32)
+                    quad_base = (lane // Int32(16)) * Int32(16)
+                    s0 = scale_byte & Uint32(0xFF)
+                    s1 = shfl_idx_u32(s0, quad_base + Int32(4))
+                    s2 = shfl_idx_u32(s0, quad_base + Int32(8))
+                    s3 = shfl_idx_u32(s0, quad_base + Int32(12))
+                    if tid % Int32(16) == Int32(0):
+                        group_k = vec_col // Int32(4)
+                        packed_scales = (
+                            s0
+                            | (s1 << Uint32(8))
+                            | (s2 << Uint32(16))
+                            | (s3 << Uint32(24))
                         )
-                    swiz_off = _mxfp8_scale_offset_128x4(row, group_k, k_tiles)
-                    store_u8(mxfp8_scales_swizzled + Int64(swiz_off), scale_byte)
+                        if cutlass.const_expr(
+                            self.quant_mode == QUANT_HUMMING_COMPACT
+                        ):
+                            compact_addr = (
+                                mxfp8_scales_compact
+                                + Int64(row) * groups_k
+                                + Int64(group_k)
+                            )
+                            if (compact_addr & Int64(3)) == Int64(0):
+                                store_u32(compact_addr, packed_scales)
+                            else:
+                                store_u8(compact_addr, s0)
+                                store_u8(compact_addr + Int64(1), s1)
+                                store_u8(compact_addr + Int64(2), s2)
+                                store_u8(compact_addr + Int64(3), s3)
+                        swiz_off = _mxfp8_scale_offset_128x4(row, group_k, k_tiles)
+                        swiz_addr = mxfp8_scales_swizzled + Int64(swiz_off)
+                        if (swiz_addr & Int64(3)) == Int64(0):
+                            store_u32(swiz_addr, packed_scales)
+                        else:
+                            store_u8(swiz_addr, s0)
+                            store_u8(swiz_addr + Int64(1), s1)
+                            store_u8(swiz_addr + Int64(2), s2)
+                            store_u8(swiz_addr + Int64(3), s3)
+                else:
+                    if tid % 4 == 0:
+                        group_k = vec_col // Int32(4)
+                        if cutlass.const_expr(
+                            self.quant_mode == QUANT_HUMMING_COMPACT
+                        ):
+                            store_u8(
+                                mxfp8_scales_compact
+                                + Int64(row) * groups_k
+                                + Int64(group_k),
+                                scale_byte,
+                            )
+                        swiz_off = _mxfp8_scale_offset_128x4(row, group_k, k_tiles)
+                        store_u8(mxfp8_scales_swizzled + Int64(swiz_off), scale_byte)
 
         if cutlass.const_expr(self.quant_mode != QUANT_NONE):
             if mxfp8_pad_rows > rows:

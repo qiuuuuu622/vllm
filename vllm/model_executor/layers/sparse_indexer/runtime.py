@@ -221,35 +221,79 @@ def sparse_attn_indexer(
     # nvidia path, _fused_norm_rope_kernel already cleared the same
     # [:num_tokens, :topk] region earlier in this forward, so skip the redundant
     # fill.
-    # D16_INDEXER_OVERLAP_V1: SM120 fused decode writes every [0, top_k) slot
-    # (including -1 padding for len < top_k), so pre-filling -1 is redundant on
-    # pure SM120 decode steps with full-batch non-padded rows.
+    # D16_INDEXER_OVERLAP_V1: SM120 fused decode and ragged prefill write every
+    # [0, top_k) slot of every row (including -1 padding for visible < top_k or
+    # visible == 0), so pre-filling -1 is redundant on pure SM120 decode or
+    # pure SM120 prefill steps whose chunks contiguously cover all rows and
+    # columns of topk_indices_buffer[: hidden_states.shape[0]].
     _skip_fill = False
     if (
         not skip_topk_buffer_clear
-        and has_decode
-        and not has_prefill
         and dcp_world_size == 1
         and envs.VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL
     ):
-        _dm = attn_metadata_narrowed.decode
-        if (
-            _dm is not None
-            and _dm.indices is None
-            and not _dm.requires_padding
-            and attn_metadata_narrowed.num_decode_tokens == hidden_states.shape[0]
-            and attn_metadata_narrowed.num_decode_tokens > 0
-            and attn_metadata_narrowed.num_decode_tokens % _dm.decode_lens.shape[0] == 0
+        if has_decode and not has_prefill:
+            _dm = attn_metadata_narrowed.decode
+            if (
+                _dm is not None
+                and _dm.indices is None
+                and not _dm.requires_padding
+                and attn_metadata_narrowed.num_decode_tokens == hidden_states.shape[0]
+                and attn_metadata_narrowed.num_decode_tokens > 0
+                and attn_metadata_narrowed.num_decode_tokens % _dm.decode_lens.shape[0]
+                == 0
+            ):
+                from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
+                    _fused_sm120_indexer,
+                )
+
+                _next_n_eff = (
+                    attn_metadata_narrowed.num_decode_tokens // _dm.decode_lens.shape[0]
+                )
+                if _dm.seq_lens.shape[1] == _next_n_eff and _fused_sm120_indexer():
+                    _skip_fill = True
+        elif (
+            has_prefill
+            and not has_decode
+            and prefill_metadata is not None
+            and prefill_metadata.shardq_gather_indices is None
+            and topk_indices_buffer.shape[1] == topk_tokens
+            and q_quant.shape[0] >= hidden_states.shape[0]
         ):
-            from vllm.model_executor.layers.sparse_indexer.sm120_decode import (
-                _fused_sm120_indexer,
+            from vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer import (
+                use_sm120_dsa_indexer,
             )
 
-            _next_n_eff = (
-                attn_metadata_narrowed.num_decode_tokens // _dm.decode_lens.shape[0]
-            )
-            if _dm.seq_lens.shape[1] == _next_n_eff and _fused_sm120_indexer():
-                _skip_fill = True
+            if use_sm120_dsa_indexer(
+                topk_backend,
+                num_heads=q_quant.shape[1],
+                head_dim=head_dim,
+                topk=topk_tokens,
+                full_context=True,
+                use_mx_scales=not use_fp4_cache and mqa_logits_use_mx_scales(),
+                use_fp4_cache=use_fp4_cache,
+            ):
+                _covered = 0
+                _all_chunks_full_write = True
+                for _chunk in prefill_metadata.chunks:
+                    if _chunk.token_start != _covered or _chunk.token_end < _covered:
+                        _all_chunks_full_write = False
+                        break
+                    _is_empty_chunk = (
+                        _chunk.local_total_seq_lens == 0
+                        or _chunk.token_end == _chunk.token_start
+                    )
+                    _is_sm120_chunk = (
+                        _chunk.cu_seqlens_q is not None
+                        and _chunk.q_causal_offsets is not None
+                        and _chunk.pcp_deinterleave_idx is None
+                    )
+                    if not (_is_empty_chunk or _is_sm120_chunk):
+                        _all_chunks_full_write = False
+                        break
+                    _covered = _chunk.token_end
+                if _all_chunks_full_write and _covered == hidden_states.shape[0]:
+                    _skip_fill = True
     if not skip_topk_buffer_clear and not _skip_fill:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:

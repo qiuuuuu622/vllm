@@ -564,8 +564,9 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     num_experts = int(layer_config.num_experts)
     masked_tune_on = envs.VLLM_HUMMING_MASKED_TUNE
     prefill_2cta_on = envs.VLLM_HUMMING_MASKED_PREFILL_2CTA
-    enable_decode = mode in ("all", "decode_only") and (
-        gemm_type == HummingGemmType.GROUPED_MASKED
+    enable_decode = mode in ("all", "decode_only") and gemm_type in (
+        HummingGemmType.GROUPED_MASKED,
+        HummingGemmType.GROUPED_CONTIGUOUS,
     )
     enable_prefill = mode in ("all", "prefill_only") and gemm_type in (
         HummingGemmType.GROUPED_MASKED,
@@ -608,6 +609,14 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             in (HummingGemmType.GROUPED_MASKED, HummingGemmType.GROUPED_CONTIGUOUS)
             and num_experts >= 32
         ):
+            # Tier 1: D22 champion (48x256x128 c=2 stg=2 TMA tma_c=False) fits
+            # GROUPED_MASKED (E<=199) and GROUPED_CONTIGUOUS (E<=95) at 50,176 B
+            # per CTA (2x = 100,352 <= 101,376 B). Larger-E GROUPED_CONTIGUOUS
+            # (e.g. 5P E=96/100/104/128) exceeds the 49 KB/CTA SMEM limit due to
+            # expert_offset[E+1] + load_mbar and must fall back cleanly to the
+            # production-verified 8-warp 80x256x128 w80x32 stg=3 c=1 TMA kernel
+            # (cp.async 48x256 c=2 regresses heavily under Zipf + 32-SM comm +
+            # 600W power wall on c33: W13 +7.6 ms, W2 +19.6 ms).
             cand_pf_c2 = {
                 "mma_type": "mxmma",
                 "block_shape": (48, 256, 128),
@@ -640,7 +649,11 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                 prefill_template = cand_pf
 
     low_m_template: dict[str, Any] | None = None
-    if enable_decode and num_experts <= 8:
+    if (
+        enable_decode
+        and gemm_type == HummingGemmType.GROUPED_MASKED
+        and num_experts <= 8
+    ):
         cand_low = {
             "mma_type": "mxmma",
             "block_shape": (16, 128, 128),
@@ -663,7 +676,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             continue
         new_cfg = dict(cfg)
 
-        # 1) Large-M Prefill override (GM & GC): 80x256x128 wspec=False stg=3 sk=False
+        # 1) Large-M Prefill override (GM & GC): 2-CTA/SM when enabled, else 80x256x128
         if prefill_template is not None and lo >= prefill_cut:
             # Drop any stale per-operand TMA overrides before applying template.
             for k in (
@@ -672,15 +685,19 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                 "use_tma_c",
                 "use_tma_as",
                 "use_tma_as2",
+                "use_tma_bs",
+                "use_tma_bs2",
+                "use_tma_bzp",
+                "use_tma_bias",
             ):
                 new_cfg.pop(k, None)
             new_cfg.update(prefill_template)
             refined.append([lo, hi, new_cfg])
             continue
 
-        # 2) Decode / sub-prefill_cut overrides (GROUPED_MASKED)
+        # 2) Decode / sub-prefill_cut overrides (GM & GC)
         if enable_decode and hi <= decode_upper:
-            # 2a) Track 1B low-M (M <= 32, E <= 8)
+            # 2a) Track 1B low-M (M <= 32, E <= 8, GROUPED_MASKED)
             if low_m_template is not None and hi <= 33 and lo >= 4:
                 for k in (
                     "use_tma_a",
@@ -688,6 +705,10 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                     "use_tma_c",
                     "use_tma_as",
                     "use_tma_as2",
+                    "use_tma_bs",
+                    "use_tma_bs2",
+                    "use_tma_bzp",
+                    "use_tma_bias",
                 ):
                     new_cfg.pop(k, None)
                 new_cfg.update(low_m_template)

@@ -457,6 +457,26 @@ def _prefill_mhc_prenorm_mode() -> str:
     )
 
 
+def _prefill_mhc_collapse_opt_enabled() -> bool:
+    """Whether `VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT` micro-optimizations
+    (4-byte packed `store_u32` scales, `min_blocks_per_mp=4`, late PDL) are on."""
+    return bool(envs.VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT)
+
+
+def _collapse_norm_min_blocks(hidden: int, collapse_opt: bool) -> int:
+    """Select `min_blocks_per_mp` for `CollapseNormStatsFinish` on SM120.
+
+    Default (`collapse_opt=False`): `2`.
+    Opt-in (`collapse_opt=True`): up to `4` bounded by `1536 // threads`
+    (`hidden=5120 -> 320T * 4 = 1280T <= 1536T/SM`, `48 regs * 1280T = 61,440
+    <= 65,536 regs/SM` with zero spills via per-chunk `unpack(c0_w/c1_w)`).
+    """
+    if not collapse_opt:
+        return 2
+    threads = hidden // (2 * VEC)
+    return max(2, min(4, 1536 // max(1, threads)))
+
+
 def _dbo_enabled() -> bool:
     """Return True when dual-batch overlap (DBO) is active on this thread.
 
@@ -630,9 +650,10 @@ def _post_prenorm_fused_mma_launcher(
     write_aux: bool = False,
     slice_cols: int = MMA_SLICE,
     bf16_1x: bool = True,
+    late_pdl: bool = False,
 ) -> _FastCuteLauncher:
     fn = _post_prenorm_fused_mma_kernel(
-        device_index, hidden, write_aux, slice_cols, bf16_1x
+        device_index, hidden, write_aux, slice_cols, bf16_1x, late_pdl
     )
     return _FastCuteLauncher(device_index, fn, _FUSED_CTYPES_SPEC, _FUSED_BOX_SPEC)
 
@@ -642,8 +663,11 @@ def _collapse_norm_stats_finish_launcher(
     device_index: int,
     hidden: int,
     quant_mode: int = QUANT_NONE,
+    collapse_opt: bool = False,
 ) -> _FastCuteLauncher:
-    fn = _collapse_norm_stats_finish_kernel(device_index, hidden, quant_mode)
+    fn = _collapse_norm_stats_finish_kernel(
+        device_index, hidden, quant_mode, collapse_opt
+    )
     return _FastCuteLauncher(device_index, fn, _FINISH_CTYPES_SPEC, _FINISH_BOX_SPEC)
 
 
@@ -666,6 +690,7 @@ def _post_prenorm_fused_mma_kernel(
     write_aux: bool = False,
     slice_cols: int = MMA_SLICE,
     bf16_1x: bool = True,
+    late_pdl: bool = False,
 ):
     """D26-A SM120 `PostPrenormFusedMma` compiled per device and variant."""
     with torch.accelerator.device_index(device_index):
@@ -676,6 +701,7 @@ def _post_prenorm_fused_mma_kernel(
                 slice_cols=slice_cols,
                 bf16_1x=bf16_1x,
                 min_blocks=2,
+                late_pdl=late_pdl,
             ),
             *(Int64(0),) * 5,
             Int32(4),
@@ -691,6 +717,7 @@ def _collapse_norm_stats_finish_kernel(
     device_index: int,
     hidden: int,
     quant_mode: int = QUANT_NONE,
+    collapse_opt: bool = False,
 ):
     """D26-A SM120 `CollapseNormStatsFinish` compiled per device and quant mode."""
     with torch.accelerator.device_index(device_index):
@@ -698,7 +725,8 @@ def _collapse_norm_stats_finish_kernel(
             CollapseNormStatsFinish(
                 hidden,
                 quant_mode=quant_mode,
-                min_blocks=2,
+                min_blocks=_collapse_norm_min_blocks(hidden, collapse_opt),
+                pack_scales_u32=collapse_opt,
             ),
             *(Int64(0),) * 12,
             Int32(1),
