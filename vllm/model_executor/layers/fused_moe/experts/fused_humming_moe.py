@@ -485,6 +485,9 @@ def _validate_sm120_mxfp8_mxfp4_cfg(
         return False
 
 
+_SM120_SAWTOOTH_MAX_EXPERTS = 64
+
+
 def _split_intervals(intervals: list[list[Any]], cuts: list[int]) -> list[list[Any]]:
     valid_cuts = sorted({c for c in cuts if c > 0})
     out: list[list[Any]] = []
@@ -590,7 +593,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     cuts: list[int] = [prefill_cut, _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M]
     if enable_decode:
         cuts.extend([33, 1025])
-        if masked_tune_on and 4 <= num_experts <= 18:
+        if masked_tune_on and 4 <= num_experts <= _SM120_SAWTOOTH_MAX_EXPERTS:
             cuts.extend([56 * num_experts, 90 * num_experts])
         for lo, hi, cfg in tuning_config:
             if isinstance(cfg, dict) and "block_shape" in cfg:
@@ -749,11 +752,11 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                             ws = (bm_orig, int(ws[1]), int(bs[2]))
 
                 # D21-1: Fix Sm120Heuristics sawtooth drop (64 -> 48 -> 64) for
-                # 4 <= E <= 18 in [56*E, 90*E] by upgrading (48, 256, 64) to
+                # 4 <= E <= 64 in [56*E, 90*E] by upgrading (48, 256, 64) to
                 # (64, 256, 64) stg=6 evict_weights_first=True.
                 if (
                     masked_tune_on
-                    and 4 <= num_experts <= 18
+                    and 4 <= num_experts <= _SM120_SAWTOOTH_MAX_EXPERTS
                     and bs == (48, 256, 64)
                     and bool(new_cfg.get("use_warp_spec", False))
                     and lo >= 56 * num_experts
@@ -784,7 +787,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                 if (
                     lo >= 33
                     and min_2c_experts <= num_experts <= max_2c_experts
-                    and bs in ((32, 256, 64), (48, 256, 64), (64, 256, 64))
+                    and bs in ((16, 256, 64), (32, 256, 64), (48, 256, 64), (64, 256, 64))
                     and bool(new_cfg.get("use_warp_spec", False))
                 ):
                     # Disable Stream-K only when the output grid is near-full

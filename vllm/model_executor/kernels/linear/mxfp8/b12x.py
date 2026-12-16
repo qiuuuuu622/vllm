@@ -1171,7 +1171,7 @@ def apply_cublas_mxfp8_packed_linear_out(
     tail = m - head
     use_4band = (
         envs.VLLM_PREFILL_POST_GEMM_QUANT
-        and m >= _CUBLAS_MXFP8_MIN_M
+        and m >= 64
         and not torch.compiler.is_compiling()
         and not capturing
     )

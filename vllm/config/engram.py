@@ -67,6 +67,12 @@ class EngramConfig:
     allow it; Flash uses private replicas. Falls back to per-replica tables when
     DP replicas are not co-located on one node or the host cannot hold them."""
 
+    dp_shared_memory_per_numa: bool = False
+    """Store one shared /dev/shm copy of CPU-offloaded Engram tables per host
+    NUMA node instead of one copy per node. Eliminates cross-socket UPI/xGMI
+    reads during UVA lookups on dual-socket systems at the cost of one backing
+    file per NUMA socket. Requires cpu_offload=True and dp_shared_memory."""
+
     use_thp: bool = False
     """Back CPU-offloaded tables with transparent huge pages (best effort,
     falls back to ordinary pinned pages). Prefaulting private tables at
@@ -118,6 +124,10 @@ class EngramConfig:
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
+        if self.dp_shared_memory_per_numa and not self.cpu_offload:
+            raise ValueError("dp_shared_memory_per_numa requires cpu_offload=True")
+        if self.dp_shared_memory_per_numa and self.dp_shared_memory is False:
+            raise ValueError("dp_shared_memory_per_numa requires dp_shared_memory=True")
         if self.use_thp and not self.cpu_offload:
             raise ValueError("use_thp requires cpu_offload=True")
         if self.peer_group_thp_dir is not None and not (
@@ -136,7 +146,11 @@ class EngramConfig:
         if (
             self.peer_group_size
             and self.cpu_offload
-            and (self.dp_shared_memory or self.use_thp)
+            and (
+                self.dp_shared_memory
+                or self.dp_shared_memory_per_numa
+                or self.use_thp
+            )
         ):
             raise ValueError(
                 "peer_group_size does not support dp_shared_memory or use_thp"
@@ -160,7 +174,12 @@ class EngramConfig:
                 "embeddings and non-empty n-gram layer ids."
             )
         if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
-            for option in ("dp_shared_memory", "embedding_across_dp", "disk_offload"):
+            for option in (
+                "dp_shared_memory",
+                "dp_shared_memory_per_numa",
+                "embedding_across_dp",
+                "disk_offload",
+            ):
                 if getattr(self, option):
                     raise ValueError(f"Flash Engram does not support {option}")
         if self.disk_offload:
@@ -256,5 +275,10 @@ class EngramConfig:
         # The store only matters at startup; a per-launch path must not
         # invalidate the compile cache.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self,
+            {
+                "peer_group_store",
+                "peer_group_rdma_inflight",
+                "dp_shared_memory_per_numa",
+            },
         )
