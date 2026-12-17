@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import json
+import typing
+import weakref
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
@@ -395,6 +399,57 @@ _CUBLAS_MXFP8_AVAILABLE = (
 _B12X_QUANT_PROBED = False
 _B12X_EMPTY_ROWS_FN: Any = None
 _B12X_QUANT_ROWS_FN: Any = None
+_B12X_QUANT_NONE_SCALE_ROWS_SUPPORT: weakref.WeakKeyDictionary[Any, bool] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _quant_rows_supports_none_scale_rows(quant_rows_fn: Any) -> bool:
+    """Whether `quant_rows_fn` accepts `scale_rows=None` to skip dead-store
+    row-major scale writes when only `scale_mma` is consumed."""
+    if quant_rows_fn is None:
+        return False
+    try:
+        cached = _B12X_QUANT_NONE_SCALE_ROWS_SUPPORT.get(quant_rows_fn)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
+    supported = False
+    try:
+        mod = inspect.getmodule(quant_rows_fn)
+        compiled_helper = (
+            getattr(mod, "_get_compiled_mxfp8_rows_quant", None)
+            if mod is not None
+            else None
+        )
+        if callable(compiled_helper):
+            supported = (
+                "write_scale_rows" in inspect.signature(compiled_helper).parameters
+            )
+        else:
+            param = inspect.signature(quant_rows_fn).parameters.get("scale_rows")
+            if param is not None and param.annotation is not inspect.Parameter.empty:
+                ann = param.annotation
+                if isinstance(ann, str):
+                    supported = "None" in ann
+                else:
+                    supported = type(None) in typing.get_args(ann)
+    except (TypeError, ValueError):
+        supported = False
+    with contextlib.suppress(TypeError):
+        _B12X_QUANT_NONE_SCALE_ROWS_SUPPORT[quant_rows_fn] = supported
+    return supported
+
+
+def _dense_gemm_scale_rows_arg(quant_rows_fn: Any, rows: Any) -> Any:
+    """Return `None` when `quant_rows_fn` supports skipping dead-store
+    `scale_rows` writes, else fall back to `rows.scale_rows`."""
+    return (
+        None
+        if _quant_rows_supports_none_scale_rows(quant_rows_fn)
+        else rows.scale_rows
+    )
 
 
 def _get_b12x_row_quantizers() -> tuple[Any, Any]:
@@ -555,7 +610,13 @@ def _try_cublas_mxfp8_packed(
         or (a_val.data_ptr() % 16) != 0
     ):
         return None
-    quant_rows_fn(input_2d, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
+    quant_rows_fn(
+        input_2d,
+        rows.values,
+        _dense_gemm_scale_rows_arg(quant_rows_fn, rows),
+        rows.scale_mma,
+        expected_m=m,
+    )
     if m_pad > m:
         a_val[m:].zero_()
     expected_a_smma = (32, 4, (m_pad + 127) // 128, 4, k // 128, 1)
@@ -1190,7 +1251,13 @@ def apply_cublas_mxfp8_packed_linear_out(
             if empty_rows_fn is None or quant_rows_fn is None:
                 return False
             rows = empty_rows_fn(m, k, device=x.device)
-            quant_rows_fn(x, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m)
+            quant_rows_fn(
+                x,
+                rows.values,
+                _dense_gemm_scale_rows_arg(quant_rows_fn, rows),
+                rows.scale_mma,
+                expected_m=m,
+            )
             a_val = rows.values
             if a_val.ndim == 3 and a_val.shape[2] == 1:
                 a_val = a_val.squeeze(-1)
@@ -1272,7 +1339,7 @@ def apply_cublas_mxfp8_packed_linear_out(
                 quant_rows_fn(
                     x,
                     rows_p.values,
-                    rows_p.scale_rows,
+                    _dense_gemm_scale_rows_arg(quant_rows_fn, rows_p),
                     rows_p.scale_mma,
                     expected_m=m,
                 )
@@ -1324,7 +1391,7 @@ def apply_cublas_mxfp8_packed_linear_out(
             quant_rows_fn(
                 x_head,
                 rows_h.values,
-                rows_h.scale_rows,
+                _dense_gemm_scale_rows_arg(quant_rows_fn, rows_h),
                 rows_h.scale_mma,
                 expected_m=head,
             )
@@ -1374,7 +1441,11 @@ def apply_cublas_mxfp8_packed_linear_out(
     ):
         return False
     quant_rows_fn(
-        x_tail, rows_t.values, rows_t.scale_rows, rows_t.scale_mma, expected_m=16
+        x_tail,
+        rows_t.values,
+        _dense_gemm_scale_rows_arg(quant_rows_fn, rows_t),
+        rows_t.scale_mma,
+        expected_m=16,
     )
     a_tail[tail:].zero_()
     expected_t_smma = (32, 4, 1, 4, k // 128, 1)
@@ -1543,7 +1614,11 @@ def apply_b12x_mxfp8_wqb_rope_out(
             return False
         rows = empty_rows_fn(m, k, device=x_tensor.device)
         quant_rows_fn(
-            x_tensor, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
+            x_tensor,
+            rows.values,
+            _dense_gemm_scale_rows_arg(quant_rows_fn, rows),
+            rows.scale_mma,
+            expected_m=m,
         )
         a_3d = rows.values
         if a_3d.ndim == 2:
@@ -1728,7 +1803,11 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
         if a_all.ndim != 2 or a_all.shape != (m_pad, k) or not a_all.is_contiguous():
             return False
         quant_rows_fn(
-            x_tensor, rows.values, rows.scale_rows, rows.scale_mma, expected_m=m
+            x_tensor,
+            rows.values,
+            _dense_gemm_scale_rows_arg(quant_rows_fn, rows),
+            rows.scale_mma,
+            expected_m=m,
         )
         if m_pad > m:
             a_all[m:].zero_()

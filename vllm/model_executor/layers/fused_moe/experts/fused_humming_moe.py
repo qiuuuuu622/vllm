@@ -48,7 +48,6 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     INT4_DTYPE,
     INT8_DTYPE,
@@ -1428,12 +1427,24 @@ def should_use_w13_fused_silu_mxfp8(
 def _adapt_tuning_config_for_fused_silu_mxfp8(
     tuning_config: list[list[Any]],
 ) -> list[list[Any]]:
-    """Disable Stream-K, TMA-C, and output chunking for D18 fused W13 SiLU*Mul+MXFP8 epilogue."""
+    """Disable Stream-K, TMA-C, PDL, and output chunking for D18 fused W13
+    SiLU*Mul+MXFP8 epilogue.
+
+    Humming's Scheduler reads `expert_layout` before `griddepcontrol_wait()`, so
+    leaving PDL enabled on fused W13 risks reading stale token counts if an
+    upstream dispatch/quant kernel fires `griddepcontrol_launch_dependents()`.
+    """
     return [
         [
             lo,
             hi,
-            {**cfg, "use_stream_k": False, "use_tma_c": False, "output_chunk_rows": 0},
+            {
+                **cfg,
+                "use_stream_k": False,
+                "use_tma_c": False,
+                "use_pdl": False,
+                "output_chunk_rows": 0,
+            },
         ]
         if isinstance(cfg, dict)
         else [lo, hi, cfg]
@@ -2452,17 +2463,34 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         workspace1_nbytes = 0
         workspace2_nbytes = 0
 
-        for index, name in enumerate(required_buffers[::-1]):
-            buffer_meta = buffer_metas[name]
-            nelement = math.prod(buffer_meta["shape"])
-            nbytes = nelement * buffer_meta["dtype"].itemsize
-            scale_name = self._GROUP_SCALE_COMPANION.get(name)
-            if scale_name is not None and scale_name in buffer_metas:
-                scale_meta = buffer_metas[scale_name]
-                scale_nbytes = (
-                    math.prod(scale_meta["shape"]) * scale_meta["dtype"].itemsize
+        def _entry_nbytes(name: str) -> int:
+            meta = buffer_metas[name]
+            nb = math.prod(meta["shape"]) * meta["dtype"].itemsize
+            sname = self._GROUP_SCALE_COMPANION.get(name)
+            if sname is not None and sname in buffer_metas:
+                smeta = buffer_metas[sname]
+                nb = (
+                    self._align_up_16(nb)
+                    + math.prod(smeta["shape"]) * smeta["dtype"].itemsize
                 )
-                nbytes = self._align_up_16(nbytes) + scale_nbytes
+            return nb
+
+        co_live_fused_io = (
+            self._w13_fused_silu_mxfp8
+            and self._w13_fused_can_bypass
+            and "quanted_gate_up_input" in required_buffers
+            and "quanted_down_input" in required_buffers
+        )
+
+        for index, name in enumerate(required_buffers[::-1]):
+            nbytes = _entry_nbytes(name)
+            if co_live_fused_io and name == "quanted_gate_up_input":
+                # Place quanted_gate_up_input(+scales) right after
+                # quanted_down_input(+scales) in the same workspace so fused
+                # W13 never overwrites its own input while reading it.
+                nbytes = (
+                    self._align_up_16(_entry_nbytes("quanted_down_input")) + nbytes
+                )
             if index % 2 == 0:
                 workspace1_nbytes = max(workspace1_nbytes, nbytes)
             else:
@@ -2507,30 +2535,49 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         buffer_metas, required_buffers = self.get_buffer_metas(
             M, topk, activation, num_experts=num_experts
         )
+        co_live_fused_io = (
+            self._w13_fused_silu_mxfp8
+            and self._w13_fused_can_bypass
+            and "quanted_gate_up_input" in required_buffers
+            and "quanted_down_input" in required_buffers
+        )
         buffers = {}
+        down_end_bytes = 0
         for index, name in enumerate(required_buffers[::-1]):
             if index == 0:
                 continue
             buffer_meta = buffer_metas[name]
             workspace = workspace1 if index % 2 == 0 else workspace2
-            buffers[name] = _resize_cache(
-                workspace.view(buffer_meta["dtype"]), buffer_meta["shape"]
+            raw = workspace.reshape(-1).view(torch.uint8)
+            base_offset = (
+                down_end_bytes
+                if (co_live_fused_io and name == "quanted_gate_up_input")
+                else 0
             )
+            data_nbytes = (
+                math.prod(buffer_meta["shape"]) * buffer_meta["dtype"].itemsize
+            )
+            buffers[name] = (
+                raw[base_offset : base_offset + data_nbytes]
+                .view(buffer_meta["dtype"])
+                .view(buffer_meta["shape"])
+            )
+            end_offset = base_offset + data_nbytes
             scale_name = self._GROUP_SCALE_COMPANION.get(name)
             if scale_name is not None and scale_name in buffer_metas:
                 scale_meta = buffer_metas[scale_name]
-                offset = self._align_up_16(
-                    math.prod(buffer_meta["shape"]) * buffer_meta["dtype"].itemsize
-                )
+                offset = self._align_up_16(end_offset)
                 scale_nbytes = (
                     math.prod(scale_meta["shape"]) * scale_meta["dtype"].itemsize
                 )
-                raw = workspace.reshape(-1).view(torch.uint8)
                 buffers[scale_name] = (
                     raw[offset : offset + scale_nbytes]
                     .view(scale_meta["dtype"])
                     .view(scale_meta["shape"])
                 )
+                end_offset = offset + scale_nbytes
+            if name == "quanted_down_input":
+                down_end_bytes = self._align_up_16(end_offset)
 
         return buffers
 
@@ -3670,7 +3717,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 tuning_config=self._get_tuning_config_str(
                     "w13",
                     slice_experts,
-                    disable_pdl=expert_slice is not None,
+                    disable_pdl=True,
                     num_sms=num_sms,
                     fused=True,
                 ),
@@ -3847,7 +3894,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 tuning_config=self._get_tuning_config_str(
                     "w13",
                     None,
-                    disable_pdl=False,
+                    disable_pdl=True,
                     num_sms=num_sms,
                     fused=True,
                 ),

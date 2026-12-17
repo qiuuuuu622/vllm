@@ -277,6 +277,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         self.finalize_in_layer = False
         # Whether the experts take the token-parallel gather's quantized rows
         # (see `take_mxfp8_rows`).
+        self.takes_routed_mxfp8_rows = False
         self.takes_mxfp8_rows = False
         self.takes_nvfp4_rows = False
         self.takes_nvfp4_token_rows = False
@@ -320,7 +321,8 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         kernel = getattr(getattr(gate_up, "quant_method", None), "kernel", None)
         routed_key = getattr(self.experts, "routed_input_quant_key", None)
         shared_is_b12x_mxfp8 = type(kernel) is B12xMxfp8LinearKernel
-        self.takes_mxfp8_rows = routed_key == kMxfp8Dynamic and shared_is_b12x_mxfp8
+        self.takes_routed_mxfp8_rows = routed_key == kMxfp8Dynamic
+        self.takes_mxfp8_rows = self.takes_routed_mxfp8_rows and shared_is_b12x_mxfp8
         nvfp4_rows = (
             self.token_parallel_row_codec == "nvfp4" and not self.takes_mxfp8_rows
         )
@@ -648,20 +650,35 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 **extra_kwargs,
             )
 
-    def can_take_prequantized_mxfp8_rows(self, hidden_states: torch.Tensor) -> bool:
-        """Whether this MoE layer consumes pre-quantized MXFP8 rows directly
-        (both routed Humming experts and b12x shared experts)."""
+    def can_take_prequantized_routed_mxfp8_rows(
+        self, hidden_states: torch.Tensor
+    ) -> bool:
+        """Whether this MoE layer's routed experts consume pre-quantized MXFP8
+        rows directly (including M <= SM12X_DECODE_GEMV.max_rows where shared
+        experts stay on BF16 for decode GEMV)."""
+        takes_routed = bool(
+            getattr(self, "takes_routed_mxfp8_rows", False) or self.takes_mxfp8_rows
+        )
         return not (
-            not self.takes_mxfp8_rows
+            not takes_routed
             or torch.compiler.is_compiling()
             or hidden_states.ndim != 2
             or hidden_states.dtype != torch.bfloat16
             or not hidden_states.is_contiguous()
-            or hidden_states.shape[0] <= SM12X_DECODE_GEMV.max_rows
             or hidden_states.shape[1] % 128 != 0
             or getattr(self.experts, "do_naive_dispatch_combine", False)
             or getattr(self.experts, "routed_input_transform", None) is not None
             or getattr(getattr(self.experts, "moe_config", None), "pcp_size", 1) != 1
+        )
+
+    def can_take_prequantized_mxfp8_rows(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this MoE layer consumes pre-quantized MXFP8 rows directly
+        (both routed Humming experts and b12x shared experts)."""
+        return (
+            self.takes_mxfp8_rows
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > SM12X_DECODE_GEMV.max_rows
+            and self.can_take_prequantized_routed_mxfp8_rows(hidden_states)
         )
 
     def _ffn_uses_chunk_pipeline(self) -> bool:
@@ -740,6 +757,8 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         )
         if prequant is not None:
             experts_input = prequant
+            if prequant_hidden_states is not None and shared_experts_input is None:
+                shared_experts_input = hidden_states
         extra: dict[str, typing.Any] = {}
         if shared_experts_input is not None:
             extra["shared_experts_input"] = shared_experts_input
@@ -762,7 +781,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
         *,
         prequant_hidden_states: QuantizedActivation,
-        shared_experts_input: QuantizedActivation | None = None,
+        shared_experts_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         """Run fused MoE using MXFP8 activations already quantized by
         `PostCollapse`, keeping BF16 `hidden_states` for `self.gate`."""
@@ -775,7 +794,11 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         return self._forward_fused_moe(
             hidden_states,
             input_ids,
-            shared_experts_input=shared_experts_input,
+            shared_experts_input=(
+                shared_experts_input
+                if shared_experts_input is not None
+                else hidden_states
+            ),
             prequant_hidden_states=prequant_hidden_states,
         )
 
@@ -792,6 +815,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         the all-reduce left open."""
         if router_logits is None:
             assert isinstance(hidden_states, torch.Tensor)
+            bf16_hidden_states = hidden_states
             router_logits = (
                 self.gate(hidden_states)[0]
                 if self.gate_outside_runner
@@ -804,6 +828,8 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             )
             if prequant is not None:
                 hidden_states = prequant
+                if prequant_hidden_states is not None and shared_experts_input is None:
+                    shared_experts_input = bf16_hidden_states
         if shared_experts_input is None:
             shared_experts_input = hidden_states
         # The runner's custom op returns tensors only, so run its body directly.
@@ -2142,7 +2168,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 not envs.VLLM_DSV41_TP_MHC_FFN_MXFP8
                 or positions.shape[0] > SM12X_DECODE_GEMV.max_rows
             )
-            and self.ffn.can_take_prequantized_mxfp8_rows(x)
+            and self.ffn.can_take_prequantized_routed_mxfp8_rows(x)
         )
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
             x,
@@ -2200,7 +2226,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                         ffn_codes.shape,
                         kMxfp8Dynamic,
                     )
-                    shared_quant = (
+                    shared_quant: torch.Tensor | QuantizedActivation = (
                         QuantizedActivation(
                             ffn_codes,
                             ffn_scales_swiz,
@@ -2208,8 +2234,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                             ffn_codes.shape,
                             kMxfp8Dynamic,
                         )
-                        if getattr(self.ffn, "shared_experts", None) is not None
-                        else None
+                        if (
+                            getattr(self.ffn, "shared_experts", None) is not None
+                            and self.ffn.can_take_prequantized_mxfp8_rows(x)
+                        )
+                        else x
                     )
                     x = self.ffn.forward_unfinalized(
                         x,
@@ -2241,8 +2270,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                         ffn_codes.shape,
                         kMxfp8Dynamic,
                     )
-                    if getattr(self.ffn, "shared_experts", None) is not None
-                    else None
+                    if (
+                        getattr(self.ffn, "shared_experts", None) is not None
+                        and self.ffn.can_take_prequantized_mxfp8_rows(x)
+                    )
+                    else x
                 )
                 x = self.ffn.forward_prequantized(
                     x,

@@ -2162,3 +2162,97 @@ def test_all_reduce_falls_back_to_pynccl_on_dma_runtime_error(monkeypatch, path)
     else:
         assert ring_reduce_scatter.call_count == 1
     assert nccl.call_count == 1
+
+
+@pytest.mark.parametrize("op_name", ["all_gather", "reduce_scatter"])
+def test_dma_ring_sharded_capture_forks_high_priority_stream_without_record_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    op_name: str,
+) -> None:
+    """Eager `_run_sharded` executes directly on the caller's stream, whereas
+    CUDA-graph capture forks/joins onto `self.stream` (priority=-1) without
+    eager `record_stream` pool retention."""
+    from contextlib import contextmanager
+
+    events: list[str] = []
+    active_stream = ["caller"]
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_stream(self, other: "_FakeStream") -> None:
+            events.append(f"{self.name}.wait({other.name})")
+
+    caller_stream = _FakeStream("caller")
+    ring_stream = _FakeStream("ring_hp")
+
+    @contextmanager
+    def _fake_cuda_stream(s: _FakeStream):
+        prev = active_stream[0]
+        active_stream[0] = s.name
+        events.append(f"enter:{s.name}")
+        try:
+            yield
+        finally:
+            events.append(f"exit:{s.name}")
+            active_stream[0] = prev
+
+    ring, _ = _fake_dma_ring(4, sharded_min_bytes=4096)
+    ring.plan = object()
+    ring.stream = ring_stream  # type: ignore[assignment]
+    ring._disable_sharded_eager_replay = False
+
+    def _op(inp: torch.Tensor, *, plan: Any, out: torch.Tensor, **kw: Any):
+        del inp, plan, kw
+        events.append(f"op:{op_name}@{active_stream[0]}")
+        out.fill_(3.0)
+        return out
+
+    ring.runtime = SimpleNamespace(all_gather=_op, reduce_scatter=_op)
+
+    class _NoRecordStreamTensor(torch.Tensor):
+        def record_stream(self, stream: Any) -> None:  # type: ignore[override]
+            raise AssertionError("record_stream must not be called in _run_sharded")
+
+    if op_name == "all_gather":
+        inp = torch.ones((16, 64), dtype=torch.bfloat16).as_subclass(
+            _NoRecordStreamTensor
+        )
+        out = torch.empty((64, 64), dtype=torch.bfloat16).as_subclass(
+            _NoRecordStreamTensor
+        )
+        call = PcieDmaRing.all_gather
+    else:
+        inp = torch.ones((64, 64), dtype=torch.bfloat16).as_subclass(
+            _NoRecordStreamTensor
+        )
+        out = torch.empty((16, 64), dtype=torch.bfloat16).as_subclass(
+            _NoRecordStreamTensor
+        )
+        call = PcieDmaRing.reduce_scatter
+
+    monkeypatch.setattr(
+        torch.accelerator, "current_stream", lambda _d=None: caller_stream
+    )
+    monkeypatch.setattr(torch.cuda, "stream", _fake_cuda_stream)
+
+    # 1. Eager: runs directly on caller's stream (no fork/join, no record_stream).
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    call(ring, inp, out=out)
+    assert events == [f"op:{op_name}@caller"]
+    assert torch.all(out == 3.0)
+
+    # 2. Capture: forks onto ring_hp, runs op, joins back, zero record_stream.
+    events.clear()
+    out.zero_()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    call(ring, inp, out=out)
+    assert events == [
+        "ring_hp.wait(caller)",
+        "enter:ring_hp",
+        f"op:{op_name}@ring_hp",
+        "exit:ring_hp",
+        "caller.wait(ring_hp)",
+    ]
+    assert torch.all(out == 3.0)

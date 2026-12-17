@@ -329,6 +329,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE: str = "0"
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS: bool = False
+    VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM: bool = False
     VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS: int = 0
     VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX: bool = False
     VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED: str = "0"
@@ -395,6 +396,8 @@ if TYPE_CHECKING:
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
     VLLM_DP_PREFILL_PACE: bool = False
     VLLM_DP_PREFILL_PACE_CONFIG: str = ""
+    VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS: int = 512
+    VLLM_DP_PIECEWISE_MAX_PAD_RATIO: float = 1.5
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS: int = 3
@@ -2791,6 +2794,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Run Phase 2 (`shared_experts.forward_down_proj`, w2) on hardware-isolated
+    # compute GreenCtx `moe_stream` (strictly FIFO after MoE(N-1)) when
+    # `split_shared_overlap` is active and C(last) runs on a comm stream.
+    # Default OFF.
+    "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D28-B (#23): When > 0 together with VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS=1,
     # runs tail-wave C(last) RDMA combine on primary-context c_last_stream with
     # this SM budget (e.g. 64 or 80) while preserving DISJOINT_COMM_GREEN_CTX=1
@@ -3423,6 +3436,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DP_PREFILL_PACE_CONFIG": lambda: os.environ.get(
         "VLLM_DP_PREFILL_PACE_CONFIG", ""
     ).strip(),
+    # Minimum max-rank token count across DP ranks before downgrading a skewed
+    # PIECEWISE CUDA graph step to eager to avoid excessive cross-DP padding.
+    # 0 disables the skew gate.
+    "VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS": lambda: max(
+        0, int(os.environ.get("VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS", "512"))
+    ),
+    # Maximum allowed ratio of DP-padded PIECEWISE tokens (`padded * dp_size`)
+    # to total real tokens across DP ranks when `max_tokens > skew_min`.
+    # <= 0 disables the skew gate.
+    "VLLM_DP_PIECEWISE_MAX_PAD_RATIO": lambda: float(
+        os.environ.get("VLLM_DP_PIECEWISE_MAX_PAD_RATIO", "1.5")
+    ),
     # D24 (#15): Route single-chunk (num_chunks == 1) batches through
     # FlashInferRdmaPrepareAndFinalize.run_chunk_pipeline when chunk_pipeline
     # is enabled, eliminating main-stream comm serialization while running

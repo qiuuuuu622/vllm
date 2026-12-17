@@ -828,3 +828,152 @@ def test_m16_zeropad_envs_and_single_launch_paths(
     assert bmm_out.shape == (m_unaligned, g_count, n)
     assert bmm_rows == [m_pad, m_pad]
     assert torch.all(bmm_out == 1.75)
+
+
+@pytest.mark.cpu_test
+def test_b12x_quant_rows_optional_none_scale_rows_probe_and_call_sites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """b12x and b12x_bmm probe once whether `quantize_mxfp8_rows_cute` supports
+    `scale_rows=None`, passing `None` on dead-store dense GEMM call sites when
+    supported and safely falling back to `rows.scale_rows` on older FlashInfer."""
+    import sys
+    import types
+
+    # 1. Module-level `_get_compiled_mxfp8_rows_quant` probe (new vs old FlashInfer).
+    new_mod = types.ModuleType("_fake_fi_new_mxfp8_rows")
+
+    def _compiled_new(k, dtype, sw, th, vo, ma, *, write_scale_rows: bool = True):
+        del k, dtype, sw, th, vo, ma, write_scale_rows
+
+    def _quant_new(source, values, scale_rows, scale_mma, *, expected_m=None):
+        del source, values, scale_rows, scale_mma, expected_m
+
+    _quant_new.__module__ = new_mod.__name__
+    new_mod._get_compiled_mxfp8_rows_quant = _compiled_new  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, new_mod.__name__, new_mod)
+    assert b12x_mod._quant_rows_supports_none_scale_rows(_quant_new) is True
+
+    old_mod = types.ModuleType("_fake_fi_old_mxfp8_rows")
+
+    def _compiled_old(k, dtype, sw, th, vo, ma):
+        del k, dtype, sw, th, vo, ma
+
+    def _quant_old(source, values, scale_rows, scale_mma, *, expected_m=None):
+        del source, values, scale_rows, scale_mma, expected_m
+
+    _quant_old.__module__ = old_mod.__name__
+    old_mod._get_compiled_mxfp8_rows_quant = _compiled_old  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, old_mod.__name__, old_mod)
+    assert b12x_mod._quant_rows_supports_none_scale_rows(_quant_old) is False
+
+    # 2. Annotation fallback probe for callables without compiled helper.
+    def _quant_opt_ann(
+        src: torch.Tensor,
+        vals: torch.Tensor,
+        scale_rows: torch.Tensor | None,
+        scale_mma: torch.Tensor,
+        *,
+        expected_m: int,
+    ) -> None:
+        del src, vals, scale_rows, scale_mma, expected_m
+
+    def _quant_req_ann(
+        src: torch.Tensor,
+        vals: torch.Tensor,
+        scale_rows: torch.Tensor,
+        scale_mma: torch.Tensor,
+        *,
+        expected_m: int,
+    ) -> None:
+        del src, vals, scale_rows, scale_mma, expected_m
+
+    assert b12x_mod._quant_rows_supports_none_scale_rows(_quant_opt_ann) is True
+    assert b12x_mod._quant_rows_supports_none_scale_rows(_quant_req_ann) is False
+
+    # 3. End-to-end call-site verification in b12x._try_cublas_mxfp8_packed & b12x_bmm.
+    _make_fake_scaled_mm_env(monkeypatch)
+    monkeypatch.setenv("VLLM_PREFILL_POST_GEMM_QUANT", "0")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_UNALIGNED_M", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(b12x_mod.envs, "VLLM_BATCH_INVARIANT", False)
+
+    m, k, n = 1024, 128, 128
+    layer: Any = torch.nn.Module()
+    pw = SimpleNamespace(out_features=n, in_features=k, padded_in_features=k)
+    w_val = _FakeCudaTensor(torch.ones((n, k), dtype=torch.uint8))
+    w_sf = _FakeCudaTensor(torch.ones((n * k // 32,), dtype=torch.uint8))
+    layer.b12x_mxfp8_packed_weight = pw
+    layer._cublas_mxfp8_weight_cache = (id(pw), w_val, w_sf)
+
+    def _empty_rows(m_req: int, k_req: int, *, device: torch.device):
+        m_tiles = (m_req + 127) // 128
+        k_tiles = k_req // 128
+        base = torch.zeros((1, m_tiles, k_tiles, 32, 4, 4), dtype=torch.uint8)
+        return SimpleNamespace(
+            values=_FakeCudaTensor(
+                torch.empty((m_req, k_req), dtype=b12x_mod.MXFP8_VALUE_DTYPE)
+            ),
+            scale_rows=torch.empty((m_req, k_req // 32), dtype=torch.uint8),
+            scale_mma=base.permute(3, 4, 1, 5, 2, 0),
+        )
+
+    monkeypatch.setattr(
+        b12x_mod,
+        "_F_SCALED_MM",
+        lambda a, b_t, **kw: torch.zeros(
+            (a.shape[0], b_t.shape[1]), dtype=torch.bfloat16
+        ),
+    )
+    inp = _FakeCudaTensor(torch.ones((m, k), dtype=torch.bfloat16))
+
+    seen_none: list[object] = []
+
+    def _quant_supports_none(
+        src: torch.Tensor,
+        vals: torch.Tensor,
+        scale_rows: torch.Tensor | None,
+        scale_mma: torch.Tensor,
+        *,
+        expected_m: int,
+    ) -> None:
+        del src, vals, scale_mma, expected_m
+        seen_none.append(scale_rows)
+
+    seen_legacy: list[object] = []
+
+    def _quant_legacy(
+        src: torch.Tensor,
+        vals: torch.Tensor,
+        scale_rows: torch.Tensor,
+        scale_mma: torch.Tensor,
+        *,
+        expected_m: int,
+    ) -> None:
+        del src, vals, scale_mma, expected_m
+        seen_legacy.append(scale_rows)
+
+    monkeypatch.setattr(
+        b12x_mod,
+        "_get_b12x_row_quantizers",
+        lambda: (_empty_rows, _quant_supports_none),
+    )
+    assert b12x_mod._try_cublas_mxfp8_packed(layer, inp, pw, None) is not None
+    assert seen_none == [None]
+
+    monkeypatch.setattr(
+        b12x_mod, "_get_b12x_row_quantizers", lambda: (_empty_rows, _quant_legacy)
+    )
+    assert b12x_mod._try_cublas_mxfp8_packed(layer, inp, pw, None) is not None
+    assert len(seen_legacy) == 1 and isinstance(seen_legacy[0], torch.Tensor)
+
+    # b12x_bmm helper passes None vs rows.scale_rows identically.
+    rows_sample = _empty_rows(128, 128, device=torch.device("cpu"))
+    assert (
+        b12x_bmm_mod._dense_gemm_scale_rows_arg(_quant_supports_none, rows_sample)
+        is None
+    )
+    assert (
+        b12x_bmm_mod._dense_gemm_scale_rows_arg(_quant_legacy, rows_sample)
+        is rows_sample.scale_rows
+    )

@@ -1457,3 +1457,104 @@ def test_sm120_grouped_contiguous_prefill_2cta_e_tiers_and_gm_unchanged(
     assert gc_off["block_shape"] == (80, 256, 128)
     assert gc_off["num_ctas_per_sm"] == 1
     assert gc_off["num_stages"] == 3
+
+
+def test_fused_w13_disables_pdl_and_keeps_co_live_workspaces_disjoint():
+    """Verify fused W13 SiLU+MXFP8 disables PDL and never aliases
+    quanted_gate_up_input(+scales) with quanted_down_input(+scales) when
+    auto-gate bypass keeps gate_up_output in required_buffers."""
+    import torch
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        BatchedHummingGroupedExperts,
+        HummingGroupedExperts,
+        _adapt_tuning_config_for_fused_silu_mxfp8,
+    )
+
+    adapted = _adapt_tuning_config_for_fused_silu_mxfp8(
+        [
+            [
+                0,
+                1 << 30,
+                {
+                    "block_shape": (64, 256, 64),
+                    "use_stream_k": True,
+                    "use_tma_c": True,
+                    "use_pdl": True,
+                    "output_chunk_rows": 32,
+                },
+            ]
+        ]
+    )
+    cfg = adapted[0][2]
+    assert cfg["use_stream_k"] is False
+    assert cfg["use_tma_c"] is False
+    assert cfg["use_pdl"] is False
+    assert cfg["output_chunk_rows"] == 0
+
+    def _byte_range(t: torch.Tensor) -> tuple[int, int]:
+        ptr = t.data_ptr()
+        return ptr, ptr + t.numel() * t.element_size()
+
+    def _disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+        a0, a1 = _byte_range(a)
+        b0, b1 = _byte_range(b)
+        return a1 <= b0 or b1 <= a0
+
+    for cls in (BatchedHummingGroupedExperts, HummingGroupedExperts):
+        inst = object.__new__(cls)
+        inst.num_experts = 8
+        inst.global_num_experts = 64
+        inst.max_num_tokens = 16
+        inst.num_dispatchers = 2
+        inst._ep_size = 8
+        inst._gate_up_dim = 512
+        inst._intermediate_dim = 256
+        inst._hidden_dim = 384
+        inst._indexed_input = False
+        inst._gate_up_input_width = 384
+        inst._down_input_width = 256
+        inst._a_torch_dtype = torch.float8_e4m3fn
+        inst._c_torch_dtype = torch.bfloat16
+        inst._down_a_torch_dtype = torch.float8_e4m3fn
+        inst._w13_group_scale = (3, torch.int32)
+        inst._w2_group_scale = (2, torch.int32)
+        inst._w13_fused_silu_mxfp8 = True
+        inst._w13_fused_can_bypass = True
+        inst._w13_fused_auto_gate = True
+        inst._w13_fused_activation = MoEActivation.SILU
+        inst.skip_w13_input_quant_workspace = False
+        inst._compact_grouped_contiguous = False
+        inst._compact_max_rows = None
+        inst.moe_config = SimpleNamespace(
+            in_dtype=torch.bfloat16, experts_per_token=2
+        )
+
+        ws1_s, ws2_s, _ = inst._workspace_shapes(16, 2, MoEActivation.SILU)
+        ws1 = torch.zeros(ws1_s, dtype=torch.bfloat16)
+        ws2 = torch.zeros(ws2_s, dtype=torch.bfloat16)
+        bufs = inst.prepare_buffers(ws1, ws2, 16, 2, MoEActivation.SILU)
+
+        in_tensors = (bufs["quanted_gate_up_input"], bufs["w13_group_scales"])
+        out_tensors = (bufs["quanted_down_input"], bufs["w2_group_scales"])
+        gu_out = bufs["gate_up_output"]
+
+        for t in (*in_tensors, *out_tensors):
+            assert t.data_ptr() % 16 == 0
+            assert _disjoint(t, gu_out)
+        for ti in in_tensors:
+            for to in out_tensors:
+                assert _disjoint(ti, to), (
+                    f"{cls.__name__} aliased fused W13 input and output buffers"
+                )
+        assert _disjoint(in_tensors[0], in_tensors[1])
+        assert _disjoint(out_tensors[0], out_tensors[1])
+
+        # Functional corruption check: overwriting fused outputs must not touch inputs.
+        bufs["quanted_gate_up_input"].view(torch.uint8).fill_(0x5A)
+        bufs["w13_group_scales"].fill_(0x12345678)
+        bufs["quanted_down_input"].view(torch.uint8).fill_(0xA5)
+        bufs["w2_group_scales"].fill_(0x76543210)
+        assert bool((bufs["quanted_gate_up_input"].view(torch.uint8) == 0x5A).all())
+        assert bool((bufs["w13_group_scales"] == 0x12345678).all())
