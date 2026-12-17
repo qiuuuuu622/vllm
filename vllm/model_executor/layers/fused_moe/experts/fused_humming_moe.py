@@ -394,6 +394,22 @@ def _humming_tune_mode() -> str:
     return "all"
 
 
+def _allows_w2_exact_partial_k(
+    layer_config: "HummingLayerConfig",
+    shape_k: int,
+    block_k: int,
+) -> bool:
+    """Whether exact-K W2 (`shape_k % 32 == 0`, e.g. `K=288`) can legally use
+    4D TMA-B `block_k=64` with hardware OOB zero-fill."""
+    return bool(
+        envs.VLLM_HUMMING_W2_EXACT_PAD_K
+        and block_k == 64
+        and shape_k % 32 == 0
+        and not getattr(layer_config, "use_raw_weight", False)
+        and not getattr(layer_config, "use_flat_weight", False)
+    )
+
+
 def _validate_sm120_mxfp8_mxfp4_cfg(
     layer_config: "HummingLayerConfig",
     gemm_type: "HummingGemmType",
@@ -404,12 +420,8 @@ def _validate_sm120_mxfp8_mxfp4_cfg(
     if len(bs) != 3 or len(ws) != 3:
         return False
     block_m, block_n, block_k = bs
-    allow_partial_k = (
-        envs.VLLM_HUMMING_W2_EXACT_PAD_K
-        and block_k == 64
-        and layer_config.shape_k % 32 == 0
-        and not getattr(layer_config, "use_raw_weight", False)
-        and not getattr(layer_config, "use_flat_weight", False)
+    allow_partial_k = _allows_w2_exact_partial_k(
+        layer_config, layer_config.shape_k, block_k
     )
     if (
         block_n <= 0
@@ -976,7 +988,9 @@ def _select_indexed_multi_cta_candidate(
             return None
         if w2_prof is not None and w2_prof in _INDEXED_W2_PROFILES:
             specs.append(_INDEXED_W2_PROFILES[w2_prof])
-        elif shape_k % 128 != 0 and shape_k % 64 == 0:
+        elif shape_k % 128 != 0 and (
+            shape_k % 64 == 0 or _allows_w2_exact_partial_k(layer_config, shape_k, 64)
+        ):
             specs.extend(
                 [
                     _INDEXED_W2_PROFILES["w2_bn128_wn16_c2_s4"],
@@ -992,9 +1006,10 @@ def _select_indexed_multi_cta_candidate(
 
     for bs_cand, ws_cand, ctas_cand, stg_cand, wspec_cand in specs:
         _, cand_bn, cand_bk = bs_cand
-        if shape_n % cand_bn != 0 or shape_k % cand_bk != 0:
+        allow_partial_k = _allows_w2_exact_partial_k(layer_config, shape_k, cand_bk)
+        if shape_n % cand_bn != 0 or (shape_k % cand_bk != 0 and not allow_partial_k):
             continue
-        max_stg = min(stg_cand, max(2, shape_k // cand_bk))
+        max_stg = min(stg_cand, max(2, math.ceil(shape_k / cand_bk)))
         for srm in ("last_stage", "all_stages"):
             for stages in range(max_stg, 1, -1):
                 cand = dict(tma_base)
@@ -1095,13 +1110,7 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
             continue
 
         bm, bn, bk = map(int, bs)
-        allow_partial_k = (
-            envs.VLLM_HUMMING_W2_EXACT_PAD_K
-            and bk == 64
-            and shape_k % 32 == 0
-            and not getattr(layer_config, "use_raw_weight", False)
-            and not getattr(layer_config, "use_flat_weight", False)
-        )
+        allow_partial_k = _allows_w2_exact_partial_k(layer_config, shape_k, bk)
         if (
             bk <= 0
             or bn <= 0
