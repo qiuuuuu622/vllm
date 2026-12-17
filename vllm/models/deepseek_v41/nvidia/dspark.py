@@ -29,6 +29,7 @@ from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -95,9 +96,11 @@ from .ops.mhc import (
     mhc_all_reduce_ready,
     mhc_post_collapse_norm_final_cute,
     mhc_post_cute,
+    moe_all_reduce,
     supports_ampere_mhc_overlap,
     supports_sm120_mhc_post_collapse_norm_final,
     supports_sm120_mhc_post_cute,
+    try_pcie_ipc_fused_moe_post_collapse,
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
@@ -276,6 +279,20 @@ class DSparkDeepseekV4Model(nn.Module):
             and config.hidden_size % 512 == 0
             and self.norm.weight.dtype == torch.bfloat16
         )
+        if (
+            envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+            and vllm_config.lora_config is None
+            and self.fuse_final_mhc_norm
+            and not self.use_sequence_parallel
+            and len(self.layers) > 0
+        ):
+            last_layer = cast(DeepseekV4DecoderLayer, self.layers[-1])
+            if (
+                last_layer.ffn is not None
+                and not last_layer.token_parallel
+                and last_layer.ffn.finalize_in_layer
+            ):
+                last_layer.ffn.finalize_in_layer = False
 
     def process_weights_after_loading(self) -> None:
         """Materialize plain tensor buffers created under meta init so all
@@ -427,14 +444,37 @@ class DSparkDeepseekV4Model(nn.Module):
                 residual,
                 mega_gate_metadata=mega_gate_metadata,
             )
-        if self.fuse_mhc_all_reduce:
-            hidden_states = boundary_all_reduce(hidden_states)
         assert (
             residual is not None
             and post_mix is not None
             and res_mix is not None
             and pre_mix is not None
         )
+        if isinstance(hidden_states, MoEOutput):
+            if (
+                self.fuse_final_mhc_norm
+                and (
+                    fused := try_pcie_ipc_fused_moe_post_collapse(
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        pre_mix,
+                        self.norm.weight,
+                        self.norm.variance_epsilon,
+                        write_aux=False,
+                    )
+                )
+                is not None
+            ):
+                _, hidden_states, _ = fused
+                if self.use_sequence_parallel:
+                    hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                return hidden_states
+            hidden_states = moe_all_reduce(hidden_states)
+        elif self.fuse_mhc_all_reduce:
+            hidden_states = boundary_all_reduce(hidden_states)
+        assert isinstance(hidden_states, torch.Tensor)
         if self.fuse_final_mhc_norm:
             if supports_sm120_mhc_post_collapse_norm_final(
                 hidden_states,

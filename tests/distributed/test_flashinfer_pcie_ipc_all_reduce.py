@@ -3486,3 +3486,211 @@ def test_lamport_4p4_flag_invalidates_stale_int8_envelope_and_selects_bf16_le_80
     monkeypatch.setenv("FLASHINFER_PCIE_IPC_ENABLE_PDL", "1")
     _comm_pdl, _, _, _, _, calls_pdl = _run_setup()
     assert calls_pdl > 0
+
+
+def test_pcie_ipc_fused_ar_post_collapse_wrappers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`FlashInferPcieIpcAllReduce`, `CudaCommunicator`, and `GroupCoordinator`
+    gate and forward FlashInfer FI!26 `all_reduce[_moe]_post_collapse`."""
+    from vllm.distributed.device_communicators.pcie_transport import TransportContext
+
+    plain_calls: list[dict[str, Any]] = []
+    moe_calls: list[dict[str, Any]] = []
+
+    class _FakePostCollapseWorkspace:
+        def supports_all_reduce_post_collapse(
+            self, tensor: torch.Tensor, *, max_bytes: int = 81920
+        ) -> bool:
+            rows, hidden = tensor.shape
+            return (
+                tensor.dtype == torch.bfloat16
+                and rows > 0
+                and hidden % 256 == 0
+                and rows * hidden * 2 <= max_bytes
+            )
+
+        def all_reduce_post_collapse(
+            self,
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            *,
+            write_aux=False,
+            inplace_residual=False,
+            enable_pdl=None,
+        ):
+            plain_calls.append(
+                {
+                    "rows": inp.shape[0],
+                    "pre_mix": pre_mix,
+                    "write_aux": write_aux,
+                    "inplace_residual": inplace_residual,
+                    "enable_pdl": enable_pdl,
+                    "norm_eps": norm_eps,
+                }
+            )
+            return residual, inp, ("aux" if write_aux else "empty_aux")
+
+        def all_reduce_moe_post_collapse(
+            self,
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            *,
+            write_aux=False,
+            inplace_residual=False,
+            enable_pdl=None,
+        ):
+            moe_calls.append(
+                {
+                    "rows": shared.shape[0],
+                    "top_k": route_weights.shape[1],
+                    "pre_mix": pre_mix,
+                    "write_aux": write_aux,
+                    "inplace_residual": inplace_residual,
+                    "enable_pdl": enable_pdl,
+                    "norm_eps": norm_eps,
+                }
+            )
+            return residual, shared, ("aux" if write_aux else "empty_aux")
+
+    def _cuda_proxy(
+        shape: tuple[int, ...],
+        dtype: torch.dtype = torch.bfloat16,
+        contiguous: bool = True,
+    ) -> Any:
+        numel = 1
+        for d in shape:
+            numel *= d
+        return SimpleNamespace(
+            is_cuda=True,
+            is_contiguous=lambda: contiguous,
+            dim=lambda: len(shape),
+            shape=shape,
+            dtype=dtype,
+            numel=lambda: numel,
+            element_size=lambda: dtype.itemsize,
+        )
+
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({5120})
+    comm.workspace = _FakePostCollapseWorkspace()
+
+    cuda_comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    cuda_comm.fi_pcie_ipc_ar_comm = comm
+
+    group = GroupCoordinator.__new__(GroupCoordinator)
+    group.world_size = 8
+    group.device_communicator = cuda_comm
+
+    monkeypatch.setattr(pcie_ipc, "_stream_compatible", lambda *_a, **_k: True)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a, **_k: False)
+
+    t6 = _cuda_proxy((6, 5120))
+    t8 = _cuda_proxy((8, 5120))
+    t9 = _cuda_proxy((9, 5120))
+    rw6 = _cuda_proxy((6, 6), dtype=torch.float32)
+    rw3 = _cuda_proxy((6, 3), dtype=torch.float32)
+    rw4 = _cuda_proxy((6, 4), dtype=torch.float32)
+    res6 = _cuda_proxy((6, 4, 5120))
+    post6 = _cuda_proxy((6, 4), dtype=torch.float32)
+    comb6 = _cuda_proxy((6, 4, 4), dtype=torch.float32)
+    pre6 = _cuda_proxy((6, 4), dtype=torch.float32)
+    nw = _cuda_proxy((5120,))
+    routes6 = _cuda_proxy((36, 5120))
+    rids6 = _cuda_proxy((6, 6), dtype=torch.int32)
+
+    assert group.supports_all_reduce_post_collapse(t6) is True
+    assert group.supports_all_reduce_post_collapse(t8) is True
+    assert group.supports_all_reduce_post_collapse(t9) is False
+    assert group.supports_all_reduce_moe_post_collapse(t6, rw6) is True
+    assert group.supports_all_reduce_moe_post_collapse(t6, rw3) is True
+    assert group.supports_all_reduce_moe_post_collapse(t6, rw4) is False
+    assert group.supports_all_reduce_moe_post_collapse(t9, rw6) is False
+    assert (
+        comm.supports_all_reduce_post_collapse(
+            t6, context=TransportContext.SM_CONTENDED_DBO
+        )
+        is False
+    )
+
+    # Dispatch plain (with pre_mix=None & write_aux=True) and MoE (TopK=6).
+    out_r, out_x, out_aux = group.all_reduce_post_collapse(
+        t6,
+        res6,
+        post6,
+        comb6,
+        None,
+        nw,
+        1e-6,
+        write_aux=True,
+        inplace_residual=True,
+    )
+    assert (out_r, out_x, out_aux) == (res6, t6, "aux")
+    assert plain_calls == [
+        {
+            "rows": 6,
+            "pre_mix": None,
+            "write_aux": True,
+            "inplace_residual": True,
+            "enable_pdl": None,
+            "norm_eps": 1e-6,
+        }
+    ]
+
+    out_r2, out_x2, out_aux2 = group.all_reduce_moe_post_collapse(
+        routes6,
+        rw6,
+        rids6,
+        t6,
+        res6,
+        post6,
+        comb6,
+        pre6,
+        nw,
+        1e-6,
+        write_aux=False,
+        inplace_residual=False,
+    )
+    assert (out_r2, out_x2, out_aux2) == (res6, t6, "empty_aux")
+    assert moe_calls == [
+        {
+            "rows": 6,
+            "top_k": 6,
+            "pre_mix": pre6,
+            "write_aux": False,
+            "inplace_residual": False,
+            "enable_pdl": None,
+            "norm_eps": 1e-6,
+        }
+    ]
+
+    # DBO active or non-TP8 or older FlashInfer workspace cleanly returns False.
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a, **_k: True)
+    assert group.supports_all_reduce_post_collapse(t6) is False
+    assert group.supports_all_reduce_moe_post_collapse(t6, rw6) is False
+
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a, **_k: False)
+    group.world_size = 4
+    assert group.supports_all_reduce_post_collapse(t6) is False
+    group.world_size = 8
+
+    comm.workspace = SimpleNamespace()  # older FI build without FI!26
+    assert group.supports_all_reduce_post_collapse(t6) is False
+    assert group.supports_all_reduce_moe_post_collapse(t6, rw6) is False

@@ -258,6 +258,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "replacement for standalone mhc_post_tilelang boundaries.",
     "VLLM_DSV41_FUSED_FINAL_MHC_NORM": "D28-B SM120 CuTe DSL single-kernel "
     "final mhc_post + hc_collapse + RMSNorm fusion without residual_out write.",
+    "VLLM_DSV41_FUSED_AR_POST_COLLAPSE": "SM120 TP8 fused FlashInfer Lamport "
+    "4+4 AllReduce[_MoE] + mHC PostCollapse + RMSNorm on DeepSeek-V4.1 "
+    "boundaries.",
     "VLLM_DSV41_PREFILL_MHC_PRENORM": "D26-A SM120 Prefill mHC fused "
     "PostPrenormFusedMma + CollapseNormStatsFinish / PDL BF16-MMA prenorm mode.",
     "VLLM_DSV41_PREFILL_MHC_M_TILES": "Optional row-tile override for D26-A "

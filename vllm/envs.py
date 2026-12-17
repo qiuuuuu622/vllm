@@ -401,6 +401,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
     VLLM_DSV41_MHC_POST_CUTE: bool = False
     VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = True
+    VLLM_DSV41_FUSED_AR_POST_COLLAPSE: bool = False
     VLLM_DSV41_PREFILL_MHC_PRENORM: str = "0"
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
@@ -3273,6 +3274,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_FUSED_FINAL_MHC_NORM": lambda: (
         os.environ.get("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "1").strip().lower()
         not in ("0", "false", "no", "off")
+    ),
+    # SM120 Pure-TP8 fused Lamport 4+4 AllReduce[_MoE] + mHC PostCollapse +
+    # RMSNorm (FlashInfer FI!26, M <= 8 / <= 80 KiB at H=5120). Opt-in.
+    "VLLM_DSV41_FUSED_AR_POST_COLLAPSE": lambda: (
+        os.environ.get("VLLM_DSV41_FUSED_AR_POST_COLLAPSE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
     ),
     # D26-A: SM120 Prefill mHC prenorm & post-collapse optimization.
     # Modes: 0|off (default, untouched), 1|fused|fused_bf16 (silicon-verified

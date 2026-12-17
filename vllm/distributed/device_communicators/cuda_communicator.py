@@ -887,6 +887,99 @@ class CudaCommunicator(DeviceCommunicatorBase):
             torch.distributed.all_reduce(out, group=self.device_group)
         return out
 
+    def supports_all_reduce_post_collapse(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_bytes: int | None = None,
+    ) -> bool:
+        comm = self.fi_pcie_ipc_ar_comm
+        if comm is None:
+            return False
+        if max_bytes is None:
+            return comm.supports_all_reduce_post_collapse(tensor)
+        return comm.supports_all_reduce_post_collapse(tensor, max_bytes=max_bytes)
+
+    def supports_all_reduce_moe_post_collapse(
+        self,
+        shared: torch.Tensor,
+        route_weights: torch.Tensor | None = None,
+        *,
+        max_bytes: int | None = None,
+    ) -> bool:
+        comm = self.fi_pcie_ipc_ar_comm
+        if comm is None:
+            return False
+        if max_bytes is None:
+            return comm.supports_all_reduce_moe_post_collapse(shared, route_weights)
+        return comm.supports_all_reduce_moe_post_collapse(
+            shared, route_weights, max_bytes=max_bytes
+        )
+
+    def all_reduce_post_collapse(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        comm = self.fi_pcie_ipc_ar_comm
+        assert comm is not None
+        return comm.all_reduce_post_collapse(
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+        )
+
+    def all_reduce_moe_post_collapse(
+        self,
+        routes: torch.Tensor,
+        route_weights: torch.Tensor,
+        route_ids: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        comm = self.fi_pcie_ipc_ar_comm
+        assert comm is not None
+        return comm.all_reduce_moe_post_collapse(
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+        )
+
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
         input_ = input_.contiguous()
         ca_comm = self.ca_comm

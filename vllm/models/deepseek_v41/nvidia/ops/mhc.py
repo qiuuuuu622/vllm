@@ -613,8 +613,7 @@ def _sm12x_prefill_shifted_post_pre(
         and 0 < pending.ready_rows < num_tokens
     )
     if pending is not None and (
-        not x.is_contiguous()
-        or (num_tokens <= chunk_threshold and not can_defer_split)
+        not x.is_contiguous() or (num_tokens <= chunk_threshold and not can_defer_split)
     ):
         wait_pending_chunk_combine(pending)
         pending = None
@@ -1750,6 +1749,200 @@ def boundary_all_reduce(x: torch.Tensor) -> torch.Tensor:
     return get_tp_group().all_reduce(x)
 
 
+def _pcie_ipc_post_collapse_tensors_valid(
+    rows: int,
+    hidden: int,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+) -> bool:
+    """Validate shapes, dtypes, and contiguity required by FlashInfer's fused
+    Lamport 4+4 AllReduce + mHC PostCollapse + RMSNorm kernel (FI!26)."""
+    if (
+        norm_weight is None
+        or rows <= 0
+        or hidden < 256
+        or hidden > 8192
+        or hidden % 256 != 0
+    ):
+        return False
+    if (
+        not residual.is_cuda
+        or not residual.is_contiguous()
+        or residual.dim() != 3
+        or residual.shape != (rows, 4, hidden)
+        or residual.dtype != torch.bfloat16
+    ):
+        return False
+    if (
+        not norm_weight.is_cuda
+        or not norm_weight.is_contiguous()
+        or norm_weight.dim() != 1
+        or norm_weight.shape != (hidden,)
+        or norm_weight.dtype != torch.bfloat16
+    ):
+        return False
+    if (
+        not post_layer_mix.is_cuda
+        or post_layer_mix.dtype != torch.float32
+        or post_layer_mix.shape not in ((rows, 4), (rows, 4, 1))
+    ):
+        return False
+    if (
+        not comb_res_mix.is_cuda
+        or comb_res_mix.dtype != torch.float32
+        or comb_res_mix.shape != (rows, 4, 4)
+    ):
+        return False
+    return pre_mix is None or (
+        pre_mix.is_cuda
+        and pre_mix.dtype == torch.float32
+        and pre_mix.shape in ((rows, 4), (rows, 4, 1))
+    )
+
+
+def try_pcie_ipc_fused_post_collapse(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    *,
+    write_aux: bool = False,
+    inplace_residual: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run FlashInfer TP8 Lamport 4+4 fused `AllReduce + PostCollapse + RMSNorm`
+    when `VLLM_DSV41_FUSED_AR_POST_COLLAPSE=1` and all invariants hold."""
+    if (
+        not envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+        or torch.compiler.is_compiling()
+        or not current_platform.is_cuda()
+    ):
+        return None
+    if not x.is_cuda or x.dim() != 2 or x.dtype != torch.bfloat16:
+        return None
+    x_c = x.contiguous()
+    rows, hidden = x_c.shape
+    if not _pcie_ipc_post_collapse_tensors_valid(
+        rows,
+        hidden,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        pre_mix,
+        norm_weight,
+    ):
+        return None
+    assert norm_weight is not None
+    tp_group = get_tp_group()
+    supports_fn = getattr(tp_group, "supports_all_reduce_post_collapse", None)
+    if not callable(supports_fn) or not supports_fn(x_c):
+        return None
+    pre_t = None if pre_mix is None else pre_mix.reshape(rows, 4)
+    return tp_group.all_reduce_post_collapse(
+        x_c,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        pre_t,
+        norm_weight,
+        norm_eps,
+        write_aux=write_aux,
+        inplace_residual=inplace_residual,
+    )
+
+
+def try_pcie_ipc_fused_moe_post_collapse(
+    x: MoEOutput,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    *,
+    write_aux: bool = False,
+    inplace_residual: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run FlashInfer TP8 Lamport 4+4 fused `MoE AllReduce + PostCollapse +
+    RMSNorm` (TopK=3/6) when `VLLM_DSV41_FUSED_AR_POST_COLLAPSE=1` and all
+    invariants hold."""
+    if (
+        not envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+        or torch.compiler.is_compiling()
+        or not current_platform.is_cuda()
+    ):
+        return None
+    routed = x.routed
+    shared = x.shared_output
+    if (
+        not isinstance(routed, UnfinalizedMoEOutput)
+        or not routed.route_major
+        or routed.route_ids is None
+        or shared is None
+        or not shared.is_cuda
+        or not shared.is_contiguous()
+        or shared.dim() != 2
+        or shared.dtype != torch.bfloat16
+    ):
+        return None
+    rows, hidden = shared.shape
+    routes = routed.gemm2_permuted
+    route_weights = routed.expert_weights
+    route_ids = routed.route_ids
+    if (
+        not routes.is_cuda
+        or not routes.is_contiguous()
+        or routes.dtype != torch.bfloat16
+        or not route_weights.is_cuda
+        or not route_weights.is_contiguous()
+        or route_weights.dtype != torch.float32
+        or route_weights.dim() != 2
+        or route_weights.shape[0] != rows
+        or route_weights.shape[1] not in (3, 6)
+        or not route_ids.is_cuda
+        or not route_ids.is_contiguous()
+        or route_ids.dtype != torch.int32
+        or route_ids.numel() != rows * route_weights.shape[1]
+        or routes.numel() < rows * route_weights.shape[1] * hidden
+    ):
+        return None
+    if not _pcie_ipc_post_collapse_tensors_valid(
+        rows,
+        hidden,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        pre_mix,
+        norm_weight,
+    ):
+        return None
+    assert norm_weight is not None
+    tp_group = get_tp_group()
+    supports_fn = getattr(tp_group, "supports_all_reduce_moe_post_collapse", None)
+    if not callable(supports_fn) or not supports_fn(shared, route_weights):
+        return None
+    pre_t = None if pre_mix is None else pre_mix.reshape(rows, 4)
+    return tp_group.all_reduce_moe_post_collapse(
+        routes,
+        route_weights,
+        route_ids,
+        shared,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        pre_t,
+        norm_weight,
+        norm_eps,
+        write_aux=write_aux,
+        inplace_residual=inplace_residual,
+    )
+
+
 def mhc_pre_delayed_overlap(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1922,6 +2115,72 @@ def mhc_shifted_post_pre(
         and not can_use_mega_mhc(x, residual, pre_mix, norm_weight, capture_aux)
     ):
         flush_pending_chunk_combine()
+    if (
+        envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+        and _all_reduce_mhc is None
+        and _ampere_all_reduce is None
+        and _ampere_mhc(residual, norm_weight)
+        and mxfp8_mode == 0
+        and mxfp8_out is None
+        and defer_tail_out is None
+        and defer_coefficients_out is None
+        and not skip_next_mix
+        and (
+            isinstance(x, MoEOutput) or (isinstance(x, torch.Tensor) and reduce_results)
+        )
+    ):
+        assert norm_weight is not None
+        use_inplace = (
+            inplace_residual
+            and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
+            and residual.is_contiguous()
+            and not torch.compiler.is_compiling()
+        )
+        fused = (
+            try_pcie_ipc_fused_moe_post_collapse(
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                pre_mix,
+                norm_weight,
+                norm_eps,
+                write_aux=capture_aux,
+                inplace_residual=use_inplace,
+            )
+            if isinstance(x, MoEOutput)
+            else try_pcie_ipc_fused_post_collapse(
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                pre_mix,
+                norm_weight,
+                norm_eps,
+                write_aux=capture_aux,
+                inplace_residual=use_inplace,
+            )
+        )
+        if fused is not None:
+            from ..specialized_decode.ampere.mhc.ops import mhc_coefficients
+
+            residual, layer_input, aux = fused
+            post, comb, pre = mhc_coefficients(
+                None,
+                residual,
+                None,
+                None,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                stream=stream,
+            )
+            return residual, post.unsqueeze(-1), comb, layer_input, pre, aux
     if (
         isinstance(x, MoEOutput)
         and _all_reduce_mhc is None

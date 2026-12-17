@@ -214,6 +214,7 @@ from .ops.mhc import (
     supports_mhc_overlap,
     supports_sm120_mhc_post_collapse_norm_final,
     supports_sm120_mhc_post_cute,
+    try_pcie_ipc_fused_moe_post_collapse,
     use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
@@ -1204,10 +1205,18 @@ class DeepseekV4DecoderLayer(nn.Module):
                 max_rows=l2_prefetch_max_rows,
             )
         # The attention output's all-reduce runs in the second boundary instead
-        # of wo_b, after the MoE front's prefetch is launched, so that prefetch
-        # streams during the all-reduce rather than beside the boundary's mHC.
+        # of wo_b, after the MoE front's prefetch is launched (or to fuse with
+        # SM120 Lamport 4+4 PostCollapse + RMSNorm when enabled), so that
+        # prefetch streams during the all-reduce rather than beside mHC.
         self.reduce_attn_in_boundary = (
-            self.weight_prefetch is not None
+            (
+                self.weight_prefetch is not None
+                or (
+                    envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(120)
+                )
+            )
             and self.attn.wo_b.reduce_results
             and self.attn.wo_b.tp_size > 1
         )
@@ -3504,6 +3513,22 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         else:
             self._mtp_hidden_buffer = None
 
+        if (
+            envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+            and vllm_config.lora_config is None
+            and self._can_fuse_final_mhc_norm()
+            and not self.use_sequence_parallel
+            and self.end_layer > self.start_layer
+        ):
+            last_layer = self.layers[self.end_layer - 1]
+            if (
+                isinstance(last_layer, DeepseekV4DecoderLayer)
+                and last_layer.ffn is not None
+                and not last_layer.token_parallel
+                and last_layer.ffn.finalize_in_layer
+            ):
+                last_layer.ffn.finalize_in_layer = False
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         if not self.embed_tokens.reduce_results:
@@ -4219,13 +4244,37 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         pre_mix: torch.Tensor | None = None,
         fuse_final_norm: bool = False,
     ) -> torch.Tensor:
-        # Without a successor boundary, the last layer finalized its own MoE.
-        assert isinstance(hidden_states, torch.Tensor)
         flush_pending_chunk_combine()
-        # The last layer has no successor to fold its post into.
-        if self.fuse_mhc_all_reduce:
-            hidden_states = boundary_all_reduce(hidden_states)
         need_final_aux = self.end_layer in self.aux_hidden_state_layers
+        if isinstance(hidden_states, MoEOutput):
+            if (
+                fuse_final_norm
+                and isinstance(self.norm, RMSNorm)
+                and (
+                    fused := try_pcie_ipc_fused_moe_post_collapse(
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        pre_mix,
+                        self.norm.weight,
+                        self.norm.variance_epsilon,
+                        write_aux=need_final_aux,
+                    )
+                )
+                is not None
+            ):
+                _, normed, final_aux = fused
+                if need_final_aux:
+                    if self.use_sequence_parallel:
+                        final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+                    aux_hidden_by_layer[self.end_layer] = final_aux
+                return normed
+            hidden_states = moe_all_reduce(hidden_states)
+        # The last layer has no successor to fold its post into.
+        elif self.fuse_mhc_all_reduce:
+            hidden_states = boundary_all_reduce(hidden_states)
+        assert isinstance(hidden_states, torch.Tensor)
         if (
             fuse_final_norm
             and isinstance(self.norm, RMSNorm)

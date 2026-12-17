@@ -773,6 +773,113 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self._on_dbo_comm_stream(self.device_communicator.all_reduce, input_)
 
+    def supports_all_reduce_post_collapse(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_bytes: int | None = None,
+    ) -> bool:
+        if self.world_size != 8 or self.device_communicator is None:
+            return False
+        from vllm.v1.worker import ubatching
+
+        if ubatching.dbo_enabled("all-reduce-overlap"):
+            return False
+        fn = getattr(
+            self.device_communicator, "supports_all_reduce_post_collapse", None
+        )
+        if not callable(fn):
+            return False
+        if max_bytes is None:
+            return bool(fn(tensor))
+        return bool(fn(tensor, max_bytes=max_bytes))
+
+    def supports_all_reduce_moe_post_collapse(
+        self,
+        shared: torch.Tensor,
+        route_weights: torch.Tensor | None = None,
+        *,
+        max_bytes: int | None = None,
+    ) -> bool:
+        if self.world_size != 8 or self.device_communicator is None:
+            return False
+        from vllm.v1.worker import ubatching
+
+        if ubatching.dbo_enabled("all-reduce-overlap"):
+            return False
+        fn = getattr(
+            self.device_communicator, "supports_all_reduce_moe_post_collapse", None
+        )
+        if not callable(fn):
+            return False
+        if max_bytes is None:
+            return bool(fn(shared, route_weights))
+        return bool(fn(shared, route_weights, max_bytes=max_bytes))
+
+    def all_reduce_post_collapse(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_reduce_post_collapse(
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+        )
+
+    def all_reduce_moe_post_collapse(
+        self,
+        routes: torch.Tensor,
+        route_weights: torch.Tensor,
+        route_ids: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_reduce_moe_post_collapse(
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+        )
+
     def _on_dbo_comm_stream(
         self, collective: Callable[..., torch.Tensor], *args: Any
     ) -> torch.Tensor:

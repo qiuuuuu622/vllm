@@ -1537,6 +1537,127 @@ class FlashInferPcieIpcAllReduce:
             )
         return self.workspace.all_reduce_moe(routes, route_weights, route_ids, shared)
 
+    def supports_all_reduce_post_collapse(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_bytes: int = _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES,
+        context: TransportContext | None = None,
+    ) -> bool:
+        """Whether FlashInfer's row-owned fused Lamport 4+4 AllReduce + mHC
+        PostCollapse + RMSNorm kernel supports `tensor` on this workspace."""
+        workspace = self.workspace
+        if (
+            self.disabled
+            or workspace is None
+            or self.world_size != 8
+            or not _stream_compatible(workspace, self.device)
+            or (
+                (TransportContext.current() if context is None else context)
+                is TransportContext.SM_CONTENDED_DBO
+            )
+            or not tensor.is_cuda
+            or not tensor.is_contiguous()
+            or tensor.dim() != 2
+            or tensor.dtype != torch.bfloat16
+            or self.dtype != torch.bfloat16
+        ):
+            return False
+        rows, width = tensor.shape
+        if rows <= 0 or width not in self.widths:
+            return False
+        supports_fn = getattr(workspace, "supports_all_reduce_post_collapse", None)
+        if not callable(supports_fn) or not hasattr(
+            workspace, "all_reduce_post_collapse"
+        ):
+            return False
+        return bool(supports_fn(tensor, max_bytes=max_bytes))
+
+    def supports_all_reduce_moe_post_collapse(
+        self,
+        shared: torch.Tensor,
+        route_weights: torch.Tensor | None = None,
+        *,
+        max_bytes: int = _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES,
+        context: TransportContext | None = None,
+    ) -> bool:
+        """Whether FlashInfer's row-owned fused MoE (TopK=3/6) Lamport 4+4
+        AllReduce + mHC PostCollapse + RMSNorm kernel supports `shared`."""
+        if not self.supports_all_reduce_post_collapse(
+            shared, max_bytes=max_bytes, context=context
+        ):
+            return False
+        assert self.workspace is not None
+        if not hasattr(self.workspace, "all_reduce_moe_post_collapse"):
+            return False
+        return route_weights is None or (
+            route_weights.dim() == 2
+            and route_weights.shape[0] == shared.shape[0]
+            and route_weights.shape[1] in (3, 6)
+        )
+
+    def all_reduce_post_collapse(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.workspace is not None
+        return self.workspace.all_reduce_post_collapse(
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+        )
+
+    def all_reduce_moe_post_collapse(
+        self,
+        routes: torch.Tensor,
+        route_weights: torch.Tensor,
+        route_ids: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.workspace is not None
+        return self.workspace.all_reduce_moe_post_collapse(
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+        )
+
     def _workspaces(self) -> list[Any]:
         return [
             ws
