@@ -186,8 +186,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        # Blocking (sleep) event by default to avoid busy-polling the driver
+        # lock; opt-in non-blocking event removes multi-rank futex wakeup jitter.
+        self.copy_event = torch.Event(
+            blocking=not envs.VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT
+        )
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -321,8 +324,11 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     ):
         self.model_runner_output = model_runner_output
         self.pooler_output = pooler_output
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        # Blocking (sleep) event by default to avoid busy-polling the driver
+        # lock; opt-in non-blocking event removes multi-rank futex wakeup jitter.
+        self.copy_event = torch.Event(
+            blocking=not envs.VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT
+        )
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)

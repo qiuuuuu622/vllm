@@ -2391,6 +2391,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
         *,
         num_experts: int | None = None,
+        max_tokens_per_expert: int | None = None,
     ):
         num_experts = self.num_experts if num_experts is None else num_experts
         gate_up_dim = self._gate_up_dim
@@ -2418,12 +2419,16 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             output_shape = (real_shape_m, K)
             down_output_shape = output_shape
         elif is_batched:
-            max_num_tokens = self.max_num_tokens
-            num_dispatchers = self.num_dispatchers
-            assert max_num_tokens is not None and num_dispatchers is not None
-            real_shape_m = num_experts * max_num_tokens * num_dispatchers
+            if max_tokens_per_expert is not None:
+                stride_m = max_tokens_per_expert
+            else:
+                max_num_tokens = self.max_num_tokens
+                num_dispatchers = self.num_dispatchers
+                assert max_num_tokens is not None and num_dispatchers is not None
+                stride_m = max_num_tokens * num_dispatchers
+            real_shape_m = num_experts * stride_m
             input_shape_m = real_shape_m
-            output_shape = (num_experts, max_num_tokens * num_dispatchers, K)
+            output_shape = (num_experts, stride_m, K)
             down_output_shape = output_shape
         else:
             real_shape_m = M * topk
@@ -2493,9 +2498,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
         *,
         num_experts: int | None = None,
+        max_tokens_per_expert: int | None = None,
     ):
         buffer_metas, required_buffers = self.get_buffer_metas(
-            M, topk, activation, num_experts=num_experts
+            M,
+            topk,
+            activation,
+            num_experts=num_experts,
+            max_tokens_per_expert=max_tokens_per_expert,
         )
 
         workspace1_nbytes = 0
@@ -2566,12 +2576,17 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
         *,
         num_experts: int | None = None,
+        max_tokens_per_expert: int | None = None,
     ) -> dict[str, torch.Tensor]:
         """Views of the intermediate buffers in the workspaces. The final
         output (`output`, or `down_output` when batched) is supplied by the
         modular kernel, so no view is made for it."""
         buffer_metas, required_buffers = self.get_buffer_metas(
-            M, topk, activation, num_experts=num_experts
+            M,
+            topk,
+            activation,
+            num_experts=num_experts,
+            max_tokens_per_expert=max_tokens_per_expert,
         )
         co_live_fused_io = (
             self._w13_fused_silu_mxfp8
@@ -3651,9 +3666,15 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         topk: int,
         activation: MoEActivation,
         num_slice_experts: int,
+        *,
+        max_tokens_per_expert: int | None = None,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         return self._workspace_shapes(
-            M, topk, activation, num_experts=num_slice_experts
+            M,
+            topk,
+            activation,
+            num_experts=num_slice_experts,
+            max_tokens_per_expert=max_tokens_per_expert,
         )
 
     def _apply_experts(
@@ -3689,6 +3710,15 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             w1 = w1[start:end]
             w2 = w2[start:end]
 
+        stride_m: int | None = (
+            hidden_states.size(1)
+            if (
+                self.is_batched()
+                and not self._compact_grouped_contiguous
+                and hidden_states.dim() == 3
+            )
+            else None
+        )
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         # Keep the (batched) block-FP8 scale row-aligned with the flattened
         # [num_experts * max_tokens, K] hidden states above.
@@ -3725,6 +3755,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             topk_ids.size(1),
             activation,
             num_experts=slice_experts,
+            max_tokens_per_expert=stride_m,
         )
 
         inputs, input_scale, input_scale_2 = self.process_input(

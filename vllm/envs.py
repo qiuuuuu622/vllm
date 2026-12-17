@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
     VLLM_ENGRAM_PREFETCH_MAX_CTAS: int = 16
     VLLM_ENGRAM_PREFETCH_BLOCK_R: int | None = None
+    VLLM_ENGRAM_LOW_M_MLP_OPT: bool = True
     VLLM_ENGRAM_SORT_MIN_ROWS: int | None = None
     VLLM_ENGRAM_DEFER_MIN_TOKENS: int = 512
     VLLM_ENGRAM_DP_SHARED_MEMORY_PER_NUMA: bool = False
@@ -308,6 +309,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
     VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1: bool = False
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED: bool = True
@@ -346,6 +348,8 @@ if TYPE_CHECKING:
     VLLM_D16_C_LAST_L2_PREFETCH: bool = True
     VLLM_L2_PREFETCH_BLOCK_KB: int = 2048
     VLLM_DSV41_L2_PREFETCH_STREAM: bool = False
+    VLLM_DSV41_L2_PREFETCH_MAX_ROWS: int = 288
+    VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT: bool = False
     VLLM_DSV41_FAST_QROPE_FOOTER: int = 1
     VLLM_DSV41_QROPE_PREFILL_EVICT: bool = False
     VLLM_SM120_BF16_LMHEAD: int = 0
@@ -446,6 +450,7 @@ if TYPE_CHECKING:
     VLLM_PREFILL_WQ_B_L2_STRIPE_ROWS: str = "1024"
     VLLM_DECODE_GEMV_TP8_PINS: bool = False
     VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT: str = "0"
+    VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES: int = 40960
     VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS: int = 0
     VLLM_CAKE_FUSED_MXFP8_MIXED: bool = False
     VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS: int = 4096
@@ -1905,13 +1910,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", "16")
     ),
     # Optional override for the per-CTA row tile (`BLOCK_R`) of background
-    # host-offloaded Engram lookups. When unset, uses 32 (8 warps) on SM120 to
-    # double PCIe in-flight MLP at cap=8 without reserving extra SMs, else 16.
+    # host-offloaded Engram lookups. When unset or "auto", SM120 adapts by row
+    # count (8 for rows <= 256, 16 for 256 < rows <= 512, 32 for rows > 512
+    # single-node) when VLLM_ENGRAM_LOW_M_MLP_OPT=1, else 32 single-node / 16.
     "VLLM_ENGRAM_PREFETCH_BLOCK_R": lambda: (
-        int(v)
-        if (v := os.getenv("VLLM_ENGRAM_PREFETCH_BLOCK_R")) is not None
-        and v.strip() != ""
-        else None
+        None
+        if (v := os.getenv("VLLM_ENGRAM_PREFETCH_BLOCK_R")) is None
+        or v.strip() == ""
+        or v.strip().lower() == "auto"
+        else int(v)
+    ),
+    # Dynamic low-M PCIe UVA read MLP tuning for background host-offloaded
+    # Engram lookups on SM120 (block_r=8 with cap>=16 for rows<=256, block_r=16
+    # for 256<rows<=512, block_r=32 for rows>512).
+    "VLLM_ENGRAM_LOW_M_MLP_OPT": lambda: (
+        os.getenv("VLLM_ENGRAM_LOW_M_MLP_OPT", "1").strip().lower() in ("true", "1")
     ),
     # Optional override for the minimum host-offloaded Engram lookup row count
     # from which indices are sorted before lookup. When unset, uses the
@@ -2645,6 +2658,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0").lower()
         in ("true", "1")
     ),
+    # Maximum per-rank token count for the low-M 1-wave monolithic RDMA bypass
+    # inside expert-pipeline mode (0 disables; e.g. 32 or 48 avoids 2-wave
+    # split overhead and 16-SM GreenCtx latency at low concurrency).
+    "VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS": lambda: max(
+        0, int(os.getenv("VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS", "0"))
+    ),
     # Hardware Green Context comm SM budget for 2-wave EXPERT_PIPELINE=1
     # (0 disables; e.g. 24 or 32 partitions SM120 into 24/164 or 32/156).
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": lambda: int(
@@ -2920,6 +2939,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # contention with comm GreenCtx C(1)/C(2).
     "VLLM_DSV41_L2_PREFETCH_STREAM": lambda: (
         os.environ.get("VLLM_DSV41_L2_PREFETCH_STREAM", "0").lower() in ("true", "1")
+    ),
+    # Maximum decode token count for SM120 TP8 LayerWeightPrefetch during
+    # boundary all-reduces (0 disables; default 288 covers C=1..48 spec decode).
+    "VLLM_DSV41_L2_PREFETCH_MAX_ROWS": lambda: max(
+        0, int(os.getenv("VLLM_DSV41_L2_PREFETCH_MAX_ROWS", "288"))
+    ),
+    # Use a non-blocking CUDA event (torch.Event(blocking=False)) for
+    # AsyncOutput.copy_event to eliminate host futex wakeup tail jitter across
+    # multi-rank DP workers.
+    "VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT": lambda: (
+        os.environ.get("VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT", "0").strip().lower()
+        in ("true", "1")
     ),
     # Vectorized 2D Q-RoPE + fast IEEE-754 KV MXFP8 footer insert on SM12x
     # (0=stock, 1=enabled [default]: 1-CTA Prefill + 2D vec Decode + fast pad).
@@ -3333,6 +3364,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT": lambda: (
         os.environ.get("VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT", "0").strip().lower()
+    ),
+    # TP8 PCIe-IPC IpcVariant.UNSTAGED tuning payload ceiling in bytes
+    # (default 40960 = 40 KiB; raise e.g. to 65536 or 81920 to keep C=1 spec=5
+    # M=6=60 KiB eligible for unstaged TP8 all-reduce).
+    "VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES": lambda: max(
+        0, int(os.getenv("VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES", "40960"))
     ),
     "VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS": lambda: int(
         os.environ.get("VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS", "0").strip() or "0"

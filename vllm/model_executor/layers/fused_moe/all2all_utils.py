@@ -663,6 +663,8 @@ def maybe_make_prepare_finalize(
         pipeline_comb_green_sms: int | None = None
         pipeline_comm_last_buffer: Any = None
         pipeline_last_combine_stream = None
+        low_m_single_wave_buffer: Any = None
+        low_m_single_wave_max_tokens = 0
         pipeline_dispatch_out_cache = None
         chunk_pipeline_comm_sms: tuple[int, int] | None = None
         num_expert_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
@@ -1120,6 +1122,31 @@ def maybe_make_prepare_finalize(
                             eff_cand_comb_sms,
                             pipeline_comb_green_sms,
                         )
+            low_m_req = envs.VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS
+            if low_m_req > 0:
+                low_m_cap = FlashInferRdmaPrepareAndFinalize.align_capacity(
+                    min(low_m_req, capacity), all2all_manager.world_size
+                )
+                low_m_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
+                if low_m_sms <= 0:
+                    low_m_sms = 64
+                low_m_single_wave_buffer = all2all_manager.get_handle(
+                    {
+                        **base_args,
+                        "num_max_dispatch_tokens_per_rank": low_m_cap,
+                        "num_experts": moe.num_experts,
+                        "slot_id": num_expert_waves + 1,
+                        "use_ubatching": False,
+                        "dispatch_num_sms": low_m_sms,
+                        "combine_num_sms": low_m_sms,
+                    }
+                )
+                low_m_single_wave_max_tokens = min(low_m_req, low_m_cap)
+                if pipeline_last_combine_stream is None and callable(get_stream):
+                    try:
+                        pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
+                    except TypeError:
+                        pipeline_last_combine_stream = None
             get_out_cache = getattr(
                 all2all_manager, "get_dispatch_out_cache", None
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
@@ -1136,7 +1163,7 @@ def maybe_make_prepare_finalize(
                 "Enabled FlashInfer RDMA %d-wave expert pipeline "
                 "(E_waves=%s, E_local_waves=%s, buf[0..%d] D=%d/C=%d SMs, "
                 "buf[%d] D=%d/C=%d SMs, full_duplex=%s, unchain=%s, c_last=%s, "
-                "d0_first=%s, %s).",
+                "d0_first=%s, low_m_1wave=%d, %s).",
                 num_expert_waves,
                 wave_global_counts,
                 pipeline_wave_local_counts,
@@ -1150,6 +1177,7 @@ def maybe_make_prepare_finalize(
                 envs.VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE,
                 c_last_stream_mode,
                 envs.VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED,
+                low_m_single_wave_max_tokens,
                 (
                     f"hardware disjoint GreenCtx "
                     f"disp={ep_green_ctx.disjoint_comm_sms[0]}/"
@@ -1408,6 +1436,8 @@ def maybe_make_prepare_finalize(
             pipeline_comb_green_sms=pipeline_comb_green_sms,
             pipeline_comm_last_buffer=pipeline_comm_last_buffer,
             pipeline_last_combine_stream=pipeline_last_combine_stream,
+            low_m_single_wave_buffer=low_m_single_wave_buffer,
+            low_m_single_wave_max_tokens=low_m_single_wave_max_tokens,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,
             prealloc_output_dtype=prealloc_output_dtype,

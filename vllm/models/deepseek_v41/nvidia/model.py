@@ -1169,21 +1169,28 @@ class DeepseekV4DecoderLayer(nn.Module):
             gate_outside_runner=self.token_parallel,
         )
 
-        # SM12x decode steps of a few rows prefetch the projections' weights
-        # into L2 during the boundaries' all-reduces (ops/weight_prefetch.py).
-        # Skip at TP=1 where there is no boundary all-reduce to hide behind.
+        # SM12x decode steps up to `VLLM_DSV41_L2_PREFETCH_MAX_ROWS` prefetch
+        # the projections' weights into L2 during the boundaries' all-reduces
+        # (ops/weight_prefetch.py). Skip at TP=1 where there is no boundary
+        # all-reduce to hide behind, or when disabled (`=0`).
         self.weight_prefetch = None
+        l2_prefetch_max_rows = envs.VLLM_DSV41_L2_PREFETCH_MAX_ROWS
         if (
-            current_platform.is_cuda()
+            l2_prefetch_max_rows > 0
+            and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
             and self.attn.wo_b.tp_size > 1
         ):
             from .ops.weight_prefetch import LayerWeightPrefetch
 
             attn = self.attn
+            engram_wkv = (
+                getattr(self.engram, "wkv", None) if self.engram is not None else None
+            )
             # In the order a step reads them.
             self.weight_prefetch = LayerWeightPrefetch(
                 [
+                    engram_wkv,
                     attn.fused_wqa_wkv,
                     attn.compressor,
                     attn.indexer,
@@ -1194,6 +1201,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     attn.wo_b,
                 ],
                 [self.ffn.gate, self.ffn.shared_experts],
+                max_rows=l2_prefetch_max_rows,
             )
         # The attention output's all-reduce runs in the second boundary instead
         # of wo_b, after the MoE front's prefetch is launched, so that prefetch
@@ -1762,7 +1770,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             prefetch = None
         _l2_pf_done_ev: torch.cuda.Event | None = None
         if prefetch is not None:
-            prefetch.launch("attention")
+            prefetch.launch("attention", positions.shape[0])
         elif (
             residual is not None
             and envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
@@ -2155,7 +2163,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             else:
                 torch.cuda.current_stream().wait_stream(mhc_stream)
         if prefetch is not None:
-            prefetch.launch("ffn")
+            prefetch.launch("ffn", positions.shape[0])
         deferred_mhc_coeff: list[Callable[[torch.cuda.Event | None], None]] = []
         can_defer_mhc_coeff = (
             mhc_stream is not None

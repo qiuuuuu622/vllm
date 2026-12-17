@@ -77,6 +77,31 @@ _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES = 480 * 1024
 _PCIE_IPC_TP8_STAGED_INT8_MAX_BYTES = 2 << 20
 
 
+def _tp8_unstaged_max_bytes(max_ar_bytes: int | None = None) -> int:
+    """Resolve TP8 UNSTAGED tuning payload ceiling with buffer-bounds clamping."""
+    val = envs.VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES
+    if val < 0:
+        val = 0
+    upper = _PCIE_IPC_TP8_STAGED_SCREEN_BYTES
+    if max_ar_bytes is not None and max_ar_bytes > 0:
+        upper = min(upper, int(max_ar_bytes))
+    return min(val, upper)
+
+
+def _apply_flashinfer_tp8_unstaged_max_bytes(limit_bytes: int) -> None:
+    """Propagate TP8 UNSTAGED ceiling into FlashInfer's tuning screen."""
+    try:
+        from flashinfer.comm import pcie_ipc_tuning
+    except Exception:
+        return
+    if getattr(pcie_ipc_tuning, "UNSTAGED_TP8_MAX_BYTES", None) == limit_bytes:
+        return
+    pcie_ipc_tuning.UNSTAGED_TP8_MAX_BYTES = int(limit_bytes)
+    cached_fn = getattr(pcie_ipc_tuning, "_candidate_tactics_cached", None)
+    if callable(getattr(cached_fn, "cache_clear", None)):
+        cached_fn.cache_clear()
+
+
 def _tp8_all_reduce_opt_enabled() -> bool:
     raw = envs.VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT
     if not raw:
@@ -122,6 +147,8 @@ def _select_pcie_ipc_tune_batches(
     hidden_dim: int,
     dtype: torch.dtype,
     world_size: int,
+    *,
+    max_ar_bytes: int | None = None,
 ) -> tuple[int, ...]:
     """Thin dense CUDA Graph capture ladders into a log-spaced autotune ladder.
 
@@ -138,10 +165,12 @@ def _select_pcie_ipc_tune_batches(
     if world_size == 8 and hidden_dim > 0:
         row_bytes = hidden_dim * dtype.itemsize
         thresholds = [
-            _PCIE_IPC_TP8_UNSTAGED_MAX_BYTES,
             _PCIE_IPC_TP8_STAGED_SCREEN_BYTES,
             _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES,
         ]
+        unstaged_max = _tp8_unstaged_max_bytes(max_ar_bytes)
+        if unstaged_max > 0:
+            thresholds.insert(0, unstaged_max)
         if _tp8_all_reduce_opt_enabled():
             thresholds.append(_PCIE_IPC_TP8_STAGED_INT8_MAX_BYTES)
         for threshold_bytes in thresholds:
@@ -756,8 +785,20 @@ class FlashInferPcieIpcAllReduce:
         for batch, width in shapes:
             widths_to_batches.setdefault(width, []).append(batch)
         tune_batches = _select_pcie_ipc_tune_batches(
-            ar_batches, self.hidden_dim, dtype, self.world_size
+            ar_batches,
+            self.hidden_dim,
+            dtype,
+            self.world_size,
+            max_ar_bytes=ar_cap_bytes,
         )
+        effective_tune_cache = tune_cache
+        if self.world_size == 8:
+            unstaged_max = _tp8_unstaged_max_bytes(ar_cap_bytes)
+            _apply_flashinfer_tp8_unstaged_max_bytes(unstaged_max)
+            if unstaged_max != _PCIE_IPC_TP8_UNSTAGED_MAX_BYTES:
+                effective_tune_cache = tune_cache.with_name(
+                    f"{tune_cache.stem}_unstaged{unstaged_max}{tune_cache.suffix}"
+                )
         ar_codec = _resolve_ar_codec(
             getattr(self, "_requested_ar_codec", None), self.world_size
         )
@@ -767,7 +808,7 @@ class FlashInferPcieIpcAllReduce:
             "max_numel": max_numel,
             "dtype": dtype,
             "tune_batches": tune_batches,
-            "tune_cache": str(tune_cache),
+            "tune_cache": str(effective_tune_cache),
         }
         if ar_codec == "int8":
             ws_kwargs["codec"] = "int8"
@@ -830,7 +871,7 @@ class FlashInferPcieIpcAllReduce:
                 rank=self.rank,
                 device=self.device,
                 tune_group=self.tune_group,
-                tune_cache=tune_cache,
+                tune_cache=effective_tune_cache,
                 workspace=workspace,
                 pynccl_comm=pynccl_comm,
                 envelope_timer=envelope_timer,

@@ -1271,7 +1271,7 @@ def apply_cublas_mxfp8_packed_linear_out(
     ):
         if not capturing:
             use_4band = True
-        elif _cublas_in_cudagraph_enabled():
+        elif m >= _CUBLAS_MXFP8_MIN_M and _cublas_in_cudagraph_enabled():
             from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
                 is_quantize_mxfp8_rows_swizzled_warmed,
             )

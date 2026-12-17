@@ -36,6 +36,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_ENGRAM_PREFETCH_MAX_CTAS": "Launch width of the Engram lookup kernel.",
     "VLLM_ENGRAM_PREFETCH_BLOCK_R": "Per-CTA row tile size for background "
     "host-offloaded Engram lookups.",
+    "VLLM_ENGRAM_LOW_M_MLP_OPT": "Adaptive low-M block_r and CTA cap for SM120 "
+    "background host-offloaded Engram lookups.",
     "VLLM_ENGRAM_SORT_MIN_ROWS": "Row threshold from which host-offloaded "
     "Engram lookups sort indices before gather.",
     "VLLM_ENGRAM_DEFER_MIN_TOKENS": "Minimum prefill token count to defer late "
@@ -78,6 +80,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "pipeline: changes buffer shapes and chunking.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": "Expert pipeline of the RDMA MoE "
     "path, and the EPLB placement it implies.",
+    "VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS": "Token threshold for "
+    "the 1-wave monolithic RDMA bypass inside expert-pipeline mode.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": "Hardware Green Context "
     "SM split of the RDMA expert pipeline.",
     "VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM": "Routes Engram host prefetch "
@@ -192,6 +196,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "size in KiB (default 2048 KiB = 32 chunks, 1 warp).",
     "VLLM_DSV41_L2_PREFETCH_STREAM": "CG-safe side-stream offload for "
     "Mode-1 TMA L2 attention weight prefetch.",
+    "VLLM_DSV41_L2_PREFETCH_MAX_ROWS": "Row threshold for SM120 TP8 decode "
+    "LayerWeightPrefetch during boundary all-reduces.",
     "VLLM_DSV41_FAST_QROPE_FOOTER": "Vectorized 2D Q-RoPE and exact IEEE-754 "
     "MXFP8 footer KV insert kernel.",
     "VLLM_DSV41_QROPE_PREFILL_EVICT": "Streaming evict_first policy for large-M "
@@ -384,6 +390,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "sampling.",
     "VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT": "TP8 PCIe-IPC workspace cap, choosing INT8 IPC or BF16 "
     "NCCL; kept as a factor conservatively.",
+    "VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES": "TP8 PCIe-IPC UNSTAGED tuning "
+    "payload ceiling in bytes; changes selected IPC kernel and tune cache.",
     "VLLM_DECODE_GEMV_TP8_PINS": "TP8 decode GEMV configuration.",
     "VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS": "Token threshold of the CAKE fused "
     "inv-RoPE+MXFP8 path.",
@@ -563,4 +571,7 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_ENGRAM_RDMA_GID_INDEX": "RoCE GID index of the Engram RDMA pool.",
     "VLLM_ENGRAM_RDMA_HCA": "HCA of the Engram RDMA pool.",
     "VLLM_ENGRAM_RDMA_TC": "RoCE traffic class of the Engram RDMA pool.",
+    "VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT": "Host-side CUDA event blocking "
+    "policy for AsyncOutput D2H synchronization; does not alter compiled "
+    "graphs, kernels, or processed weights.",
 }

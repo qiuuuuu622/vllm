@@ -196,16 +196,29 @@ def _engram_lookup_launch_config(
         else:
             cap = envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
         if cap > 0:
-            max_grid = min(half_sms, cap)
             block_r_override = envs.VLLM_ENGRAM_PREFETCH_BLOCK_R
-            if block_r_override is not None and block_r_override > 0:
+            has_explicit_block_r = block_r_override is not None and block_r_override > 0
+            low_m_mlp = (
+                not has_explicit_block_r and is_sm120 and envs.VLLM_ENGRAM_LOW_M_MLP_OPT
+            )
+            if has_explicit_block_r:
                 block_r = block_r_override
+            elif low_m_mlp and rows <= 256:
+                block_r = 8
+                if (
+                    prefetch_max_ctas is None
+                    and "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ
+                ):
+                    cap = max(cap, 16)
+            elif low_m_mlp and rows <= 512:
+                block_r = 16
             elif is_sm120 and not _is_multinode_distributed():
                 # Single-node SM120 (TP8/EP8/5P-EP4): block_r=32, warps=8
                 # doubles PCIe MLP without competing with inter-node RoCE DMA.
                 block_r = 32
             else:
                 block_r = 16
+            max_grid = min(half_sms, cap)
             num_warps = 8 if block_r >= 32 else 4
             grid = min(triton.cdiv(rows, block_r), max_grid)
             return grid, block_r, num_warps
