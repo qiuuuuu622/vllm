@@ -9,7 +9,10 @@ import torch.nn as nn
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.dynamic.utils import get_dynamic_sd_candidate_depths
+from vllm.v1.spec_decode.dynamic.utils import (
+    build_dynamic_sd_schedule_lookup,
+    get_dynamic_sd_candidate_depths,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_regimes import resolve_model_from_capture_args
 from vllm.v1.worker.gpu.cudagraph_utils import (
@@ -72,22 +75,54 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            candidate_depths = get_dynamic_sd_candidate_depths(
-                speculative_config,
-                max_batch_size=self.max_num_reqs,
-                max_k=self.vllm_config.num_speculative_tokens,
-            )
-            multi_step_depths = sorted(
-                (d for d in candidate_depths if d > 1), reverse=True
-            )
-            self._capture_descs = {
-                mode: [
-                    SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
-                    for desc in descs
-                    for k in multi_step_depths
-                ]
-                for mode, descs in self._capture_descs.items()
-            }
+            if (
+                speculative_config.num_speculative_tokens_per_batch_size is not None
+                and not speculative_config.dynamic_speculative_tokens
+            ):
+                dense_schedule = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.max_num_reqs,
+                    vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+                )
+                # K follows the unpadded scheduled request count, so one graph
+                # size can need several widths.
+                reachable = {
+                    (desc, k)
+                    for table in self._decode_descs.values()
+                    for desc, k in zip(table, dense_schedule)
+                    if k > 1
+                }
+                widths = sorted(set(dense_schedule), reverse=True)
+                self._capture_descs = {
+                    mode: [
+                        SpeculatorBatchDescriptor(
+                            **vars(desc), num_speculative_tokens=k
+                        )
+                        for desc in descs
+                        for k in widths
+                        if (desc, k) in reachable
+                    ]
+                    for mode, descs in self._capture_descs.items()
+                }
+            else:
+                candidate_depths = get_dynamic_sd_candidate_depths(
+                    speculative_config,
+                    max_batch_size=self.max_num_reqs,
+                    max_k=self.vllm_config.num_speculative_tokens,
+                )
+                multi_step_depths = sorted(
+                    (d for d in candidate_depths if d > 1), reverse=True
+                )
+                self._capture_descs = {
+                    mode: [
+                        SpeculatorBatchDescriptor(
+                            **vars(desc), num_speculative_tokens=k
+                        )
+                        for desc in descs
+                        for k in multi_step_depths
+                    ]
+                    for mode, descs in self._capture_descs.items()
+                }
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
