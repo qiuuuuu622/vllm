@@ -4,8 +4,9 @@
 
 import math
 import os
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+import weakref
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,64 @@ MIN_AUTO_MAX_BYTES = 16 << 20
 DEFAULT_DBO_AG_SUBFLOOR_BYTES = 256 << 10
 _DMA_BYTE_ALIGN = 16
 _TORCH_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+# Creation-ordered weakrefs to active PcieDmaRing instances (SPMD deterministic
+# order across ranks so multi-ring flushes never invert barrier ordering).
+_ACTIVE_DMA_RINGS: list[weakref.ref["PcieDmaRing"]] = []
+
+
+def _iter_active_dma_rings() -> list["PcieDmaRing"]:
+    live: list[PcieDmaRing] = []
+    kept: list[weakref.ref[PcieDmaRing]] = []
+    for ref in _ACTIVE_DMA_RINGS:
+        ring = ref()
+        if ring is not None:
+            kept.append(ref)
+            if not ring.disabled and ring.runtime is not None:
+                live.append(ring)
+    if len(kept) != len(_ACTIVE_DMA_RINGS):
+        _ACTIVE_DMA_RINGS[:] = kept
+    return live
+
+
+def _register_active_dma_ring(ring: "PcieDmaRing") -> None:
+    if any(ref() is ring for ref in _ACTIVE_DMA_RINGS):
+        return
+    _ACTIVE_DMA_RINGS.append(weakref.ref(ring))
+
+
+def _unregister_active_dma_ring(ring: "PcieDmaRing") -> None:
+    _ACTIVE_DMA_RINGS[:] = [
+        ref
+        for ref in _ACTIVE_DMA_RINGS
+        if (obj := ref()) is not None and obj is not ring
+    ]
+
+
+def flush_pending_pcie_dma_retire() -> None:
+    """Flush any pending eager hierarchical ping-pong retire before external
+    CUDA graph replay (O(1) no-op when no bank is unretired)."""
+    if not _ACTIVE_DMA_RINGS:
+        return
+    for ring in _iter_active_dma_rings():
+        flush = getattr(ring.runtime, "flush_hier_retire", None)
+        if flush is not None:
+            flush()
+
+
+@contextmanager
+def pcie_dma_hier_capture_scope() -> Iterator[None]:
+    """Scope multi-layer FULL CUDA graph capture so FlashInfer hierarchical
+    collectives ping-pong across scratch banks 0/1 and emit a single trailing
+    retire at the end of the captured graph."""
+    if not _ACTIVE_DMA_RINGS:
+        yield
+        return
+    with ExitStack() as stack:
+        for ring in _iter_active_dma_rings():
+            scope = getattr(ring.runtime, "hier_capture_scope", None)
+            if scope is not None:
+                stack.enter_context(scope())
+        yield
 
 
 def _is_stream_capturing(inp: torch.Tensor) -> bool:
@@ -366,6 +425,10 @@ class PcieDmaRing:
         torch.accelerator.synchronize(device)
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
+        _register_active_dma_ring(self)
+        mark_flushed = getattr(self.runtime, "mark_external_graph_flushed", None)
+        if mark_flushed is not None:
+            mark_flushed()
         ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
         logger.info_once(
             "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
@@ -766,9 +829,7 @@ class PcieDmaRing:
             if total_bytes % inp.element_size() == 0:
                 out = inp.new_empty((total_bytes // inp.element_size(),))
             else:
-                out = torch.empty(
-                    (total_bytes,), dtype=torch.uint8, device=inp.device
-                )
+                out = torch.empty((total_bytes,), dtype=torch.uint8, device=inp.device)
         if (
             out.nbytes != total_bytes
             or not _is_ragged_dma_aligned(inp)
@@ -797,9 +858,7 @@ class PcieDmaRing:
         """Ragged dim-0 BF16 reduce-scatter over FlashInfer CE-DMA."""
         assert self.runtime is not None
         shard_elems_t = tuple(int(n) for n in shard_elems)
-        if len(shard_elems_t) != self.world_size or any(
-            n < 0 for n in shard_elems_t
-        ):
+        if len(shard_elems_t) != self.world_size or any(n < 0 for n in shard_elems_t):
             raise ValueError(
                 f"PCIe DMA reduce_scatterv requires {self.world_size} "
                 f"non-negative shard_elems, got {shard_elems_t}"
@@ -902,6 +961,7 @@ class PcieDmaRing:
         return inp.numel() in self._small_replay_numels
 
     def destroy(self) -> None:
+        _unregister_active_dma_ring(self)
         if self.runtime is not None:
             self.stream.synchronize()
             self.runtime.close()

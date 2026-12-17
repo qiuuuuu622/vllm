@@ -2994,9 +2994,9 @@ def test_padded_nonuniform_collective_agreement_and_guards(
         c.pcie.pad_nonuniform_gather_rows((rank_ag_tensors[r],), sizes, ctx)
         for r, c in enumerate(comms)
     ] == [None] * ws
-    assert [
-        c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms
-    ] == [None] * ws
+    assert [c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms] == [
+        None
+    ] * ws
 
     # 2. Enabled with ratio=8.0: ALL ranks agree on pad_rows=64 despite
     #    rank 1 having 0 rows, rank 2 non-contiguous, rank 3 unaligned!
@@ -3006,9 +3006,9 @@ def test_padded_nonuniform_collective_agreement_and_guards(
         c.pcie.pad_nonuniform_gather_rows((rank_ag_tensors[r],), sizes, ctx)
         for r, c in enumerate(comms)
     ] == [64] * ws
-    assert [
-        c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms
-    ] == [64] * ws
+    assert [c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms] == [
+        64
+    ] * ws
 
     # 3. Tight max ratio (2.0 < 256/112 = 2.28): all ranks agree on None.
     monkeypatch.setattr(envs, "VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO", 2.0)
@@ -3016,9 +3016,9 @@ def test_padded_nonuniform_collective_agreement_and_guards(
         c.pcie.pad_nonuniform_gather_rows((rank_ag_tensors[r],), sizes, ctx)
         for r, c in enumerate(comms)
     ] == [None] * ws
-    assert [
-        c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms
-    ] == [None] * ws
+    assert [c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms] == [
+        None
+    ] * ws
 
     # 4. VLLM_BATCH_INVARIANT=1: all ranks agree on None.
     monkeypatch.setattr(envs, "VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO", 8.0)
@@ -3027,9 +3027,9 @@ def test_padded_nonuniform_collective_agreement_and_guards(
         c.pcie.pad_nonuniform_gather_rows((rank_ag_tensors[r],), sizes, ctx)
         for r, c in enumerate(comms)
     ] == [None] * ws
-    assert [
-        c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms
-    ] == [None] * ws
+    assert [c.pcie.pad_nonuniform_scatter_rows(rs_inp, sizes, ctx) for c in comms] == [
+        None
+    ] * ws
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
 
     # 5. Exceeds DMA ring max_bytes (64 KiB): all ranks agree on None.
@@ -3043,3 +3043,73 @@ def test_padded_nonuniform_collective_agreement_and_guards(
     assert [
         c.pcie.pad_nonuniform_scatter_rows(huge_rs, huge_sizes, ctx) for c in comms
     ] == [None] * ws
+
+
+def test_pcie_dma_hier_retire_flush_and_capture_scope_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify creation-ordered active-ring registration, pre-replay flush,
+    multi-ring capture scope, older-FlashInfer compatibility, and destroy."""
+    from contextlib import contextmanager
+
+    monkeypatch.setattr(pcie_dma_ring, "_ACTIVE_DMA_RINGS", [])
+    events: list[str] = []
+
+    def _make_ring(name: str, *, with_hooks: bool = True) -> PcieDmaRing:
+        ring = PcieDmaRing.__new__(PcieDmaRing)
+        ring.disabled = False
+        ring.stream = SimpleNamespace(synchronize=lambda: events.append(f"{name}:sync"))
+        ring.prepared = SimpleNamespace(close=lambda: events.append(f"{name}:pclose"))
+        ring.session = SimpleNamespace(close=lambda: events.append(f"{name}:sclose"))
+
+        class _Rt:
+            def close(self) -> None:
+                events.append(f"{name}:rclose")
+
+        rt = _Rt()
+        if with_hooks:
+            rt.flush_hier_retire = lambda: events.append(f"{name}:flush")  # type: ignore[attr-defined]
+
+            @contextmanager
+            def _scope():
+                events.append(f"{name}:enter")
+                try:
+                    yield
+                finally:
+                    events.append(f"{name}:exit")
+
+            rt.hier_capture_scope = _scope  # type: ignore[attr-defined]
+        ring.runtime = rt
+        pcie_dma_ring._register_active_dma_ring(ring)
+        return ring
+
+    # Empty registry is a zero-cost no-op.
+    pcie_dma_ring.flush_pending_pcie_dma_retire()
+    with pcie_dma_ring.pcie_dma_hier_capture_scope():
+        events.append("body0")
+    assert events == ["body0"]
+    events.clear()
+
+    r1 = _make_ring("tp")
+    r_old = _make_ring("legacy", with_hooks=False)
+    r2 = _make_ring("dp")
+    # Re-registering does not duplicate entries.
+    pcie_dma_ring._register_active_dma_ring(r1)
+
+    pcie_dma_ring.flush_pending_pcie_dma_retire()
+    assert events == ["tp:flush", "dp:flush"]
+    events.clear()
+
+    with pcie_dma_ring.pcie_dma_hier_capture_scope():
+        events.append("capture_body")
+    assert events == ["tp:enter", "dp:enter", "capture_body", "dp:exit", "tp:exit"]
+    events.clear()
+
+    # Destroying r1 unregisters it so future flushes only touch r2.
+    r1.destroy()
+    assert r1.disabled is True
+    events.clear()
+    pcie_dma_ring.flush_pending_pcie_dma_retire()
+    assert events == ["dp:flush"]
+    assert r_old.disabled is False
+    assert r2.disabled is False

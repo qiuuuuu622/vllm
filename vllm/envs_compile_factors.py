@@ -441,8 +441,7 @@ COMPILE_FACTORS: dict[str, str] = {
     "Humming MoE: changes processed weights.",
     "VLLM_DSV41_MHC_COEFF_MAX_M_TILES": "m-tile cap of the SM120 mHC coefficient kernel.",
     "VLLM_DSV41_MHC_COEFF_MMA": "SM120 mHC coefficient kernel variant.",
-    "VLLM_DSV41_MHC_COEFF_PDL": "Enables PDL on main-stream SM120 "
-    "CoefficientsMmaP2.",
+    "VLLM_DSV41_MHC_COEFF_PDL": "Enables PDL on main-stream SM120 CoefficientsMmaP2.",
     "VLLM_VOCAB_ALL_TO_ALL_PCIE_IPC": "PCIe-IPC vocab all-to-all for batch-sharded "
     "sampling.",
     "VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT": "TP8 PCIe-IPC workspace cap, choosing INT8 IPC or BF16 "
@@ -622,6 +621,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "(unregistered).",
     "B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH": "Opt-in CU_STREAM_WAIT_VALUE_FLUSH flag "
     "for PCIe DMA stream memops (unregistered).",
+    "B12X_PCIE_DMA_HIER_SKIP_RETIRE": "FlashInfer B12X 2-bank ping-pong retire "
+    "elimination mode (auto/0/force) for hierarchical PCIe DMA collectives "
+    "(unregistered).",
     "FLASHINFER_PCIE_IPC_LAMPORT_4P4": "FlashInfer TP8 BF16 Lamport 4+4 "
     "runtime kernel switch used to key PCIe IPC calibration caches; does not "
     "alter torch.compile graphs or processed weights (unregistered).",
