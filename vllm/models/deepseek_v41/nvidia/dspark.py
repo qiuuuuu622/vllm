@@ -83,6 +83,7 @@ from .model import (
     _use_mega_gate,
     _use_sequence_parallel,
     defer_moe_finalize,
+    defer_wave_add_to_next_mhc,
     make_deepseek_v4_expert_params_mapping,
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
@@ -96,6 +97,7 @@ from .ops.fused_markov import (
 from .ops.mhc import (
     ampere_all_reduce_ready,
     boundary_all_reduce,
+    claim_or_flush_pending_wave_combine_for_mhc,
     hc_expand,
     mhc_all_reduce_ready,
     mhc_post_collapse_norm_final_cute,
@@ -229,6 +231,14 @@ class DSparkDeepseekV4Model(nn.Module):
                 None,
                 fuse_mhc_all_reduce=False,
             )
+            if (
+                vllm_config.parallel_config.tensor_parallel_size == 1
+                and not self.use_sequence_parallel
+                and not self.fuse_mhc_all_reduce
+            ):
+                defer_wave_add_to_next_mhc(
+                    cast(list[DeepseekV4DecoderLayer], list(self.layers))
+                )
         self.context_wkv_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.head_dim] * self.num_dspark_layers,
@@ -455,6 +465,7 @@ class DSparkDeepseekV4Model(nn.Module):
             and pre_mix is not None
         )
         if isinstance(hidden_states, MoEOutput):
+            claim_or_flush_pending_wave_combine_for_mhc(residual, allow_fuse=False)
             if (
                 self.fuse_final_mhc_norm
                 and (
@@ -477,17 +488,38 @@ class DSparkDeepseekV4Model(nn.Module):
                 return hidden_states
             hidden_states = moe_all_reduce(hidden_states)
         elif self.fuse_mhc_all_reduce:
+            claim_or_flush_pending_wave_combine_for_mhc(hidden_states, allow_fuse=False)
             hidden_states = boundary_all_reduce(hidden_states)
         assert isinstance(hidden_states, torch.Tensor)
-        if self.fuse_final_mhc_norm:
-            if supports_sm120_mhc_post_collapse_norm_final(
+        can_fuse_draft_final_norm = (
+            self.fuse_final_mhc_norm
+            and supports_sm120_mhc_post_collapse_norm_final(
                 hidden_states,
                 residual,
                 post_mix,
                 res_mix,
                 pre_mix,
                 self.norm.weight,
-            ):
+            )
+        )
+        can_fuse_draft_post_cute = (
+            not can_fuse_draft_final_norm
+            and supports_sm120_mhc_post_cute(
+                hidden_states, residual, post_mix, res_mix
+            )
+        )
+        draft_x_extras, draft_x_ka = claim_or_flush_pending_wave_combine_for_mhc(
+            hidden_states,
+            allow_fuse=(
+                not self.fuse_mhc_all_reduce
+                and (can_fuse_draft_final_norm or can_fuse_draft_post_cute)
+            ),
+        )
+        if self.fuse_final_mhc_norm:
+            if can_fuse_draft_final_norm:
+                draft_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                    {"x_extras": draft_x_extras} if draft_x_extras else {}
+                )
                 hidden_states, _ = mhc_post_collapse_norm_final_cute(
                     hidden_states,
                     residual,
@@ -497,14 +529,24 @@ class DSparkDeepseekV4Model(nn.Module):
                     self.norm.weight,
                     self.norm.variance_epsilon,
                     write_aux=False,
+                    **draft_extra_kw,
                 )
+                del draft_x_ka
             else:
                 if supports_sm120_mhc_post_cute(
                     hidden_states, residual, post_mix, res_mix
                 ):
-                    hidden_states, _ = mhc_post_cute(
-                        hidden_states, residual, post_mix, res_mix
+                    draft_post_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                        {"x_extras": draft_x_extras} if draft_x_extras else {}
                     )
+                    hidden_states, _ = mhc_post_cute(
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        **draft_post_kw,
+                    )
+                    del draft_x_ka
                 else:
                     hidden_states = mhc_post_tilelang(
                         hidden_states, residual, post_mix, res_mix
@@ -513,9 +555,15 @@ class DSparkDeepseekV4Model(nn.Module):
                 hidden_states = self.norm(hidden_states)
         else:
             if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
+                draft_post_kw = {"x_extras": draft_x_extras} if draft_x_extras else {}
                 hidden_states, _ = mhc_post_cute(
-                    hidden_states, residual, post_mix, res_mix
+                    hidden_states,
+                    residual,
+                    post_mix,
+                    res_mix,
+                    **draft_post_kw,
                 )
+                del draft_x_ka
             else:
                 hidden_states = mhc_post_tilelang(
                     hidden_states, residual, post_mix, res_mix

@@ -13,7 +13,11 @@ import torch
 
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.forward_context import (
+    get_forward_context,
+    in_piecewise_cudagraph,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
@@ -287,6 +291,69 @@ class PendingChunkCombine:
     keepalive: tuple[Any, ...]
 
 
+class _WaveCombineDeferredJoin:
+    """Deferred event wait + FP32-accumulated BF16 wave/shared-expert add.
+
+    Supports both the fallback standalone Triton add (`wait()`) and fused
+    consumption (`wait_events_and_take_extras()`) by downstream SM120 CuTe DSL
+    mHC kernels (`VLLM_DSV41_FUSE_WAVE_COMBINE_MHC=1`), avoiding the
+    intermediate `[M, hidden]` BF16 write-then-re-read round-trip.
+    """
+
+    __slots__ = ("events", "out", "extras", "_done")
+
+    def __init__(
+        self,
+        events: tuple[Any, ...],
+        out: torch.Tensor,
+        extras: tuple[torch.Tensor, ...],
+    ) -> None:
+        self.events = events
+        self.out = out
+        self.extras = extras
+        self._done = False
+
+    def wait(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        if self.events:
+            cs = current_stream()
+            for ev in self.events:
+                cs.wait_event(ev)
+        _add_wave_combine_outputs(self.out, self.extras)
+
+    def wait_events_and_take_extras(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_extras: int = 2,
+    ) -> tuple[torch.Tensor, ...] | None:
+        if self._done or not self.extras or len(self.extras) > max_extras:
+            return None
+        if (
+            tensor.numel() == 0
+            or self.out.data_ptr() != tensor.data_ptr()
+            or self.out.shape != tensor.shape
+            or self.out.dtype != torch.bfloat16
+            or not self.out.is_contiguous()
+            or not all(
+                t.shape == tensor.shape
+                and t.dtype == torch.bfloat16
+                and t.device == tensor.device
+                and t.is_contiguous()
+                for t in self.extras
+            )
+        ):
+            return None
+        self._done = True
+        if self.events:
+            cs = current_stream()
+            for ev in self.events:
+                cs.wait_event(ev)
+        return self.extras
+
+
 _PENDING_CHUNK_COMBINE = threading.local()
 _PENDING_ENGRAM_MOE_SMS_RESERVE = threading.local()
 _PENDING_POST_MOE1_OVERLAP = threading.local()
@@ -396,6 +463,79 @@ def pop_pending_chunk_combine(tensor: torch.Tensor) -> PendingChunkCombine | Non
         return pending
     wait_pending_chunk_combine(pending)
     return None
+
+
+def claim_pending_wave_combine(
+    tensor: torch.Tensor,
+    *,
+    max_extras: int = 2,
+) -> tuple[tuple[torch.Tensor, ...], tuple[Any, ...]] | None:
+    """Claim a pending whole-tensor wave/shared-expert combine for fused
+    consumption by a downstream mHC kernel (`VLLM_DSV41_FUSE_WAVE_COMBINE_MHC`).
+
+    If eligible, waits on all pending combine/shared-expert stream events on
+    `current_stream()`, clears the pending slot, and returns
+    `(extras, keepalive)`. Otherwise leaves the pending slot untouched and
+    returns `None` so the caller can fall back to `flush_pending_chunk_combine()`
+    or `pop_pending_chunk_combine()`.
+    """
+    if not envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC:
+        return None
+    pending: PendingChunkCombine | None = getattr(
+        _PENDING_CHUNK_COMBINE, "pending", None
+    )
+    if (
+        pending is None
+        or pending.ready_rows != 0
+        or pending.tensor_data_ptr != tensor.data_ptr()
+        or not isinstance(pending.done_event, _WaveCombineDeferredJoin)
+    ):
+        return None
+    extras = pending.done_event.wait_events_and_take_extras(
+        tensor, max_extras=max_extras
+    )
+    if extras is None:
+        return None
+    _PENDING_CHUNK_COMBINE.pending = None
+    return extras, pending.keepalive
+
+
+def _maybe_defer_or_add_wave_combine(
+    combine_out: torch.Tensor,
+    extras: tuple[torch.Tensor, ...],
+    *,
+    defer_wave_add: bool,
+    keepalive: tuple[Any, ...],
+) -> None:
+    """Either defer a whole-tensor BF16 wave/shared-expert add to the next mHC
+    kernel (when `defer_wave_add` is enabled and `1 <= len(extras) <= 2`), or
+    execute `_add_wave_combine_outputs` immediately."""
+    if not extras:
+        return
+    if (
+        defer_wave_add
+        and len(extras) <= 2
+        and combine_out.numel() > 0
+        and combine_out.dtype == torch.bfloat16
+        and combine_out.is_contiguous()
+        and all(
+            t.shape == combine_out.shape
+            and t.dtype == torch.bfloat16
+            and t.device == combine_out.device
+            and t.is_contiguous()
+            for t in extras
+        )
+    ):
+        register_pending_chunk_combine(
+            PendingChunkCombine(
+                tensor_data_ptr=combine_out.data_ptr(),
+                ready_rows=0,
+                done_event=_WaveCombineDeferredJoin((), combine_out, extras),
+                keepalive=keepalive,
+            )
+        )
+        return
+    _add_wave_combine_outputs(combine_out, extras)
 
 # Fallback cache shared across layers holding the same RdmaMoeAlltoAll buffer
 # when a caller does not pass FlashInferRdmaAll2AllManager.get_dispatch_out_cache().
@@ -1534,6 +1674,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
         self._expert_pipeline_defer_last_combine = False
+        self._expert_pipeline_defer_wave_add = False
         self._device_sm_count: dict[int, int] = {}
         shared_dispatch_out_cache = (
             dispatch_out_cache
@@ -3290,29 +3431,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     expert_out,
                     split_shared_out,
                 )
-
-                class _SingleWaveDeferredJoin:
-                    __slots__ = ("event", "out", "extra", "_done")
-
-                    def __init__(self, event, out, extra):
-                        self.event = event
-                        self.out = out
-                        self.extra = extra
-                        self._done = False
-
-                    def wait(self) -> None:
-                        if self._done:
-                            return
-                        self._done = True
-                        current_stream().wait_event(self.event)
-                        _add_wave_combine_outputs(self.out, (self.extra,))
-
                 register_pending_chunk_combine(
                     PendingChunkCombine(
                         tensor_data_ptr=pending_tensor.data_ptr(),
                         ready_rows=0,
-                        done_event=_SingleWaveDeferredJoin(
-                            self._ev_wave_c[0], combine_out, split_shared_out
+                        done_event=_WaveCombineDeferredJoin(
+                            (self._ev_wave_c[0],), combine_out, (split_shared_out,)
                         ),
                         keepalive=_keepalive,
                     )
@@ -3338,7 +3462,21 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             else:
                 compute_stream.wait_event(self._ev_wave_c[0])
                 if merge_split_shared and split_shared_out is not None:
-                    _add_wave_combine_outputs(combine_out, (split_shared_out,))
+                    can_defer_wave_add = (
+                        envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+                        and bool(
+                            getattr(self, "_expert_pipeline_defer_wave_add", False)
+                        )
+                        and defer_output is None
+                        and not in_piecewise_cudagraph()
+                        and not torch.compiler.is_compiling()
+                    )
+                    _maybe_defer_or_add_wave_combine(
+                        combine_out,
+                        (split_shared_out,),
+                        defer_wave_add=can_defer_wave_add,
+                        keepalive=(combine_out, split_shared_out),
+                    )
         else:
             _pop_c_last_ovl = globals().get("pop_pending_post_moe1_overlap")
             pending_c_last_overlap = (
@@ -3368,7 +3506,21 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         and ready_shared.device == combine_out.device
                         and ready_shared.is_contiguous()
                     ):
-                        _add_wave_combine_outputs(combine_out, (ready_shared,))
+                        can_defer_wave_add = (
+                            envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+                            and bool(
+                                getattr(self, "_expert_pipeline_defer_wave_add", False)
+                            )
+                            and defer_output is None
+                            and not in_piecewise_cudagraph()
+                            and not torch.compiler.is_compiling()
+                        )
+                        _maybe_defer_or_add_wave_combine(
+                            combine_out,
+                            (ready_shared,),
+                            defer_wave_add=can_defer_wave_add,
+                            keepalive=(combine_out, ready_shared),
+                        )
                     else:
                         shared_experts.restore_output(ready_shared)
         del d_res
@@ -4466,29 +4618,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if split_shared_mid_keepalive is not None:
                     _keepalive = (*_keepalive, split_shared_mid_keepalive)
 
-                class _UnchainDeferredJoin:
-                    __slots__ = ("events", "out", "stages", "_done")
-
-                    def __init__(self, events, out, stages):
-                        self.events = events
-                        self.out = out
-                        self.stages = stages
-                        self._done = False
-
-                    def wait(self) -> None:
-                        if self._done:
-                            return
-                        self._done = True
-                        cs = current_stream()
-                        for ev in self.events:
-                            cs.wait_event(ev)
-                        _add_wave_combine_outputs(self.out, self.stages)
-
                 register_pending_chunk_combine(
                     PendingChunkCombine(
                         tensor_data_ptr=pending_tensor.data_ptr(),
                         ready_rows=pending_ready_rows,
-                        done_event=_UnchainDeferredJoin(
+                        done_event=_WaveCombineDeferredJoin(
                             _join_events, combine_out, _reduce_extras
                         ),
                         keepalive=_keepalive,
@@ -4529,13 +4663,45 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     if (merge_split_shared and split_shared_out is not None)
                     else stage_outs
                 )
-                _add_wave_combine_outputs(combine_out, reduce_extras)
+                can_defer_wave_add = (
+                    envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+                    and bool(getattr(self, "_expert_pipeline_defer_wave_add", False))
+                    and defer_output is None
+                    and not in_piecewise_cudagraph()
+                    and not torch.compiler.is_compiling()
+                )
+                _nondefer_ka: tuple[Any, ...] = (combine_out, reduce_extras)
+                if split_shared_mid_keepalive is not None:
+                    _nondefer_ka = (*_nondefer_ka, split_shared_mid_keepalive)
+                _maybe_defer_or_add_wave_combine(
+                    combine_out,
+                    reduce_extras,
+                    defer_wave_add=can_defer_wave_add,
+                    keepalive=_nondefer_ka,
+                )
             else:
                 compute_stream.wait_event(self._ev_wave_c[num_waves - 1])
                 if split_shared_wait_ev is not None:
                     compute_stream.wait_event(split_shared_wait_ev)
                 if merge_split_shared and split_shared_out is not None:
-                    _add_wave_combine_outputs(combine_out, (split_shared_out,))
+                    can_defer_wave_add = (
+                        envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+                        and bool(
+                            getattr(self, "_expert_pipeline_defer_wave_add", False)
+                        )
+                        and defer_output is None
+                        and not in_piecewise_cudagraph()
+                        and not torch.compiler.is_compiling()
+                    )
+                    _nondefer_ka = (combine_out, split_shared_out)
+                    if split_shared_mid_keepalive is not None:
+                        _nondefer_ka = (*_nondefer_ka, split_shared_mid_keepalive)
+                    _maybe_defer_or_add_wave_combine(
+                        combine_out,
+                        (split_shared_out,),
+                        defer_wave_add=can_defer_wave_add,
+                        keepalive=_nondefer_ka,
+                    )
             del split_shared_mid_keepalive
         del d_results
 

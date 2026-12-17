@@ -59,15 +59,20 @@ from .kernels import (
     _mhc_post_v2_prefetch_full_m_enabled,
     _mhc_post_cute_enabled,
     _dbo_enabled,
+    _prefill_mhc_collapse_opt_enabled,
     _prefill_mhc_prenorm_mode,
     _post_collapse_kernel,
+    _post_collapse_v2_prefetch_extras_kernel,
     _post_collapse_v2_prefetch_kernel,
+    _post_only_v2_prefetch_extras_kernel,
     _post_only_v2_prefetch_kernel,
+    _post_prenorm_fused_mma_extras_launcher,
     _post_prenorm_fused_mma_launcher,
     _select_first_stream,
     _sm_count,
     _stats_finish_kernel,
     _stats_finish_v2_kernel,
+    _validate_x_extras,
 )
 from .packing import (
     _get_or_pack_mhc_fn,
@@ -307,6 +312,46 @@ def prepare(device_index: int, hidden: int) -> None:
             _accum_buf_p2(device_index)
             _counters_p2(device_index)
             _coefficients_mma_p2_pdl_launcher(device_index, hidden, MMA_SLICE)
+        if envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC and hidden % (2 * VEC * 32) == 0:
+            unchain_raw = envs.VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE.strip().lower()
+            extras_counts = (
+                (1, 2)
+                if unchain_raw not in ("", "0", "false", "no", "off")
+                else (1,)
+            )
+            collapse_opt = _prefill_mhc_collapse_opt_enabled()
+            for n_ex in extras_counts:
+                for wa in (False, True):
+                    _post_collapse_v2_prefetch_extras_kernel(
+                        device_index, hidden, n_ex, QUANT_NONE, wa
+                    )
+                    if envs.VLLM_DSV41_MHC_FUSE_MXFP8:
+                        _post_collapse_v2_prefetch_extras_kernel(
+                            device_index, hidden, n_ex, QUANT_B12X_SWIZZLED, wa
+                        )
+                    if _mhc_post_cute_enabled():
+                        _post_only_v2_prefetch_extras_kernel(
+                            device_index, hidden, n_ex, wa
+                        )
+                    if envs.VLLM_DSV41_FUSED_FINAL_MHC_NORM:
+                        _post_collapse_v2_prefetch_extras_kernel(
+                            device_index,
+                            hidden,
+                            n_ex,
+                            QUANT_NONE,
+                            wa,
+                            write_residual=False,
+                        )
+                    if prenorm_mode in ("fused", "fused_hilo"):
+                        _post_prenorm_fused_mma_extras_launcher(
+                            device_index,
+                            hidden,
+                            n_ex,
+                            wa,
+                            MMA_SLICE,
+                            prenorm_mode == "fused",
+                            collapse_opt,
+                        )
 
 
 def mhc_stats_finish(
@@ -411,6 +456,7 @@ def mhc_post_collapse(
     mxfp8_scales_compact_out: torch.Tensor | None = None,
     mxfp8_scales_swizzled_out: torch.Tensor | None = None,
     mxfp8_pad_rows: int = 0,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`reference.mhc_post_collapse` on the GPU.
 
@@ -497,6 +543,10 @@ def mhc_post_collapse(
         )
     )
     use_v2_pf = use_v2_pf_edge_m or use_v2_pf_full_m
+    if x_extras:
+        assert has_post and x is not None and hidden % (2 * VEC * 32) == 0
+        use_v2_pf = True
+        vecs_per_thread = 2
     if vecs_per_thread is None:
         if use_v2_pf:
             vecs_per_thread = 2
@@ -572,7 +622,33 @@ def mhc_post_collapse(
             )
     if rows == 0:
         return out, layer_input, aux
-    if use_v2_pf:
+    if x_extras:
+        assert x is not None
+        n_ex, x1_ptr, x2_ptr = _validate_x_extras(x, x_extras)
+        _post_collapse_v2_prefetch_extras_kernel(
+            device.index, hidden, n_ex, mxfp8_mode, write_aux
+        )(
+            _address(x),
+            Int64(x1_ptr),
+            Int64(x2_ptr),
+            Int64(residual.data_ptr()),
+            _address(post_mix),
+            _address(comb_mix),
+            Int64(pre.data_ptr()),
+            Int32(pre_stride),
+            Int64(norm_weight.data_ptr()),
+            Int64(out.data_ptr()),
+            Int64(layer_input.data_ptr()),
+            Int64(aux.data_ptr()),
+            _address(mxfp8_codes),
+            _address(mxfp8_scales_compact),
+            _address(mxfp8_scales_swizzled),
+            Int32(rows),
+            Int32(resolved_pad_rows),
+            Float32(norm_eps),
+            current_cu_stream(),
+        )
+    elif use_v2_pf:
         _post_collapse_v2_prefetch_kernel(device.index, hidden, mxfp8_mode, write_aux)(
             _address(x),
             Int64(residual.data_ptr()),
@@ -626,6 +702,7 @@ def mhc_post_only(
     write_aux: bool = False,
     residual_out: torch.Tensor | None = None,
     aux: torch.Tensor | None = None,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Standalone CuTe DSL mHC post-mix
     (`r'[j] = post[j] * x + sum_k comb[k, j] * r[k]`), optionally fusing the
@@ -663,16 +740,31 @@ def mhc_post_only(
         )
     if rows == 0:
         return out, aux
-    _post_only_v2_prefetch_kernel(device.index, hidden, write_aux)(
-        Int64(x_c.data_ptr()),
-        Int64(res_c.data_ptr()),
-        Int64(post_c.data_ptr()),
-        Int64(comb_c.data_ptr()),
-        Int64(out.data_ptr()),
-        _address(aux),
-        Int32(rows),
-        current_cu_stream(),
-    )
+    if x_extras:
+        n_ex, x1_ptr, x2_ptr = _validate_x_extras(x_c, x_extras)
+        _post_only_v2_prefetch_extras_kernel(device.index, hidden, n_ex, write_aux)(
+            Int64(x_c.data_ptr()),
+            Int64(x1_ptr),
+            Int64(x2_ptr),
+            Int64(res_c.data_ptr()),
+            Int64(post_c.data_ptr()),
+            Int64(comb_c.data_ptr()),
+            Int64(out.data_ptr()),
+            _address(aux),
+            Int32(rows),
+            current_cu_stream(),
+        )
+    else:
+        _post_only_v2_prefetch_kernel(device.index, hidden, write_aux)(
+            Int64(x_c.data_ptr()),
+            Int64(res_c.data_ptr()),
+            Int64(post_c.data_ptr()),
+            Int64(comb_c.data_ptr()),
+            Int64(out.data_ptr()),
+            _address(aux),
+            Int32(rows),
+            current_cu_stream(),
+        )
     return out, aux
 
 
@@ -688,6 +780,7 @@ def mhc_post_collapse_norm_final(
     write_aux: bool = False,
     out: torch.Tensor | None = None,
     aux: torch.Tensor | None = None,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """D28-B SM120 single-kernel final `mhc_post + hc_collapse + RMSNorm`
     (`PostCollapseV2Prefetch(write_residual=False)`).
@@ -732,31 +825,62 @@ def mhc_post_collapse_norm_final(
         )
     if rows == 0:
         return out, aux
-    _post_collapse_v2_prefetch_kernel(
-        device.index,
-        hidden,
-        QUANT_NONE,
-        write_aux,
-        write_residual=False,
-    )(
-        Int64(x_c.data_ptr()),
-        Int64(res_c.data_ptr()),
-        Int64(post_c.data_ptr()),
-        Int64(comb_c.data_ptr()),
-        Int64(pre_c.data_ptr()),
-        Int32(HC),
-        Int64(w_c.data_ptr()),
-        Int64(0),
-        Int64(out.data_ptr()),
-        _address(aux),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int32(rows),
-        Int32(rows),
-        Float32(norm_eps),
-        current_cu_stream(),
-    )
+    if x_extras:
+        n_ex, x1_ptr, x2_ptr = _validate_x_extras(x_c, x_extras)
+        _post_collapse_v2_prefetch_extras_kernel(
+            device.index,
+            hidden,
+            n_ex,
+            QUANT_NONE,
+            write_aux,
+            write_residual=False,
+        )(
+            Int64(x_c.data_ptr()),
+            Int64(x1_ptr),
+            Int64(x2_ptr),
+            Int64(res_c.data_ptr()),
+            Int64(post_c.data_ptr()),
+            Int64(comb_c.data_ptr()),
+            Int64(pre_c.data_ptr()),
+            Int32(HC),
+            Int64(w_c.data_ptr()),
+            Int64(0),
+            Int64(out.data_ptr()),
+            _address(aux),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int32(rows),
+            Int32(rows),
+            Float32(norm_eps),
+            current_cu_stream(),
+        )
+    else:
+        _post_collapse_v2_prefetch_kernel(
+            device.index,
+            hidden,
+            QUANT_NONE,
+            write_aux,
+            write_residual=False,
+        )(
+            Int64(x_c.data_ptr()),
+            Int64(res_c.data_ptr()),
+            Int64(post_c.data_ptr()),
+            Int64(comb_c.data_ptr()),
+            Int64(pre_c.data_ptr()),
+            Int32(HC),
+            Int64(w_c.data_ptr()),
+            Int64(0),
+            Int64(out.data_ptr()),
+            _address(aux),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int32(rows),
+            Int32(rows),
+            Float32(norm_eps),
+            current_cu_stream(),
+        )
     return out, aux
 
 
@@ -1034,6 +1158,7 @@ def mhc_post_pre(
     mxfp8_mode: int = QUANT_NONE,
     mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
     | None = None,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -1060,6 +1185,9 @@ def mhc_post_pre(
         # Run PostCollapse first on the caller stream (uncontended, preserving
         # PDL), then let mhc_coefficients(has_post=False) read the L2-hot
         # post-mixed `streams` without recomputing the 4x4 post-mix.
+        x_extras_kw: dict[str, tuple[torch.Tensor, ...]] = (
+            {"x_extras": x_extras} if x_extras else {}
+        )
         use_inplace = (
             inplace_residual
             and envs.VLLM_DSV41_MHC_INPLACE_RESIDUAL
@@ -1106,6 +1234,7 @@ def mhc_post_pre(
                 residual_out=residual if use_inplace else None,
                 mxfp8_mode=mxfp8_mode,
                 mxfp8_out=mxfp8_out,
+                **x_extras_kw,
             )
             if fused_res is not None:
                 return fused_res
@@ -1113,6 +1242,7 @@ def mhc_post_pre(
             stream is not None
             or _mhc_post_v2_prefetch_enabled()
             or _mhc_post_v2_prefetch_full_m_enabled()
+            or bool(x_extras)
         )
         streams, layer_input, aux = mhc_post_collapse(
             x,
@@ -1126,6 +1256,7 @@ def mhc_post_pre(
             residual_out=residual if fallback_inplace else None,
             mxfp8_mode=mxfp8_mode,
             mxfp8_out=mxfp8_out,
+            **x_extras_kw,
         )
         if (
             prenorm_mode == "tail_p2"
@@ -1216,6 +1347,7 @@ def mhc_post_pre(
         return streams, post.unsqueeze(-1), comb, layer_input, pre, aux
     # Legacy order (VLLM_DSV41_MHC_ASYNC_POST_FIRST=0): queue coefficients
     # before PostCollapse so the side stream waits only for sublayer output.
+    assert not x_extras, "x_extras requires use_post_first=True"
     post, comb, pre = mhc_coefficients(
         x,
         residual,

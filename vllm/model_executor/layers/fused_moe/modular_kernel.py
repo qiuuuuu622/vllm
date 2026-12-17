@@ -546,6 +546,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
 
     _expert_pipeline_accumulate_shared_output: bool = False
     _expert_pipeline_defer_last_combine: bool = False
+    _expert_pipeline_defer_wave_add: bool = False
 
     def supports_expert_pipeline(self) -> bool:
         """Whether `run_expert_pipeline` can execute partitioned expert waves."""

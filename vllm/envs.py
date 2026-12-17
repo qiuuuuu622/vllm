@@ -406,6 +406,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
     VLLM_DSV41_MHC_POST_CUTE: bool = False
     VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = True
+    VLLM_DSV41_FUSE_WAVE_COMBINE_MHC: bool = False
     VLLM_DSV41_FUSED_AR_POST_COLLAPSE: bool = False
     VLLM_DSV41_PREFILL_MHC_PRENORM: str = "0"
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
@@ -3318,6 +3319,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_FUSED_FINAL_MHC_NORM": lambda: (
         os.environ.get("VLLM_DSV41_FUSED_FINAL_MHC_NORM", "1").strip().lower()
         not in ("0", "false", "no", "off")
+    ),
+    # SM120 CuTe DSL fusion of RDMA wave-combine / split-shared-experts
+    # `_add_wave_combine_outputs` directly into downstream mHC post-mix kernels
+    # (`PostCollapseV2Prefetch`, `PostOnlyV2Prefetch`, `PostPrenormFusedMma`),
+    # eliminating the standalone Triton add kernel launch and [M, hidden] BF16
+    # write-then-re-read round-trip (0-ULP bit-exact). Default OFF.
+    "VLLM_DSV41_FUSE_WAVE_COMBINE_MHC": lambda: (
+        os.environ.get("VLLM_DSV41_FUSE_WAVE_COMBINE_MHC", "0").strip().lower()
+        in ("1", "true", "yes", "on")
     ),
     # SM120 Pure-TP8 fused Lamport 4+4 AllReduce[_MoE] + mHC PostCollapse +
     # RMSNorm (FlashInfer FI!26, M <= 8 / <= 80 KiB at H=5120). Opt-in.

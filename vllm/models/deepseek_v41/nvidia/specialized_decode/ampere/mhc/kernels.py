@@ -29,7 +29,9 @@ from .common import (
 from .post import (
     PostCollapse,
     PostCollapseV2Prefetch,
+    PostCollapseV2PrefetchExtras,
     PostOnlyV2Prefetch,
+    PostOnlyV2PrefetchExtras,
 )
 from .coefficients import (
     Coefficients,
@@ -50,6 +52,7 @@ from .coefficients_p2 import (
 from .prefill_fused import (
     CollapseNormStatsFinish,
     PostPrenormFusedMma,
+    PostPrenormFusedMmaExtras,
 )
 
 
@@ -175,6 +178,28 @@ def _post_only_v2_prefetch_kernel(
 
 
 @cache
+def _post_only_v2_prefetch_extras_kernel(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    write_aux: bool = False,
+):
+    """SM120 `PostOnlyV2PrefetchExtras` fusing 1 or 2 BF16 extra inputs."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostOnlyV2PrefetchExtras(
+                hidden,
+                num_x_extras=num_x_extras,
+                min_blocks=2,
+                write_aux=write_aux,
+            ),
+            *(Int64(0),) * 8,
+            Int32(1),
+            _fake_stream(),
+        )
+
+
+@cache
 def _post_collapse_v2_prefetch_kernel(
     device_index: int,
     hidden: int,
@@ -193,6 +218,36 @@ def _post_collapse_v2_prefetch_kernel(
                 write_residual=write_residual,
             ),
             *(Int64(0),) * 5,
+            Int32(4),
+            *(Int64(0),) * 7,
+            Int32(1),
+            Int32(1),
+            Float32(1e-6),
+            _fake_stream(),
+        )
+
+
+@cache
+def _post_collapse_v2_prefetch_extras_kernel(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    quant_mode: int = QUANT_NONE,
+    write_aux: bool = False,
+    write_residual: bool = True,
+):
+    """SM120 `PostCollapseV2PrefetchExtras` fusing 1 or 2 BF16 extra inputs."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostCollapseV2PrefetchExtras(
+                hidden,
+                num_x_extras=num_x_extras,
+                quant_mode=quant_mode,
+                min_blocks=2,
+                write_aux=write_aux,
+                write_residual=write_residual,
+            ),
+            *(Int64(0),) * 7,
             Int32(4),
             *(Int64(0),) * 7,
             Int32(1),
@@ -239,6 +294,25 @@ def _stats_finish_v2_kernel(device_index: int):
 def _address(tensor: torch.Tensor | None) -> Int64:
     """A tensor's device address as a kernel argument (0 for None)."""
     return Int64(0 if tensor is None else tensor.data_ptr())
+
+
+def _validate_x_extras(
+    x: torch.Tensor, x_extras: tuple[torch.Tensor, ...]
+) -> tuple[int, int, int]:
+    """Validate 1 or 2 contiguous BF16 extra inputs matching `x` and return
+    `(count, ptr1, ptr2)`."""
+    n = len(x_extras)
+    assert 1 <= n <= 2, f"x_extras supports 1 or 2 tensors, got {n}"
+    for extra in x_extras:
+        assert (
+            extra.shape == x.shape
+            and extra.dtype == torch.bfloat16
+            and extra.device == x.device
+            and extra.is_contiguous()
+        )
+    ptr1 = int(x_extras[0].data_ptr())
+    ptr2 = int(x_extras[1].data_ptr()) if n == 2 else 0
+    return n, ptr1, ptr2
 
 
 @cache
@@ -701,6 +775,17 @@ _FUSED_CTYPES_SPEC = (
 
 _FUSED_BOX_SPEC = (Int64,) * 5 + (Int32,) + (Int64,) * 5 + (Int32, Int32, cuda.CUstream)
 
+_FUSED_EXTRAS_CTYPES_SPEC = (
+    (ctypes.c_int64,) * 7
+    + (ctypes.c_int32,)
+    + (ctypes.c_int64,) * 5
+    + (ctypes.c_int32, ctypes.c_int32, ctypes.c_uint64)
+)
+
+_FUSED_EXTRAS_BOX_SPEC = (
+    (Int64,) * 7 + (Int32,) + (Int64,) * 5 + (Int32, Int32, cuda.CUstream)
+)
+
 _FINISH_CTYPES_SPEC = (
     (ctypes.c_int64,) * 12
     + (ctypes.c_int32, ctypes.c_int32)
@@ -737,6 +822,24 @@ def _post_prenorm_fused_mma_launcher(
         device_index, hidden, write_aux, slice_cols, bf16_1x, late_pdl
     )
     return _FastCuteLauncher(device_index, fn, _FUSED_CTYPES_SPEC, _FUSED_BOX_SPEC)
+
+
+@cache
+def _post_prenorm_fused_mma_extras_launcher(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    write_aux: bool = False,
+    slice_cols: int = MMA_SLICE,
+    bf16_1x: bool = True,
+    late_pdl: bool = False,
+) -> _FastCuteLauncher:
+    fn = _post_prenorm_fused_mma_extras_kernel(
+        device_index, hidden, num_x_extras, write_aux, slice_cols, bf16_1x, late_pdl
+    )
+    return _FastCuteLauncher(
+        device_index, fn, _FUSED_EXTRAS_CTYPES_SPEC, _FUSED_EXTRAS_BOX_SPEC
+    )
 
 
 @cache
@@ -785,6 +888,37 @@ def _post_prenorm_fused_mma_kernel(
                 late_pdl=late_pdl,
             ),
             *(Int64(0),) * 5,
+            Int32(4),
+            *(Int64(0),) * 5,
+            Int32(1),
+            Int32(1),
+            _fake_stream(),
+        )
+
+
+@cache
+def _post_prenorm_fused_mma_extras_kernel(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    write_aux: bool = False,
+    slice_cols: int = MMA_SLICE,
+    bf16_1x: bool = True,
+    late_pdl: bool = False,
+):
+    """SM120 `PostPrenormFusedMmaExtras` fusing 1 or 2 BF16 extra inputs."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostPrenormFusedMmaExtras(
+                hidden,
+                num_x_extras=num_x_extras,
+                write_aux=write_aux,
+                slice_cols=slice_cols,
+                bf16_1x=bf16_1x,
+                min_blocks=2,
+                late_pdl=late_pdl,
+            ),
+            *(Int64(0),) * 7,
             Int32(4),
             *(Int64(0),) * 5,
             Int32(1),

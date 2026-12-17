@@ -314,6 +314,7 @@ class MoERunner(MoERunnerInterface):
         # consumes chunked rows incrementally and waits on the deferred final
         # RDMA chunk combine before touching trailing rows.
         self._defer_last_combine_to_next_mhc: bool = False
+        self._defer_wave_add_to_next_mhc: bool = False
         # Set by models on layers immediately preceding an Engram layer
         # (e.g. DeepSeek-V4.1 L0/L13) so expert pipeline can isolate C(last)
         # onto the hardware-disjoint comm GreenCtx stream.
@@ -1145,6 +1146,9 @@ class MoERunner(MoERunnerInterface):
                 expert_defer_pf._expert_pipeline_defer_last_combine = (
                     self._defer_last_combine_to_next_mhc
                 )
+                expert_defer_pf._expert_pipeline_defer_wave_add = (
+                    self._defer_wave_add_to_next_mhc
+                )
                 expert_defer_pf._expert_pipeline_pre_engram_layer = (
                     self._is_pre_engram_layer
                 )
@@ -1171,6 +1175,7 @@ class MoERunner(MoERunnerInterface):
                     chunk_pipe_pf._chunk_pipeline_defer_last_combine = False
                 if expert_defer_pf is not None:
                     expert_defer_pf._expert_pipeline_defer_last_combine = False
+                    expert_defer_pf._expert_pipeline_defer_wave_add = False
                     expert_defer_pf._expert_pipeline_pre_engram_layer = False
                 if expert_pipe_pf is not None:
                     expert_pipe_pf._expert_pipeline_accumulate_shared_output = False

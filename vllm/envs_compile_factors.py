@@ -266,6 +266,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "replacement for standalone mhc_post_tilelang boundaries.",
     "VLLM_DSV41_FUSED_FINAL_MHC_NORM": "D28-B SM120 CuTe DSL single-kernel "
     "final mhc_post + hc_collapse + RMSNorm fusion without residual_out write.",
+    "VLLM_DSV41_FUSE_WAVE_COMBINE_MHC": "SM120 CuTe DSL fusion of RDMA "
+    "wave-combine / split-shared-experts BF16 add directly into downstream "
+    "mHC post-mix kernels (eliminates _add_wave_combine_outputs_kernel).",
     "VLLM_DSV41_FUSED_AR_POST_COLLAPSE": "SM120 TP8 fused FlashInfer Lamport "
     "4+4 AllReduce[_MoE] + mHC PostCollapse + RMSNorm on DeepSeek-V4.1 "
     "boundaries.",

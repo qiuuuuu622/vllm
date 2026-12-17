@@ -4,6 +4,7 @@
 
 import inspect
 import weakref
+import sys
 from collections.abc import Callable
 from contextlib import suppress
 from functools import cache, partial
@@ -189,6 +190,83 @@ def supports_sm120_mhc_post_cute(
     )
 
 
+_RDMA_PF_MOD = "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma"
+
+
+def claim_pending_wave_combine_for_mhc(
+    x: torch.Tensor, *, max_extras: int = 2
+) -> tuple[tuple[torch.Tensor, ...], tuple[Any, ...]] | None:
+    """Claim a pending whole-tensor RDMA wave/shared-expert combine for fused
+    consumption by an SM120 CuTe DSL mHC kernel (`VLLM_DSV41_FUSE_WAVE_COMBINE_MHC`)."""
+    if not envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC:
+        return None
+    _rdma_pf = sys.modules.get(_RDMA_PF_MOD)
+    if _rdma_pf is None:
+        from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+            flashinfer_rdma as _rdma_pf,
+        )
+
+    claim_fn = getattr(_rdma_pf, "claim_pending_wave_combine", None)
+    if claim_fn is None:
+        return None
+    return claim_fn(x, max_extras=max_extras)
+
+
+def claim_or_flush_pending_wave_combine_for_mhc(
+    x: torch.Tensor, *, allow_fuse: bool, max_extras: int = 2
+) -> tuple[tuple[torch.Tensor, ...], tuple[Any, ...]]:
+    """Claim a pending wave combine for fused mHC execution when `allow_fuse`
+    is True, otherwise flush any pending combine normally."""
+    if allow_fuse:
+        claimed = claim_pending_wave_combine_for_mhc(x, max_extras=max_extras)
+        if claimed is not None:
+            return claimed
+    flush_pending_chunk_combine()
+    return (), ()
+
+
+def _can_fuse_wave_combine_into_ampere_mhc(
+    x: torch.Tensor | MoEOutput,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    stream: torch.cuda.Stream | None,
+    reduce_results: bool,
+    defer_coefficients_out: (
+        list[Callable[[torch.cuda.Event | None], None]] | None
+    ) = None,
+) -> bool:
+    """Whether `mhc_shifted_post_pre` will route `x` into SM120 `mhc_post_pre`
+    with `use_post_first=True` so a pending wave/shared-expert combine can be
+    fused directly into `PostCollapseV2PrefetchExtras` / `PostPrenormFusedMmaExtras`."""
+    if (
+        not envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+        or not isinstance(x, torch.Tensor)
+        or reduce_results
+        or _all_reduce_mhc is not None
+        or _ampere_all_reduce is not None
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or not _ampere_mhc(residual, norm_weight)
+        or residual.ndim != 3
+        or residual.shape[1] != 4
+        or residual.shape[2] % 512 != 0
+        or residual.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+    ):
+        return False
+    rows = residual.shape[0]
+    if rows <= 0 or x.shape != (rows, residual.shape[2]):
+        return False
+    return stream is None or (
+        envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST
+        and (
+            defer_coefficients_out is not None
+            or rows >= envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS
+        )
+    )
+
+
 def mhc_post_cute(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -197,10 +275,14 @@ def mhc_post_cute(
     *,
     write_aux: bool = False,
     residual_out: torch.Tensor | None = None,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run SM120 CuTe DSL `PostOnlyV2Prefetch` for standalone `mhc_post`."""
     from ..specialized_decode.ampere.mhc.ops import mhc_post_only
 
+    extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+        {"x_extras": x_extras} if x_extras else {}
+    )
     return mhc_post_only(
         x,
         residual,
@@ -208,6 +290,7 @@ def mhc_post_cute(
         comb_res_mix,
         write_aux=write_aux,
         residual_out=residual_out,
+        **extra_kw,
     )
 
 
@@ -271,11 +354,15 @@ def mhc_post_collapse_norm_final_cute(
     norm_eps: float,
     *,
     write_aux: bool = False,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run SM120 CuTe DSL fused final `mhc_post + hc_collapse + RMSNorm`
     without writing the dead `[rows, 4, hidden]` residual stream tensor."""
     from ..specialized_decode.ampere.mhc.ops import mhc_post_collapse_norm_final
 
+    extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+        {"x_extras": x_extras} if x_extras else {}
+    )
     return mhc_post_collapse_norm_final(
         x,
         residual,
@@ -285,6 +372,7 @@ def mhc_post_collapse_norm_final_cute(
         norm_weight,
         norm_eps,
         write_aux=write_aux,
+        **extra_kw,
     )
 
 
@@ -376,6 +464,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     mxfp8_scales_compact_out: torch.Tensor | None = None,
     mxfp8_scales_swizzled_out: torch.Tensor | None = None,
     mxfp8_pad_rows: int = 0,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -402,6 +491,9 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     input_size = hc_mult * hidden_size
     mix_size = hc_mult * (hc_mult + 2)
     prenorm_mode = "off" if _dbo_enabled() else _prefill_mhc_prenorm_mode()
+    x_extras_kw: dict[str, tuple[torch.Tensor, ...]] = (
+        {"x_extras": x_extras} if x_extras else {}
+    )
     if (
         not skip_next_mix
         and prenorm_mode in ("fused", "fused_hilo")
@@ -439,6 +531,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
             mxfp8_scales_compact_out=mxfp8_scales_compact_out,
             mxfp8_scales_swizzled_out=mxfp8_scales_swizzled_out,
             mxfp8_pad_rows=mxfp8_pad_rows,
+            **x_extras_kw,
         )
         if fused_res is not None:
             return fused_res
@@ -448,7 +541,9 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         residual_out is not None
         and residual_out.data_ptr() == residual_c.data_ptr()
         and not (
-            _mhc_post_v2_prefetch_enabled() or _mhc_post_v2_prefetch_full_m_enabled()
+            _mhc_post_v2_prefetch_enabled()
+            or _mhc_post_v2_prefetch_full_m_enabled()
+            or bool(x_extras)
         )
     )
     if needs_alias_copy:
@@ -472,6 +567,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
         mxfp8_scales_compact_out=mxfp8_scales_compact_out,
         mxfp8_scales_swizzled_out=mxfp8_scales_swizzled_out,
         mxfp8_pad_rows=mxfp8_pad_rows,
+        **x_extras_kw,
     )
     if needs_alias_copy:
         assert residual_out is not None
@@ -608,7 +704,23 @@ def _sm12x_prefill_shifted_post_pre(
         chunk = SM12X_PREFILL_MHC_CHUNK_ROWS
 
     num_tokens, hc_mult, hidden_size = residual.shape
-    pending = pop_pending_chunk_combine(x)
+    x_extras: tuple[torch.Tensor, ...] = ()
+    x_extras_keepalive: tuple[Any, ...] = ()
+    if (
+        envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and num_tokens > 0
+        and hc_mult == HC
+        and hidden_size % (2 * VEC * 32) == 0
+        and residual.dtype == torch.bfloat16
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
+        claimed = claim_pending_wave_combine_for_mhc(x, max_extras=2)
+        if claimed is not None:
+            x_extras, x_extras_keepalive = claimed
+    pending = None if x_extras else pop_pending_chunk_combine(x)
     can_defer_split = (
         defer_tail_out is not None
         and pending is not None
@@ -652,7 +764,10 @@ def _sm12x_prefill_shifted_post_pre(
         and envs.VLLM_DSV41_PREFILL_MHC_MXFP8
     )
     if num_tokens <= chunk_threshold and not can_defer_split:
-        return _sm12x_prefill_shifted_post_pre_chunk(
+        extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+            {"x_extras": x_extras} if x_extras else {}
+        )
+        res = _sm12x_prefill_shifted_post_pre_chunk(
             x_c,
             residual_c,
             post_c,
@@ -673,7 +788,10 @@ def _sm12x_prefill_shifted_post_pre(
             skip_next_mix=skip_next_mix,
             mxfp8_mode=mxfp8_mode if emit_mxfp8 else 0,
             mxfp8_out=mxfp8_out if emit_mxfp8 else None,
+            **extra_kw,
         )
+        del x_extras_keepalive
+        return res
 
     residual_out = residual_c if use_inplace_residual else torch.empty_like(residual_c)
     layer_out = torch.empty(
@@ -783,6 +901,11 @@ def _sm12x_prefill_shifted_post_pre(
         if skip_next_mix:
             if r_start >= r_end:
                 return
+            slice_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                {"x_extras": tuple(t[r_start:r_end] for t in x_extras)}
+                if x_extras
+                else {}
+            )
             _sm12x_prefill_shifted_post_pre_chunk(
                 x_c[r_start:r_end],
                 residual_c[r_start:r_end],
@@ -804,8 +927,12 @@ def _sm12x_prefill_shifted_post_pre(
                 layer_out=layer_out[r_start:r_end],
                 aux_out=aux_out[r_start:r_end] if capture_aux else None,
                 skip_next_mix=True,
+                **slice_kw,
             )
             return
+        fused_range_kw: dict[str, tuple[torch.Tensor, ...]] = (
+            {"x_extras": x_extras} if x_extras else {}
+        )
         if (
             prenorm_mode in ("fused", "fused_hilo")
             and hc_mult == HC
@@ -844,6 +971,7 @@ def _sm12x_prefill_shifted_post_pre(
                 seg_swiz=seg_swiz,
                 seg_rows=seg_rows,
                 seg_m_pad=seg_m_pad,
+                **fused_range_kw,
             )
         ):
             return
@@ -876,6 +1004,9 @@ def _sm12x_prefill_shifted_post_pre(
                 c_swiz_out = seg_swiz[
                     tile_start * swiz_tile_bytes : tile_end * swiz_tile_bytes
                 ]
+            chunk_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                {"x_extras": tuple(t[start:end] for t in x_extras)} if x_extras else {}
+            )
             _sm12x_prefill_shifted_post_pre_chunk(
                 x_c[start:end],
                 residual_c[start:end],
@@ -906,6 +1037,7 @@ def _sm12x_prefill_shifted_post_pre(
                 mxfp8_scales_compact_out=c_compact_out,
                 mxfp8_scales_swizzled_out=c_swiz_out,
                 mxfp8_pad_rows=c_pad_rows,
+                **chunk_extra_kw,
             )
 
     if (
@@ -1022,6 +1154,7 @@ def _sm12x_prefill_shifted_post_pre(
     if full_seg is not None:
         assert mxfp8_out is not None
         mxfp8_out.append((full_seg[1], full_seg[2], full_seg[3]))
+    del x_extras_keepalive
     return residual_out, post_out, comb_out, layer_out, pre_out, aux_out
 
 
@@ -2188,18 +2321,35 @@ def mhc_shifted_post_pre(
     A MoE output left unfinalized is finalized inside the fused all-reduce.
     When stream is supplied, join it before consuming the returned coefficients.
     """
-    if has_pending_chunk_combine() and not (
-        isinstance(x, torch.Tensor)
-        and stream is None
-        and not reduce_results
-        and not _ampere_mhc(residual, norm_weight)
-        and _sm12x_prefill_mhc(residual, norm_weight)
-        and not _split_projection(
-            residual, residual.shape[1] * residual.shape[2], norm_weight
-        )
-        and not can_use_mega_mhc(x, residual, pre_mix, norm_weight, capture_aux)
-    ):
-        flush_pending_chunk_combine()
+    x_extras: tuple[torch.Tensor, ...] = ()
+    x_extras_keepalive: tuple[Any, ...] = ()
+    if has_pending_chunk_combine():
+        if _can_fuse_wave_combine_into_ampere_mhc(
+            x,
+            residual,
+            norm_weight,
+            stream,
+            reduce_results,
+            defer_coefficients_out,
+        ):
+            assert isinstance(x, torch.Tensor)
+            claimed = claim_pending_wave_combine_for_mhc(x, max_extras=2)
+            if claimed is not None:
+                x_extras, x_extras_keepalive = claimed
+            else:
+                flush_pending_chunk_combine()
+        elif not (
+            isinstance(x, torch.Tensor)
+            and stream is None
+            and not reduce_results
+            and not _ampere_mhc(residual, norm_weight)
+            and _sm12x_prefill_mhc(residual, norm_weight)
+            and not _split_projection(
+                residual, residual.shape[1] * residual.shape[2], norm_weight
+            )
+            and not can_use_mega_mhc(x, residual, pre_mix, norm_weight, capture_aux)
+        ):
+            flush_pending_chunk_combine()
     if (
         envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
         and _all_reduce_mhc is None
@@ -2418,7 +2568,10 @@ def mhc_shifted_post_pre(
             x = boundary_all_reduce(x)
             if envs.VLLM_DSV41_TP_MHC_FFN_MXFP8:
                 reduce_results = False
-        return mhc_post_pre(
+        ampere_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+            {"x_extras": x_extras} if x_extras else {}
+        )
+        res = mhc_post_pre(
             x,
             residual,
             post_layer_mix,
@@ -2440,7 +2593,10 @@ def mhc_shifted_post_pre(
             inplace_residual=inplace_residual and not reduce_results,
             mxfp8_mode=0 if reduce_results else mxfp8_mode,
             mxfp8_out=None if reduce_results else mxfp8_out,
+            **ampere_extra_kw,
         )
+        del x_extras_keepalive
+        return res
     layer_input = None
     if isinstance(x, MoEOutput):
         assert _all_reduce_mhc is not None, "init_mhc_all_reduce was not called"
