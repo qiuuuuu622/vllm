@@ -36,6 +36,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.distributed import get_ep_group
 from vllm.forward_context import in_piecewise_cudagraph
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     PendingChunkCombine,
@@ -64,6 +65,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
         MoEPrepareAndFinalizeNaiveDPEPModular,
     )
+
+logger = init_logger(__name__)
 
 _COMM_STREAM_PRIORITY = -1
 _FALLBACK_COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
@@ -199,6 +202,44 @@ def _estimate_packed_row_bytes(tensors: Sequence[torch.Tensor]) -> int:
     return total
 
 
+def _inspect_pcie_dma_policy(
+    comm_group: Any,
+    sizes: Sequence[int],
+    packed_row_bytes: int,
+    rs_row_bytes: int,
+) -> tuple[bool, bool, bool, str | None, int, bool]:
+    """Collective-deterministic inspection of PCIe DMA routing & wait mode.
+
+    Returns ``(ag_uses_dma, rs_uses_dma, dma_uses_sm_wait, memops_mode,
+    dma_min_bytes, has_ipc)``.
+    """
+    comm = getattr(comm_group, "device_communicator", None)
+    pcie = getattr(comm, "pcie", None)
+    has_ipc = bool(pcie is not None and getattr(pcie, "has_ipc", False))
+    ring = getattr(pcie, "dma_ring", None) if pcie is not None else None
+    if ring is None:
+        ring = getattr(comm, "pcie_dma_ring", None)
+    ring_active = ring is not None and not getattr(ring, "disabled", True)
+    dma_min = int(ring.sharded_min_bytes) if ring_active else 0
+    total_tokens = sum(int(s) for s in sizes)
+    ag_uses_dma = dma_min > 0 and total_tokens * packed_row_bytes >= dma_min
+    rs_uses_dma = (
+        dma_min > 0 and rs_row_bytes > 0 and total_tokens * rs_row_bytes >= dma_min
+    )
+    memops_mode: str | None = None
+    if ring_active:
+        rt = getattr(ring, "runtime", None)
+        if rt is not None and hasattr(rt, "_stream_memops_mode"):
+            raw_mode = getattr(rt, "_stream_memops_mode", "")
+            memops_mode = str(raw_mode) if raw_mode is not None else ""
+    dma_uses_sm_wait = (
+        (ag_uses_dma or rs_uses_dma)
+        and memops_mode is not None
+        and memops_mode != "full"
+    )
+    return ag_uses_dma, rs_uses_dma, dma_uses_sm_wait, memops_mode, dma_min, has_ipc
+
+
 def should_use_agrs_comm_stream(
     comm_group: Any,
     sizes: Sequence[int],
@@ -206,30 +247,46 @@ def should_use_agrs_comm_stream(
     *,
     capturing: bool,
     comm_stream: Any,
+    rs_row_bytes: int = 0,
+    will_split: bool = False,
 ) -> bool:
     """Collective-deterministic gate for running AG/RS on ``comm_stream``.
 
-    Preserves single-stream FlashInfer PCIe IPC workspaces on small eager
-    batches (< ``pcie_dma_ring.sharded_min_bytes``) where running on an
-    auxiliary stream would fail ``_stream_compatible`` and fall back to NCCL.
+    1. Guards 1-chunk DMA batches when ``PcieDmaRing`` uses SM spin-wait
+       (``B12X_PCIE_DMA_STREAM_MEMOPS != 1/full``), preventing concurrent SM
+       compute from starving ``BinaryWaitClear`` across all 8 ranks.
+    2. Preserves single-stream FlashInfer PCIe IPC workspaces on small eager
+       batches (< ``pcie_dma_ring.sharded_min_bytes``) where running on an
+       auxiliary stream would fail ``_stream_compatible`` and fall back to NCCL.
     """
     if comm_stream is None:
         return False
+    (
+        ag_uses_dma,
+        _,
+        dma_uses_sm_wait,
+        memops_mode,
+        dma_min,
+        has_ipc,
+    ) = _inspect_pcie_dma_policy(comm_group, sizes, packed_row_bytes, rs_row_bytes)
+    if dma_uses_sm_wait:
+        logger.warning_once(
+            "VLLM_AGRS_ASYNC_PIPELINE=1 detected PcieDmaRing SM spin-wait "
+            "(_stream_memops_mode=%r != 'full'); set "
+            "B12X_PCIE_DMA_STREAM_MEMOPS=1 for zero-SM hardware waits. "
+            "Keeping 1-chunk DMA batches on the primary stream to avoid "
+            "BinaryWaitClear SM contention.",
+            memops_mode,
+        )
+        if not will_split:
+            return False
     if capturing:
         return True
-    comm = getattr(comm_group, "device_communicator", None)
-    pcie = getattr(comm, "pcie", None)
-    if pcie is None or not getattr(pcie, "has_ipc", False):
+    if not has_ipc:
         return True
-    ring = getattr(pcie, "dma_ring", None)
-    dma_min = (
-        int(ring.sharded_min_bytes)
-        if ring is not None and not getattr(ring, "disabled", True)
-        else 0
-    )
     if dma_min <= 0:
         return False
-    return sum(int(s) for s in sizes) * packed_row_bytes >= dma_min
+    return ag_uses_dma
 
 
 class _DeferredSharedAddJoin:
@@ -411,12 +468,34 @@ def run_agrs_async_pipeline(
             (h_cols // 32 + _DMA_BYTE_ALIGN - 1) & -_DMA_BYTE_ALIGN
         )
         packed_row_bytes = max(mxfp8_rb, packed_row_bytes - bf16_rb + mxfp8_rb)
+    rs_row_bytes = (
+        math.prod(output.shape[1:]) * out_dtype.itemsize
+        if output.ndim >= 2
+        else int(a1.shape[-1]) * out_dtype.itemsize
+    )
+    _, rs_uses_dma, _, _, _, _ = _inspect_pcie_dma_policy(
+        comm_group, sizes, packed_row_bytes, rs_row_bytes
+    )
+
+    # Keep single-chunk during unlocked CUDA startup memory profiling so
+    # MoEPermuteScratch and WorkspaceManager record the full-batch high-water.
+    profiling_unlocked = (
+        a1.is_cuda
+        and is_workspace_manager_initialized()
+        and not current_workspace_manager().is_locked()
+    )
+    configured_min_split = (
+        0 if profiling_unlocked else envs.VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS
+    )
+    will_split = configured_min_split > 0 and sum(sizes) >= configured_min_split
     use_comm_stream = should_use_agrs_comm_stream(
         comm_group,
         sizes,
         packed_row_bytes,
+        rs_row_bytes=rs_row_bytes,
         capturing=capturing,
         comm_stream=comm_stream,
+        will_split=will_split,
     )
 
     want_combine_shared = (
@@ -438,28 +517,21 @@ def run_agrs_async_pipeline(
         and se_input is not None
         and shared_experts.uses_mk_internal_overlap(se_input)
     )
+    split_shared_mode = envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED
+    want_split_shared = (split_shared_mode in (True, "always")) or (
+        split_shared_mode == "auto" and not rs_uses_dma
+    )
     can_split_shared = (
         run_mk_shared
         and use_comm_stream
-        and envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED
+        and want_split_shared
         and num_local_tokens > 0
         and shared_experts is not None
         and se_input is not None
         and shared_experts.supports_split_forward(se_input)
     )
 
-    # Keep single-chunk during unlocked CUDA startup memory profiling so
-    # MoEPermuteScratch and WorkspaceManager record the full-batch high-water.
-    profiling_unlocked = (
-        a1.is_cuda
-        and is_workspace_manager_initialized()
-        and not current_workspace_manager().is_locked()
-    )
-    min_split = (
-        envs.VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS
-        if (use_comm_stream and not profiling_unlocked)
-        else 0
-    )
+    min_split = configured_min_split if use_comm_stream else 0
     chunk_sizes_list = plan_agrs_token_chunks(
         sizes,
         min_split_tokens=min_split,
@@ -675,10 +747,15 @@ def run_agrs_async_pipeline(
             and 0 < last_start < num_local_tokens
             and (last_start % _MHC_SPLIT_ROW_ALIGN) == 0
         )
+        # On PcieDmaRing (e.g. C=80/96 decode with i8_ring RS), deferring RS(0)
+        # behind Layer L+1 L2Prefetch bucket-1 contends with i8_ring's SM
+        # quant/dequant kernels; keep decode whole-defer for low-C non-DMA
+        # (PCIe IPC) decode where L2Prefetch bucket-0 + IPC RS overlap cleanly.
         can_defer_decode_whole = (
             want_defer_last
             and shared_safe_for_defer
             and stream_safe_for_defer
+            and not rs_uses_dma
             and envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
         )
         if can_defer_prefill_split or can_defer_decode_whole:

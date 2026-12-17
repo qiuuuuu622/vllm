@@ -577,8 +577,8 @@ if TYPE_CHECKING:
     VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO: float = 8.0
     VLLM_PCIE_DMA_RAGGED_AG_RS: bool = True
     VLLM_AGRS_ASYNC_PIPELINE: bool = False
-    VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS: int = 4096
-    VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED: bool = True
+    VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS: int = 6144
+    VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED: str = "auto"
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -4114,19 +4114,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("1", "true", "yes", "on")
     ),
     # Minimum total gathered tokens across DP ranks (sum(sizes)) to split
-    # tokens into 2 chunks inside VLLM_AGRS_ASYNC_PIPELINE=1. Defaults to 4096
-    # (512 avg tok/rank on DP8) so decode keeps 1.0x MoE weight reads while
-    # prefill/mixed batches hide AG(c1) behind MoE(c0) and RS(c0) behind
-    # MoE(c1). Set to 0 to disable 2-chunk splitting (keep single-chunk overlap).
+    # tokens into 2 chunks inside VLLM_AGRS_ASYNC_PIPELINE=1. Defaults to 6144
+    # (768 avg tok/rank on DP8) so decode and small mixed steps keep 1.0x MoE
+    # weight reads while prefill batches hide AG(c1) behind MoE(c0) and RS(c0)
+    # behind MoE(c1). Set to 0 to disable 2-chunk splitting.
     "VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS": lambda: max(
-        0, int(os.getenv("VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS", "4096"))
+        0, int(os.getenv("VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS", "6144"))
     ),
-    # When VLLM_AGRS_ASYNC_PIPELINE=1 and shared_experts supports split forward,
-    # run gate_up+act during AG(0) and down_proj during RS(last) (default True).
-    # Set to 0 to run full shared_experts during AG(0).
+    # Controls shared_experts w13/w2 splitting inside VLLM_AGRS_ASYNC_PIPELINE=1:
+    # - "auto" (default): split w13||AG(0) and w2||RS(0) on low-C non-DMA
+    #   (PCIe IPC) batches; run full shared_experts during AG(0) when RS uses
+    #   PcieDmaRing so w2 never contends with i8_ring RS quant/dequant SM kernels.
+    # - "1" / "always": always split when shared_experts supports split forward.
+    # - "0" / "off": never split (always run full shared_experts during AG(0)).
     "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED": lambda: (
-        os.getenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "1").strip().lower()
-        not in ("0", "false", "no", "off")
+        "off"
+        if (
+            raw := os.getenv(
+                "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "auto"
+            ).strip().lower()
+        )
+        in ("0", "false", "no", "off")
+        else (
+            "always"
+            if raw in ("1", "true", "yes", "on", "always")
+            else "auto"
+        )
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

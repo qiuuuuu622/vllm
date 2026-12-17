@@ -487,10 +487,23 @@ def _reference_output(
     return routed + (a1 @ shared_mlp.w13) @ shared_mlp.w2
 
 
-def test_env_defaults_and_compile_factors() -> None:
+def test_env_defaults_and_compile_factors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_AGRS_ASYNC_PIPELINE", raising=False)
+    monkeypatch.delenv("VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS", raising=False)
+    monkeypatch.delenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", raising=False)
     assert envs.VLLM_AGRS_ASYNC_PIPELINE is False
-    assert envs.VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS == 4096
-    assert envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED is True
+    assert envs.VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS == 6144
+    assert envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED == "auto"
+
+    monkeypatch.setenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "1")
+    assert envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED == "always"
+    monkeypatch.setenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "0")
+    assert envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED == "off"
+    monkeypatch.setenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "auto")
+    assert envs.VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED == "auto"
+
     for name in (
         "VLLM_AGRS_ASYNC_PIPELINE",
         "VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS",
@@ -563,6 +576,62 @@ def test_should_use_agrs_comm_stream_ipc_and_capture_gates() -> None:
     )
     assert should_use_agrs_comm_stream(
         _Group(True, _Ring()), [8] * 8, 5328, capturing=True, comm_stream=dummy_stream
+    )
+
+    # SM-wait guard: B12X_PCIE_DMA_STREAM_MEMOPS=write or "" uses SM
+    # BinaryWaitClear / _FlagLaunch kernels; block 1-chunk DMA comm-stream
+    # overlap (C=80/96 decode) while preserving low-C non-DMA PCIe IPC and
+    # allowing full hardware PBDMA waits ("full") or 2-chunk prefill.
+    class _RingWithMemops:
+        disabled = False
+        sharded_min_bytes = 1 << 20
+
+        def __init__(self, mode: str) -> None:
+            self.runtime = type("RT", (), {"_stream_memops_mode": mode})()
+
+    # C=96 decode (36 tok/rank * 8 = 288 -> AG=1.54MB, RS=2.95MB >= 1MiB):
+    for bad_mode in ("write", ""):
+        assert not should_use_agrs_comm_stream(
+            _Group(True, _RingWithMemops(bad_mode)),
+            [36] * 8,
+            5344,
+            rs_row_bytes=10240,
+            capturing=True,
+            comm_stream=dummy_stream,
+            will_split=False,
+        )
+        # C=1/4/8 decode (6 tok/rank * 8 = 48 -> AG=256KB, RS=491KB < 1MiB):
+        # stays on PCIe IPC (non-DMA), so comm_stream overlap remains enabled!
+        assert should_use_agrs_comm_stream(
+            _Group(True, _RingWithMemops(bad_mode)),
+            [6] * 8,
+            5344,
+            rs_row_bytes=10240,
+            capturing=True,
+            comm_stream=dummy_stream,
+            will_split=False,
+        )
+        # 2-chunk prefill stays enabled when will_split=True.
+        assert should_use_agrs_comm_stream(
+            _Group(True, _RingWithMemops(bad_mode)),
+            [1536] * 8,
+            5344,
+            rs_row_bytes=10240,
+            capturing=False,
+            comm_stream=dummy_stream,
+            will_split=True,
+        )
+
+    # Full hardware PBDMA ("full" = B12X_PCIE_DMA_STREAM_MEMOPS=1) allows
+    # C=96 decode comm_stream overlap cleanly.
+    assert should_use_agrs_comm_stream(
+        _Group(True, _RingWithMemops("full")),
+        [36] * 8,
+        5344,
+        rs_row_bytes=10240,
+        capturing=True,
+        comm_stream=dummy_stream,
+        will_split=False,
     )
 
 
@@ -1269,3 +1338,202 @@ def test_moe_runner_supports_agrs_pipeline_combine_shared(
 
         runner._shared_experts = None
         assert not runner._supports_agrs_pipeline_combine_shared()
+
+
+def test_dma_rs_auto_unsplit_shared_and_no_decode_defer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When RS runs on PcieDmaRing (e.g. C=80/96 decode with memops='full'),
+    SPLIT_SHARED='auto' must run full shared_experts during AG(0) and skip
+    decode whole-RS defer so i8_ring RS SM kernels run 100% uncontended,
+    while 2-chunk prefill still defers RS(1) for next-layer mHC/QKV overlap."""
+    flush_pending_chunk_combine()
+    world_size = 4
+    hidden = 128
+
+    class _DmaRing:
+        disabled = False
+        sharded_min_bytes = 4096  # Triggers DMA for sizes=[32]*4 (RS=32KB)
+        runtime = type("RT", (), {"_stream_memops_mode": "full"})()
+
+    class _Pcie:
+        has_ipc = True
+        dma_ring = _DmaRing()
+
+    # Case 1: 1-chunk DMA decode (C=80/96 analog): full shared || AG(0),
+    # NO shared_down during RS(0), and NO PendingChunkCombine decode defer.
+    sizes_dec = [32] * world_size
+    torch.manual_seed(91)
+    all_dec = [
+        (
+            torch.randn((s, hidden), dtype=torch.bfloat16),
+            torch.softmax(torch.randn((s, 2), dtype=torch.float32), dim=-1),
+            torch.randint(0, 8, (s, 2), dtype=torch.int32),
+        )
+        for s in sizes_dec
+    ]
+    tl_dec: list[tuple[str, ...]] = []
+    act_dec = ["compute"]
+    c_stream = _FakeStream("compute", tl_dec, act_dec)
+    k_stream = _FakeStream("comm", tl_dec, act_dec)
+    cnt_dec = [0]
+
+    def _ev_dec() -> _FakeEvent:
+        cnt_dec[0] += 1
+        return _FakeEvent(tl_dec, f"ev{cnt_dec[0]}")
+
+    comm_dec = _FakeCommGroup(
+        rank=0,
+        world_size=world_size,
+        all_rank_inputs=all_dec,
+        timeline=tl_dec,
+        active_stream_box=act_dec,
+    )
+    comm_dec.device_communicator = type("C", (), {"pcie": _Pcie()})()
+    ep_dec = _FakeEpGroup(
+        device_communicator=type(
+            "DC", (), {"all2all_manager": _FakeAll2AllManager(comm_dec, sizes_dec)}
+        )()
+    )
+    moe_cfg = _make_moe_config(hidden, world_size)
+    experts = _FakeFusedExperts(moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, tl_dec, act_dec)
+    shared_mlp = _SplittableSharedMLP(hidden, tl_dec, act_dec)
+    shared = SharedExperts(
+        shared_mlp,
+        moe_config=moe_cfg,
+        enable_dbo=False,
+        mk_can_overlap_shared_experts=lambda: True,
+    )
+    pf = MoEPrepareAndFinalizeNaiveDPEPModular(
+        is_sequence_parallel=False, num_dispatchers=world_size
+    )
+
+    monkeypatch.setattr(envs, "VLLM_AGRS_ASYNC_PIPELINE", True)
+    monkeypatch.setattr(envs, "VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS", 512)
+    monkeypatch.setattr(envs, "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "auto")
+    monkeypatch.setattr(envs, "VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE", 2)
+    monkeypatch.setattr(envs, "VLLM_DSV41_OVERLAP_QKV_COMBINE", 2)
+
+    a1, tw, tid = all_dec[0]
+    out_dec = torch.empty_like(a1)
+    with mock.patch(
+        "vllm.model_executor.layers.fused_moe.prepare_finalize.agrs_async_pipeline.get_ep_group",
+        return_value=ep_dec,
+    ):
+        run_agrs_async_pipeline(
+            pf,
+            output=out_dec,
+            a1=a1,
+            w1=torch.empty((2, hidden * 2, hidden)),
+            w2=torch.empty((2, hidden, hidden)),
+            topk_weights=tw,
+            topk_ids=tid,
+            activation=MoEActivation.SILU,
+            global_num_experts=8,
+            local_num_experts=2,
+            expert_map=None,
+            fused_experts=experts,
+            shared_experts=shared,
+            shared_experts_input=a1,
+            combine_shared_output=True,
+            defer_last_combine=True,
+            comm_stream_override=k_stream,
+            compute_stream_override=c_stream,
+            event_factory=_ev_dec,
+        )
+
+    assert not any(ev[0] == "shared_down" for ev in tl_dec)
+    assert any(ev[0] == "shared_full" for ev in tl_dec)
+    # Full shared runs between AG(0) enqueue and MoE(0) — RS(0) runs clean.
+    idx_ag = next(i for i, ev in enumerate(tl_dec) if ev[0] == "ag")
+    idx_sf = next(i for i, ev in enumerate(tl_dec) if ev[0] == "shared_full")
+    idx_moe = next(i for i, ev in enumerate(tl_dec) if ev[0] == "moe")
+    assert idx_ag < idx_sf < idx_moe
+    # RS(0) must NOT be deferred behind L2Prefetch bucket-1 on DMA decode.
+    assert pop_pending_chunk_combine(out_dec) is None
+    torch.testing.assert_close(
+        out_dec, _reference_output(a1, tw, shared_mlp, world_size), rtol=1e-2, atol=1e-2
+    )
+
+    # Case 2: 2-chunk DMA prefill still runs full shared || AG(0) under "auto"
+    # AND still defers RS(1) with ready_rows=256 for next-layer mHC/QKV overlap.
+    sizes_pf = [512] * world_size
+    all_pf = [
+        (
+            torch.randn((s, hidden), dtype=torch.bfloat16),
+            torch.softmax(torch.randn((s, 2), dtype=torch.float32), dim=-1),
+            torch.randint(0, 8, (s, 2), dtype=torch.int32),
+        )
+        for s in sizes_pf
+    ]
+    tl_pf: list[tuple[str, ...]] = []
+    act_pf = ["compute"]
+    c_pf = _FakeStream("compute", tl_pf, act_pf)
+    k_pf = _FakeStream("comm", tl_pf, act_pf)
+    cnt_pf = [0]
+
+    def _ev_pf() -> _FakeEvent:
+        cnt_pf[0] += 1
+        return _FakeEvent(tl_pf, f"ev{cnt_pf[0]}")
+
+    comm_pf = _FakeCommGroup(
+        rank=0,
+        world_size=world_size,
+        all_rank_inputs=all_pf,
+        timeline=tl_pf,
+        active_stream_box=act_pf,
+    )
+    comm_pf.device_communicator = type("C", (), {"pcie": _Pcie()})()
+    ep_pf = _FakeEpGroup(
+        device_communicator=type(
+            "DC", (), {"all2all_manager": _FakeAll2AllManager(comm_pf, sizes_pf)}
+        )()
+    )
+    experts_pf = _FakeFusedExperts(moe_cfg, FUSED_MOE_UNQUANTIZED_CONFIG, tl_pf, act_pf)
+    shared_mlp_pf = _SplittableSharedMLP(hidden, tl_pf, act_pf)
+    shared_pf = SharedExperts(
+        shared_mlp_pf,
+        moe_config=moe_cfg,
+        enable_dbo=False,
+        mk_can_overlap_shared_experts=lambda: True,
+    )
+    a1_pf, tw_pf, tid_pf = all_pf[0]
+    out_pf = torch.empty_like(a1_pf)
+    with mock.patch(
+        "vllm.model_executor.layers.fused_moe.prepare_finalize.agrs_async_pipeline.get_ep_group",
+        return_value=ep_pf,
+    ):
+        run_agrs_async_pipeline(
+            pf,
+            output=out_pf,
+            a1=a1_pf,
+            w1=torch.empty((2, hidden * 2, hidden)),
+            w2=torch.empty((2, hidden, hidden)),
+            topk_weights=tw_pf,
+            topk_ids=tid_pf,
+            activation=MoEActivation.SILU,
+            global_num_experts=8,
+            local_num_experts=2,
+            expert_map=None,
+            fused_experts=experts_pf,
+            shared_experts=shared_pf,
+            shared_experts_input=a1_pf,
+            combine_shared_output=True,
+            defer_last_combine=True,
+            comm_stream_override=k_pf,
+            compute_stream_override=c_pf,
+            event_factory=_ev_pf,
+        )
+
+    assert not any(ev[0] == "shared_down" for ev in tl_pf)
+    assert any(ev[0] == "shared_full" for ev in tl_pf)
+    pending_pf = pop_pending_chunk_combine(out_pf)
+    assert pending_pf is not None and pending_pf.ready_rows == 256
+    wait_pending_chunk_combine(pending_pf)
+    torch.testing.assert_close(
+        out_pf,
+        _reference_output(a1_pf, tw_pf, shared_mlp_pf, world_size),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+    flush_pending_chunk_combine()
