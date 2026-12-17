@@ -330,8 +330,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "2-chunk AG/MoE/RS, and deferred RS(last) overlap).",
     "VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS": "Minimum total gathered DP "
     "tokens to activate 2-chunk splitting in VLLM_AGRS_ASYNC_PIPELINE.",
-    "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED": "Splits shared_experts w13/w2 "
-    "across AG(0) and RS(last) inside VLLM_AGRS_ASYNC_PIPELINE.",
+    "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED": "Controls shared_experts w13/w2 "
+    "splitting (auto/always/off) inside VLLM_AGRS_ASYNC_PIPELINE.",
     # KV cache layout.
     "VLLM_DECOUPLE_SSM_KV_PAGES": "Separate SSM state pool: changes the KV "
     "cache layout and the block size default.",
