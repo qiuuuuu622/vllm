@@ -12,8 +12,9 @@ hand-offs, sized to the CUDA Graph buckets split across the ranks.
 """
 
 import inspect
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -591,16 +592,51 @@ def _normalize_ar_codec(requested: str | None = None) -> str:
     )
 
 
-def _callable_accepts_codec_kwarg(fn: Any) -> bool:
+_POST_COLLAPSE_MXFP8_SUPPORT: weakref.WeakKeyDictionary[Any, dict[str, bool]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     if not callable(fn):
         return False
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return "codec" in params or any(
+    return kwarg in params or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
+
+
+def _callable_accepts_codec_kwarg(fn: Any) -> bool:
+    return _callable_accepts_kwarg(fn, "codec")
+
+
+def _workspace_supports_post_collapse_mxfp8(workspace: Any, method_name: str) -> bool:
+    """Whether `workspace` (FI!28+) accepts `mxfp8_mode` / `mxfp8_pad_rows` /
+    `mxfp8_out` on `supports_all_reduce_post_collapse` and `method_name`."""
+    cached_map: dict[str, bool] | None = None
+    with suppress(TypeError):
+        cached_map = _POST_COLLAPSE_MXFP8_SUPPORT.get(workspace)
+        if cached_map is not None and method_name in cached_map:
+            return cached_map[method_name]
+    supports_fn = getattr(workspace, "supports_all_reduce_post_collapse", None)
+    op_fn = getattr(workspace, method_name, None)
+    supported = (
+        callable(supports_fn)
+        and callable(op_fn)
+        and _callable_accepts_kwarg(supports_fn, "mxfp8_mode")
+        and _callable_accepts_kwarg(op_fn, "mxfp8_mode")
+        and _callable_accepts_kwarg(op_fn, "mxfp8_pad_rows")
+        and _callable_accepts_kwarg(op_fn, "mxfp8_out")
+    )
+    with suppress(TypeError):
+        if cached_map is None:
+            cached_map = {}
+            _POST_COLLAPSE_MXFP8_SUPPORT[workspace] = cached_map
+        cached_map[method_name] = supported
+    return supported
 
 
 def _ar_workspace_supports_int8() -> bool:
@@ -1543,14 +1579,16 @@ class FlashInferPcieIpcAllReduce:
         *,
         max_bytes: int | None = None,
         context: TransportContext | None = None,
+        mxfp8_mode: int = 0,
     ) -> bool:
-        """Whether FlashInfer's row-owned fused AllReduce + mHC PostCollapse +
-        RMSNorm kernel (FI!26 Lamport 4+4 / FI!27 HC INT8) supports `tensor`."""
+        """Whether FlashInfer's 2D multi-CTA fused AllReduce + mHC PostCollapse
+        + RMSNorm (+ optional FI!28 MXFP8 quantization) supports `tensor`."""
         workspace = self.workspace
         if (
             self.disabled
             or workspace is None
             or self.world_size != 8
+            or mxfp8_mode not in (0, 1, 2)
             or not _stream_compatible(workspace, self.device)
             or (
                 (TransportContext.current() if context is None else context)
@@ -1566,14 +1604,23 @@ class FlashInferPcieIpcAllReduce:
         rows, width = tensor.shape
         if rows <= 0 or width not in self.widths:
             return False
+        if mxfp8_mode != 0 and width % 128 != 0:
+            return False
         supports_fn = getattr(workspace, "supports_all_reduce_post_collapse", None)
         if not callable(supports_fn) or not hasattr(
             workspace, "all_reduce_post_collapse"
         ):
             return False
-        if max_bytes is None:
-            return bool(supports_fn(tensor))
-        return bool(supports_fn(tensor, max_bytes=max_bytes))
+        if mxfp8_mode != 0 and not _workspace_supports_post_collapse_mxfp8(
+            workspace, "all_reduce_post_collapse"
+        ):
+            return False
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
+        return bool(supports_fn(tensor, **kwargs))
 
     def supports_all_reduce_moe_post_collapse(
         self,
@@ -1582,15 +1629,21 @@ class FlashInferPcieIpcAllReduce:
         *,
         max_bytes: int | None = None,
         context: TransportContext | None = None,
+        mxfp8_mode: int = 0,
     ) -> bool:
-        """Whether FlashInfer's row-owned fused MoE (TopK=3/6) AllReduce +
-        mHC PostCollapse + RMSNorm kernel supports `shared`."""
+        """Whether FlashInfer's 2D multi-CTA fused MoE (TopK=3/6) AllReduce +
+        mHC PostCollapse + RMSNorm (+ optional FI!28 MXFP8 quantization)
+        supports `shared`."""
         if not self.supports_all_reduce_post_collapse(
-            shared, max_bytes=max_bytes, context=context
+            shared, max_bytes=max_bytes, context=context, mxfp8_mode=mxfp8_mode
         ):
             return False
         assert self.workspace is not None
         if not hasattr(self.workspace, "all_reduce_moe_post_collapse"):
+            return False
+        if mxfp8_mode != 0 and not _workspace_supports_post_collapse_mxfp8(
+            self.workspace, "all_reduce_moe_post_collapse"
+        ):
             return False
         return route_weights is None or (
             route_weights.dim() == 2
@@ -1610,9 +1663,18 @@ class FlashInferPcieIpcAllReduce:
         *,
         write_aux: bool = False,
         inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.workspace is not None
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
         return self.workspace.all_reduce_post_collapse(
             inp,
             residual,
@@ -1624,6 +1686,7 @@ class FlashInferPcieIpcAllReduce:
             write_aux=write_aux,
             inplace_residual=inplace_residual,
             enable_pdl=enable_pdl,
+            **extra_kwargs,
         )
 
     def all_reduce_moe_post_collapse(
@@ -1641,9 +1704,18 @@ class FlashInferPcieIpcAllReduce:
         *,
         write_aux: bool = False,
         inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.workspace is not None
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
         return self.workspace.all_reduce_moe_post_collapse(
             routes,
             route_weights,
@@ -1658,6 +1730,7 @@ class FlashInferPcieIpcAllReduce:
             write_aux=write_aux,
             inplace_residual=inplace_residual,
             enable_pdl=enable_pdl,
+            **extra_kwargs,
         )
 
     def _workspaces(self) -> list[Any]:

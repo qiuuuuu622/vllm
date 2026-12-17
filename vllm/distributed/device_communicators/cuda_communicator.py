@@ -892,13 +892,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
         tensor: torch.Tensor,
         *,
         max_bytes: int | None = None,
+        mxfp8_mode: int = 0,
     ) -> bool:
         comm = self.fi_pcie_ipc_ar_comm
         if comm is None:
             return False
-        if max_bytes is None:
-            return comm.supports_all_reduce_post_collapse(tensor)
-        return comm.supports_all_reduce_post_collapse(tensor, max_bytes=max_bytes)
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
+        return comm.supports_all_reduce_post_collapse(tensor, **kwargs)
 
     def supports_all_reduce_moe_post_collapse(
         self,
@@ -906,14 +910,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
         route_weights: torch.Tensor | None = None,
         *,
         max_bytes: int | None = None,
+        mxfp8_mode: int = 0,
     ) -> bool:
         comm = self.fi_pcie_ipc_ar_comm
         if comm is None:
             return False
-        if max_bytes is None:
-            return comm.supports_all_reduce_moe_post_collapse(shared, route_weights)
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
         return comm.supports_all_reduce_moe_post_collapse(
-            shared, route_weights, max_bytes=max_bytes
+            shared, route_weights, **kwargs
         )
 
     def all_reduce_post_collapse(
@@ -928,10 +936,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         *,
         write_aux: bool = False,
         inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         comm = self.fi_pcie_ipc_ar_comm
         assert comm is not None
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
         return comm.all_reduce_post_collapse(
             inp,
             residual,
@@ -943,6 +960,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             write_aux=write_aux,
             inplace_residual=inplace_residual,
             enable_pdl=enable_pdl,
+            **extra_kwargs,
         )
 
     def all_reduce_moe_post_collapse(
@@ -960,10 +978,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         *,
         write_aux: bool = False,
         inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         comm = self.fi_pcie_ipc_ar_comm
         assert comm is not None
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
         return comm.all_reduce_moe_post_collapse(
             routes,
             route_weights,
@@ -978,6 +1005,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             write_aux=write_aux,
             inplace_residual=inplace_residual,
             enable_pdl=enable_pdl,
+            **extra_kwargs,
         )
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:

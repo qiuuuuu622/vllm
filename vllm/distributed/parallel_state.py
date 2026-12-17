@@ -778,6 +778,7 @@ class GroupCoordinator:
         tensor: torch.Tensor,
         *,
         max_bytes: int | None = None,
+        mxfp8_mode: int = 0,
     ) -> bool:
         if self.world_size != 8 or self.device_communicator is None:
             return False
@@ -790,9 +791,12 @@ class GroupCoordinator:
         )
         if not callable(fn):
             return False
-        if max_bytes is None:
-            return bool(fn(tensor))
-        return bool(fn(tensor, max_bytes=max_bytes))
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
+        return bool(fn(tensor, **kwargs))
 
     def supports_all_reduce_moe_post_collapse(
         self,
@@ -800,6 +804,7 @@ class GroupCoordinator:
         route_weights: torch.Tensor | None = None,
         *,
         max_bytes: int | None = None,
+        mxfp8_mode: int = 0,
     ) -> bool:
         if self.world_size != 8 or self.device_communicator is None:
             return False
@@ -812,9 +817,12 @@ class GroupCoordinator:
         )
         if not callable(fn):
             return False
-        if max_bytes is None:
-            return bool(fn(shared, route_weights))
-        return bool(fn(shared, route_weights, max_bytes=max_bytes))
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
+        return bool(fn(shared, route_weights, **kwargs))
 
     def all_reduce_post_collapse(
         self,
@@ -828,10 +836,19 @@ class GroupCoordinator:
         *,
         write_aux: bool = False,
         inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
         return self.device_communicator.all_reduce_post_collapse(
             inp,
             residual,
@@ -843,6 +860,7 @@ class GroupCoordinator:
             write_aux=write_aux,
             inplace_residual=inplace_residual,
             enable_pdl=enable_pdl,
+            **extra_kwargs,
         )
 
     def all_reduce_moe_post_collapse(
@@ -860,10 +878,19 @@ class GroupCoordinator:
         *,
         write_aux: bool = False,
         inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
         enable_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
         return self.device_communicator.all_reduce_moe_post_collapse(
             routes,
             route_weights,
@@ -878,6 +905,7 @@ class GroupCoordinator:
             write_aux=write_aux,
             inplace_residual=inplace_residual,
             enable_pdl=enable_pdl,
+            **extra_kwargs,
         )
 
     def _on_dbo_comm_stream(

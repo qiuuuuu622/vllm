@@ -3718,3 +3718,289 @@ def test_pcie_ipc_fused_ar_post_collapse_wrappers(
     comm.workspace = SimpleNamespace()  # older FI build without FI!26
     assert group.supports_all_reduce_post_collapse(t6) is False
     assert group.supports_all_reduce_moe_post_collapse(t6, rw6) is False
+
+
+def test_pcie_ipc_fused_ar_post_collapse_mxfp8_fi28_and_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FI!28 `mxfp8_mode in (0, 1, 2)`, `mxfp8_pad_rows`, and `mxfp8_out`
+    forward cleanly through `GroupCoordinator` -> `CudaCommunicator` ->
+    `FlashInferPcieIpcAllReduce` -> workspace, while older FI!26/FI!27
+    workspaces gracefully accept `mxfp8_mode=0` and reject `mxfp8_mode in (1, 2)`."""
+    support_calls: list[dict[str, Any]] = []
+    plain_calls: list[dict[str, Any]] = []
+    moe_calls: list[dict[str, Any]] = []
+
+    class _FakeFi28Workspace:
+        def supports_all_reduce_post_collapse(
+            self,
+            tensor: torch.Tensor,
+            *,
+            max_bytes: int | None = None,
+            mxfp8_mode: int = 0,
+        ) -> bool:
+            support_calls.append({"max_bytes": max_bytes, "mxfp8_mode": mxfp8_mode})
+            rows, hidden = tensor.shape
+            if mxfp8_mode not in (0, 1, 2):
+                return False
+            if mxfp8_mode != 0 and hidden % 128 != 0:
+                return False
+            cap = 192 * 5120 * 2 if max_bytes is None else max_bytes
+            return rows * hidden * 2 <= cap
+
+        def all_reduce_post_collapse(
+            self,
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            *,
+            write_aux=False,
+            inplace_residual=False,
+            mxfp8_mode=0,
+            mxfp8_pad_rows=0,
+            mxfp8_out=None,
+            enable_pdl=None,
+        ):
+            rows, hidden = inp.shape
+            plain_calls.append(
+                {
+                    "rows": rows,
+                    "mxfp8_mode": mxfp8_mode,
+                    "mxfp8_pad_rows": mxfp8_pad_rows,
+                    "has_mxfp8_out": mxfp8_out is not None,
+                    "write_aux": write_aux,
+                    "inplace_residual": inplace_residual,
+                }
+            )
+            if mxfp8_mode in (1, 2) and mxfp8_out is not None:
+                pad = max(rows, int(mxfp8_pad_rows))
+                codes = torch.zeros((pad, hidden), dtype=torch.float8_e4m3fn)
+                compact = (
+                    torch.zeros((rows, hidden // 32), dtype=torch.uint8)
+                    if mxfp8_mode == 2
+                    else None
+                )
+                swiz = torch.zeros(
+                    ((pad + 127) // 128 * (hidden // 128) * 512,), dtype=torch.uint8
+                )
+                mxfp8_out.append((codes[:rows], compact, swiz))
+            return residual, inp, ("aux" if write_aux else "empty_aux")
+
+        def all_reduce_moe_post_collapse(
+            self,
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            *,
+            write_aux=False,
+            inplace_residual=False,
+            mxfp8_mode=0,
+            mxfp8_pad_rows=0,
+            mxfp8_out=None,
+            enable_pdl=None,
+        ):
+            rows, hidden = shared.shape
+            moe_calls.append(
+                {
+                    "rows": rows,
+                    "top_k": route_weights.shape[1],
+                    "mxfp8_mode": mxfp8_mode,
+                    "mxfp8_pad_rows": mxfp8_pad_rows,
+                    "has_mxfp8_out": mxfp8_out is not None,
+                }
+            )
+            if mxfp8_mode in (1, 2) and mxfp8_out is not None:
+                pad = max(rows, int(mxfp8_pad_rows))
+                codes = torch.zeros((pad, hidden), dtype=torch.float8_e4m3fn)
+                compact = (
+                    torch.zeros((rows, hidden // 32), dtype=torch.uint8)
+                    if mxfp8_mode == 2
+                    else None
+                )
+                swiz = torch.zeros(
+                    ((pad + 127) // 128 * (hidden // 128) * 512,), dtype=torch.uint8
+                )
+                mxfp8_out.append((codes[:rows], compact, swiz))
+            return residual, shared, ("aux" if write_aux else "empty_aux")
+
+    class _LegacyFi26Workspace:
+        """Older FI!26/FI!27 workspace without mxfp8_mode/mxfp8_pad_rows/mxfp8_out."""
+
+        def supports_all_reduce_post_collapse(
+            self, tensor: torch.Tensor, *, max_bytes: int | None = None
+        ) -> bool:
+            del tensor, max_bytes
+            return True
+
+        def all_reduce_post_collapse(
+            self,
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            *,
+            write_aux=False,
+            inplace_residual=False,
+            enable_pdl=None,
+        ):
+            return residual, inp, ("aux" if write_aux else "empty_aux")
+
+        def all_reduce_moe_post_collapse(
+            self,
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            *,
+            write_aux=False,
+            inplace_residual=False,
+            enable_pdl=None,
+        ):
+            return residual, shared, ("aux" if write_aux else "empty_aux")
+
+    def _cuda_proxy(
+        shape: tuple[int, ...], dtype: torch.dtype = torch.bfloat16
+    ) -> Any:
+        numel = 1
+        for d in shape:
+            numel *= d
+        return SimpleNamespace(
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            dim=lambda: len(shape),
+            shape=shape,
+            dtype=dtype,
+            numel=lambda: numel,
+            element_size=lambda: dtype.itemsize,
+        )
+
+    comm = _uninitialized_comm()
+    comm.world_size = 8
+    comm.dtype = torch.bfloat16
+    comm.widths = frozenset({5120})
+    comm.workspace = _FakeFi28Workspace()
+
+    cuda_comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    cuda_comm.fi_pcie_ipc_ar_comm = comm
+
+    group = GroupCoordinator.__new__(GroupCoordinator)
+    group.world_size = 8
+    group.device_communicator = cuda_comm
+
+    monkeypatch.setattr(pcie_ipc, "_stream_compatible", lambda *_a, **_k: True)
+    monkeypatch.setattr("vllm.v1.worker.ubatching.dbo_enabled", lambda *_a, **_k: False)
+
+    t48 = _cuda_proxy((48, 5120))
+    rw48 = _cuda_proxy((48, 6), dtype=torch.float32)
+    routes48 = _cuda_proxy((48 * 6, 5120))
+    rids48 = _cuda_proxy((48, 6), dtype=torch.int32)
+    res48 = _cuda_proxy((48, 4, 5120))
+    post48 = _cuda_proxy((48, 4), dtype=torch.float32)
+    comb48 = _cuda_proxy((48, 4, 4), dtype=torch.float32)
+    pre48 = _cuda_proxy((48, 4), dtype=torch.float32)
+    nw = _cuda_proxy((5120,))
+
+    # 1. FI!28 supports mxfp8_mode in (0, 1, 2) and rejects invalid modes.
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=0) is True
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=1) is True
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=2) is True
+    assert group.supports_all_reduce_moe_post_collapse(t48, rw48, mxfp8_mode=1) is True
+    assert group.supports_all_reduce_moe_post_collapse(t48, rw48, mxfp8_mode=2) is True
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=3) is False
+    assert (
+        group.supports_all_reduce_moe_post_collapse(t48, rw48, mxfp8_mode=-1) is False
+    )
+    assert [c["mxfp8_mode"] for c in support_calls] == [0, 1, 2, 1, 2]
+
+    # 2. Plain mxfp8_mode=2 forwards pad_rows & populates mxfp8_out with compact+swiz.
+    ffn_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] = []
+    group.all_reduce_post_collapse(
+        t48,
+        res48,
+        post48,
+        comb48,
+        pre48,
+        nw,
+        1e-6,
+        write_aux=False,
+        inplace_residual=True,
+        mxfp8_mode=2,
+        mxfp8_pad_rows=64,
+        mxfp8_out=ffn_out,
+    )
+    assert plain_calls[-1] == {
+        "rows": 48,
+        "mxfp8_mode": 2,
+        "mxfp8_pad_rows": 64,
+        "has_mxfp8_out": True,
+        "write_aux": False,
+        "inplace_residual": True,
+    }
+    assert len(ffn_out) == 1
+    codes, compact, swiz = ffn_out[0]
+    assert codes.shape == (48, 5120) and codes.dtype == torch.float8_e4m3fn
+    assert compact is not None and compact.shape == (48, 160)
+    assert swiz.ndim == 1 and swiz.dtype == torch.uint8
+
+    # 3. MoE mxfp8_mode=1 forwards pad_rows & populates mxfp8_out with swiz-only.
+    attn_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] = []
+    group.all_reduce_moe_post_collapse(
+        routes48,
+        rw48,
+        rids48,
+        t48,
+        res48,
+        post48,
+        comb48,
+        pre48,
+        nw,
+        1e-6,
+        mxfp8_mode=1,
+        mxfp8_pad_rows=48,
+        mxfp8_out=attn_out,
+    )
+    assert moe_calls[-1] == {
+        "rows": 48,
+        "top_k": 6,
+        "mxfp8_mode": 1,
+        "mxfp8_pad_rows": 48,
+        "has_mxfp8_out": True,
+    }
+    assert len(attn_out) == 1
+    m_codes, m_compact, m_swiz = attn_out[0]
+    assert m_codes.shape == (48, 5120) and m_compact is None and m_swiz.ndim == 1
+
+    # 4. Legacy FI!26/FI!27 workspace: mxfp8_mode=0 works, mxfp8_mode=1|2 returns False.
+    comm.workspace = _LegacyFi26Workspace()
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=0) is True
+    assert group.supports_all_reduce_moe_post_collapse(t48, rw48, mxfp8_mode=0) is True
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=1) is False
+    assert group.supports_all_reduce_post_collapse(t48, mxfp8_mode=2) is False
+    assert group.supports_all_reduce_moe_post_collapse(t48, rw48, mxfp8_mode=1) is False
+    assert group.supports_all_reduce_moe_post_collapse(t48, rw48, mxfp8_mode=2) is False
+    out_r, out_x, out_aux = group.all_reduce_post_collapse(
+        t48, res48, post48, comb48, pre48, nw, 1e-6, mxfp8_mode=0
+    )
+    assert (out_r, out_x, out_aux) == (res48, t48, "empty_aux")

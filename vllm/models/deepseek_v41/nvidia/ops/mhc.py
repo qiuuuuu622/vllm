@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
+import inspect
+import weakref
 from collections.abc import Callable
+from contextlib import suppress
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1803,6 +1806,46 @@ def _pcie_ipc_post_collapse_tensors_valid(
     )
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+_TP_GROUP_POST_COLLAPSE_MXFP8_SUPPORT: weakref.WeakKeyDictionary[
+    Any, dict[str, bool]
+] = weakref.WeakKeyDictionary()
+
+
+def _tp_group_accepts_post_collapse_mxfp8(
+    tp_group: Any, supports_fn: Any, op_name: str
+) -> bool:
+    cached_map: dict[str, bool] | None = None
+    with suppress(TypeError):
+        cached_map = _TP_GROUP_POST_COLLAPSE_MXFP8_SUPPORT.get(tp_group)
+        if cached_map is not None and op_name in cached_map:
+            return cached_map[op_name]
+    op_fn = getattr(tp_group, op_name, None)
+    supported = (
+        _callable_accepts_kwarg(supports_fn, "mxfp8_mode")
+        and _callable_accepts_kwarg(op_fn, "mxfp8_mode")
+        and _callable_accepts_kwarg(op_fn, "mxfp8_pad_rows")
+        and _callable_accepts_kwarg(op_fn, "mxfp8_out")
+    )
+    with suppress(TypeError):
+        if cached_map is None:
+            cached_map = {}
+            _TP_GROUP_POST_COLLAPSE_MXFP8_SUPPORT[tp_group] = cached_map
+        cached_map[op_name] = supported
+    return supported
+
+
 def try_pcie_ipc_fused_post_collapse(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -1814,13 +1857,19 @@ def try_pcie_ipc_fused_post_collapse(
     *,
     write_aux: bool = False,
     inplace_residual: bool = False,
+    mxfp8_mode: int = 0,
+    mxfp8_pad_rows: int = 0,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Run FlashInfer TP8 Lamport 4+4 fused `AllReduce + PostCollapse + RMSNorm`
-    when `VLLM_DSV41_FUSED_AR_POST_COLLAPSE=1` and all invariants hold."""
+    """Run FlashInfer TP8 2D multi-CTA fused `AllReduce + PostCollapse +
+    RMSNorm` (+ optional FI!28 MXFP8 quantization) when
+    `VLLM_DSV41_FUSED_AR_POST_COLLAPSE=1` and all invariants hold."""
     if (
         not envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
         or torch.compiler.is_compiling()
         or not current_platform.is_cuda()
+        or mxfp8_mode not in (0, 1, 2)
     ):
         return None
     if not x.is_cuda or x.dim() != 2 or x.dtype != torch.bfloat16:
@@ -1840,9 +1889,23 @@ def try_pcie_ipc_fused_post_collapse(
     assert norm_weight is not None
     tp_group = get_tp_group()
     supports_fn = getattr(tp_group, "supports_all_reduce_post_collapse", None)
-    if not callable(supports_fn) or not supports_fn(x_c):
+    if not callable(supports_fn):
+        return None
+    if mxfp8_mode != 0:
+        if not _tp_group_accepts_post_collapse_mxfp8(
+            tp_group, supports_fn, "all_reduce_post_collapse"
+        ):
+            return None
+        if not supports_fn(x_c, mxfp8_mode=mxfp8_mode):
+            return None
+    elif not supports_fn(x_c):
         return None
     pre_t = None if pre_mix is None else pre_mix.reshape(rows, 4)
+    extra_kwargs: dict[str, Any] = {}
+    if mxfp8_mode != 0:
+        extra_kwargs["mxfp8_mode"] = mxfp8_mode
+        extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+        extra_kwargs["mxfp8_out"] = mxfp8_out
     return tp_group.all_reduce_post_collapse(
         x_c,
         residual,
@@ -1853,6 +1916,7 @@ def try_pcie_ipc_fused_post_collapse(
         norm_eps,
         write_aux=write_aux,
         inplace_residual=inplace_residual,
+        **extra_kwargs,
     )
 
 
@@ -1867,14 +1931,19 @@ def try_pcie_ipc_fused_moe_post_collapse(
     *,
     write_aux: bool = False,
     inplace_residual: bool = False,
+    mxfp8_mode: int = 0,
+    mxfp8_pad_rows: int = 0,
+    mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Run FlashInfer TP8 Lamport 4+4 fused `MoE AllReduce + PostCollapse +
-    RMSNorm` (TopK=3/6) when `VLLM_DSV41_FUSED_AR_POST_COLLAPSE=1` and all
-    invariants hold."""
+    """Run FlashInfer TP8 2D multi-CTA fused `MoE AllReduce + PostCollapse +
+    RMSNorm` (TopK=3/6, + optional FI!28 MXFP8 quantization) when
+    `VLLM_DSV41_FUSED_AR_POST_COLLAPSE=1` and all invariants hold."""
     if (
         not envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
         or torch.compiler.is_compiling()
         or not current_platform.is_cuda()
+        or mxfp8_mode not in (0, 1, 2)
     ):
         return None
     routed = x.routed
@@ -1924,9 +1993,23 @@ def try_pcie_ipc_fused_moe_post_collapse(
     assert norm_weight is not None
     tp_group = get_tp_group()
     supports_fn = getattr(tp_group, "supports_all_reduce_moe_post_collapse", None)
-    if not callable(supports_fn) or not supports_fn(shared, route_weights):
+    if not callable(supports_fn):
+        return None
+    if mxfp8_mode != 0:
+        if not _tp_group_accepts_post_collapse_mxfp8(
+            tp_group, supports_fn, "all_reduce_moe_post_collapse"
+        ):
+            return None
+        if not supports_fn(shared, route_weights, mxfp8_mode=mxfp8_mode):
+            return None
+    elif not supports_fn(shared, route_weights):
         return None
     pre_t = None if pre_mix is None else pre_mix.reshape(rows, 4)
+    extra_kwargs: dict[str, Any] = {}
+    if mxfp8_mode != 0:
+        extra_kwargs["mxfp8_mode"] = mxfp8_mode
+        extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+        extra_kwargs["mxfp8_out"] = mxfp8_out
     return tp_group.all_reduce_moe_post_collapse(
         routes,
         route_weights,
@@ -1940,6 +2023,7 @@ def try_pcie_ipc_fused_moe_post_collapse(
         norm_eps,
         write_aux=write_aux,
         inplace_residual=inplace_residual,
+        **extra_kwargs,
     )
 
 
@@ -2086,6 +2170,7 @@ def mhc_shifted_post_pre(
     ) = None,
     inplace_residual: bool = False,
     mxfp8_mode: int = 0,
+    mxfp8_pad_rows: int = 0,
     mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
     | None = None,
     mxfp8_tail_out: (
@@ -2120,9 +2205,9 @@ def mhc_shifted_post_pre(
         and _all_reduce_mhc is None
         and _ampere_all_reduce is None
         and _ampere_mhc(residual, norm_weight)
-        and mxfp8_mode == 0
-        and mxfp8_out is None
+        and mxfp8_mode in (0, 1, 2)
         and defer_tail_out is None
+        and mxfp8_tail_out is None
         and defer_coefficients_out is None
         and not skip_next_mix
         and (
@@ -2147,6 +2232,9 @@ def mhc_shifted_post_pre(
                 norm_eps,
                 write_aux=capture_aux,
                 inplace_residual=use_inplace,
+                mxfp8_mode=mxfp8_mode,
+                mxfp8_pad_rows=mxfp8_pad_rows,
+                mxfp8_out=mxfp8_out,
             )
             if isinstance(x, MoEOutput)
             else try_pcie_ipc_fused_post_collapse(
@@ -2159,12 +2247,21 @@ def mhc_shifted_post_pre(
                 norm_eps,
                 write_aux=capture_aux,
                 inplace_residual=use_inplace,
+                mxfp8_mode=mxfp8_mode,
+                mxfp8_pad_rows=mxfp8_pad_rows,
+                mxfp8_out=mxfp8_out,
             )
         )
         if fused is not None:
             from ..specialized_decode.ampere.mhc.ops import mhc_coefficients
 
             residual, layer_input, aux = fused
+            # `fused` writes `residual`, `layer_input`, `aux`, and any
+            # `mxfp8_out` tensors on `current_stream()`. `mhc_coefficients`
+            # only reads `residual` (never `layer_input` or `mxfp8_out`) and
+            # issues `stream.wait_stream(current_stream())` + `record_stream`
+            # when `stream` is given, keeping CUDA-graph capture safe and
+            # overlapping coefficient generation with downstream Attn/FFN.
             post, comb, pre = mhc_coefficients(
                 None,
                 residual,
