@@ -359,17 +359,35 @@ def prepare_markov_l2_persist(weight: torch.Tensor | None) -> bool:
 class _MarkovL2PersistWindow:
     """CUDA-Graph capture-safe context manager applying an L2 access policy window."""
 
-    __slots__ = ("_weight", "_rt", "_stream", "_dev_idx", "_active")
+    __slots__ = (
+        "_weight",
+        "_num_steps",
+        "_rt",
+        "_stream",
+        "_dev_idx",
+        "_window_bytes",
+        "_active",
+        "_demoted",
+    )
 
-    def __init__(self, weight: torch.Tensor | None) -> None:
+    def __init__(
+        self, weight: torch.Tensor | None, *, num_steps: int | None = None
+    ) -> None:
         self._weight = weight
+        self._num_steps = num_steps
         self._rt: _CudaL2Runtime | None = None
         self._stream: int = 0
         self._dev_idx: int = -1
+        self._window_bytes: int = 0
         self._active: bool = False
+        self._demoted: bool = False
 
     def __enter__(self) -> _MarkovL2PersistWindow:
         if not envs.VLLM_DSPARK_MARKOV_L2_PERSIST:
+            return self
+        # A 1-step Markov pass reads markov_w2 once with zero reuse; skip
+        # tagging lines as persisting so L2 stays completely free.
+        if self._num_steps is not None and self._num_steps <= 1:
             return self
         weight = self._weight
         if not _is_valid_cuda_weight(weight):
@@ -436,7 +454,9 @@ class _MarkovL2PersistWindow:
             self._rt = rt
             self._stream = stream_ptr
             self._dev_idx = dev_idx
+            self._window_bytes = window_bytes
             self._active = True
+            self._demoted = False
         except Exception as exc:
             rt.clear_error()
             _disabled_devices.add(dev_idx)
@@ -446,6 +466,59 @@ class _MarkovL2PersistWindow:
                 exc,
             )
         return self
+
+    def demote_to_streaming(self) -> None:
+        """Downgrade persisting `markov_w2` cache lines to streaming on the
+        final Markov step (CUDA-Graph capture-safe, stream-ordered, zero host
+        sync).
+
+        Resetting only `num_bytes=0` on exit leaves already-persisting lines
+        pinned in SM120's L2 persisting set-aside across all 40 target layers
+        (Wave-A17 regression). Issuing a `STREAMING` access-policy window on
+        `markov_w2` right before the final step lets the final read hit L2
+        while demoting every line back to evict-first for subsequent layers.
+        """
+        if (
+            not self._active
+            or self._demoted
+            or self._rt is None
+            or self._weight is None
+            or self._window_bytes <= 0
+        ):
+            return
+        self._demoted = True
+        rt = self._rt
+        try:
+            demote_attr = CudaStreamAttrValue()
+            demote_attr.accessPolicyWindow.base_ptr = ctypes.c_void_p(
+                int(self._weight.data_ptr())
+            )
+            demote_attr.accessPolicyWindow.num_bytes = self._window_bytes
+            demote_attr.accessPolicyWindow.hitRatio = 1.0
+            demote_attr.accessPolicyWindow.hitProp = _CUDA_ACCESS_PROPERTY_STREAMING
+            demote_attr.accessPolicyWindow.missProp = _CUDA_ACCESS_PROPERTY_NORMAL
+            status = rt.cudaStreamSetAttribute(
+                ctypes.c_void_p(self._stream),
+                _CUDA_STREAM_ATTR_ACCESS_POLICY_WINDOW,
+                ctypes.byref(demote_attr),
+            )
+            if status != _CUDA_SUCCESS:
+                rt.clear_error()
+                _disabled_devices.add(self._dev_idx)
+                logger.warning_once(
+                    "Disabling DSpark markov_w2 L2 persistence on device %d "
+                    "(cudaStreamSetAttribute demote failed: %d).",
+                    self._dev_idx,
+                    status,
+                )
+        except Exception as exc:
+            rt.clear_error()
+            _disabled_devices.add(self._dev_idx)
+            logger.warning_once(
+                "Disabling DSpark markov_w2 L2 persistence on device %d (%s).",
+                self._dev_idx,
+                exc,
+            )
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         if not self._active or self._rt is None:
@@ -481,6 +554,8 @@ class _MarkovL2PersistWindow:
 
 def markov_l2_persist_window(
     weight: torch.Tensor | None,
+    *,
+    num_steps: int | None = None,
 ) -> _MarkovL2PersistWindow:
     """Apply a CUDA L2 persisting access-policy window to `weight` for a block."""
-    return _MarkovL2PersistWindow(weight)
+    return _MarkovL2PersistWindow(weight, num_steps=num_steps)

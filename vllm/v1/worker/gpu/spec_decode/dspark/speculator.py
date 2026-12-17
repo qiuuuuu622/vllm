@@ -607,8 +607,10 @@ class DSparkSpeculator(DFlashSpeculator):
             if envs.VLLM_DSPARK_MARKOV_L2_PERSIST
             else None
         )
-        with markov_l2_persist_window(persist_w2):
+        with markov_l2_persist_window(persist_w2, num_steps=n_spec) as persist_win:
             for i in range(n_spec):
+                if n_spec > 1 and i == n_spec - 1:
+                    persist_win.demote_to_streaming()
                 # Sequential stage: Markov bias from the previously sampled token.
                 markov_embed, state = self._markov_step(
                     prev, hidden_by_step[:, i], state
@@ -847,8 +849,10 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         state: torch.Tensor | None = None
 
-        with markov_l2_persist_window(w2_shard):
+        with markov_l2_persist_window(w2_shard, num_steps=n_spec) as persist_win:
             for step in range(n_spec):
+                if n_spec > 1 and step == n_spec - 1:
+                    persist_win.demote_to_streaming()
                 markov_embed, state = self._markov_step(
                     prev, hidden_by_step[:, step], state
                 )

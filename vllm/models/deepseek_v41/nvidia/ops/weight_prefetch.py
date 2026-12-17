@@ -25,7 +25,11 @@ from torch import nn
 
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
-from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+from vllm.model_executor.kernels.linear.decode_gemv import (
+    SM12X_DECODE_GEMV,
+    decode_gemv_bypasses_layer_to_b12x_zcgemv,
+    sm120_decode_gemv_b12x_zcgemv_max_m,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.utils.torch_utils import current_stream
 
@@ -60,7 +64,9 @@ class LayerWeightPrefetch:
             "ffn": [m for m in ffn_front if m is not None],
         }
         self.tables: dict[str, L2Prefetch] | None = None
+        self.zcgemv_tables: dict[str, L2Prefetch] | None = None
         self.packed_tables: dict[str, L2Prefetch] | None = None
+        self._zcgemv_max_rows: int = 0
         self.stream: torch.cuda.Stream | None = None
 
     def launch(self, part: str, num_tokens: int | None = None) -> None:
@@ -71,12 +77,19 @@ class LayerWeightPrefetch:
                 return
             self._build()
         assert self.tables is not None and self.stream is not None
-        use_gemv = num_tokens is None or num_tokens <= GEMV_MAX_ROWS
-        table_map = (
-            self.tables
-            if use_gemv or self.packed_tables is None
-            else self.packed_tables
-        )
+        if (
+            self.zcgemv_tables is not None
+            and num_tokens is not None
+            and 0 < num_tokens <= self._zcgemv_max_rows
+        ):
+            table_map = self.zcgemv_tables
+        else:
+            use_gemv = num_tokens is None or num_tokens <= GEMV_MAX_ROWS
+            table_map = (
+                self.tables
+                if use_gemv or self.packed_tables is None
+                else self.packed_tables
+            )
         table = table_map[part]
         if table.num_chunks == 0:
             return
@@ -95,6 +108,19 @@ class LayerWeightPrefetch:
             part: L2Prefetch(_resident(modules, use_gemv=True), cuda_dev)
             for part, modules in self.modules.items()
         }
+        zcgemv_max_rows = sm120_decode_gemv_b12x_zcgemv_max_m()
+        self._zcgemv_max_rows = zcgemv_max_rows
+        self.zcgemv_tables = (
+            {
+                part: L2Prefetch(
+                    _resident(modules, use_gemv=True, prefer_b12x_zcgemv=True),
+                    cuda_dev,
+                )
+                for part, modules in self.modules.items()
+            }
+            if zcgemv_max_rows > 0
+            else None
+        )
         self.packed_tables = (
             {
                 part: L2Prefetch(_resident(modules, use_gemv=False), cuda_dev)
@@ -123,28 +149,52 @@ def _side_stream(device: int) -> torch.cuda.Stream:
 
 
 def _resident(
-    modules: list[nn.Module], *, use_gemv: bool = True
+    modules: list[nn.Module],
+    *,
+    use_gemv: bool = True,
+    prefer_b12x_zcgemv: bool = False,
 ) -> Iterator[torch.Tensor]:
     """The resident weights of `modules`, in the order the modules were
     defined (about the order a step reads them)."""
     for module in modules:
-        yield from _resident_tree(module, use_gemv=use_gemv)
+        yield from _resident_tree(
+            module, use_gemv=use_gemv, prefer_b12x_zcgemv=prefer_b12x_zcgemv
+        )
 
 
 def _resident_tree(
-    module: nn.Module, *, use_gemv: bool = True
+    module: nn.Module,
+    *,
+    use_gemv: bool = True,
+    prefer_b12x_zcgemv: bool = False,
 ) -> Iterator[torch.Tensor]:
     if isinstance(module, RoutedExperts):
         return
-    yield from _module_weights(module, use_gemv=use_gemv)
+    yield from _module_weights(
+        module, use_gemv=use_gemv, prefer_b12x_zcgemv=prefer_b12x_zcgemv
+    )
     for child in module.children():
-        yield from _resident_tree(child, use_gemv=use_gemv)
+        yield from _resident_tree(
+            child, use_gemv=use_gemv, prefer_b12x_zcgemv=prefer_b12x_zcgemv
+        )
 
 
 def _module_weights(
-    module: nn.Module, *, use_gemv: bool = True
+    module: nn.Module,
+    *,
+    use_gemv: bool = True,
+    prefer_b12x_zcgemv: bool = False,
 ) -> Iterator[torch.Tensor]:
-    gemv = getattr(module, "decode_gemv", None) if use_gemv else None
+    gemv = (
+        getattr(module, "decode_gemv", None)
+        if (
+            use_gemv
+            and not (
+                prefer_b12x_zcgemv and decode_gemv_bypasses_layer_to_b12x_zcgemv(module)
+            )
+        )
+        else None
+    )
     packed = (
         None if gemv is not None else getattr(module, "b12x_mxfp8_packed_weight", None)
     )

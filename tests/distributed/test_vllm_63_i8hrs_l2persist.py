@@ -624,8 +624,14 @@ def test_fused_markov_samplers_bracket_steps_with_l2_persist_window(
         orig = rt.cudaStreamSetAttribute
 
         def _wrapped(stream: Any, attr: int, attr_val_ptr: Any) -> int:
-            nb = int(attr_val_ptr._obj.accessPolicyWindow.num_bytes)
-            events.append("l2_enable" if nb > 0 else "l2_reset")
+            win = attr_val_ptr._obj.accessPolicyWindow
+            nb = int(win.num_bytes)
+            if nb == 0:
+                events.append("l2_reset")
+            elif int(win.hitProp) == l2_persist._CUDA_ACCESS_PROPERTY_STREAMING:
+                events.append("l2_demote")
+            else:
+                events.append("l2_enable")
             return orig(stream, attr, attr_val_ptr)
 
         rt.cudaStreamSetAttribute = _wrapped  # type: ignore[method-assign]
@@ -699,6 +705,7 @@ def test_fused_markov_samplers_bracket_steps_with_l2_persist_window(
         "nv_sel",
         "nv_w2",
         "nv_sel",
+        "l2_demote",
         "nv_w2",
         "nv_sel",
         "l2_reset",
@@ -759,6 +766,7 @@ def test_fused_markov_samplers_bracket_steps_with_l2_persist_window(
         "v1_sel",
         "v1_w2",
         "v1_sel",
+        "l2_demote",
         "v1_w2",
         "v1_sel",
         "l2_reset",

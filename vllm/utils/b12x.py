@@ -4,6 +4,7 @@
 
 import importlib
 import importlib.util
+import os
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
@@ -219,6 +220,18 @@ def b12x_warmup_token_counts(
     max_tokens = int(max_tokens)
     counts = {1 << bit for bit in range(max_tokens.bit_length())}
     counts.add(1)
+    # FlashInfer b12x ZeroCopy MXFP8 GEMV v2 compiles exact tile_m buckets
+    # (1, 2, 4, 6, 8, 12) and pre-allocates tiny split-K workspaces at compile
+    # time; warm 6 and 12 when active so capture never hits an unallocated bucket.
+    if os.environ.get("B12X_ZERO_COPY_DECODE_GEMV", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        for zc_bucket in (6, 12):
+            if zc_bucket <= max_tokens:
+                counts.add(zc_bucket)
     counts.update(int(size) for size in cudagraph_capture_sizes if int(size) > 0)
     if max_tokens > 0:
         counts.add(max_tokens)

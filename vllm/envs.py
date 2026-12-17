@@ -446,6 +446,7 @@ if TYPE_CHECKING:
     VLLM_DSPARK_FUSED_MARKOV: bool = True
     VLLM_DSPARK_MARKOV_W2_QUANT: str = ""
     VLLM_DSPARK_MARKOV_L2_PERSIST: bool = False
+    VLLM_DSPARK_MARKOV_LOWM_OPT: bool = False
     VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT: bool = False
     VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE: bool = True
     VLLM_DSV41_OVERLAP_INDEXER_WQ_B: int = 0
@@ -467,6 +468,8 @@ if TYPE_CHECKING:
     VLLM_PREFILL_WQ_B_L2_STRIPE: str = "0"
     VLLM_PREFILL_WQ_B_L2_STRIPE_ROWS: str = "1024"
     VLLM_DECODE_GEMV_TP8_PINS: bool = False
+    VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV: str = "off"
+    VLLM_SM120_DECODE_GEMV_B12X_ZCGEMV_MAX_M: int = 0
     VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT: str = "0"
     VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES: int = 40960
     VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS: int = 0
@@ -3435,6 +3438,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSPARK_MARKOV_L2_PERSIST", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
+    # Opt-in low-C (1 <= M <= 8) register-optimal sub-tiled DSpark Markov
+    # kernel (BLOCK_V=256/SUB_V=32, BLOCK_P halved, L2 eviction hints).
+    "VLLM_DSPARK_MARKOV_LOWM_OPT": lambda: (
+        os.environ.get("VLLM_DSPARK_MARKOV_LOWM_OPT", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": lambda: (
         os.environ.get("VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT", "0").strip().lower()
         in ("1", "true", "yes", "on")
@@ -3515,6 +3524,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DECODE_GEMV_TP8_PINS": lambda: (
         os.environ.get("VLLM_DECODE_GEMV_TP8_PINS", "0").strip().lower()
         in ("1", "true", "yes", "on")
+    ),
+    # Opt-in SM120 decode_gemv -> FlashInfer b12x ZeroCopy MXFP8 GEMV v2 bypass:
+    # "off" (default), "ungated" (plain linears only, keeps fused gated_silu),
+    # or "all" (also bypasses gated_silu for A/B on large TP1 shared_gu).
+    "VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV": lambda: (
+        os.environ.get("VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV", "off").strip().lower()
+    ),
+    # Optional max token count override for VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV
+    # (0 = auto, clamped to FlashInfer B12X_ZERO_COPY_DECODE_GEMV_MAX_M <= 12).
+    "VLLM_SM120_DECODE_GEMV_B12X_ZCGEMV_MAX_M": lambda: max(
+        0,
+        int(
+            os.environ.get("VLLM_SM120_DECODE_GEMV_B12X_ZCGEMV_MAX_M", "0").strip()
+            or "0"
+        ),
     ),
     "VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT": lambda: (
         os.environ.get("VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT", "0").strip().lower()
