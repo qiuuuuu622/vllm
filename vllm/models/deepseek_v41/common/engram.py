@@ -61,7 +61,11 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     SHM_PATH,
     check_shm_free_space,
 )
-from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_node_count,
+    in_the_same_node_as,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -119,6 +123,14 @@ DEAD_ID = -1
 ROW_PARALLEL_WKV_MAX_ROWS = 12
 
 
+def _is_multinode_distributed() -> bool:
+    """Return True when the active distributed world spans multiple physical nodes."""
+    try:
+        return get_node_count() > 1
+    except AssertionError:
+        return False
+
+
 def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | None]:
     """Host lookup thresholds on `device`: the rows from which to sort, and the
     tokens (max over DP ranks) from which to run inline. None disables that path."""
@@ -132,12 +144,14 @@ def _engram_lookup_thresholds(device: torch.device) -> tuple[int | None, int | N
     elif current_platform.is_cuda() and current_platform.is_device_capability_family(
         120, device.index or 0
     ):
-        # Measured on RTX PRO 6000 SM120 with a 94 GiB /dev/shm THP table:
-        # sorting cuts lookup 11.6 -> 6.7 ms (-42%) and reduces concurrent
-        # b12x persistent GEMM drag +11.3 -> +1.7 ms at cap=8. Lowering the
-        # sort floor to 8192 rows also covers mid-size prefill batches while
-        # keeping decode unsorted.
-        sort_min, inline_min = 8192, None
+        # Measured on single-node RTX PRO 6000 SM120 with a 94 GiB /dev/shm
+        # THP table: sorting from 8192 rows cuts lookup 11.6 -> 6.7 ms (-42%)
+        # and reduces concurrent b12x persistent GEMM drag. On multi-node
+        # SM120 (e.g. 3D EP24/EP28 sharing Root Complexes with 8x400G CX8
+        # RDMA), keep the 32768 floor so mid-size boundary batches avoid extra
+        # sort/DMA bursts alongside active RoCE combine traffic.
+        sort_min = 32768 if _is_multinode_distributed() else 8192
+        inline_min = None
     elif current_platform.is_rocm():
         # Measured on MI355X with a 94 GiB table: unsorted lookups from 49K rows
         # take 4x longer than sorted ones; never inline.
@@ -186,7 +200,9 @@ def _engram_lookup_launch_config(
             block_r_override = envs.VLLM_ENGRAM_PREFETCH_BLOCK_R
             if block_r_override is not None and block_r_override > 0:
                 block_r = block_r_override
-            elif is_sm120:
+            elif is_sm120 and not _is_multinode_distributed():
+                # Single-node SM120 (TP8/EP8/5P-EP4): block_r=32, warps=8
+                # doubles PCIe MLP without competing with inter-node RoCE DMA.
                 block_r = 32
             else:
                 block_r = 16
@@ -856,6 +872,7 @@ def _engram_lookup_kernel(
     PACKED_FP4: tl.constexpr = False,
     SOFTWARE_FP8: tl.constexpr = False,
     EVICT_FIRST: tl.constexpr = False,
+    HOIST_SCALES: tl.constexpr = True,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -936,15 +953,17 @@ def _engram_lookup_kernel(
                 out_row[:, None] + scale_words[None, :], scale, mask=valid[:, None]
             )
         else:
-            # Issue BOTH row_weight and row_scales UVA loads BEFORE decoding
-            # `values`, so both PCIe host reads overlap in a single round-trip
-            # instead of serializing two ~160-cycle L1TEX scoreboard stalls.
-            scale = _triton_load_table_rows(
-                row_scales[:, None] + scale_idx[None, :],
-                owned[:, None],
-                0,
-                EVICT_FIRST,
-            )
+            if HOIST_SCALES:
+                # Single-node UVA path: issue BOTH row_weight and row_scales
+                # loads BEFORE decoding `values` so both host reads overlap in
+                # one round-trip. Disabled on multi-node RDMA hosts where the
+                # doubled PCIe burst collides with concurrent RoCE combine DMA.
+                scale = _triton_load_table_rows(
+                    row_scales[:, None] + scale_idx[None, :],
+                    owned[:, None],
+                    0,
+                    EVICT_FIRST,
+                )
             if PACKED_FP4:
                 # Even column in the low nibble. Load each packed byte once
                 # with coalesced vector reads, then interleave nibbles.
@@ -981,6 +1000,15 @@ def _engram_lookup_kernel(
                     decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
                 else:
                     decoded = values.to(tl.float32)
+            if not HOIST_SCALES:
+                # Load each block scale once (contiguous vector load) and
+                # broadcast in registers instead of repeating scalar loads.
+                scale = _triton_load_table_rows(
+                    row_scales[:, None] + scale_idx[None, :],
+                    owned[:, None],
+                    0,
+                    EVICT_FIRST,
+                )
             # ue8m0 is a power of two, so its byte *is* the fp32 exponent field.
             scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
             scaled = tl.reshape(
@@ -2145,6 +2173,7 @@ class ParallelEngramEmbedding(nn.Module):
             SOFTWARE_FP8=software_fp8,
             WORD=tl.uint64 if wide else tl.uint8,
             EVICT_FIRST=self.cpu_offload,
+            HOIST_SCALES=not (self.cpu_offload and _is_multinode_distributed()),
             num_warps=num_warps,
         )
 

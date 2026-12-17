@@ -169,9 +169,11 @@ def _extract_engram_helpers(
     engram_dp_size_fn: Callable[[], int] | None = None,
     weight_loader_fn: Callable[[Any, Any], None] | None = None,
     local_numa_fn: Callable[[], int] | None = None,
+    node_count_fn: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Compile and return selected definitions straight from `engram.py`."""
     wanted = {
+        "_is_multinode_distributed",
         "_engram_lookup_thresholds",
         "_engram_lookup_launch_config",
         "describe_error",
@@ -229,6 +231,7 @@ def _extract_engram_helpers(
         "get_current_vllm_config_or_none": get_vllm_cfg_fn or (lambda: None),
         "get_engram_dp_group": engram_dp_group_fn or (lambda: None),
         "get_engram_dp_size": engram_dp_size_fn or (lambda: 1),
+        "get_node_count": node_count_fn or (lambda: 1),
         "huge_page_mapped_bytes": lambda m: len(m),
         "logger": logger,
         "map_huge_page_aligned": map_aligned_fn or _default_map,
@@ -839,3 +842,64 @@ def test_can_share_engram_tables_accounts_for_numa_copy_count():
 
     assert _run(per_numa=True) == [False] * world_size
     assert checked_sizes == [6600]
+
+
+def test_sm120_multinode_engram_gate_preserves_single_node_and_protects_ep24(
+    monkeypatch,
+):
+    """Multi-node SM120 (node_count > 1) keeps block_r=16/warps=4, sort_min=32768,
+    and HOIST_SCALES=False to avoid PCIe/RoCE contention, while single-node SM120
+    (TP8/EP8/5P-EP4) retains block_r=32/warps=8, sort_min=8192, HOIST_SCALES=True."""
+    envs_mod = _load_module("vllm_envs_multinode_test", "vllm/envs.py")
+    fake_platform = types.SimpleNamespace(
+        is_cuda=lambda: True,
+        is_rocm=lambda: False,
+        is_device_capability_family=lambda fam, *_args: fam == 120,
+    )
+    monkeypatch.delenv("VLLM_ENGRAM_SORT_MIN_ROWS", raising=False)
+    monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_MAX_CTAS", raising=False)
+    monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_BLOCK_R", raising=False)
+    dev = types.SimpleNamespace(index=0)
+
+    # Single-node (node_count=1) preserves 8f54d0e7 gains
+    ns_single = _extract_engram_helpers(
+        envs_mod, platform_obj=fake_platform, node_count_fn=lambda: 1
+    )
+    assert ns_single["_is_multinode_distributed"]() is False
+    assert ns_single["_engram_lookup_thresholds"](dev) == (8192, None)
+    assert ns_single["_engram_lookup_launch_config"](
+        rows=264960, num_sms=188, cpu_offload=True, background=True
+    ) == (8, 32, 8)
+
+    # Multi-node (node_count=3, e.g. 3D EP24) gates back to conservative PCIe profile
+    ns_multi = _extract_engram_helpers(
+        envs_mod, platform_obj=fake_platform, node_count_fn=lambda: 3
+    )
+    assert ns_multi["_is_multinode_distributed"]() is True
+    assert ns_multi["_engram_lookup_thresholds"](dev) == (32768, None)
+    assert ns_multi["_engram_lookup_launch_config"](
+        rows=264960, num_sms=188, cpu_offload=True, background=True
+    ) == (8, 16, 4)
+
+    # Explicit env overrides still take precedence on multi-node
+    monkeypatch.setenv("VLLM_ENGRAM_SORT_MIN_ROWS", "8192")
+    monkeypatch.setenv("VLLM_ENGRAM_PREFETCH_BLOCK_R", "32")
+    assert ns_multi["_engram_lookup_thresholds"](dev) == (8192, None)
+    assert ns_multi["_engram_lookup_launch_config"](
+        rows=264960, num_sms=188, cpu_offload=True, background=True
+    ) == (8, 32, 8)
+
+    # Uninitialized distributed env safely falls back to single-node behavior
+    def _uninit():
+        raise AssertionError("distributed environment is not initialized")
+
+    ns_uninit = _extract_engram_helpers(
+        envs_mod, platform_obj=fake_platform, node_count_fn=_uninit
+    )
+    assert ns_uninit["_is_multinode_distributed"]() is False
+
+    # Verify kernel accepts HOIST_SCALES constexpr and lookup() disables it on
+    # multi-node cpu_offload.
+    src = _ENGRAM_PY.read_text()
+    assert "HOIST_SCALES: tl.constexpr = True" in src
+    assert "HOIST_SCALES=not (self.cpu_offload and _is_multinode_distributed())" in src

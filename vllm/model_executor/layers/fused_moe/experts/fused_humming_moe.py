@@ -781,12 +781,20 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
 
                 # 2c) Track 1A Decode & Draft (and D21-1 5P/1P EP4 up to E<=128):
                 # Upgrade num_stages 4 -> 6 on warp-specialized (32/48/64, 256, 64).
+                # Gate (16, 256, 64) to E > 18 (e.g., single-node EP8 / 5P EP4) so
+                # multi-node EP24/EP28 decode (5 <= E <= 8) never disables Stream-K
+                # on bm=16 (which regressed 3D EP24 ITL P90 by +6.47 ms).
                 min_2c_experts = 2 if masked_tune_on else 4
                 max_2c_experts = 128 if masked_tune_on else 18
+                valid_2c_bs = (
+                    ((16, 256, 64), (32, 256, 64), (48, 256, 64), (64, 256, 64))
+                    if num_experts > 18
+                    else ((32, 256, 64), (48, 256, 64), (64, 256, 64))
+                )
                 if (
                     lo >= 33
                     and min_2c_experts <= num_experts <= max_2c_experts
-                    and bs in ((16, 256, 64), (32, 256, 64), (48, 256, 64), (64, 256, 64))
+                    and bs in valid_2c_bs
                     and bool(new_cfg.get("use_warp_spec", False))
                 ):
                     # Disable Stream-K only when the output grid is near-full

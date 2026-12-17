@@ -866,7 +866,7 @@ class HierarchicalShmCpuAllReduce:
             _send_all(self._peer_sockets[peer_ni], send_mv, deadline)
 
         # Busy-poll non-blocking recvs from all peer leaders; fall back to
-        # select() after _HSHM_NET_SPIN_THRESHOLD_S to avoid CPU burn on stalls.
+        # poll() after _HSHM_NET_SPIN_THRESHOLD_S to avoid CPU burn on stalls.
         pending = {peer_ni: 0 for peer_ni in self._peer_sockets}
         start_time: float | None = None
         spin = 0
@@ -915,11 +915,17 @@ class HierarchicalShmCpuAllReduce:
             if elapsed < _HSHM_NET_SPIN_THRESHOLD_S:
                 _sched_yield()
             else:
-                socks = [self._peer_sockets[p] for p in pending]
                 wait = _IDLE_POLL_SLEEP_S
                 if deadline is not None:
                     wait = min(wait, max(0.0, deadline - now))
-                select.select(socks, [], [], wait)
+                if hasattr(select, "poll"):
+                    poller = select.poll()
+                    for p in pending:
+                        poller.register(self._peer_sockets[p], select.POLLIN)
+                    poller.poll(max(1, int(wait * 1000)) if wait > 0.0 else 0)
+                else:
+                    socks = [self._peer_sockets[p] for p in pending]
+                    select.select(socks, [], [], wait)
 
         # Sum in fixed node_idx order (0..num_nodes-1) for bitwise determinism.
         total = np.zeros_like(local_sum)

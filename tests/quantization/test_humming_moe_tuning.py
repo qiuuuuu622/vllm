@@ -1558,3 +1558,74 @@ def test_fused_w13_disables_pdl_and_keeps_co_live_workspaces_disjoint():
         bufs["w2_group_scales"].fill_(0x76543210)
         assert bool((bufs["quanted_gate_up_input"].view(torch.uint8) == 0x5A).all())
         assert bool((bufs["w13_group_scales"] == 0x12345678).all())
+
+
+def test_sm120_block2c_gates_bm16_to_gt_18_experts(monkeypatch):
+    """Block 2c must skip (16, 256, 64) for E <= 18 so multi-node EP24/EP28
+    decode (5 <= E <= 8) never disables Stream-K on bm=16, while preserving
+    num_stages=6 upgrade for E > 18 (e.g., single-node EP8 / 5P EP4)."""
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setenv("VLLM_HUMMING_SM120_TUNE", "all")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_TUNE", "1")
+
+    bm16_cfg = {
+        "block_shape": (16, 256, 64),
+        "warp_shape": (16, 32, 64),
+        "num_stages": 4,
+        "use_warp_spec": True,
+        "use_stream_k": True,
+        "use_tma": True,
+    }
+
+    def _run(num_experts: int) -> dict:
+        lc = SimpleNamespace(
+            num_experts=num_experts,
+            shape_n=4096,
+            shape_k=5120,
+            a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+            b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+            weight_nbytes=1_000_000_000,
+        )
+        raw = [[0, 128, dict(bm16_cfg)]]
+        with (
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "has_humming",
+                return_value=True,
+            ),
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "current_platform.is_cuda",
+                return_value=True,
+            ),
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "current_platform.is_device_capability_family",
+                side_effect=lambda fam: fam == 120,
+            ),
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+                "_validate_sm120_mxfp8_mxfp4_cfg",
+                return_value=True,
+            ),
+        ):
+            refined = _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+                lc,
+                raw,
+                gemm_type=_FakeGemmType.GROUPED_MASKED,
+                use_f16_accum=False,
+                use_batch_invariant=False,
+            )
+        return _lookup(refined, 64)
+
+    # Multi-node EP24/EP28 decode (E=8): (16, 256, 64) keeps Stream-K ON & stg=4
+    cfg_e8 = _run(8)
+    assert cfg_e8["block_shape"] == (16, 256, 64)
+    assert cfg_e8["use_stream_k"] is True
+    assert cfg_e8["num_stages"] == 4
+
+    # Single-node EP8 / 5P EP4 (E=48): (16, 256, 64) still gets stg=6 upgrade
+    cfg_e48 = _run(48)
+    assert cfg_e48["block_shape"] == (16, 256, 64)
+    assert cfg_e48["use_stream_k"] is True
+    assert cfg_e48["num_stages"] == 6
