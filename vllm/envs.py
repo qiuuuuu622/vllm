@@ -394,6 +394,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_MHC_COEFF_PDL: bool = False
     VLLM_HUMMING_MASKED_TUNE: bool = True
     VLLM_HUMMING_MASKED_PREFILL_2CTA: bool = False
+    VLLM_HUMMING_MASKED_LOW_M_OPT: str = ""
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
@@ -3215,6 +3216,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MASKED_PREFILL_2CTA": lambda: (
         os.environ.get("VLLM_HUMMING_MASKED_PREFILL_2CTA", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Opt-in SM120 Humming GROUPED_MASKED low-M (valid_shape_m <= 192, E <= 64)
+    # narrow-BN 2-CTA/SM override: ""/"0" off (default), "1"/"bn64" uses
+    # (16, 64, 128) c=2 stg=6 on deep-K W13 (288 CTAs) and (16, 128, 128) c=2
+    # stg=4 use_tma_c=False on W2 (160 CTAs, PDL-safe); "bn128" uses
+    # (16, 128, 128) c=2 stg=4 on both W13 and W2.
+    "VLLM_HUMMING_MASKED_LOW_M_OPT": lambda: (
+        os.environ.get("VLLM_HUMMING_MASKED_LOW_M_OPT", "").strip().lower()
     ),
     # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,

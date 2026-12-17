@@ -497,6 +497,80 @@ def _validate_sm120_mxfp8_mxfp4_cfg(
 
 
 _SM120_SAWTOOTH_MAX_EXPERTS = 64
+_SM120_MASKED_LOW_M_OPT_MAX_M = 192
+_SM120_MASKED_LOW_M_OPT_MAX_EXPERTS = 64
+
+_STALE_TMA_KEYS = (
+    "use_tma_a",
+    "use_tma_b",
+    "use_tma_c",
+    "use_tma_as",
+    "use_tma_as2",
+    "use_tma_bs",
+    "use_tma_bs2",
+    "use_tma_bzp",
+    "use_tma_bias",
+)
+
+
+def _humming_masked_low_m_opt_mode() -> str:
+    """Resolve `VLLM_HUMMING_MASKED_LOW_M_OPT`:
+    - "off" (default ""/"0"): untouched stock/D21 low-M behavior
+    - "bn64" ("1"/"bn64"): W13 (16, 64, 128) w=(16, 16, 128) c=2 stg=6,
+      W2 (16, 128, 128) w=(16, 32, 128) c=2 stg=4 use_tma_c=False
+    - "bn128": W13 & W2 (16, 128, 128) w=(16, 32, 128) c=2 stg=4 use_tma_c=False
+    """
+    raw = str(envs.VLLM_HUMMING_MASKED_LOW_M_OPT).strip().lower()
+    if not raw or raw in ("0", "false", "no", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on", "bn64"):
+        return "bn64"
+    if raw == "bn128":
+        return "bn128"
+    raise ValueError(
+        f"Unknown VLLM_HUMMING_MASKED_LOW_M_OPT={raw!r}; expected 0|1|bn64|bn128"
+    )
+
+
+def _build_sm120_masked_low_m_opt_template(
+    layer_config: "HummingLayerConfig",
+    gemm_type: "HummingGemmType",
+    opt_mode: str,
+) -> dict[str, Any] | None:
+    """Build and SMEM/reg-validate a 2-CTA/SM narrow-BN template for low-M
+    `GROUPED_MASKED` (`valid_shape_m <= 192`, `num_experts <= 64`)."""
+    shape_k = int(getattr(layer_config, "shape_k", 0) or 0)
+    is_deep_k_w13 = shape_k >= 4096
+    if opt_mode == "bn64" and is_deep_k_w13:
+        specs: tuple[tuple[tuple[int, int, int], tuple[int, int, int], int], ...] = (
+            ((16, 64, 128), (16, 16, 128), 6),
+            ((16, 64, 128), (16, 16, 128), 5),
+            ((16, 128, 128), (16, 32, 128), 4),
+        )
+    else:
+        specs = (
+            ((16, 128, 128), (16, 32, 128), 4),
+            ((16, 128, 128), (16, 32, 128), 3),
+        )
+    for use_tma in (True, False):
+        for bs, ws, stg in specs:
+            cand: dict[str, Any] = {
+                "mma_type": "mxmma",
+                "block_shape": bs,
+                "warp_shape": ws,
+                "num_stages": stg,
+                "num_ctas_per_sm": 2,
+                "use_stream_k": False,
+                "use_warp_spec": False,
+                "use_tma": use_tma,
+                "use_tma_c": False,
+                "use_pdl": True,
+                "smem_reuse_mode": "last_stage",
+                "evict_weights_first": True,
+            }
+            if _validate_sm120_mxfp8_mxfp4_cfg(layer_config, gemm_type, cand):
+                return cand
+    return None
 
 
 def _split_intervals(intervals: list[list[Any]], cuts: list[int]) -> list[list[Any]]:
@@ -578,6 +652,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     num_experts = int(layer_config.num_experts)
     masked_tune_on = envs.VLLM_HUMMING_MASKED_TUNE
     prefill_2cta_on = envs.VLLM_HUMMING_MASKED_PREFILL_2CTA
+    low_m_opt_mode = _humming_masked_low_m_opt_mode()
     enable_decode = mode in ("all", "decode_only") and gemm_type in (
         HummingGemmType.GROUPED_MASKED,
         HummingGemmType.GROUPED_CONTIGUOUS,
@@ -604,6 +679,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     cuts: list[int] = [prefill_cut, _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M]
     if enable_decode:
         cuts.extend([33, 1025])
+        if low_m_opt_mode != "off":
+            cuts.append(_SM120_MASKED_LOW_M_OPT_MAX_M + 1)
         if masked_tune_on and 4 <= num_experts <= _SM120_SAWTOOTH_MAX_EXPERTS:
             cuts.extend([56 * num_experts, 90 * num_experts])
         for lo, hi, cfg in tuning_config:
@@ -662,9 +739,21 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             if _validate_sm120_mxfp8_mxfp4_cfg(layer_config, gemm_type, cand_pf):
                 prefill_template = cand_pf
 
+    masked_low_m_opt_template: dict[str, Any] | None = None
+    if (
+        enable_decode
+        and low_m_opt_mode != "off"
+        and gemm_type == HummingGemmType.GROUPED_MASKED
+        and num_experts <= _SM120_MASKED_LOW_M_OPT_MAX_EXPERTS
+    ):
+        masked_low_m_opt_template = _build_sm120_masked_low_m_opt_template(
+            layer_config, gemm_type, low_m_opt_mode
+        )
+
     low_m_template: dict[str, Any] | None = None
     if (
         enable_decode
+        and masked_low_m_opt_template is None
         and gemm_type == HummingGemmType.GROUPED_MASKED
         and num_experts <= 8
     ):
@@ -711,19 +800,21 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
 
         # 2) Decode / sub-prefill_cut overrides (GM & GC)
         if enable_decode and hi <= decode_upper:
+            # 2a-opt) Opt-in low-M narrow-BN 2-CTA/SM override
+            # (VLLM_HUMMING_MASKED_LOW_M_OPT=1|bn64|bn128, M <= 192, E <= 64)
+            if (
+                masked_low_m_opt_template is not None
+                and hi <= _SM120_MASKED_LOW_M_OPT_MAX_M + 1
+            ):
+                for k in _STALE_TMA_KEYS:
+                    new_cfg.pop(k, None)
+                new_cfg.update(masked_low_m_opt_template)
+                refined.append([lo, hi, new_cfg])
+                continue
+
             # 2a) Track 1B low-M (M <= 32, E <= 8, GROUPED_MASKED)
             if low_m_template is not None and hi <= 33 and lo >= 4:
-                for k in (
-                    "use_tma_a",
-                    "use_tma_b",
-                    "use_tma_c",
-                    "use_tma_as",
-                    "use_tma_as2",
-                    "use_tma_bs",
-                    "use_tma_bs2",
-                    "use_tma_bzp",
-                    "use_tma_bias",
-                ):
+                for k in _STALE_TMA_KEYS:
                     new_cfg.pop(k, None)
                 new_cfg.update(low_m_template)
                 refined.append([lo, hi, new_cfg])
@@ -803,8 +894,9 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                     if num_experts > 18
                     else ((32, 256, 64), (48, 256, 64), (64, 256, 64))
                 )
+                min_2c_lo = 0 if low_m_opt_mode != "off" else 33
                 if (
-                    lo >= 33
+                    lo >= min_2c_lo
                     and min_2c_experts <= num_experts <= max_2c_experts
                     and bs in valid_2c_bs
                     and bool(new_cfg.get("use_warp_spec", False))

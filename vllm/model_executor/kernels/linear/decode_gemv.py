@@ -107,15 +107,32 @@ SM12X_DECODE_GEMV = DecodeGemvPolicy(
     #   (2,8,2) and cutting L2-hot latency across M=1..16.
     # - (4096, 1280, False) wq_b & indexer.wq_b: hold 2-split (4,4,5) across all
     #   of x_tiles=3 (rows 17..24) instead of dropping to 5-split (4,4,2) at 17..23.
-    # - (576, 5120, True) shared_w13_gated: pin the paired gated key (previously
-    #   unpinned; stock pinned gated=False) to 10-split (4,2,8) across rows 1..24.
-    # - (5120, 288, False) shared_w2: pin 1-split 80-CTA (4,1,9) over 160-CTA
-    #   (2,1,9) across rows 1..24 to halve L2 activation reread traffic.
+    # - (576, 5120, True) shared_w13_gated (TP8): pin the paired gated key to
+    #   10-split (4,2,8) across rows 1..24.
+    # - (5120, 288, False) shared_w2 (TP8): pin 1-split 80-CTA (4,1,9) over
+    #   160-CTA (2,1,9) across rows 1..24 to halve L2 activation reread traffic.
+    # - (4608, 5120, True) shared_w13_gated (TP1 DP8+EP8): pin 288-CTA (8,2,10)
+    #   for rows 1..8 (strictly 2 waves on 172-SM GreenCtx vs 3-wave 360-CTA
+    #   default, halving x reread) and 576-CTA (4,4,5) for rows 17..24 vs
+    #   720-CTA 10-split default.
+    # - (5120, 2304, False) shared_w2 (TP1 DP8+EP8): pin 1-wave 160-CTA (4,4,9)
+    #   for rows 1..8 (vs 720-CTA 9-split default at rows 1..7!), 1-wave 160-CTA
+    #   (8,2,9) for rows 9..16, and 2-wave 320-CTA (4,2,9) for rows 17..24 (vs
+    #   480-CTA 6-split default).
     tp8_opt_pins={
         (1792, 5120, False): (Pin(1, 16, GemvConfig(4, 2, 16)),),
         (4096, 1280, False): (Pin(17, 24, GemvConfig(4, 4, 5)),),
         (576, 5120, True): (Pin(1, 24, GemvConfig(4, 2, 8)),),
         (5120, 288, False): (Pin(1, 24, GemvConfig(4, 1, 9)),),
+        (4608, 5120, True): (
+            Pin(1, 8, GemvConfig(8, 2, 10)),
+            Pin(17, 24, GemvConfig(4, 4, 5)),
+        ),
+        (5120, 2304, False): (
+            Pin(1, 8, GemvConfig(4, 4, 9)),
+            Pin(9, 16, GemvConfig(8, 2, 9)),
+            Pin(17, 24, GemvConfig(4, 2, 9)),
+        ),
     },
 )
 

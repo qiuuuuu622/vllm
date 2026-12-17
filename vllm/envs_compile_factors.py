@@ -242,6 +242,9 @@ COMPILE_FACTORS: dict[str, str] = {
         "D22 SM120 Humming large-E GROUPED_MASKED / "
         "GROUPED_CONTIGUOUS Prefill 2-CTA/SM tma_c=False override."
     ),
+    "VLLM_HUMMING_MASKED_LOW_M_OPT": (
+        "Opt-in SM120 Humming GROUPED_MASKED low-M narrow-BN 2-CTA/SM override."
+    ),
     "VLLM_DSV41_MHC_POST_V2_PREFETCH": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, "
     "Prefill in-place residual and chunk=1024.",
     "VLLM_DSV41_TP_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for "
