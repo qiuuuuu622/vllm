@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Byte-preserving uniform all-gather packing and scatter-back."""
 
+from collections.abc import Sequence
 from typing import Protocol, overload
 
 import torch
 
-from .pcie_transport import PcieCollectiveRouter, TransportContext
+from .pcie_transport import (
+    PcieCollectiveRouter,
+    TransportContext,
+    _is_dma_aligned_bytes,
+)
 
 _ALL_GATHERV_PACK_ALIGN_BYTES = 16
 _ALL_GATHERV_PACK_NCCL_MIN_BYTES = 512 << 10
@@ -215,3 +220,75 @@ class UniformAllGather:
                 out_u8 = gathered[:, off : off + rb].contiguous()
             outputs.append(out_u8.view(t.dtype).view((out_rows, *t.shape[1:])))
         return outputs
+
+
+def contiguous_padded_runs(
+    sizes: Sequence[int], pad_rows: int
+) -> list[tuple[int, int, int]]:
+    """Coalesced `(padded_start, compact_start, length)` row runs mapping
+    `[world_size * pad_rows]` <-> `[sum(sizes)]`."""
+    runs: list[tuple[int, int, int]] = []
+    compact_off = 0
+    for r, s in enumerate(sizes):
+        if s <= 0:
+            continue
+        padded_off = r * pad_rows
+        if runs and runs[-1][0] + runs[-1][2] == padded_off:
+            prev_pad, prev_cmp, prev_len = runs[-1]
+            runs[-1] = (prev_pad, prev_cmp, prev_len + s)
+        else:
+            runs.append((padded_off, compact_off, s))
+        compact_off += s
+    return runs
+
+
+def pad_tensor_for_gather(
+    tensor: torch.Tensor, local_rows: int, pad_rows: int
+) -> torch.Tensor:
+    """Pad dim-0 of `tensor` from `local_rows` to `pad_rows` for uniform DMA
+    all-gather; zero-copy on full-size aligned ranks."""
+    assert tensor.shape[0] == local_rows, f"{tensor.shape[0]} != {local_rows}"
+    if local_rows == pad_rows and _is_dma_aligned_bytes(tensor):
+        return tensor
+    padded = torch.empty(
+        (pad_rows, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device
+    )
+    if local_rows > 0:
+        padded[:local_rows].copy_(tensor)
+    return padded
+
+
+def unpack_padded_gathered(
+    gathered: torch.Tensor, sizes: Sequence[int], pad_rows: int
+) -> torch.Tensor:
+    """Compact `[world_size * pad_rows, *tail]` back to `[sum(sizes), *tail]`."""
+    total_rows = sum(sizes)
+    out = torch.empty(
+        (total_rows, *gathered.shape[1:]), dtype=gathered.dtype, device=gathered.device
+    )
+    for padded_off, compact_off, length in contiguous_padded_runs(sizes, pad_rows):
+        out[compact_off : compact_off + length].copy_(
+            gathered[padded_off : padded_off + length]
+        )
+    return out
+
+
+def pack_zero_padded_scatter(
+    input_tensor: torch.Tensor, sizes: Sequence[int], pad_rows: int
+) -> torch.Tensor:
+    """Expand compact `[sum(sizes), *tail]` to `[world_size * pad_rows, *tail]`
+    with all unused padding tails zero-filled (prevents NaN/Inf from corrupting
+    reductions or per-block INT8 quantization scales)."""
+    padded_in = torch.empty(
+        (len(sizes) * pad_rows, *input_tensor.shape[1:]),
+        dtype=input_tensor.dtype,
+        device=input_tensor.device,
+    )
+    for padded_off, compact_off, length in contiguous_padded_runs(sizes, pad_rows):
+        padded_in[padded_off : padded_off + length].copy_(
+            input_tensor[compact_off : compact_off + length]
+        )
+    for r, s in enumerate(sizes):
+        if s < pad_rows:
+            padded_in[r * pad_rows + s : (r + 1) * pad_rows].zero_()
+    return padded_in

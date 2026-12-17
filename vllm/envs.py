@@ -543,6 +543,8 @@ if TYPE_CHECKING:
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
     VLLM_RS_PCIE_DMA_CODEC: str = ""
     VLLM_PCIE_DMA_AR_CODEC: str = ""
+    VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS: bool = False
+    VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO: float = 8.0
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -3832,6 +3834,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "",
         ["", "bf16", "i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a"],
         case_sensitive=False,
+    ),
+    # Opt-in padded uniform PCIe DMA ring transport for non-uniform dim-0
+    # all_gatherv and reduce_scatterv (e.g. DP8+EP8 with unequal per-rank
+    # token counts). Unused reduce_scatterv padding rows are zero-filled so
+    # INT8/BF16 block scales are never corrupted by uninitialized memory.
+    "VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS": lambda: bool(
+        int(os.getenv("VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS", "0"))
+    ),
+    # Maximum padded-to-actual row expansion ratio
+    # (pad_rows * world_size / sum(sizes)) for VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS.
+    # Defaults to 8.0 (allowing even a single populated rank on DP8);
+    # values <= 0 disable the ratio cap.
+    "VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO": lambda: float(
+        os.getenv("VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO", "8.0")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

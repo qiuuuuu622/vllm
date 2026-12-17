@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PCIe collective routing for idle and compute-contended SMs."""
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from enum import Enum, auto
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,8 @@ from .pcie_ipc_envelope import StrategyCurve
 
 logger = init_logger(__name__)
 _DMA_BYTE_ALIGN = 16
+_NONUNIFORM_AG_PACK_DMA_MAX_BYTES = 32 << 20
+_COMPRESSED_RS_SHARD_ALIGN = 128
 
 
 def _is_dma_aligned_bytes(
@@ -447,3 +450,139 @@ class PcieCollectiveRouter:
                 )
                 return None
         return None
+
+    def pad_nonuniform_gather_rows(
+        self,
+        tensors: Sequence[torch.Tensor],
+        sizes: Sequence[int],
+        context: TransportContext,
+    ) -> int | None:
+        """Collective-deterministic decision returning uniform `pad_rows` for
+        padded PCIe DMA `all_gatherv`, or `None` to fall back.
+
+        Depends strictly on collective-identical metadata (`sizes`, per-tensor
+        `dtype`/`shape[1:]`/`device`, `context`, and `dma_ring` limits) — never
+        on rank-local `shape[0]` or storage layout — so all ranks agree.
+        """
+        ring = self.dma_ring
+        if (
+            not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
+            or envs.VLLM_BATCH_INVARIANT
+            or ring is None
+            or ring.disabled
+            or ring.sharded_min_bytes <= 0
+            or not tensors
+            or len(sizes) != self.world_size
+            or any(s < 0 for s in sizes)
+        ):
+            return None
+        total_rows = sum(sizes)
+        max_s = max(sizes, default=0)
+        if total_rows <= 0 or max_s <= 0:
+            return None
+
+        row_bytes_list: list[int] = []
+        row_align = 1
+        for t in tensors:
+            if t.dim() < 1 or t.device != ring.device or t.dtype.is_complex:
+                return None
+            rb = math.prod(t.shape[1:]) * t.element_size()
+            if rb <= 0:
+                return None
+            row_bytes_list.append(rb)
+            row_align = math.lcm(
+                row_align, _DMA_BYTE_ALIGN // math.gcd(rb, _DMA_BYTE_ALIGN)
+            )
+
+        pad_rows = ((max_s + row_align - 1) // row_align) * row_align
+        max_ratio = envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO
+        if max_ratio > 0.0 and pad_rows * self.world_size > max_ratio * total_rows:
+            return None
+
+        max_bytes = ring.max_numel * 2
+        curve = self._curve_for(ring, "all_gather")
+        eff_allow, eff_subfloor = self._effective_ag_subfloor(context, False, 256 << 10)
+        allow_sub = eff_allow and not _is_stream_capturing(tensors[0])
+
+        any_dma = any(
+            (full_b := pad_rows * rb * self.world_size) <= max_bytes
+            and dma_ring_wins(
+                full_b,
+                ring.sharded_min_bytes,
+                curve,
+                context,
+                allow_subfloor=allow_sub,
+                subfloor_bytes=eff_subfloor,
+            )
+            for rb in row_bytes_list
+        )
+        if not any_dma and len(tensors) > 1:
+            packed_rb = sum(
+                (rb + _DMA_BYTE_ALIGN - 1) & -_DMA_BYTE_ALIGN for rb in row_bytes_list
+            )
+            packed_bytes = pad_rows * packed_rb * self.world_size
+            any_dma = (
+                packed_bytes <= _NONUNIFORM_AG_PACK_DMA_MAX_BYTES
+                and packed_bytes <= max_bytes
+                and dma_ring_wins(
+                    packed_bytes,
+                    ring.sharded_min_bytes,
+                    curve,
+                    context,
+                    allow_subfloor=allow_sub,
+                    subfloor_bytes=eff_subfloor,
+                )
+            )
+        return pad_rows if any_dma else None
+
+    def pad_nonuniform_scatter_rows(
+        self,
+        inp: torch.Tensor,
+        sizes: Sequence[int],
+        context: TransportContext,
+    ) -> int | None:
+        """Collective-deterministic decision returning uniform `pad_rows` for
+        zero-padded PCIe DMA `reduce_scatterv`, or `None` to fall back."""
+        ring = self.dma_ring
+        if (
+            not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
+            or envs.VLLM_BATCH_INVARIANT
+            or ring is None
+            or ring.disabled
+            or ring.sharded_min_bytes <= 0
+            or inp.dim() < 1
+            or inp.dtype != torch.bfloat16
+            or inp.device != ring.device
+            or len(sizes) != self.world_size
+            or any(s < 0 for s in sizes)
+        ):
+            return None
+        total_rows = sum(sizes)
+        max_s = max(sizes, default=0)
+        if total_rows <= 0 or max_s <= 0:
+            return None
+        row_elems = math.prod(inp.shape[1:])
+        if row_elems <= 0:
+            return None
+
+        shard_align = (
+            _COMPRESSED_RS_SHARD_ALIGN if getattr(ring, "rs_codec", "") else 8
+        )
+        row_align = shard_align // math.gcd(row_elems, shard_align)
+        pad_rows = ((max_s + row_align - 1) // row_align) * row_align
+
+        max_ratio = envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO
+        if max_ratio > 0.0 and pad_rows * self.world_size > max_ratio * total_rows:
+            return None
+
+        padded_full_bytes = pad_rows * self.world_size * row_elems * 2
+        if padded_full_bytes > ring.max_numel * 2:
+            return None
+        if not dma_ring_wins(
+            padded_full_bytes,
+            ring.sharded_min_bytes,
+            self._curve_for(ring, "reduce_scatter"),
+            context,
+        ):
+            return None
+        return pad_rows

@@ -32,7 +32,12 @@ from .collectives.all_reduce import build_all_reduce_selector
 from .collectives.backend import ALL_REDUCE
 from .collectives.pcie import PCIE_DMA_ALL_REDUCE_MIN_BYTES
 from .collectives.selector import CollectiveSelector
-from .pcie_all_gatherv import UniformAllGather
+from .pcie_all_gatherv import (
+    UniformAllGather,
+    pack_zero_padded_scatter,
+    pad_tensor_for_gather,
+    unpack_padded_gathered,
+)
 from .pcie_transport import (
     PcieCollectiveRouter,
     TransportContext,
@@ -1187,6 +1192,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return result
 
         if (
+            sizes is not None
+            and dim == 0
+            and self.pcie.dma_ring is not None
+            and (
+                result := self._try_padded_dma_reduce_scatterv(
+                    input_tensor, sizes, output
+                )
+            )
+            is not None
+        ):
+            return result
+
+        if (
             envs.VLLM_BATCH_INVARIANT
             and current_platform.is_rocm()
             and input_.is_floating_point()
@@ -1530,6 +1548,75 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor | list[torch.Tensor]:
         return self._all_gatherv_fallback(inputs, 0, None)
 
+    def _get_uniform_all_gather(self) -> UniformAllGather:
+        gatherer = self._uniform_all_gather
+        if (
+            gatherer is None
+            or gatherer.router is not self.pcie
+            or gatherer.world_size != self.world_size
+        ):
+            gatherer = UniformAllGather(
+                self.pcie,
+                self._all_gatherv_uniform_fallback,
+                world_size=self.world_size,
+            )
+            self._uniform_all_gather = gatherer
+        return gatherer
+
+    def _try_padded_dma_reduce_scatterv(
+        self,
+        input_tensor: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS or self.pcie.dma_ring is None:
+            return None
+        context = TransportContext.current()
+        pad_rows = self.pcie.pad_nonuniform_scatter_rows(input_tensor, sizes, context)
+        if pad_rows is None:
+            return None
+        padded_in = pack_zero_padded_scatter(input_tensor, sizes, pad_rows)
+        padded_out = self.pcie.dma_scatter(padded_in, context)
+        if padded_out is None:
+            return None
+        local_rows = sizes[self.rank_in_group]
+        if output is not None:
+            if local_rows > 0:
+                output.copy_(padded_out[:local_rows])
+            return output
+        if local_rows == pad_rows:
+            return padded_out
+        return padded_out[:local_rows].clone()
+
+    def _try_padded_dma_all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        sizes: list[int],
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if (
+            not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
+            or self.pcie.dma_ring is None
+            or should_nccl_symm_mem_ag_rs()
+        ):
+            return None
+        is_single = isinstance(input_, torch.Tensor)
+        tensors = [input_] if is_single else input_
+        context = TransportContext.current()
+        pad_rows = self.pcie.pad_nonuniform_gather_rows(tensors, sizes, context)
+        if pad_rows is None:
+            return None
+        local_rows = sizes[self.rank_in_group]
+        padded_tensors = [
+            pad_tensor_for_gather(t, local_rows, pad_rows) for t in tensors
+        ]
+        if is_single:
+            gathered = self.pcie.all_gather(padded_tensors[0], context)
+            if gathered is None:
+                gathered = self._all_gatherv_uniform_fallback(padded_tensors[0])
+            return unpack_padded_gathered(gathered, sizes, pad_rows)
+        gathered_list = self._get_uniform_all_gather().gather(padded_tensors, context)
+        return [unpack_padded_gathered(g, sizes, pad_rows) for g in gathered_list]
+
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],
@@ -1541,6 +1628,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if sizes is not None and all(s == sizes[0] for s in sizes):
             sizes = None
         if sizes is not None:
+            if (
+                result := self._try_padded_dma_all_gatherv(input_, sizes)
+            ) is not None:
+                return result
             return self._all_gatherv_fallback(input_, dim, sizes)
         pcie_enabled = self.pcie.enabled
         if isinstance(input_, torch.Tensor):
@@ -1564,19 +1655,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         context = (
             TransportContext.current() if pcie_enabled else TransportContext.SM_FREE
         )
-        gatherer = self._uniform_all_gather
-        if (
-            gatherer is None
-            or gatherer.router is not self.pcie
-            or gatherer.world_size != self.world_size
-        ):
-            gatherer = UniformAllGather(
-                self.pcie,
-                self._all_gatherv_uniform_fallback,
-                world_size=self.world_size,
-            )
-            self._uniform_all_gather = gatherer
-        return gatherer.gather(input_, context)
+        return self._get_uniform_all_gather().gather(input_, context)
 
     def _all_gatherv_fallback(
         self,
