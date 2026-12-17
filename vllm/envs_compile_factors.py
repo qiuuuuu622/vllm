@@ -470,6 +470,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_WQ_B_CUBLAS": "cuBLASLt wq_b path in DeepSeek-V4.1 attention.",
     "VLLM_CAKE_FUSED_MXFP8": "CAKE fused inv-RoPE+MXFP8 attention path.",
     "VLLM_CAKE_FUSED_MXFP8_DECODE": "CAKE fused inv-RoPE+MXFP8 in decode.",
+    "VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE": "CAKE fused split-K inv-RoPE+MXFP8 merge "
+    "wiring when FlashInfer FLASHINFER_CAKE_FUSED_SPLIT_MERGE is active.",
 }
 
 NOT_COMPILE_FACTORS: dict[str, str] = {
@@ -621,9 +623,6 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "(unregistered).",
     "B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH": "Opt-in CU_STREAM_WAIT_VALUE_FLUSH flag "
     "for PCIe DMA stream memops (unregistered).",
-    "B12X_PCIE_DMA_HIER_SKIP_RETIRE": "FlashInfer B12X 2-bank ping-pong retire "
-    "elimination mode (auto/0/force) for hierarchical PCIe DMA collectives "
-    "(unregistered).",
     "FLASHINFER_PCIE_IPC_LAMPORT_4P4": "FlashInfer TP8 BF16 Lamport 4+4 "
     "runtime kernel switch used to key PCIe IPC calibration caches; does not "
     "alter torch.compile graphs or processed weights (unregistered).",

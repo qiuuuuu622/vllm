@@ -32,6 +32,7 @@ from vllm.models.deepseek_v41.common.ops import (
     compute_global_topk_indices_and_lens,
 )
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
+    _can_consume_b12x_grouped_mxfp8_wo_a,
     _can_fuse_b12x_wo_a_to_wo_b,
     _is_b12x_mxfp8_rows,
     dsv41_o_proj,
@@ -95,9 +96,7 @@ def _cake_fused_mxfp8_mixed_enabled() -> bool:
     return _cake_fused_mxfp8_decode_enabled() and envs.VLLM_CAKE_FUSED_MXFP8_MIXED
 
 
-def _cake_fused_mxfp8_max_chunks() -> int:
-    """Query D25-B FlashInfer `fused_mxfp8` chunk limit, falling back to 16
-    when running against an older FlashInfer build without D25-B."""
+def _import_cake_dsv41_mixed() -> Any | None:
     import importlib
     import sys
 
@@ -107,7 +106,101 @@ def _cake_fused_mxfp8_max_chunks() -> int:
         try:
             cake_mod = importlib.import_module(mod_name)
         except ImportError:
-            return 16
+            return None
+    return cake_mod
+
+
+def _cake_fused_mxfp8_split_merge_enabled() -> bool:
+    """True when FlashInfer's split-K + fused inv-RoPE/MXFP8 merge path is
+    active (`FLASHINFER_CAKE_FUSED_SPLIT_MERGE`) and allowed by vLLM
+    (`VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE`, default ON).
+
+    Falls back to False on older FlashInfer builds without the split-merge export.
+    """
+    if not envs.VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE:
+        return False
+    cake_mod = _import_cake_dsv41_mixed()
+    if cake_mod is None:
+        return False
+    fn = getattr(
+        cake_mod,
+        "cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_split_merge_enabled",
+        None,
+    )
+    if callable(fn):
+        return bool(fn())
+    return False
+
+
+def _cake_fused_mxfp8_plan_fused_splits_fn() -> Any | None:
+    cake_mod = _import_cake_dsv41_mixed()
+    if cake_mod is None:
+        return None
+    fn = getattr(
+        cake_mod,
+        "cake_sparse_mla_sm120_dsv41_mixed_plan_fused_mxfp8_splits",
+        None,
+    )
+    return fn if callable(fn) else None
+
+
+def _carve_cake_fused_split_scratch(
+    workspace: torch.Tensor,
+    *,
+    num_tokens: int,
+    topk: int,
+    extra_topk: int,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Carve capture-safe `(mid_out, mid_lse)` split-K scratch views from the
+    pre-allocated static FlashInfer workspace when fused split-merge plans
+    `splits > 1`, avoiding dynamic allocations during CUDA Graph capture."""
+    if num_tokens <= 0 or not _cake_fused_mxfp8_split_merge_enabled():
+        return None, None
+    plan_fused_splits_fn = _cake_fused_mxfp8_plan_fused_splits_fn()
+    if plan_fused_splits_fn is None:
+        return None, None
+    num_sms, unified_memory = _get_device_facts(device)
+    splits, _ = plan_fused_splits_fn(
+        num_tokens=num_tokens,
+        topk=topk,
+        extra_topk=extra_topk,
+        num_sms=num_sms,
+        unified_memory=unified_memory,
+    )
+    if splits <= 1:
+        return None, None
+    mid_out_bytes = num_tokens * 64 * splits * 512 * 2
+    mid_lse_off = (mid_out_bytes + 15) & ~15
+    mid_lse_bytes = num_tokens * 64 * splits * 4
+    if (
+        workspace.dtype != torch.uint8
+        or workspace.ndim != 1
+        or not workspace.is_contiguous()
+        or workspace.device != device
+        or (workspace.data_ptr() % 16) != 0
+        or mid_lse_off + mid_lse_bytes > workspace.numel()
+    ):
+        return None, None
+    mid_out = (
+        workspace[:mid_out_bytes]
+        .view(torch.bfloat16)
+        .view(num_tokens, 64, splits, 512)
+    )
+    mid_lse = (
+        workspace[mid_lse_off : mid_lse_off + mid_lse_bytes]
+        .view(torch.float32)
+        .view(num_tokens, 64, splits)
+    )
+    return mid_out, mid_lse
+
+
+def _cake_fused_mxfp8_max_chunks() -> int:
+    """Query FlashInfer `fused_mxfp8` chunk limit, falling back to 16 when
+    running against an older FlashInfer build without long-topk / split-merge."""
+    cake_mod = _import_cake_dsv41_mixed()
+    if cake_mod is None:
+        return 16
     fn = getattr(
         cake_mod,
         "cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_max_chunks",
@@ -124,8 +217,9 @@ def _cake_fused_mxfp8_width_ok(
     """Validate `(swa_width, extra_width)` against CAKE fused MXFP8 limits.
 
     Legacy FlashInfer (`max_chunks == 16`) bounds `swa_width <= 128` and
-    `extra_width <= 512`. D25-B (`max_chunks > 16`, e.g. 128 under
-    `FLASHINFER_CAKE_FUSED_LONG_TOPK=1`) lifts those bounds up to
+    `extra_width <= 512`. Extended FlashInfer (`max_chunks > 16`, e.g. 128 under
+    `FLASHINFER_CAKE_FUSED_LONG_TOPK=1` or `FLASHINFER_CAKE_FUSED_SPLIT_MERGE`)
+    lifts those bounds up to
     `ceil(swa_width / 64) + ceil(extra_width / 64) <= max_chunks`.
     """
     if swa_width <= 0 or swa_width % 4 != 0 or extra_width <= 0 or extra_width % 4 != 0:
@@ -146,15 +240,24 @@ def _cake_fused_mxfp8_splits_ok(
     *,
     max_chunks: int | None = None,
     allow_small_for_min_tokens: bool = False,
+    split_merge_enabled: bool | None = None,
 ) -> bool:
     """Check whether CAKE fused inv-RoPE + MXFP8 is eligible for `(num_tokens,
-    swa_width, extra_width)` under kernel hardware limits (`<= max_chunks`)
-    and optional `VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS` override."""
+    swa_width, extra_width)` under kernel hardware limits (`<= max_chunks`),
+    FlashInfer split-K fused merge (`FLASHINFER_CAKE_FUSED_SPLIT_MERGE`), and
+    optional single-split `VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS` override."""
     eff_max_chunks = (
         _cake_fused_mxfp8_max_chunks() if max_chunks is None else max_chunks
     )
     if not _cake_fused_mxfp8_width_ok(swa_width, extra_width, eff_max_chunks):
         return False
+    eff_split_merge = (
+        _cake_fused_mxfp8_split_merge_enabled()
+        if split_merge_enabled is None
+        else split_merge_enabled
+    )
+    if eff_split_merge:
+        return True
     splits, _ = plan_splits_fn(
         num_tokens=num_tokens,
         num_heads=64,
@@ -1167,16 +1270,21 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             or cos_sin_cache.stride(1) != 1
         ):
             return False
-        if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
-            return False
-        packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
-        if (
-            packed_a is None
-            or packed_a.num_groups != 8
-            or packed_a.in_features != 4096
-            or get_b12x_wo_mxfp8() is None
-        ):
-            return False
+        split_merge = _cake_fused_mxfp8_split_merge_enabled()
+        if split_merge:
+            if not _can_consume_b12x_grouped_mxfp8_wo_a(self):
+                return False
+        else:
+            if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
+                return False
+            packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
+            if (
+                packed_a is None
+                or packed_a.num_groups != 8
+                or packed_a.in_features != 4096
+                or get_b12x_wo_mxfp8() is None
+            ):
+                return False
         fns = _get_cake_fused_fns()
         if fns is None:
             return False
@@ -1247,7 +1355,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if not _cake_fused_mxfp8_width_ok(swa_width, extra_width, max_chunks):
             return False
 
-        # Require single-split (`num_splits == 1`) across every prefill chunk.
+        # Require single-split (`num_splits == 1`) across every prefill chunk
+        # unless FlashInfer fused split-merge is active.
         num_sms, unified_memory = _get_device_facts(hidden_states.device)
         query_start_loc_cpu = swa_metadata.query_start_loc_cpu
         num_prefills = swa_metadata.num_prefills
@@ -1269,6 +1378,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 num_sms,
                 unified_memory,
                 plan_splits_fn,
+                max_chunks=max_chunks,
+                split_merge_enabled=split_merge,
             ):
                 return False
         return True
@@ -1309,16 +1420,20 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             or cos_sin_cache.stride(1) != 1
         ):
             return None
-        if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
-            return None
-        packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
-        if (
-            packed_a is None
-            or packed_a.num_groups != 8
-            or packed_a.in_features != 4096
-            or get_b12x_wo_mxfp8() is None
-        ):
-            return None
+        if _cake_fused_mxfp8_split_merge_enabled():
+            if not _can_consume_b12x_grouped_mxfp8_wo_a(self):
+                return None
+        else:
+            if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
+                return None
+            packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
+            if (
+                packed_a is None
+                or packed_a.num_groups != 8
+                or packed_a.in_features != 4096
+                or get_b12x_wo_mxfp8() is None
+            ):
+                return None
         fns = _get_cake_fused_fns()
         if fns is None:
             return None
@@ -2024,12 +2139,26 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
             fns = _get_cake_fused_fns()
             assert fns is not None
+            decode_swa_idx = swa_indices[:num_decode_tokens]
+            decode_extra_idx = extra_sparse_indices[:num_decode_tokens]
+            split_kwargs: dict[str, Any] = {}
+            if _cake_fused_mxfp8_split_merge_enabled():
+                mid_out, mid_lse = _carve_cake_fused_split_scratch(
+                    self._get_workspace(q.device),
+                    num_tokens=int(q.shape[0]),
+                    topk=int(decode_swa_idx.shape[-1]),
+                    extra_topk=int(decode_extra_idx.shape[-1]),
+                    device=q.device,
+                )
+                if mid_out is not None and mid_lse is not None:
+                    split_kwargs["mid_out"] = mid_out
+                    split_kwargs["mid_lse"] = mid_lse
             fns[1](
                 q=q,
                 kv_cache=swa_cache,
-                indices=swa_indices[:num_decode_tokens],
+                indices=decode_swa_idx,
                 extra_kv_cache=extra_cache,
-                extra_indices=extra_sparse_indices[:num_decode_tokens],
+                extra_indices=decode_extra_idx,
                 positions=positions[:num_decode_tokens],
                 cos_sin_cache=self.rotary_emb.cos_sin_cache,
                 fp8_values=fp8_values_base,
@@ -2044,6 +2173,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_sink=self.attn_sink,
                 token_offset=0,
                 total_tokens=int(mxfp8_rows.values.shape[0]),
+                **split_kwargs,
             )
             return
         q = self._prepare_query(q, output)
@@ -2236,6 +2366,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 assert fp8_values_base is not None
                 assert fp8_scale_mma_base is not None
                 assert fused_decode_fn is not None
+                split_kwargs_pf: dict[str, Any] = {}
+                if _cake_fused_mxfp8_split_merge_enabled():
+                    mid_out, mid_lse = _carve_cake_fused_split_scratch(
+                        self._get_workspace(q_chunk.device),
+                        num_tokens=int(q_chunk.shape[0]),
+                        topk=int(swa_indices_chunk.shape[-1]),
+                        extra_topk=int(extra_sparse_indices_chunk.shape[-1]),
+                        device=q_chunk.device,
+                    )
+                    if mid_out is not None and mid_lse is not None:
+                        split_kwargs_pf["mid_out"] = mid_out
+                        split_kwargs_pf["mid_lse"] = mid_lse
                 fused_decode_fn(
                     q=q_chunk,
                     kv_cache=swa_kv_paged,
@@ -2252,6 +2394,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     attn_sink=self.attn_sink,
                     token_offset=num_decode_tokens + int(query_start),
                     total_tokens=total_tokens,
+                    **split_kwargs_pf,
                 )
                 continue
             use_cake_prefill = self._can_use_cake_prefill(
