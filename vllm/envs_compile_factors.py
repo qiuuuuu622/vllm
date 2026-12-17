@@ -236,6 +236,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "epilogue mode.",
     "VLLM_HUMMING_FUSED_W13_AUTO_GATE": "Automatic regime gating for D18 Humming "
     "W13 fused epilogue.",
+    "VLLM_HUMMING_FUSED_W13_SILU_MXFP8_MAX_M": (
+        "Inclusive single-wave valid_shape_m ceiling for "
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8=auto on EP>1."
+    ),
     "VLLM_HUMMING_MASKED_TUNE": "D21-1 SM120 Humming GROUPED_MASKED Track 1A + "
     "Prefill tile/stage refinement.",
     "VLLM_HUMMING_MASKED_PREFILL_2CTA": (
@@ -364,6 +368,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSPARK_FUSED_MARKOV": "Fused DSpark Markov draft kernel on SM120.",
     "VLLM_DSPARK_MARKOV_W2_QUANT": (
         "Post-load quantization mode of DSpark markov_w2 (bf16 or per-row fp8)."
+    ),
+    "VLLM_DSPARK_MARKOV_L2_PERSIST": (
+        "CUDA L2 persisting cache access-policy window for DSpark markov_w2 "
+        "during sequential Markov sampling (captured into CUDA graphs)."
     ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": "Fused DeepSeek-V4 top-k routing with the EPLB "
     "split.",

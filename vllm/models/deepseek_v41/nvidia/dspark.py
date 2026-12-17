@@ -66,6 +66,10 @@ from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
     rope_quant_insert,
 )
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dspark.l2_persist import (
+    get_markov_l2_persist_weight,
+    prepare_markov_l2_persist,
+)
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .dspark_checkpoint import is_dspark_checkpoint_weight, shared_dspark_checkpoint
@@ -910,6 +914,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             if device is not None:
                 sampler.materialize(device)
         self._maybe_quantize_markov_w2()
+        if envs.VLLM_DSPARK_MARKOV_L2_PERSIST:
+            prepare_markov_l2_persist(get_markov_l2_persist_weight(self))
         if is_weights_pre_processed():
             return
         from vllm.model_executor.model_loader.weight_snapshot import (

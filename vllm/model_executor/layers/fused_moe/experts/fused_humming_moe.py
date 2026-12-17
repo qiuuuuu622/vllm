@@ -1539,7 +1539,7 @@ def should_use_w13_fused_silu_mxfp8(
     ep_size: int,
     valid_shape_m: int,
     auto_gate: bool = True,
-    single_wave_max_m: int = _W13_FUSED_SINGLE_WAVE_MAX_M,
+    single_wave_max_m: int | None = None,
     prefill_min_m: int = _W13_FUSED_PREFILL_MIN_M,
 ) -> bool:
     """Return True when D18-1 fused W13 SiLU*Mul+MXFP8 epilogue should execute."""
@@ -1549,9 +1549,12 @@ def should_use_w13_fused_silu_mxfp8(
         return True
     if valid_shape_m >= prefill_min_m:
         return True
-    if valid_shape_m <= single_wave_max_m:
-        return True
-    return False
+    max_m = (
+        max(0, envs.VLLM_HUMMING_FUSED_W13_SILU_MXFP8_MAX_M)
+        if single_wave_max_m is None
+        else single_wave_max_m
+    )
+    return valid_shape_m <= max_m
 
 
 def _adapt_tuning_config_for_fused_silu_mxfp8(
@@ -1675,6 +1678,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         ] = {}
         self._w13_fused_silu_mxfp8: bool = False
         self._w13_fused_auto_gate: bool = False
+        self._w13_fused_single_wave_max_m: int = _W13_FUSED_SINGLE_WAVE_MAX_M
         self._w13_fused_can_bypass: bool = False
         self._w13_fused_activation: MoEActivation | None = None
         self._w13_fused_compute_config_str: str = "{}"
@@ -1732,6 +1736,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         clamped, limit, alpha, beta = params
         self._w13_fused_silu_mxfp8 = True
         self._w13_fused_auto_gate = envs.VLLM_HUMMING_FUSED_W13_AUTO_GATE
+        self._w13_fused_single_wave_max_m = max(
+            0, envs.VLLM_HUMMING_FUSED_W13_SILU_MXFP8_MAX_M
+        )
         # Harmonize P1 EP>1 auto-gate with D20-1a INDEXED fused W13:
         # keep pure TP8 (ep_size==1) and D20-1a INDEXED-only runs always fused,
         # while EP>1 D18-1 runs retain P1's multi-wave skew auto-gate.
@@ -1754,10 +1761,12 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         }
         logger.info_once(
             "Enabled D18 Humming W13 fused SiLU*Mul+MXFP8 epilogue "
-            "(gemm=%s, ep_size=%d, auto_gate=%s, clamped=%s, limit=%s, round_bf16=%s).",
+            "(gemm=%s, ep_size=%d, auto_gate=%s, single_wave_max_m=%d, "
+            "clamped=%s, limit=%s, round_bf16=%s).",
             self.humming_gemm_type().value,
             self._ep_size,
             self._w13_fused_auto_gate,
+            self._w13_fused_single_wave_max_m,
             clamped,
             limit if clamped else None,
             self._w13_fused_epilogue_fields["epilogue_silu_round_bf16"],
@@ -1779,6 +1788,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             ep_size=self._ep_size,
             valid_shape_m=valid_shape_m,
             auto_gate=self._w13_fused_auto_gate,
+            single_wave_max_m=getattr(self, "_w13_fused_single_wave_max_m", None),
         )
 
     def init_humming_moe(self):

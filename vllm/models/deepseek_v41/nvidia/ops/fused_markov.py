@@ -13,6 +13,10 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     murmur3_uniform32,
     spec_step_seed,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.l2_persist import (
+    get_markov_l2_persist_weight,
+    markov_l2_persist_window,
+)
 
 _BLOCK_SIZE = 2048
 _LOG2E = tl.constexpr(LOG2E)
@@ -827,73 +831,144 @@ class FusedMarkovSampler:
                 BLOCK_SIZE=_SM120_BLOCK_V,
                 BLOCK_P=self.sm120_block_p,
             )
-            for step in range(n_spec):
-                if markov_embed.stride(-1) != 1:
-                    markov_embed = markov_embed.contiguous()
-                if low_m_block is not None:
-                    _sm120_fused_markov_w2_sample_low_m_kernel[(self.sm120_num_blocks,)](
-                        markov_embed,
-                        markov_embed.stride(0),
-                        w2,
-                        w2.stride(0),
+            with markov_l2_persist_window(w2):
+                for step in range(n_spec):
+                    if markov_embed.stride(-1) != 1:
+                        markov_embed = markov_embed.contiguous()
+                    if low_m_block is not None:
+                        _sm120_fused_markov_w2_sample_low_m_kernel[
+                            (self.sm120_num_blocks,)
+                        ](
+                            markov_embed,
+                            markov_embed.stride(0),
+                            w2,
+                            w2.stride(0),
+                            base_logits,
+                            base_logits.stride(0),
+                            step,
+                            num_reqs,
+                            spec.sample_idx_mapping,
+                            spec.temperature,
+                            cache_vals,
+                            self.sm120_partial_max,
+                            self.sm120_partial_sum,
+                            self.sm120_partial_arg,
+                            w2_scale_ptr=w2_scale,
+                            NUM_STEPS=n_spec,
+                            CACHE_STEPS=cache_steps,
+                            VOCAB=self.vocab_size,
+                            RANK=self.rank,
+                            BLOCK_M=low_m_block,
+                            BLOCK_V=_SM120_BLOCK_V,
+                            BLOCK_K=_SM120_BLOCK_K,
+                            BLOCK_P=self.sm120_block_p,
+                            HAS_CACHE=has_cache,
+                            W2_IS_FP8=w2_is_fp8,
+                            num_warps=4,
+                            num_stages=2,
+                        )
+                    else:
+                        _sm120_fused_markov_w2_sample_kernel[
+                            (self.sm120_num_blocks, grid_m)
+                        ](
+                            markov_embed,
+                            markov_embed.stride(0),
+                            w2,
+                            w2.stride(0),
+                            base_logits,
+                            base_logits.stride(0),
+                            step,
+                            num_reqs,
+                            spec.sample_idx_mapping,
+                            spec.temperature,
+                            cache_vals,
+                            self.sm120_partial_max,
+                            self.sm120_partial_sum,
+                            self.sm120_partial_arg,
+                            w2_scale_ptr=w2_scale,
+                            NUM_STEPS=n_spec,
+                            CACHE_STEPS=cache_steps,
+                            VOCAB=self.vocab_size,
+                            RANK=self.rank,
+                            BLOCK_M=block_m,
+                            BLOCK_V=_SM120_BLOCK_V,
+                            BLOCK_K=_SM120_BLOCK_K,
+                            BLOCK_P=self.sm120_block_p,
+                            HAS_CACHE=has_cache,
+                            M_SUBS=m_subs,
+                            W2_IS_FP8=w2_is_fp8,
+                            num_warps=num_warps_w2,
+                            num_stages=3,
+                        )
+                    if has_cache:
+                        _markov_select_kernel[(num_reqs,)](
+                            step,
+                            spec.sample_idx_mapping,
+                            spec.sample_pos,
+                            spec.temperature,
+                            spec.seeds,
+                            spec.draft_logits.values,
+                            spec.draft_tokens,
+                            spec.draft_tokens.stride(0),
+                            model.model.markov_head.markov_w1.weight,
+                            self.markov_embed,
+                            self.markov_embed if step_embeds is None else step_embeds,
+                            self.sm120_partial_max,
+                            self.sm120_partial_sum,
+                            RANK=self.rank,
+                            STEP_EMBEDS=step_embeds is not None,
+                            **sm120_consts,
+                            num_warps=4,
+                        )
+                    else:
+                        _sm120_markov_select_greedy_kernel[(num_reqs,)](
+                            step,
+                            spec.draft_tokens,
+                            spec.draft_tokens.stride(0),
+                            model.model.markov_head.markov_w1.weight,
+                            self.markov_embed,
+                            self.markov_embed if step_embeds is None else step_embeds,
+                            self.sm120_partial_max,
+                            self.sm120_partial_arg,
+                            NUM_STEPS=n_spec,
+                            VOCAB=self.vocab_size,
+                            RANK=self.rank,
+                            BLOCK_SIZE=_SM120_BLOCK_V,
+                            BLOCK_P=self.sm120_block_p,
+                            STEP_EMBEDS=step_embeds is not None,
+                            num_warps=4,
+                        )
+                    markov_embed = self.markov_embed[:num_reqs]
+        else:
+            consts = dict(
+                NUM_STEPS=n_spec,
+                CACHE_STEPS=spec.draft_logits.values.shape[1],
+                VOCAB=self.vocab_size,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                BLOCK_P=self.block_p,
+            )
+            persist_w2 = (
+                get_markov_l2_persist_weight(model)
+                if envs.VLLM_DSPARK_MARKOV_L2_PERSIST
+                else None
+            )
+            with markov_l2_persist_window(persist_w2):
+                for step in range(n_spec):
+                    bias = model.markov_bias(markov_embed)
+                    _markov_sample_kernel[(num_reqs, self.num_blocks)](
                         base_logits,
                         base_logits.stride(0),
+                        bias,
+                        bias.stride(0),
                         step,
-                        num_reqs,
                         spec.sample_idx_mapping,
                         spec.temperature,
-                        cache_vals,
-                        self.sm120_partial_max,
-                        self.sm120_partial_sum,
-                        self.sm120_partial_arg,
-                        w2_scale_ptr=w2_scale,
-                        NUM_STEPS=n_spec,
-                        CACHE_STEPS=cache_steps,
-                        VOCAB=self.vocab_size,
-                        RANK=self.rank,
-                        BLOCK_M=low_m_block,
-                        BLOCK_V=_SM120_BLOCK_V,
-                        BLOCK_K=_SM120_BLOCK_K,
-                        BLOCK_P=self.sm120_block_p,
-                        HAS_CACHE=has_cache,
-                        W2_IS_FP8=w2_is_fp8,
-                        num_warps=4,
-                        num_stages=2,
+                        spec.draft_logits.values,
+                        self.partial_max,
+                        self.partial_sum,
+                        **consts,
+                        num_warps=2,
                     )
-                else:
-                    _sm120_fused_markov_w2_sample_kernel[
-                        (self.sm120_num_blocks, grid_m)
-                    ](
-                        markov_embed,
-                        markov_embed.stride(0),
-                        w2,
-                        w2.stride(0),
-                        base_logits,
-                        base_logits.stride(0),
-                        step,
-                        num_reqs,
-                        spec.sample_idx_mapping,
-                        spec.temperature,
-                        cache_vals,
-                        self.sm120_partial_max,
-                        self.sm120_partial_sum,
-                        self.sm120_partial_arg,
-                        w2_scale_ptr=w2_scale,
-                        NUM_STEPS=n_spec,
-                        CACHE_STEPS=cache_steps,
-                        VOCAB=self.vocab_size,
-                        RANK=self.rank,
-                        BLOCK_M=block_m,
-                        BLOCK_V=_SM120_BLOCK_V,
-                        BLOCK_K=_SM120_BLOCK_K,
-                        BLOCK_P=self.sm120_block_p,
-                        HAS_CACHE=has_cache,
-                        M_SUBS=m_subs,
-                        W2_IS_FP8=w2_is_fp8,
-                        num_warps=num_warps_w2,
-                        num_stages=3,
-                    )
-                if has_cache:
                     _markov_select_kernel[(num_reqs,)](
                         step,
                         spec.sample_idx_mapping,
@@ -906,75 +981,13 @@ class FusedMarkovSampler:
                         model.model.markov_head.markov_w1.weight,
                         self.markov_embed,
                         self.markov_embed if step_embeds is None else step_embeds,
-                        self.sm120_partial_max,
-                        self.sm120_partial_sum,
+                        self.partial_max,
+                        self.partial_sum,
                         RANK=self.rank,
                         STEP_EMBEDS=step_embeds is not None,
-                        **sm120_consts,
-                        num_warps=4,
+                        **consts,
                     )
-                else:
-                    _sm120_markov_select_greedy_kernel[(num_reqs,)](
-                        step,
-                        spec.draft_tokens,
-                        spec.draft_tokens.stride(0),
-                        model.model.markov_head.markov_w1.weight,
-                        self.markov_embed,
-                        self.markov_embed if step_embeds is None else step_embeds,
-                        self.sm120_partial_max,
-                        self.sm120_partial_arg,
-                        NUM_STEPS=n_spec,
-                        VOCAB=self.vocab_size,
-                        RANK=self.rank,
-                        BLOCK_SIZE=_SM120_BLOCK_V,
-                        BLOCK_P=self.sm120_block_p,
-                        STEP_EMBEDS=step_embeds is not None,
-                        num_warps=4,
-                    )
-                markov_embed = self.markov_embed[:num_reqs]
-        else:
-            consts = dict(
-                NUM_STEPS=n_spec,
-                CACHE_STEPS=spec.draft_logits.values.shape[1],
-                VOCAB=self.vocab_size,
-                BLOCK_SIZE=_BLOCK_SIZE,
-                BLOCK_P=self.block_p,
-            )
-            for step in range(n_spec):
-                bias = model.markov_bias(markov_embed)
-                _markov_sample_kernel[(num_reqs, self.num_blocks)](
-                    base_logits,
-                    base_logits.stride(0),
-                    bias,
-                    bias.stride(0),
-                    step,
-                    spec.sample_idx_mapping,
-                    spec.temperature,
-                    spec.draft_logits.values,
-                    self.partial_max,
-                    self.partial_sum,
-                    **consts,
-                    num_warps=2,
-                )
-                _markov_select_kernel[(num_reqs,)](
-                    step,
-                    spec.sample_idx_mapping,
-                    spec.sample_pos,
-                    spec.temperature,
-                    spec.seeds,
-                    spec.draft_logits.values,
-                    spec.draft_tokens,
-                    spec.draft_tokens.stride(0),
-                    model.model.markov_head.markov_w1.weight,
-                    self.markov_embed,
-                    self.markov_embed if step_embeds is None else step_embeds,
-                    self.partial_max,
-                    self.partial_sum,
-                    RANK=self.rank,
-                    STEP_EMBEDS=step_embeds is not None,
-                    **consts,
-                )
-                markov_embed = self.markov_embed[:num_reqs]
+                    markov_embed = self.markov_embed[:num_reqs]
         if step_embeds is not None:
             spec.draft_token_confidence_probs[:num_reqs, :n_spec] = spec._confidence(
                 sample_hidden,

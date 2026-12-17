@@ -373,6 +373,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_SM120_TUNE: str = "1"
     VLLM_HUMMING_FUSED_W13_SILU_MXFP8: bool = False
     VLLM_HUMMING_FUSED_W13_AUTO_GATE: bool = True
+    VLLM_HUMMING_FUSED_W13_SILU_MXFP8_MAX_M: int = 288
     VLLM_HUMMING_FUSED_W13_ROUND_BF16: bool = True
     VLLM_SM120_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_HUMMING_INDEXED_SM120_TUNE: bool = False
@@ -439,6 +440,7 @@ if TYPE_CHECKING:
     VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES: int = 0
     VLLM_DSPARK_FUSED_MARKOV: bool = True
     VLLM_DSPARK_MARKOV_W2_QUANT: str = ""
+    VLLM_DSPARK_MARKOV_L2_PERSIST: bool = False
     VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT: bool = False
     VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE: bool = True
     VLLM_DSV41_OVERLAP_INDEXER_WQ_B: int = 0
@@ -3089,6 +3091,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
             )
         )
     ),
+    # Inclusive single-wave valid_shape_m ceiling for
+    # VLLM_HUMMING_FUSED_W13_SILU_MXFP8=auto on EP>1 (default 288; lowering
+    # e.g. to 192 routes mid-M multi-wave EP decode back to Stream-K).
+    "VLLM_HUMMING_FUSED_W13_SILU_MXFP8_MAX_M": lambda: int(
+        os.environ.get("VLLM_HUMMING_FUSED_W13_SILU_MXFP8_MAX_M", "288") or "288"
+    ),
     # Round W13 FP32 accumulators to BF16 before fused SiLU*Mul (1=bit-exact
     # parity with unfused W13->BF16->SiLU+MXFP8; 0=direct FP32 higher precision).
     "VLLM_HUMMING_FUSED_W13_ROUND_BF16": lambda: (
@@ -3371,6 +3379,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "" / "bf16" (default) or "fp8" (per-row symmetric E4M3 + FP32 scale).
     "VLLM_DSPARK_MARKOV_W2_QUANT": lambda: os.environ.get(
         "VLLM_DSPARK_MARKOV_W2_QUANT", ""
+    ),
+    # Opt-in CUDA L2 persisting cache access-policy window for DSpark
+    # markov_w2 during the sequential Markov sampling loop (SM80+/SM120).
+    "VLLM_DSPARK_MARKOV_L2_PERSIST": lambda: (
+        os.environ.get("VLLM_DSPARK_MARKOV_L2_PERSIST", "0").strip().lower()
+        in ("1", "true", "yes", "on")
     ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": lambda: (
         os.environ.get("VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT", "0").strip().lower()
@@ -3978,11 +3992,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Wire codec for dim-0 BF16 reduce-scatter on the FlashInfer B12X PCIe DMA
     # ring. Empty or "bf16" keeps uncompressed BF16; "i8_ring" and "i8_a2a"
-    # enable block-INT8 compressed reduce-scatter transport.
+    # enable block-INT8 compressed reduce-scatter transport, while "i8h_ring"
+    # and "i8h_a2a" add 128-pt randomized Hadamard rotation.
     "VLLM_RS_PCIE_DMA_CODEC": env_with_choices(
         "VLLM_RS_PCIE_DMA_CODEC",
         "",
-        ["", "bf16", "i8_ring", "i8_a2a"],
+        ["", "bf16", "i8_ring", "i8_a2a", "i8h_ring", "i8h_a2a"],
         case_sensitive=False,
     ),
     # Wire codec for BF16 all-reduce on the FlashInfer B12X PCIe DMA ring.
