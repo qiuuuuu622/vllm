@@ -129,7 +129,17 @@ def resolve_pcie_dma_dbo_ag_subfloor_bytes(
     return min(sharded_min_bytes, DEFAULT_DBO_AG_SUBFLOOR_BYTES)
 
 
-_LOSSY_AR_CODECS = ("i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a")
+_LOSSY_AR_CODECS = (
+    "i8",
+    "i8_ring",
+    "i8_a2a",
+    "i8h",
+    "i8h_ring",
+    "i8h_a2a",
+    "mx",
+    "mx_ring",
+    "mx_a2a",
+)
 _VALID_AR_CODECS = ("bf16", *_LOSSY_AR_CODECS)
 
 
@@ -175,9 +185,9 @@ def resolve_pcie_dma_ar_codec(
 
     When `codec_override` is empty, defaults to `"i8"` if
     `lossy_all_reduce and all_reduce_min_bytes > 0` else `"bf16"`.
-    An explicit lossy override (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"mx"`,
-    `"mx_ring"`, `"mx_a2a"`) applies only when `lossy_all_reduce` is enabled
-    so lossless contracts stay intact.
+    An explicit lossy override (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
+    `"i8h_ring"`, `"i8h_a2a"`, `"mx"`, `"mx_ring"`, `"mx_a2a"`) applies only
+    when `lossy_all_reduce` is enabled so lossless contracts stay intact.
     """
     raw = (codec_override or "").strip().lower()
     if raw and raw not in _VALID_AR_CODECS:
@@ -216,8 +226,9 @@ class PcieDmaRing:
     Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
     transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
     or `"i8_a2a"`; all-reduce transfers lossless BF16 (`ar_codec="bf16"`) or
-    compressed INT8/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"mx"`,
-    `"mx_ring"`, `"mx_a2a"`). A zero minimum disables that use.
+    compressed INT8/INT8+RHT/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
+    `"i8h_ring"`, `"i8h_a2a"`, `"mx"`, `"mx_ring"`, `"mx_a2a"`). A zero minimum
+    disables that use.
     """
 
     def __init__(

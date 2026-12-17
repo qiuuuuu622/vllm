@@ -3842,12 +3842,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Wire codec for BF16 all-reduce on the FlashInfer B12X PCIe DMA ring.
     # Empty uses the default ("i8" when CommConfig.lossy_all_reduce is True,
     # else "bf16"); "bf16" forces lossless BF16, while compressed codecs
-    # ("i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a") apply only when
-    # CommConfig.lossy_all_reduce is enabled.
+    # ("i8", "i8_ring", "i8_a2a", "i8h", "i8h_ring", "i8h_a2a", "mx",
+    # "mx_ring", "mx_a2a") apply only when CommConfig.lossy_all_reduce is
+    # enabled.
     "VLLM_PCIE_DMA_AR_CODEC": env_with_choices(
         "VLLM_PCIE_DMA_AR_CODEC",
         "",
-        ["", "bf16", "i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a"],
+        [
+            "",
+            "bf16",
+            "i8",
+            "i8_ring",
+            "i8_a2a",
+            "i8h",
+            "i8h_ring",
+            "i8h_a2a",
+            "mx",
+            "mx_ring",
+            "mx_a2a",
+        ],
         case_sensitive=False,
     ),
     # Opt-in padded uniform PCIe DMA ring transport for non-uniform dim-0

@@ -1475,6 +1475,9 @@ def test_resolve_pcie_dma_max_bytes_fallbacks_and_validation() -> None:
         ("i8", "i8", 4 * 128, "i8"),
         ("i8_ring", "i8_ring", 4 * 128, "i8_ring"),
         ("i8_a2a", "i8_a2a", 4 * 128, "i8_a2a"),
+        ("i8h", "i8h", 4 * 128, "i8h"),
+        ("i8h_ring", "i8h_ring", 4 * 128, "i8h_ring"),
+        ("i8h_a2a", "i8h_a2a", 4 * 128, "i8h_a2a"),
         ("mx", "mx", 4 * 128, "mx"),
         ("mx_ring", "mx_ring", 4 * 128, "mx_ring"),
         ("mx_a2a", "mx_a2a", 4 * 128, "mx_a2a"),
@@ -1717,6 +1720,10 @@ def test_cuda_communicator_pcie_dma_all_reduce_sizing_and_codec(
         ("i8_ring", "i8_ring"),
         ("I8_RING", "I8_RING"),
         ("i8_a2a", "i8_a2a"),
+        ("i8h", "i8h"),
+        ("i8h_ring", "i8h_ring"),
+        ("I8H_RING", "I8H_RING"),
+        ("i8h_a2a", "i8h_a2a"),
         ("mx", "mx"),
         ("mx_ring", "mx_ring"),
         ("MX_RING", "MX_RING"),
@@ -1750,6 +1757,10 @@ def test_pcie_dma_ar_codec_env_rejects_invalid(
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_ring", "i8_ring"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "I8_RING", "i8_ring"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_a2a", "i8_a2a"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8h", "i8h"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8h_ring", "i8h_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "I8H_RING", "i8h_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8h_a2a", "i8h_a2a"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx", "mx"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_ring", "mx_ring"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "MX_RING", "mx_ring"),
@@ -1761,10 +1772,14 @@ def test_pcie_dma_ar_codec_env_rejects_invalid(
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_ring", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_a2a", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8h", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8h_ring", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8h_a2a", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_ring", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_a2a", "bf16"),
         (True, 0, "mx_ring", "bf16"),
+        (True, 0, "i8h_ring", "bf16"),
     ],
 )
 def test_resolve_pcie_dma_ar_codec_and_lossless_guard(
@@ -1797,12 +1812,17 @@ def test_resolve_pcie_dma_ar_codec_rejects_invalid() -> None:
         (_LOSSY_DMA_AR, "i8_ring", "i8_ring", "pcie_dma_i8_ring"),
         (_LOSSY_DMA_AR, "I8_RING", "i8_ring", "pcie_dma_i8_ring"),
         (_LOSSY_DMA_AR, "i8_a2a", "i8_a2a", "pcie_dma_i8_a2a"),
+        (_LOSSY_DMA_AR, "i8h", "i8h", "pcie_dma_i8h"),
+        (_LOSSY_DMA_AR, "i8h_ring", "i8h_ring", "pcie_dma_i8h_ring"),
+        (_LOSSY_DMA_AR, "I8H_RING", "i8h_ring", "pcie_dma_i8h_ring"),
+        (_LOSSY_DMA_AR, "i8h_a2a", "i8h_a2a", "pcie_dma_i8h_a2a"),
         (_LOSSY_DMA_AR, "mx", "mx", "pcie_dma_mx"),
         (_LOSSY_DMA_AR, "mx_ring", "mx_ring", "pcie_dma_mx_ring"),
         (_LOSSY_DMA_AR, "mx_a2a", "mx_a2a", "pcie_dma_mx_a2a"),
         (_LOSSY_DMA_AR, "bf16", "bf16", "pcie_dma"),
         # Lossless contract: lossy codecs must not leak when lossy_all_reduce=False.
         (_DMA_AR, "i8_ring", "bf16", "pcie_dma"),
+        (_DMA_AR, "i8h_ring", "bf16", "pcie_dma"),
         (_DMA_AR, "mx_ring", "bf16", "pcie_dma"),
         (_DMA_AR, "i8", "bf16", "pcie_dma"),
     ],
@@ -1891,7 +1911,15 @@ def test_ring_all_reduce_calibration_separates_i8_and_i8_ring_cache_keys(
     pynccl.all_reduce.side_effect = lambda inp, out: None
 
     sigs: dict[str, str] = {}
-    for codec, dma_us in (("i8", 350.0), ("i8_ring", 120.0)):
+    codec_timings = (
+        ("i8", 350.0),
+        ("i8_ring", 120.0),
+        ("mx_ring", 130.0),
+        ("i8h", 310.0),
+        ("i8h_ring", 115.0),
+        ("i8h_a2a", 125.0),
+    )
+    for codec, dma_us in codec_timings:
         ring, _ = _fake_dma_ring(
             ws, sharded_min_bytes=0, all_reduce_min_bytes=512 << 10
         )
@@ -1929,12 +1957,13 @@ def test_ring_all_reduce_calibration_separates_i8_and_i8_ring_cache_keys(
         expected_winner = "dma_ring" if dma_us < 200.0 else "nccl"
         assert all(c == expected_winner for c in ring.curves["all_reduce"].choices)
 
-    assert sigs["i8"] != sigs["i8_ring"]
-    assert ":i8:" in sigs["i8"]
-    assert ":i8_ring:" in sigs["i8_ring"]
+    expected_codecs = {c for c, _ in codec_timings}
+    assert len(set(sigs.values())) == len(expected_codecs)
+    for codec in expected_codecs:
+        assert f":{codec}:" in sigs[codec]
     raw = json.loads(cache.read_text(encoding="utf-8"))
-    assert len(raw) == 2
-    assert {entry["key"]["ar_codec"] for entry in raw.values()} == {"i8", "i8_ring"}
+    assert len(raw) == len(expected_codecs)
+    assert {entry["key"]["ar_codec"] for entry in raw.values()} == expected_codecs
 
 
 def test_ring_calibration_and_signature_invalidate_on_b12x_transport_modes(
