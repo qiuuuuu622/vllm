@@ -11,7 +11,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
 import torch
 
 from vllm.triton_utils import HAS_TRITON
@@ -175,6 +174,22 @@ def deterministic_uniform_coin(
     return max(u, _MIN_COIN)
 
 
+def deterministic_uniform_coins_tensor(
+    seeds: torch.Tensor,  # [B] int64
+    positions: torch.Tensor,  # [B, K] int64
+    steps: torch.Tensor,  # [K] int64
+    use_block: bool,
+) -> torch.Tensor:
+    """Zero-sync vectorized rank-identical Uniform(0, 1] coins `[B, K]` fp64."""
+    s = seeds.to(torch.int64).unsqueeze(1)
+    if use_block:
+        s = s ^ (steps.to(torch.int64).unsqueeze(0) << 32)
+    zero = torch.zeros(1, dtype=torch.int64, device=seeds.device)
+    r32 = _murmur3_hash32_torch(s, positions.to(torch.int64), zero)
+    u = (r32.to(torch.float64) + 0.5) * 2.3283064365386963e-10
+    return u.clamp(min=_MIN_COIN)
+
+
 def _pack_id_as_fp32(ids: torch.Tensor) -> torch.Tensor:
     return ids.to(torch.int32).view(torch.float32)
 
@@ -273,37 +288,37 @@ def _local_stats_and_optional_topk(
     local_col = next_draft - layout.vocab_start
     in_shard = (next_draft >= 0) & (local_col >= 0) & (local_col < layout.valid_width)
 
-    if bool(in_shard.any()):
-        rows_in = torch.nonzero(in_shard, as_tuple=False).flatten()
-        cols_in = local_col.index_select(0, rows_in)
-        t_draft_logit.index_copy_(0, rows_in, scaled_t[rows_in, cols_in])
+    if layout.valid_width > 0 and num_logits > 0:
+        safe_col = local_col.clamp(0, layout.valid_width - 1)
+        gathered_t = scaled_t.gather(1, safe_col.unsqueeze(1)).squeeze(1)
+        t_draft_logit = torch.where(in_shard, gathered_t, -float("inf"))
 
-    if draft_logits is not None and layout.valid_width > 0:
-        stoch_non_bonus = non_bonus & (row_temp != 0.0)
-        if bool(stoch_non_bonus.any()):
-            nb_rows = torch.nonzero(stoch_non_bonus, as_tuple=False).flatten()
-            req_s = expanded_idx_mapping.index_select(0, nb_rows).to(torch.int64)
-            step_s = expanded_local_pos.index_select(0, nb_rows).to(torch.int64)
-            dt_s = row_draft_temp.index_select(0, nb_rows)
-            raw_d = draft_logits[req_s, step_s, : layout.valid_width].to(torch.float32)
-            raw_d = torch.where(
-                torch.isnan(raw_d), torch.tensor(-float("inf"), device=device), raw_d
+        if (
+            draft_logits is not None
+            and draft_logits.shape[0] > 0
+            and draft_logits.shape[1] > 0
+        ):
+            stoch_non_bonus = non_bonus & (row_temp != 0.0)
+            req_s = expanded_idx_mapping.to(torch.int64).clamp(
+                0, draft_logits.shape[0] - 1
             )
-            safe_dt = torch.where(dt_s != 0.0, dt_s, torch.ones_like(dt_s))
+            step_s = expanded_local_pos.to(torch.int64).clamp(
+                0, draft_logits.shape[1] - 1
+            )
+            raw_d = draft_logits[req_s, step_s, : layout.valid_width].to(torch.float32)
+            raw_d = torch.where(torch.isnan(raw_d), -float("inf"), raw_d)
+            safe_dt = torch.where(row_draft_temp != 0.0, row_draft_temp, 1.0)
             scaled_d = raw_d / safe_dt.unsqueeze(1)
             dm = scaled_d.amax(dim=-1)
             ds = torch.where(
                 scaled_d > -float("inf"), torch.exp(scaled_d - dm.unsqueeze(1)), 0.0
             ).sum(dim=-1)
-            d_max.index_copy_(0, nb_rows, dm)
-            d_sumexp.index_copy_(0, nb_rows, ds)
-            in_s_nb = in_shard.index_select(0, nb_rows)
-            if bool(in_s_nb.any()):
-                sub = torch.nonzero(in_s_nb, as_tuple=False).flatten()
-                d_vals = scaled_d[
-                    sub, local_col.index_select(0, nb_rows.index_select(0, sub))
-                ]
-                d_draft_logit.index_copy_(0, nb_rows.index_select(0, sub), d_vals)
+            d_max = torch.where(stoch_non_bonus, dm, -float("inf"))
+            d_sumexp = torch.where(stoch_non_bonus, ds, 0.0)
+            gathered_d = scaled_d.gather(1, safe_col.unsqueeze(1)).squeeze(1)
+            d_draft_logit = torch.where(
+                stoch_non_bonus & in_shard, gathered_d, -float("inf")
+            )
 
     stats = torch.stack(
         [
@@ -327,6 +342,152 @@ def _local_stats_and_optional_topk(
     return stats, scaled_t, k_send
 
 
+def _compute_cum_log_p_vectorized(
+    cu_num_logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    next_draft: torch.Tensor,
+    target_logprob: torch.Tensor,
+    draft_logprob: torch.Tensor,
+    num_logits: int,
+    num_speculative_steps: int,
+) -> torch.Tensor:
+    """Zero-sync vectorized `cum_log_p [num_logits]` FP32 (CPU & CUDA fallback)."""
+    device = cu_num_logits.device
+    num_reqs = int(cu_num_logits.shape[0]) - 1
+    if num_reqs == 0 or num_logits == 0 or num_speculative_steps == 0:
+        return torch.zeros(num_logits, dtype=torch.float32, device=device)
+
+    req_starts = cu_num_logits[:-1].to(torch.int64)
+    req_ends = cu_num_logits[1:].to(torch.int64)
+    req_n_draft = (req_ends - req_starts - 1).clamp(min=0)
+    steps = torch.arange(num_speculative_steps, dtype=torch.int64, device=device)
+    slot_valid = steps.unsqueeze(0) < req_n_draft.unsqueeze(1)
+    slot_li = (req_starts.unsqueeze(1) + steps.unsqueeze(0)).clamp(
+        max=max(num_logits - 1, 0)
+    )
+    slot_d_tok = torch.where(slot_valid, next_draft[slot_li], -1)
+    slot_t_lp = target_logprob[slot_li]
+    slot_d_lp = draft_logprob[slot_li]
+    is_greedy = temperature[idx_mapping.to(torch.int64)].to(torch.float32) == 0.0
+
+    slot_cum = torch.zeros(
+        (num_reqs, num_speculative_steps), dtype=torch.float32, device=device
+    )
+    log_p = torch.zeros(num_reqs, dtype=torch.float32, device=device)
+    for step in range(num_speculative_steps):
+        active = (~is_greedy) & slot_valid[:, step]
+        has_tok = active & (slot_d_tok[:, step] >= 0)
+        log_p = torch.where(
+            has_tok,
+            torch.clamp(log_p + (slot_t_lp[:, step] - slot_d_lp[:, step]), max=0.0),
+            log_p,
+        )
+        slot_cum[:, step] = torch.where(active, log_p, 0.0)
+
+    cum_buf = torch.zeros(num_logits + 1, dtype=torch.float32, device=device)
+    scatter_idx = torch.where(slot_valid, slot_li, num_logits).reshape(-1)
+    cum_buf.scatter_(0, scatter_idx, slot_cum.reshape(-1))
+    return cum_buf[:num_logits]
+
+
+def _rejection_accept_vectorized(
+    cu_num_logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    pos: torch.Tensor,
+    next_draft: torch.Tensor,
+    target_global_argmax: torch.Tensor,
+    target_logprob: torch.Tensor,
+    draft_logprob: torch.Tensor,
+    cum_log_p: torch.Tensor | None,
+    residual_mass: torch.Tensor | None,
+    uniform_coins: torch.Tensor | None,
+    sampled: torch.Tensor,
+    num_logits: int,
+    num_speculative_steps: int,
+    use_block_verification: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-sync vectorized mixed-batch rejection decision (CPU & CUDA fallback)."""
+    device = cu_num_logits.device
+    num_reqs = int(cu_num_logits.shape[0]) - 1
+    req_starts = cu_num_logits[:-1].to(torch.int64)
+    req_ends = cu_num_logits[1:].to(torch.int64)
+    req_states = idx_mapping.to(torch.int64)
+    is_greedy = temperature[req_states].to(torch.float32) == 0.0
+
+    if num_reqs == 0 or num_speculative_steps == 0 or num_logits == 0:
+        accepted_lens = torch.zeros(num_reqs, dtype=torch.int64, device=device)
+        resample_rows = req_starts
+        is_resample_bonus = torch.ones(num_reqs, dtype=torch.bool, device=device)
+        needs_resample = torch.ones(num_reqs, dtype=torch.bool, device=device)
+        return accepted_lens, resample_rows, is_resample_bonus, needs_resample
+
+    k_spec = num_speculative_steps
+    req_n_draft = (req_ends - req_starts - 1).clamp(min=0)
+    steps = torch.arange(k_spec, dtype=torch.int64, device=device)
+    slot_valid = steps.unsqueeze(0) < req_n_draft.unsqueeze(1)
+    slot_li = (req_starts.unsqueeze(1) + steps.unsqueeze(0)).clamp(max=num_logits - 1)
+    slot_d_tok = torch.where(slot_valid, next_draft[slot_li], -1)
+    slot_is_valid_tok = slot_valid & (slot_d_tok >= 0)
+    slot_t_arg = target_global_argmax[slot_li]
+
+    # Greedy requests.
+    g_acc = slot_is_valid_tok & (slot_t_arg == slot_d_tok)
+    g_prefix_acc = torch.cumprod(g_acc.to(torch.int64), dim=1).to(torch.bool)
+    g_acc_len = g_prefix_acc.sum(dim=1)
+    g_cols = torch.where(
+        slot_valid & (steps.unsqueeze(0) <= g_acc_len.unsqueeze(1)),
+        torch.where(g_prefix_acc, slot_d_tok, slot_t_arg),
+        0,
+    )
+
+    # Uniform coins [B, K] fp64 (exact mirror of deterministic_uniform_coin).
+    if uniform_coins is not None:
+        slot_u = uniform_coins[slot_li].to(torch.float64)
+    else:
+        slot_u = deterministic_uniform_coins_tensor(
+            seeds[req_states], pos[slot_li], steps, use_block_verification
+        )
+
+    if use_block_verification:
+        assert cum_log_p is not None and residual_mass is not None
+        slot_cum = cum_log_p[slot_li].to(torch.float64)
+        p_joint = torch.exp(slot_cum)
+        next_slot_li = (slot_li + 1).clamp(max=num_logits - 1)
+        has_next_step = (steps.unsqueeze(0) + 1) < req_n_draft.unsqueeze(1)
+        slot_next_d = torch.where(has_next_step, next_draft[next_slot_li], -1)
+        slot_rm_next = residual_mass[next_slot_li].to(torch.float64)
+        denom = slot_rm_next + 1.0 - p_joint
+        h_next = torch.where(denom > 0.0, slot_rm_next / denom.clamp(min=1e-38), 1.0)
+        h = torch.where(slot_next_d >= 0, h_next, p_joint)
+        prefix_valid = torch.cumprod(slot_is_valid_tok.to(torch.int64), dim=1).to(
+            torch.bool
+        )
+        block_hit = prefix_valid & (slot_u <= h)
+        stoch_acc_len = torch.where(block_hit, steps.unsqueeze(0) + 1, 0).amax(dim=1)
+        stoch_cols = torch.where(prefix_valid, slot_d_tok, 0)
+    else:
+        slot_t_lp = target_logprob[slot_li].to(torch.float64)
+        slot_d_lp = draft_logprob[slot_li].to(torch.float64)
+        s_acc = slot_is_valid_tok & (slot_t_lp > torch.log(slot_u) + slot_d_lp)
+        s_prefix_acc = torch.cumprod(s_acc.to(torch.int64), dim=1).to(torch.bool)
+        stoch_acc_len = s_prefix_acc.sum(dim=1)
+        stoch_cols = torch.where(
+            slot_is_valid_tok & (steps.unsqueeze(0) <= stoch_acc_len.unsqueeze(1)),
+            slot_d_tok,
+            0,
+        )
+
+    accepted_lens = torch.where(is_greedy, g_acc_len, stoch_acc_len)
+    sampled[:, :k_spec] = torch.where(is_greedy.unsqueeze(1), g_cols, stoch_cols)
+    resample_rows = req_starts + accepted_lens
+    is_resample_bonus = resample_rows == (req_ends - 1)
+    needs_resample = (~is_greedy) | is_resample_bonus
+    return accepted_lens, resample_rows, is_resample_bonus, needs_resample
+
+
 def vocab_sharded_rejection_sample(
     local_target_logits: torch.Tensor,  # [num_logits, shard_width]
     draft_logits_cache: DraftLogitsCache | None,
@@ -347,6 +508,8 @@ def vocab_sharded_rejection_sample(
     use_block_verification: bool = False,
     use_fp64: bool = False,
     k_tier: int = _DEFAULT_K_TIER,
+    need_top_p: bool | None = None,
+    sync_free_top_p: bool = False,
     uniform_coins: torch.Tensor
     | None = None,  # Optional [num_logits] fp32 for parity tests
     gumbel_noise_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
@@ -361,17 +524,19 @@ def vocab_sharded_rejection_sample(
     draft_logits = None if draft_logits_cache is None else draft_logits_cache.values
     has_draft_logits = draft_logits is not None
 
-    row_temp = temperature[expanded_idx_mapping.to(torch.int64)].to(torch.float32)
-    row_draft_temp = draft_temperature[expanded_idx_mapping.to(torch.int64)].to(
-        torch.float32
-    )
+    exp_idx_i64 = expanded_idx_mapping.to(torch.int64)
+    row_temp = temperature[exp_idx_i64].to(torch.float32)
+    row_draft_temp = draft_temperature[exp_idx_i64].to(torch.float32)
     row_top_p = (
-        top_p[expanded_idx_mapping.to(torch.int64)].to(torch.float32)
+        top_p[exp_idx_i64].to(torch.float32)
         if top_p is not None
         else torch.ones(num_logits, dtype=torch.float32, device=device)
     )
     topp_active = (row_temp != 0.0) & (row_top_p < 1.0)
-    need_top_p = bool(topp_active.any())
+    if need_top_p is None:
+        need_top_p_flag = False if top_p is None else bool(topp_active.any())
+    else:
+        need_top_p_flag = bool(need_top_p)
 
     # Identify bonus rows (last row of each request).
     is_bonus = torch.zeros(num_logits, dtype=torch.bool, device=device)
@@ -380,20 +545,59 @@ def vocab_sharded_rejection_sample(
         if num_logits > 1:
             is_bonus[:-1] = expanded_local_pos[1:] == 0
 
-    # --- Pass 1: Local stats (+ Tier-1 top-K if top_p < 1.0) -> 1 all_gather ---
-    packed_local, scaled_t, k_send = _local_stats_and_optional_topk(
-        local_target_logits,
-        draft_logits,
-        draft_sampled,
-        expanded_idx_mapping,
-        expanded_local_pos,
-        is_bonus,
-        row_temp,
-        row_draft_temp,
-        layout,
-        need_top_p,
-        k_tier,
+    use_triton_cuda = (
+        local_target_logits.is_cuda
+        and HAS_TRITON
+        and local_target_logits.stride(-1) == 1
+        and (draft_logits is None or draft_logits.stride(-1) == 1)
     )
+
+    # --- Pass 1: Local stats (+ Tier-1 top-K if top_p < 1.0) -> 1 all_gather ---
+    scaled_t: torch.Tensor | None = None
+    if use_triton_cuda:
+        from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection_kernels import (
+            launch_split_row_stats_triton,
+        )
+
+        packed_local = launch_split_row_stats_triton(
+            target_logits=local_target_logits,
+            draft_logits=draft_logits,
+            draft_sampled=draft_sampled,
+            expanded_idx_mapping=expanded_idx_mapping,
+            expanded_local_pos=expanded_local_pos,
+            temperature=temperature,
+            draft_temperature=draft_temperature,
+            vocab_start=layout.vocab_start,
+            valid_width=layout.valid_width,
+            vocab_size=layout.vocab_size,
+        )
+        k_send = 0
+        if need_top_p_flag:
+            k_send = min(k_tier, max(1, layout.shard_width))
+            scaled_t = scale_valid_shard_logits(
+                local_target_logits, row_temp, layout.valid_width
+            )
+            tk_vals, tk_ids = extract_local_topk(
+                scaled_t, layout.vocab_start, layout.vocab_size, k_send
+            )
+            packed_local = torch.cat(
+                [packed_local, tk_vals, _pack_id_as_fp32(tk_ids)], dim=-1
+            )
+    else:
+        packed_local, scaled_t, k_send = _local_stats_and_optional_topk(
+            local_target_logits,
+            draft_logits,
+            draft_sampled,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            is_bonus,
+            row_temp,
+            row_draft_temp,
+            layout,
+            need_top_p_flag,
+            k_tier,
+        )
+
     gathered = collective.all_gather(packed_local)  # [TP, N, 7 (+ 2*k_send)]
     g_stats = gathered[:, :, :7]
 
@@ -452,7 +656,7 @@ def vocab_sharded_rejection_sample(
         (num_logits,), layout.vocab_size, dtype=torch.int64, device=device
     )
     topp_used_fallback = False
-    if need_top_p:
+    if need_top_p_flag:
         g_tk_vals = gathered[:, :, 7 : 7 + k_send]
         g_tk_ids = _unpack_id_from_fp32(gathered[:, :, 7 + k_send : 7 + 2 * k_send])
         cutoff = compute_vocab_sharded_top_p(
@@ -468,6 +672,7 @@ def vocab_sharded_rejection_sample(
             collective=collective,
             gathered_tier1_topk=(g_tk_vals, g_tk_ids),
             k_tier=k_tier,
+            sync_free=sync_free_top_p,
         )
         tau_val = cutoff.tau_val
         tau_id = cutoff.tau_id
@@ -494,278 +699,338 @@ def vocab_sharded_rejection_sample(
         else torch.zeros(num_logits, dtype=torch.float32, device=device)
     )
 
-    # --- Block verification: cumulative_log_p + sharded residual_mass ---
-    cu_list = cu_num_logits.detach().cpu().tolist()
-    idx_list = idx_mapping.detach().cpu().tolist()
-    temp_list = temperature.detach().cpu().tolist()
-    seed_list = seeds.detach().cpu().tolist()
-    pos_list = pos.detach().cpu().tolist()
-    next_draft_list = next_draft.detach().cpu().tolist()
-    t_lp_list = target_logprob.detach().cpu().tolist()
-    d_lp_list = draft_logprob.detach().cpu().tolist()
-    t_argmax_list = target_global_argmax.detach().cpu().tolist()
-    coins_list = (
-        uniform_coins.detach().cpu().tolist() if uniform_coins is not None else None
-    )
-
+    # --- Block verification: cumulative_log_p + sharded residual_mass (zero sync) ---
     cum_log_p: torch.Tensor | None = None
     residual_mass: torch.Tensor | None = None
     if use_block_verification:
-        cum_vals = [0.0] * num_logits
-        for r in range(num_reqs):
-            s_i, e_i = cu_list[r], cu_list[r + 1]
-            if temp_list[idx_list[r]] == 0.0:
-                continue
-            log_p = 0.0
-            for step in range(e_i - s_i - 1):
-                li = s_i + step
-                if next_draft_list[li] >= 0:
-                    log_p = min(log_p + (t_lp_list[li] - d_lp_list[li]), 0.0)
-                cum_vals[li] = log_p
-        cum_log_p = torch.tensor(cum_vals, dtype=torch.float32, device=device)
+        if use_triton_cuda:
+            from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection_kernels import (
+                launch_sharded_block_residual_mass_triton,
+                launch_sharded_cum_log_p_triton,
+            )
+
+            cum_log_p = launch_sharded_cum_log_p_triton(
+                cu_num_logits,
+                idx_mapping,
+                temperature,
+                next_draft,
+                target_logprob,
+                draft_logprob,
+                num_logits,
+            )
+        else:
+            cum_log_p = _compute_cum_log_p_vectorized(
+                cu_num_logits,
+                idx_mapping,
+                temperature,
+                next_draft,
+                target_logprob,
+                draft_logprob,
+                num_logits,
+                num_speculative_steps,
+            )
 
         if draft_logits is not None:
-            local_rm = torch.zeros(num_logits, dtype=torch.float32, device=device)
-            if layout.valid_width > 0:
-                rm_rows = (
-                    (expanded_local_pos > 0)
-                    & (~is_bonus)
-                    & valid_draft
-                    & (row_temp != 0.0)
+            if use_triton_cuda:
+                local_rm = launch_sharded_block_residual_mass_triton(
+                    cum_log_p=cum_log_p,
+                    target_logits=local_target_logits,
+                    target_lse=target_lse,
+                    draft_logits=draft_logits,
+                    draft_lse=draft_lse,
+                    draft_sampled=draft_sampled,
+                    expanded_idx_mapping=expanded_idx_mapping,
+                    expanded_local_pos=expanded_local_pos,
+                    temperature=temperature,
+                    draft_temperature=draft_temperature,
+                    tau_val=tau_val,
+                    tau_id=tau_id,
+                    vocab_start=layout.vocab_start,
+                    valid_width=layout.valid_width,
+                    has_top_p=need_top_p_flag,
                 )
-                if bool(rm_rows.any()):
-                    r_idx = torch.nonzero(rm_rows, as_tuple=False).flatten()
-                    req_s = expanded_idx_mapping.index_select(0, r_idx).to(torch.int64)
-                    step_s = expanded_local_pos.index_select(0, r_idx).to(torch.int64)
-                    tx = scaled_t.index_select(0, r_idx)
-                    if need_top_p:
-                        gids = torch.arange(
+            else:
+                local_rm = torch.zeros(num_logits, dtype=torch.float32, device=device)
+                if (
+                    layout.valid_width > 0
+                    and num_logits > 1
+                    and draft_logits.shape[0] > 0
+                    and draft_logits.shape[1] > 0
+                ):
+                    assert scaled_t is not None
+                    rm_rows = (
+                        (expanded_local_pos > 0)
+                        & (~is_bonus)
+                        & valid_draft
+                        & (row_temp != 0.0)
+                    )
+                    req_s = exp_idx_i64.clamp(0, draft_logits.shape[0] - 1)
+                    step_s = expanded_local_pos.to(torch.int64).clamp(
+                        0, draft_logits.shape[1] - 1
+                    )
+                    tx_rm = scaled_t
+                    if need_top_p_flag:
+                        gids_rm = torch.arange(
                             layout.vocab_start,
                             layout.vocab_start + layout.valid_width,
                             dtype=torch.int64,
                             device=device,
                         ).unsqueeze(0)
-                        tv = tau_val.index_select(0, r_idx).unsqueeze(1)
-                        ti = tau_id.index_select(0, r_idx).unsqueeze(1)
-                        tx = torch.where(
-                            (tx > tv) | ((tx == tv) & (gids <= ti)), tx, -float("inf")
+                        tv_rm = tau_val.unsqueeze(1)
+                        ti_rm = tau_id.unsqueeze(1)
+                        tx_rm = torch.where(
+                            (tx_rm > tv_rm) | ((tx_rm == tv_rm) & (gids_rm <= ti_rm)),
+                            tx_rm,
+                            -float("inf"),
                         )
-                    dt_s = row_draft_temp.index_select(0, r_idx)
-                    dx = draft_logits[req_s, step_s, : layout.valid_width].to(
+                    raw_d_rm = draft_logits[req_s, step_s, : layout.valid_width].to(
                         torch.float32
-                    ) / dt_s.unsqueeze(1)
-                    p_prev = torch.exp(cum_log_p.index_select(0, r_idx - 1)).unsqueeze(
-                        1
                     )
-                    tlse = target_lse.index_select(0, r_idx).unsqueeze(1)
-                    dlse = draft_lse.index_select(0, r_idx).unsqueeze(1)
-                    m_b = torch.where(tx > -float("inf"), torch.exp(tx - tlse), 0.0)
-                    m_s = torch.where(dx > -float("inf"), torch.exp(dx - dlse), 0.0)
-                    local_rm.index_copy_(
-                        0, r_idx, torch.clamp(p_prev * m_b - m_s, min=0.0).sum(dim=-1)
+                    raw_d_rm = torch.where(
+                        torch.isnan(raw_d_rm), -float("inf"), raw_d_rm
                     )
+                    safe_dt_rm = torch.where(row_draft_temp != 0.0, row_draft_temp, 1.0)
+                    dx_rm = raw_d_rm / safe_dt_rm.unsqueeze(1)
+                    prev_idx = (row_arange - 1).clamp(min=0)
+                    p_prev = torch.exp(cum_log_p[prev_idx]).unsqueeze(1)
+                    m_b = torch.where(
+                        tx_rm > -float("inf"),
+                        torch.exp(tx_rm - target_lse.unsqueeze(1)),
+                        0.0,
+                    )
+                    m_s = torch.where(
+                        dx_rm > -float("inf"),
+                        torch.exp(dx_rm - draft_lse.unsqueeze(1)),
+                        0.0,
+                    )
+                    rm_all = torch.clamp(p_prev * m_b - m_s, min=0.0).sum(dim=-1)
+                    local_rm = torch.where(rm_rows, rm_all, 0.0)
             residual_mass = collective.all_reduce_sum(local_rm)
         else:
             # Closed-form one-hot residual mass: p_i * (1 - M_b(next_draft)).
-            row_temp_list = row_temp.detach().cpu().tolist()
-            is_bonus_list = is_bonus.detach().cpu().tolist()
-            exp_pos_list = expanded_local_pos.detach().cpu().tolist()
-            rm_vals = [0.0] * num_logits
-            for li in range(1, num_logits):
-                if (
-                    exp_pos_list[li] == 0
-                    or is_bonus_list[li]
-                    or row_temp_list[li] == 0.0
-                    or next_draft_list[li] < 0
-                ):
-                    continue
-                p_prev_val = float(np.exp(cum_vals[li - 1]))
-                m_b_val = float(np.exp(t_lp_list[li])) if t_lp_list[li] > -1e30 else 0.0
-                rm_vals[li] = p_prev_val * (1.0 - m_b_val)
-            residual_mass = torch.tensor(rm_vals, dtype=torch.float32, device=device)
+            residual_mass = torch.zeros(num_logits, dtype=torch.float32, device=device)
+            if num_logits > 1:
+                rm_mask = (
+                    (expanded_local_pos[1:] > 0)
+                    & (~is_bonus[1:])
+                    & (row_temp[1:] != 0.0)
+                    & (next_draft[1:] >= 0)
+                )
+                p_prev = torch.exp(cum_log_p[:-1])
+                t_lp_tail = target_logprob[1:]
+                m_b = torch.where(
+                    t_lp_tail > -1e30, torch.exp(t_lp_tail.clamp(min=-1e30)), 0.0
+                )
+                residual_mass[1:] = torch.where(rm_mask, p_prev * (1.0 - m_b), 0.0)
 
-    rm_list = (
-        residual_mass.detach().cpu().tolist() if residual_mass is not None else None
-    )
-    cum_list = cum_log_p.detach().cpu().tolist() if cum_log_p is not None else None
-
-    # --- Rejection decision (identical across all TP ranks, zero comms) ---
+    # --- Rejection decision (identical across all TP ranks, zero comms, zero sync) ---
     sampled = torch.zeros(
         (num_reqs, num_speculative_steps + 1), dtype=torch.int64, device=device
     )
-    accepted_lens = [0] * num_reqs
-    for r in range(num_reqs):
-        s_i, e_i = cu_list[r], cu_list[r + 1]
-        n_draft = e_i - s_i - 1
-        req_state = idx_list[r]
-        temp_r = temp_list[req_state]
-        seed_r = seed_list[req_state]
-        is_greedy = temp_r == 0.0
-        acc_len = 0
-        verifying = True
-        for step in range(n_draft):
-            li = s_i + step
-            d_tok = next_draft_list[li]
-            is_valid = d_tok >= 0
-            if not is_greedy:
-                verifying = verifying and is_valid
-            if not verifying:
-                continue
-            u = (
-                coins_list[li]
-                if coins_list is not None
-                else deterministic_uniform_coin(
-                    seed_r, pos_list[li], step, use_block_verification
-                )
+    if num_speculative_steps == 0 or num_reqs == 0 or num_logits == 0:
+        accepted_lens = torch.zeros(num_reqs, dtype=torch.int64, device=device)
+        resample_rows = cu_num_logits[:-1].to(torch.int64)
+        is_resample_bonus = torch.ones(num_reqs, dtype=torch.bool, device=device)
+        needs_resample = torch.ones(num_reqs, dtype=torch.bool, device=device)
+    elif use_triton_cuda:
+        from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection_kernels import (
+            launch_sharded_rejection_accept_triton,
+        )
+
+        (
+            accepted_lens,
+            resample_rows,
+            is_resample_bonus,
+            needs_resample,
+        ) = launch_sharded_rejection_accept_triton(
+            cu_num_logits=cu_num_logits,
+            idx_mapping=idx_mapping,
+            temperature=temperature,
+            seeds=seeds,
+            pos=pos,
+            next_draft=next_draft,
+            target_argmax=target_global_argmax,
+            target_logprob=target_logprob,
+            draft_logprob=draft_logprob,
+            cum_log_p=cum_log_p,
+            residual_mass=residual_mass,
+            uniform_coins=uniform_coins,
+            sampled=sampled,
+            use_block_verification=use_block_verification,
+        )
+    else:
+        (
+            accepted_lens,
+            resample_rows,
+            is_resample_bonus,
+            needs_resample,
+        ) = _rejection_accept_vectorized(
+            cu_num_logits=cu_num_logits,
+            idx_mapping=idx_mapping,
+            temperature=temperature,
+            seeds=seeds,
+            pos=pos,
+            next_draft=next_draft,
+            target_global_argmax=target_global_argmax,
+            target_logprob=target_logprob,
+            draft_logprob=draft_logprob,
+            cum_log_p=cum_log_p,
+            residual_mass=residual_mass,
+            uniform_coins=uniform_coins,
+            sampled=sampled,
+            num_logits=num_logits,
+            num_speculative_steps=num_speculative_steps,
+            use_block_verification=use_block_verification,
+        )
+
+    # --- Sharded Resample / Bonus step (1 tiny [num_reqs, 2] all_gather, zero sync) ---
+    score_dtype = torch.float64 if use_fp64 else torch.float32
+    if use_triton_cuda and gumbel_noise_fn is None:
+        from vllm.v1.worker.gpu.spec_decode.vocab_shard_rejection_kernels import (
+            launch_sharded_resample_gumbel_triton,
+        )
+
+        local_r_score, local_r_id = launch_sharded_resample_gumbel_triton(
+            target_logits=local_target_logits,
+            draft_logits=draft_logits,
+            resample_rows=resample_rows,
+            idx_mapping=idx_mapping,
+            accepted_lens=accepted_lens,
+            is_bonus=is_resample_bonus,
+            needs_resample=needs_resample,
+            next_draft=next_draft,
+            pos=pos,
+            temperature=temperature,
+            draft_temperature=draft_temperature,
+            seeds=seeds,
+            target_lse=target_lse,
+            draft_lse=draft_lse,
+            cum_log_p=cum_log_p,
+            tau_val=tau_val,
+            tau_id=tau_id,
+            vocab_start=layout.vocab_start,
+            valid_width=layout.valid_width,
+            vocab_size=layout.vocab_size,
+            has_top_p=need_top_p_flag,
+            use_block_verification=use_block_verification,
+            use_fp64=use_fp64,
+        )
+    else:
+        local_r_score = torch.full(
+            (num_reqs,), -float("inf"), dtype=score_dtype, device=device
+        )
+        local_r_id = torch.full(
+            (num_reqs,), layout.vocab_size, dtype=torch.int64, device=device
+        )
+        if layout.valid_width > 0 and num_reqs > 0 and num_logits > 0:
+            req_states = idx_mapping.to(torch.int64)
+            act_pos = pos[resample_rows].to(torch.int64)
+            act_seeds = seeds[req_states].to(torch.int64)
+            act_temp = temperature[req_states].to(torch.float32)
+            gids = torch.arange(
+                layout.vocab_start,
+                layout.vocab_start + layout.valid_width,
+                dtype=torch.int64,
+                device=device,
             )
-            if is_greedy:
-                t_arg = t_argmax_list[li]
-                accepted = is_valid and (t_arg == d_tok)
-                sampled[r, step] = d_tok if accepted else t_arg
-                verifying = accepted
-                if accepted:
-                    acc_len += 1
-            elif use_block_verification:
-                assert cum_list is not None and rm_list is not None
-                p_joint = float(np.exp(cum_list[li]))
-                next_d = next_draft_list[li + 1] if step < n_draft - 1 else -1
-                if next_d >= 0:
-                    rm_next = rm_list[li + 1]
-                    denom = rm_next + 1.0 - p_joint
-                    h = (rm_next / denom) if denom > 0.0 else 1.0
-                else:
-                    h = p_joint
-                if u <= h:
-                    acc_len = step + 1
-                sampled[r, step] = d_tok
+            if scaled_t is not None:
+                tx = scaled_t[resample_rows]
             else:
-                accepted = is_valid and (
-                    t_lp_list[li] > float(np.log(u)) + d_lp_list[li]
+                tx = scale_valid_shard_logits(
+                    local_target_logits[resample_rows], act_temp, layout.valid_width
                 )
-                sampled[r, step] = d_tok
-                verifying = accepted
-                if accepted:
-                    acc_len += 1
-        accepted_lens[r] = acc_len
+            if need_top_p_flag:
+                tv = tau_val[resample_rows].unsqueeze(1)
+                ti = tau_id[resample_rows].unsqueeze(1)
+                tx = torch.where(
+                    (tx > tv) | ((tx == tv) & (gids.unsqueeze(0) <= ti)),
+                    tx,
+                    -float("inf"),
+                )
 
-    # --- Sharded Resample / Bonus step (1 tiny [num_reqs, 2] all_gather) ---
-    resample_rows = [cu_list[r] + accepted_lens[r] for r in range(num_reqs)]
-    needs_resample = [
-        (temp_list[idx_list[r]] != 0.0) or (resample_rows[r] == cu_list[r + 1] - 1)
-        for r in range(num_reqs)
-    ]
-    local_r_score = torch.full(
-        (num_reqs,),
-        -float("inf"),
-        dtype=torch.float64 if use_fp64 else torch.float32,
-        device=device,
-    )
-    local_r_id = torch.full(
-        (num_reqs,), layout.vocab_size, dtype=torch.int64, device=device
-    )
-
-    if layout.valid_width > 0 and any(needs_resample):
-        active_reqs = [r for r in range(num_reqs) if needs_resample[r]]
-        act_rows = torch.tensor(
-            [resample_rows[r] for r in active_reqs], dtype=torch.int64, device=device
-        )
-        act_states = torch.tensor(
-            [idx_list[r] for r in active_reqs], dtype=torch.int64, device=device
-        )
-        act_pos = pos.index_select(0, act_rows).to(torch.int64)
-        act_seeds = seeds.index_select(0, act_states).to(torch.int64)
-        act_temp = temperature.index_select(0, act_states).to(torch.float32)
-        gids = torch.arange(
-            layout.vocab_start,
-            layout.vocab_start + layout.valid_width,
-            dtype=torch.int64,
-            device=device,
-        )
-        tx = scaled_t.index_select(0, act_rows)
-        if need_top_p:
-            tv = tau_val.index_select(0, act_rows).unsqueeze(1)
-            ti = tau_id.index_select(0, act_rows).unsqueeze(1)
-            tx = torch.where(
-                (tx > tv) | ((tx == tv) & (gids.unsqueeze(0) <= ti)), tx, -float("inf")
-            )
-
-        res_logits = tx.clone()
-        for k_i, r in enumerate(active_reqs):
-            r_row = resample_rows[r]
-            is_b = r_row == cu_list[r + 1] - 1
-            rej_tok = next_draft_list[r_row]
-            if is_b or rej_tok < 0:
-                continue
-            if has_draft_logits:
-                assert draft_logits is not None
-                req_state = idx_list[r]
-                step_i = accepted_lens[r]
-                dt_r = float(draft_temperature[req_state].item())
-                dt_r = dt_r if dt_r != 0.0 else 1.0
-                dx = draft_logits[req_state, step_i, : layout.valid_width].to(
+            rej_tok = next_draft[resample_rows]
+            is_rej_residual = needs_resample & (~is_resample_bonus) & (rej_tok >= 0)
+            if (
+                has_draft_logits
+                and draft_logits is not None
+                and draft_logits.shape[0] > 0
+                and draft_logits.shape[1] > 0
+            ):
+                safe_req = req_states.clamp(0, draft_logits.shape[0] - 1)
+                safe_step = accepted_lens.clamp(0, draft_logits.shape[1] - 1)
+                dt_r = draft_temperature[req_states].to(torch.float32)
+                safe_dt = torch.where(dt_r != 0.0, dt_r, 1.0)
+                dx = draft_logits[safe_req, safe_step, : layout.valid_width].to(
                     torch.float32
                 )
-                dx = torch.where(torch.isnan(dx), -float("inf"), dx) / dt_r
-                tlp = tx[k_i] - target_lse[r_row]
-                if use_block_verification and step_i > 0:
+                dx = torch.where(
+                    torch.isnan(dx), -float("inf"), dx
+                ) / safe_dt.unsqueeze(1)
+                tlp = tx - target_lse[resample_rows].unsqueeze(1)
+                if use_block_verification:
                     assert cum_log_p is not None
-                    tlp = tlp + cum_log_p[r_row - 1]
-                dlp = dx - draft_lse[r_row]
-                # Guard -inf - (-inf) -> NaN.
-                t_fin = tx[k_i] > -float("inf")
-                ratio = torch.where(t_fin, torch.exp(dlp - tlp), torch.ones_like(tlp))
-                res_logits[k_i] = torch.where(
+                    prev_row = (resample_rows - 1).clamp(min=0)
+                    prev_cum = torch.where(accepted_lens > 0, cum_log_p[prev_row], 0.0)
+                    tlp = tlp + prev_cum.unsqueeze(1)
+                dlp = dx - draft_lse[resample_rows].unsqueeze(1)
+                t_fin = tx > -float("inf")
+                ratio = torch.where(t_fin, torch.exp(dlp - tlp), 1.0)
+                res_cand = torch.where(
                     t_fin & (ratio < 1.0),
                     tlp + torch.log1p(-ratio.clamp(max=1.0 - 1e-7)),
                     -float("inf"),
                 )
+                res_logits = torch.where(is_rej_residual.unsqueeze(1), res_cand, tx)
             else:
-                res_logits[k_i] = torch.where(gids != rej_tok, tx[k_i], -float("inf"))
+                res_cand = torch.where(
+                    gids.unsqueeze(0) != rej_tok.unsqueeze(1), tx, -float("inf")
+                )
+                res_logits = torch.where(is_rej_residual.unsqueeze(1), res_cand, tx)
 
-        noise = (
-            gumbel_noise_fn(act_seeds, act_pos, gids)
-            if gumbel_noise_fn is not None
-            else deterministic_gumbel_noise(
-                act_seeds, act_pos, gids, is_drafting=False, use_fp64=use_fp64
+            noise = (
+                gumbel_noise_fn(act_seeds, act_pos, gids)
+                if gumbel_noise_fn is not None
+                else deterministic_gumbel_noise(
+                    act_seeds, act_pos, gids, is_drafting=False, use_fp64=use_fp64
+                )
             )
-        )
-        res_cast = res_logits.to(noise.dtype)
-        is_stoch = (act_temp != 0.0).unsqueeze(1)
-        scored = torch.where(
-            is_stoch,
-            torch.where(res_cast > -float("inf"), res_cast + noise, -float("inf")),
-            res_cast,
-        )
-        best_s, best_col = scored.max(dim=-1)
-        best_gid = torch.where(
-            best_s > -float("inf"),
-            best_col.to(torch.int64) + layout.vocab_start,
-            layout.vocab_size,
-        )
-        act_t = torch.tensor(active_reqs, dtype=torch.int64, device=device)
-        local_r_score.index_copy_(0, act_t, best_s)
-        local_r_id.index_copy_(0, act_t, best_gid)
+            res_cast = res_logits.to(noise.dtype)
+            is_stoch = (act_temp != 0.0).unsqueeze(1)
+            scored = torch.where(
+                is_stoch,
+                torch.where(res_cast > -float("inf"), res_cast + noise, -float("inf")),
+                res_cast,
+            )
+            best_s, best_col = scored.max(dim=-1)
+            best_gid = torch.where(
+                best_s > -float("inf"),
+                best_col.to(torch.int64) + layout.vocab_start,
+                layout.vocab_size,
+            )
+            local_r_score = torch.where(needs_resample, best_s, -float("inf"))
+            local_r_id = torch.where(needs_resample, best_gid, layout.vocab_size)
 
     g_r_scores, g_r_ids = _all_gather_score_id_pair(
         local_r_score, local_r_id, collective
     )
     win_scores, win_ids = _reduce_gathered_score_id(g_r_scores, g_r_ids)
 
-    num_sampled = torch.empty(num_reqs, dtype=torch.int32, device=device)
-    win_scores_list = win_scores.detach().cpu().tolist()
-    win_ids_list = win_ids.detach().cpu().tolist()
-    for r in range(num_reqs):
-        acc_len = accepted_lens[r]
-        num_sampled[r] = acc_len + 1
-        if not needs_resample[r]:
-            continue
-        r_row = resample_rows[r]
-        is_b = r_row == cu_list[r + 1] - 1
-        if win_scores_list[r] == -float("inf"):
-            # Empty residual or all-NaN/-inf bonus row: never emit sentinel vocab_size.
-            sampled[r, acc_len] = t_argmax_list[r_row] if not is_b else 0
-        else:
-            sampled[r, acc_len] = min(max(win_ids_list[r], 0), layout.vocab_size - 1)
+    num_sampled = (accepted_lens + 1).to(torch.int32)
+    if num_reqs > 0 and num_logits > 0:
+        # Empty residual or all-NaN/-inf bonus row: never emit sentinel vocab_size.
+        fallback_tok = torch.where(
+            is_resample_bonus, 0, target_global_argmax[resample_rows]
+        )
+        final_tok = torch.where(
+            win_scores > -float("inf"),
+            win_ids.clamp(0, layout.vocab_size - 1),
+            fallback_tok,
+        )
+        req_arange = torch.arange(num_reqs, dtype=torch.int64, device=device)
+        existing_tok = sampled[req_arange, accepted_lens]
+        sampled[req_arange, accepted_lens] = torch.where(
+            needs_resample, final_tok, existing_tok
+        )
 
     return VocabShardVerifyResult(
         sampled=sampled,
@@ -792,6 +1057,8 @@ def vocab_sharded_sample(
     top_p: torch.Tensor | None = None,
     use_fp64: bool = False,
     k_tier: int = _DEFAULT_K_TIER,
+    need_top_p: bool | None = None,
+    sync_free_top_p: bool = False,
     gumbel_noise_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
     | None = None,
 ) -> tuple[torch.Tensor, bool]:
@@ -821,6 +1088,8 @@ def vocab_sharded_sample(
         use_block_verification=False,
         use_fp64=use_fp64,
         k_tier=k_tier,
+        need_top_p=need_top_p,
+        sync_free_top_p=sync_free_top_p,
         gumbel_noise_fn=gumbel_noise_fn,
     )
     return res.sampled[:, 0], res.topp_used_fallback
@@ -899,7 +1168,7 @@ def vocab_sharded_markov_step_sample(
             cache_dtype
         )
         valid_req = idx_map >= 0
-        if draft_logits_cache is not None and bool(valid_req.any()):
+        if draft_logits_cache is not None:
             v_rows = torch.nonzero(valid_req, as_tuple=False).flatten()
             req_slots = idx_map.index_select(0, v_rows).to(torch.int64)
             draft_logits_cache.values[req_slots, step, : layout.valid_width] = (

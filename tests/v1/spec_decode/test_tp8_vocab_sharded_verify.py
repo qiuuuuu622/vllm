@@ -1320,3 +1320,500 @@ def test_sharded_markov_triton_forwards_noncontiguous_strides(monkeypatch) -> No
     #            sample_pos, sample_pos_stride, ...
     assert markov_args[5] == n_spec
     assert markov_args[7] == n_spec
+
+
+def _forbid_host_syncs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail immediately on any GPU->CPU sync (.item/.tolist/.cpu/bool/nonzero)."""
+
+    def _boom(name: str):
+        def _fn(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(f"Forbidden GPU->CPU sync primitive called: {name}")
+
+        return _fn
+
+    monkeypatch.setattr(torch.Tensor, "item", _boom("Tensor.item"))
+    monkeypatch.setattr(torch.Tensor, "tolist", _boom("Tensor.tolist"))
+    monkeypatch.setattr(torch.Tensor, "cpu", _boom("Tensor.cpu"))
+    monkeypatch.setattr(torch.Tensor, "__bool__", _boom("Tensor.__bool__"))
+    monkeypatch.setattr(torch, "nonzero", _boom("torch.nonzero"))
+
+
+@pytest.mark.parametrize("use_block", [False, True])
+@pytest.mark.parametrize("has_draft_logits", [True, False])
+@pytest.mark.parametrize("with_top_p", [False, True])
+def test_vocab_sharded_verify_zero_host_syncs(
+    monkeypatch: pytest.MonkeyPatch,
+    use_block: bool,
+    has_draft_logits: bool,
+    with_top_p: bool,
+) -> None:
+    """Regression for #49: hot-path vocab_sharded_rejection_sample and
+    vocab_sharded_sample must perform ZERO GPU->CPU syncs (.item/.tolist/.cpu/
+    bool(tensor)/torch.nonzero) across greedy, stochastic, block, and top_p."""
+    tp_size = 4
+    vocab_size = 517
+    k_spec = 4
+    num_reqs = 5
+    layouts = _make_layouts(vocab_size, tp_size)
+
+    g = torch.Generator().manual_seed(777)
+    n_drafts = [4, 3, 4, 2, 4]
+    cu_list = [0]
+    for nd in n_drafts:
+        cu_list.append(cu_list[-1] + nd + 1)
+    num_logits = cu_list[-1]
+    cu = torch.tensor(cu_list, dtype=torch.int32)
+    idx_map = torch.arange(num_reqs, dtype=torch.int32)
+    exp_idx = torch.tensor(
+        [r for r, nd in enumerate(n_drafts) for _ in range(nd + 1)], dtype=torch.int32
+    )
+    exp_pos = torch.tensor(
+        [s for nd in n_drafts for s in range(nd + 1)], dtype=torch.int32
+    )
+    pos = torch.arange(100, 100 + num_logits, dtype=torch.int64)
+    temps = torch.tensor([0.0, 0.8, 1.0, 0.7, 0.0], dtype=torch.float32)
+    draft_temps = torch.tensor([0.0, 0.8, 0.9, 0.7, 0.0], dtype=torch.float32)
+    top_p = (
+        torch.tensor([1.0, 0.9, 0.95, 0.85, 0.9], dtype=torch.float32)
+        if with_top_p
+        else torch.ones(num_reqs, dtype=torch.float32)
+    )
+    seeds = torch.tensor([11, 22, 33, 44, 55], dtype=torch.int64)
+
+    target_full = torch.randn(
+        (num_logits, vocab_size), generator=g, dtype=torch.float32
+    )
+    # Mix peaked and flat rows when top_p is active to exercise both Tier-1 and Tier-2.
+    target_full[0::2, :6] += 6.0
+    target_full[1::2] *= 0.2
+    target_full = target_full.to(torch.bfloat16)
+    t_shards = _slice_vocab_shards(target_full, layouts)
+
+    draft_sampled = torch.randint(
+        0, vocab_size, (num_logits,), generator=g, dtype=torch.int64
+    )
+    # Inject an invalid (-1) draft token mid-request to exercise placeholder rejection.
+    draft_sampled[cu_list[2] + 2] = -1
+
+    d_full = (
+        torch.randn((num_reqs, k_spec, vocab_size), generator=g, dtype=torch.bfloat16)
+        if has_draft_logits
+        else None
+    )
+    d_caches: list[DraftLogitsCache | None] = [None] * tp_size
+    if d_full is not None:
+        for r, lay in enumerate(layouts):
+            cache = DraftLogitsCache(
+                num_reqs,
+                k_spec,
+                lay.shard_width,
+                dtype=torch.bfloat16,
+                fill=-float("inf"),
+                device="cpu",
+                vocab_sharded=True,
+                vocab_start=lay.vocab_start,
+                valid_vocab_width=lay.valid_width,
+            )
+            if lay.valid_width > 0:
+                cache.values[:, :, : lay.valid_width] = d_full[
+                    :, :, lay.vocab_start : lay.vocab_start + lay.valid_width
+                ]
+            d_caches[r] = cache
+
+    # Compute ground-truth full-vocab reference before arming sync guard.
+    ref = _full_vocab_reference_rejection_sample(
+        full_target_logits=target_full,
+        full_draft_logits=d_full,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu,
+        pos=pos,
+        idx_mapping=idx_map,
+        expanded_idx_mapping=exp_idx,
+        expanded_local_pos=exp_pos,
+        temperature=temps,
+        seeds=seeds,
+        num_speculative_steps=k_spec,
+        top_p=top_p if with_top_p else None,
+        draft_temperature=draft_temps,
+        use_block_verification=use_block,
+    )
+
+    # Arm strict zero-sync guard across the entire verification + sampling call.
+    with monkeypatch.context() as mp:
+        _forbid_host_syncs(mp)
+
+        def run_verify(r: int, coll):
+            return vocab_sharded_rejection_sample(
+                local_target_logits=t_shards[r],
+                draft_logits_cache=d_caches[r],
+                draft_sampled=draft_sampled,
+                cu_num_logits=cu,
+                pos=pos,
+                idx_mapping=idx_map,
+                expanded_idx_mapping=exp_idx,
+                expanded_local_pos=exp_pos,
+                temperature=temps,
+                seeds=seeds,
+                num_speculative_steps=k_spec,
+                layout=layouts[r],
+                collective=coll,
+                top_p=top_p if with_top_p else None,
+                draft_temperature=draft_temps,
+                use_block_verification=use_block,
+                need_top_p=with_top_p,
+                sync_free_top_p=True,
+            )
+
+        v_outs, _ = _run_tp(tp_size, run_verify)
+
+        def run_single(r: int, coll):
+            return vocab_sharded_sample(
+                local_logits=t_shards[r][:num_reqs],
+                idx_mapping=idx_map,
+                pos=pos[:num_reqs],
+                temperature=temps,
+                seeds=seeds,
+                layout=layouts[r],
+                collective=coll,
+                top_p=top_p if with_top_p else None,
+                need_top_p=with_top_p,
+                sync_free_top_p=True,
+            )
+
+        s_outs, _ = _run_tp(tp_size, run_single)
+
+    got = v_outs[0]
+    for r in range(1, tp_size):
+        assert torch.equal(v_outs[r].sampled, got.sampled)
+        assert torch.equal(v_outs[r].num_sampled, got.num_sampled)
+        assert torch.equal(s_outs[r][0], s_outs[0][0])
+    assert torch.equal(got.num_sampled, ref.num_sampled)
+    for r in range(num_reqs):
+        ns = int(ref.num_sampled[r].item())
+        assert torch.equal(got.sampled[r, :ns], ref.sampled[r, :ns])
+
+
+@pytest.mark.parametrize(
+    "regime", ["peaked_tier1", "flat_tier2", "ties_boundary", "open_tail"]
+)
+def test_compute_vocab_sharded_top_p_sync_free_parity(
+    monkeypatch: pytest.MonkeyPatch, regime: str
+) -> None:
+    """`compute_vocab_sharded_top_p(..., sync_free=True)` matches FP64 exact
+    post-top-p LSE across all 4 regimes with ZERO GPU->CPU syncs."""
+    tp_size = 8
+    vocab_size = 2053
+    rows = 6
+    layouts = _make_layouts(vocab_size, tp_size)
+    g = torch.Generator().manual_seed(1234 + hash(regime) % 1000)
+    temps = torch.tensor([0.7, 1.0, 0.85, 1.2, 0.6, 1.0], dtype=torch.float32)
+    top_p = torch.tensor([0.9, 0.95, 0.85, 0.92, 0.8, 0.99], dtype=torch.float32)
+
+    if regime == "peaked_tier1":
+        logits = torch.full((rows, vocab_size), -10.0, dtype=torch.bfloat16)
+        for r in range(rows):
+            idx = torch.randperm(vocab_size, generator=g)[:8]
+            logits[r, idx] = torch.linspace(8.0, 2.0, 8, dtype=torch.bfloat16)
+    elif regime == "flat_tier2":
+        logits = (torch.randn((rows, vocab_size), generator=g) * 0.25).to(
+            torch.bfloat16
+        )
+    elif regime == "ties_boundary":
+        logits = torch.full((rows, vocab_size), -20.0, dtype=torch.bfloat16)
+        logits[:, 0:4] = 5.0
+        logits[:, 100:600] = 2.0
+    else:
+        logits = torch.full((rows, vocab_size), -17.0, dtype=torch.bfloat16)
+        logits[:, 0:10] = 0.0
+        top_p = torch.full((rows,), 0.999999, dtype=torch.float32)
+
+    shards = _slice_vocab_shards(logits, layouts)
+    scaled_full = logits.to(torch.float32) / temps.unsqueeze(1)
+    ref_filtered = _exact_top_p_reference(scaled_full, top_p)
+    ref_post_lse = torch.logsumexp(ref_filtered.to(torch.float64), dim=-1).to(
+        torch.float32
+    )
+    gmax_full = scaled_full.amax(dim=-1)
+    glse_full = torch.logsumexp(scaled_full, dim=-1)
+    active = torch.ones(rows, dtype=torch.bool)
+
+    with monkeypatch.context() as mp:
+        _forbid_host_syncs(mp)
+
+        def run_rank(r: int, coll):
+            lay = layouts[r]
+            return compute_vocab_sharded_top_p(
+                local_logits=shards[r],
+                row_temp=temps,
+                global_max=gmax_full,
+                global_lse=glse_full,
+                row_top_p=top_p,
+                active_mask=active,
+                vocab_start=lay.vocab_start,
+                valid_width=lay.valid_width,
+                vocab_size=vocab_size,
+                collective=coll,
+                sync_free=True,
+            )
+
+        rank_outs, _ = _run_tp(tp_size, run_rank)
+
+    c0 = rank_outs[0]
+    for r in range(1, tp_size):
+        assert torch.equal(rank_outs[r].tau_val, c0.tau_val)
+        assert torch.equal(rank_outs[r].tau_id, c0.tau_id)
+        assert torch.equal(rank_outs[r].post_lse, c0.post_lse)
+    torch.testing.assert_close(c0.post_lse, ref_post_lse, rtol=1e-5, atol=1e-5)
+
+
+def test_vocab_sharded_triton_launchers_zero_sync_and_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all new CUDA Triton launchers perform zero host syncs and emit
+    correct grid dimensions and constexpr flags."""
+    from vllm.v1.worker.gpu.spec_decode import vocab_shard_rejection_kernels as kernels
+
+    recorded: list[tuple[str, Any, tuple[Any, ...], dict[str, Any]]] = []
+
+    def _rec(name: str):
+        class _K:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    recorded.append((name, grid, args, kwargs))
+
+                return _launch
+
+        return _K()
+
+    monkeypatch.setattr(kernels, "split_for_rows", lambda *_a: 4)
+    monkeypatch.setattr(kernels, "_split_row_stats_part_kernel", _rec("stats_part"))
+    monkeypatch.setattr(kernels, "_split_row_stats_finish_kernel", _rec("stats_fin"))
+    monkeypatch.setattr(kernels, "_sharded_cum_log_p_kernel", _rec("cum_log_p"))
+    monkeypatch.setattr(
+        kernels, "_sharded_block_residual_mass_kernel", _rec("block_rm")
+    )
+    monkeypatch.setattr(kernels, "_sharded_rejection_accept_kernel", _rec("accept"))
+    monkeypatch.setattr(kernels, "_sharded_resample_gumbel_kernel", _rec("resample"))
+    monkeypatch.setattr(kernels, "_sharded_block_argmax_reduce_kernel", _rec("reduce"))
+
+    num_reqs, k_spec, num_logits, shard_w = 4, 3, 16, 2048
+    t_logits = torch.zeros((num_logits, shard_w), dtype=torch.bfloat16)
+    d_logits = torch.zeros((8, k_spec, shard_w), dtype=torch.bfloat16)
+    draft_s = torch.zeros(num_logits, dtype=torch.int64)
+    cu = torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32)
+    idx = torch.arange(num_reqs, dtype=torch.int32)
+    exp_idx = torch.arange(num_logits, dtype=torch.int32) // 4
+    exp_pos = torch.arange(num_logits, dtype=torch.int32) % 4
+    temps = torch.ones(8, dtype=torch.float32)
+    seeds = torch.ones(8, dtype=torch.int64)
+    pos = torch.arange(num_logits, dtype=torch.int64)
+    f32_n = torch.zeros(num_logits, dtype=torch.float32)
+    i64_n = torch.zeros(num_logits, dtype=torch.int64)
+    sampled = torch.zeros((num_reqs, k_spec + 1), dtype=torch.int64)
+
+    with monkeypatch.context() as mp:
+        _forbid_host_syncs(mp)
+        stats = kernels.launch_split_row_stats_triton(
+            t_logits,
+            d_logits,
+            draft_s,
+            exp_idx,
+            exp_pos,
+            temps,
+            temps,
+            0,
+            shard_w,
+            8192,
+        )
+        cum = kernels.launch_sharded_cum_log_p_triton(
+            cu, idx, temps, i64_n, f32_n, f32_n, num_logits
+        )
+        rm = kernels.launch_sharded_block_residual_mass_triton(
+            cum,
+            t_logits,
+            f32_n,
+            d_logits,
+            f32_n,
+            draft_s,
+            exp_idx,
+            exp_pos,
+            temps,
+            temps,
+            f32_n,
+            i64_n,
+            0,
+            shard_w,
+            has_top_p=True,
+        )
+        acc, r_rows, is_b, needs_r = kernels.launch_sharded_rejection_accept_triton(
+            cu,
+            idx,
+            temps,
+            seeds,
+            pos,
+            i64_n,
+            i64_n,
+            f32_n,
+            f32_n,
+            cum,
+            rm,
+            None,
+            sampled,
+            use_block_verification=True,
+        )
+        score, tok_id = kernels.launch_sharded_resample_gumbel_triton(
+            t_logits,
+            d_logits,
+            r_rows,
+            idx,
+            acc,
+            is_b,
+            needs_r,
+            i64_n,
+            pos,
+            temps,
+            temps,
+            seeds,
+            f32_n,
+            f32_n,
+            cum,
+            f32_n,
+            i64_n,
+            0,
+            shard_w,
+            8192,
+            has_top_p=True,
+            use_block_verification=True,
+            use_fp64=False,
+        )
+
+    assert stats.shape == (num_logits, 7)
+    assert cum.shape == (num_logits,)
+    assert rm.shape == (num_logits,)
+    assert score.shape == (num_reqs,) and tok_id.shape == (num_reqs,)
+    names = [r[0] for r in recorded]
+    assert names == [
+        "stats_part",
+        "stats_fin",
+        "cum_log_p",
+        "block_rm",
+        "accept",
+        "resample",
+        "reduce",
+    ]
+    assert recorded[0][1] == (num_logits, 4)
+    assert recorded[0][3]["HAS_DRAFT_LOGITS"] is True
+    assert recorded[0][3]["COMPUTE_BONUS_STATS"] is True
+    assert recorded[4][1] == (num_reqs,)
+    assert recorded[4][3]["USE_BLOCK_VERIFICATION"] is True
+    assert recorded[4][3]["HAS_UNIFORM_COINS"] is False
+    assert recorded[5][1] == (num_reqs, 2)
+    assert recorded[5][3]["HAS_TOP_P"] is True
+    assert recorded[5][3]["HAS_DRAFT_LOGITS"] is True
+
+
+def test_vocab_sharded_runner_passes_cpu_need_top_p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VocabShardedVerifier.sample computes `need_top_p` purely from CPU numpy
+    sampling_states and forwards `sync_free_top_p=True` with zero GPU syncs."""
+    from vllm.v1.worker.gpu.spec_decode import vocab_shard_runner as vsr
+
+    lay = VocabShardLayout(0, 8, 1024, 128, 0, 128)
+    verifier = VocabShardedVerifier(
+        lay,
+        collective=SimpleNamespace(tp_rank=0, tp_size=8),  # type: ignore[arg-type]
+    )
+    captured: list[dict[str, Any]] = []
+
+    def _fake_rej(**kwargs):
+        captured.append(kwargs)
+        num_reqs = int(kwargs["idx_mapping"].shape[0])
+        return SimpleNamespace(
+            sampled=torch.zeros((num_reqs, 3), dtype=torch.int64),
+            num_sampled=torch.ones(num_reqs, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(vsr, "vocab_sharded_rejection_sample", _fake_rej)
+    monkeypatch.setattr(
+        vsr,
+        "gather_draft_sampled",
+        lambda *_a: (
+            torch.zeros(4, dtype=torch.int64),
+            torch.zeros(4, dtype=torch.int64),
+        ),
+    )
+    monkeypatch.setattr(
+        vsr,
+        "get_num_sampled_and_rejected",
+        lambda ns, *_a: (ns, torch.zeros_like(ns)),
+    )
+    monkeypatch.setattr(verifier, "can_verify_step", lambda *_a: True)
+
+    def _run(temp_vals: list[float], top_p_vals: list[float]) -> dict[str, Any]:
+        captured.clear()
+        temp_np = np.array(temp_vals, dtype=np.float32)
+        top_p_np = np.array(top_p_vals, dtype=np.float32)
+        states = SimpleNamespace(
+            temperature=SimpleNamespace(np=temp_np, gpu=torch.from_numpy(temp_np)),
+            draft_temperature=SimpleNamespace(
+                np=temp_np, gpu=torch.from_numpy(temp_np)
+            ),
+            top_p=SimpleNamespace(np=top_p_np, gpu=torch.from_numpy(top_p_np)),
+            seeds=SimpleNamespace(gpu=torch.zeros(len(temp_vals), dtype=torch.int64)),
+        )
+        sampler = SimpleNamespace(
+            sampling_states=states,
+            use_fp64_gumbel=False,
+            req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.zeros(2))),
+        )
+        rej = SimpleNamespace(num_speculative_steps=2, use_block_verification=True)
+        batch = SimpleNamespace(
+            idx_mapping_np=np.array([0, 1]),
+            idx_mapping=torch.tensor([0, 1], dtype=torch.int32),
+            expanded_idx_mapping=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+            expanded_local_pos=torch.tensor([0, 1, 0, 1], dtype=torch.int32),
+            logits_indices=torch.arange(4, dtype=torch.int64),
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            positions=torch.zeros(4, dtype=torch.int64),
+            cu_num_logits=torch.tensor([0, 2, 4], dtype=torch.int32),
+            seq_lens=torch.tensor([10, 10], dtype=torch.int32),
+            num_draft_tokens=2,
+            num_reqs=2,
+        )
+        model = SimpleNamespace(
+            compute_logits_local=lambda h: torch.zeros(
+                (h.shape[0], 128), dtype=torch.bfloat16
+            )
+        )
+        with monkeypatch.context() as mp:
+            _forbid_host_syncs(mp)
+            verifier.sample(
+                model=model,
+                hidden_states=torch.zeros((4, 16), dtype=torch.bfloat16),
+                input_batch=batch,  # type: ignore[arg-type]
+                grammar_output=None,
+                masked_token_ids=None,
+                structured_outputs_worker=None,
+                sampler=sampler,  # type: ignore[arg-type]
+                rejection_sampler=rej,  # type: ignore[arg-type]
+                draft_logits=None,
+            )
+        return captured[0]
+
+    # Case 1: top_p == 1.0 -> need_top_p=False, top_p=None, sync_free_top_p=True
+    c1 = _run([0.6, 0.8], [1.0, 1.0])
+    assert c1["need_top_p"] is False
+    assert c1["top_p"] is None
+    assert c1["sync_free_top_p"] is True
+
+    # Case 2: greedy with top_p < 1.0 -> need_top_p=False (greedy ignores top_p!)
+    c2 = _run([0.0, 0.0], [0.9, 0.95])
+    assert c2["need_top_p"] is False
+    assert c2["top_p"] is None
+
+    # Case 3: stochastic with top_p < 1.0 -> need_top_p=True, sync_free_top_p=True
+    c3 = _run([0.0, 0.6], [0.9, 0.95])
+    assert c3["need_top_p"] is True
+    assert c3["top_p"] is not None
+    assert c3["sync_free_top_p"] is True
