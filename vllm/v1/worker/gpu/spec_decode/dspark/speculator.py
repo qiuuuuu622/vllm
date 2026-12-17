@@ -51,6 +51,10 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.fused_markov import FusedMarkovChainSampler
+from vllm.v1.worker.gpu.spec_decode.dspark.l2_persist import (
+    get_markov_l2_persist_weight,
+    markov_l2_persist_window,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.suffix_hybrid import DSparkSuffixHybrid
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
     build_dspark_draft_vllm_config,
@@ -598,29 +602,37 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         hidden_by_step = hidden.view(*out_tokens.shape, -1)
         state: torch.Tensor | None = None
-        for i in range(n_spec):
-            # Sequential stage: Markov bias from the previously sampled token.
-            markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
-            if self.use_confidence_head:
-                markov_embeds.append(markov_embed)
-            bias = self.model.markov_bias(markov_embed)
-            logits_i = base_logits[:, i]
-            # The kernel rounds the sum to the logits dtype, as `logits + bias`
-            # does only when the dtypes match.
-            fused_bias = (
-                bias
-                if self._fuse_markov_bias and bias.dtype == logits_i.dtype
-                else None
-            )
-            if fused_bias is None:
-                logits_i = logits_i + bias
-                if hasattr(self.model, "apply_output_logit_transform"):
-                    logits_i = self.model.apply_output_logit_transform(logits_i)
-            draft_sampled_i = self._sample_logits(
-                logits_i, idx_map[:, i], sample_pos[:, i], i, fused_bias
-            )
-            out_tokens[:, i] = draft_sampled_i
-            prev = draft_sampled_i
+        persist_w2 = (
+            get_markov_l2_persist_weight(self.model)
+            if envs.VLLM_DSPARK_MARKOV_L2_PERSIST
+            else None
+        )
+        with markov_l2_persist_window(persist_w2):
+            for i in range(n_spec):
+                # Sequential stage: Markov bias from the previously sampled token.
+                markov_embed, state = self._markov_step(
+                    prev, hidden_by_step[:, i], state
+                )
+                if self.use_confidence_head:
+                    markov_embeds.append(markov_embed)
+                bias = self.model.markov_bias(markov_embed)
+                logits_i = base_logits[:, i]
+                # The kernel rounds the sum to the logits dtype, as `logits + bias`
+                # does only when the dtypes match.
+                fused_bias = (
+                    bias
+                    if self._fuse_markov_bias and bias.dtype == logits_i.dtype
+                    else None
+                )
+                if fused_bias is None:
+                    logits_i = logits_i + bias
+                    if hasattr(self.model, "apply_output_logit_transform"):
+                        logits_i = self.model.apply_output_logit_transform(logits_i)
+                draft_sampled_i = self._sample_logits(
+                    logits_i, idx_map[:, i], sample_pos[:, i], i, fused_bias
+                )
+                out_tokens[:, i] = draft_sampled_i
+                prev = draft_sampled_i
 
         if not self.use_confidence_head:
             return None
@@ -835,31 +847,32 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         state: torch.Tensor | None = None
 
-        for step in range(n_spec):
-            markov_embed, state = self._markov_step(
-                prev, hidden_by_step[:, step], state
-            )
-            if self.use_confidence_head:
-                markov_embeds.append(markov_embed)
-            if layout.valid_width > 0:
-                bias_shard = F.linear(markov_embed, w2_shard)
-            else:
-                bias_shard = markov_embed.new_empty((num_reqs, 0))
-            draft_i = vocab_sharded_markov_step_sample(
-                base_logits_shard=base_logits[:, step],
-                bias_shard=bias_shard,
-                idx_map=idx_map[:, step],
-                sample_pos=sample_pos[:, step],
-                step=step,
-                temperature=self.temperature,
-                seeds=self.seeds,
-                draft_logits_cache=self.draft_logits,
-                layout=layout,
-                collective=collective,
-                use_fp64=self.use_fp64_gumbel,
-            )
-            out_tokens[:, step] = draft_i
-            prev = draft_i
+        with markov_l2_persist_window(w2_shard):
+            for step in range(n_spec):
+                markov_embed, state = self._markov_step(
+                    prev, hidden_by_step[:, step], state
+                )
+                if self.use_confidence_head:
+                    markov_embeds.append(markov_embed)
+                if layout.valid_width > 0:
+                    bias_shard = F.linear(markov_embed, w2_shard)
+                else:
+                    bias_shard = markov_embed.new_empty((num_reqs, 0))
+                draft_i = vocab_sharded_markov_step_sample(
+                    base_logits_shard=base_logits[:, step],
+                    bias_shard=bias_shard,
+                    idx_map=idx_map[:, step],
+                    sample_pos=sample_pos[:, step],
+                    step=step,
+                    temperature=self.temperature,
+                    seeds=self.seeds,
+                    draft_logits_cache=self.draft_logits,
+                    layout=layout,
+                    collective=collective,
+                    use_fp64=self.use_fp64_gumbel,
+                )
+                out_tokens[:, step] = draft_i
+                prev = draft_i
 
         if self.use_confidence_head:
             confidence = self._confidence(

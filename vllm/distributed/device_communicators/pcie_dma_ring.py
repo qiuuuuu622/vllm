@@ -208,15 +208,22 @@ def resolve_pcie_dma_ar_codec(
     return raw or "i8"
 
 
+_RS_CODECS = frozenset({"i8_ring", "i8_a2a", "i8h_ring", "i8h_a2a"})
+_RS_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "i8h_ring": ("i8_ring", ""),
+    "i8h_a2a": ("i8_a2a", ""),
+}
+
+
 def _normalize_rs_codec(rs_codec: str) -> str:
     raw = (rs_codec or "").strip().lower()
     if raw in ("", "bf16"):
         return ""
-    if raw in ("i8_ring", "i8_a2a"):
+    if raw in _RS_CODECS:
         return raw
     raise ValueError(
         f"Unsupported PCIe DMA reduce-scatter codec: {rs_codec!r}. "
-        "Expected '', 'bf16', 'i8_ring', or 'i8_a2a'."
+        "Expected '', 'bf16', 'i8_ring', 'i8_a2a', 'i8h_ring', or 'i8h_a2a'."
     )
 
 
@@ -224,9 +231,10 @@ class PcieDmaRing:
     """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
 
     Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
-    transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
-    or `"i8_a2a"`; all-reduce transfers lossless BF16 (`ar_codec="bf16"`) or
-    compressed INT8/INT8+RHT/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
+    transfers BF16 by default or block INT8 / INT8+RHT when `rs_codec` is
+    `"i8_ring"`, `"i8_a2a"`, `"i8h_ring"`, or `"i8h_a2a"`; all-reduce
+    transfers lossless BF16 (`ar_codec="bf16"`) or compressed
+    INT8/INT8+RHT/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
     `"i8h_ring"`, `"i8h_a2a"`, `"mx"`, `"mx_ring"`, `"mx_a2a"`). A zero minimum
     disables that use.
     """
@@ -291,9 +299,7 @@ class PcieDmaRing:
             "fp8": ar_fp8,
             "stream_priority": _RING_STREAM_PRIORITY,
         }
-        if self.rs_codec:
-            dma_kwargs["rs_fp8"] = self.rs_codec
-        self.runtime = pcie.DmaAllReduce(**dma_kwargs)
+        self.runtime = self._init_dma_runtime(pcie, dma_kwargs)
         self.session = PreparationSession(device=device, autotune=False)
         query = pcie.query_from_runtime(
             self.runtime, surface="DmaAllReduce.all_reduce", call={}
@@ -361,6 +367,35 @@ class PcieDmaRing:
             sharded_min_bytes / (1 << 20),
             sharded_subfloor_bytes >> 10,
         )
+
+    def _init_dma_runtime(self, pcie: Any, dma_kwargs: dict[str, Any]) -> Any:
+        requested = self.rs_codec
+        candidates = (requested, *_RS_CODEC_FALLBACKS.get(requested, ()))
+        first_exc: ValueError | None = None
+        last_exc: ValueError | None = None
+        for codec in candidates:
+            kwargs = dict(dma_kwargs)
+            if codec:
+                kwargs["rs_fp8"] = codec
+            try:
+                runtime = pcie.DmaAllReduce(**kwargs)
+            except ValueError as exc:
+                if first_exc is None:
+                    first_exc = exc
+                last_exc = exc
+                continue
+            if codec != requested:
+                logger.warning_once(
+                    "FlashInfer B12X rejected PCIe DMA reduce-scatter codec "
+                    "%r (%s); falling back to %r.",
+                    requested,
+                    first_exc,
+                    codec or "bf16",
+                )
+                self.rs_codec = codec
+            return runtime
+        assert last_exc is not None
+        raise last_exc
 
     def should_use(self, inp: torch.Tensor) -> bool:
         return (
