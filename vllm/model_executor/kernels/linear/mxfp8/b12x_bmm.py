@@ -2088,6 +2088,58 @@ def _try_cublas_single_group_wo_a(
     return quantize_grouped_mxfp8_to_mma(out_valid.unsqueeze(-1))
 
 
+def _run_single_group_dense_gemm(
+    x_q: Any,
+    packed: Any,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    return_mxfp8_mma: bool = False,
+    scales_clean: bool = False,
+) -> torch.Tensor | QuantizedActivation:
+    """Run single-group (`num_groups == 1`) dense MXFP8 GEMM (`wo_a`) on
+    pre-quantized `MXFP8Rows`, routing `M > 384` through b12x `_quantized_c`
+    / cuBLASLt and smaller M through `mxfp8.mm`."""
+    mxfp8 = get_b12x_mxfp8_linear()
+    assert mxfp8 is not None
+    values = x_q.values[:, :, 0] if x_q.values.ndim == 3 else x_q.values
+    if return_mxfp8_mma:
+        fused_out = _try_b12x_single_group_wo_a_quant_c(
+            values,
+            x_q.scale_mma,
+            packed,
+            tokens=tokens,
+            out_dtype=out_dtype,
+            stream=stream,
+            scales_clean=scales_clean,
+        )
+        if fused_out is not None:
+            return fused_out
+    cublas_single = _try_cublas_single_group_wo_a(
+        values,
+        x_q.scale_mma,
+        packed,
+        tokens=tokens,
+        out_dtype=out_dtype,
+        return_mxfp8_mma=return_mxfp8_mma,
+        scales_clean=scales_clean,
+    )
+    if cublas_single is not None:
+        return cublas_single
+    mm_values = values[:tokens] if int(values.shape[0]) != tokens else values
+    out = mxfp8.mm(
+        (mm_values, x_q.scale_mma),
+        packed,
+        expected_m=tokens,
+        out_dtype=out_dtype,
+        stream=stream,
+    )
+    if return_mxfp8_mma:
+        return quantize_grouped_mxfp8_to_mma(out.unsqueeze(-1))
+    return out
+
+
 def _single_group_inv_rope_target(
     packed: Any,
     *,
@@ -2353,41 +2405,15 @@ def apply_b12x_mxfp8_inv_rope(
             nope_dim=nope_dim,
             rope_dim=rope_dim,
         )
-    values = x_q.values[:, :, 0] if x_q.values.ndim == 3 else x_q.values
-    if return_mxfp8_mma:
-        fused_out = _try_b12x_single_group_wo_a_quant_c(
-            values,
-            x_q.scale_mma,
-            packed,
-            tokens=tokens,
-            out_dtype=o.dtype,
-            stream=stream,
-            scales_clean=x_q_scales_clean,
-        )
-        if fused_out is not None:
-            return fused_out
-    cublas_single = _try_cublas_single_group_wo_a(
-        values,
-        x_q.scale_mma,
+    return _run_single_group_dense_gemm(
+        x_q,
         packed,
         tokens=tokens,
         out_dtype=o.dtype,
+        stream=stream,
         return_mxfp8_mma=return_mxfp8_mma,
         scales_clean=x_q_scales_clean,
     )
-    if cublas_single is not None:
-        return cublas_single
-    mm_values = values[:tokens] if int(values.shape[0]) != tokens else values
-    out = mxfp8.mm(
-        (mm_values, x_q.scale_mma),
-        packed,
-        expected_m=tokens,
-        out_dtype=o.dtype,
-        stream=stream,
-    )
-    if return_mxfp8_mma:
-        return quantize_grouped_mxfp8_to_mma(out.unsqueeze(-1))
-    return out
 
 
 def _warm_grouped_quantizer_classes(

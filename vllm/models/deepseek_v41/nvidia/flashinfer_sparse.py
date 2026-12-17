@@ -33,6 +33,7 @@ from vllm.models.deepseek_v41.common.ops import (
 )
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     _can_consume_b12x_grouped_mxfp8_wo_a,
+    _can_consume_b12x_single_mxfp8_wo_a,
     _can_fuse_b12x_wo_a_to_wo_b,
     _is_b12x_mxfp8_rows,
     dsv41_o_proj,
@@ -132,6 +133,25 @@ def _cake_fused_mxfp8_split_merge_enabled() -> bool:
     return False
 
 
+def _cake_fused_mxfp8_h8_enabled() -> bool:
+    """True when opt-in SM120 H=8 (Pure-TP8) CAKE fused inv-RoPE + MXFP8 is
+    enabled (`VLLM_CAKE_FUSED_MXFP8_H8=1`, default OFF) and supported by the
+    installed FlashInfer build."""
+    if not envs.VLLM_CAKE_FUSED_MXFP8_H8:
+        return False
+    cake_mod = _import_cake_dsv41_mixed()
+    if cake_mod is None:
+        return False
+    fn = getattr(
+        cake_mod,
+        "cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_supported_heads",
+        None,
+    )
+    if callable(fn):
+        return 8 in fn()
+    return False
+
+
 def _cake_fused_mxfp8_plan_fused_splits_fn() -> Any | None:
     cake_mod = _import_cake_dsv41_mixed()
     if cake_mod is None:
@@ -151,6 +171,7 @@ def _carve_cake_fused_split_scratch(
     topk: int,
     extra_topk: int,
     device: torch.device,
+    num_heads: int = 64,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Carve capture-safe `(mid_out, mid_lse)` split-K scratch views from the
     pre-allocated static FlashInfer workspace when fused split-merge plans
@@ -161,18 +182,21 @@ def _carve_cake_fused_split_scratch(
     if plan_fused_splits_fn is None:
         return None, None
     num_sms, unified_memory = _get_device_facts(device)
-    splits, _ = plan_fused_splits_fn(
-        num_tokens=num_tokens,
-        topk=topk,
-        extra_topk=extra_topk,
-        num_sms=num_sms,
-        unified_memory=unified_memory,
-    )
+    plan_kwargs: dict[str, Any] = {
+        "num_tokens": num_tokens,
+        "topk": topk,
+        "extra_topk": extra_topk,
+        "num_sms": num_sms,
+        "unified_memory": unified_memory,
+    }
+    if num_heads != 64:
+        plan_kwargs["num_heads"] = num_heads
+    splits, _ = plan_fused_splits_fn(**plan_kwargs)
     if splits <= 1:
         return None, None
-    mid_out_bytes = num_tokens * 64 * splits * 512 * 2
+    mid_out_bytes = num_tokens * num_heads * splits * 512 * 2
     mid_lse_off = (mid_out_bytes + 15) & ~15
-    mid_lse_bytes = num_tokens * 64 * splits * 4
+    mid_lse_bytes = num_tokens * num_heads * splits * 4
     if (
         workspace.dtype != torch.uint8
         or workspace.ndim != 1
@@ -185,12 +209,12 @@ def _carve_cake_fused_split_scratch(
     mid_out = (
         workspace[:mid_out_bytes]
         .view(torch.bfloat16)
-        .view(num_tokens, 64, splits, 512)
+        .view(num_tokens, num_heads, splits, 512)
     )
     mid_lse = (
         workspace[mid_lse_off : mid_lse_off + mid_lse_bytes]
         .view(torch.float32)
-        .view(num_tokens, 64, splits)
+        .view(num_tokens, num_heads, splits)
     )
     return mid_out, mid_lse
 
@@ -238,6 +262,7 @@ def _cake_fused_mxfp8_splits_ok(
     unified_memory: bool,
     plan_splits_fn: Any,
     *,
+    num_heads: int = 64,
     max_chunks: int | None = None,
     allow_small_for_min_tokens: bool = False,
     split_merge_enabled: bool | None = None,
@@ -260,11 +285,11 @@ def _cake_fused_mxfp8_splits_ok(
         return True
     splits, _ = plan_splits_fn(
         num_tokens=num_tokens,
-        num_heads=64,
+        num_heads=num_heads,
         topk=swa_width,
         extra_topk=extra_width,
         num_sms=num_sms,
-        head_tiles=2,
+        head_tiles=2 if num_heads == 64 else 1,
         unified_memory=unified_memory,
         ragged=True,
     )
@@ -399,13 +424,14 @@ def _alloc_mxfp8_rows(
     num_tokens: int,
     device: torch.device,
     *,
+    num_groups: int = 8,
     init_padding: bool = False,
 ) -> Any:
     """Allocate grouped MXFP8Rows without BF16 attn_out or unused scale_rows."""
     wo = get_b12x_wo_mxfp8()
     assert wo is not None
     # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: pad large-M unaligned OPT14-B CAKE MXFP8Rows to 16-row boundary
-    # so downstream wo_a runs 8 aligned cuBLASLt launches instead of 16.
+    # so downstream wo_a runs aligned cuBLASLt launches instead of split tails.
     alloc_tokens = num_tokens
     if (
         (num_tokens % 16) != 0
@@ -414,8 +440,8 @@ def _alloc_mxfp8_rows(
     ):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             _attach_m16_grouped_meta,
-            _m16_zeropad_bmm_min_tokens,
             _fill_swizzled_scale_pad_rows,
+            _m16_zeropad_bmm_min_tokens,
             _m16_zeropad_enabled,
         )
 
@@ -423,10 +449,10 @@ def _alloc_mxfp8_rows(
             alloc_tokens = (num_tokens + 15) & ~15
     m_tiles = (alloc_tokens + 127) // 128
     values_base = torch.empty(
-        (8, alloc_tokens, 4096), dtype=torch.float8_e4m3fn, device=device
+        (num_groups, alloc_tokens, 4096), dtype=torch.float8_e4m3fn, device=device
     )
     scale_physical_base = torch.empty(
-        (8, m_tiles, 32, 32, 4, 4), dtype=torch.uint8, device=device
+        (num_groups, m_tiles, 32, 32, 4, 4), dtype=torch.uint8, device=device
     )
     if init_padding:
         values_base.zero_()
@@ -435,7 +461,7 @@ def _alloc_mxfp8_rows(
         values_base[:, num_tokens:, :].zero_()
         _fill_swizzled_scale_pad_rows(scale_physical_base, num_tokens, alloc_tokens)
     values = values_base.as_strided(
-        (alloc_tokens, 4096, 8), (4096, 1, alloc_tokens * 4096)
+        (alloc_tokens, 4096, num_groups), (4096, 1, alloc_tokens * 4096)
     )
     if alloc_tokens > num_tokens:
         _attach_m16_grouped_meta(values, num_tokens, scales_clean=True)
@@ -1232,6 +1258,35 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             and extra_width % 4 == 0
         )
 
+    def _can_use_cake_fused_mxfp8_heads_and_wo_a(
+        self, num_tokens: int, *, split_merge: bool
+    ) -> bool:
+        if (
+            self.padded_heads == 64
+            and self.n_local_heads == 64
+            and self.n_local_groups == 8
+        ):
+            if split_merge:
+                return _can_consume_b12x_grouped_mxfp8_wo_a(self)
+            if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
+                return False
+            packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
+            return (
+                packed_a is not None
+                and packed_a.num_groups == 8
+                and packed_a.in_features == 4096
+                and get_b12x_wo_mxfp8() is not None
+            )
+        if (
+            self.padded_heads == 8
+            and self.n_local_heads == 8
+            and self.n_local_groups == 1
+        ):
+            return _cake_fused_mxfp8_h8_enabled() and (
+                _can_consume_b12x_single_mxfp8_wo_a(self, num_tokens)
+            )
+        return False
+
     def _can_use_cake_fused_mxfp8_prefill(
         self,
         num_tokens: int,
@@ -1251,9 +1306,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             not getattr(self, "_use_cake_decode", False)
             or self.compress_ratio <= 0
             or self.use_pcp
-            or self.padded_heads != 64
-            or self.n_local_heads != 64
-            or self.n_local_groups != 8
             or self.head_dim != 512
             or self.nope_head_dim != 448
             or self.rope_head_dim != 64
@@ -1271,20 +1323,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         ):
             return False
         split_merge = _cake_fused_mxfp8_split_merge_enabled()
-        if split_merge:
-            if not _can_consume_b12x_grouped_mxfp8_wo_a(self):
-                return False
-        else:
-            if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
-                return False
-            packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
-            if (
-                packed_a is None
-                or packed_a.num_groups != 8
-                or packed_a.in_features != 4096
-                or get_b12x_wo_mxfp8() is None
-            ):
-                return False
+        if not self._can_use_cake_fused_mxfp8_heads_and_wo_a(
+            num_tokens, split_merge=split_merge
+        ):
+            return False
         fns = _get_cake_fused_fns()
         if fns is None:
             return False
@@ -1378,6 +1420,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 num_sms,
                 unified_memory,
                 plan_splits_fn,
+                num_heads=self.n_local_heads,
                 max_chunks=max_chunks,
                 split_merge_enabled=split_merge,
             ):
@@ -1401,9 +1444,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             not getattr(self, "_use_cake_decode", False)
             or self.compress_ratio <= 0
             or self.use_pcp
-            or self.padded_heads != 64
-            or self.n_local_heads != 64
-            or self.n_local_groups != 8
             or self.head_dim != 512
             or self.nope_head_dim != 448
             or self.rope_head_dim != 64
@@ -1420,20 +1460,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             or cos_sin_cache.stride(1) != 1
         ):
             return None
-        if _cake_fused_mxfp8_split_merge_enabled():
-            if not _can_consume_b12x_grouped_mxfp8_wo_a(self):
-                return None
-        else:
-            if not _can_fuse_b12x_wo_a_to_wo_b(self, num_tokens):
-                return None
-            packed_a = getattr(self.wo_a, "b12x_mxfp8_packed_weight", None)
-            if (
-                packed_a is None
-                or packed_a.num_groups != 8
-                or packed_a.in_features != 4096
-                or get_b12x_wo_mxfp8() is None
-            ):
-                return None
+        if not self._can_use_cake_fused_mxfp8_heads_and_wo_a(
+            num_tokens, split_merge=_cake_fused_mxfp8_split_merge_enabled()
+        ):
+            return None
         fns = _get_cake_fused_fns()
         if fns is None:
             return None
@@ -1548,6 +1578,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             num_sms,
             unified_memory,
             plan_splits_fn,
+            num_heads=self.n_local_heads,
             max_chunks=max_chunks,
         )
 
@@ -1652,6 +1683,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 num_sms,
                 unified_memory,
                 plan_splits_fn,
+                num_heads=self.n_local_heads,
                 max_chunks=max_chunks,
                 allow_small_for_min_tokens=True,
             )
@@ -1718,6 +1750,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             num_sms,
             unified_memory,
             plan_splits_fn,
+            num_heads=self.n_local_heads,
             max_chunks=max_chunks,
             allow_small_for_min_tokens=True,
         )
@@ -1728,28 +1761,38 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if self._can_use_cake_fused_mxfp8_prefill(num_tokens, hidden_states):
             logger.info_once(
                 "Opt14-B: SM120 CAKE fused inv-RoPE + MXFP8 prefill epilogue active "
-                "(layer=%s, T=%d)",
+                "(layer=%s, H=%d, T=%d)",
                 self.prefix,
-                num_tokens,
-            )
-            return _alloc_mxfp8_rows(num_tokens, hidden_states.device)
-        if self._can_use_cake_fused_mxfp8_decode(num_tokens, hidden_states):
-            logger.info_once(
-                "Opt14-B: SM120 CAKE fused inv-RoPE + MXFP8 decode epilogue active "
-                "(layer=%s, T=%d)",
-                self.prefix,
-                num_tokens,
-            )
-            return _alloc_mxfp8_rows(num_tokens, hidden_states.device)
-        if self._can_use_cake_fused_mxfp8_mixed(num_tokens, hidden_states):
-            logger.info_once(
-                "D25-C: SM120 CAKE fused inv-RoPE + MXFP8 mixed/PIECEWISE epilogue "
-                "active (layer=%s, T=%d)",
-                self.prefix,
+                self.n_local_heads,
                 num_tokens,
             )
             return _alloc_mxfp8_rows(
-                num_tokens, hidden_states.device, init_padding=True
+                num_tokens, hidden_states.device, num_groups=self.n_local_groups
+            )
+        if self._can_use_cake_fused_mxfp8_decode(num_tokens, hidden_states):
+            logger.info_once(
+                "Opt14-B: SM120 CAKE fused inv-RoPE + MXFP8 decode epilogue active "
+                "(layer=%s, H=%d, T=%d)",
+                self.prefix,
+                self.n_local_heads,
+                num_tokens,
+            )
+            return _alloc_mxfp8_rows(
+                num_tokens, hidden_states.device, num_groups=self.n_local_groups
+            )
+        if self._can_use_cake_fused_mxfp8_mixed(num_tokens, hidden_states):
+            logger.info_once(
+                "D25-C: SM120 CAKE fused inv-RoPE + MXFP8 mixed/PIECEWISE epilogue "
+                "active (layer=%s, H=%d, T=%d)",
+                self.prefix,
+                self.n_local_heads,
+                num_tokens,
+            )
+            return _alloc_mxfp8_rows(
+                num_tokens,
+                hidden_states.device,
+                num_groups=self.n_local_groups,
+                init_padding=True,
             )
         return super()._alloc_attn_out(num_tokens, hidden_states)
 
@@ -1852,7 +1895,12 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             ):
                 # Warm JIT load + OptInDynamicSmem outside CUDA Graph capture so
                 # FULL / PIECEWISE CG capture performs zero driver/attribute calls.
-                fused_out = _alloc_mxfp8_rows(active_tokens, device, init_padding=True)
+                fused_out = _alloc_mxfp8_rows(
+                    active_tokens,
+                    device,
+                    num_groups=self.n_local_groups,
+                    init_padding=True,
+                )
                 warm_positions = torch.zeros(
                     active_tokens, dtype=torch.int64, device=device
                 )
@@ -1968,11 +2016,15 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             assert q.dtype == torch.bfloat16 and q.ndim == 3, (
                 f"fused MXFP8 CAKE requires BF16 3D q, got {q.shape} {q.dtype}"
             )
-            assert q.shape[1] == 64 and q.shape[2] == 512, (
-                f"fused MXFP8 CAKE requires [T, 64, 512] q, got {q.shape}"
+            assert q.shape[1] in (8, 64) and q.shape[2] == 512, (
+                f"fused MXFP8 CAKE requires [T, 8|64, 512] q, got {q.shape}"
             )
             rows_val_shape = mxfp8_rows.values.shape
-            assert rows_val_shape[1:] == (4096, 8) and rows_val_shape[0] in (
+            expected_groups = int(q.shape[1]) // 8
+            assert rows_val_shape[1:] == (
+                4096,
+                expected_groups,
+            ) and rows_val_shape[0] in (
                 q.shape[0],
                 (q.shape[0] + 15) & ~15,
             ), f"MXFP8Rows values shape {rows_val_shape} incompatible with q {q.shape}"
@@ -2149,6 +2201,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     topk=int(decode_swa_idx.shape[-1]),
                     extra_topk=int(decode_extra_idx.shape[-1]),
                     device=q.device,
+                    num_heads=int(q.shape[1]),
                 )
                 if mid_out is not None and mid_lse is not None:
                     split_kwargs["mid_out"] = mid_out
@@ -2374,6 +2427,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                         topk=int(swa_indices_chunk.shape[-1]),
                         extra_topk=int(extra_sparse_indices_chunk.shape[-1]),
                         device=q_chunk.device,
+                        num_heads=int(q_chunk.shape[1]),
                     )
                     if mid_out is not None and mid_lse is not None:
                         split_kwargs_pf["mid_out"] = mid_out

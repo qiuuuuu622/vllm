@@ -156,6 +156,7 @@ def _install_fake_cake_mod(
     split_merge: bool | None = None,
     max_chunks: int | None = None,
     plan_fused_splits: Any = None,
+    supported_heads: tuple[int, ...] | None = None,
 ) -> types.ModuleType:
     fake_mod = types.ModuleType(_CAKE_MOD_NAME)
     if split_merge is not None:
@@ -169,6 +170,10 @@ def _install_fake_cake_mod(
     if plan_fused_splits is not None:
         fake_mod.cake_sparse_mla_sm120_dsv41_mixed_plan_fused_mxfp8_splits = (  # type: ignore[attr-defined]
             plan_fused_splits
+        )
+    if supported_heads is not None:
+        fake_mod.cake_sparse_mla_sm120_dsv41_mixed_fused_mxfp8_supported_heads = (  # type: ignore[attr-defined]
+            lambda: supported_heads
         )
     monkeypatch.setitem(sys.modules, _CAKE_MOD_NAME, fake_mod)
     return fake_mod
@@ -917,3 +922,300 @@ def test_prepare_for_cudagraph_capture_warms_split_merge_low_m(
     _install_fake_cake_mod(monkeypatch, split_merge=True, max_chunks=128)
     layer.prepare_for_cudagraph_capture(m, attn_metadata)
     assert calls == [False, True]
+
+
+# ---------------------------------------------------------------------------
+# 6. Opt-in H=8 (Pure-TP8, n_local_groups == 1) CAKE fused MXFP8 for M > 24
+# ---------------------------------------------------------------------------
+
+
+def test_h8_env_compile_factor_and_flashinfer_head_gating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "VLLM_CAKE_FUSED_MXFP8_H8" in envs.environment_variables
+    assert "VLLM_CAKE_FUSED_MXFP8_H8" in COMPILE_FACTORS
+    assert "VLLM_CAKE_FUSED_MXFP8_H8" not in NOT_COMPILE_FACTORS
+
+    monkeypatch.delenv("VLLM_CAKE_FUSED_MXFP8_H8", raising=False)
+    assert envs.VLLM_CAKE_FUSED_MXFP8_H8 is False
+    _install_fake_cake_mod(monkeypatch, supported_heads=(8, 64))
+    assert fs_mod._cake_fused_mxfp8_h8_enabled() is False
+
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_H8", "1")
+    assert envs.VLLM_CAKE_FUSED_MXFP8_H8 is True
+    assert fs_mod._cake_fused_mxfp8_h8_enabled() is True
+
+    # Older FlashInfer without export or without H=8 -> safely False.
+    _install_fake_cake_mod(monkeypatch, supported_heads=None)
+    assert fs_mod._cake_fused_mxfp8_h8_enabled() is False
+    _install_fake_cake_mod(monkeypatch, supported_heads=(64,))
+    assert fs_mod._cake_fused_mxfp8_h8_enabled() is False
+
+
+def test_h8_eligibility_m_gt_24_decode_prefill_cg_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8", "1")
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_DECODE", "1")
+    monkeypatch.delenv("VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    fake_wo = _make_fake_wo_mod()
+    monkeypatch.setattr(fs_mod, "get_b12x_wo_mxfp8", lambda: fake_wo)
+    monkeypatch.setattr(o_proj_mod, "get_b12x_wo_mxfp8", lambda: fake_wo)
+    monkeypatch.setattr(o_proj_mod, "get_b12x_gemm", lambda: SimpleNamespace(mm=object))
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mxfp8.b12x_bmm.get_b12x_mxfp8_linear",
+        lambda: SimpleNamespace(mm=object),
+    )
+    monkeypatch.setattr(fs_mod, "_get_device_facts", lambda _dev: (188, False))
+    monkeypatch.setattr(
+        fs_mod,
+        "_get_cake_fused_fns",
+        lambda: (
+            lambda: True,
+            lambda **kw: None,
+            _fake_plan_splits_sm120,
+            lambda *a, **kw: (2, 64, 64 * 528),
+        ),
+    )
+
+    layer_h8 = _make_sm120_attn_layer(heads=8, groups=1, o_lora_rank=1024)
+    layer_h8_lora = _make_sm120_attn_layer(
+        heads=8, groups=1, o_lora_rank=1024, wo_a_requires_unquant=True
+    )
+    layer_h8_bias = _make_sm120_attn_layer(
+        heads=8,
+        groups=1,
+        o_lora_rank=1024,
+        wo_a_bias=torch.zeros(1024, dtype=torch.bfloat16),
+    )
+    layer_h8_pcp = _make_sm120_attn_layer(
+        heads=8, groups=1, o_lora_rank=1024, use_pcp=True
+    )
+
+    def _dec_meta(m: int) -> dict[str, Any]:
+        return {
+            "swa": SimpleNamespace(
+                num_prefills=0,
+                num_prefill_tokens=0,
+                num_decodes=m,
+                num_decode_tokens=m,
+                decode_swa_indices=torch.zeros((m, 1, 128), dtype=torch.int32),
+                decode_swa_lens=torch.full((m,), 128, dtype=torch.int32),
+                is_valid_token=torch.ones((m,), dtype=torch.bool),
+            ),
+            "mla": SimpleNamespace(),
+        }
+
+    _install_fake_cake_mod(
+        monkeypatch, split_merge=True, max_chunks=128, supported_heads=(8, 64)
+    )
+
+    # Opt-in default OFF: H=8 stays rejected across all M.
+    monkeypatch.delenv("VLLM_CAKE_FUSED_MXFP8_H8", raising=False)
+    for m in (16, 24, 32, 64, 128):
+        h = _FakeCudaTensor(torch.zeros((m, 5120), dtype=torch.bfloat16))
+        assert not layer_h8._can_use_cake_fused_mxfp8_decode(
+            m, h, attn_metadata=_dec_meta(m)
+        )
+
+    # Opt-in ON: M <= 24 strictly rejected (keeps _wo_a_decode_gemv), M > 24 unlocked.
+    monkeypatch.setenv("VLLM_CAKE_FUSED_MXFP8_H8", "1")
+    for m in (1, 4, 8, 16, 24):
+        h = _FakeCudaTensor(torch.zeros((m, 5120), dtype=torch.bfloat16))
+        assert not layer_h8._can_use_cake_fused_mxfp8_decode(
+            m, h, attn_metadata=_dec_meta(m)
+        ), f"H=8 M={m} <= 24 must stay on _wo_a_decode_gemv"
+    for m in (25, 32, 48, 64, 96, 128, 256):
+        h = _FakeCudaTensor(torch.zeros((m, 5120), dtype=torch.bfloat16))
+        assert layer_h8._can_use_cake_fused_mxfp8_decode(
+            m, h, attn_metadata=_dec_meta(m)
+        ), f"H=8 M={m} > 24 must be eligible"
+
+    # LoRA / bias / PCP remain blocked on H=8.
+    h32 = _FakeCudaTensor(torch.zeros((32, 5120), dtype=torch.bfloat16))
+    meta32 = _dec_meta(32)
+    assert not layer_h8_lora._can_use_cake_fused_mxfp8_decode(
+        32, h32, attn_metadata=meta32
+    )
+    assert not layer_h8_bias._can_use_cake_fused_mxfp8_decode(
+        32, h32, attn_metadata=meta32
+    )
+    assert not layer_h8_pcp._can_use_cake_fused_mxfp8_decode(
+        32, h32, attn_metadata=meta32
+    )
+
+    # Prefill eligibility for H=8: M=16 rejected (<=24), M=64 eligible.
+    for m, expected in ((16, False), (64, True)):
+        pf_meta = {
+            "swa": SimpleNamespace(
+                num_decodes=0,
+                num_decode_tokens=0,
+                num_prefills=1,
+                num_prefill_tokens=m,
+                prefill_swa_indices=torch.zeros((m, 128), dtype=torch.int32),
+                prefill_swa_lens=torch.full((m,), 128, dtype=torch.int32),
+                query_start_loc_cpu=np.array([0, m], dtype=np.int32),
+                token_to_req_indices=torch.zeros(m, dtype=torch.int32),
+                is_valid_token=torch.ones(m, dtype=torch.bool),
+            ),
+            "mla": SimpleNamespace(),
+        }
+        monkeypatch.setattr(
+            fs_mod,
+            "get_forward_context",
+            lambda pf=pf_meta: SimpleNamespace(attn_metadata=pf),
+        )
+        h = _FakeCudaTensor(torch.zeros((m, 5120), dtype=torch.bfloat16))
+        assert layer_h8._can_use_cake_fused_mxfp8_prefill(m, h) is expected
+
+
+@pytest.mark.parametrize("num_tokens", [0, 32, 64, 384, 385, 512])
+def test_h8_single_group_mxfp8_rows_scale_bijection_o_proj_and_scratch(
+    num_tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_wo = _make_fake_wo_mod()
+    monkeypatch.setattr(fs_mod, "get_b12x_wo_mxfp8", lambda: fake_wo)
+    monkeypatch.setattr(o_proj_mod, "get_b12x_wo_mxfp8", lambda: fake_wo)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setenv("VLLM_TP8_FUSED_WO_A_MXFP8", "1")
+    monkeypatch.setenv("VLLM_MXFP8_CUBLAS_M16_ZEROPAD", "0")
+
+    rows = fs_mod._alloc_mxfp8_rows(num_tokens, torch.device("cpu"), num_groups=1)
+    assert isinstance(rows, _FakeMXFP8Rows)
+
+    m_tiles = (num_tokens + 127) // 128
+    assert rows.values.shape == (num_tokens, 4096, 1)
+    assert rows.scale_mma.shape == (32, 4, m_tiles, 4, 32, 1)
+
+    fp8_values_base = rows.values.permute(2, 0, 1)
+    fp8_scale_base = rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
+    assert fp8_values_base.is_contiguous()
+    assert fp8_values_base.shape == (1, num_tokens, 4096)
+    assert fp8_scale_base.is_contiguous()
+    assert fp8_scale_base.shape == (1, m_tiles, 32, 32, 4, 4)
+
+    # Verify byte bijection of H=8 direct uint16_t scale writes into scale_mma.
+    if num_tokens > 0:
+        flat_scale = fp8_scale_base.view(-1)
+        for tok in (0, num_tokens - 1):
+            tile_m = tok >> 7
+            row4 = (tok >> 5) & 3
+            row32 = tok & 31
+            for h in range(8):
+                for wt in range(8):
+                    tile_k = h * 4 + (wt >> 1)
+                    off16 = (
+                        tile_m * 16384
+                        + tile_k * 512
+                        + row32 * 16
+                        + row4 * 4
+                        + (wt & 1) * 2
+                    )
+                    m0 = ((tok + h + wt * 2) % 120) + 1
+                    m1 = ((tok + h + wt * 2 + 1) % 120) + 1
+                    flat_scale[off16] = m0
+                    flat_scale[off16 + 1] = m1
+                    sl = rows.scale_mma.view(torch.uint8)[
+                        row32, row4, tile_m, :, tile_k, 0
+                    ]
+                    k4_lo = (wt & 1) * 2
+                    assert int(sl[k4_lo]) == m0
+                    assert int(sl[k4_lo + 1]) == m1
+
+    # Verify dsv41_o_proj dispatches single-group MXFP8Rows cleanly across M=0..512.
+    layer = _make_sm120_attn_layer(heads=8, groups=1, o_lora_rank=1024)
+    single_calls: list[dict[str, Any]] = []
+    wo_b_inputs: list[Any] = []
+
+    def _fake_single_gemm(
+        x_q: Any, packed: Any, *, tokens: int, out_dtype: torch.dtype, **kw: Any
+    ) -> torch.Tensor | QuantizedActivation:
+        single_calls.append(
+            {
+                "x_q": x_q,
+                "packed": packed,
+                "tokens": tokens,
+                "out_dtype": out_dtype,
+                "return_mxfp8_mma": kw.get("return_mxfp8_mma", False),
+            }
+        )
+        if kw.get("return_mxfp8_mma", False):
+            return QuantizedActivation(
+                data=torch.zeros(
+                    (tokens, packed.out_features), dtype=torch.float8_e4m3fn
+                ),
+                scale=torch.zeros(
+                    ((tokens + 127) // 128, packed.out_features // 128, 32, 4, 4),
+                    dtype=torch.float8_e8m0fnu,
+                ),
+                orig_dtype=out_dtype,
+                orig_shape=torch.Size((tokens, packed.out_features)),
+                quant_key=kMxfp8Dynamic,
+            )
+        return torch.zeros((tokens, packed.out_features), dtype=out_dtype)
+
+    layer._wo_b_proj = lambda z: (  # type: ignore[method-assign]
+        wo_b_inputs.append(z) or torch.zeros((num_tokens, 5120), dtype=torch.bfloat16)
+    )
+    monkeypatch.setattr(o_proj_mod, "_run_single_group_dense_gemm", _fake_single_gemm)
+
+    positions = torch.arange(num_tokens, dtype=torch.int64)
+    out = o_proj_mod.dsv41_o_proj(layer, rows, positions)
+    assert out.shape == (num_tokens, 5120)
+    if num_tokens == 0:
+        assert single_calls == []
+        assert isinstance(wo_b_inputs[0], torch.Tensor)
+        assert wo_b_inputs[0].shape == (0, 1024)
+    elif num_tokens <= 384:
+        assert len(single_calls) == 1
+        assert single_calls[0]["return_mxfp8_mma"] is False
+        assert isinstance(wo_b_inputs[0], torch.Tensor)
+        assert wo_b_inputs[0].shape == (num_tokens, 1024)
+    else:
+        assert len(single_calls) == 1
+        assert single_calls[0]["return_mxfp8_mma"] is True
+        assert isinstance(wo_b_inputs[0], QuantizedActivation)
+        assert wo_b_inputs[0].quant_key == kMxfp8Dynamic
+
+    # Verify H=8 static workspace carving shapes (M, 8, splits, 512) & (M, 8, splits).
+    if num_tokens == 32:
+        monkeypatch.delenv("VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE", raising=False)
+        monkeypatch.setattr(fs_mod, "_get_device_facts", lambda _dev: (188, False))
+        seen_heads: list[int] = []
+
+        def _fake_plan_h8(
+            *,
+            num_tokens: int,
+            topk: int,
+            extra_topk: int,
+            num_sms: int,
+            num_heads: int = 64,
+            **kw: Any,
+        ) -> tuple[int, int]:
+            del topk, extra_topk, num_sms, kw
+            seen_heads.append(num_heads)
+            return (5, 2) if num_heads == 8 and num_tokens == 32 else (1, 10)
+
+        _install_fake_cake_mod(
+            monkeypatch,
+            split_merge=True,
+            plan_fused_splits=_fake_plan_h8,
+            supported_heads=(8, 64),
+        )
+        ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+        mid_out, mid_lse = fs_mod._carve_cake_fused_split_scratch(
+            ws,
+            num_tokens=32,
+            topk=128,
+            extra_topk=512,
+            device=torch.device("cpu"),
+            num_heads=8,
+        )
+        assert seen_heads == [8]
+        assert mid_out is not None and mid_lse is not None
+        assert mid_out.shape == (32, 8, 5, 512)
+        assert mid_lse.shape == (32, 8, 5)
+        assert mid_out.data_ptr() % 16 == 0 and mid_lse.data_ptr() % 16 == 0

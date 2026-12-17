@@ -14,6 +14,8 @@ from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
     _TP8_FUSED_WO_A_MAX_UNFUSED_ROWS,
     PackedGroupedMxfp8Weight,
     _run_grouped_dense_gemm,
+    _run_single_group_dense_gemm,
+    _single_group_inv_rope_target,
     apply_b12x_mxfp8_inv_rope,
 )
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
@@ -172,6 +174,41 @@ def _can_consume_b12x_grouped_mxfp8_wo_a(layer: nn.Module) -> bool:
     )
 
 
+def _can_consume_b12x_single_mxfp8_wo_a(layer: nn.Module, num_tokens: int) -> bool:
+    """Whether single-group (Pure-TP8, H=8) `layer.wo_a` can consume pre-quantized
+    `MXFP8Rows` (`1` group of width `4096`) directly via `_run_single_group_dense_gemm`.
+
+    Strictly requires `num_tokens > SM12X_DECODE_GEMV.max_rows` (24) so small-M
+    Pure-TP8 decode keeps the fused inv-RoPE FP8 `_wo_a_decode_gemv` fast path.
+    """
+    if num_tokens <= SM12X_DECODE_GEMV.max_rows:
+        return False
+    if getattr(layer, "n_local_groups", None) != 1:
+        return False
+    wo_a = getattr(layer, "wo_a", None)
+    if wo_a is None:
+        return False
+    packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    if (
+        packed_a is None
+        or isinstance(packed_a, PackedGroupedMxfp8Weight)
+        or getattr(wo_a, "bias", None) is not None
+        or getattr(wo_a, "requires_unquantized_input", False)
+    ):
+        return False
+    if get_b12x_wo_mxfp8() is None:
+        return False
+    return (
+        _single_group_inv_rope_target(
+            packed_a,
+            heads_per_group=8,
+            nope_dim=448,
+            rope_dim=64,
+        )
+        is not None
+    )
+
+
 def _is_b12x_mxfp8_rows(obj: Any) -> bool:
     """VLLM_CAKE_FUSED_MXFP8: fast check whether `obj` is a b12x `MXFP8Rows` bundle."""
     if isinstance(obj, torch.Tensor):
@@ -206,19 +243,34 @@ def dsv41_o_proj(
         # m_pad rows.
         tokens = int(getattr(rows_values, "_m16_logical_m", rows_values.shape[0]))
         if tokens == 0:
+            out_width = (
+                packed_a.num_groups * packed_a.out_features
+                if isinstance(packed_a, PackedGroupedMxfp8Weight)
+                else packed_a.out_features
+            )
             z_empty = rows_values.new_empty(
-                (0, packed_a.num_groups * packed_a.out_features),
+                (0, out_width),
                 dtype=torch.bfloat16,
             )
             return wo_b_proj(z_empty)
         use_mma_out = use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, tokens)
-        z_out = _run_grouped_dense_gemm(
-            mxfp8_rows,
-            packed_a,
-            tokens=tokens,
-            out_dtype=torch.bfloat16,
-            return_mxfp8_mma=use_mma_out,
-        )
+        if isinstance(packed_a, PackedGroupedMxfp8Weight):
+            z_out = _run_grouped_dense_gemm(
+                mxfp8_rows,
+                packed_a,
+                tokens=tokens,
+                out_dtype=torch.bfloat16,
+                return_mxfp8_mma=use_mma_out,
+            )
+        else:
+            z_out = _run_single_group_dense_gemm(
+                mxfp8_rows,
+                packed_a,
+                tokens=tokens,
+                out_dtype=torch.bfloat16,
+                return_mxfp8_mma=use_mma_out,
+                scales_clean=bool(getattr(rows_values, "_m16_scales_clean", False)),
+            )
         if isinstance(z_out, QuantizedActivation):
             return wo_b_proj(z_out)
         if isinstance(z_out, torch.Tensor) and z_out.ndim == 3:

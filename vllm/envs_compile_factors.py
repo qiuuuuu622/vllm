@@ -482,6 +482,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_CAKE_FUSED_MXFP8_DECODE": "CAKE fused inv-RoPE+MXFP8 in decode.",
     "VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE": "CAKE fused split-K inv-RoPE+MXFP8 merge "
     "wiring when FlashInfer FLASHINFER_CAKE_FUSED_SPLIT_MERGE is active.",
+    "VLLM_CAKE_FUSED_MXFP8_H8": "Opt-in SM120 H=8 (Pure-TP8) CAKE fused "
+    "inv-RoPE+MXFP8 attention path for M > 24.",
 }
 
 NOT_COMPILE_FACTORS: dict[str, str] = {

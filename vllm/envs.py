@@ -489,6 +489,7 @@ if TYPE_CHECKING:
     VLLM_CAKE_FUSED_MXFP8: bool = True
     VLLM_CAKE_FUSED_MXFP8_DECODE: bool = True
     VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE: bool = True
+    VLLM_CAKE_FUSED_MXFP8_H8: bool = False
     VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM: bool = True
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_MXFP8_CUBLAS_UNALIGNED_M: bool = True
@@ -3599,6 +3600,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE": lambda: (
         os.environ.get("VLLM_CAKE_FUSED_MXFP8_SPLIT_MERGE", "1").strip().lower()
         not in ("0", "false", "no", "off")
+    ),
+    "VLLM_CAKE_FUSED_MXFP8_H8": lambda: (
+        os.environ.get("VLLM_CAKE_FUSED_MXFP8_H8", "0").strip().lower()
+        in ("1", "true", "yes", "on")
     ),
     # D23-S13: Adaptive SPEC_LADDER controller (dynamic K over CG-captured
     # depths minimizing expected TPOT = T_step(B, K) / E[acc(K | p)] from live
