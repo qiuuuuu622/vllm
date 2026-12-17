@@ -542,6 +542,13 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "virtual nodes for the host-side DP sync.",
     "VLLM_VOCAB_ALL_TO_ALL_SLOT_MB": "Slot size of the PCIe-IPC vocab all-to-all "
     "workspace.",
+    "B12X_PCIE_DMA_TOPOLOGY": "FlashInfer B12X PCIe DMA topology mode used to key "
+    "runtime calibration caches (unregistered).",
+    "B12X_PCIE_DMA_STREAM_MEMOPS": "FlashInfer B12X and vocab all-to-all hardware "
+    "stream memops toggle; does not alter torch.compile graphs or weights "
+    "(unregistered).",
+    "B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH": "Opt-in CU_STREAM_WAIT_VALUE_FLUSH flag "
+    "for PCIe DMA stream memops (unregistered).",
     "VLLM_SM120_BF16_LMHEAD_WARMUP": "Startup warm-up of the BF16 lm_head kernel tiles; "
     "the kernels are the same.",
     "VLLM_ENGRAM_POOL_MASTER": "Engram pool master election.",

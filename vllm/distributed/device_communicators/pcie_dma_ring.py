@@ -3,6 +3,7 @@
 """PCIe copy-engine ring: reduce-scatter / all-gather and BF16 / INT8 all-reduce."""
 
 import math
+import os
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -128,13 +129,39 @@ def resolve_pcie_dma_dbo_ag_subfloor_bytes(
     return min(sharded_min_bytes, DEFAULT_DBO_AG_SUBFLOOR_BYTES)
 
 
+_LOSSY_AR_CODECS = ("i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a")
+_VALID_AR_CODECS = ("bf16", *_LOSSY_AR_CODECS)
+
+
+def _normalize_b12x_stream_memops(value: str | None) -> str:
+    """Normalize FlashInfer B12X stream memops mode to 'off', 'write', or 'full'."""
+    raw = (value or "").strip().lower()
+    if raw in ("", "0", "false", "off", "no"):
+        return "off"
+    if raw in ("1", "true", "on", "yes", "full", "memop", "write_wait", "write-wait"):
+        return "full"
+    if raw in ("write", "write_only", "write-only"):
+        return "write"
+    return raw
+
+
+def _parse_b12x_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 def _normalize_ar_codec(ar_codec: str) -> str:
     raw = (ar_codec or "").strip().lower()
-    if raw in ("bf16", "i8", "i8_ring"):
+    if raw in _VALID_AR_CODECS:
         return raw
     raise ValueError(
         f"Unsupported PCIe DMA all-reduce codec: {ar_codec!r}. "
-        "Expected 'bf16', 'i8', or 'i8_ring'."
+        f"Expected one of {_VALID_AR_CODECS}."
     )
 
 
@@ -148,19 +175,20 @@ def resolve_pcie_dma_ar_codec(
 
     When `codec_override` is empty, defaults to `"i8"` if
     `lossy_all_reduce and all_reduce_min_bytes > 0` else `"bf16"`.
-    An explicit `"i8"` or `"i8_ring"` override applies only when
-    `lossy_all_reduce` is enabled so lossless contracts stay intact.
+    An explicit lossy override (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"mx"`,
+    `"mx_ring"`, `"mx_a2a"`) applies only when `lossy_all_reduce` is enabled
+    so lossless contracts stay intact.
     """
     raw = (codec_override or "").strip().lower()
-    if raw and raw not in ("bf16", "i8", "i8_ring"):
+    if raw and raw not in _VALID_AR_CODECS:
         raise ValueError(
             f"Unsupported PCIe DMA all-reduce codec: {codec_override!r}. "
-            "Expected '', 'bf16', 'i8', or 'i8_ring'."
+            f"Expected '' or one of {_VALID_AR_CODECS}."
         )
     if all_reduce_min_bytes <= 0:
         return "bf16"
     if not lossy_all_reduce:
-        if raw in ("i8", "i8_ring"):
+        if raw in _LOSSY_AR_CODECS:
             logger.warning_once(
                 "Ignoring VLLM_PCIE_DMA_AR_CODEC=%r because "
                 "CommConfig.lossy_all_reduce is disabled; using lossless 'bf16'.",
@@ -188,7 +216,8 @@ class PcieDmaRing:
     Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
     transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
     or `"i8_a2a"`; all-reduce transfers lossless BF16 (`ar_codec="bf16"`) or
-    block INT8 (`ar_codec="i8"` / `"i8_ring"`). A zero minimum disables that use.
+    compressed INT8/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"mx"`,
+    `"mx_ring"`, `"mx_a2a"`). A zero minimum disables that use.
     """
 
     def __init__(
@@ -241,7 +270,7 @@ class PcieDmaRing:
 
         self.device = device
         ar_fp8: str | None = (
-            self.ar_codec if self.ar_codec in ("i8", "i8_ring") else None
+            self.ar_codec if self.ar_codec in _LOSSY_AR_CODECS else None
         )
         self.alignment = self.world_size * (FP8_QUANT_BLOCK if ar_fp8 else 8)
         dma_kwargs: dict[str, Any] = {
@@ -373,19 +402,59 @@ class PcieDmaRing:
             and full_numel % (self.world_size * 8) == 0
         )
 
+    def _transport_key_fields(self) -> dict[str, Any]:
+        """Effective FlashInfer B12X DMA transport settings that affect timing."""
+        rt = self.runtime
+        topo = getattr(rt, "topology_mode", None)
+        if topo is None:
+            topo = os.getenv("B12X_PCIE_DMA_TOPOLOGY", "").strip().lower()
+        hier_cap = getattr(rt, "_hier_auto_max_wire_bytes", None)
+        if hier_cap is None:
+            hier_mb = _parse_b12x_int_env("B12X_PCIE_DMA_HIER_MAX_WIRE_MB", 0)
+            hier_cap = max(0, hier_mb) << 20
+        memops_raw = getattr(rt, "stream_memops_mode", None)
+        if memops_raw is None:
+            memops_raw = getattr(rt, "_stream_memops_mode", None)
+        if memops_raw is None:
+            memops_raw = os.getenv("B12X_PCIE_DMA_STREAM_MEMOPS", "0")
+        memops = _normalize_b12x_stream_memops(str(memops_raw))
+        if memops == "full":
+            flush = getattr(rt, "_stream_memops_flush", None)
+            if flush is None:
+                flush_raw = (
+                    os.getenv("B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH", "0").strip().lower()
+                )
+                flush = flush_raw not in ("", "0", "false", "off", "no")
+            if flush:
+                memops = "full+flush"
+        pieces = getattr(rt, "_pieces_override", None)
+        if pieces is None:
+            pieces = _parse_b12x_int_env("B12X_PCIE_DMA_PIECES", 0)
+        return {
+            "topology_mode": str(topo),
+            "hier_auto_max_wire_bytes": int(hier_cap),
+            "stream_memops_mode": memops,
+            "pieces": int(pieces),
+        }
+
     def dispatch_signature(self) -> str:
         """What decides the sizes the ring takes, for the caches of collectives
         that time against it."""
         curves = {op: curve.to_list() for op, curve in sorted(self.curves.items())}
+        tf = self._transport_key_fields()
+        topo = tf["topology_mode"]
+        hier_cap = tf["hier_auto_max_wire_bytes"]
+        memops = tf["stream_memops_mode"]
+        pieces = tf["pieces"]
         sig = f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
         if self.all_reduce_min_bytes > 0:
             ar_codec = getattr(self, "ar_codec", "")
-            topo = getattr(self.runtime, "topology_mode", "")
-            hier_cap = getattr(self.runtime, "_hier_auto_max_wire_bytes", 0)
             sig += (
                 f":ar={self.all_reduce_min_bytes}:{ar_codec}:"
-                f"{self.max_numel * 2}:{topo}:{hier_cap}"
+                f"{self.max_numel * 2}:{topo}:{hier_cap}:{memops}:{pieces}"
             )
+        else:
+            sig += f":t={topo}:{hier_cap}:{memops}:{pieces}"
         return sig
 
     def calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
@@ -497,6 +566,7 @@ class PcieDmaRing:
             return make
 
         env_sig = build_env_signature(self.device, ws, tune_group)
+        transport_fields = self._transport_key_fields()
         curves: dict[str, StrategyCurve[str]] = {}
         try:
             if sharded_points:
@@ -505,10 +575,7 @@ class PcieDmaRing:
                     **env_sig,
                     "rs_codec": self.rs_codec,
                     "max_bytes": self.max_numel * 2,
-                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
-                    "hier_auto_max_wire_bytes": getattr(
-                        self.runtime, "_hier_auto_max_wire_bytes", 0
-                    ),
+                    **transport_fields,
                 }
                 for op in SHARDED_OPS:
                     curve = calibrate_strategy_curve(
@@ -533,10 +600,7 @@ class PcieDmaRing:
                     **env_sig,
                     "ar_codec": getattr(self, "ar_codec", ""),
                     "max_bytes": self.max_numel * 2,
-                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
-                    "hier_auto_max_wire_bytes": getattr(
-                        self.runtime, "_hier_auto_max_wire_bytes", 0
-                    ),
+                    **transport_fields,
                 }
                 if timer is None or timer is time_cuda_op_cudagraph:
                     ar_key_fields["timing_mode"] = "cudagraph"

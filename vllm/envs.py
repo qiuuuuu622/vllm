@@ -3824,13 +3824,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Wire codec for BF16 all-reduce on the FlashInfer B12X PCIe DMA ring.
     # Empty uses the default ("i8" when CommConfig.lossy_all_reduce is True,
-    # else "bf16"); "bf16" forces lossless BF16, while "i8" (compressed AG leg)
-    # and "i8_ring" (compressed RS + AG ring) apply only when
+    # else "bf16"); "bf16" forces lossless BF16, while compressed codecs
+    # ("i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a") apply only when
     # CommConfig.lossy_all_reduce is enabled.
     "VLLM_PCIE_DMA_AR_CODEC": env_with_choices(
         "VLLM_PCIE_DMA_AR_CODEC",
         "",
-        ["", "bf16", "i8", "i8_ring"],
+        ["", "bf16", "i8", "i8_ring", "i8_a2a", "mx", "mx_ring", "mx_a2a"],
         case_sensitive=False,
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models

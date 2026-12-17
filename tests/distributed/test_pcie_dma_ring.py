@@ -1474,6 +1474,10 @@ def test_resolve_pcie_dma_max_bytes_fallbacks_and_validation() -> None:
         ("bf16", None, 4 * 8, "BF16"),
         ("i8", "i8", 4 * 128, "i8"),
         ("i8_ring", "i8_ring", 4 * 128, "i8_ring"),
+        ("i8_a2a", "i8_a2a", 4 * 128, "i8_a2a"),
+        ("mx", "mx", 4 * 128, "mx"),
+        ("mx_ring", "mx_ring", 4 * 128, "mx_ring"),
+        ("mx_a2a", "mx_a2a", 4 * 128, "mx_a2a"),
     ],
 )
 def test_pcie_dma_ring_wires_ar_codec_and_alignment(
@@ -1712,6 +1716,11 @@ def test_cuda_communicator_pcie_dma_all_reduce_sizing_and_codec(
         ("i8", "i8"),
         ("i8_ring", "i8_ring"),
         ("I8_RING", "I8_RING"),
+        ("i8_a2a", "i8_a2a"),
+        ("mx", "mx"),
+        ("mx_ring", "mx_ring"),
+        ("MX_RING", "MX_RING"),
+        ("mx_a2a", "mx_a2a"),
     ],
 )
 def test_pcie_dma_ar_codec_env_valid_values(
@@ -1728,7 +1737,7 @@ def test_pcie_dma_ar_codec_env_valid_values(
 def test_pcie_dma_ar_codec_env_rejects_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", "mx_ring")
+    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", "fp4_ring")
     with pytest.raises(ValueError, match="VLLM_PCIE_DMA_AR_CODEC"):
         _ = envs.VLLM_PCIE_DMA_AR_CODEC
 
@@ -1740,13 +1749,22 @@ def test_pcie_dma_ar_codec_env_rejects_invalid(
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8", "i8"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_ring", "i8_ring"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "I8_RING", "i8_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_a2a", "i8_a2a"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx", "mx"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_ring", "mx_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "MX_RING", "mx_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_a2a", "mx_a2a"),
         (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "bf16", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "bf16", "bf16"),
         # Lossless contract: lossy overrides are ignored when lossy_all_reduce=False.
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8", "bf16"),
         (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_ring", "bf16"),
-        (True, 0, "i8_ring", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_a2a", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_ring", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "mx_a2a", "bf16"),
+        (True, 0, "mx_ring", "bf16"),
     ],
 )
 def test_resolve_pcie_dma_ar_codec_and_lossless_guard(
@@ -1778,9 +1796,14 @@ def test_resolve_pcie_dma_ar_codec_rejects_invalid() -> None:
         (_LOSSY_DMA_AR, "i8", "i8", "pcie_dma_i8"),
         (_LOSSY_DMA_AR, "i8_ring", "i8_ring", "pcie_dma_i8_ring"),
         (_LOSSY_DMA_AR, "I8_RING", "i8_ring", "pcie_dma_i8_ring"),
+        (_LOSSY_DMA_AR, "i8_a2a", "i8_a2a", "pcie_dma_i8_a2a"),
+        (_LOSSY_DMA_AR, "mx", "mx", "pcie_dma_mx"),
+        (_LOSSY_DMA_AR, "mx_ring", "mx_ring", "pcie_dma_mx_ring"),
+        (_LOSSY_DMA_AR, "mx_a2a", "mx_a2a", "pcie_dma_mx_a2a"),
         (_LOSSY_DMA_AR, "bf16", "bf16", "pcie_dma"),
-        # Lossless contract: i8_ring must not leak when lossy_all_reduce=False.
+        # Lossless contract: lossy codecs must not leak when lossy_all_reduce=False.
         (_DMA_AR, "i8_ring", "bf16", "pcie_dma"),
+        (_DMA_AR, "mx_ring", "bf16", "pcie_dma"),
         (_DMA_AR, "i8", "bf16", "pcie_dma"),
     ],
 )
@@ -1912,6 +1935,139 @@ def test_ring_all_reduce_calibration_separates_i8_and_i8_ring_cache_keys(
     raw = json.loads(cache.read_text(encoding="utf-8"))
     assert len(raw) == 2
     assert {entry["key"]["ar_codec"] for entry in raw.values()} == {"i8", "i8_ring"}
+
+
+def test_ring_calibration_and_signature_invalidate_on_b12x_transport_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Changing FlashInfer B12X transport knobs (`B12X_PCIE_DMA_STREAM_MEMOPS`,
+    `B12X_PCIE_DMA_PIECES`, `B12X_PCIE_DMA_TOPOLOGY`,
+    `B12X_PCIE_DMA_HIER_MAX_WIRE_MB`) changes `dispatch_signature()` and misses
+    stale AR & sharded calibration cache entries."""
+    ws = 8
+    cache = tmp_path / "pcie_dma_ring_transport.json"
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: None
+    pynccl.all_gather.side_effect = lambda out, inp: None
+    pynccl.reduce_scatter.side_effect = lambda out, inp: None
+
+    # Clean baseline env vars.
+    for var in (
+        "B12X_PCIE_DMA_STREAM_MEMOPS",
+        "B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH",
+        "B12X_PCIE_DMA_PIECES",
+        "B12X_PCIE_DMA_TOPOLOGY",
+        "B12X_PCIE_DMA_HIER_MAX_WIRE_MB",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    timed_calls = 0
+
+    def _run_cal(
+        *,
+        ar_codec: str = "mx_ring",
+        runtime: Any = None,
+        sharded_min_bytes: int = 2 << 20,
+        all_reduce_min_bytes: int = 512 << 10,
+    ) -> PcieDmaRing:
+        ring, _ = _fake_dma_ring(
+            ws,
+            sharded_min_bytes=sharded_min_bytes,
+            all_reduce_min_bytes=all_reduce_min_bytes,
+        )
+        ring.ar_codec = ar_codec if all_reduce_min_bytes > 0 else ""
+        ring.max_numel = (16 << 20) // 2
+        ring.alignment = ws * 128
+        ring.runtime = runtime
+        ring.all_reduce = lambda inp, *, out=None, use_eager_replay=True: (  # type: ignore[method-assign]
+            inp if out is None else out
+        )
+        ring.all_gather = lambda inp, out=None: (  # type: ignore[method-assign]
+            inp if out is None else out
+        )
+        ring.reduce_scatter = lambda inp, out=None: (  # type: ignore[method-assign]
+            inp if out is None else out
+        )
+
+        def _timer(fn, _dev, *, capture_stream=None):
+            nonlocal timed_calls
+            timed_calls += 1
+            fn()
+            return 100.0
+
+        monkeypatch.setattr(pcie_dma_ring, "time_cuda_op_cudagraph", _timer)
+        ring.calibrate(
+            pynccl, None, 0, cache, row_numel=5120, max_rows=1024, timer=_timer
+        )
+        return ring
+
+    # 1. Baseline (memops=off, pieces=0) -> populates 3 entries (ag, rs, ar).
+    r0 = _run_cal()
+    sig0 = r0.dispatch_signature()
+    assert timed_calls > 0
+    raw0 = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw0) == 3
+    for entry in raw0.values():
+        assert entry["key"]["stream_memops_mode"] == "off"
+        assert entry["key"]["pieces"] == 0
+
+    # 2. Equivalent env alias ("0" / "false") hits cache with zero new timings.
+    before = timed_calls
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS", "false")
+    r0_alias = _run_cal()
+    assert timed_calls == before
+    assert r0_alias.dispatch_signature() == sig0
+
+    # 3. Enabling B12X_PCIE_DMA_STREAM_MEMOPS=1 ("full") misses cache & changes sig.
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS", "1")
+    r_full = _run_cal()
+    sig_full = r_full.dispatch_signature()
+    assert timed_calls > before
+    assert sig_full != sig0
+    assert ":full:0" in sig_full
+    raw1 = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw1) == 6
+    assert {e["key"]["stream_memops_mode"] for e in raw1.values()} == {"off", "full"}
+
+    # Equivalent alias ("full") hits the "full" cache entry cleanly.
+    before = timed_calls
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS", "full")
+    r_full_alias = _run_cal()
+    assert timed_calls == before
+    assert r_full_alias.dispatch_signature() == sig_full
+
+    # 4. Changing B12X_PCIE_DMA_PIECES=4 misses cache & changes signature.
+    monkeypatch.setenv("B12X_PCIE_DMA_PIECES", "4")
+    r_p4 = _run_cal()
+    sig_p4 = r_p4.dispatch_signature()
+    assert timed_calls > before
+    assert sig_p4 != sig_full
+    assert ":full:4" in sig_p4
+    raw2 = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw2) == 9
+
+    # 5. Effective runtime attributes override env vars (e.g. probe fell back to "off").
+    rt_fallback = SimpleNamespace(
+        topology_mode="hierarchical",
+        _hier_auto_max_wire_bytes=6 << 20,
+        stream_memops_mode="off",
+        _stream_memops_flush=False,
+        _pieces_override=2,
+    )
+    r_rt = _run_cal(runtime=rt_fallback)
+    sig_rt = r_rt.dispatch_signature()
+    assert ":hierarchical:6291456:off:2" in sig_rt
+    assert sig_rt != sig_p4
+
+    # 6. Sharded-only ring (all_reduce_min_bytes=0) also tracks memops & pieces.
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS", "0")
+    monkeypatch.setenv("B12X_PCIE_DMA_PIECES", "1")
+    sig_s0 = _run_cal(all_reduce_min_bytes=0).dispatch_signature()
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS", "write")
+    monkeypatch.setenv("B12X_PCIE_DMA_PIECES", "4")
+    sig_s1 = _run_cal(all_reduce_min_bytes=0).dispatch_signature()
+    assert sig_s0 != sig_s1
+    assert ":write:4" in sig_s1
 
 
 def test_cuda_communicator_all_reduce_dispatch_order_ipc_dma_pynccl(
