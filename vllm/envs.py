@@ -310,6 +310,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS: int = 0
+    VLLM_FLASHINFER_RDMA_LOW_M_SMS: int = 16
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX: int = 0
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1: bool = False
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED: bool = True
@@ -2660,9 +2661,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Maximum per-rank token count for the low-M 1-wave monolithic RDMA bypass
     # inside expert-pipeline mode (0 disables; e.g. 32 or 48 avoids 2-wave
-    # split overhead and 16-SM GreenCtx latency at low concurrency).
+    # split overhead and halves RDMA RTTs at low concurrency).
     "VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS": lambda: max(
         0, int(os.getenv("VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS", "0"))
+    ),
+    # Dispatch/combine SM budget for the low-M 1-wave monolithic RDMA handle
+    # (default 16; avoids over-allocating SMs/QPs while saturating low-M rank
+    # packets and micro-chunk combines).
+    "VLLM_FLASHINFER_RDMA_LOW_M_SMS": lambda: max(
+        0, int(os.getenv("VLLM_FLASHINFER_RDMA_LOW_M_SMS", "16"))
     ),
     # Hardware Green Context comm SM budget for 2-wave EXPERT_PIPELINE=1
     # (0 disables; e.g. 24 or 32 partitions SM120 into 24/164 or 32/156).

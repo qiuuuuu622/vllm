@@ -69,6 +69,7 @@ class _FakeCudaTensor(torch.Tensor):
 def test_lowc_super_patch_envs(monkeypatch: pytest.MonkeyPatch) -> None:
     compile_env_defaults: dict[str, Any] = {
         "VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS": 0,
+        "VLLM_FLASHINFER_RDMA_LOW_M_SMS": 16,
         "VLLM_ENGRAM_LOW_M_MLP_OPT": True,
         "VLLM_DSV41_L2_PREFETCH_MAX_ROWS": 288,
         "VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES": 40960,
@@ -527,8 +528,9 @@ def test_all2all_utils_allocates_low_m_single_wave_handle(
     assert pf_off._low_m_single_wave_buffer is None
     assert pf_off._low_m_single_wave_max_tokens == 0
 
-    # Enabled with 32: 2 wave handles (E=128) + 1 low-M handle (E=256, cap=32, 64 SMs).
+    # Enabled with 32 (bf16): 2 wave handles + 1 low-M handle (cap=32, 16 SMs, 8 ctxs).
     monkeypatch.setenv("VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS", "32")
+    monkeypatch.delenv("VLLM_FLASHINFER_RDMA_LOW_M_SMS", raising=False)
     handle_reqs.clear()
     pf_on = a2a_utils.maybe_make_prepare_finalize(
         cast(Any, moe),
@@ -541,11 +543,108 @@ def test_all2all_utils_allocates_low_m_single_wave_handle(
     assert low_m_req["num_experts"] == 256
     assert low_m_req["num_max_dispatch_tokens_per_rank"] == 32
     assert low_m_req["slot_id"] == 3
-    assert low_m_req["dispatch_num_sms"] == 64
-    assert low_m_req["combine_num_sms"] == 64
+    assert low_m_req["dispatch_num_sms"] == 16
+    assert low_m_req["combine_num_sms"] == 16
+    assert low_m_req["dispatch_num_contexts"] == 8
+    assert low_m_req["combine_num_contexts"] == 8
     assert pf_on._low_m_single_wave_buffer is not None
     assert pf_on._low_m_single_wave_max_tokens == 32
     assert pf_on._pipeline_last_combine_stream == "stream_-1_2"
+
+    # Silicon pro6000-222 config: E=400 (local_e=50), dispatch=mxfp8, comm_mode=legacy,
+    # combine=nvfp4_local_partial_planned, low_m_req=32 -> capacity floored to 36 (>32
+    # for opaque legacy rank-packet dispatch), GIN contexts capped at 8 (not 50), and
+    # explicit VLLM_FLASHINFER_RDMA_LOW_M_SMS=24 respected.
+    from vllm.distributed.device_communicators.all2all import (
+        FlashInferRdmaAll2AllManager,
+    )
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE", "fp8")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMM_MODE", "legacy")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "nvfp4")
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION", "nvfp4_local_partial_planned"
+    )
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_LOW_M_SMS", "24")
+    monkeypatch.setattr(rdma_mod, "_has_rdma_dispatch_layout", lambda: True)
+    monkeypatch.setattr(rdma_mod, "_takes_humming_mxfp8_input", lambda _qc: True)
+
+    moe_400 = SimpleNamespace(**vars(moe))
+    moe_400.num_experts = 400
+    moe_400.num_local_experts = 50
+    handle_reqs.clear()
+    pf_400 = a2a_utils.maybe_make_prepare_finalize(
+        cast(Any, moe_400),
+        quant_config=None,
+        all2all_manager=cast(Any, _FakeMgr()),
+    )
+    assert isinstance(pf_400, rdma_mod.FlashInferRdmaPrepareAndFinalize)
+    assert len(handle_reqs) == 3
+    req_400 = handle_reqs[2]
+    assert req_400["dispatch_dtype"] == "mxfp8"
+    assert req_400["num_experts"] == 400
+    assert req_400["num_max_dispatch_tokens_per_rank"] == 36
+    assert req_400["dispatch_num_sms"] == 24
+    assert req_400["combine_num_sms"] == 24
+    assert req_400["dispatch_num_contexts"] == 8
+    assert req_400["combine_num_contexts"] == 8
+    assert pf_400._low_m_single_wave_max_tokens == 32
+
+    # Verify FlashInferRdmaAll2AllManager._build_config propagates per-handle contexts.
+    captured_cfg: dict[str, Any] = {}
+
+    class _FakeCfg:
+        def __init__(
+            self,
+            *,
+            communication_dtype="nvfp4",
+            communication_mode="auto",
+            traffic_class=None,
+            combine_reduction="fp32",
+            dispatch_dtype=None,
+            dispatch_layout=None,
+            dispatch_mode=None,
+            combine_mode=None,
+            dispatch_num_sms=None,
+            combine_num_sms=None,
+            dispatch_num_contexts=None,
+            combine_num_contexts=None,
+        ):
+            captured_cfg.update(locals())
+            captured_cfg.pop("self", None)
+
+    class _FakeLayout:
+        def __init__(self, data_bytes: int, scale_bytes: int):
+            self.data_bytes = data_bytes
+            self.scale_bytes = scale_bytes
+
+    fake_comm = types.ModuleType("flashinfer.comm")
+    fake_comm.RdmaMoeAlltoAllConfig = _FakeCfg  # type: ignore[attr-defined]
+    fake_comm.RdmaDispatchLayout = _FakeLayout  # type: ignore[attr-defined]
+    fake_fi = types.ModuleType("flashinfer")
+    fake_fi.comm = fake_comm  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.comm", fake_comm)
+
+    FlashInferRdmaAll2AllManager._build_config(
+        req_400["dispatch_dtype"],
+        hidden=5120,
+        num_local_experts=50,
+        num_experts=400,
+        capacity=req_400["num_max_dispatch_tokens_per_rank"],
+        use_ubatching=False,
+        dispatch_num_sms=req_400["dispatch_num_sms"],
+        combine_num_sms=req_400["combine_num_sms"],
+        dispatch_num_contexts=req_400["dispatch_num_contexts"],
+        combine_num_contexts=req_400["combine_num_contexts"],
+        device_num_sms=188,
+    )
+    assert captured_cfg["communication_mode"] == "legacy"
+    assert captured_cfg["dispatch_mode"] is None
+    assert captured_cfg["dispatch_num_sms"] == 24
+    assert captured_cfg["combine_num_sms"] == 24
+    assert captured_cfg["dispatch_num_contexts"] == 8
+    assert captured_cfg["combine_num_contexts"] == 8
 
 
 @pytest.mark.cpu_test

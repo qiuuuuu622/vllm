@@ -82,6 +82,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "path, and the EPLB placement it implies.",
     "VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS": "Token threshold for "
     "the 1-wave monolithic RDMA bypass inside expert-pipeline mode.",
+    "VLLM_FLASHINFER_RDMA_LOW_M_SMS": "Dispatch/combine SM budget for the "
+    "low-M 1-wave monolithic RDMA bypass handle.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX": "Hardware Green Context "
     "SM split of the RDMA expert pipeline.",
     "VLLM_DSV41_ENGRAM_CG_COMPUTE_AUX_STREAM": "Routes Engram host prefetch "

@@ -953,6 +953,58 @@ def maybe_make_prepare_finalize(
                 )
                 for slot_id in range(num_expert_waves)
             )
+            low_m_req = envs.VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS
+            low_m_cap = 0
+            low_m_sms = 0
+            low_m_disp_ctx = 0
+            if low_m_req > 0:
+                # FlashInfer opaque MXFP8 / rank-packet legacy dispatch strictly
+                # requires `capacity > 32` (`compact_rank_arena_` also drops the
+                # symmetric arena from E*C to W*C). Floor low_m_cap at 36 while
+                # preserving the user's exact `low_m_single_wave_max_tokens`.
+                low_m_min_cap = (
+                    36
+                    if dispatch_dtype in ("mxfp8", "fp8", "nvfp4") and capacity > 32
+                    else low_m_req
+                )
+                low_m_cap = FlashInferRdmaPrepareAndFinalize.align_capacity(
+                    min(max(low_m_req, low_m_min_cap), capacity),
+                    all2all_manager.world_size,
+                )
+                low_m_sms = envs.VLLM_FLASHINFER_RDMA_LOW_M_SMS
+                if low_m_sms <= 0:
+                    low_m_sms = 16
+                # Bound exclusive GIN contexts to <=8 (matching FlashInfer's
+                # kNvfp4PartialDefaultContexts=8) so full-E handles (e.g. E=400,
+                # local_experts=50) never request 50 exclusive GIN contexts
+                # (400 QPs) and exhaust CX8/GDAKI resources in ncclDevCommCreate.
+                low_m_ctx_cap = min(8, max(1, moe.num_local_experts))
+                env_d_ctx = envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS
+                env_c_ctx = envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS
+                low_m_disp_ctx = (
+                    min(env_d_ctx, low_m_ctx_cap)
+                    if env_d_ctx is not None and env_d_ctx > 0
+                    else low_m_ctx_cap
+                )
+                low_m_comb_ctx = (
+                    min(env_c_ctx, low_m_ctx_cap)
+                    if env_c_ctx is not None and env_c_ctx > 0
+                    else low_m_ctx_cap
+                )
+                low_m_single_wave_buffer = all2all_manager.get_handle(
+                    {
+                        **base_args,
+                        "num_max_dispatch_tokens_per_rank": low_m_cap,
+                        "num_experts": moe.num_experts,
+                        "slot_id": num_expert_waves + 1,
+                        "use_ubatching": False,
+                        "dispatch_num_sms": low_m_sms,
+                        "combine_num_sms": low_m_sms,
+                        "dispatch_num_contexts": low_m_disp_ctx,
+                        "combine_num_contexts": low_m_comb_ctx,
+                    }
+                )
+                low_m_single_wave_max_tokens = min(low_m_req, low_m_cap)
             buf0_cfg = getattr(buffers[0], "config", None)
             eff_disp_sms = getattr(buf0_cfg, "dispatch_num_sms", None)
             eff_comb_sms = getattr(buf0_cfg, "combine_num_sms", None)
@@ -1122,31 +1174,15 @@ def maybe_make_prepare_finalize(
                             eff_cand_comb_sms,
                             pipeline_comb_green_sms,
                         )
-            low_m_req = envs.VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS
-            if low_m_req > 0:
-                low_m_cap = FlashInferRdmaPrepareAndFinalize.align_capacity(
-                    min(low_m_req, capacity), all2all_manager.world_size
-                )
-                low_m_sms = envs.VLLM_FLASHINFER_RDMA_PIPELINE_FULL_SMS
-                if low_m_sms <= 0:
-                    low_m_sms = 64
-                low_m_single_wave_buffer = all2all_manager.get_handle(
-                    {
-                        **base_args,
-                        "num_max_dispatch_tokens_per_rank": low_m_cap,
-                        "num_experts": moe.num_experts,
-                        "slot_id": num_expert_waves + 1,
-                        "use_ubatching": False,
-                        "dispatch_num_sms": low_m_sms,
-                        "combine_num_sms": low_m_sms,
-                    }
-                )
-                low_m_single_wave_max_tokens = min(low_m_req, low_m_cap)
-                if pipeline_last_combine_stream is None and callable(get_stream):
-                    try:
-                        pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
-                    except TypeError:
-                        pipeline_last_combine_stream = None
+            if (
+                low_m_single_wave_buffer is not None
+                and pipeline_last_combine_stream is None
+                and callable(get_stream)
+            ):
+                try:
+                    pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
+                except TypeError:
+                    pipeline_last_combine_stream = None
             get_out_cache = getattr(
                 all2all_manager, "get_dispatch_out_cache", None
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
@@ -1163,7 +1199,7 @@ def maybe_make_prepare_finalize(
                 "Enabled FlashInfer RDMA %d-wave expert pipeline "
                 "(E_waves=%s, E_local_waves=%s, buf[0..%d] D=%d/C=%d SMs, "
                 "buf[%d] D=%d/C=%d SMs, full_duplex=%s, unchain=%s, c_last=%s, "
-                "d0_first=%s, low_m_1wave=%d, %s).",
+                "d0_first=%s, low_m_1wave=%d(cap=%d,sms=%d,ctx=%d), %s).",
                 num_expert_waves,
                 wave_global_counts,
                 pipeline_wave_local_counts,
@@ -1178,6 +1214,9 @@ def maybe_make_prepare_finalize(
                 c_last_stream_mode,
                 envs.VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED,
                 low_m_single_wave_max_tokens,
+                low_m_cap,
+                low_m_sms,
+                low_m_disp_ctx,
                 (
                     f"hardware disjoint GreenCtx "
                     f"disp={ep_green_ctx.disjoint_comm_sms[0]}/"
