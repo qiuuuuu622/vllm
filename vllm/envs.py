@@ -470,6 +470,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLAS_UNALIGNED_M: bool = True
     VLLM_MXFP8_CUBLAS_M16_ZEROPAD: bool = True
     VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
+    VLLM_TP8_FUSED_WO_A_MXFP8: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
     VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
@@ -3588,6 +3589,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernels inside Piecewise CUDA Graph capture. Set to 0 to disable.
     "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    # Fuse single-group (Pure-TP8, num_groups == 1) DeepSeek-V4.1 o_proj
+    # wo_a -> wo_b MXFP8 activation handoff via b12x quantized-C epilogue
+    # and prequantized cuBLASLt/b12x wo_b. Set to 0 to disable.
+    "VLLM_TP8_FUSED_WO_A_MXFP8": lambda: (
+        os.environ.get("VLLM_TP8_FUSED_WO_A_MXFP8", "1").strip().lower()
         not in ("0", "false", "no", "off")
     ),
     # Run CuTe DSL PostCollapse on the compute stream before launching

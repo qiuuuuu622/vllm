@@ -43,7 +43,10 @@ from vllm.v1.worker.ubatching import dbo_enabled
 from .b12x import (
     _ATEN_SCALED_MM_V2_OUT,
     _CUBLAS_MXFP8_AVAILABLE,
+    _CUBLAS_MXFP8_MIN_M,
+    _CUBLAS_MXFP8_WARMED_DEVICES,
     _E8M0_DTYPE,
+    _F_SCALED_MM,
     _SCALING_TYPE,
     _SWIZZLE_TYPE,
     B12xMxfp8LinearKernel,
@@ -64,14 +67,29 @@ from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 _GROUPED_DENSE_ALIGN = 128
 _PREFILL_WO_A_PLAN_MIN_M = 2048
 _CUBLAS_BMM_MIN_M = 4096
+_TP8_FUSED_WO_A_MAX_UNFUSED_ROWS = 384
+_SINGLE_WO_A_QUANT_C_LARGE_M = 4096
 _CUBLAS_BMM_AUX_STREAMS: dict[int, torch.cuda.Stream] = {}
 _GROUPED_PLAN_CACHE: dict[tuple[object, ...], Any] = {}
 _INV_ROPE_CONTIG_WARMED_KEYS: set[
     tuple[int, int, int, torch.dtype, torch.dtype]
 ] = set()
+_SINGLE_WO_A_QUANT_C_WARMED_KEYS: set[
+    tuple[int, int, int, tuple[int, int], int]
+] = set()
 _INIT_SCALES_KWARG_SUPPORT: weakref.WeakKeyDictionary[Any, bool] = (
     weakref.WeakKeyDictionary()
 )
+
+
+def _single_group_wo_a_quant_c_plan(
+    m_exec: int,
+) -> tuple[tuple[int, int], int, int]:
+    """Select `(mma_tiler_mn, tile_k, regime_expected_m)` for single-group
+    (Pure-TP8, `L == 1`) `wo_a` fused `_quantized_c` MXFP8 GEMM."""
+    if m_exec >= _SINGLE_WO_A_QUANT_C_LARGE_M:
+        return (128, 64), 128, 4096
+    return (64, 64), 128, 1024
 
 
 def _is_inv_rope_contig_warmed(
@@ -1730,7 +1748,7 @@ def quantize_inv_rope_grouped_contig(
         values = values_base.as_strided(
             (m_exec, group_width, groups), (group_width, 1, m_exec * group_width)
         )
-    if m_exec > tokens and groups > 1:
+    if m_exec > tokens:
         _attach_m16_grouped_meta(values, tokens, scales_clean=True)
     scale_rows = scales_phys_u8.new_empty((0,), dtype=torch.float8_e8m0fnu)
     scale_mma = scales_phys_u8.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
@@ -1761,6 +1779,313 @@ def _quantize_inv_rope_mxfp8(
     if _supports_initialize_scales(quant_fn):
         kwargs["_initialize_scales"] = False
     return quant_fn(o, positions, cos_sin_cache, **kwargs)
+
+
+def _try_b12x_single_group_wo_a_quant_c(
+    values: torch.Tensor,
+    scale_mma: torch.Tensor,
+    packed: Any,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    stream: Any = None,
+    scales_clean: bool = False,
+) -> QuantizedActivation | None:
+    """Single-group (`num_groups == 1`, Pure-TP8) b12x MXFP8 `wo_a` GEMM
+    with fused `_quantized_c` epilogue emitting pre-swizzled `F8_128x4`
+    MXFP8 activations directly for `wo_b`, eliminating BF16 `[M, N]` DRAM
+    materialization and `wo_b`'s separate row-quantization launch."""
+    if (
+        not envs.VLLM_TP8_FUSED_WO_A_MXFP8
+        or out_dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+        or tokens <= _TP8_FUSED_WO_A_MAX_UNFUSED_ROWS
+    ):
+        return None
+    dense_mod = _get_b12x_dense_gemm_mod()
+    if (
+        dense_mod is None
+        or not getattr(dense_mod, "_prefill_wo_a_plan_supported", lambda: False)()
+    ):
+        return None
+    n_dim = getattr(packed, "out_features", None)
+    k_dim = getattr(packed, "in_features", None)
+    padded_k = getattr(packed, "padded_in_features", None)
+    weight_obj = getattr(packed, "weight", None)
+    if (
+        not isinstance(n_dim, int)
+        or not isinstance(k_dim, int)
+        or padded_k != k_dim
+        or (k_dim % _GROUPED_DENSE_ALIGN) != 0
+        or (n_dim % _GROUPED_DENSE_ALIGN) != 0
+        or weight_obj is None
+    ):
+        return None
+    w_val = getattr(weight_obj, "values", None)
+    w_smma = getattr(weight_obj, "scale_mma", None)
+    if (
+        not isinstance(values, torch.Tensor)
+        or not isinstance(scale_mma, torch.Tensor)
+        or not isinstance(w_val, torch.Tensor)
+        or not isinstance(w_smma, torch.Tensor)
+        or not values.is_cuda
+        or not scale_mma.is_cuda
+        or not w_val.is_cuda
+        or not w_smma.is_cuda
+    ):
+        return None
+    device = values.device
+    if scale_mma.device != device or w_val.device != device or w_smma.device != device:
+        return None
+    m_pad = (tokens + 15) & ~15
+    m_exec = int(values.shape[0])
+    if m_exec not in (tokens, m_pad):
+        return None
+    if (
+        values.dtype != MXFP8_VALUE_DTYPE
+        or w_val.dtype != MXFP8_VALUE_DTYPE
+        or values.ndim != 2
+        or values.shape != (m_exec, k_dim)
+        or not values.is_contiguous()
+        or (values.data_ptr() % 16) != 0
+        or w_val.ndim != 2
+        or w_val.shape != (n_dim, k_dim)
+        or not w_val.is_contiguous()
+        or (w_val.data_ptr() % 16) != 0
+    ):
+        return None
+    m_tiles = (tokens + 127) // 128
+    n_tiles = n_dim // 128
+    k_tiles = k_dim // 128
+    if (
+        scale_mma.ndim != 6
+        or scale_mma.shape != (32, 4, m_tiles, 4, k_tiles, 1)
+        or scale_mma.element_size() != 1
+        or w_smma.ndim != 6
+        or w_smma.shape != (32, 4, n_tiles, 4, k_tiles, 1)
+        or w_smma.element_size() != 1
+    ):
+        return None
+
+    mma_tiler_mn, tile_k, regime_expected_m = _single_group_wo_a_quant_c_plan(m_exec)
+    capturing = torch.cuda.is_current_stream_capturing()
+    dev_idx = _cuda_device_index(device)
+    warm_key = (dev_idx, n_dim, k_dim, mma_tiler_mn, tile_k)
+    if capturing and warm_key not in _SINGLE_WO_A_QUANT_C_WARMED_KEYS:
+        return None
+
+    m_pad_out = (
+        m_pad
+        if (tokens % 16) != 0 and not capturing and _m16_zeropad_enabled()
+        else tokens
+    )
+    if m_exec > m_pad_out:
+        return None
+    if m_exec > tokens and not scales_clean:
+        a_sf_all = scale_mma.permute(5, 2, 4, 0, 1, 3)
+        if not a_sf_all.is_contiguous():
+            return None
+        _fill_swizzled_scale_pad_rows(a_sf_all.view(torch.uint8), tokens, m_exec)
+
+    codes_full = torch.empty(
+        (m_pad_out, n_dim), dtype=MXFP8_VALUE_DTYPE, device=device
+    )
+    scales_5d = torch.empty(
+        (m_tiles, n_tiles, 32, 4, 4),
+        dtype=torch.float8_e8m0fnu,
+        device=device,
+    )
+    if (codes_full.data_ptr() % 16) != 0 or (scales_5d.data_ptr() % 16) != 0:
+        return None
+    scale_mma_6d = scales_5d.unsqueeze(0).permute(3, 4, 1, 5, 2, 0)
+    codes_write = codes_full if m_exec == m_pad_out else codes_full[:m_exec]
+    sfa_in = scale_mma.view(torch.float8_e8m0fnu)
+    sfb_in = w_smma.view(torch.float8_e8m0fnu)
+    dense_mod.dense_gemm(
+        (values.unsqueeze(-1), sfa_in),
+        (w_val.unsqueeze(-1), sfb_in),
+        out=None,
+        ab_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        c_dtype="bfloat16",
+        sf_vec_size=32,
+        mma_tiler_mn=mma_tiler_mn,
+        expected_m=regime_expected_m,
+        _quantized_c=(codes_write, None, scale_mma_6d),
+        _tile_k_override=tile_k,
+        _large_m_unroll_override=False,
+        stream=stream,
+    )
+    if not capturing:
+        _SINGLE_WO_A_QUANT_C_WARMED_KEYS.add(warm_key)
+    if m_pad_out > m_exec:
+        codes_full[m_exec:m_pad_out].zero_()
+    if mma_tiler_mn[0] == 64 and ((m_exec + 63) // 64) % 2 == 1:
+        # A 64-row M tile on an odd number of 64-row blocks leaves the upper
+        # 64 rows (r4 in {2, 3}) of the final 128-row scale tile unvisited.
+        scales_5d[-1, :, :, 2:, :].view(torch.uint8).fill_(127)
+    if m_pad_out > tokens:
+        codes = codes_full[:tokens]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_5d,
+        orig_dtype=out_dtype,
+        orig_shape=torch.Size((tokens, n_dim)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+def _try_cublas_single_group_wo_a(
+    values: torch.Tensor,
+    scale_mma: torch.Tensor,
+    packed: Any,
+    *,
+    tokens: int,
+    out_dtype: torch.dtype,
+    return_mxfp8_mma: bool = False,
+    scales_clean: bool = False,
+) -> torch.Tensor | QuantizedActivation | None:
+    """cuBLASLt fallback for single-group (`num_groups == 1`) `wo_a` at large M
+    when `b12x` fused `_quantized_c` is unavailable."""
+    if (
+        not envs.VLLM_TP8_FUSED_WO_A_MXFP8
+        or not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or _F_SCALED_MM is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or tokens < _CUBLAS_MXFP8_MIN_M
+        or out_dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return None
+    n_dim = getattr(packed, "out_features", None)
+    k_dim = getattr(packed, "in_features", None)
+    padded_k = getattr(packed, "padded_in_features", None)
+    weight_obj = getattr(packed, "weight", None)
+    if (
+        not isinstance(n_dim, int)
+        or not isinstance(k_dim, int)
+        or padded_k != k_dim
+        or (k_dim % _GROUPED_DENSE_ALIGN) != 0
+        or (n_dim % 16) != 0
+        or (return_mxfp8_mma and (n_dim % _GROUPED_DENSE_ALIGN) != 0)
+        or weight_obj is None
+    ):
+        return None
+    w_val = getattr(weight_obj, "values", None)
+    w_smma = getattr(weight_obj, "scale_mma", None)
+    if (
+        not isinstance(values, torch.Tensor)
+        or not isinstance(scale_mma, torch.Tensor)
+        or not isinstance(w_val, torch.Tensor)
+        or not isinstance(w_smma, torch.Tensor)
+        or not values.is_cuda
+        or not scale_mma.is_cuda
+        or not w_val.is_cuda
+        or not w_smma.is_cuda
+    ):
+        return None
+    device = values.device
+    if scale_mma.device != device or w_val.device != device or w_smma.device != device:
+        return None
+    m_pad = (tokens + 15) & ~15
+    m_exec = int(values.shape[0])
+    if (m_exec % 16) != 0 or m_exec not in (tokens, m_pad):
+        return None
+    if (
+        values.dtype != MXFP8_VALUE_DTYPE
+        or w_val.dtype != MXFP8_VALUE_DTYPE
+        or values.ndim != 2
+        or values.shape != (m_exec, k_dim)
+        or not values.is_contiguous()
+        or (values.data_ptr() % 16) != 0
+        or w_val.ndim != 2
+        or w_val.shape != (n_dim, k_dim)
+        or not w_val.is_contiguous()
+        or (w_val.data_ptr() % 16) != 0
+    ):
+        return None
+    m_tiles = (tokens + 127) // 128
+    n_tiles = (n_dim + 127) // 128
+    k_tiles = k_dim // 128
+    if (
+        scale_mma.ndim != 6
+        or scale_mma.shape != (32, 4, m_tiles, 4, k_tiles, 1)
+        or scale_mma.element_size() != 1
+        or w_smma.ndim != 6
+        or w_smma.shape != (32, 4, n_tiles, 4, k_tiles, 1)
+        or w_smma.element_size() != 1
+    ):
+        return None
+    capturing = torch.cuda.is_current_stream_capturing()
+    dev_idx = _cuda_device_index(device)
+    if capturing and (
+        not _cublas_in_cudagraph_enabled()
+        or dev_idx not in _CUBLAS_MXFP8_WARMED_DEVICES
+    ):
+        return None
+    a_sf_all = scale_mma.permute(5, 2, 4, 0, 1, 3)
+    b_sf_all = w_smma.permute(5, 2, 4, 0, 1, 3)
+    if not a_sf_all.is_contiguous() or not b_sf_all.is_contiguous():
+        return None
+    if m_exec > tokens and not scales_clean:
+        _fill_swizzled_scale_pad_rows(a_sf_all.view(torch.uint8), tokens, m_exec)
+    out_full = _F_SCALED_MM(
+        values,
+        w_val.t(),
+        scale_a=a_sf_all.view(-1).view(_E8M0_DTYPE),
+        scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+        scale_b=b_sf_all.view(-1).view(_E8M0_DTYPE),
+        scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+        swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+        output_dtype=torch.bfloat16,
+    )
+    if not capturing:
+        _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+    out_valid = out_full[:tokens] if m_exec != tokens else out_full
+    if not return_mxfp8_mma:
+        return out_valid
+    m_pad_out = (
+        m_pad
+        if (tokens % 16) != 0 and not capturing and _m16_zeropad_enabled()
+        else tokens
+    )
+    if envs.VLLM_PREFILL_POST_GEMM_QUANT:
+        from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+            is_quantize_mxfp8_rows_swizzled_warmed,
+            quantize_mxfp8_rows_swizzled,
+        )
+
+        if not capturing or (
+            _cublas_in_cudagraph_enabled()
+            and is_quantize_mxfp8_rows_swizzled_warmed(device, n_dim)
+        ):
+            codes_full, scales_u8 = quantize_mxfp8_rows_swizzled(
+                out_valid, m_pad=m_pad_out
+            )
+            scales_5d = scales_u8.view(m_tiles, n_dim // 128, 32, 4, 4).view(
+                _E8M0_DTYPE
+            )
+            if m_pad_out > tokens:
+                codes = codes_full[:tokens]
+                _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+            else:
+                codes = codes_full
+            return QuantizedActivation(
+                data=codes,
+                scale=scales_5d,
+                orig_dtype=out_dtype,
+                orig_shape=torch.Size((tokens, n_dim)),
+                quant_key=kMxfp8Dynamic,
+            )
+    return quantize_grouped_mxfp8_to_mma(out_valid.unsqueeze(-1))
 
 
 def _single_group_inv_rope_target(
@@ -1867,7 +2192,7 @@ def apply_b12x_mxfp8_inv_rope(
                 )
             return o.new_empty((0, packed.num_groups, packed.out_features))
         x_q = None
-        capturing = torch.cuda.is_current_stream_capturing()
+        capturing = torch.cuda.is_current_stream_capturing() if o.is_cuda else False
         want_m16_pad = (
             tokens >= _m16_zeropad_bmm_min_tokens()
             and (tokens % 16) != 0
@@ -1952,26 +2277,117 @@ def apply_b12x_mxfp8_inv_rope(
     if single is None or int(o.shape[1]) != heads_per_group:
         return None
     mxfp8, out_features = single
+    if return_mxfp8_mma and (out_features % _GROUPED_DENSE_ALIGN) != 0:
+        return None
     if tokens == 0:
+        if return_mxfp8_mma:
+            return QuantizedActivation(
+                data=o.new_empty((0, out_features), dtype=MXFP8_VALUE_DTYPE),
+                scale=o.new_empty(
+                    (0, out_features // _GROUPED_DENSE_ALIGN, 32, 4, 4),
+                    dtype=torch.float8_e8m0fnu,
+                ),
+                orig_dtype=o.dtype,
+                orig_shape=torch.Size((0, out_features)),
+                quant_key=kMxfp8Dynamic,
+            )
         return o.new_empty((0, out_features))
-    x_q = _quantize_inv_rope_mxfp8(
-        quant_fn,
-        o,
-        positions,
-        cos_sin_cache,
-        groups=1,
-        heads_per_group=heads_per_group,
-        nope_dim=nope_dim,
-        rope_dim=rope_dim,
+
+    capturing = torch.cuda.is_current_stream_capturing() if o.is_cuda else False
+    x_q = None
+    x_q_scales_clean = False
+    want_m16_pad = (
+        return_mxfp8_mma
+        and envs.VLLM_TP8_FUSED_WO_A_MXFP8
+        and tokens >= _m16_zeropad_min_tokens()
+        and (tokens % 16) != 0
+        and o.is_cuda
+        and o.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and not capturing
+        and _m16_zeropad_enabled()
     )
+    if (
+        envs.VLLM_TP8_FUSED_WO_A_MXFP8
+        and envs.VLLM_PREFILL_POST_GEMM_QUANT
+        and tokens >= _CUBLAS_MXFP8_MIN_M
+        and o.is_cuda
+        and o.dtype == torch.bfloat16
+        and nope_dim == 448
+        and rope_dim == 64
+        and not torch.compiler.is_compiling()
+        and (
+            not capturing
+            or (
+                _cublas_in_cudagraph_enabled()
+                and _is_inv_rope_contig_warmed(
+                    o.device,
+                    1,
+                    heads_per_group,
+                    positions.dtype,
+                    cos_sin_cache.dtype,
+                )
+            )
+        )
+    ):
+        x_q = quantize_inv_rope_grouped_contig(
+            wo,
+            o,
+            positions,
+            cos_sin_cache,
+            groups=1,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            m_pad=((tokens + 15) & ~15) if want_m16_pad else tokens,
+        )
+        x_q_scales_clean = x_q is not None
+    if x_q is None:
+        x_q = _quantize_inv_rope_mxfp8(
+            quant_fn,
+            o,
+            positions,
+            cos_sin_cache,
+            groups=1,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+        )
     values = x_q.values[:, :, 0] if x_q.values.ndim == 3 else x_q.values
-    return mxfp8.mm(
-        (values, x_q.scale_mma),
+    if return_mxfp8_mma:
+        fused_out = _try_b12x_single_group_wo_a_quant_c(
+            values,
+            x_q.scale_mma,
+            packed,
+            tokens=tokens,
+            out_dtype=o.dtype,
+            stream=stream,
+            scales_clean=x_q_scales_clean,
+        )
+        if fused_out is not None:
+            return fused_out
+    cublas_single = _try_cublas_single_group_wo_a(
+        values,
+        x_q.scale_mma,
+        packed,
+        tokens=tokens,
+        out_dtype=o.dtype,
+        return_mxfp8_mma=return_mxfp8_mma,
+        scales_clean=x_q_scales_clean,
+    )
+    if cublas_single is not None:
+        return cublas_single
+    mm_values = values[:tokens] if int(values.shape[0]) != tokens else values
+    out = mxfp8.mm(
+        (mm_values, x_q.scale_mma),
         packed,
         expected_m=tokens,
         out_dtype=o.dtype,
         stream=stream,
     )
+    if return_mxfp8_mma:
+        return quantize_grouped_mxfp8_to_mma(out.unsqueeze(-1))
+    return out
 
 
 def _warm_grouped_quantizer_classes(
@@ -2060,9 +2476,17 @@ def _warm_inv_rope_mxfp8(
         and groups > 1
         and packed.out_features % _GROUPED_DENSE_ALIGN == 0
     )
+    can_single_mma_quant = (
+        not isinstance(packed, PackedGroupedMxfp8Weight)
+        and groups == 1
+        and envs.VLLM_TP8_FUSED_WO_A_MXFP8
+        and isinstance(getattr(packed, "out_features", None), int)
+        and int(packed.out_features) % _GROUPED_DENSE_ALIGN == 0
+    )
     warmed_fallback_mma = False
     warmed_cublas_mma = False
     warmed_wo_a_plan_mma_buckets: set[int] = set()
+    warmed_single_mma_plans: set[tuple[tuple[int, int], int]] = set()
     for tokens in token_counts:
         o = torch.zeros(
             (tokens, groups * heads_per_group, head_dim),
@@ -2080,7 +2504,27 @@ def _warm_inv_rope_mxfp8(
             rope_dim=rope_dim,
             stream=stream,
         )
-        if not can_mma_quant or tokens <= 0:
+        if tokens <= 0:
+            continue
+        if can_single_mma_quant:
+            if tokens > _TP8_FUSED_WO_A_MAX_UNFUSED_ROWS:
+                mma_tiler_mn, tile_k, _ = _single_group_wo_a_quant_c_plan(tokens)
+                plan_key = (mma_tiler_mn, tile_k)
+                if plan_key not in warmed_single_mma_plans:
+                    warmed_single_mma_plans.add(plan_key)
+                    apply_b12x_mxfp8_inv_rope(
+                        packed,
+                        o,
+                        positions,
+                        cos_sin_cache,
+                        heads_per_group=heads_per_group,
+                        nope_dim=nope_dim,
+                        rope_dim=rope_dim,
+                        stream=stream,
+                        return_mxfp8_mma=True,
+                    )
+            continue
+        if not can_mma_quant:
             continue
         warm_mma = False
         if wo_a_plan_enabled and tokens >= _PREFILL_WO_A_PLAN_MIN_M:
@@ -2216,16 +2660,16 @@ class B12xMxfp8BmmLinearKernel(B12xMxfp8LinearKernel):
 
             def compile_single() -> None:
                 base_unit.compile()
-                _warm_inv_rope_mxfp8(
-                    packed,
-                    groups=1,
-                    inv_rope_spec=inv_rope_spec,
-                    token_counts=token_counts,
-                    output_dtype=output_dtype,
-                    device=device,
-                    stream=current_stream().cuda_stream,
-                )
                 with retain_b12x_programs():
+                    _warm_inv_rope_mxfp8(
+                        packed,
+                        groups=1,
+                        inv_rope_spec=inv_rope_spec,
+                        token_counts=token_counts,
+                        output_dtype=output_dtype,
+                        device=device,
+                        stream=current_stream().cuda_stream,
+                    )
                     _warm_inv_rope_quantizer_classes(
                         groups=1,
                         inv_rope_spec=inv_rope_spec,

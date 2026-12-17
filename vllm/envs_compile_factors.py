@@ -92,6 +92,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "splits via localized 16-row zero-padding at producers.",
     "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": "Allows warmed and cached cuBLASLt MXFP8 "
     "GEMMs and prefill post-GEMM quant kernels inside CUDA Graph capture.",
+    "VLLM_TP8_FUSED_WO_A_MXFP8": "Fuses single-group (Pure-TP8) wo_a -> wo_b "
+    "MXFP8 activation handoff in DeepSeek-V4.1 o_proj.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
     "monolithic C1 combine in the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED": "Accumulates "

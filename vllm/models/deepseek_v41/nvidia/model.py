@@ -1392,11 +1392,16 @@ class DeepseekV4DecoderLayer(nn.Module):
         packed_b = getattr(wo_b, "b12x_mxfp8_packed_weight", None)
         wo_b_kernel = getattr(getattr(wo_b, "quant_method", None), "kernel", None)
         if (
+            packed_a is None
+            or packed_b is None
+            or type(wo_b_kernel) is not B12xMxfp8LinearKernel
+            or getattr(wo_a, "bias", None) is not None
+            or getattr(wo_b, "requires_unquantized_input", False)
+            or not getattr(wo_b, "input_is_parallel", True)
+        ):
+            return
+        if (
             isinstance(packed_a, PackedGroupedMxfp8Weight)
-            and packed_b is not None
-            and type(wo_b_kernel) is B12xMxfp8LinearKernel
-            and getattr(wo_a, "bias", None) is None
-            and not getattr(wo_b, "requires_unquantized_input", False)
             and packed_a.num_groups > 1
             and packed_a.out_features % 128 == 0
         ):
@@ -1404,6 +1409,24 @@ class DeepseekV4DecoderLayer(nn.Module):
             if (
                 getattr(packed_b, "in_features", None) == total_k
                 and getattr(packed_b, "padded_in_features", None) == total_k
+            ):
+                wo_b.prequantized_input = True
+        elif (
+            envs.VLLM_TP8_FUSED_WO_A_MXFP8
+            and not isinstance(packed_a, PackedGroupedMxfp8Weight)
+            and getattr(self.attn, "n_local_groups", None) == 1
+        ):
+            in_a = getattr(packed_a, "in_features", None)
+            padded_in_a = getattr(packed_a, "padded_in_features", None)
+            out_a = getattr(packed_a, "out_features", None)
+            if (
+                isinstance(in_a, int)
+                and isinstance(out_a, int)
+                and in_a == padded_in_a
+                and in_a % 128 == 0
+                and out_a % 128 == 0
+                and getattr(packed_b, "in_features", None) == out_a
+                and getattr(packed_b, "padded_in_features", None) == out_a
             ):
                 wo_b.prequantized_input = True
 
