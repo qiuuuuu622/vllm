@@ -23,6 +23,19 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 _GROUPS_PER_TILE = 16
+_SWIZZLED_QUANT_WARMED_KEYS: set[tuple[int, int]] = set()
+
+
+def _cuda_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return int(device.index)
+    return torch.accelerator.current_device_index() if device.type == "cuda" else 0
+
+
+def is_quantize_mxfp8_rows_swizzled_warmed(device: torch.device, k: int) -> bool:
+    """Whether `_quantize_mxfp8_rows_swizzled_kernel` has already compiled on
+    `device` for width `k` outside CUDA Graph capture."""
+    return (_cuda_device_index(device), int(k)) in _SWIZZLED_QUANT_WARMED_KEYS
 
 
 @triton.jit
@@ -240,6 +253,8 @@ def quantize_mxfp8_rows_swizzled(
             BLOCK_M=block_m,
             num_warps=4,
         )
+        if not torch.cuda.is_current_stream_capturing():
+            _SWIZZLED_QUANT_WARMED_KEYS.add((_cuda_device_index(x.device), k))
     return codes_full, scales_u8
 
 

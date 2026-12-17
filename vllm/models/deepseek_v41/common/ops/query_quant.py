@@ -42,6 +42,15 @@ def _q_kv_norm_mxfp8_enabled() -> bool:
     return envs.VLLM_DSV41_Q_KV_NORM_MXFP8
 
 
+_Q_KV_NORM_1LAUNCH_WARMED_KEYS: set[tuple[int, int, int, torch.dtype, bool]] = set()
+
+
+def _cuda_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return int(device.index)
+    return torch.accelerator.current_device_index() if device.type == "cuda" else 0
+
+
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "q_stride", "kv_stride"])
 def _q_kv_norm_quant_1launch_kernel(
     q,
@@ -288,6 +297,14 @@ def fused_q_kv_rmsnorm_quant(
         )
         scales = scales_out[:req_scale_bytes]
     if tokens:
+        capturing = torch.cuda.is_current_stream_capturing() if qr.is_cuda else False
+        warm_key = (
+            _cuda_device_index(qr.device),
+            q_size,
+            kv_size,
+            qr.dtype,
+            bool(b12x_zero_scale_127),
+        )
         if (
             envs.VLLM_PREFILL_POST_GEMM_QUANT
             and tokens >= 1024
@@ -295,7 +312,13 @@ def fused_q_kv_rmsnorm_quant(
             and q_size <= 2048
             and kv_size <= 1024
             and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
+            and (
+                not capturing
+                or (
+                    envs.VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH
+                    and warm_key in _Q_KV_NORM_1LAUNCH_WARMED_KEYS
+                )
+            )
         ):
             block_q = triton.next_power_of_2(q_size)
             block_kv = triton.next_power_of_2(kv_size)
@@ -322,6 +345,8 @@ def fused_q_kv_rmsnorm_quant(
                 B12X_ZERO_SCALE_127=b12x_zero_scale_127,
                 num_warps=8 if block_q >= 2048 else 4,
             )
+            if not capturing:
+                _Q_KV_NORM_1LAUNCH_WARMED_KEYS.add(warm_key)
         else:
             block = triton.next_power_of_2(max(q_size, kv_size))
             launch_pdl = current_platform.is_arch_support_pdl()

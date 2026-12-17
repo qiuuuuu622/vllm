@@ -265,6 +265,18 @@ def _cublas_unaligned_m_enabled() -> bool:
     return envs.VLLM_MXFP8_CUBLAS_UNALIGNED_M
 
 
+def _cublas_in_cudagraph_enabled() -> bool:
+    # Allow warmed and cached cuBLASLt MXFP8 GEMMs & post-GEMM quant kernels
+    # inside Piecewise CUDA Graph capture.
+    return envs.VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH
+
+
+def _cuda_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return int(device.index)
+    return torch.accelerator.current_device_index() if device.type == "cuda" else 0
+
+
 def _m16_zeropad_enabled() -> bool:
     # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: eliminate cuBLASLt MXFP8 unaligned-M tail splits via localized
     # m_pad = (m + 15) & ~15 zero-padding at producers + [:m] output slice.
@@ -395,6 +407,7 @@ _CUBLAS_MXFP8_AVAILABLE = (
     and hasattr(_SCALING_TYPE, "BlockWise1x32")
     and hasattr(_SWIZZLE_TYPE, "SWIZZLE_32_4_4")
 )
+_CUBLAS_MXFP8_WARMED_DEVICES: set[int] = set()
 
 _B12X_QUANT_PROBED = False
 _B12X_EMPTY_ROWS_FN: Any = None
@@ -508,13 +521,21 @@ def _get_cublas_mxfp8_weight_views(
         or padded_in_features != k
     ):
         return None
-    if torch.cuda.is_current_stream_capturing():
-        return None
-
+    capturing = torch.cuda.is_current_stream_capturing()
     pw_id = id(packed_weight)
     cached = getattr(layer, "_cublas_mxfp8_weight_cache", None)
     if cached is not None and cached[0] == pw_id:
+        if capturing:
+            if not _cublas_in_cudagraph_enabled():
+                return None
+            if (
+                _cuda_device_index(cached[1].device)
+                not in _CUBLAS_MXFP8_WARMED_DEVICES
+            ):
+                return None
         return cached[1], cached[2]
+    if capturing:
+        return None
 
     weight_obj = getattr(packed_weight, "weight", None)
     if weight_obj is None:
@@ -568,32 +589,37 @@ def _try_cublas_mxfp8_packed(
     if w_views is None:
         return None
     m_pad = (m + 15) & ~15
-    if (
-        envs.VLLM_PREFILL_POST_GEMM_QUANT
-        and not torch.compiler.is_compiling()
-        and not torch.cuda.is_current_stream_capturing()
-    ):
+    capturing = torch.cuda.is_current_stream_capturing()
+    dev_idx = _cuda_device_index(input_2d.device)
+    if envs.VLLM_PREFILL_POST_GEMM_QUANT and not torch.compiler.is_compiling():
         from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+            is_quantize_mxfp8_rows_swizzled_warmed,
             quantize_mxfp8_rows_swizzled,
         )
 
-        a_val, scales_u8 = quantize_mxfp8_rows_swizzled(input_2d, m_pad=m_pad)
-        if (a_val.data_ptr() % 16) != 0:
-            return None
-        a_sf = scales_u8.view(_E8M0_DTYPE)
-        w_val, w_sf = w_views
-        out = _F_SCALED_MM(
-            a_val,
-            w_val.t(),
-            scale_a=a_sf,
-            scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
-            scale_b=w_sf,
-            scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
-            swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
-            swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
-            output_dtype=torch.bfloat16,
-        )
-        return out[:m] if m_pad != m else out
+        if not capturing or (
+            _cublas_in_cudagraph_enabled()
+            and is_quantize_mxfp8_rows_swizzled_warmed(input_2d.device, k)
+        ):
+            a_val, scales_u8 = quantize_mxfp8_rows_swizzled(input_2d, m_pad=m_pad)
+            if (a_val.data_ptr() % 16) != 0:
+                return None
+            a_sf = scales_u8.view(_E8M0_DTYPE)
+            w_val, w_sf = w_views
+            out = _F_SCALED_MM(
+                a_val,
+                w_val.t(),
+                scale_a=a_sf,
+                scale_recipe_a=_SCALING_TYPE.BlockWise1x32,
+                scale_b=w_sf,
+                scale_recipe_b=_SCALING_TYPE.BlockWise1x32,
+                swizzle_a=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+                swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
+                output_dtype=torch.bfloat16,
+            )
+            if not capturing:
+                _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+            return out[:m] if m_pad != m else out
 
     empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
     if empty_rows_fn is None or quant_rows_fn is None:
@@ -638,6 +664,8 @@ def _try_cublas_mxfp8_packed(
         swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
+    if not capturing:
+        _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
     return out[:m] if m_pad != m else out
 
 
@@ -695,13 +723,15 @@ def _try_cublas_mxfp8_prequantized(
         return None
 
     w_val, w_sf = w_views
+    capturing = torch.cuda.is_current_stream_capturing()
+    dev_idx = _cuda_device_index(a_val.device)
     if (m % 16) == 0:
         a_sf = (
             scale.view(-1).view(_E8M0_DTYPE)
             if is_5d
             else swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(_E8M0_DTYPE)
         )
-        return _F_SCALED_MM(
+        out = _F_SCALED_MM(
             a_val,
             w_val.t(),
             scale_a=a_sf,
@@ -712,6 +742,9 @@ def _try_cublas_mxfp8_prequantized(
             swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
             output_dtype=x.orig_dtype,
         )
+        if not capturing:
+            _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
+        return out
 
     if _m16_zeropad_enabled():
         m_pad = (m + 15) & ~15
@@ -736,6 +769,8 @@ def _try_cublas_mxfp8_prequantized(
                 swizzle_b=_SWIZZLE_TYPE.SWIZZLE_32_4_4,
                 output_dtype=x.orig_dtype,
             )
+            if not capturing:
+                _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
             return out[:m]
 
     # Unaligned M % 16 != 0: zero-copy 128-row tile split on outer m_tiles axis.
@@ -789,6 +824,8 @@ def _try_cublas_mxfp8_prequantized(
             output_dtype=x.orig_dtype,
         )
         out[head:].copy_(tail_out[:tail])
+    if not capturing:
+        _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
     return out
 
 
@@ -975,6 +1012,7 @@ def try_l2_striped_gate_up_silu_mxfp8(
             num_warps=4,
         )
 
+    _CUBLAS_MXFP8_WARMED_DEVICES.add(_cuda_device_index(device))
     if m_pad > m:
         codes = codes_full[:m]
         _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
@@ -993,7 +1031,6 @@ _ATEN_SCALED_MM_V2 = getattr(torch.ops.aten, "_scaled_mm_v2", None)
 _ATEN_SCALED_MM_V2_OUT = (
     getattr(_ATEN_SCALED_MM_V2, "out", None) if _ATEN_SCALED_MM_V2 is not None else None
 )
-_CUBLAS_MXFP8_WARMED_DEVICES: set[int] = set()
 
 
 def apply_cublas_mxfp8_packed_linear_out(
@@ -1057,11 +1094,7 @@ def apply_cublas_mxfp8_packed_linear_out(
     ):
         return False
     capturing = torch.cuda.is_current_stream_capturing()
-    dev_idx = (
-        x_tensor.device.index
-        if x_tensor.device.index is not None
-        else torch.accelerator.current_device_index()
-    )
+    dev_idx = _cuda_device_index(x_tensor.device)
     if capturing and (not allow_capture or dev_idx not in _CUBLAS_MXFP8_WARMED_DEVICES):
         return False
 
@@ -1230,12 +1263,20 @@ def apply_cublas_mxfp8_packed_linear_out(
     assert isinstance(x, torch.Tensor)
     head = (m // 16) * 16
     tail = m - head
-    use_4band = (
+    use_4band = False
+    if (
         envs.VLLM_PREFILL_POST_GEMM_QUANT
         and m >= 64
         and not torch.compiler.is_compiling()
-        and not capturing
-    )
+    ):
+        if not capturing:
+            use_4band = True
+        elif _cublas_in_cudagraph_enabled():
+            from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+                is_quantize_mxfp8_rows_swizzled_warmed,
+            )
+
+            use_4band = is_quantize_mxfp8_rows_swizzled_warmed(x.device, k)
     if tail == 0:
         if use_4band:
             from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
@@ -1882,6 +1923,7 @@ def apply_cublas_mxfp8_wqb_l2_stripe_rope_out(
             evict_q_first=True,
         )
         m0 = m1
+    _CUBLAS_MXFP8_WARMED_DEVICES.add(_cuda_device_index(x_tensor.device))
     return True
 
 
@@ -2061,6 +2103,26 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         def compile() -> None:
             mxfp8 = _import_b12x_mxfp8()
             assert mxfp8 is not None
+            if (
+                envs.VLLM_PREFILL_POST_GEMM_QUANT
+                and output_dtype == torch.bfloat16
+                and any(int(t) >= _CUBLAS_MXFP8_MIN_M for t in token_counts)
+            ):
+                from vllm.model_executor.layers.quantization.utils import (
+                    mxfp8_activation,
+                )
+
+                warm_ks = [in_features]
+                if padded_k_weight is not None:
+                    warm_ks.append(int(padded_k_weight.in_features))
+                for warm_k in dict.fromkeys(warm_ks):
+                    if warm_k % 128 == 0:
+                        mxfp8_activation.quantize_mxfp8_rows_swizzled(
+                            torch.zeros(
+                                (128, warm_k), dtype=output_dtype, device=device
+                            ),
+                            m_pad=128,
+                        )
             for tokens in token_counts:
                 source = torch.zeros(
                     (tokens, in_features), dtype=output_dtype, device=device
