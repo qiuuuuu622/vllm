@@ -101,14 +101,17 @@ class CoefficientsMmaP2(CoefficientsMma):
         slice_cols: int = MMA_SLICE,
         prepacked: bool = False,
         use_pdl: bool = False,
+        bf16_1x: bool = False,
     ):
         Coefficients.__init__(self, hidden, HC, has_post)
-        assert slice_cols in (64, MMA_SLICE, 256)
+        assert slice_cols in (32, 64, MMA_SLICE, 256)
         assert hidden % slice_cols == 0
         assert not (slice_cols == 256 and not prepacked)
+        assert not (bf16_1x and not prepacked)
         self.slice_cols = slice_cols
         self.prepacked = prepacked
         self.use_pdl = use_pdl
+        self.bf16_1x = bf16_1x
         self.ctas = hidden // slice_cols
         self.warp_k = HC * slice_cols // COEF_WARPS
         self.word_cols = self.warp_k // 2
@@ -267,28 +270,34 @@ class CoefficientsMmaP2(CoefficientsMma):
 
         if cutlass.const_expr(self.prepacked and self.slice_cols == 256):
             # 256-col streaming pre-packed path (`k_ctas=20`, `k_tiles=8`):
-            # 3-stage software-pipelined B-fragment ring buffer (`36` regs) keeps
-            # peak registers low (~72) while overlapping `kt=0..2` with group-0
-            # staging and `kt+3` with `kt` MMAs.
+            # 3-stage software-pipelined B-fragment ring buffer keeps peak
+            # registers low while overlapping `kt=0..2` with group-0 staging
+            # and `kt+3` with `kt` MMAs.
+            words_per_tile = 2 if self.bf16_1x else 4
+            elem_bytes = 8 if self.bf16_1x else 16
+            n_terms = 1 if self.bf16_1x else 2
             warp_tile_base = (
                 fn
                 + (
                     (Int64(cta) * COEF_WARPS + warp) * (self.k_tiles * MMA_N_TILES * 32)
                     + lane
                 )
-                * 16
+                * elem_bytes
             )
             b_pipe = cute.make_rmem_tensor(
-                cute.make_layout((P2_S256_PIPE_STAGES, MMA_N_TILES, 4)), Uint32
+                cute.make_layout((P2_S256_PIPE_STAGES, MMA_N_TILES, words_per_tile)),
+                Uint32,
             )
             for kt_p in cutlass.range_constexpr(P2_S256_PIPE_STAGES):
                 for nt in cutlass.range_constexpr(MMA_N_TILES):
                     tile_idx = kt_p * MMA_N_TILES + nt
-                    quad = issue_words_nc(
-                        warp_tile_base + Int64(tile_idx) * (32 * 16), 4
+                    words = issue_words_nc(
+                        warp_tile_base,
+                        words_per_tile,
+                        tile_idx * (32 * elem_bytes),
                     )
-                    for q in cutlass.range_constexpr(4):
-                        b_pipe[kt_p, nt, q] = quad[q]
+                    for q in cutlass.range_constexpr(words_per_tile):
+                        b_pipe[kt_p, nt, q] = words[q]
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
             self.stage_group(
@@ -303,14 +312,16 @@ class CoefficientsMmaP2(CoefficientsMma):
                     for kt_p in cutlass.range_constexpr(P2_S256_PIPE_STAGES):
                         for nt in cutlass.range_constexpr(MMA_N_TILES):
                             tile_idx = kt_p * MMA_N_TILES + nt
-                            quad = issue_words_nc(
-                                warp_tile_base + Int64(tile_idx) * (32 * 16), 4
+                            words = issue_words_nc(
+                                warp_tile_base,
+                                words_per_tile,
+                                tile_idx * (32 * elem_bytes),
                             )
-                            for q in cutlass.range_constexpr(4):
-                                b_pipe[kt_p, nt, q] = quad[q]
+                            for q in cutlass.range_constexpr(words_per_tile):
+                                b_pipe[kt_p, nt, q] = words[q]
 
                 acc = cute.make_rmem_tensor(
-                    cute.make_layout((MMA_N_TILES, 2, 4)), Float32
+                    cute.make_layout((MMA_N_TILES, n_terms, 4)), Float32
                 )
                 acc.fill(0.0)
                 squares = cute.make_rmem_tensor(cute.make_layout(2), Float32)
@@ -324,20 +335,113 @@ class CoefficientsMmaP2(CoefficientsMma):
                     ]
                     for nt in cutlass.range_constexpr(MMA_N_TILES):
                         hi = [b_pipe[slot, nt, 0], b_pipe[slot, nt, 1]]
-                        lo = [b_pipe[slot, nt, 2], b_pipe[slot, nt, 3]]
-                        for term, b in ((0, hi), (1, lo)):
-                            c = mma_bf16([acc[nt, term, e] for e in range(4)], a, b)
+                        c0 = mma_bf16([acc[nt, 0, e] for e in range(4)], a, hi)
+                        for e in cutlass.range_constexpr(4):
+                            acc[nt, 0, e] = c0[e]
+                        if cutlass.const_expr(not self.bf16_1x):
+                            lo = [b_pipe[slot, nt, 2], b_pipe[slot, nt, 3]]
+                            c1 = mma_bf16([acc[nt, 1, e] for e in range(4)], a, lo)
                             for e in cutlass.range_constexpr(4):
-                                acc[nt, term, e] = c[e]
+                                acc[nt, 1, e] = c1[e]
                     if cutlass.const_expr(kt + P2_S256_PIPE_STAGES < self.k_tiles):
                         nxt_kt = kt + P2_S256_PIPE_STAGES
                         for nt in cutlass.range_constexpr(MMA_N_TILES):
                             tile_idx = nxt_kt * MMA_N_TILES + nt
-                            quad = issue_words_nc(
-                                warp_tile_base + Int64(tile_idx) * (32 * 16), 4
+                            words = issue_words_nc(
+                                warp_tile_base,
+                                words_per_tile,
+                                tile_idx * (32 * elem_bytes),
                             )
-                            for q in cutlass.range_constexpr(4):
-                                b_pipe[slot, nt, q] = quad[q]
+                            for q in cutlass.range_constexpr(words_per_tile):
+                                b_pipe[slot, nt, q] = words[q]
+                    for r in cutlass.range_constexpr(2):
+                        for v in unpack([a[r], a[r + 2]]):
+                            squares[r] = fma(v, v, squares[r])
+
+                self._epilogue_and_advance(
+                    acc,
+                    squares,
+                    sValues,
+                    sWarpMixes,
+                    sWarpSq,
+                    sLast,
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    scale,
+                    base,
+                    post_out,
+                    comb_out,
+                    pre_out,
+                    accum,
+                    counters,
+                    cta,
+                    g_start,
+                    my_groups,
+                    i,
+                    group,
+                    first,
+                    rows,
+                    tid,
+                    warp,
+                    lane,
+                    g,
+                    t,
+                    local,
+                    rms_eps,
+                    pre_eps,
+                    sinkhorn_eps,
+                    post_mult,
+                    iterations,
+                )
+        elif cutlass.const_expr(self.prepacked and self.bf16_1x):
+            # 32/64/128-col single-BF16 pre-packed persistent-weight path
+            # (`0.98 MB` weight read, 1 MMA term, zero `w_lo` / `acc[:, 1]` regs).
+            w_hi = cute.make_rmem_tensor(
+                cute.make_layout((self.k_tiles, MMA_N_TILES, 2)), Uint32
+            )
+            warp_tile_base = (
+                fn
+                + (
+                    (Int64(cta) * COEF_WARPS + warp) * (self.k_tiles * MMA_N_TILES * 32)
+                    + lane
+                )
+                * 8
+            )
+            for kt in cutlass.range_constexpr(self.k_tiles):
+                for nt in cutlass.range_constexpr(MMA_N_TILES):
+                    tile_idx = kt * MMA_N_TILES + nt
+                    pair = issue_words_nc(warp_tile_base, 2, tile_idx * (32 * 8))
+                    w_hi[kt, nt, 0] = pair[0]
+                    w_hi[kt, nt, 1] = pair[1]
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            self.stage_group(
+                sValues, x, residual, post, comb, cta, group0, rows, tid, local
+            )
+            cute.arch.barrier()
+
+            for i in cutlass.range(my_groups, unroll=1):
+                group = g_start + (cta + i) % my_groups
+                first = group * ROW_GROUP
+                acc = cute.make_rmem_tensor(
+                    cute.make_layout((MMA_N_TILES, 1, 4)), Float32
+                )
+                acc.fill(0.0)
+                squares = cute.make_rmem_tensor(cute.make_layout(2), Float32)
+                squares.fill(0.0)
+                for kt in cutlass.range_constexpr(self.k_tiles):
+                    a = [
+                        sValues[a0 + r * 8 * self.row_words + kt * 8 + w * 4]
+                        for w in range(2)
+                        for r in range(2)
+                    ]
+                    for nt in cutlass.range_constexpr(MMA_N_TILES):
+                        hi = [w_hi[kt, nt, w] for w in range(2)]
+                        c = mma_bf16([acc[nt, 0, e] for e in range(4)], a, hi)
+                        for e in cutlass.range_constexpr(4):
+                            acc[nt, 0, e] = c[e]
                     for r in cutlass.range_constexpr(2):
                         for v in unpack([a[r], a[r + 2]]):
                             squares[r] = fma(v, v, squares[r])
@@ -380,7 +484,7 @@ class CoefficientsMmaP2(CoefficientsMma):
                     iterations,
                 )
         else:
-            # 64-col or 128-col persistent-weight path (`k_tiles` in 2, 4):
+            # 32/64/128-col dual-BF16 `(hi, lo)` persistent-weight path (`k_tiles` in 1, 2, 4):
             # Loads entire warp projection slice in registers once and reuses
             # across all `my_groups` row groups.
             w_hi = cute.make_rmem_tensor(
@@ -637,14 +741,24 @@ class CoefficientsMmaP2(CoefficientsMma):
         #    hits banks 0..31 -> 6 STS.64, 0 BC_ST!
         for nt in cutlass.range_constexpr(MMA_N_TILES):
             tile_base = (warp * MMA_N_TILES + nt) * 64
-            sWarpMixes[tile_base + g * 4 + t] = pack_f32x2_u64(
-                acc[nt, 0, 0] + acc[nt, 1, 0],
-                acc[nt, 0, 1] + acc[nt, 1, 1],
-            )
-            sWarpMixes[tile_base + (g + 8) * 4 + t] = pack_f32x2_u64(
-                acc[nt, 0, 2] + acc[nt, 1, 2],
-                acc[nt, 0, 3] + acc[nt, 1, 3],
-            )
+            if cutlass.const_expr(self.bf16_1x):
+                sWarpMixes[tile_base + g * 4 + t] = pack_f32x2_u64(
+                    acc[nt, 0, 0],
+                    acc[nt, 0, 1],
+                )
+                sWarpMixes[tile_base + (g + 8) * 4 + t] = pack_f32x2_u64(
+                    acc[nt, 0, 2],
+                    acc[nt, 0, 3],
+                )
+            else:
+                sWarpMixes[tile_base + g * 4 + t] = pack_f32x2_u64(
+                    acc[nt, 0, 0] + acc[nt, 1, 0],
+                    acc[nt, 0, 1] + acc[nt, 1, 1],
+                )
+                sWarpMixes[tile_base + (g + 8) * 4 + t] = pack_f32x2_u64(
+                    acc[nt, 0, 2] + acc[nt, 1, 2],
+                    acc[nt, 0, 3] + acc[nt, 1, 3],
+                )
         for r in cutlass.range_constexpr(2):
             total_sq = warp_sum(squares[r], 4)
             if t == 0:
@@ -748,7 +862,7 @@ class CoefficientsMmaP2(CoefficientsMma):
         local: Int32,
     ) -> list:
         """Issue non-blocking coalesced 128-bit loads for a row group (`has_post=False`,
-        `slice_cols` in 64, 128) so loads overlap with `fence_gpu + ticket`."""
+        `slice_cols` in 32, 64, 128) so loads overlap with `fence_gpu + ticket`."""
         first = group * ROW_GROUP
         row = cutlass.min(first + local, rows - 1)
         if cutlass.const_expr(self.slice_cols == MMA_SLICE):
@@ -759,6 +873,16 @@ class CoefficientsMmaP2(CoefficientsMma):
                     residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
                 )
                 for j in range(HC)
+            ]
+        if cutlass.const_expr(self.slice_cols == 32):
+            row_tid = tid % MMA_ROW_THREADS
+            j = row_tid // 4
+            vec = row_tid % 4
+            col = cta * self.slice_cols + VEC * vec
+            return [
+                issue_words_nc(
+                    residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                )
             ]
         s_half = (tid // 8) % 2
         vec = tid % 8
@@ -791,6 +915,17 @@ class CoefficientsMmaP2(CoefficientsMma):
                         + 4 * vec
                         + w
                     ] = words[j][w]
+        elif cutlass.const_expr(self.slice_cols == 32):
+            row_tid = tid % MMA_ROW_THREADS
+            j = row_tid // 4
+            vec = row_tid % 4
+            for w in cutlass.range_constexpr(4):
+                sValues[
+                    local * self.row_words
+                    + j * (self.slice_cols // 2)
+                    + 4 * vec
+                    + w
+                ] = words[0][w]
         else:
             s_half = (tid // 8) % 2
             vec = tid % 8
@@ -818,7 +953,7 @@ class CoefficientsMmaP2(CoefficientsMma):
         tid: Int32,
         local: Int32,
     ):
-        """Stage a row group into `sValues` (`slice_cols` in 64, 128, 256, `0 BC_ST`)."""
+        """Stage a row group into `sValues` (`slice_cols` in 32, 64, 128, 256, `0 BC_ST`)."""
         first = group * ROW_GROUP
         row = cutlass.min(first + local, rows - 1)
         if cutlass.const_expr(self.slice_cols == 256):
@@ -849,6 +984,47 @@ class CoefficientsMmaP2(CoefficientsMma):
                         + 4 * vec
                         + w
                     ] = words[j][w]
+        elif cutlass.const_expr(self.slice_cols == 32):
+            row_tid = tid % MMA_ROW_THREADS
+            if cutlass.const_expr(not self.has_post):
+                # 32-col slice without post-mix: 16 threads/row = 4 streams x
+                # 4 128-bit vectors -> exactly ONE coalesced v4.u32 per thread.
+                j = row_tid // 4
+                vec = row_tid % 4
+                col = cta * self.slice_cols + VEC * vec
+                if cutlass.const_expr(getattr(self, "use_pdl", False)):
+                    words = issue_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
+                else:
+                    words = load_words_nc(
+                        residual + ((Int64(row) * HC + j) * self.hidden + col) * 2, 4
+                    )
+                for w in cutlass.range_constexpr(4):
+                    sValues[
+                        local * self.row_words
+                        + j * (self.slice_cols // 2)
+                        + 4 * vec
+                        + w
+                    ] = words[w]
+            else:
+                if row_tid < 8:
+                    words = self.stream_words(
+                        x,
+                        residual,
+                        post,
+                        comb,
+                        row,
+                        cta * self.slice_cols + 4 * row_tid,
+                    )
+                    for j in cutlass.range_constexpr(HC):
+                        for w in cutlass.range_constexpr(2):
+                            sValues[
+                                local * self.row_words
+                                + j * (self.slice_cols // 2)
+                                + 2 * row_tid
+                                + w
+                            ] = words[j][w]
         elif cutlass.const_expr(not self.has_post):
             s_half = (tid // 8) % 2
             vec = tid % 8

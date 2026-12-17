@@ -141,6 +141,7 @@ class DSparkDeepseekV4Model(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            disable_tp=envs.VLLM_REPLICATE_EMBED,
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 

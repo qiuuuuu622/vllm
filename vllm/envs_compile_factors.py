@@ -117,6 +117,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "pipeline.",
     "VLLM_DSV41_MHC_ASYNC_POST_FIRST": "Runs mHC PostCollapse before "
     "side-stream mhc_coefficients(has_post=False).",
+    "VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS": "Row-count threshold below "
+    "which non-deferred side-stream mHC runs PostCollapse and "
+    "mhc_coefficients concurrently.",
     "VLLM_DSV41_MHC_SIDE_MAX_M_TILES": "Caps side-stream mHC CoefficientsMma "
     "row-tile parallelism.",
     "VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE": "Defers Attn->FFN mHC "
@@ -398,6 +401,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "Humming MoE: changes processed weights.",
     "VLLM_DSV41_MHC_COEFF_MAX_M_TILES": "m-tile cap of the SM120 mHC coefficient kernel.",
     "VLLM_DSV41_MHC_COEFF_MMA": "SM120 mHC coefficient kernel variant.",
+    "VLLM_DSV41_MHC_COEFF_PDL": "Enables PDL on main-stream SM120 "
+    "CoefficientsMmaP2.",
     "VLLM_VOCAB_ALL_TO_ALL_PCIE_IPC": "PCIe-IPC vocab all-to-all for batch-sharded "
     "sampling.",
     "VLLM_PCIE_IPC_TP8_ALL_REDUCE_OPT": "TP8 PCIe-IPC workspace cap, choosing INT8 IPC or BF16 "

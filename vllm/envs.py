@@ -391,6 +391,7 @@ if TYPE_CHECKING:
     VLLM_VOCAB_ALL_TO_ALL_SLOT_MB: int | None = None
     VLLM_DSV41_MHC_COEFF_MMA: str = "0"
     VLLM_DSV41_MHC_COEFF_MAX_M_TILES: int = -1
+    VLLM_DSV41_MHC_COEFF_PDL: bool = False
     VLLM_HUMMING_MASKED_TUNE: bool = True
     VLLM_HUMMING_MASKED_PREFILL_2CTA: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
@@ -483,6 +484,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
     VLLM_TP8_FUSED_WO_A_MXFP8: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
+    VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS: int = 0
     VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
     VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
     VLLM_DSV41_MHC_INPLACE_RESIDUAL: bool = True
@@ -3182,12 +3184,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_VOCAB_ALL_TO_ALL_SLOT_MB": lambda: maybe_convert_int(
         os.environ.get("VLLM_VOCAB_ALL_TO_ALL_SLOT_MB")
     ),
-    # D20-4: SM120 mhcCoefficientsMma (0|1|s64|s32|s128|mt_only|p2|p2_s64|p2_prepack|p2_prepack_s64|p2_prepack_s256).
+    # D20-4: SM120 mhcCoefficientsMma (0|1|s64|s32|s128|mt_only|p2|p2_s32|p2_s64|
+    # p2_prepack|p2_prepack_s32|p2_prepack_s64|p2_prepack_s256|p2_prepack_auto|
+    # p2_prepack_bf16|p2_prepack_bf16_s32|p2_prepack_bf16_s64|p2_prepack_bf16_s256|
+    # p2_prepack_bf16_auto).
     "VLLM_DSV41_MHC_COEFF_MMA": lambda: os.environ.get(
         "VLLM_DSV41_MHC_COEFF_MMA", "0"
     ).strip(),
     "VLLM_DSV41_MHC_COEFF_MAX_M_TILES": lambda: int(
         os.environ.get("VLLM_DSV41_MHC_COEFF_MAX_M_TILES", "-1")
+    ),
+    # Enable Programmatic Dependent Launch (`use_pdl=(stream is None)`) on
+    # SM120 `CoefficientsMmaP2` to overlap static `fn` weight loads with the
+    # preceding `PostCollapse` kernel on the main stream.
+    "VLLM_DSV41_MHC_COEFF_PDL": lambda: (
+        os.environ.get("VLLM_DSV41_MHC_COEFF_PDL", "0").strip().lower()
+        in ("true", "1")
     ),
     # SM120 Humming GROUPED_MASKED Track 1A + 1P/5P Prefill tuning
     # refinement (raises prefill_cut to 128*E+1, fixes E<=18 sawtooth 48->64,
@@ -3690,6 +3702,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stalls PostCollapse or recomputes the 4x4 post-mix.
     "VLLM_DSV41_MHC_ASYNC_POST_FIRST": lambda: (
         os.environ.get("VLLM_DSV41_MHC_ASYNC_POST_FIRST", "1").lower() in ("true", "1")
+    ),
+    # Minimum row count for `VLLM_DSV41_MHC_ASYNC_POST_FIRST` on non-deferred
+    # side-stream mHC boundaries (0 preserves post-first for all rows; e.g. 33
+    # runs PostCollapse + CoefficientsMmaP2(has_post=True) concurrently at M<=32
+    # while keeping deferred FFN expert-pipeline boundaries post-first).
+    "VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS": lambda: max(
+        0, int(os.environ.get("VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS", "0"))
     ),
     # Max row-tile parallelism (grid.y) for side-stream CoefficientsMma
     # (default 2 -> 80 CTAs at hidden=5120, leaving 108 SMs free on SM120;

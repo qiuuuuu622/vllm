@@ -249,6 +249,29 @@ def _counters(device_index: int) -> torch.Tensor:
     )
 
 
+_P2_AUTO_SLICES = (32, 64, MMA_SLICE)
+
+_P2_UNPACKED_MODES = ("p2", "p2_s32", "p2_s64")
+
+_P2_PREPACK_HILO_MODES = (
+    "p2_prepack",
+    "p2_prepack_s32",
+    "p2_prepack_s64",
+    "p2_prepack_s256",
+    "p2_prepack_auto",
+)
+
+_P2_PREPACK_BF16_MODES = (
+    "p2_prepack_bf16",
+    "p2_prepack_bf16_s32",
+    "p2_prepack_bf16_s64",
+    "p2_prepack_bf16_s256",
+    "p2_prepack_bf16_auto",
+)
+
+_P2_AUTO_MODES = ("p2_prepack_auto", "p2_prepack_bf16_auto")
+
+
 def _mhc_coeff_mode() -> str:
     """Resolve `VLLM_DSV41_MHC_COEFF_MMA` mode:
     - "off" (default "0"): untouched stock path
@@ -258,9 +281,17 @@ def _mhc_coeff_mode() -> str:
     - "mt_only": stock CoefficientsMma(slice_cols=128) with raised m_tiles cap
     - "p2" ("p2_s128"): Phase 2 Win 2A CoefficientsMmaP2(slice_cols=128, prepacked=False)
     - "p2_s64": Phase 2 Win 2A CoefficientsMmaP2(slice_cols=64, prepacked=False)
+    - "p2_s32": Phase 2 Win 2A CoefficientsMmaP2(slice_cols=32, prepacked=False)
     - "p2_prepack" ("p2_prepack_s128"): Phase 2 Win 2B CoefficientsMmaP2(slice_cols=128, prepacked=True)
     - "p2_prepack_s64": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=64, prepacked=True)
+    - "p2_prepack_s32": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=32, prepacked=True)
     - "p2_prepack_s256": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=256, prepacked=True)
+    - "p2_prepack_auto": dynamic slice (g<=1: 32, 2<=g<=4: 64, g>4: 128)
+    - "p2_prepack_bf16" ("p2_prepack_bf16_s128"): single-BF16 prepacked (0.98 MB), slice_cols=128
+    - "p2_prepack_bf16_s64": single-BF16 prepacked, slice_cols=64
+    - "p2_prepack_bf16_s32": single-BF16 prepacked (0.98 MB, 160 CTAs), slice_cols=32
+    - "p2_prepack_bf16_s256": single-BF16 prepacked, slice_cols=256
+    - "p2_prepack_bf16_auto": single-BF16 prepacked dynamic slice (g<=1: 32, 2<=g<=4: 64, g>4: 128)
     """
     raw = envs.VLLM_DSV41_MHC_COEFF_MMA.lower()
     if not raw or raw in ("0", "false", "no", "off"):
@@ -271,44 +302,102 @@ def _mhc_coeff_mode() -> str:
         return "p2"
     if raw in ("p2_prepack", "p2_prepack_s128"):
         return "p2_prepack"
+    if raw in ("p2_prepack_bf16", "p2_prepack_bf16_s128"):
+        return "p2_prepack_bf16"
     if raw in (
         "s32",
         "s128",
         "mt_only",
-        "p2_s64",
-        "p2_prepack_s64",
-        "p2_prepack_s256",
+        *_P2_UNPACKED_MODES,
+        *_P2_PREPACK_HILO_MODES,
+        *_P2_PREPACK_BF16_MODES,
     ):
         return raw
     raise ValueError(
         f"Unknown VLLM_DSV41_MHC_COEFF_MMA={raw!r}; expected "
-        "0|1|s64|s32|s128|mt_only|p2|p2_s64|p2_prepack|p2_prepack_s64|p2_prepack_s256"
+        "0|1|s64|s32|s128|mt_only|p2|p2_s32|p2_s64|p2_prepack|p2_prepack_s32|"
+        "p2_prepack_s64|p2_prepack_s256|p2_prepack_auto|p2_prepack_bf16|"
+        "p2_prepack_bf16_s32|p2_prepack_bf16_s64|p2_prepack_bf16_s256|"
+        "p2_prepack_bf16_auto"
     )
 
 
 def _mhc_coeff_p2_flags(mode: str) -> tuple[bool, bool]:
     """Return `(is_p2, use_prepack)` for a resolved `VLLM_DSV41_MHC_COEFF_MMA` mode."""
-    if mode in ("p2", "p2_s64"):
+    if mode in _P2_UNPACKED_MODES:
         return True, False
-    if mode in ("p2_prepack", "p2_prepack_s64", "p2_prepack_s256"):
+    if mode in _P2_PREPACK_HILO_MODES or mode in _P2_PREPACK_BF16_MODES:
         return True, True
     return False, False
 
 
-def _mhc_coeff_max_m_tiles(mode: str) -> int:
+def _mhc_coeff_p2_bf16_1x(mode: str) -> bool:
+    """Whether `mode` uses single-BF16 (`0.98 MB`) prepacked weights in P2."""
+    return mode in _P2_PREPACK_BF16_MODES
+
+
+def _mhc_coeff_p2_is_auto(mode: str) -> bool:
+    """Whether `mode` dynamically selects `slice_cols` by row-group count."""
+    return mode in _P2_AUTO_MODES
+
+
+def _mhc_coeff_slice_for_groups(mode: str, groups: int) -> int:
+    """Resolve `slice_cols` for `mode` and row-group count `groups`."""
+    if mode in _P2_AUTO_MODES:
+        if groups <= 1:
+            return 32
+        if groups <= 4:
+            return 64
+        return MMA_SLICE
+    return {
+        "s32": 32,
+        "s64": 64,
+        "s128": 128,
+        "mt_only": 128,
+        "p2": 128,
+        "p2_s32": 32,
+        "p2_s64": 64,
+        "p2_prepack": 128,
+        "p2_prepack_s32": 32,
+        "p2_prepack_s64": 64,
+        "p2_prepack_s256": 256,
+        "p2_prepack_bf16": 128,
+        "p2_prepack_bf16_s32": 32,
+        "p2_prepack_bf16_s64": 64,
+        "p2_prepack_bf16_s256": 256,
+    }[mode]
+
+
+def _mhc_coeff_p2_slices(mode: str) -> tuple[int, ...]:
+    """All `slice_cols` values a P2 mode may dispatch at runtime."""
+    if mode in _P2_AUTO_MODES:
+        return _P2_AUTO_SLICES
+    return (_mhc_coeff_slice_for_groups(mode, 1),)
+
+
+def _mhc_coeff_max_m_tiles(mode: str, slice_cols: int | None = None) -> int:
     raw = envs.VLLM_DSV41_MHC_COEFF_MAX_M_TILES
     if raw >= 0:
         return raw
+    if mode in _P2_AUTO_MODES:
+        sc = MMA_SLICE if slice_cols is None else slice_cols
+        return {32: 4, 64: 8, MMA_SLICE: 4}.get(sc, 4)
     return {
         "s64": 4,
         "s32": 2,
         "s128": 4,
         "mt_only": 7,
         "p2": 4,
+        "p2_s32": 4,
         "p2_s64": 4,
         "p2_prepack": 4,
+        "p2_prepack_s32": 4,
         "p2_prepack_s64": 8,
         "p2_prepack_s256": 12,
+        "p2_prepack_bf16": 4,
+        "p2_prepack_bf16_s32": 4,
+        "p2_prepack_bf16_s64": 8,
+        "p2_prepack_bf16_s256": 12,
     }.get(mode, 4)
 
 
@@ -338,17 +427,7 @@ def _mhc_coeff_plan(
         return False, 0, 0
     use_atomic = mode != "mt_only"
     is_p2 = mode.startswith("p2")
-    slice_cols = {
-        "s32": 32,
-        "s64": 64,
-        "s128": 128,
-        "mt_only": 128,
-        "p2": 128,
-        "p2_s64": 64,
-        "p2_prepack": 128,
-        "p2_prepack_s64": 64,
-        "p2_prepack_s256": 256,
-    }[mode]
+    slice_cols = _mhc_coeff_slice_for_groups(mode, groups)
     if hidden % slice_cols != 0:
         return False, 0, 0
     if groups <= 1:
@@ -363,7 +442,7 @@ def _mhc_coeff_plan(
     cfg_cap = (
         max_m_tiles_override
         if max_m_tiles_override is not None
-        else _mhc_coeff_max_m_tiles(mode)
+        else _mhc_coeff_max_m_tiles(mode, slice_cols)
     )
     target = hw_cap if cfg_cap == 0 else min(hw_cap, cfg_cap)
     target = max(1, min(target, groups))
@@ -400,6 +479,7 @@ def _coefficients_mma_p2_kernel(
     slice_cols: int = MMA_SLICE,
     prepacked: bool = False,
     use_pdl: bool = False,
+    bf16_1x: bool = False,
 ):
     """`CoefficientsMmaP2` compiled for a device, variant, slice width & packing mode."""
     with torch.accelerator.device_index(device_index):
@@ -410,6 +490,7 @@ def _coefficients_mma_p2_kernel(
                 slice_cols=slice_cols,
                 prepacked=prepacked,
                 use_pdl=use_pdl,
+                bf16_1x=bf16_1x,
             ),
             *(Int64(0),) * 12,
             Int32(1),

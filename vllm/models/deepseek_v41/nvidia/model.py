@@ -3108,18 +3108,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.candidate_block_buffer = None
 
         if get_pp_group().is_first_rank:
+            replicate_embed = envs.VLLM_REPLICATE_EMBED
+            if replicate_embed and getattr(config, "tie_word_embeddings", False):
+                assert get_tensor_model_parallel_world_size() == 1, (
+                    "VLLM_REPLICATE_EMBED is unsupported with tied word embeddings "
+                    "(the replicated table cannot tie to a vocab-parallel lm_head)"
+                )
             # On SM80 embed_input_ids sums the vocabulary shards with the
             # two-shot kernel too (and so does the DSpark draft model, which
             # shares this module).
             # Token-parallel layers take their rows of the sum: the forward
-            # reduce-scatters the shards' partial embeddings itself.
+            # reduce-scatters the shards' partial embeddings itself unless
+            # `embed_tokens` is replicated (`disable_tp=True`).
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                reduce_results=not (
-                    ampere_all_reduce or _token_parallel_end(vllm_config)
-                ),
+                disable_tp=replicate_embed,
+                reduce_results=replicate_embed
+                or not (ampere_all_reduce or _token_parallel_end(vllm_config)),
                 prefix=f"{prefix}.embed_tokens",
             )
         else:
@@ -3690,7 +3697,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             elif embedding is not None and embedding.accepts(input_ids):
                 hidden_states, streams = embedding(input_ids)
             elif self.token_parallel_step:
-                hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
+                if self.embed_tokens.tp_size == 1:
+                    hidden_states = sp_shard(self.embed_tokens(input_ids))
+                else:
+                    hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
                 embedded_rows = True
             else:
                 hidden_states = self.embed_input_ids(input_ids)
@@ -4756,6 +4766,31 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else:
                 layer.hc_attn_fn_broadcast.copy_(broadcast)
 
+    def prepack_mhc_weights(self) -> None:
+        """Eagerly pre-pack `hc_{attn,ffn}_fn` for SM120 `CoefficientsMmaP2`
+        prepack modes before CUDA Graph capture so every batch-size bucket
+        hits the prepacked cache without capture-time misses."""
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.start_layer < self.end_layer
+        ):
+            return
+        from .specialized_decode.ampere.mhc.kernels import (
+            _mhc_coeff_mode,
+            _mhc_coeff_p2_flags,
+        )
+
+        is_p2, use_prepack = _mhc_coeff_p2_flags(_mhc_coeff_mode())
+        if not (is_p2 and use_prepack):
+            return
+        from .specialized_decode.ampere.mhc.packing import prepack_mhc_fn
+
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            if isinstance(layer, DeepseekV4DecoderLayer):
+                prepack_mhc_fn(layer.hc_attn_fn)
+                prepack_mhc_fn(layer.hc_ffn_fn)
+
     def _forward_with_boundary_skip(
         self,
         boundary_skip: BoundarySkipBatch,
@@ -5434,6 +5469,7 @@ class DeepseekV41LLMForCausalLM(
         )
 
         self.model.finalize_mhc_broadcast_weights()
+        self.model.prepack_mhc_weights()
         if is_weights_pre_processed():
             return
         config = self.model.vllm_config

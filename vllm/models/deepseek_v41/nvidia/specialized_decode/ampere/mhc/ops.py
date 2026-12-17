@@ -50,7 +50,10 @@ from .kernels import (
     _counters,
     _counters_p2,
     _mhc_coeff_mode,
+    _mhc_coeff_p2_bf16_1x,
     _mhc_coeff_p2_flags,
+    _mhc_coeff_p2_is_auto,
+    _mhc_coeff_p2_slices,
     _mhc_coeff_plan,
     _mhc_post_v2_prefetch_enabled,
     _mhc_post_v2_prefetch_full_m_enabled,
@@ -68,6 +71,7 @@ from .kernels import (
 )
 from .packing import (
     _get_or_pack_mhc_fn,
+    _get_or_pack_mhc_fn_bf16,
 )
 from .prefill_ops import (
     mhc_post_pre_fused,
@@ -167,6 +171,7 @@ def prepare(device_index: int, hidden: int) -> None:
         _post_collapse_kernel(device_index, hidden, has_post, write_aux)
     coeff_mode = _mhc_coeff_mode()
     coeff_is_p2, coeff_prepack = _mhc_coeff_p2_flags(coeff_mode)
+    coeff_bf16_1x = _mhc_coeff_p2_bf16_1x(coeff_mode)
     coeff_atomic, coeff_slice, _ = _mhc_coeff_plan(device_index, hidden, 1)
     if coeff_atomic:
         if coeff_is_p2:
@@ -174,18 +179,38 @@ def prepare(device_index: int, hidden: int) -> None:
             _counters_p2(device_index)
         else:
             _accum_buf(device_index)
+    pdl_flags = (False, True) if envs.VLLM_DSV41_MHC_COEFF_PDL else (False,)
+    p2_slices = (
+        tuple(s for s in _mhc_coeff_p2_slices(coeff_mode) if hidden % s == 0)
+        if coeff_atomic and coeff_is_p2
+        else ()
+    )
     for has_post in (True, False):
         if _uses_mma(HC, hidden):
             if coeff_atomic and coeff_is_p2:
-                _coefficients_mma_p2_kernel(
-                    device_index, hidden, has_post, coeff_slice, coeff_prepack
-                )
-                if coeff_prepack:
-                    # Capture-time fallback kernel (unpacked `fn`) for unseen weights.
-                    fb_slice = MMA_SLICE if coeff_slice == 256 else coeff_slice
-                    _coefficients_mma_p2_kernel(
-                        device_index, hidden, has_post, fb_slice, False
-                    )
+                for p2_slice in p2_slices:
+                    for use_pdl in pdl_flags:
+                        _coefficients_mma_p2_kernel(
+                            device_index,
+                            hidden,
+                            has_post,
+                            p2_slice,
+                            coeff_prepack,
+                            use_pdl,
+                            coeff_bf16_1x,
+                        )
+                        if coeff_prepack:
+                            # Unpacked fallback kernel for capture-time cache misses.
+                            fb_slice = MMA_SLICE if p2_slice == 256 else p2_slice
+                            _coefficients_mma_p2_kernel(
+                                device_index,
+                                hidden,
+                                has_post,
+                                fb_slice,
+                                False,
+                                use_pdl,
+                                False,
+                            )
             elif coeff_atomic:
                 _coefficients_mma_atomic_kernel(
                     device_index, hidden, has_post, coeff_slice
@@ -802,6 +827,7 @@ def mhc_coefficients(
     mma = _uses_mma(streams, hidden)
     coeff_mode = _mhc_coeff_mode() if mma else "off"
     coeff_is_p2, coeff_prepack = _mhc_coeff_p2_flags(coeff_mode)
+    coeff_bf16_1x = _mhc_coeff_p2_bf16_1x(coeff_mode)
     coeff_atomic, coeff_slice, coeff_m_tiles = (
         _mhc_coeff_plan(
             device.index,
@@ -815,10 +841,18 @@ def mhc_coefficients(
     fn_packed: torch.Tensor | None = None
     fn_newly_packed = False
     if coeff_atomic and coeff_is_p2 and coeff_prepack:
-        fn_packed, fn_newly_packed = _get_or_pack_mhc_fn(fn, coeff_slice)
+        packer = _get_or_pack_mhc_fn_bf16 if coeff_bf16_1x else _get_or_pack_mhc_fn
+        fn_packed, fn_newly_packed = packer(fn, coeff_slice)
+        if fn_newly_packed and _mhc_coeff_p2_is_auto(coeff_mode):
+            # Populate all dynamic slice widths eagerly on the first eager call
+            # so subsequent CUDA-graph captures across every bucket hit cache.
+            for other_slice in _mhc_coeff_p2_slices(coeff_mode):
+                if other_slice != coeff_slice and hidden % other_slice == 0:
+                    packer(fn, other_slice)
         if fn_packed is None:
-            # Capture-time cache miss: fall back cleanly to unpacked P2 without allocating.
+            # Capture-time cache miss: fall back to unpacked P2 without allocating.
             coeff_prepack = False
+            coeff_bf16_1x = False
             if coeff_slice == 256:
                 coeff_slice = MMA_SLICE
                 fb_target = max(1, min(4, groups))
@@ -872,8 +906,15 @@ def mhc_coefficients(
                     m_tiles = (groups + max_per_tile - 1) // max_per_tile
         if coeff_atomic and coeff_is_p2:
             fn_arg = fn_packed if (coeff_prepack and fn_packed is not None) else fn
+            use_pdl = stream is None and envs.VLLM_DSV41_MHC_COEFF_PDL
             _coefficients_mma_p2_kernel(
-                device.index, hidden, has_post, slice_cols, coeff_prepack
+                device.index,
+                hidden,
+                has_post,
+                slice_cols,
+                coeff_prepack,
+                use_pdl,
+                coeff_bf16_1x,
             )(
                 _address(x),
                 Int64(residual.data_ptr()),
@@ -1008,7 +1049,14 @@ def mhc_post_pre(
     rows = x.shape[0]
     x = x.contiguous()
     post_mix = post_mix.reshape(rows, HC).contiguous()
-    if stream is None or envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST:
+    use_post_first = stream is None or (
+        envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST
+        and (
+            defer_coefficients_out is not None
+            or rows >= envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS
+        )
+    )
+    if use_post_first:
         # Run PostCollapse first on the caller stream (uncontended, preserving
         # PDL), then let mhc_coefficients(has_post=False) read the L2-hot
         # post-mixed `streams` without recomputing the 4x4 post-mix.
@@ -1222,7 +1270,11 @@ def mhc_pre(
     `residual` (or of the one-row projection input `x`) and its collapse
     with `pre_mix` (stream zero when None), as the stock delayed mHC pre
     op returns them: post-, comb-mix, layer input and next pre-mix."""
-    if stream is not None and envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST:
+    if (
+        stream is not None
+        and envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST
+        and residual.shape[0] >= envs.VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS
+    ):
         _, layer_input, _ = mhc_post_collapse(
             None,
             residual,
