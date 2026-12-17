@@ -1795,3 +1795,110 @@ def test_sm120_indexed_w2_exact_pad_k288_selects_2cta(monkeypatch):
         is None
     )
     assert not _validate_sm120_mxfp8_mxfp4_cfg(lc_288, _FakeGemmType.INDEXED, cand)
+
+
+@pytest.mark.parametrize("shape_k", [288, 320])
+def test_sm120_indexed_w2_prefill_bm32_48_64_avoids_r255_spill(
+    monkeypatch, shape_k: int
+):
+    """SM120 INDEXED W2 (`N=5120, K=288|320`) at `bm in (32, 48, 64)` must be
+    replaced by 0-spill 2-CTA/SM `(16, 128, 64)` (`warp_shape=(16, 16, 64)`)
+    with `evict_weights_first=True` for `valid_shape_m <= 16*E` and `False` above,
+    while W13 at `bm >= 32` stays untouched."""
+    from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe as fhm
+
+    monkeypatch.setattr("vllm.utils.humming.GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(fhm._hm, "GemmType", _FakeGemmType, raising=False)
+    monkeypatch.setattr(
+        fhm._hm, "estimate_smem_size_layer", lambda *a, **kw: 26_624, raising=False
+    )
+    monkeypatch.setattr(
+        fhm._hm, "TuningConfig", lambda **kw: SimpleNamespace(**kw), raising=False
+    )
+    monkeypatch.setattr(
+        fhm._hm, "get_register_budget_error", lambda *a, **kw: None, raising=False
+    )
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_SM120_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_W13_2CTA", "1")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_W2_2CTA", "auto")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_PROFILE", "")
+    monkeypatch.setenv("VLLM_HUMMING_W2_EXACT_PAD_K", "1" if shape_k == 288 else "0")
+
+    lc_w2 = SimpleNamespace(
+        num_experts=384,
+        shape_n=5120,
+        shape_k=shape_k,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=1_000_000_000,
+        use_raw_weight=False,
+        use_flat_weight=False,
+    )
+    raw = [
+        [0, 3000, {"mma_type": "mxmma", "block_shape": (16, 256, 64), "warp_shape": (16, 32, 64), "num_stages": 4, "num_ctas_per_sm": 1, "use_tma": False}],
+        [3000, 9000, {"mma_type": "mxmma", "block_shape": (32, 256, 64), "warp_shape": (32, 32, 64), "num_stages": 4, "num_ctas_per_sm": 1, "use_tma": False}],
+        [9000, 18000, {"mma_type": "mxmma", "block_shape": (48, 256, 64), "warp_shape": (48, 32, 64), "num_stages": 4, "num_ctas_per_sm": 1, "use_tma": False}],
+        [18000, 1 << 30, {"mma_type": "mxmma", "block_shape": (64, 256, 64), "warp_shape": (64, 32, 64), "num_stages": 3, "num_ctas_per_sm": 1, "use_tma": False}],
+    ]
+    with (
+        mock.patch.object(fhm, "has_humming", return_value=True),
+        mock.patch.object(fhm.current_platform, "is_cuda", return_value=True),
+        mock.patch.object(
+            fhm.current_platform,
+            "is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined = _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
+            lc_w2,
+            raw,
+            gemm_type=_FakeGemmType.INDEXED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            num_sms=188,
+        )
+
+    _assert_contiguous(refined)
+    # Decode & low-prefill (<= 16 * 384 = 6144): evict_weights_first=True
+    for m in (432, 3072, 6144):
+        cfg = _lookup(refined, m)
+        assert cfg["block_shape"] == (16, 128, 64), f"m={m}: {cfg}"
+        assert cfg["warp_shape"] == (16, 16, 64)
+        assert cfg["num_ctas_per_sm"] == 2
+        assert cfg["num_stages"] == 4
+        assert cfg["evict_weights_first"] is True
+    # Large prefill (> 16 * 384 = 6144): same 0-spill tile with evict=False (L2 reuse)
+    for m in (6145, 12288, 24576):
+        cfg = _lookup(refined, m)
+        assert cfg["block_shape"] == (16, 128, 64), f"m={m}: {cfg}"
+        assert cfg["warp_shape"] == (16, 16, 64)
+        assert cfg["num_ctas_per_sm"] == 2
+        assert cfg["num_stages"] == 4
+        assert cfg["evict_weights_first"] is False
+
+    # W13 at bm=32/48 must NOT be reshaped by the W13 2-CTA selector.
+    lc_w13 = SimpleNamespace(
+        num_experts=384,
+        shape_n=576,
+        shape_k=5120,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=1_000_000_000,
+        use_raw_weight=False,
+        use_flat_weight=False,
+    )
+    for bm_w13 in (32, 48):
+        assert (
+            _select_indexed_multi_cta_candidate(
+                lc_w13,
+                _FakeGemmType.INDEXED,
+                raw[2][2],
+                bm=bm_w13,
+                bn=64,
+                shape_n=576,
+                shape_k=5120,
+                disable_sk=True,
+                hi=12288,
+            )
+            is None
+        )

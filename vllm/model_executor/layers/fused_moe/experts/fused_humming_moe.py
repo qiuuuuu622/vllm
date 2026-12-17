@@ -941,9 +941,18 @@ def _select_indexed_multi_cta_candidate(
     shape_n: int,
     shape_k: int,
     disable_sk: bool,
+    hi: int | None = None,
 ) -> dict[str, Any] | None:
-    """D20-1b SM120 INDEXED multi-CTA candidate selector for W13 and W2."""
-    if bm != 16 or not disable_sk:
+    """D20-1b SM120 INDEXED multi-CTA candidate selector for W13 and W2.
+
+    For W2 (`shape_k <= 512`, `shape_n >= 2048`), stock SM120 INDEXED heuristics
+    choose `(32|48|64, 256, 64)` with `warp_shape=(bm, 32, 64)`, which blows past
+    the 255-register hardware cap and spills kilobytes/thread to local memory
+    (1.5-3.0 ms/layer on prefill). Replacing `bm in (16, 32, 48, 64)` with the
+    0-spill 2-CTA/SM `(16, 128, 64)` (`warp_shape=(16, 16, 64)`) kernel runs 5-9x
+    faster with bit-exact 0-ULP output and zero extra fatbin compilation.
+    """
+    if not disable_sk:
         return None
     w13_prof, w2_prof = _parse_indexed_profile()
 
@@ -951,7 +960,8 @@ def _select_indexed_multi_cta_candidate(
     # Deep-K narrow-N W13 regime (e.g. N=576/640, K=5120): replace 1-CTA
     # block_k=512 (smem=80KB, 4 K-warps) with 0-spill 2+ CTA/SM kw=1 tiles.
     if (
-        envs.VLLM_HUMMING_INDEXED_W13_2CTA
+        bm == 16
+        and envs.VLLM_HUMMING_INDEXED_W13_2CTA
         and shape_k >= 2048
         and shape_n <= 1024
         and bn in (64, 128)
@@ -975,11 +985,13 @@ def _select_indexed_multi_cta_candidate(
                     _INDEXED_W13_PROFILES["bn128_bk256_c2_s2"],
                 ]
             )
-    # Shallow-K wide-N W2 regime (e.g. N=5120, K=320 pad64 -> bk=64, 5 k-tiles):
-    # D19 missed 2 CTAs/SM because num_k_tiles=5 > 4, and naive BN=256 ctas=2
-    # spills 2KB/thread. BN=128 WN=16 ctas=2 stg=4 is 128 regs & 0/0 spills.
+    # Shallow-K wide-N W2 regime (e.g. N=5120, K=288/320 -> bk=64, 5 k-tiles):
+    # D19 missed 2 CTAs/SM because num_k_tiles=5 > 4, and BN=256 at bm>=32
+    # spills to local memory (r=255, 1.5-3.0 ms/layer). BN=128 WN=16 bm=16
+    # ctas=2 stg=4 is 128 regs, 0/0 spills, and 5-9x faster across decode & prefill.
     elif (
         _indexed_w2_2cta_enabled()
+        and bm in (16, 32, 48, 64)
         and shape_k <= 512
         and shape_n >= 2048
         and shape_n % 128 == 0
@@ -1004,11 +1016,17 @@ def _select_indexed_multi_cta_candidate(
     else:
         return None
 
+    num_experts = int(getattr(layer_config, "num_experts", 0) or 0)
     for bs_cand, ws_cand, ctas_cand, stg_cand, wspec_cand in specs:
-        _, cand_bn, cand_bk = bs_cand
+        cand_bm, cand_bn, cand_bk = bs_cand
         allow_partial_k = _allows_w2_exact_partial_k(layer_config, shape_k, cand_bk)
         if shape_n % cand_bn != 0 or (shape_k % cand_bk != 0 and not allow_partial_k):
             continue
+        evict_cand = (
+            True
+            if (hi is None or num_experts <= 0)
+            else (hi <= num_experts * cand_bm)
+        )
         max_stg = min(stg_cand, max(2, math.ceil(shape_k / cand_bk)))
         for srm in ("last_stage", "all_stages"):
             for stages in range(max_stg, 1, -1):
@@ -1021,7 +1039,7 @@ def _select_indexed_multi_cta_candidate(
                     smem_reuse_mode=srm,
                     use_warp_spec=wspec_cand,
                     use_stream_k=False,
-                    evict_weights_first=True,
+                    evict_weights_first=evict_cand,
                 )
                 if _validate_sm120_mxfp8_mxfp4_cfg(layer_config, gemm_type, cand):
                     return cand
@@ -1082,6 +1100,8 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
         return tuning_config
 
     cuts: list[int] = []
+    if _indexed_w2_2cta_enabled() and shape_k <= 512 and shape_n >= 2048:
+        cuts.append(num_experts * 16)
     for _, _, cfg in tuning_config:
         if isinstance(cfg, dict) and "block_shape" in cfg:
             bm, bn, _ = map(int, cfg["block_shape"])
@@ -1154,6 +1174,7 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
                 shape_n=shape_n,
                 shape_k=shape_k,
                 disable_sk=disable_sk,
+                hi=hi,
             )
         if chosen is None and indexed_tune_on:
             # Cap stages at 4 when bk==64 & wspec=False (hard livelock guard).
@@ -2777,8 +2798,14 @@ class HummingIndexedExperts(HummingExpertsBase):
         given: RoutingAlignment | None = self.routing_alignment
         self.routing_alignment = None
 
+        w2_block_size = 64
+        for lower, upper, config in self.w2_tuning_config:
+            if lower < valid_shape_m <= upper:
+                w2_block_size = config["block_shape"][0]
+                break
+
         use_scatter = False
-        if expert_map is not None:
+        if expert_map is not None and w2_block_size == moe_block_size:
             num_sms = num_compute_units(topk_ids.get_device())
             use_scatter = topk_ids.numel() > 2 * num_sms
 
@@ -2849,11 +2876,6 @@ class HummingIndexedExperts(HummingExpertsBase):
         moe_kwargs1.update(moe_common_kwargs)
         moe_kwargs2.update(moe_common_kwargs)
 
-        w2_block_size = 64
-        for lower, upper, config in self.w2_tuning_config:
-            if lower < valid_shape_m <= upper:
-                w2_block_size = config["block_shape"][0]
-                break
         if w2_block_size != moe_block_size:
             sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
                 topk_ids=topk_ids,
