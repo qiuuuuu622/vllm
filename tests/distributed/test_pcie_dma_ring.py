@@ -1631,6 +1631,7 @@ def test_cuda_communicator_pcie_dma_all_reduce_sizing_and_codec(
     monkeypatch.setenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
     monkeypatch.setenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", "0")
     monkeypatch.setenv("VLLM_RS_PCIE_DMA_CODEC", "")
+    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", "")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)
     monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER", False)
@@ -1700,6 +1701,217 @@ def test_cuda_communicator_pcie_dma_all_reduce_sizing_and_codec(
     names = [backend.name for backend in comm.collectives.candidates]
     lossy = expected_codec != "bf16"
     assert ("pcie_dma_i8" if lossy else "pcie_dma") in names
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("bf16", "bf16"),
+        ("i8", "i8"),
+        ("i8_ring", "i8_ring"),
+        ("I8_RING", "I8_RING"),
+    ],
+)
+def test_pcie_dma_ar_codec_env_valid_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: str
+) -> None:
+    if raw is None:
+        monkeypatch.delenv("VLLM_PCIE_DMA_AR_CODEC", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", raw)
+    actual = envs.VLLM_PCIE_DMA_AR_CODEC
+    assert actual == expected
+
+
+def test_pcie_dma_ar_codec_env_rejects_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", "mx_ring")
+    with pytest.raises(ValueError, match="VLLM_PCIE_DMA_AR_CODEC"):
+        _ = envs.VLLM_PCIE_DMA_AR_CODEC
+
+
+@pytest.mark.parametrize(
+    ("lossy", "min_bytes", "override", "expected"),
+    [
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "", "i8"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8", "i8"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_ring", "i8_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "I8_RING", "i8_ring"),
+        (True, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "bf16", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "bf16", "bf16"),
+        # Lossless contract: lossy overrides are ignored when lossy_all_reduce=False.
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8", "bf16"),
+        (False, PCIE_DMA_ALL_REDUCE_MIN_BYTES, "i8_ring", "bf16"),
+        (True, 0, "i8_ring", "bf16"),
+    ],
+)
+def test_resolve_pcie_dma_ar_codec_and_lossless_guard(
+    lossy: bool, min_bytes: int, override: str, expected: str
+) -> None:
+    assert (
+        pcie_dma_ring.resolve_pcie_dma_ar_codec(
+            lossy_all_reduce=lossy,
+            all_reduce_min_bytes=min_bytes,
+            codec_override=override,
+        )
+        == expected
+    )
+
+
+def test_resolve_pcie_dma_ar_codec_rejects_invalid() -> None:
+    with pytest.raises(ValueError, match="Unsupported PCIe DMA all-reduce codec"):
+        pcie_dma_ring.resolve_pcie_dma_ar_codec(
+            lossy_all_reduce=True,
+            all_reduce_min_bytes=PCIE_DMA_ALL_REDUCE_MIN_BYTES,
+            codec_override="fp8_ring",
+        )
+
+
+@pytest.mark.parametrize(
+    ("comm_config", "env_codec", "expected_codec", "expected_backend_name"),
+    [
+        (_LOSSY_DMA_AR, "", "i8", "pcie_dma_i8"),
+        (_LOSSY_DMA_AR, "i8", "i8", "pcie_dma_i8"),
+        (_LOSSY_DMA_AR, "i8_ring", "i8_ring", "pcie_dma_i8_ring"),
+        (_LOSSY_DMA_AR, "I8_RING", "i8_ring", "pcie_dma_i8_ring"),
+        (_LOSSY_DMA_AR, "bf16", "bf16", "pcie_dma"),
+        # Lossless contract: i8_ring must not leak when lossy_all_reduce=False.
+        (_DMA_AR, "i8_ring", "bf16", "pcie_dma"),
+        (_DMA_AR, "i8", "bf16", "pcie_dma"),
+    ],
+)
+def test_cuda_communicator_forwards_ar_codec_override_to_pcie_dma_ring(
+    monkeypatch: pytest.MonkeyPatch,
+    comm_config: CommConfig,
+    env_codec: str,
+    expected_codec: str,
+    expected_backend_name: str,
+) -> None:
+    monkeypatch.setenv("VLLM_PCIE_DMA_MAX_MB", "16")
+    monkeypatch.setenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
+    monkeypatch.setenv("VLLM_AG_PCIE_DMA_DBO_MIN_KB", "0")
+    monkeypatch.setenv("VLLM_RS_PCIE_DMA_CODEC", "")
+    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", env_codec)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_SYMM_MEM", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER", False)
+    monkeypatch.setattr(envs, "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", False)
+    monkeypatch.setattr(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+
+    fake_cfg = SimpleNamespace(
+        use_cumem_cudagraph_pool=False,
+        comm_config=comm_config,
+        model_config=SimpleNamespace(get_hidden_size=lambda: 5120),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
+    )
+    monkeypatch.setattr(
+        cuda_communicator, "get_current_vllm_config_or_none", lambda: fake_cfg
+    )
+
+    def _fake_base_init(
+        self, cpu_group, device, device_group, unique_name, *args, **kwargs
+    ):
+        self.cpu_group = cpu_group
+        self.device_group = device_group
+        self.device = device
+        self.unique_name = unique_name
+        self.ranks = [0, 1, 2, 3, 4, 5, 6, 7]
+        self.world_size = 8
+        self.rank_in_group = 0
+        self.use_all2all = False
+        self.all2all_manager = None
+
+    monkeypatch.setattr(
+        cuda_communicator.DeviceCommunicatorBase, "__init__", _fake_base_init
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.device_communicators.pynccl.PyNcclCommunicator",
+        Mock(return_value=Mock(disabled=False)),
+    )
+    ring_ctor = Mock(
+        side_effect=lambda **kw: Mock(
+            disabled=False,
+            all_reduce_min_bytes=kw["all_reduce_min_bytes"],
+            sharded_min_bytes=kw["sharded_min_bytes"],
+            ar_codec=kw["ar_codec"],
+        )
+    )
+    monkeypatch.setattr(pcie_dma_ring, "PcieDmaRing", ring_ctor)
+
+    comm = cuda_communicator.CudaCommunicator(
+        cpu_group=object(),
+        device=torch.device("cuda:0"),
+        device_group=object(),
+        unique_name="tp:0",
+    )
+    ring_ctor.assert_called_once()
+    assert ring_ctor.call_args.kwargs["ar_codec"] == expected_codec
+    names = [backend.name for backend in comm.collectives.candidates]
+    assert expected_backend_name in names
+
+
+def test_ring_all_reduce_calibration_separates_i8_and_i8_ring_cache_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`PcieDmaRing.calibrate()` and `dispatch_signature()` isolate `i8` vs
+    `i8_ring` so switching `VLLM_PCIE_DMA_AR_CODEC=i8_ring` never reuses stale
+    `i8` curves."""
+    ws = 8
+    cache = tmp_path / "pcie_dma_ring_codecs.json"
+    pynccl = Mock(disabled=False)
+    pynccl.all_reduce.side_effect = lambda inp, out: None
+
+    sigs: dict[str, str] = {}
+    for codec, dma_us in (("i8", 350.0), ("i8_ring", 120.0)):
+        ring, _ = _fake_dma_ring(
+            ws, sharded_min_bytes=0, all_reduce_min_bytes=512 << 10
+        )
+        ring.ar_codec = codec
+        ring.max_numel = (16 << 20) // 2
+        ring.alignment = ws * 128
+
+        latency_us: dict[str, float] = {}
+
+        def _ring_ar(
+            inp: torch.Tensor,
+            *,
+            out: torch.Tensor | None = None,
+            use_eager_replay: bool = True,
+            _dma_us: float = dma_us,
+            _lat: dict[str, float] = latency_us,
+        ) -> torch.Tensor:
+            _lat["last"] = _dma_us
+            return inp if out is None else out
+
+        ring.all_reduce = _ring_ar  # type: ignore[method-assign]
+
+        def _nccl_ar(inp, out, _lat=latency_us) -> None:
+            _lat["last"] = 200.0
+
+        pynccl.all_reduce.side_effect = _nccl_ar
+
+        def _fake_cg(fn, dev, *, capture_stream=None, _lat=latency_us):
+            fn()
+            return _lat["last"]
+
+        monkeypatch.setattr(pcie_dma_ring, "time_cuda_op_cudagraph", _fake_cg)
+        ring.calibrate(pynccl, None, 0, cache, row_numel=5120, max_rows=1024)
+        sigs[codec] = ring.dispatch_signature()
+        expected_winner = "dma_ring" if dma_us < 200.0 else "nccl"
+        assert all(c == expected_winner for c in ring.curves["all_reduce"].choices)
+
+    assert sigs["i8"] != sigs["i8_ring"]
+    assert ":i8:" in sigs["i8"]
+    assert ":i8_ring:" in sigs["i8_ring"]
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    assert len(raw) == 2
+    assert {entry["key"]["ar_codec"] for entry in raw.values()} == {"i8", "i8_ring"}
 
 
 def test_cuda_communicator_all_reduce_dispatch_order_ipc_dma_pynccl(

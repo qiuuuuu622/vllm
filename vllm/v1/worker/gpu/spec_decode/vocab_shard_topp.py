@@ -91,12 +91,10 @@ def scale_valid_shard_logits(
             (local_logits.shape[0], 0), dtype=torch.float32, device=local_logits.device
         )
     x = local_logits[:, :valid_width].to(torch.float32)
-    x = torch.where(torch.isnan(x), torch.tensor(-float("inf"), device=x.device), x)
+    x = torch.where(torch.isnan(x), -float("inf"), x)
     needs_scale = (row_temp != 0.0) & (row_temp != 1.0)
-    if bool(needs_scale.any()):
-        safe_t = torch.where(needs_scale, row_temp, torch.ones_like(row_temp))
-        x = x / safe_t.unsqueeze(1)
-    return x
+    safe_t = torch.where(needs_scale, row_temp, 1.0)
+    return x / safe_t.unsqueeze(1)
 
 
 def extract_local_topk(
@@ -237,6 +235,9 @@ def _local_hist_mass(
     return bin_idx, hist
 
 
+_SYNC_FREE_HIST_ROUNDS = 3
+
+
 def _resolve_tier2_histogram(
     local_logits: torch.Tensor,  # [N, V_shard]
     row_temp: torch.Tensor,  # [N]
@@ -247,17 +248,32 @@ def _resolve_tier2_histogram(
     valid_width: int,
     vocab_size: int,
     collective: VocabShardCollective,
+    *,
+    initial_resolved: torch.Tensor | None = None,  # [U] bool
+    sync_free: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Coarse-to-fine 64-bin distributed histogram + exact cut-bin resolution."""
     device = local_logits.device
     num_u = int(row_indices.shape[0])
-    sub_logits = local_logits.index_select(0, row_indices)
-    sub_temp = row_temp.index_select(0, row_indices)
+    sub_logits = (
+        local_logits
+        if sync_free and num_u == int(local_logits.shape[0])
+        else local_logits.index_select(0, row_indices)
+    )
+    sub_temp = (
+        row_temp
+        if sync_free and num_u == int(row_temp.shape[0])
+        else row_temp.index_select(0, row_indices)
+    )
     x = scale_valid_shard_logits(sub_logits, sub_temp, valid_width)  # [U, valid_width]
 
     in_cut = x > -float("inf")
     above_mass = torch.zeros(num_u, dtype=torch.float32, device=device)
-    resolved = torch.zeros(num_u, dtype=torch.bool, device=device)
+    resolved = (
+        torch.zeros(num_u, dtype=torch.bool, device=device)
+        if initial_resolved is None
+        else initial_resolved.clone()
+    )
     out_tau_val = torch.full(
         (num_u,), -float("inf"), dtype=torch.float32, device=device
     )
@@ -267,8 +283,11 @@ def _resolve_tier2_histogram(
     lo = global_max - _INITIAL_SPAN_NATS
     # Bin 0..62 span [lo, hi]; bin 63 is open tail (-inf, lo).
     step = torch.full((num_u,), _INITIAL_SPAN_NATS / (_HIST_BINS - 1), device=device)
+    row_arange = torch.arange(num_u, device=device)
+    bin_arange = torch.arange(_HIST_BINS, device=device).unsqueeze(0)
+    num_rounds = _SYNC_FREE_HIST_ROUNDS if sync_free else _MAX_HIST_ROUNDS
 
-    for rnd in range(_MAX_HIST_ROUNDS):
+    for rnd in range(num_rounds):
         active_in_cut = in_cut & (~resolved).unsqueeze(1)
         bin_idx, local_hist = _local_hist_mass(
             x, active_in_cut, global_max, hi, step, _HIST_BINS
@@ -279,17 +298,12 @@ def _resolve_tier2_histogram(
         reached = (cum >= target_mass.unsqueeze(1)) & (global_hist > 0.0)
         has_reached = reached.any(dim=-1)
         first_bin = reached.to(torch.int64).argmax(dim=-1)
-        nonzero_bins = torch.where(
-            global_hist > 0.0,
-            torch.arange(_HIST_BINS, device=device).unsqueeze(0),
-            torch.zeros(1, dtype=torch.int64, device=device),
-        )
+        nonzero_bins = torch.where(global_hist > 0.0, bin_arange, 0)
         last_nonzero = nonzero_bins.amax(dim=-1)
         b_star = torch.where(has_reached, first_bin, last_nonzero)
 
         # Strictly above b_star: prefix sum before b_star.
         prev_cum = cum - global_hist
-        row_arange = torch.arange(num_u, device=device)
         new_above = prev_cum[row_arange, b_star]
         above_mass = torch.where(resolved, above_mass, new_above)
         in_cut = torch.where(
@@ -304,7 +318,7 @@ def _resolve_tier2_histogram(
             hit_tail = (b_star == (_HIST_BINS - 1)) & (~resolved)
             new_hi = hi - b_star.to(torch.float32) * step
             new_lo = hi - (b_star.to(torch.float32) + 1.0) * step
-            if bool(hit_tail.any()):
+            if sync_free or bool(hit_tail.any()):
                 cut_vals_max = (
                     torch.where(in_cut, x, -float("inf")).amax(dim=-1)
                     if valid_width > 0
@@ -385,14 +399,15 @@ def _resolve_tier2_histogram(
         out_tau_id = torch.where(newly_a, c_tid, out_tau_id)
         resolved = resolved | newly_a
 
-        # Case B: all elements in the narrow cut bin are identical ties.
+        # Case B: all elements in the narrow cut bin are identical ties (vectorized,
+        # zero GPU-CPU sync via per-row cumsum + argmax).
         all_equal = (
             (~resolved)
             & (total_cnt > 0)
             & (g_cmax == g_cmin)
             & (g_cmax > -float("inf"))
         )
-        if bool(all_equal.any()):
+        if sync_free or bool(all_equal.any()):
             w_each = torch.exp(g_cmax - global_max).clamp(min=1e-38)
             rem = (target_mass - above_mass).clamp(min=0.0)
             k_need = torch.ceil(rem / w_each).to(torch.int64).clamp(min=1)
@@ -405,15 +420,15 @@ def _resolve_tier2_histogram(
                 & (k_need <= rank_cum[collective.tp_rank])
             )
             local_tie_id = torch.full((num_u,), -1, dtype=torch.int64, device=device)
-            if bool(in_my_rank.any()) and valid_width > 0:
-                k_local = k_need - rank_prev[collective.tp_rank]
-                for u_idx in (
-                    torch.nonzero(in_my_rank, as_tuple=False).flatten().tolist()
-                ):
-                    cols = torch.nonzero(in_cut[u_idx], as_tuple=False).flatten()
-                    pos = int(k_local[u_idx].item()) - 1
-                    pos = max(0, min(pos, cols.numel() - 1))
-                    local_tie_id[u_idx] = vocab_start + int(cols[pos].item())
+            if valid_width > 0 and num_u > 0:
+                k_local = (k_need - rank_prev[collective.tp_rank]).clamp(min=1)
+                k_local = torch.minimum(k_local, local_cnt.clamp(min=1))
+                cum_cnt = in_cut.to(torch.int32).cumsum(dim=-1)
+                match = in_cut & (cum_cnt == k_local.to(torch.int32).unsqueeze(1))
+                hit_col = match.to(torch.int32).argmax(dim=-1).to(torch.int64)
+                local_tie_id = torch.where(
+                    in_my_rank & (local_cnt > 0), vocab_start + hit_col, -1
+                )
             global_tie_id = collective.all_gather(local_tie_id).amax(dim=0)
             out_tau_val = torch.where(all_equal, g_cmax, out_tau_val)
             out_tau_id = torch.where(all_equal, global_tie_id, out_tau_id)
@@ -421,12 +436,11 @@ def _resolve_tier2_histogram(
 
         # Case C: empty cut bin (floating-point rounding) -> keep strictly above.
         empty_cut = (~resolved) & (total_cnt == 0)
-        if bool(empty_cut.any()):
-            out_tau_val = torch.where(empty_cut, hi, out_tau_val)
-            out_tau_id = torch.where(empty_cut, vocab_size, out_tau_id)
-            resolved = resolved | empty_cut
+        out_tau_val = torch.where(empty_cut, hi, out_tau_val)
+        out_tau_id = torch.where(empty_cut, vocab_size, out_tau_id)
+        resolved = resolved | empty_cut
 
-        if bool(resolved.all()):
+        if not sync_free and bool(resolved.all()):
             break
 
         # Narrow further to [g_cmin, g_cmax] for any still-crowded distinct-FP32 rows.
@@ -435,9 +449,8 @@ def _resolve_tier2_histogram(
         step = torch.where(resolved, step, (hi - lo).clamp(min=0.0) / _HIST_BINS)
 
     # Final safety clamp if max rounds exhausted: keep cut bin's lower bound.
-    if not bool(resolved.all()):
-        out_tau_val = torch.where(resolved, out_tau_val, lo)
-        out_tau_id = torch.where(resolved, out_tau_id, vocab_size)
+    out_tau_val = torch.where(resolved, out_tau_val, lo)
+    out_tau_id = torch.where(resolved, out_tau_id, vocab_size)
 
     # 2-launch split-row post-top-p kept mass over the local shard -> 1 tiny all_reduce.
     if local_logits.is_cuda and HAS_TRITON and valid_width > 0:
@@ -493,6 +506,7 @@ def compute_vocab_sharded_top_p(
     *,
     gathered_tier1_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     k_tier: int = _DEFAULT_K_TIER,
+    sync_free: bool = False,
 ) -> TopPCutoff:
     """Resolve exact distributed Top-P cutoffs across TP vocab shards."""
     num_rows = int(local_logits.shape[0])
@@ -502,7 +516,7 @@ def compute_vocab_sharded_top_p(
     post_lse = global_lse.clone()
 
     effective_active = active_mask & (global_max > -float("inf"))
-    if num_rows == 0 or not bool(effective_active.any()):
+    if num_rows == 0 or (not sync_free and not bool(effective_active.any())):
         return TopPCutoff(
             tau_val=tau_val, tau_id=tau_id, post_lse=post_lse, used_fallback=False
         )
@@ -536,6 +550,30 @@ def compute_vocab_sharded_top_p(
     post_lse = torch.where(hit_t1, t1_lse, post_lse)
 
     unresolved = effective_active & (~hit_t1)
+    if sync_free:
+        # Zero-sync GPU hot path: run fixed-round masked Tier-2 directly on all N
+        # rows so no GPU->CPU sync ever stalls the async decode pipeline.
+        all_rows = torch.arange(num_rows, dtype=torch.int64, device=device)
+        u_tau_val, u_tau_id, u_post_lse = _resolve_tier2_histogram(
+            local_logits=local_logits,
+            row_temp=row_temp,
+            row_indices=all_rows,
+            global_max=global_max,
+            target_mass=target_mass,
+            vocab_start=vocab_start,
+            valid_width=valid_width,
+            vocab_size=vocab_size,
+            collective=collective,
+            initial_resolved=~unresolved,
+            sync_free=True,
+        )
+        tau_val = torch.where(unresolved, u_tau_val, tau_val)
+        tau_id = torch.where(unresolved, u_tau_id, tau_id)
+        post_lse = torch.where(unresolved, u_post_lse, post_lse)
+        return TopPCutoff(
+            tau_val=tau_val, tau_id=tau_id, post_lse=post_lse, used_fallback=True
+        )
+
     if not bool(unresolved.any()):
         return TopPCutoff(
             tau_val=tau_val, tau_id=tau_id, post_lse=post_lse, used_fallback=False

@@ -153,7 +153,10 @@ class VocabShardedVerifier:
             np.any(penalties_state.use_penalty[idx_np])
             or np.any(logit_bias_state.use_logit_bias[idx_np])
             or np.any(bad_words_state.num_bad_words.np[idx_np] > 0)
-            or np.any(sampler.thinking_budget_state.use_thinking_budget[idx_np])
+            or (
+                sampler.thinking_budget_state.enabled
+                and np.any(sampler.thinking_budget_state.use_thinking_budget[idx_np])
+            )
         ):
             return False
         states = sampler.sampling_states
@@ -204,6 +207,7 @@ class VocabShardedVerifier:
             ),
         )
         view.row_mapping = row_mapping
+        view.inverse_row_mapping = req_slots.to(torch.int32)
         view.is_vocab_sharded = False
         view.vocab_start = 0
         view.valid_vocab_width = self.layout.vocab_size
@@ -244,6 +248,12 @@ class VocabShardedVerifier:
             return rejection_sampler(logits, input_batch, full_draft)
 
         states = sampler.sampling_states
+        idx_np = input_batch.idx_mapping_np
+        need_top_p = bool(
+            np.any(
+                (states.temperature.np[idx_np] != 0.0) & (states.top_p.np[idx_np] < 1.0)
+            )
+        )
         if input_batch.num_draft_tokens == 0 or rejection_sampler is None:
             pos = input_batch.positions[input_batch.logits_indices]
             sampled_1d, _ = vocab_sharded_sample(
@@ -254,8 +264,10 @@ class VocabShardedVerifier:
                 seeds=states.seeds.gpu,
                 layout=self.layout,
                 collective=self.collective,
-                top_p=states.top_p.gpu,
+                top_p=states.top_p.gpu if need_top_p else None,
                 use_fp64=sampler.use_fp64_gumbel,
+                need_top_p=need_top_p,
+                sync_free_top_p=True,
             )
             num_sampled, num_rejected = get_num_sampled_and_rejected(
                 input_batch.seq_lens.new_ones(input_batch.num_reqs),
@@ -294,10 +306,12 @@ class VocabShardedVerifier:
             num_speculative_steps=rejection_sampler.num_speculative_steps,
             layout=self.layout,
             collective=self.collective,
-            top_p=states.top_p.gpu,
+            top_p=states.top_p.gpu if need_top_p else None,
             draft_temperature=states.draft_temperature.gpu,
             use_block_verification=rejection_sampler.use_block_verification,
             use_fp64=sampler.use_fp64_gumbel,
+            need_top_p=need_top_p,
+            sync_free_top_p=True,
         )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             res.num_sampled,
