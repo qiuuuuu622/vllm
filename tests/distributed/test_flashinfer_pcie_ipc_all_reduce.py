@@ -3497,17 +3497,23 @@ def test_pcie_ipc_fused_ar_post_collapse_wrappers(
 
     plain_calls: list[dict[str, Any]] = []
     moe_calls: list[dict[str, Any]] = []
+    support_kwargs_seen: list[dict[str, Any]] = []
 
     class _FakePostCollapseWorkspace:
+        def __init__(self, default_max_bytes: int = 81920) -> None:
+            self.default_max_bytes = default_max_bytes
+
         def supports_all_reduce_post_collapse(
-            self, tensor: torch.Tensor, *, max_bytes: int = 81920
+            self, tensor: torch.Tensor, **kwargs: Any
         ) -> bool:
+            support_kwargs_seen.append(dict(kwargs))
+            cap = kwargs.get("max_bytes", self.default_max_bytes)
             rows, hidden = tensor.shape
             return (
                 tensor.dtype == torch.bfloat16
                 and rows > 0
                 and hidden % 256 == 0
-                and rows * hidden * 2 <= max_bytes
+                and rows * hidden * 2 <= cap
             )
 
         def all_reduce_post_collapse(
@@ -3619,10 +3625,28 @@ def test_pcie_ipc_fused_ar_post_collapse_wrappers(
     assert group.supports_all_reduce_post_collapse(t6) is True
     assert group.supports_all_reduce_post_collapse(t8) is True
     assert group.supports_all_reduce_post_collapse(t9) is False
+    # Wrapper must NOT hardcode max_bytes=81920 when delegating default checks.
+    assert support_kwargs_seen == [{}, {}, {}]
     assert group.supports_all_reduce_moe_post_collapse(t6, rw6) is True
     assert group.supports_all_reduce_moe_post_collapse(t6, rw3) is True
     assert group.supports_all_reduce_moe_post_collapse(t6, rw4) is False
     assert group.supports_all_reduce_moe_post_collapse(t9, rw6) is False
+    assert all(kw == {} for kw in support_kwargs_seen)
+
+    # super-fi27 workspace (Lamport <= 8, HC INT8 M=9..192+): M=6 and M=64 both
+    # pass without hardcoded 81920 cap.
+    t64 = _cuda_proxy((64, 5120))
+    rw64 = _cuda_proxy((64, 6), dtype=torch.float32)
+    comm.workspace = _FakePostCollapseWorkspace(default_max_bytes=192 * 5120 * 2)
+    support_kwargs_seen.clear()
+    assert group.supports_all_reduce_post_collapse(t6) is True
+    assert group.supports_all_reduce_post_collapse(t64) is True
+    assert group.supports_all_reduce_moe_post_collapse(t64, rw64) is True
+    assert support_kwargs_seen == [{}, {}, {}]
+    # Explicit max_bytes override still forwards cleanly when requested.
+    assert group.supports_all_reduce_post_collapse(t64, max_bytes=81920) is False
+    assert support_kwargs_seen[-1] == {"max_bytes": 81920}
+    comm.workspace = _FakePostCollapseWorkspace(default_max_bytes=81920)
     assert (
         comm.supports_all_reduce_post_collapse(
             t6, context=TransportContext.SM_CONTENDED_DBO

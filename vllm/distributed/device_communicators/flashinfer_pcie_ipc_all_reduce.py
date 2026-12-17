@@ -1541,11 +1541,11 @@ class FlashInferPcieIpcAllReduce:
         self,
         tensor: torch.Tensor,
         *,
-        max_bytes: int = _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES,
+        max_bytes: int | None = None,
         context: TransportContext | None = None,
     ) -> bool:
-        """Whether FlashInfer's row-owned fused Lamport 4+4 AllReduce + mHC
-        PostCollapse + RMSNorm kernel supports `tensor` on this workspace."""
+        """Whether FlashInfer's row-owned fused AllReduce + mHC PostCollapse +
+        RMSNorm kernel (FI!26 Lamport 4+4 / FI!27 HC INT8) supports `tensor`."""
         workspace = self.workspace
         if (
             self.disabled
@@ -1571,6 +1571,8 @@ class FlashInferPcieIpcAllReduce:
             workspace, "all_reduce_post_collapse"
         ):
             return False
+        if max_bytes is None:
+            return bool(supports_fn(tensor))
         return bool(supports_fn(tensor, max_bytes=max_bytes))
 
     def supports_all_reduce_moe_post_collapse(
@@ -1578,11 +1580,11 @@ class FlashInferPcieIpcAllReduce:
         shared: torch.Tensor,
         route_weights: torch.Tensor | None = None,
         *,
-        max_bytes: int = _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES,
+        max_bytes: int | None = None,
         context: TransportContext | None = None,
     ) -> bool:
-        """Whether FlashInfer's row-owned fused MoE (TopK=3/6) Lamport 4+4
-        AllReduce + mHC PostCollapse + RMSNorm kernel supports `shared`."""
+        """Whether FlashInfer's row-owned fused MoE (TopK=3/6) AllReduce +
+        mHC PostCollapse + RMSNorm kernel supports `shared`."""
         if not self.supports_all_reduce_post_collapse(
             shared, max_bytes=max_bytes, context=context
         ):

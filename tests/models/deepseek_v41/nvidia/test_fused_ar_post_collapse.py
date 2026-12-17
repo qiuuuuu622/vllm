@@ -479,6 +479,25 @@ def test_mhc_shifted_post_pre_fused_dispatch_and_fallbacks(
     assert boundary_ar_calls == [16, 6]
     assert len(fallback_post_pre_calls) == 3
 
+    # 5. super-fi27 workspace reporting M=64 supported (HC INT8 PostCollapse):
+    #    both plain and MoE boundaries fuse at M=64 when mxfp8_mode == 0.
+    tp_group.max_bytes = 192 * hidden * 2
+    _call(
+        _cuda_t((64, hidden), torch.bfloat16),
+        64,
+        pre_mix=_cuda_t((64, 4), torch.float32),
+        reduce_results=True,
+    )
+    _call(
+        _make_moe_output(64, hidden, 6),
+        64,
+        pre_mix=_cuda_t((64, 4), torch.float32),
+        reduce_results=False,
+    )
+    assert tp_group.plain_calls[-1]["shape"] == (64, 5120)
+    assert tp_group.moe_calls[-1]["shape"] == (64, 5120)
+    assert len(fallback_post_pre_calls) == 3  # no fallback taken for M=64
+
 
 def test_final_collapse_fuses_moe_post_collapse_and_falls_back(
     monkeypatch: pytest.MonkeyPatch,
