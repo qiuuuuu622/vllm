@@ -68,11 +68,14 @@ def _quantize_mxfp8_rows_kernel(
     stride_scales,
     NUM_GROUPS: tl.constexpr,
     GROUPS_PER_TILE: tl.constexpr,
+    LAUNCH_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1) * GROUPS_PER_TILE + tl.arange(0, GROUPS_PER_TILE)
     in_row = group < NUM_GROUPS
     cols = group[:, None] * 32 + tl.arange(0, 32)[None, :]
+    if LAUNCH_PDL:
+        tl.extra.cuda.gdc_wait()
     x = tl.load(x_ptr + row * stride_x + cols, mask=in_row[:, None], other=0.0)
     codes, exponent = mxfp8_quantize(x.to(tl.float32))
     tl.store(codes_ptr + row * stride_codes + cols, codes, mask=in_row[:, None])
@@ -120,6 +123,7 @@ def quantize_mxfp8_rows(
         scales.stride(0),
         NUM_GROUPS=num_groups,
         GROUPS_PER_TILE=_GROUPS_PER_TILE,
+        LAUNCH_PDL=use_pdl,
         num_warps=4,
         **pdl_kwargs,
     )

@@ -57,7 +57,7 @@ def test_rows_kernel_matches_reference_into_strided_buffers(rows: int, hidden: i
     assert torch.equal(scales[:, : hidden // 32], ref_exponents)
 
 
-def test_quantize_mxfp8_rows_passes_launch_pdl_without_gdc_wait(
+def test_quantize_mxfp8_rows_passes_launch_pdl_with_gdc_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import inspect
@@ -67,7 +67,8 @@ def test_quantize_mxfp8_rows_passes_launch_pdl_without_gdc_wait(
     src = inspect.getsource(
         getattr(mod._quantize_mxfp8_rows_kernel, "fn", mod._quantize_mxfp8_rows_kernel)
     )
-    assert "gdc_wait" not in src
+    assert "tl.extra.cuda.gdc_wait()" in src
+    assert src.index("tl.extra.cuda.gdc_wait()") < src.index("tl.load(")
 
     captured_kwargs: list[dict[str, object]] = []
 
@@ -92,13 +93,16 @@ def test_quantize_mxfp8_rows_passes_launch_pdl_without_gdc_wait(
     monkeypatch.setattr(mod.current_platform, "is_cuda", lambda: True)
     quantize_mxfp8_rows(x, codes=codes, scales=scales)
     assert captured_kwargs[-1]["launch_pdl"] is True
+    assert captured_kwargs[-1]["LAUNCH_PDL"] is True
 
     monkeypatch.setattr(mod.current_platform, "is_arch_support_pdl", lambda: False)
     monkeypatch.setattr(mod.current_platform, "is_cuda", lambda: True)
     quantize_mxfp8_rows(x, codes=codes, scales=scales)
     assert captured_kwargs[-1]["launch_pdl"] is False
+    assert captured_kwargs[-1]["LAUNCH_PDL"] is False
 
     monkeypatch.setattr(mod.current_platform, "is_arch_support_pdl", lambda: False)
     monkeypatch.setattr(mod.current_platform, "is_cuda", lambda: False)
     quantize_mxfp8_rows(x, codes=codes, scales=scales)
     assert "launch_pdl" not in captured_kwargs[-1]
+    assert captured_kwargs[-1]["LAUNCH_PDL"] is False
