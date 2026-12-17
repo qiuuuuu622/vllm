@@ -286,6 +286,11 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
+    VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED: bool = False
+    VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS: int = 64
+    VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS: int = 512
+    VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC: Literal["bf16", "int8"] = "bf16"
+    VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE: str = ""
     VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE: Literal["auto", "fp8", "nvfp4", "bf16"] = (
         "auto"
     )
@@ -2570,6 +2575,42 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
     ),
+    # Opt in to FlashInfer's unified P+D hybrid SM120 MegaMoE layer
+    # (`MoEEpNosyncLayer` with `sm120_mxfp4_mxfp8_bf16_cake` base +
+    # `sm120_mxfp4_mxfp8_bf16_nosync` small-batch fast path, sharing packed
+    # FP4 weights with 0 duplicated FP4 VRAM). Default 0 preserves the
+    # existing P/D decode-only `flashinfer_moe_ep_nosync` behavior unchanged.
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED": lambda: (
+        os.environ.get("VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED", "0").lower()
+        in ("true", "1")
+    ),
+    # Small-batch token threshold per rank for the nosync sublayer in unified
+    # hybrid mode (`NosyncOptions.max_tokens_per_rank`, capped at 224; 0 uses
+    # `KernelConfig.flashinfer_moe_ep_nosync_max_tokens`).
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS": lambda: max(
+        0, int(os.getenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS", "64"))
+    ),
+    # Row capacity per rank for the `cake` base workspace in unified hybrid
+    # mode (e.g. 512 with bf16 return codec or 1536 with int8 return codec).
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS": lambda: max(
+        128, int(os.getenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS", "512"))
+    ),
+    # Return-path codec for the `cake` base kernel in unified hybrid mode
+    # ("bf16" or "int8").
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC": lambda: os.getenv(
+        "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC", "bf16"
+    )
+    .strip()
+    .lower(),
+    # Optional override for `cake` `transport_table` in unified hybrid mode
+    # (empty derives from `flashinfer_moe_ep_nosync_transport`: auto->auto,
+    # nic->all_gin, p2p->all_lsa; accepts auto, tuned, all_gin, all_lsa,
+    # lsa_where_reachable).
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE": lambda: os.getenv(
+        "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE", ""
+    )
+    .strip()
+    .lower(),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll dispatch
     # ("auto", "fp8", "nvfp4", or "bf16"). "auto" keeps the experts' input
     # precision: FP8 for FP8 block-128 experts, BF16 otherwise. "fp8" and

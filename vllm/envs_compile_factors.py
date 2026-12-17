@@ -62,6 +62,16 @@ COMPILE_FACTORS: dict[str, str] = {
     "prepare/finalize path.",
     "VLLM_FLASHINFER_RDMA_DISPATCH_MODE": "RDMA MoE dispatch mode.",
     "VLLM_FLASHINFER_RDMA_COMBINE_MODE": "RDMA MoE combine mode.",
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED": "Enables unified P+D hybrid "
+    "FlashInfer SM120 cake+nosync MegaMoE on routed experts.",
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS": "Per-rank token threshold for "
+    "the nosync sublayer in unified hybrid MegaMoE mode.",
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS": "Per-rank workspace row "
+    "capacity of the cake base kernel in unified hybrid MegaMoE mode.",
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC": "Return codec of the "
+    "cake base kernel in unified hybrid MegaMoE mode.",
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE": "Transport table "
+    "policy of the cake base kernel in unified hybrid MegaMoE mode.",
     "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS": "SMs of the RDMA MoE dispatch "
     "kernels; also sizes the expert pipeline.",
     "VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS": "SMs of the RDMA MoE combine "

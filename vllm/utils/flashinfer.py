@@ -497,6 +497,25 @@ def has_flashinfer_moe_ep_nosync() -> bool:
 
 
 @functools.cache
+def has_flashinfer_moe_ep_nosync_hybrid() -> bool:
+    """Return whether FlashInfer `moe_ep` exposes the unified hybrid SM120
+    cake + nosync MegaMoE API (`MoEEpLayer`, `MoEEpNosyncLayer`,
+    `NosyncOptions`, `Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig`)."""
+    if not has_flashinfer_moe_ep_nosync():
+        return False
+    mod = _get_submodule("flashinfer.moe_ep")
+    return mod is not None and all(
+        hasattr(mod, name)
+        for name in (
+            "MoEEpLayer",
+            "MoEEpNosyncLayer",
+            "NosyncOptions",
+            "Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig",
+        )
+    )
+
+
+@functools.cache
 def has_flashinfer_moe_ep_nosync_activation() -> bool:
     """Return whether FlashInfer's SM120 nosync MegaMoE config supports
     selecting the activation format (`activation="mxfp8"|"mxfp4"`)."""
@@ -1715,6 +1734,7 @@ __all__ = [
     "has_flashinfer_moe_ep_nccl",
     "has_flashinfer_moe_ep_nosync",
     "has_flashinfer_moe_ep_nosync_activation",
+    "has_flashinfer_moe_ep_nosync_hybrid",
     "has_flashinfer_rdma_moe_alltoall",
     "has_flashinfer_sm120_dsa_indexer",
     "has_flashinfer_sparse_mla_glm_packed_sm120",
