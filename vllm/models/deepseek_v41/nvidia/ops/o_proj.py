@@ -26,7 +26,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
-from vllm.utils.b12x import get_b12x_wo_mxfp8
+from vllm.utils.b12x import get_b12x_gemm, get_b12x_wo_mxfp8
 
 
 def _fused_wo_a_max_tokens(layer: nn.Module) -> int:
@@ -144,6 +144,34 @@ def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
     )
 
 
+def _can_consume_b12x_grouped_mxfp8_wo_a(layer: nn.Module) -> bool:
+    """Whether `layer.wo_a` can consume grouped `MXFP8Rows` (`8` groups of
+    width `4096`) directly via `_run_grouped_dense_gemm` for any `M >= 1`.
+
+    Unlike `_can_fuse_b12x_wo_a_to_wo_b`, this has no `M <= 32` floor: at
+    `M <= 32`, `dsv41_o_proj` runs `wo_a` on the pre-quantized `MXFP8Rows`
+    directly and emits BF16 `[M, G * N]` to `wo_b`, preserving `wo_b`'s
+    `decode_gemv` (`M <= 24`) / low-M fast paths.
+    """
+    wo_a = getattr(layer, "wo_a", None)
+    if wo_a is None:
+        return False
+    packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    if (
+        not isinstance(packed_a, PackedGroupedMxfp8Weight)
+        or getattr(wo_a, "bias", None) is not None
+        or getattr(wo_a, "requires_unquantized_input", False)
+    ):
+        return False
+    return (
+        packed_a.num_groups == 8
+        and packed_a.in_features == 4096
+        and packed_a.out_features % 128 == 0
+        and get_b12x_wo_mxfp8() is not None
+        and get_b12x_gemm() is not None
+    )
+
+
 def _is_b12x_mxfp8_rows(obj: Any) -> bool:
     """VLLM_CAKE_FUSED_MXFP8: fast check whether `obj` is a b12x `MXFP8Rows` bundle."""
     if isinstance(obj, torch.Tensor):
@@ -193,9 +221,9 @@ def dsv41_o_proj(
         )
         if isinstance(z_out, QuantizedActivation):
             return wo_b_proj(z_out)
-        if use_mma_out:
-            return wo_b_proj(z_out)
-        return wo_b_proj(z_out.flatten(1))
+        if isinstance(z_out, torch.Tensor) and z_out.ndim == 3:
+            return wo_b_proj(z_out.flatten(1))
+        return wo_b_proj(z_out)
     o = attn_out[:, : layer.n_local_heads, :]
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
     if 1 <= o.shape[0] <= _fused_wo_a_max_tokens(layer) and _can_fuse_wo_a(layer):
