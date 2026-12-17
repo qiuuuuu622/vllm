@@ -157,6 +157,10 @@ def _markov_select_kernel(
 _SM120_BLOCK_V = 128
 _SM120_BLOCK_K = 64
 _SM120_LOW_M_MAX_REQS = 4
+_SM120_LOW_M_V2_MAX_REQS = 8
+_SM120_LOW_M_V2_BLOCK_V = 256
+_SM120_LOW_M_V2_SUB_V = 32
+_SM120_LOW_M_V2_V_SUBS = _SM120_LOW_M_V2_BLOCK_V // _SM120_LOW_M_V2_SUB_V
 _FP8_BIAS_CHUNK_V = 16384
 
 
@@ -228,6 +232,24 @@ def _sm120_fused_markov_low_m_block(num_reqs: int) -> int | None:
     if num_reqs == 2:
         return 2
     return 4
+
+
+def _sm120_fused_markov_low_m_v2_block(num_reqs: int) -> int | None:
+    """Return opt-in (`VLLM_DSPARK_MARKOV_LOWM_OPT=1`) `BLOCK_M` in
+    `(1, 2, 4, 8)` for the register-optimal sub-tiled low-M kernel."""
+    if (
+        not envs.VLLM_DSPARK_MARKOV_LOWM_OPT
+        or num_reqs <= 0
+        or num_reqs > _SM120_LOW_M_V2_MAX_REQS
+    ):
+        return None
+    if num_reqs == 1:
+        return 1
+    if num_reqs == 2:
+        return 2
+    if num_reqs <= 4:
+        return 4
+    return 8
 
 
 def _fused_markov_sm120_enabled() -> bool:
@@ -517,6 +539,450 @@ def _sm120_fused_markov_w2_sample_low_m_kernel(
         )
 
 
+@triton.jit
+def _sm120_load_row_meta(
+    idx_mapping_ptr,
+    temp_ptr,
+    step_i64,
+    num_reqs,
+    ROW_IDX: tl.constexpr,
+    NUM_STEPS: tl.constexpr,
+    HAS_CACHE: tl.constexpr,
+):
+    req_state_idx = tl.full((), -1, dtype=tl.int64)
+    temp = tl.full((), 0.0, dtype=tl.float32)
+    if HAS_CACHE:  # noqa: SIM102
+        if num_reqs > ROW_IDX:
+            row_i64 = tl.cast(ROW_IDX, tl.int64)
+            base_row = row_i64 * NUM_STEPS + step_i64
+            req_state_idx = tl.load(idx_mapping_ptr + base_row).to(tl.int64)
+            is_valid = req_state_idx >= 0
+            safe_req = tl.maximum(req_state_idx, 0)
+            temp = tl.load(temp_ptr + safe_req, mask=is_valid, other=0.0).to(tl.float32)
+    return req_state_idx, temp
+
+
+@triton.jit
+def _sm120_markov_subtile_merge(
+    acc,  # [SUB_V] fp32
+    w_scale,  # [SUB_V] fp32
+    base_ptr,
+    base_stride,
+    step_i64,
+    num_reqs,
+    rv,  # [SUB_V]
+    sub_v_base,
+    v_mask,  # [SUB_V] bool
+    req_state_idx,
+    temp,
+    cache_ptr,
+    run_max,
+    run_sum,
+    run_arg,
+    ROW_IDX: tl.constexpr,
+    NUM_STEPS: tl.constexpr,
+    CACHE_STEPS: tl.constexpr,
+    VOCAB: tl.constexpr,
+    HAS_CACHE: tl.constexpr,
+    W2_IS_FP8: tl.constexpr,
+):
+    if num_reqs > ROW_IDX:
+        if W2_IS_FP8:
+            acc = acc * w_scale
+        bias = acc.to(tl.bfloat16).to(tl.float32)
+        row_i64 = tl.cast(ROW_IDX, tl.int64)
+        base_row = row_i64 * NUM_STEPS + step_i64
+        base_vec = tl.load(
+            base_ptr + base_row * base_stride + rv,
+            mask=v_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        logits_bf16 = (base_vec + bias).to(tl.bfloat16)
+
+        if HAS_CACHE:
+            is_valid = req_state_idx >= 0
+            safe_req = tl.maximum(req_state_idx, 0)
+            cache_row = cache_ptr + (safe_req * CACHE_STEPS + step_i64) * VOCAB
+            tl.store(
+                cache_row + rv,
+                logits_bf16,
+                mask=v_mask & is_valid,
+                eviction_policy="evict_first",
+            )
+            logits_f32 = tl.where(v_mask, logits_bf16.to(tl.float32), -float("inf"))
+            if temp != 0.0:
+                scaled = tl.where(v_mask, logits_f32 * (_LOG2E / temp), -float("inf"))
+                sub_max = tl.max(scaled, axis=0).to(tl.float32)
+                shifted = tl.where(
+                    v_mask & (scaled > -float("inf")), scaled - sub_max, -float("inf")
+                )
+                sub_sum = tl.sum(tl.exp2(shifted), axis=0).to(tl.float32)
+                new_max = tl.maximum(run_max, sub_max).to(tl.float32)
+                run_scale = tl.where(
+                    run_max > -float("inf"), tl.exp2(run_max - new_max), 0.0
+                ).to(tl.float32)
+                sub_scale = tl.where(
+                    sub_max > -float("inf"), tl.exp2(sub_max - new_max), 0.0
+                ).to(tl.float32)
+                run_sum = (run_sum * run_scale + sub_sum * sub_scale).to(tl.float32)
+                run_max = new_max
+            else:
+                g_val, g_idx = tl.max(
+                    logits_f32,
+                    axis=0,
+                    return_indices=True,
+                    return_indices_tie_break_left=True,
+                )
+                g_val = g_val.to(tl.float32)
+                g_global = (sub_v_base + g_idx).to(tl.int32)
+                take = g_val > run_max
+                run_arg = tl.where(take, g_global, run_arg).to(tl.int32)
+                run_max = tl.where(take, g_val, run_max).to(tl.float32)
+        else:
+            logits_f32 = tl.where(v_mask, logits_bf16.to(tl.float32), -float("inf"))
+            g_val, g_idx = tl.max(
+                logits_f32,
+                axis=0,
+                return_indices=True,
+                return_indices_tie_break_left=True,
+            )
+            g_val = g_val.to(tl.float32)
+            g_global = (sub_v_base + g_idx).to(tl.int32)
+            take = g_val > run_max
+            run_arg = tl.where(take, g_global, run_arg).to(tl.int32)
+            run_max = tl.where(take, g_val, run_max).to(tl.float32)
+    return run_max, run_sum, run_arg
+
+
+@triton.jit
+def _sm120_store_row_partial(
+    num_reqs,
+    pid_v,
+    temp,
+    run_max,
+    run_sum,
+    run_arg,
+    partial_max_ptr,
+    partial_sum_ptr,
+    partial_arg_ptr,
+    ROW_IDX: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    HAS_CACHE: tl.constexpr,
+):
+    if num_reqs > ROW_IDX:
+        out_off = tl.cast(ROW_IDX, tl.int64) * BLOCK_P + pid_v
+        tl.store(partial_max_ptr + out_off, run_max)
+        if HAS_CACHE:
+            out_sum = tl.where(temp != 0.0, run_sum, run_arg.to(tl.float32))
+            tl.store(partial_sum_ptr + out_off, out_sum)
+        else:
+            tl.store(partial_arg_ptr + out_off, run_arg)
+
+
+@triton.jit(do_not_specialize=["step", "num_reqs"])
+def _sm120_fused_markov_w2_sample_low_m_v2_kernel(
+    embed_ptr,  # [num_reqs, RANK] bf16
+    embed_stride,
+    w2_ptr,  # [VOCAB, RANK] bf16 or fp8e4nv
+    w2_stride,
+    base_ptr,  # [num_reqs * NUM_STEPS, VOCAB] bf16
+    base_stride,
+    step,
+    num_reqs,
+    idx_mapping_ptr,  # [num_reqs * NUM_STEPS]
+    temp_ptr,  # [max_num_reqs] fp32
+    cache_ptr,  # [max_num_reqs, CACHE_STEPS, VOCAB] bf16 (unused if not HAS_CACHE)
+    partial_max_ptr,  # [max_num_reqs, BLOCK_P] fp32
+    partial_sum_ptr,  # [max_num_reqs, BLOCK_P] fp32 (HAS_CACHE=True)
+    partial_arg_ptr,  # [max_num_reqs, BLOCK_P] int32 (HAS_CACHE=False)
+    w2_scale_ptr,  # [VOCAB] fp32 (used if W2_IS_FP8)
+    NUM_STEPS: tl.constexpr,
+    CACHE_STEPS: tl.constexpr,
+    VOCAB: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    SUB_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    HAS_CACHE: tl.constexpr,
+    W2_IS_FP8: tl.constexpr = False,
+    IS_LAST_STEP: tl.constexpr = False,
+):
+    """Opt-in SM120 low-C (`1 <= num_reqs <= 8`) register-optimal sub-tiled
+    `markov_w2` + bias + cache + online-softmax/argmax reduction.
+
+    Processes `BLOCK_V=256` vocab entries per CTA in `V_SUBS=8` sub-tiles of
+    `SUB_V=32` rows (cutting per-thread weight registers 4x vs `BLOCK_V=128`),
+    halving CTA count & select `BLOCK_P` (`1024 -> 512`), extending vectorized
+    FMA to `M=5..8`, and applying L2 eviction hints (`evict_last` on steps
+    `0..K-2`, `evict_first` on the final step and streaming `base`/`cache`).
+    """
+    pid_v = tl.program_id(0)
+    step_i64 = tl.cast(step, tl.int64)
+    v_base = pid_v * BLOCK_V
+    rv_sub = tl.arange(0, SUB_V)
+    rk_base = tl.arange(0, BLOCK_K)
+    V_SUBS: tl.constexpr = BLOCK_V // SUB_V
+
+    rs0, t0 = _sm120_load_row_meta(
+        idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 0, NUM_STEPS, HAS_CACHE
+    )
+    rs1 = tl.full((), -1, dtype=tl.int64)
+    t1 = tl.full((), 0.0, dtype=tl.float32)
+    if BLOCK_M >= 2:
+        rs1, t1 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 1, NUM_STEPS, HAS_CACHE
+        )
+    rs2 = tl.full((), -1, dtype=tl.int64)
+    t2 = tl.full((), 0.0, dtype=tl.float32)
+    rs3 = tl.full((), -1, dtype=tl.int64)
+    t3 = tl.full((), 0.0, dtype=tl.float32)
+    if BLOCK_M >= 4:
+        rs2, t2 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 2, NUM_STEPS, HAS_CACHE
+        )
+        rs3, t3 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 3, NUM_STEPS, HAS_CACHE
+        )
+    rs4 = tl.full((), -1, dtype=tl.int64)
+    t4 = tl.full((), 0.0, dtype=tl.float32)
+    rs5 = tl.full((), -1, dtype=tl.int64)
+    t5 = tl.full((), 0.0, dtype=tl.float32)
+    rs6 = tl.full((), -1, dtype=tl.int64)
+    t6 = tl.full((), 0.0, dtype=tl.float32)
+    rs7 = tl.full((), -1, dtype=tl.int64)
+    t7 = tl.full((), 0.0, dtype=tl.float32)
+    if BLOCK_M >= 8:
+        rs4, t4 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 4, NUM_STEPS, HAS_CACHE
+        )
+        rs5, t5 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 5, NUM_STEPS, HAS_CACHE
+        )
+        rs6, t6 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 6, NUM_STEPS, HAS_CACHE
+        )
+        rs7, t7 = _sm120_load_row_meta(
+            idx_mapping_ptr, temp_ptr, step_i64, num_reqs, 7, NUM_STEPS, HAS_CACHE
+        )
+
+    rmax0 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum0 = tl.full((), 0.0, dtype=tl.float32)
+    rarg0 = tl.cast(v_base, tl.int32)
+    rmax1 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum1 = tl.full((), 0.0, dtype=tl.float32)
+    rarg1 = tl.cast(v_base, tl.int32)
+    rmax2 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum2 = tl.full((), 0.0, dtype=tl.float32)
+    rarg2 = tl.cast(v_base, tl.int32)
+    rmax3 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum3 = tl.full((), 0.0, dtype=tl.float32)
+    rarg3 = tl.cast(v_base, tl.int32)
+    rmax4 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum4 = tl.full((), 0.0, dtype=tl.float32)
+    rarg4 = tl.cast(v_base, tl.int32)
+    rmax5 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum5 = tl.full((), 0.0, dtype=tl.float32)
+    rarg5 = tl.cast(v_base, tl.int32)
+    rmax6 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum6 = tl.full((), 0.0, dtype=tl.float32)
+    rarg6 = tl.cast(v_base, tl.int32)
+    rmax7 = tl.full((), -float("inf"), dtype=tl.float32)
+    rsum7 = tl.full((), 0.0, dtype=tl.float32)
+    rarg7 = tl.cast(v_base, tl.int32)
+
+    for vs in tl.static_range(0, V_SUBS):
+        sub_v_base = v_base + vs * SUB_V
+        rv = sub_v_base + rv_sub
+        v_mask = rv < VOCAB
+
+        acc0 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc1 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc2 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc3 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc4 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc5 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc6 = tl.zeros((SUB_V,), dtype=tl.float32)
+        acc7 = tl.zeros((SUB_V,), dtype=tl.float32)
+
+        for k0 in tl.static_range(0, RANK, BLOCK_K):
+            rk = k0 + rk_base
+            if IS_LAST_STEP:
+                w_tile = tl.load(
+                    w2_ptr + rv[:, None].to(tl.int64) * w2_stride + rk[None, :],
+                    mask=v_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            else:
+                w_tile = tl.load(
+                    w2_ptr + rv[:, None].to(tl.int64) * w2_stride + rk[None, :],
+                    mask=v_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_last",
+                )
+            if W2_IS_FP8:
+                w_f32 = w_tile.to(tl.bfloat16).to(tl.float32)
+            else:
+                w_f32 = w_tile.to(tl.float32)
+
+            e0 = tl.load(embed_ptr + rk).to(tl.float32)
+            acc0 += tl.sum(w_f32 * e0[None, :], axis=1)
+            if BLOCK_M >= 2:
+                e1 = tl.load(
+                    embed_ptr + embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 1),
+                    other=0.0,
+                ).to(tl.float32)
+                acc1 += tl.sum(w_f32 * e1[None, :], axis=1)
+            if BLOCK_M >= 4:
+                e2 = tl.load(
+                    embed_ptr + 2 * embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 2),
+                    other=0.0,
+                ).to(tl.float32)
+                acc2 += tl.sum(w_f32 * e2[None, :], axis=1)
+                e3 = tl.load(
+                    embed_ptr + 3 * embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 3),
+                    other=0.0,
+                ).to(tl.float32)
+                acc3 += tl.sum(w_f32 * e3[None, :], axis=1)
+            if BLOCK_M >= 8:
+                e4 = tl.load(
+                    embed_ptr + 4 * embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 4),
+                    other=0.0,
+                ).to(tl.float32)
+                acc4 += tl.sum(w_f32 * e4[None, :], axis=1)
+                e5 = tl.load(
+                    embed_ptr + 5 * embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 5),
+                    other=0.0,
+                ).to(tl.float32)
+                acc5 += tl.sum(w_f32 * e5[None, :], axis=1)
+                e6 = tl.load(
+                    embed_ptr + 6 * embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 6),
+                    other=0.0,
+                ).to(tl.float32)
+                acc6 += tl.sum(w_f32 * e6[None, :], axis=1)
+                e7 = tl.load(
+                    embed_ptr + 7 * embed_stride + rk,
+                    mask=(rk >= 0) & (num_reqs > 7),
+                    other=0.0,
+                ).to(tl.float32)
+                acc7 += tl.sum(w_f32 * e7[None, :], axis=1)
+
+        if W2_IS_FP8:
+            if IS_LAST_STEP:
+                w_scale = tl.load(
+                    w2_scale_ptr + rv,
+                    mask=v_mask,
+                    other=1.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                w_scale = tl.load(
+                    w2_scale_ptr + rv,
+                    mask=v_mask,
+                    other=1.0,
+                    eviction_policy="evict_last",
+                ).to(tl.float32)
+        else:
+            w_scale = tl.full((SUB_V,), 1.0, dtype=tl.float32)
+
+        rmax0, rsum0, rarg0 = _sm120_markov_subtile_merge(
+            acc0, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv, sub_v_base,
+            v_mask, rs0, t0, cache_ptr, rmax0, rsum0, rarg0,
+            0, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+        )
+        if BLOCK_M >= 2:
+            rmax1, rsum1, rarg1 = _sm120_markov_subtile_merge(
+                acc1, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs1, t1, cache_ptr, rmax1, rsum1, rarg1,
+                1, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+        if BLOCK_M >= 4:
+            rmax2, rsum2, rarg2 = _sm120_markov_subtile_merge(
+                acc2, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs2, t2, cache_ptr, rmax2, rsum2, rarg2,
+                2, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+            rmax3, rsum3, rarg3 = _sm120_markov_subtile_merge(
+                acc3, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs3, t3, cache_ptr, rmax3, rsum3, rarg3,
+                3, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+        if BLOCK_M >= 8:
+            rmax4, rsum4, rarg4 = _sm120_markov_subtile_merge(
+                acc4, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs4, t4, cache_ptr, rmax4, rsum4, rarg4,
+                4, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+            rmax5, rsum5, rarg5 = _sm120_markov_subtile_merge(
+                acc5, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs5, t5, cache_ptr, rmax5, rsum5, rarg5,
+                5, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+            rmax6, rsum6, rarg6 = _sm120_markov_subtile_merge(
+                acc6, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs6, t6, cache_ptr, rmax6, rsum6, rarg6,
+                6, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+            rmax7, rsum7, rarg7 = _sm120_markov_subtile_merge(
+                acc7, w_scale, base_ptr, base_stride, step_i64, num_reqs, rv,
+                sub_v_base, v_mask, rs7, t7, cache_ptr, rmax7, rsum7, rarg7,
+                7, NUM_STEPS, CACHE_STEPS, VOCAB, HAS_CACHE, W2_IS_FP8,
+            )
+
+    _sm120_store_row_partial(
+        num_reqs, pid_v, t0, rmax0, rsum0, rarg0,
+        partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+        0, BLOCK_P, HAS_CACHE,
+    )
+    if BLOCK_M >= 2:
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t1, rmax1, rsum1, rarg1,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            1, BLOCK_P, HAS_CACHE,
+        )
+    if BLOCK_M >= 4:
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t2, rmax2, rsum2, rarg2,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            2, BLOCK_P, HAS_CACHE,
+        )
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t3, rmax3, rsum3, rarg3,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            3, BLOCK_P, HAS_CACHE,
+        )
+    if BLOCK_M >= 8:
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t4, rmax4, rsum4, rarg4,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            4, BLOCK_P, HAS_CACHE,
+        )
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t5, rmax5, rsum5, rarg5,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            5, BLOCK_P, HAS_CACHE,
+        )
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t6, rmax6, rsum6, rarg6,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            6, BLOCK_P, HAS_CACHE,
+        )
+        _sm120_store_row_partial(
+            num_reqs, pid_v, t7, rmax7, rsum7, rarg7,
+            partial_max_ptr, partial_sum_ptr, partial_arg_ptr,
+            7, BLOCK_P, HAS_CACHE,
+        )
+
+
 @triton.jit(do_not_specialize=["step", "num_reqs"])
 def _sm120_fused_markov_w2_sample_kernel(
     embed_ptr,  # [num_reqs, RANK] bf16
@@ -708,9 +1174,12 @@ class FusedMarkovSampler:
         self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype)
         self.partial_max = torch.empty(max_num_reqs, self.block_p, dtype=torch.float32)
         self.partial_sum = torch.empty_like(self.partial_max)
-        # SM120 fused markov_w2 GEMM+sample scratch (BLOCK_V=128).
+        # SM120 fused markov_w2 GEMM+sample scratch (BLOCK_V=128; v2 uses 256
+        # which fits in the same buffers since block_p_v2 <= sm120_block_p).
         self.sm120_num_blocks = triton.cdiv(vocab_size, _SM120_BLOCK_V)
         self.sm120_block_p = triton.next_power_of_2(self.sm120_num_blocks)
+        self.sm120_v2_num_blocks = triton.cdiv(vocab_size, _SM120_LOW_M_V2_BLOCK_V)
+        self.sm120_v2_block_p = triton.next_power_of_2(self.sm120_v2_num_blocks)
         self.sm120_partial_max = torch.empty(
             max_num_reqs, self.sm120_block_p, dtype=torch.float32
         )
@@ -796,8 +1265,17 @@ class FusedMarkovSampler:
         if not has_cache and not can_fuse_w2:
             return False
         n_spec = getattr(spec, "num_draft_steps", spec.num_speculative_steps)
-        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
-        base_logits = model.compute_draft_logits(sample_hidden)
+        gather_fn = getattr(spec, "_gather_sample_hidden_for_logits", None)
+        scale_ctx_fn = getattr(spec, "_draft_lm_head_act_scale_ctx", None)
+        if callable(gather_fn) and callable(scale_ctx_fn):
+            sample_hidden, act_scale_inv = gather_fn(
+                head_hidden, spec.sample_indices[: num_reqs * n_spec]
+            )
+            with scale_ctx_fn(sample_hidden, act_scale_inv):
+                base_logits = model.compute_draft_logits(sample_hidden)
+        else:
+            sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+            base_logits = model.compute_draft_logits(sample_hidden)
         if can_fuse_w2 and (
             base_logits.dtype != torch.bfloat16 or not base_logits.is_contiguous()
         ):
@@ -818,24 +1296,76 @@ class FusedMarkovSampler:
 
         if can_fuse_w2:
             assert w2 is not None
-            low_m_block = _sm120_fused_markov_low_m_block(num_reqs)
+            low_m_v2_block = _sm120_fused_markov_low_m_v2_block(num_reqs)
+            low_m_block = (
+                None
+                if low_m_v2_block is not None
+                else _sm120_fused_markov_low_m_block(num_reqs)
+            )
             block_m, m_subs, num_warps_w2, grid_m = _sm120_fused_markov_tile_config(
                 num_reqs
             )
             cache_vals = spec.draft_logits.values if has_cache else self.markov_embed
             cache_steps = spec.draft_logits.values.shape[1] if has_cache else n_spec
+            select_block_v = (
+                _SM120_LOW_M_V2_BLOCK_V
+                if low_m_v2_block is not None
+                else _SM120_BLOCK_V
+            )
+            select_block_p = (
+                self.sm120_v2_block_p
+                if low_m_v2_block is not None
+                else self.sm120_block_p
+            )
             sm120_consts = dict(
                 NUM_STEPS=n_spec,
                 CACHE_STEPS=cache_steps,
                 VOCAB=self.vocab_size,
-                BLOCK_SIZE=_SM120_BLOCK_V,
-                BLOCK_P=self.sm120_block_p,
+                BLOCK_SIZE=select_block_v,
+                BLOCK_P=select_block_p,
             )
-            with markov_l2_persist_window(w2):
+            with markov_l2_persist_window(w2, num_steps=n_spec) as persist_win:
                 for step in range(n_spec):
+                    is_last_step = step == n_spec - 1
+                    if n_spec > 1 and is_last_step:
+                        persist_win.demote_to_streaming()
                     if markov_embed.stride(-1) != 1:
                         markov_embed = markov_embed.contiguous()
-                    if low_m_block is not None:
+                    if low_m_v2_block is not None:
+                        _sm120_fused_markov_w2_sample_low_m_v2_kernel[
+                            (self.sm120_v2_num_blocks,)
+                        ](
+                            markov_embed,
+                            markov_embed.stride(0),
+                            w2,
+                            w2.stride(0),
+                            base_logits,
+                            base_logits.stride(0),
+                            step,
+                            num_reqs,
+                            spec.sample_idx_mapping,
+                            spec.temperature,
+                            cache_vals,
+                            self.sm120_partial_max,
+                            self.sm120_partial_sum,
+                            self.sm120_partial_arg,
+                            w2_scale_ptr=w2_scale,
+                            NUM_STEPS=n_spec,
+                            CACHE_STEPS=cache_steps,
+                            VOCAB=self.vocab_size,
+                            RANK=self.rank,
+                            BLOCK_M=low_m_v2_block,
+                            BLOCK_V=_SM120_LOW_M_V2_BLOCK_V,
+                            SUB_V=_SM120_LOW_M_V2_SUB_V,
+                            BLOCK_K=_SM120_BLOCK_K,
+                            BLOCK_P=select_block_p,
+                            HAS_CACHE=has_cache,
+                            W2_IS_FP8=w2_is_fp8,
+                            IS_LAST_STEP=is_last_step,
+                            num_warps=4,
+                            num_stages=2,
+                        )
+                    elif low_m_block is not None:
                         _sm120_fused_markov_w2_sample_low_m_kernel[
                             (self.sm120_num_blocks,)
                         ](
@@ -933,8 +1463,8 @@ class FusedMarkovSampler:
                             NUM_STEPS=n_spec,
                             VOCAB=self.vocab_size,
                             RANK=self.rank,
-                            BLOCK_SIZE=_SM120_BLOCK_V,
-                            BLOCK_P=self.sm120_block_p,
+                            BLOCK_SIZE=select_block_v,
+                            BLOCK_P=select_block_p,
                             STEP_EMBEDS=step_embeds is not None,
                             num_warps=4,
                         )
@@ -952,8 +1482,10 @@ class FusedMarkovSampler:
                 if envs.VLLM_DSPARK_MARKOV_L2_PERSIST
                 else None
             )
-            with markov_l2_persist_window(persist_w2):
+            with markov_l2_persist_window(persist_w2, num_steps=n_spec) as persist_win:
                 for step in range(n_spec):
+                    if n_spec > 1 and step == n_spec - 1:
+                        persist_win.demote_to_streaming()
                     bias = model.markov_bias(markov_embed)
                     _markov_sample_kernel[(num_reqs, self.num_blocks)](
                         base_logits,

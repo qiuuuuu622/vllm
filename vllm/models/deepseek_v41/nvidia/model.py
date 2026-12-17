@@ -1531,7 +1531,10 @@ class DeepseekV4DecoderLayer(nn.Module):
     def _collect_attn_prefetch_tensors(self, num_tokens: int) -> list[torch.Tensor]:
         """Collect SM120 L2-prefetchable `L+1` attention projection weights
         (`decode_gemv` or `b12x_mxfp8_packed_weight`), capped at 48 MiB."""
-        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            SM12X_DECODE_GEMV,
+            decode_gemv_bypasses_layer_to_b12x_zcgemv,
+        )
 
         use_gemv = num_tokens <= SM12X_DECODE_GEMV.max_rows
         attn = self.attn
@@ -1563,7 +1566,14 @@ class DeepseekV4DecoderLayer(nn.Module):
         def _visit(mod: nn.Module | None) -> None:
             if mod is None:
                 return
-            gemv = getattr(mod, "decode_gemv", None) if use_gemv else None
+            bypass_to_zcgemv = use_gemv and decode_gemv_bypasses_layer_to_b12x_zcgemv(
+                mod, num_tokens
+            )
+            gemv = (
+                getattr(mod, "decode_gemv", None)
+                if (use_gemv and not bypass_to_zcgemv)
+                else None
+            )
             if gemv is not None:
                 _add(getattr(gemv, "blocks", None))
                 _add(getattr(gemv, "scales", None))
@@ -1642,17 +1652,24 @@ class DeepseekV4DecoderLayer(nn.Module):
         ):
             return
         from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
-        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            SM12X_DECODE_GEMV,
+            sm120_decode_gemv_b12x_zcgemv_max_m,
+        )
 
         cache = getattr(self, "_l2_prefetch_tables", None)
         if cache is None:
             cache = {}
             self._l2_prefetch_tables = cache
         dev: torch.device | None = None
-        for bucket, probe_tokens in (
+        zc_max_m = sm120_decode_gemv_b12x_zcgemv_max_m()
+        probe_buckets: list[tuple[int, int]] = [
             (0, SM12X_DECODE_GEMV.max_rows),
             (1, SM12X_DECODE_GEMV.max_rows + 1),
-        ):
+        ]
+        if zc_max_m > 0:
+            probe_buckets.append((2, zc_max_m))
+        for bucket, probe_tokens in probe_buckets:
             if bucket in cache:
                 if dev is None and getattr(cache[bucket], "_addrs", None) is not None:
                     dev = cache[bucket]._addrs.device
@@ -1687,9 +1704,18 @@ class DeepseekV4DecoderLayer(nn.Module):
             or not current_platform.is_device_capability_family(120)
         ):
             return None
-        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            SM12X_DECODE_GEMV,
+            sm120_decode_gemv_b12x_zcgemv_max_m,
+        )
 
-        bucket = 0 if num_tokens <= SM12X_DECODE_GEMV.max_rows else 1
+        zc_max_m = sm120_decode_gemv_b12x_zcgemv_max_m()
+        if zc_max_m > 0 and 0 < num_tokens <= zc_max_m:
+            bucket = 2
+        elif num_tokens <= SM12X_DECODE_GEMV.max_rows:
+            bucket = 0
+        else:
+            bucket = 1
         cache = getattr(self, "_l2_prefetch_tables", None)
         if cache is None:
             cache = {}

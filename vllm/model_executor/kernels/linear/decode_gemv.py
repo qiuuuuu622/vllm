@@ -14,6 +14,7 @@ the activation (`apply_gated_silu`).
 
 from __future__ import annotations
 
+import os
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -74,6 +75,125 @@ class DecodeGemvPolicy:
 
 def _tp8_gemv_pins_enabled() -> bool:
     return envs.VLLM_DECODE_GEMV_TP8_PINS
+
+
+_B12X_ZERO_COPY_DECODE_GEMV_DEFAULT_MAX_M = 12
+
+
+def _b12x_zero_copy_gemv_env_enabled() -> bool:
+    """Whether FlashInfer `B12X_ZERO_COPY_DECODE_GEMV` is enabled."""
+    raw = os.environ.get("B12X_ZERO_COPY_DECODE_GEMV", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _b12x_zero_copy_gemv_env_max_m() -> int:
+    """Effective FlashInfer `B12X_ZERO_COPY_DECODE_GEMV_MAX_M` cap (0..12)."""
+    raw = os.environ.get("B12X_ZERO_COPY_DECODE_GEMV_MAX_M", "").strip()
+    if not raw:
+        return _B12X_ZERO_COPY_DECODE_GEMV_DEFAULT_MAX_M
+    try:
+        return max(0, min(_B12X_ZERO_COPY_DECODE_GEMV_DEFAULT_MAX_M, int(raw)))
+    except ValueError:
+        return _B12X_ZERO_COPY_DECODE_GEMV_DEFAULT_MAX_M
+
+
+def sm120_decode_gemv_use_b12x_zcgemv_mode() -> str:
+    """Resolve `VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV`:
+    `"off"` (default), `"ungated"` (plain linears only, keeps fused gated_silu),
+    or `"all"` (also bypasses fused gated_silu for large TP1 shared_gu A/B)."""
+    raw = str(envs.VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV).strip().lower()
+    if not raw or raw in ("0", "false", "no", "off", "none"):
+        return "off"
+    if raw in ("1", "true", "yes", "on", "ungated"):
+        return "ungated"
+    if raw in ("all", "gated"):
+        return "all"
+    raise ValueError(
+        f"Unknown VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV={raw!r}; "
+        "expected off, ungated, or all"
+    )
+
+
+def sm120_decode_gemv_b12x_zcgemv_max_m() -> int:
+    """Effective inclusive token ceiling for bypassing `SM12X_DECODE_GEMV` to
+    FlashInfer b12x ZeroCopy MXFP8 GEMV v2 (`0` when disabled or when
+    `B12X_ZERO_COPY_DECODE_GEMV` is off)."""
+    if sm120_decode_gemv_use_b12x_zcgemv_mode() == "off":
+        return 0
+    if not _b12x_zero_copy_gemv_env_enabled():
+        return 0
+    fi_max_m = _b12x_zero_copy_gemv_env_max_m()
+    if fi_max_m <= 0:
+        return 0
+    override = int(envs.VLLM_SM120_DECODE_GEMV_B12X_ZCGEMV_MAX_M)
+    if override > 0:
+        return min(override, fi_max_m)
+    return fi_max_m
+
+
+def _layer_has_eligible_b12x_zcgemv_weight(
+    layer: torch.nn.Module | None,
+    *,
+    input_k: int | None = None,
+) -> bool:
+    """Match FlashInfer `_zero_copy_mxfp8_gemv_eligible`: unpadded MXFP8 packed
+    weight (`in_features == padded_in_features`, `K % 32 == 0`, `N % 8 == 0`)."""
+    if layer is None:
+        return False
+    packed = getattr(layer, "b12x_mxfp8_packed_weight", None)
+    if packed is None:
+        return False
+    in_features = getattr(packed, "in_features", None)
+    padded_in_features = getattr(packed, "padded_in_features", None)
+    out_features = getattr(packed, "out_features", None)
+    if not (
+        isinstance(in_features, int)
+        and isinstance(padded_in_features, int)
+        and isinstance(out_features, int)
+    ):
+        return False
+    if input_k is not None and int(input_k) != in_features:
+        return False
+    return (
+        in_features > 0
+        and in_features == padded_in_features
+        and in_features % 32 == 0
+        and out_features > 0
+        and out_features % 8 == 0
+    )
+
+
+def decode_gemv_bypasses_layer_to_b12x_zcgemv(
+    layer: torch.nn.Module | None,
+    rows: int | None = None,
+    *,
+    gated: bool | None = None,
+    rope: bool = False,
+    input_k: int | None = None,
+) -> bool:
+    """Whether `layer`'s `SM12X_DECODE_GEMV` should bypass to FlashInfer b12x
+    ZeroCopy MXFP8 GEMV v2 (shared by runtime dispatch and L2 weight prefetch)."""
+    if rope or layer is None:
+        return False
+    mode = sm120_decode_gemv_use_b12x_zcgemv_mode()
+    if mode == "off":
+        return False
+    max_m = sm120_decode_gemv_b12x_zcgemv_max_m()
+    if max_m <= 0:
+        return False
+    if rows is not None and not (0 < rows <= max_m):
+        return False
+    gemv: _DecodeGemv | None = getattr(layer, "decode_gemv", None)
+    if (
+        gemv is None
+        or gemv.policy is not SM12X_DECODE_GEMV
+        or gemv.scales.dtype != torch.int32
+    ):
+        return False
+    is_gated = gemv.pairs if gated is None else gated
+    if is_gated and mode != "all":
+        return False
+    return _layer_has_eligible_b12x_zcgemv_weight(layer, input_k=input_k)
 
 
 # RTX PRO 6000 against b12x MXFP8, graph replay, per call: wq_b 7.1 -> 3.3 us
@@ -201,10 +321,31 @@ class _DecodeGemv:
             lambda: default_config(n, k, rows, self.blocks.device, block_scales, gated),
         )
 
+    def _bypasses_to_b12x_zcgemv(
+        self,
+        rows: int,
+        *,
+        gated: bool,
+        input_k: int | None = None,
+    ) -> bool:
+        return decode_gemv_bypasses_layer_to_b12x_zcgemv(
+            self.layer(),
+            rows,
+            gated=gated,
+            rope=False,
+            input_k=input_k,
+        )
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from .cute_dsl.fp8_gemv import fp8_gemv
 
         gemv_x = x[:, : self.in_features] if x.shape[-1] > self.in_features else x
+        if not self.pairs and self._bypasses_to_b12x_zcgemv(
+            gemv_x.shape[0], gated=False, input_k=x.shape[-1]
+        ):
+            layer = self.layer()
+            assert layer is not None
+            return self.fallback(layer, x, None)
         takes, split = self.split(gemv_x)
         if takes and not self.pairs:
             self.forms.add((None, False))
@@ -277,6 +418,15 @@ class _DecodeGemv:
 
         from .cute_dsl.fp8_gemv import fp8_gemv
 
+        if self.pairs and self._bypasses_to_b12x_zcgemv(
+            x.shape[0], gated=True, input_k=x.shape[-1]
+        ):
+            layer = self.layer()
+            assert layer is not None
+            gate_up = self.fallback(layer, x, None)
+            return silu_and_mul_with_clamp(
+                gate_up, act.limit, act.alpha, act.beta, padded_width=padded_width
+            )
         takes, split = self.split(x, gated=True)
         if takes and self.pairs:
             self.forms.add((None, True))

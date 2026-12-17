@@ -380,6 +380,13 @@ COMPILE_FACTORS: dict[str, str] = {
     "(unregistered).",
     "B12X_SPLITK_ZERO_ELIM": "Split-K zero elimination in the b12x attention "
     "projections (unregistered).",
+    "B12X_ZERO_COPY_DECODE_GEMV": (
+        "Zero-copy SM120 CUDA-core MXFP8 GEMV v2 in FlashInfer b12x (unregistered)."
+    ),
+    "B12X_ZERO_COPY_DECODE_GEMV_MAX_M": (
+        "Max token count for FlashInfer b12x zero-copy SM120 MXFP8 GEMV v2 "
+        "(unregistered)."
+    ),
     "VLLM_BF16_SAMPLER": "BF16 top-k/top-p sampler kernels.",
     "VLLM_DSPARK_FUSED_MARKOV": "Fused DSpark Markov draft kernel on SM120.",
     "VLLM_DSPARK_MARKOV_W2_QUANT": (
@@ -388,6 +395,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSPARK_MARKOV_L2_PERSIST": (
         "CUDA L2 persisting cache access-policy window for DSpark markov_w2 "
         "during sequential Markov sampling (captured into CUDA graphs)."
+    ),
+    "VLLM_DSPARK_MARKOV_LOWM_OPT": (
+        "SM120 low-C (M=1..8) sub-tiled DSpark fused Markov kernel variant "
+        "(BLOCK_V=256/SUB_V=32, halved select BLOCK_P, L2 eviction hints)."
     ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": "Fused DeepSeek-V4 top-k routing with the EPLB "
     "split.",
@@ -459,6 +470,14 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES": "TP8 PCIe-IPC UNSTAGED tuning "
     "payload ceiling in bytes; changes selected IPC kernel and tune cache.",
     "VLLM_DECODE_GEMV_TP8_PINS": "TP8 decode GEMV configuration.",
+    "VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV": (
+        "Routes eligible SM120 MXFP8 decode_gemv linears to FlashInfer b12x "
+        "ZeroCopy MXFP8 GEMV v2 (off | ungated | all)."
+    ),
+    "VLLM_SM120_DECODE_GEMV_B12X_ZCGEMV_MAX_M": (
+        "Max token count for VLLM_SM120_DECODE_GEMV_USE_B12X_ZCGEMV "
+        "(0 = auto clamped to B12X_ZERO_COPY_DECODE_GEMV_MAX_M)."
+    ),
     "VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS": "Token threshold of the CAKE fused "
     "inv-RoPE+MXFP8 path.",
     "VLLM_CAKE_FUSED_MXFP8_MIXED": "CAKE fused inv-RoPE+MXFP8 for mixed "
