@@ -591,6 +591,15 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "(unregistered).",
     "B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH": "Opt-in CU_STREAM_WAIT_VALUE_FLUSH flag "
     "for PCIe DMA stream memops (unregistered).",
+    "FLASHINFER_PCIE_IPC_LAMPORT_4P4": "FlashInfer TP8 BF16 Lamport 4+4 "
+    "runtime kernel switch used to key PCIe IPC calibration caches; does not "
+    "alter torch.compile graphs or processed weights (unregistered).",
+    "FLASHINFER_PCIE_IPC_ENABLE_PDL": "FlashInfer SM90+ PCIe IPC programmatic "
+    "dependent launch toggle used to key PCIe IPC calibration caches; does not "
+    "alter torch.compile graphs or processed weights (unregistered).",
+    "FLASHINFER_PCIE_IPC_TUNING": "FlashInfer PCIe IPC extended tuning toggle "
+    "used to key PCIe IPC calibration caches; does not alter torch.compile "
+    "graphs or processed weights (unregistered).",
     "VLLM_SM120_BF16_LMHEAD_WARMUP": "Startup warm-up of the BF16 lm_head kernel tiles; "
     "the kernels are the same.",
     "VLLM_ENGRAM_POOL_MASTER": "Engram pool master election.",

@@ -30,6 +30,7 @@ from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     EnvelopeDecision,
     TimerFn,
     calibrate_pcie_ipc_envelope,
+    fi_pcie_ipc_lamport_4p4_enabled,
     make_calibration_input,
     time_cuda_op,
     time_cuda_op_cudagraph,
@@ -72,6 +73,7 @@ _AUTO_AR_UNCALIBRATED_INT8_MIN_BYTES = 256 * 1024
 # Mirror FlashInfer's TP8 policy thresholds so thinned floor-mapped
 # autotune buckets never cross them.
 _PCIE_IPC_TP8_UNSTAGED_MAX_BYTES = 40 * 1024
+_PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES = 80 * 1024
 _PCIE_IPC_TP8_STAGED_SCREEN_BYTES = 256 * 1024
 _PCIE_IPC_TP8_STAGED_RING_ONLY_BYTES = 480 * 1024
 _PCIE_IPC_TP8_STAGED_INT8_MAX_BYTES = 2 << 20
@@ -178,6 +180,27 @@ def _select_pcie_ipc_tune_batches(
                 if batch * row_bytes >= threshold_bytes:
                     selected.add(batch)
                     break
+        if dtype == torch.bfloat16 and fi_pcie_ipc_lamport_4p4_enabled():
+            lamport_lo = max(
+                (
+                    b
+                    for b in ordered
+                    if b * row_bytes <= _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES
+                ),
+                default=None,
+            )
+            lamport_hi = min(
+                (
+                    b
+                    for b in ordered
+                    if b * row_bytes > _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES
+                ),
+                default=None,
+            )
+            if lamport_lo is not None:
+                selected.add(lamport_lo)
+            if lamport_hi is not None:
+                selected.add(lamport_hi)
 
     return tuple(sorted(selected))
 
@@ -386,6 +409,33 @@ def _calibrate_collective_envelope(
             else:
                 timer = time_cuda_op
 
+            anchor_rows_by_width: dict[int, tuple[int, ...]] | None = None
+            if (
+                op_kind == "all_reduce"
+                and world_size == 8
+                and dtype == torch.bfloat16
+                and fi_pcie_ipc_lamport_4p4_enabled()
+            ):
+                anchors: dict[int, tuple[int, ...]] = {}
+                for width, cands in widths_to_candidates.items():
+                    row_bytes = int(width) * dtype.itemsize
+                    if row_bytes <= 0:
+                        continue
+                    cap_rows = _PCIE_IPC_TP8_LAMPORT_4P4_MAX_BYTES // row_bytes
+                    valid = sorted({int(r) for r in cands if int(r) > 0})
+                    width_anchors = [
+                        r
+                        for r in (
+                            max((r for r in valid if r <= cap_rows), default=None),
+                            min((r for r in valid if r > cap_rows), default=None),
+                        )
+                        if r is not None
+                    ]
+                    if width_anchors:
+                        anchors[int(width)] = tuple(width_anchors)
+                if anchors:
+                    anchor_rows_by_width = anchors
+
             return calibrate_pcie_ipc_envelope(
                 op_kind=op_kind,
                 widths_to_candidates=widths_to_candidates,
@@ -406,6 +456,7 @@ def _calibrate_collective_envelope(
                 timer=timer,
                 baseline=baseline,
                 timing_mode=timing_mode,
+                anchor_rows_by_width=anchor_rows_by_width,
             )
     finally:
         bufs.clear()
@@ -516,6 +567,18 @@ def _normalize_ar_codec(requested: str | None = None) -> str:
     raise ValueError(
         f"Unsupported PCIe IPC all-reduce codec {requested!r}; "
         "expected one of 'bf16' (or 'native'), 'int8', 'auto'."
+    )
+
+
+def _callable_accepts_codec_kwarg(fn: Any) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "codec" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
 
 
@@ -704,6 +767,7 @@ class FlashInferPcieIpcAllReduce:
         self._requested_rs_codec: str = rs_codec
         self.rs_codec: str = "bf16"
         self.dtype: torch.dtype | None = None
+        self._moe_codec_kwarg_cache: tuple[Any, bool] | None = None
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
         self.disabled = not _eligible(
@@ -1327,6 +1391,19 @@ class FlashInferPcieIpcAllReduce:
             return "bf16"
         return None
 
+    def _workspace_all_reduce_moe_accepts_codec(self) -> bool:
+        workspace = self.workspace
+        if workspace is None:
+            return False
+        cached = getattr(self, "_moe_codec_kwarg_cache", None)
+        if cached is not None and cached[0] is workspace:
+            return cached[1]
+        accepts = _callable_accepts_codec_kwarg(
+            getattr(workspace, "all_reduce_moe", None)
+        )
+        self._moe_codec_kwarg_cache = (workspace, accepts)
+        return accepts
+
     def all_reduce_moe(
         self,
         routes: torch.Tensor,
@@ -1337,9 +1414,9 @@ class FlashInferPcieIpcAllReduce:
         codec: str,
     ) -> torch.Tensor:
         assert self.workspace is not None
-        if codec == "int8":
+        if codec == "int8" or self._workspace_all_reduce_moe_accepts_codec():
             return self.workspace.all_reduce_moe(
-                routes, route_weights, route_ids, shared, codec="int8"
+                routes, route_weights, route_ids, shared, codec=codec
             )
         return self.workspace.all_reduce_moe(routes, route_weights, route_ids, shared)
 
@@ -1393,6 +1470,7 @@ class FlashInferPcieIpcAllReduce:
 
     def destroy(self) -> None:
         self._prepared_shapes.clear()
+        self._moe_codec_kwarg_cache = None
         for workspace in self._workspaces():
             workspace.destroy()
         self.workspace = self.ag_workspace = self.rs_workspace = None

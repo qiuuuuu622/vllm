@@ -3232,10 +3232,19 @@ def test_resolve_and_dispatch_all_reduce_moe_int8_and_bf16_fallback() -> None:
 
         comm.all_reduce_moe(t5, t5, t5, t5, codec="bf16")
         comm.all_reduce_moe(t192, t192, t192, t192, codec="int8")
-        assert calls == [(5, None), (192, "int8")]
+        assert calls == [(5, "bf16"), (192, "int8")]
 
-        # Older FlashInfer without `codec=` on `supports_all_reduce_moe`:
-        # falls back to BF16 within cap (M=20) and returns None above cap (M=192).
+        # Explicit ar_codec="int8" workspace falling back to BF16 MoE must still
+        # pass codec="bf16" so FlashInfer does not default to workspace.codec="int8".
+        calls.clear()
+        comm.ar_codec = "int8"
+        comm.all_reduce_moe(t5, t5, t5, t5, codec="bf16")
+        assert calls == [(5, "bf16")]
+        comm.ar_codec = "auto"
+
+        # Older FlashInfer without `codec=` on `supports_all_reduce_moe` or
+        # `all_reduce_moe`: falls back to BF16 within cap (M=20) and returns None
+        # above cap (M=192).
         calls.clear()
         comm.workspace = _LegacyBf16MoeWorkspace()
         assert comm.resolve_moe_codec(t20, max_bf16_tokens=96) == "bf16"
@@ -3244,3 +3253,236 @@ def test_resolve_and_dispatch_all_reduce_moe_int8_and_bf16_fallback() -> None:
         assert calls == [(20, "legacy_bf16")]
     finally:
         pcie_ipc._stream_compatible = orig_stream_ok
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "FLASHINFER_PCIE_IPC_LAMPORT_4P4",
+        "FLASHINFER_PCIE_IPC_ENABLE_PDL",
+        "FLASHINFER_PCIE_IPC_TUNING",
+    ],
+)
+def test_calibration_cache_key_follows_flashinfer_pcie_ipc_flags(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Toggling FlashInfer PCIe IPC runtime switches invalidates envelope
+    caches, while equivalent bool/int spellings share one canonical key."""
+    for var in (
+        "FLASHINFER_PCIE_IPC_LAMPORT_4P4",
+        "FLASHINFER_PCIE_IPC_ENABLE_PDL",
+        "FLASHINFER_PCIE_IPC_TUNING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    dev = torch.device("cpu")
+    base_sig = build_env_signature(dev, 8, None)
+    assert base_sig["fi_pcie_ipc_settings"] == {
+        "FLASHINFER_PCIE_IPC_LAMPORT_4P4": "0",
+        "FLASHINFER_PCIE_IPC_ENABLE_PDL": "0",
+        "FLASHINFER_PCIE_IPC_TUNING": "0",
+    }
+    base_key = _calibration_key()
+
+    # Equivalent disabled spellings normalize identically to unset.
+    for falsy in ("", "0", "false", "False", " off ", "NO"):
+        monkeypatch.setenv(name, falsy)
+        assert build_env_signature(dev, 8, None)["fi_pcie_ipc_settings"][name] == "0"
+        assert _calibration_key() == base_key
+
+    # Enabling the flag produces a distinct cache key; equivalent truthy
+    # spellings normalize identically to "1".
+    monkeypatch.setenv(name, "1")
+    enabled_key = _calibration_key()
+    assert build_env_signature(dev, 8, None)["fi_pcie_ipc_settings"][name] == "1"
+    assert enabled_key != base_key
+    for truthy in ("true", "True", " YES ", "on"):
+        monkeypatch.setenv(name, truthy)
+        assert build_env_signature(dev, 8, None)["fi_pcie_ipc_settings"][name] == "1"
+        assert _calibration_key() == enabled_key
+
+    # Non-boolean numeric/custom values stay normalized and distinct.
+    monkeypatch.setenv(name, " 2 ")
+    assert build_env_signature(dev, 8, None)["fi_pcie_ipc_settings"][name] == "2"
+    assert _calibration_key() not in (base_key, enabled_key)
+
+
+def test_lamport_4p4_flag_invalidates_stale_int8_envelope_and_selects_bf16_le_80kib(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Enabling `FLASHINFER_PCIE_IPC_LAMPORT_4P4=1` on TP8 invalidates stale
+    `int8`-winning envelopes, benchmarks BF16 Lamport 4+4 vs INT8 cleanly at
+    the 80 KiB cliff, and routes both `all_reduce` and `all_reduce_moe` to
+    explicit `codec="bf16"` for `payload_bytes <= 81920` (`M <= 8` @ H=5120)."""
+    for var in (
+        "FLASHINFER_PCIE_IPC_LAMPORT_4P4",
+        "FLASHINFER_PCIE_IPC_ENABLE_PDL",
+        "FLASHINFER_PCIE_IPC_TUNING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    monkeypatch.setattr(pcie_ipc, "_can_calibrate_against_pynccl", lambda *_: True)
+
+    # Dense decode ladder including M=6, 8 (<= 80 KiB) and M=9 (> 80 KiB).
+    capture_sizes = list(range(1, 17)) + [24, 32, 48, 64, 96, 128, 192, 256, 384]
+    tune_cache = tmp_path / "pcie_ipc_allreduce_tp_0-1-2-3-4-5-6-7.json"
+
+    def _cuda_proxy(rows: int, width: int = 5120) -> Any:
+        return SimpleNamespace(
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            dim=lambda: 2,
+            shape=(rows, width),
+            dtype=torch.bfloat16,
+            numel=lambda: rows * width,
+            element_size=lambda: 2,
+        )
+
+    def _run_setup():
+        lamport_on = pcie_ipc_envelope.fi_pcie_ipc_lamport_4p4_enabled()
+        timer_calls = 0
+        probed_codecs: dict[int, set[str]] = {}
+        ar_calls: list[tuple[int, str | None]] = []
+        moe_calls: list[tuple[int, str | None]] = []
+        latency_us = {"last": 0.0}
+
+        class _FakeLamportWorkspace:
+            SUPPORTED_CODECS = ("bf16", "int8")
+            tune_version = (9, 11)
+            int8_tune_version = 3
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def rebind_stream(self) -> None:
+                pass
+
+            def tune(self, widths, *, dtype, tune_group, codec=None) -> None:
+                pass
+
+            def prepare(self, shapes, *, dtype, codec=None) -> None:
+                pass
+
+            def supports(self, inp, *, codec=None) -> bool:
+                return True
+
+            def supports_all_reduce_moe(self, inp, *, codec: str | None = None) -> bool:
+                if codec == "int8":
+                    return inp.shape[1] % 128 == 0
+                return inp.shape[0] <= 48
+
+            def all_reduce(self, inp, out=None, *, codec=None):
+                rows, width = inp.shape
+                eff = codec or "bf16"
+                probed_codecs.setdefault(rows, set()).add(eff)
+                ar_calls.append((rows, codec))
+                payload_bytes = rows * width * inp.element_size()
+                if eff == "int8":
+                    # Without Lamport 4+4, INT8 beats BF16 even at M=6..8.
+                    latency_us["last"] = 22.0 + 0.30 * rows if rows <= 256 else 400.0
+                elif lamport_on and payload_bytes <= 81920:
+                    # With Lamport 4+4, BF16 beats INT8 across M=1..8 (<= 80 KiB).
+                    latency_us["last"] = 13.0 + 0.40 * rows
+                else:
+                    latency_us["last"] = 26.0 + 0.80 * rows
+                return inp
+
+            def all_reduce_moe(
+                self, routes, weights, route_ids, shared, *, codec: str | None = None
+            ):
+                moe_calls.append((int(shared.shape[0]), codec))
+                return shared
+
+        ws_holder: dict[str, Any] = {}
+
+        def _ws_factory(**kw):
+            ws = _FakeLamportWorkspace(**kw)
+            ws_holder["ws"] = ws
+            return ws
+
+        ws_factory_mock: Any = Mock(side_effect=_ws_factory)
+        ws_factory_mock.SUPPORTED_CODECS = ("bf16", "int8")
+        monkeypatch.setattr(
+            pcie_ipc,
+            "flashinfer_comm",
+            SimpleNamespace(PcieIpcAllReduceWorkspace=ws_factory_mock),
+        )
+
+        pynccl = Mock(disabled=False)
+        pynccl.all_reduce.side_effect = lambda inp, out: latency_us.__setitem__(
+            "last", 35.0 + 0.65 * inp.shape[0]
+        )
+
+        def _timer(fn, _dev):
+            nonlocal timer_calls
+            timer_calls += 1
+            fn()
+            return latency_us["last"]
+
+        comm = _uninitialized_comm()
+        comm.world_size = 8
+        comm.device = torch.device("cpu")
+        comm._requested_ar_codec = "auto"
+        comm.setup(
+            hidden_dim=5120,
+            dtype=torch.bfloat16,
+            capture_sizes=capture_sizes,
+            tune_cache=tune_cache,
+            pynccl_comm=pynccl,
+            envelope_timer=_timer,
+        )
+        return comm, ws_holder["ws"], probed_codecs, ar_calls, moe_calls, timer_calls
+
+    # 1. Baseline (LAMPORT_4P4=0): stale envelope caches int8 for M=6 and M=8.
+    comm_off, _ws_off, _, _, _, calls_off = _run_setup()
+    assert calls_off > 0
+    assert comm_off.ar_envelope[5120].codec_for(6) == "int8"
+    assert comm_off.ar_envelope[5120].codec_for(8) == "int8"
+
+    # 2. Flip FLASHINFER_PCIE_IPC_LAMPORT_4P4=1 on the SAME tune_cache:
+    #    must invalidate stale cache, benchmark bf16 vs int8 around the 80 KiB
+    #    boundary (M=8 and M=9), and route M <= 8 to explicit codec="bf16".
+    monkeypatch.setenv("FLASHINFER_PCIE_IPC_LAMPORT_4P4", "1")
+    comm_on, ws_on, probed_on, ar_calls, moe_calls, calls_on = _run_setup()
+    assert calls_on > 0
+    assert 8 in ws_on.kwargs["tune_batches"]
+    assert 9 in ws_on.kwargs["tune_batches"]
+    assert probed_on[8] == {"bf16", "int8"}
+    assert probed_on[9] == {"bf16", "int8"}
+    dec = comm_on.ar_envelope[5120]
+    for m in (1, 2, 4, 6, 8):
+        assert dec.codec_for(m) == "bf16"
+    for m in (9, 12, 16, 64, 256):
+        assert dec.codec_for(m) == "int8"
+    assert dec.codec_for(384) is None
+
+    ar_calls.clear()
+    moe_calls.clear()
+    for m, expected_codec in ((6, "bf16"), (8, "bf16"), (9, "int8"), (64, "int8")):
+        t = _cuda_proxy(m, 5120)
+        assert comm_on.should_use(t) is True
+        comm_on.all_reduce(t)
+        moe_codec = comm_on.resolve_moe_codec(t, max_bf16_tokens=96)
+        assert moe_codec == expected_codec
+        comm_on.all_reduce_moe(t, t, t, t, codec=moe_codec)
+    assert ar_calls == [(6, "bf16"), (8, "bf16"), (9, "int8"), (64, "int8")]
+    assert moe_calls == [(6, "bf16"), (8, "bf16"), (9, "int8"), (64, "int8")]
+
+    # Non-power-of-2 width (H=6144 -> 6 rows = 73728 B <= 80 KiB, 7 rows = 86016 B).
+    thinned_h6144 = pcie_ipc._select_pcie_ipc_tune_batches(
+        list(range(1, 33)), 6144, torch.bfloat16, 8
+    )
+    assert 6 in thinned_h6144 and 7 in thinned_h6144
+
+    # 3. Equivalent truthy spelling ("true") hits the cached LAMPORT_4P4 envelope.
+    monkeypatch.setenv("FLASHINFER_PCIE_IPC_LAMPORT_4P4", "true")
+    comm_hit, _, _, _, _, calls_hit = _run_setup()
+    assert calls_hit == 0
+    assert comm_hit.ar_envelope[5120].codec_for(6) == "bf16"
+    assert comm_hit.ar_envelope[5120].codec_for(9) == "int8"
+
+    # 4. Flipping FLASHINFER_PCIE_IPC_ENABLE_PDL=1 invalidates the cache cleanly.
+    monkeypatch.setenv("FLASHINFER_PCIE_IPC_ENABLE_PDL", "1")
+    _comm_pdl, _, _, _, _, calls_pdl = _run_setup()
+    assert calls_pdl > 0
