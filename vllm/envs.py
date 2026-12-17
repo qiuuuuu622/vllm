@@ -395,6 +395,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MASKED_TUNE: bool = True
     VLLM_HUMMING_MASKED_PREFILL_2CTA: bool = False
     VLLM_HUMMING_MASKED_LOW_M_OPT: str = ""
+    VLLM_HUMMING_MASKED_LOW_M_MAX_M: int = 48
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
@@ -3218,13 +3219,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_HUMMING_MASKED_PREFILL_2CTA", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
-    # Opt-in SM120 Humming GROUPED_MASKED low-M (valid_shape_m <= 192, E <= 64)
+    # Opt-in SM120 Humming GROUPED_MASKED low-M (valid_shape_m <= MAX_M, E <= 64)
     # narrow-BN 2-CTA/SM override: ""/"0" off (default), "1"/"bn64" uses
     # (16, 64, 128) c=2 stg=6 on deep-K W13 (288 CTAs) and (16, 128, 128) c=2
     # stg=4 use_tma_c=False on W2 (160 CTAs, PDL-safe); "bn128" uses
     # (16, 128, 128) c=2 stg=4 on both W13 and W2.
     "VLLM_HUMMING_MASKED_LOW_M_OPT": lambda: (
         os.environ.get("VLLM_HUMMING_MASKED_LOW_M_OPT", "").strip().lower()
+    ),
+    # Upper valid_shape_m ceiling (inclusive) for VLLM_HUMMING_MASKED_LOW_M_OPT.
+    # Default 48 captures DP8 Low-C (C=1..8, M<=8 -> valid_shape_m<=48) while
+    # keeping C=32..128 (valid_shape_m>=49) strictly on stock High-C Humming.
+    "VLLM_HUMMING_MASKED_LOW_M_MAX_M": lambda: int(
+        os.environ.get("VLLM_HUMMING_MASKED_LOW_M_MAX_M", "48") or "48"
     ),
     # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,

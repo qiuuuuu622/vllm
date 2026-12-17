@@ -497,7 +497,6 @@ def _validate_sm120_mxfp8_mxfp4_cfg(
 
 
 _SM120_SAWTOOTH_MAX_EXPERTS = 64
-_SM120_MASKED_LOW_M_OPT_MAX_M = 192
 _SM120_MASKED_LOW_M_OPT_MAX_EXPERTS = 64
 
 _STALE_TMA_KEYS = (
@@ -538,7 +537,8 @@ def _build_sm120_masked_low_m_opt_template(
     opt_mode: str,
 ) -> dict[str, Any] | None:
     """Build and SMEM/reg-validate a 2-CTA/SM narrow-BN template for low-M
-    `GROUPED_MASKED` (`valid_shape_m <= 192`, `num_experts <= 64`)."""
+    `GROUPED_MASKED` (`valid_shape_m <= VLLM_HUMMING_MASKED_LOW_M_MAX_M`,
+    `num_experts <= 64`)."""
     shape_k = int(getattr(layer_config, "shape_k", 0) or 0)
     is_deep_k_w13 = shape_k >= 4096
     if opt_mode == "bn64" and is_deep_k_w13:
@@ -653,6 +653,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     masked_tune_on = envs.VLLM_HUMMING_MASKED_TUNE
     prefill_2cta_on = envs.VLLM_HUMMING_MASKED_PREFILL_2CTA
     low_m_opt_mode = _humming_masked_low_m_opt_mode()
+    low_m_max_m = max(0, int(envs.VLLM_HUMMING_MASKED_LOW_M_MAX_M))
+    low_m_opt_active = low_m_opt_mode != "off" and low_m_max_m > 0
     enable_decode = mode in ("all", "decode_only") and gemm_type in (
         HummingGemmType.GROUPED_MASKED,
         HummingGemmType.GROUPED_CONTIGUOUS,
@@ -679,8 +681,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     cuts: list[int] = [prefill_cut, _SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M]
     if enable_decode:
         cuts.extend([33, 1025])
-        if low_m_opt_mode != "off":
-            cuts.append(_SM120_MASKED_LOW_M_OPT_MAX_M + 1)
+        if low_m_opt_active:
+            cuts.append(low_m_max_m + 1)
         if masked_tune_on and 4 <= num_experts <= _SM120_SAWTOOTH_MAX_EXPERTS:
             cuts.extend([56 * num_experts, 90 * num_experts])
         for lo, hi, cfg in tuning_config:
@@ -742,7 +744,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     masked_low_m_opt_template: dict[str, Any] | None = None
     if (
         enable_decode
-        and low_m_opt_mode != "off"
+        and low_m_opt_active
         and gemm_type == HummingGemmType.GROUPED_MASKED
         and num_experts <= _SM120_MASKED_LOW_M_OPT_MAX_EXPERTS
     ):
@@ -801,11 +803,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
         # 2) Decode / sub-prefill_cut overrides (GM & GC)
         if enable_decode and hi <= decode_upper:
             # 2a-opt) Opt-in low-M narrow-BN 2-CTA/SM override
-            # (VLLM_HUMMING_MASKED_LOW_M_OPT=1|bn64|bn128, M <= 192, E <= 64)
-            if (
-                masked_low_m_opt_template is not None
-                and hi <= _SM120_MASKED_LOW_M_OPT_MAX_M + 1
-            ):
+            # (VLLM_HUMMING_MASKED_LOW_M_OPT=1|bn64|bn128, M <= MAX_M, E <= 64)
+            if masked_low_m_opt_template is not None and hi <= low_m_max_m + 1:
                 for k in _STALE_TMA_KEYS:
                     new_cfg.pop(k, None)
                 new_cfg.update(masked_low_m_opt_template)
@@ -894,7 +893,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
                     if num_experts > 18
                     else ((32, 256, 64), (48, 256, 64), (64, 256, 64))
                 )
-                min_2c_lo = 0 if low_m_opt_mode != "off" else 33
+                min_2c_lo = 0 if low_m_opt_active else 33
                 if (
                     lo >= min_2c_lo
                     and min_2c_experts <= num_experts <= max_2c_experts

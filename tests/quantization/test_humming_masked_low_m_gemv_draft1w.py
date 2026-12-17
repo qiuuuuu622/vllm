@@ -169,10 +169,11 @@ def test_humming_masked_low_m_opt_bn64_w13_w2_and_high_m_unchanged(
     assert _lookup(off_w13, 48)["block_shape"] == (16, 256, 64)
     assert _lookup(off_w13, 192)["block_shape"] == (16, 256, 64)
 
-    # Opt-in bn64 ("1") enables narrow-BN 2-CTA/SM for valid_shape_m <= 192 only.
+    # Opt-in bn64 ("1") enables narrow-BN 2-CTA/SM up to default MAX_M=48 only.
     monkeypatch.setenv("VLLM_HUMMING_MASKED_LOW_M_OPT", "1")
+    monkeypatch.delenv("VLLM_HUMMING_MASKED_LOW_M_MAX_M", raising=False)
     w13 = _run_refine(num_experts=num_experts, shape_n=4608, shape_k=5120)
-    for vm in (1, 32, 48, 192):
+    for vm in (1, 32, 48):
         cfg = _lookup(w13, vm)
         assert cfg["block_shape"] == (16, 64, 128)
         assert cfg["warp_shape"] == (16, 16, 128)
@@ -183,9 +184,9 @@ def test_humming_masked_low_m_opt_bn64_w13_w2_and_high_m_unchanged(
         assert cfg["use_tma"] is True
         assert cfg["use_tma_c"] is False
         assert cfg["evict_weights_first"] is True
-    # High-M (valid_shape_m >= 193, e.g. 256) is 100% untouched!
-    assert _lookup(w13, 193)["block_shape"] == (16, 256, 64)
-    assert _lookup(w13, 256)["block_shape"] == (16, 256, 64)
+    # Mid/High-C (valid_shape_m >= 49, incl. C=96 72..144) is 100% untouched!
+    for vm in (49, 64, 72, 144, 192, 256):
+        assert _lookup(w13, vm)["block_shape"] == (16, 256, 64)
 
     # Fused W13 SiLU+MXFP8 keeps (16, 64, 128) c=2 stg=6 while clearing PDL/tma_c.
     fused_w13 = _adapt_tuning_config_for_fused_silu_mxfp8(w13)
@@ -200,7 +201,7 @@ def test_humming_masked_low_m_opt_bn64_w13_w2_and_high_m_unchanged(
     # W2 (N=5120, K=2304): (16, 128, 128) c=2 stg=4 use_tma_c=False -> keeps PDL!
     w2 = _run_refine(num_experts=num_experts, shape_n=5120, shape_k=2304)
     w2_pdl = _disable_pdl_in_tuning_config(w2, only_tma_c=True)
-    for vm in (1, 32, 48, 192):
+    for vm in (1, 32, 48):
         cfg = _lookup(w2_pdl, vm)
         assert cfg["block_shape"] == (16, 128, 128)
         assert cfg["warp_shape"] == (16, 32, 128)
@@ -208,8 +209,8 @@ def test_humming_masked_low_m_opt_bn64_w13_w2_and_high_m_unchanged(
         assert cfg["num_stages"] == 4
         assert cfg["use_tma_c"] is False
         assert cfg["use_pdl"] is True
-    assert _lookup(w2, 193)["block_shape"] == (16, 256, 64)
-    assert _lookup(w2, 256)["block_shape"] == (16, 256, 64)
+    for vm in (49, 72, 144, 256):
+        assert _lookup(w2, vm)["block_shape"] == (16, 256, 64)
 
 
 def test_humming_masked_low_m_opt_bn128_and_gates(monkeypatch):
@@ -243,6 +244,79 @@ def test_humming_masked_low_m_opt_bn128_and_gates(monkeypatch):
     w2_k192 = _run_refine(num_experts=48, shape_n=5120, shape_k=192)
     assert _lookup(w2_k192, 16)["block_shape"] == (16, 256, 64)
     assert _lookup(w2_k192, 16)["num_stages"] == 6
+
+    # Custom VLLM_HUMMING_MASKED_LOW_M_MAX_M splits cleanly at MAX_M + 1.
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_LOW_M_OPT", "1")
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_LOW_M_MAX_M", "64")
+    w13_m64 = _run_refine(num_experts=50, shape_n=4608, shape_k=5120)
+    assert _lookup(w13_m64, 64)["block_shape"] == (16, 64, 128)
+    assert _lookup(w13_m64, 65)["block_shape"] == (16, 256, 64)
+    assert _lookup(w13_m64, 72)["block_shape"] == (16, 256, 64)
+
+    # VLLM_HUMMING_MASKED_LOW_M_MAX_M=0 disables the narrow-BN override.
+    monkeypatch.setenv("VLLM_HUMMING_MASKED_LOW_M_MAX_M", "0")
+    w13_m0 = _run_refine(num_experts=50, shape_n=4608, shape_k=5120)
+    assert _lookup(w13_m0, 32)["block_shape"] == (16, 256, 64)
+    assert _lookup(w13_m0, 48)["block_shape"] == (16, 256, 64)
+
+    # Multi-bucket input ([0,33), [33,65), [65,129), [129,257)): default MAX_M=48
+    # splits [33,65) cleanly at cut=49 with zero leak into [49,65) or [65,129).
+    monkeypatch.delenv("VLLM_HUMMING_MASKED_LOW_M_MAX_M", raising=False)
+    base_cfg = {
+        "mma_type": "mxmma",
+        "block_shape": (16, 256, 64),
+        "warp_shape": (16, 32, 64),
+        "num_stages": 4,
+        "num_ctas_per_sm": 1,
+        "use_stream_k": True,
+        "use_warp_spec": True,
+        "use_tma": True,
+        "use_tma_c": True,
+        "use_pdl": True,
+        "evict_weights_first": False,
+    }
+    raw_multi = [
+        [0, 33, dict(base_cfg)],
+        [33, 65, dict(base_cfg)],
+        [65, 129, dict(base_cfg)],
+        [129, 257, dict(base_cfg)],
+    ]
+    lc = SimpleNamespace(
+        num_experts=50,
+        shape_n=4608,
+        shape_k=5120,
+        a_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=8),
+        b_dtype=SimpleNamespace(is_floating_point_type=True, num_bits=4),
+        weight_nbytes=1_000_000_000,
+    )
+    with (
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "has_humming",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_cuda",
+            return_value=True,
+        ),
+        mock.patch(
+            "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe."
+            "current_platform.is_device_capability_family",
+            side_effect=lambda fam: fam == 120,
+        ),
+    ):
+        refined_multi = _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
+            lc,
+            raw_multi,
+            gemm_type=_FakeGemmType.GROUPED_MASKED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+        )
+    assert refined_multi[0][0] == 0 and refined_multi[0][1] == 49
+    assert refined_multi[0][2]["block_shape"] == (16, 64, 128)
+    assert refined_multi[1][0] == 49 and refined_multi[1][1] == 257
+    assert refined_multi[1][2]["block_shape"] == (16, 256, 64)
 
 
 def test_decode_gemv_tp1_shared_pins_and_geometry(monkeypatch):
