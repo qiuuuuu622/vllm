@@ -384,7 +384,10 @@ if TYPE_CHECKING:
     VLLM_DSPARK_SHARDED_FUSED_MARKOV: bool = False
     VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8: bool = False
     VLLM_HUMMING_INDEXED_W13_2CTA: bool = False
+    VLLM_HUMMING_INDEXED_W13_2CTA_MIN_M: int | None = None
     VLLM_HUMMING_INDEXED_W2_2CTA: str = "auto"
+    VLLM_HUMMING_INDEXED_LOW_M_OPT: bool = False
+    VLLM_HUMMING_INDEXED_LOW_M_MAX_M: int = 48
     VLLM_HUMMING_INDEXED_PROFILE: str = ""
     VLLM_HUMMING_W2_EXACT_PAD_K: bool = False
     VLLM_DSV41_BOUNDARY_LOAD_SPLIT: int = 0
@@ -397,6 +400,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MASKED_PREFILL_2CTA: bool = False
     VLLM_HUMMING_MASKED_LOW_M_OPT: str = ""
     VLLM_HUMMING_MASKED_LOW_M_MAX_M: int = 48
+    VLLM_HUMMING_MASKED_PDL: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
@@ -1928,8 +1932,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Optional override for the per-CTA row tile (`BLOCK_R`) of background
     # host-offloaded Engram lookups. When unset or "auto", SM120 adapts by row
-    # count (8 for rows <= 256, 16 for 256 < rows <= 512, 32 for rows > 512
-    # single-node) when VLLM_ENGRAM_LOW_M_MLP_OPT=1, else 32 single-node / 16.
+    # count (1 for rows <= 16, 2 for 17 <= rows <= 32, 8 for 33 <= rows <= 256,
+    # 16 for 256 < rows <= 512, 32 for rows > 512 single-node) when
+    # VLLM_ENGRAM_LOW_M_MLP_OPT=1, else 32 single-node / 16.
     "VLLM_ENGRAM_PREFETCH_BLOCK_R": lambda: (
         None
         if (v := os.getenv("VLLM_ENGRAM_PREFETCH_BLOCK_R")) is None
@@ -1938,8 +1943,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         else int(v)
     ),
     # Dynamic low-M PCIe UVA read MLP tuning for background host-offloaded
-    # Engram lookups on SM120 (block_r=8 with cap>=16 for rows<=256, block_r=16
-    # for 256<rows<=512, block_r=32 for rows>512).
+    # Engram lookups on SM120 (block_r=1 for rows<=16, block_r=2 for
+    # 17<=rows<=32, block_r=8 for 33<=rows<=256 with cap>=16, block_r=16 for
+    # 256<rows<=512, block_r=32 for rows>512).
     "VLLM_ENGRAM_LOW_M_MLP_OPT": lambda: (
         os.getenv("VLLM_ENGRAM_LOW_M_MLP_OPT", "1").strip().lower() in ("true", "1")
     ),
@@ -3159,10 +3165,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_HUMMING_INDEXED_W13_2CTA", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Optional minimum valid_shape_m (inclusive) for W13 2-CTA/SM on SM120
+    # INDEXED MoE. When unset, defaults to 768 (prefill M>=128 at topk=6) if
+    # VLLM_HUMMING_INDEXED_LOW_M_OPT=1, else 0 (all-M backward compatible).
+    "VLLM_HUMMING_INDEXED_W13_2CTA_MIN_M": lambda: maybe_convert_int(
+        os.environ.get("VLLM_HUMMING_INDEXED_W13_2CTA_MIN_M")
+    ),
     # D20-1b companion toggle for W2 2-CTA/SM ("auto" follows W13_2CTA,
     # or explicit "0"/"1" for isolated W13 vs W2 A/B).
     "VLLM_HUMMING_INDEXED_W2_2CTA": lambda: (
         os.environ.get("VLLM_HUMMING_INDEXED_W2_2CTA", "auto").strip().lower()
+    ),
+    # Opt-in SM120 INDEXED low-M (valid_shape_m <= MAX_M) SM saturation
+    # (bn=64 + Stream-K on low-M W13, bn=64/128 on low-M W2) + prefill-only
+    # W13 2-CTA/SM gating (num_ctas_per_sm=1 on decode, 2-CTA on prefill).
+    "VLLM_HUMMING_INDEXED_LOW_M_OPT": lambda: (
+        os.environ.get("VLLM_HUMMING_INDEXED_LOW_M_OPT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Inclusive valid_shape_m ceiling for VLLM_HUMMING_INDEXED_LOW_M_OPT
+    # (default 48 covers C=1..8 low-M decode).
+    "VLLM_HUMMING_INDEXED_LOW_M_MAX_M": lambda: int(
+        os.environ.get("VLLM_HUMMING_INDEXED_LOW_M_MAX_M", "48") or "48"
     ),
     # Optional D20-1b tuning profile selector (e.g. "bk128_c2_s6", "bk128_c3_s4",
     # "bk128_c4_s3", "bk256_kw1_c2_s3", or "w13=...,w2=...").
@@ -3235,7 +3259,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # narrow-BN 2-CTA/SM override: ""/"0" off (default), "1"/"bn64" uses
     # (16, 64, 128) c=2 stg=6 on deep-K W13 (288 CTAs) and (16, 128, 128) c=2
     # stg=4 use_tma_c=False on W2 (160 CTAs, PDL-safe); "bn128" uses
-    # (16, 128, 128) c=2 stg=4 on both W13 and W2.
+    # (16, 128, 128) c=2 stg=4 on both W13 and W2; "bn64_all" uses
+    # (16, 64, 128) c=2 stg=6 on both W13 and W2 (360 CTAs at 4.5 active experts).
     "VLLM_HUMMING_MASKED_LOW_M_OPT": lambda: (
         os.environ.get("VLLM_HUMMING_MASKED_LOW_M_OPT", "").strip().lower()
     ),
@@ -3244,6 +3269,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keeping C=32..128 (valid_shape_m>=49) strictly on stock High-C Humming.
     "VLLM_HUMMING_MASKED_LOW_M_MAX_M": lambda: int(
         os.environ.get("VLLM_HUMMING_MASKED_LOW_M_MAX_M", "48") or "48"
+    ),
+    # Opt-in TMA-C-safe Programmatic Dependent Launch (`use_pdl=True`) on
+    # monolithic SM120 BatchedHummingGroupedExperts / HummingGroupedExperts W2
+    # (and W2 input processing), strictly guarded to `use_tma_c=False` intervals
+    # and `expert_slice is None` to avoid the Humming tensor_map_buffer race and
+    # fused-W13 Scheduler expert_layout race.
+    "VLLM_HUMMING_MASKED_PDL": lambda: (
+        os.environ.get("VLLM_HUMMING_MASKED_PDL", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,
