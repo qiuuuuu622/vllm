@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Byte-preserving uniform all-gather packing and scatter-back."""
 
+import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol, overload
 
 import torch
@@ -292,3 +294,169 @@ def pack_zero_padded_scatter(
         if s < pad_rows:
             padded_in[r * pad_rows + s : (r + 1) * pad_rows].zero_()
     return padded_in
+
+
+@dataclass(frozen=True)
+class RaggedRowTensorSpec:
+    dtype: torch.dtype
+    tail_shape: tuple[int, ...]
+    offset: int
+    row_bytes: int
+
+
+@dataclass(frozen=True)
+class RaggedRowPackMeta:
+    specs: tuple[RaggedRowTensorSpec, ...]
+    packed_row_bytes: int
+    use_int64: bool
+
+
+def packed_ragged_row_bytes(inputs: Sequence[torch.Tensor]) -> int | None:
+    """Collective-deterministic packed row byte width for ragged `all_gatherv`.
+
+    Returns `sum(row_bytes)` (zero inter-tensor padding) when every tensor's
+    row width is a multiple of 8 bytes and the combined width is a multiple of
+    16 bytes (matching DSv4.1 `[5120, 24, 24, 160] = 5328` B/row); otherwise
+    aligns each tensor's row slice up to a 16-byte boundary.
+    """
+    if not inputs:
+        return None
+    row_bytes: list[int] = []
+    for t in inputs:
+        if t.dim() < 1 or t.dtype.is_complex:
+            return None
+        rb = math.prod(t.shape[1:]) * t.element_size()
+        if rb <= 0:
+            return None
+        row_bytes.append(rb)
+    total = sum(row_bytes)
+    if (
+        all(rb % 8 == 0 for rb in row_bytes)
+        and total % _ALL_GATHERV_PACK_ALIGN_BYTES == 0
+    ):
+        return total
+    align = _ALL_GATHERV_PACK_ALIGN_BYTES
+    return sum((rb + align - 1) & -align for rb in row_bytes)
+
+
+def pack_ragged_row_tensors(
+    inputs: list[torch.Tensor],
+) -> tuple[torch.Tensor, RaggedRowPackMeta]:
+    """Pack a list of same-dim-0 tensors into `[r_rank, packed_row_bytes]` uint8.
+
+    Uses a single 8-byte `torch.cat` with zero inter-tensor padding whenever
+    every tensor has `row_bytes % 8 == 0` and `sum(row_bytes) % 16 == 0`;
+    otherwise pads each tensor's slice up to 16-byte alignment. Handles
+    `r_rank == 0` cleanly without `-1` reshapes.
+    """
+    if not inputs:
+        raise ValueError("pack_ragged_row_tensors requires at least one tensor")
+    rows = int(inputs[0].shape[0])
+    device = inputs[0].device
+    row_bytes: list[int] = []
+    for t in inputs:
+        if (
+            t.dim() < 1
+            or t.shape[0] != rows
+            or t.device != device
+            or t.dtype.is_complex
+        ):
+            raise ValueError(
+                f"Incompatible tensor for ragged row packing: shape={tuple(t.shape)}, "
+                f"dtype={t.dtype}, device={t.device} "
+                f"(expected rows={rows}, device={device})"
+            )
+        rb = math.prod(t.shape[1:]) * t.element_size()
+        if rb <= 0:
+            raise ValueError(
+                f"Zero-width tensor in ragged row packing: {tuple(t.shape)}"
+            )
+        row_bytes.append(rb)
+
+    align = _ALL_GATHERV_PACK_ALIGN_BYTES
+    total_raw = sum(row_bytes)
+    use_int64 = all(rb % 8 == 0 for rb in row_bytes) and total_raw % align == 0
+
+    specs: list[RaggedRowTensorSpec] = []
+    offset = 0
+    for t, rb in zip(inputs, row_bytes):
+        specs.append(
+            RaggedRowTensorSpec(
+                dtype=t.dtype,
+                tail_shape=tuple(t.shape[1:]),
+                offset=offset,
+                row_bytes=rb,
+            )
+        )
+        offset += rb if use_int64 else ((rb + align - 1) & -align)
+    packed_row_bytes = offset
+    meta = RaggedRowPackMeta(
+        specs=tuple(specs),
+        packed_row_bytes=packed_row_bytes,
+        use_int64=use_int64,
+    )
+
+    if rows == 0:
+        return (
+            torch.empty((0, packed_row_bytes), dtype=torch.uint8, device=device),
+            meta,
+        )
+
+    if use_int64:
+        i64_views = [
+            (t if t.is_contiguous() else t.contiguous())
+            .reshape(-1)
+            .view(torch.uint8)
+            .reshape(rows, rb)
+            .view(torch.int64)
+            for t, rb in zip(inputs, row_bytes)
+        ]
+        packed = torch.cat(i64_views, dim=1).view(torch.uint8)
+        return packed, meta
+
+    packed = torch.empty((rows, packed_row_bytes), dtype=torch.uint8, device=device)
+    for t, spec in zip(inputs, specs):
+        src = t if t.is_contiguous() else t.contiguous()
+        view_u8 = src.reshape(-1).view(torch.uint8).reshape(rows, spec.row_bytes)
+        packed[:, spec.offset : spec.offset + spec.row_bytes].copy_(view_u8)
+    return packed, meta
+
+
+def unpack_ragged_row_tensors(
+    gathered: torch.Tensor,
+    meta: RaggedRowPackMeta,
+    total_rows: int,
+) -> list[torch.Tensor]:
+    """Unpack `[total_rows, packed_row_bytes]` (or flat) uint8 back into
+    contiguous tensors matching each original dtype and tail shape."""
+    if total_rows == 0:
+        return [
+            torch.empty((0, *spec.tail_shape), dtype=spec.dtype, device=gathered.device)
+            for spec in meta.specs
+        ]
+    gathered_2d = (
+        gathered.reshape(-1)
+        .view(torch.uint8)
+        .reshape(total_rows, meta.packed_row_bytes)
+    )
+    gathered_i64 = gathered_2d.view(torch.int64) if meta.use_int64 else None
+    outputs: list[torch.Tensor] = []
+    for spec in meta.specs:
+        if gathered_i64 is not None:
+            out_u8 = (
+                gathered_i64[
+                    :, spec.offset // 8 : (spec.offset + spec.row_bytes) // 8
+                ]
+                .contiguous()
+                .view(torch.uint8)
+            )
+        else:
+            out_u8 = gathered_2d[
+                :, spec.offset : spec.offset + spec.row_bytes
+            ].contiguous()
+        outputs.append(
+            out_u8.reshape(-1)
+            .view(spec.dtype)
+            .reshape((total_rows, *spec.tail_shape))
+        )
+    return outputs

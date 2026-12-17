@@ -568,6 +568,7 @@ if TYPE_CHECKING:
     VLLM_PCIE_DMA_AR_CODEC: str = ""
     VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS: bool = False
     VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO: float = 8.0
+    VLLM_PCIE_DMA_RAGGED_AG_RS: bool = True
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -4037,6 +4038,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # values <= 0 disable the ratio cap.
     "VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO": lambda: float(
         os.getenv("VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO", "8.0")
+    ),
+    # Route non-uniform dim-0 all_gatherv / reduce_scatterv through FlashInfer
+    # B12X native ragged PCIe CE-DMA when supported by the installed runtime
+    # (default enabled; set to 0 to disable for ablation).
+    "VLLM_PCIE_DMA_RAGGED_AG_RS": lambda: (
+        os.getenv("VLLM_PCIE_DMA_RAGGED_AG_RS", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

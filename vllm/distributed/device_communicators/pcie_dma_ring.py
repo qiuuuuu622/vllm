@@ -63,6 +63,13 @@ def _is_dma_pointer_aligned(tensor: torch.Tensor) -> bool:
     )
 
 
+def _is_ragged_dma_aligned(tensor: torch.Tensor) -> bool:
+    """Alignment check for ragged DMA allowing 0-element local shards."""
+    if tensor.numel() == 0:
+        return bool(tensor.is_contiguous())
+    return _is_dma_pointer_aligned(tensor)
+
+
 def _is_retargeted_replay_error(exc: BaseException) -> bool:
     msg = str(exc)
     return "cudaGraphExecMemcpyNodeSetParams1D" in msg or "cudaErrorInvalidValue" in msg
@@ -264,6 +271,8 @@ class PcieDmaRing:
         self.rs_codec = _normalize_rs_codec(rs_codec) if sharded_min_bytes > 0 else ""
         self.max_numel = max_bytes // 2
         self.runtime = None
+        self.shard_capacity: int = 0
+        self.fp8_stage_stride: int = 0
         self._small_replay_numels: frozenset[int] = frozenset()
         self._disable_sharded_eager_replay = False
         enabled = [b for b in (all_reduce_min_bytes, sharded_min_bytes) if b > 0]
@@ -300,6 +309,8 @@ class PcieDmaRing:
             "stream_priority": _RING_STREAM_PRIORITY,
         }
         self.runtime = self._init_dma_runtime(pcie, dma_kwargs)
+        self.shard_capacity = int(getattr(self.runtime, "shard_capacity", 0))
+        self.fp8_stage_stride = int(getattr(self.runtime, "_fp8_stage_stride", 0))
         self.session = PreparationSession(device=device, autotune=False)
         query = pcie.query_from_runtime(
             self.runtime, surface="DmaAllReduce.all_reduce", call={}
@@ -723,6 +734,120 @@ class PcieDmaRing:
         if out is None:
             out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
         return self._run_sharded(self.runtime.all_gather, inp, out)
+
+    def supports_ragged_sharded(self) -> bool:
+        """Whether the FlashInfer B12X DMA runtime exposes native ragged
+        `all_gatherv` and `reduce_scatterv`."""
+        return (
+            not self.disabled
+            and self.runtime is not None
+            and hasattr(self.runtime, "all_gatherv")
+            and hasattr(self.runtime, "reduce_scatterv")
+        )
+
+    def all_gatherv(
+        self,
+        inp: torch.Tensor,
+        shard_bytes: Sequence[int],
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Ragged byte-preserving dim-0 all-gather over FlashInfer CE-DMA."""
+        assert self.runtime is not None
+        shard_bytes_t = tuple(int(b) for b in shard_bytes)
+        if len(shard_bytes_t) != self.world_size or any(
+            b < 0 or b % _DMA_BYTE_ALIGN != 0 for b in shard_bytes_t
+        ):
+            raise ValueError(
+                f"PCIe DMA all_gatherv requires {self.world_size} 16-byte "
+                f"aligned non-negative shard_bytes, got {shard_bytes_t}"
+            )
+        total_bytes = sum(shard_bytes_t)
+        if out is None:
+            if total_bytes % inp.element_size() == 0:
+                out = inp.new_empty((total_bytes // inp.element_size(),))
+            else:
+                out = torch.empty(
+                    (total_bytes,), dtype=torch.uint8, device=inp.device
+                )
+        if (
+            out.nbytes != total_bytes
+            or not _is_ragged_dma_aligned(inp)
+            or not _is_ragged_dma_aligned(out)
+        ):
+            raise ValueError(
+                "PCIe DMA ragged all_gatherv requires 16-byte aligned "
+                f"contiguous tensors; got inp=({inp.dtype}, ptr={inp.data_ptr():#x}, "
+                f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
+                f"nbytes={out.nbytes}, expected={total_bytes})"
+            )
+        return self._run_ragged_sharded(
+            lambda: self.runtime.all_gatherv(
+                inp, shard_bytes=shard_bytes_t, plan=self.plan, out=out
+            ),
+            inp,
+            out,
+        )
+
+    def reduce_scatterv(
+        self,
+        inp: torch.Tensor,
+        shard_elems: Sequence[int],
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Ragged dim-0 BF16 reduce-scatter over FlashInfer CE-DMA."""
+        assert self.runtime is not None
+        shard_elems_t = tuple(int(n) for n in shard_elems)
+        if len(shard_elems_t) != self.world_size or any(
+            n < 0 for n in shard_elems_t
+        ):
+            raise ValueError(
+                f"PCIe DMA reduce_scatterv requires {self.world_size} "
+                f"non-negative shard_elems, got {shard_elems_t}"
+            )
+        total_elems = sum(shard_elems_t)
+        if inp.dtype != torch.bfloat16 or inp.numel() != total_elems:
+            raise ValueError(
+                f"PCIe DMA reduce_scatterv requires bfloat16 input with "
+                f"{total_elems} elements, got dtype={inp.dtype}, "
+                f"shape={tuple(inp.shape)}"
+            )
+        if out is None:
+            rank = int(getattr(self.runtime, "rank", 0))
+            out = inp.new_empty((shard_elems_t[rank],))
+        if (
+            out.dtype != torch.bfloat16
+            or not _is_ragged_dma_aligned(inp)
+            or not _is_ragged_dma_aligned(out)
+        ):
+            raise ValueError(
+                "PCIe DMA ragged reduce_scatterv requires 16-byte aligned "
+                f"contiguous bfloat16 tensors; got inp=({inp.dtype}, "
+                f"ptr={inp.data_ptr():#x}, nbytes={inp.nbytes}), "
+                f"out=({out.dtype}, ptr={out.data_ptr():#x}, nbytes={out.nbytes})"
+            )
+        return self._run_ragged_sharded(
+            lambda: self.runtime.reduce_scatterv(
+                inp, shard_elems=shard_elems_t, plan=self.plan, out=out
+            ),
+            inp,
+            out,
+        )
+
+    def _run_ragged_sharded(
+        self,
+        invoke: Callable[[], Any],
+        inp: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        if _is_stream_capturing(inp):
+            current = torch.accelerator.current_stream(self.device)
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                invoke()
+            current.wait_stream(self.stream)
+        else:
+            invoke()
+        return out
 
     def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         # Eager runs on the caller's stream: under DBO that is the comm stream,

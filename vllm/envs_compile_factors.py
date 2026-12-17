@@ -316,6 +316,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "through padded uniform PCIe DMA ring.",
     "VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO": "Max padding expansion ratio for "
     "VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS.",
+    "VLLM_PCIE_DMA_RAGGED_AG_RS": "Routes non-uniform dim-0 AG/RS through "
+    "native ragged PCIe CE-DMA when supported by FlashInfer.",
     # KV cache layout.
     "VLLM_DECOUPLE_SSM_KV_PAGES": "Separate SSM state pool: changes the KV "
     "cache layout and the block size default.",

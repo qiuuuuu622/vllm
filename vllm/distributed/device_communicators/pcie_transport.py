@@ -685,3 +685,231 @@ class PcieCollectiveRouter:
         ):
             return None
         return pad_rows
+
+    def can_dma_gatherv(
+        self,
+        row_bytes: int,
+        sizes: Sequence[int],
+        context: TransportContext,
+        device: torch.device,
+    ) -> bool:
+        """Collective-deterministic gate for native ragged PCIe CE-DMA
+        `all_gatherv`. Depends strictly on collective metadata (`row_bytes`,
+        `sizes`, `context`, `device`, and ring limits)."""
+        ring = self.dma_ring
+        if (
+            ring is None
+            or not ring.supports_ragged_sharded()
+            or ring.sharded_min_bytes <= 0
+            or envs.VLLM_BATCH_INVARIANT
+            or device != ring.device
+            or row_bytes <= 0
+            or len(sizes) != self.world_size
+            or any(s < 0 for s in sizes)
+        ):
+            return False
+        shard_bytes = [int(s) * row_bytes for s in sizes]
+        total_bytes = sum(shard_bytes)
+        max_shard_bytes = max(shard_bytes, default=0)
+        if (
+            total_bytes <= 0
+            or max_shard_bytes <= 0
+            or any(sb % _DMA_BYTE_ALIGN != 0 for sb in shard_bytes)
+            or total_bytes > ring.max_numel * 2
+        ):
+            return False
+        cap = int(getattr(ring, "shard_capacity", 0))
+        if cap > 0:
+            if max_shard_bytes > cap:
+                return False
+        elif max_shard_bytes * self.world_size > ring.max_numel * 2:
+            return False
+        eff_allow, eff_subfloor = self._effective_ag_subfloor(context, False, 256 << 10)
+        return dma_ring_wins(
+            total_bytes,
+            ring.sharded_min_bytes,
+            self._curve_for(ring, "all_gather"),
+            context,
+            allow_subfloor=eff_allow,
+            subfloor_bytes=eff_subfloor,
+        )
+
+    def dma_gatherv(
+        self,
+        inp: torch.Tensor,
+        sizes: Sequence[int],
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Execute native ragged PCIe CE-DMA `all_gatherv` on `[r_rank, *tail]`."""
+        if inp.dim() < 1 or inp.dtype.is_complex:
+            return None
+        row_bytes = math.prod(inp.shape[1:]) * inp.element_size()
+        if not self.can_dma_gatherv(row_bytes, sizes, context, inp.device):
+            return None
+        assert self.dma_ring is not None
+        shard_bytes = [int(s) * row_bytes for s in sizes]
+        total_rows = sum(int(s) for s in sizes)
+        out_shape = (total_rows, *inp.shape[1:])
+
+        src = inp if inp.is_contiguous() else inp.contiguous()
+        if src.numel() > 0 and not _is_dma_aligned_bytes(src):
+            src = src.clone()
+        copy_back = False
+        if out is None:
+            target = src.new_empty(out_shape)
+        elif (
+            out.shape != out_shape
+            or out.dtype != src.dtype
+            or out.device != src.device
+            or not _is_dma_aligned_bytes(out)
+        ):
+            target = src.new_empty(out_shape)
+            copy_back = True
+        else:
+            target = out
+
+        src_u8 = (
+            src.reshape(-1).view(torch.uint8)
+            if src.numel() > 0
+            else torch.empty((0,), dtype=torch.uint8, device=src.device)
+        )
+        out_u8 = target.reshape(-1).view(torch.uint8)
+        try:
+            self.dma_ring.all_gatherv(src_u8, shard_bytes, out=out_u8)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning_once(
+                "PCIe DMA ragged all_gatherv failed for sizes=%s dtype=%s (%s); "
+                "falling back.",
+                list(sizes),
+                inp.dtype,
+                exc,
+            )
+            return None
+        if copy_back and out is not None:
+            out.copy_(target)
+            return out
+        return target
+
+    def can_dma_scatterv(
+        self,
+        inp: torch.Tensor,
+        sizes: Sequence[int],
+        context: TransportContext,
+    ) -> bool:
+        """Collective-deterministic gate for native ragged PCIe CE-DMA
+        `reduce_scatterv`."""
+        ring = self.dma_ring
+        if (
+            ring is None
+            or not ring.supports_ragged_sharded()
+            or ring.sharded_min_bytes <= 0
+            or envs.VLLM_BATCH_INVARIANT
+            or inp.dim() < 1
+            or inp.dtype != torch.bfloat16
+            or inp.device != ring.device
+            or len(sizes) != self.world_size
+            or any(s < 0 for s in sizes)
+        ):
+            return False
+        row_elems = math.prod(inp.shape[1:])
+        if row_elems <= 0:
+            return False
+        shard_elems = [int(s) * row_elems for s in sizes]
+        total_elems = sum(shard_elems)
+        max_elems = max(shard_elems, default=0)
+        if total_elems <= 0 or max_elems <= 0:
+            return False
+        rs_compressed = bool(getattr(ring, "rs_codec", ""))
+        elem_align = _COMPRESSED_RS_SHARD_ALIGN if rs_compressed else 8
+        if any(e % elem_align != 0 for e in shard_elems):
+            return False
+        total_bytes = total_elems * 2
+        if total_bytes > ring.max_numel * 2:
+            return False
+        cap = int(getattr(ring, "shard_capacity", 0))
+        stage_stride = int(getattr(ring, "fp8_stage_stride", 0))
+        if rs_compressed:
+            max_wire_bytes = (
+                max_elems + (max_elems // _COMPRESSED_RS_SHARD_ALIGN) * 4
+            )
+            if stage_stride > 0 and max_wire_bytes > stage_stride:
+                return False
+            if cap > 0 and max_wire_bytes > cap:
+                return False
+            if (
+                stage_stride <= 0
+                and cap <= 0
+                and max_elems * 2 * self.world_size > ring.max_numel * 2
+            ):
+                return False
+        else:
+            max_bytes = max_elems * 2
+            if cap > 0:
+                if max_bytes > cap:
+                    return False
+            elif max_bytes * self.world_size > ring.max_numel * 2:
+                return False
+        return dma_ring_wins(
+            total_bytes,
+            ring.sharded_min_bytes,
+            self._curve_for(ring, "reduce_scatter"),
+            context,
+        )
+
+    def dma_scatterv(
+        self,
+        inp: torch.Tensor,
+        sizes: Sequence[int],
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+        *,
+        rank: int | None = None,
+    ) -> torch.Tensor | None:
+        """Execute native ragged PCIe CE-DMA `reduce_scatterv`."""
+        if not self.can_dma_scatterv(inp, sizes, context):
+            return None
+        assert self.dma_ring is not None
+        row_elems = math.prod(inp.shape[1:])
+        shard_elems = [int(s) * row_elems for s in sizes]
+        local_rank = (
+            int(getattr(self.dma_ring.runtime, "rank", 0)) if rank is None else rank
+        )
+        local_rows = int(sizes[local_rank])
+        out_shape = (local_rows, *inp.shape[1:])
+
+        src = inp if inp.is_contiguous() else inp.contiguous()
+        if not _is_dma_aligned_bytes(src):
+            src = src.clone()
+        copy_back = False
+        if out is None:
+            target = src.new_empty(out_shape)
+        elif local_rows > 0 and (
+            out.shape != out_shape
+            or out.dtype != src.dtype
+            or out.device != src.device
+            or not _is_dma_aligned_bytes(out)
+        ):
+            target = src.new_empty(out_shape)
+            copy_back = True
+        else:
+            target = out
+
+        try:
+            self.dma_ring.reduce_scatterv(
+                src.reshape(-1), shard_elems, out=target.reshape(-1)
+            )
+        except (RuntimeError, ValueError) as exc:
+            logger.warning_once(
+                "PCIe DMA ragged reduce_scatterv failed for sizes=%s dtype=%s (%s); "
+                "falling back.",
+                list(sizes),
+                inp.dtype,
+                exc,
+            )
+            return None
+        if copy_back and out is not None:
+            if local_rows > 0:
+                out.copy_(target)
+            return out
+        return target

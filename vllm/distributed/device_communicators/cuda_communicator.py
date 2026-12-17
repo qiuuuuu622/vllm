@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, overload
 
@@ -34,13 +35,17 @@ from .collectives.pcie import PCIE_DMA_ALL_REDUCE_MIN_BYTES
 from .collectives.selector import CollectiveSelector
 from .pcie_all_gatherv import (
     UniformAllGather,
+    pack_ragged_row_tensors,
     pack_zero_padded_scatter,
+    packed_ragged_row_bytes,
     pad_tensor_for_gather,
     unpack_padded_gathered,
+    unpack_ragged_row_tensors,
 )
 from .pcie_transport import (
     PcieCollectiveRouter,
     TransportContext,
+    _is_stream_capturing,
     dma_shard_capacities,
 )
 
@@ -1364,7 +1369,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and dim == 0
             and self.pcie.enabled
             and (
-                result := self._try_padded_dma_reduce_scatterv(
+                result := self._try_nonuniform_pcie_reduce_scatterv(
                     input_tensor, sizes, output
                 )
             )
@@ -1785,6 +1790,145 @@ class CudaCommunicator(DeviceCommunicatorBase):
         gathered_list = self._get_uniform_all_gather().gather(padded_tensors, context)
         return [unpack_padded_gathered(g, sizes, pad_rows) for g in gathered_list]
 
+    def _try_ragged_dma_reduce_scatterv(
+        self,
+        input_tensor: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if (
+            not envs.VLLM_PCIE_DMA_RAGGED_AG_RS
+            or not self.pcie.enabled
+            or _is_stream_capturing(input_tensor)
+        ):
+            return None
+        context = TransportContext.current()
+        return self.pcie.dma_scatterv(
+            input_tensor,
+            sizes,
+            context,
+            out=output,
+            rank=self.rank_in_group,
+        )
+
+    def _try_nonuniform_pcie_reduce_scatterv(
+        self,
+        input_tensor: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        context = TransportContext.current()
+        ring = self.pcie.dma_ring
+        dma_min = (
+            ring.sharded_min_bytes if (ring is not None and not ring.disabled) else 0
+        )
+        # (1) Keep fast PCIe IPC oneshot when small (< sharded_min_bytes).
+        prefer_ipc_small = (
+            self.pcie.has_ipc
+            and context is TransportContext.SM_FREE
+            and (dma_min <= 0 or input_tensor.nbytes < dma_min)
+        )
+        if prefer_ipc_small and (
+            result := self._try_padded_dma_reduce_scatterv(input_tensor, sizes, output)
+        ) is not None:
+            return result
+        # (2) Native ragged PCIe CE-DMA (zero padding waste, arbitrary skew).
+        if (
+            result := self._try_ragged_dma_reduce_scatterv(input_tensor, sizes, output)
+        ) is not None:
+            return result
+        # (3) Fall back to padded DMA when ragged DMA is unavailable/ineligible.
+        if not prefer_ipc_small:
+            return self._try_padded_dma_reduce_scatterv(input_tensor, sizes, output)
+        return None
+
+    def _try_ragged_dma_all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        sizes: list[int],
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if (
+            not envs.VLLM_PCIE_DMA_RAGGED_AG_RS
+            or not self.pcie.enabled
+            or should_nccl_symm_mem_ag_rs()
+        ):
+            return None
+        is_single = isinstance(input_, torch.Tensor)
+        tensors = [input_] if is_single else input_
+        if not tensors or _is_stream_capturing(tensors[0]):
+            return None
+        device = tensors[0].device
+        if any(
+            t.device != device or t.dim() < 1 or t.dtype.is_complex for t in tensors
+        ):
+            return None
+        context = TransportContext.current()
+        total_rows = sum(sizes)
+
+        if is_single:
+            t = tensors[0]
+            rb = math.prod(t.shape[1:]) * t.element_size()
+            if rb > 0 and rb % 16 == 0:
+                if not self.pcie.can_dma_gatherv(rb, sizes, context, device):
+                    return None
+                return self.pcie.dma_gatherv(t, sizes, context)
+            packed_rb = packed_ragged_row_bytes([t])
+            if packed_rb is None or not self.pcie.can_dma_gatherv(
+                packed_rb, sizes, context, device
+            ):
+                return None
+            packed, meta = pack_ragged_row_tensors([t])
+            gathered = self.pcie.dma_gatherv(packed, sizes, context)
+            if gathered is None:
+                return None
+            return unpack_ragged_row_tensors(gathered, meta, total_rows)[0]
+
+        packed_rb = packed_ragged_row_bytes(tensors)
+        if packed_rb is None or not self.pcie.can_dma_gatherv(
+            packed_rb, sizes, context, device
+        ):
+            return None
+        packed, meta = pack_ragged_row_tensors(tensors)
+        gathered = self.pcie.dma_gatherv(packed, sizes, context)
+        if gathered is None:
+            return None
+        return unpack_ragged_row_tensors(gathered, meta, total_rows)
+
+    def _try_nonuniform_pcie_all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        sizes: list[int],
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if not self.pcie.enabled:
+            return None
+        tensors = [input_] if isinstance(input_, torch.Tensor) else input_
+        if not tensors:
+            return None
+        context = TransportContext.current()
+        ring = self.pcie.dma_ring
+        dma_min = (
+            ring.sharded_min_bytes if (ring is not None and not ring.disabled) else 0
+        )
+        packed_rb = packed_ragged_row_bytes(tensors)
+        total_bytes = sum(sizes) * packed_rb if packed_rb is not None else 0
+        # (1) Keep fast PCIe IPC oneshot when small (< sharded_min_bytes).
+        prefer_ipc_small = (
+            self.pcie.has_ipc
+            and context is TransportContext.SM_FREE
+            and (dma_min <= 0 or total_bytes < dma_min)
+        )
+        if prefer_ipc_small and (
+            result := self._try_padded_dma_all_gatherv(input_, sizes)
+        ) is not None:
+            return result
+        # (2) Native ragged PCIe CE-DMA (packs multi-tensor AG into ONE call).
+        if (result := self._try_ragged_dma_all_gatherv(input_, sizes)) is not None:
+            return result
+        # (3) Fall back to padded DMA when ragged DMA is unavailable/ineligible.
+        if not prefer_ipc_small:
+            return self._try_padded_dma_all_gatherv(input_, sizes)
+        return None
+
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],
@@ -1797,7 +1941,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             sizes = None
         if sizes is not None:
             if (
-                result := self._try_padded_dma_all_gatherv(input_, sizes)
+                result := self._try_nonuniform_pcie_all_gatherv(input_, sizes)
             ) is not None:
                 return result
             return self._all_gatherv_fallback(input_, dim, sizes)

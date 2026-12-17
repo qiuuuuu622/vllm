@@ -53,6 +53,7 @@ from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.dp_prefill_pace import (
     PACE_ROW_SIZE,
     DPPrefillPacer,
+    default_dp_prefill_pace_chunk_unit,
     parse_dp_prefill_pace_config,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -605,7 +606,10 @@ class Scheduler(SchedulerInterface):
                 )
                 self.dp_prefill_pacer = DPPrefillPacer(
                     self,
-                    chunk_unit=envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS or 2048,
+                    chunk_unit=default_dp_prefill_pace_chunk_unit(
+                        self.max_num_scheduled_tokens,
+                        rdma_chunk_tokens=envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS,
+                    ),
                     config=pace_cfg,
                 )
                 logger.info_once(
@@ -4517,6 +4521,7 @@ class Scheduler(SchedulerInterface):
             pacer.on_dp_sync(
                 [row[offset:end] for row in scheduler_states] if valid else [],
                 idle=all_idle or not valid,
+                held=bool(hold is not None and hold.hold),
             )
             offset = end
         if sync_sd:

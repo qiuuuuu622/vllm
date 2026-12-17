@@ -138,6 +138,21 @@ def parse_dp_prefill_pace_config(raw: str) -> DPPrefillPaceConfig:
     return DPPrefillPaceConfig(**kwargs)
 
 
+def default_dp_prefill_pace_chunk_unit(
+    max_budget: int, *, rdma_chunk_tokens: int = 0
+) -> int:
+    """Resolve default `chunk_unit` when `DPPrefillPaceConfig.min_tokens == 0`.
+
+    Uses `rdma_chunk_tokens` when explicitly configured; otherwise scales to
+    `min(512, max(256, max_budget // 4))` so non-RDMA deployments (e.g. Track C
+    with `max_num_batched_tokens=2048`) pace at 512 rather than becoming a
+    no-op at 2048.
+    """
+    if rdma_chunk_tokens > 0:
+        return rdma_chunk_tokens
+    return min(512, max(256, max_budget // 4))
+
+
 class DPPrefillPacePolicy:
     """Pure deterministic cross-DP prefill chunk pacing policy.
 
@@ -177,7 +192,11 @@ class DPPrefillPacePolicy:
         self._solo_steps = 0
 
     def update(
-        self, rows: Sequence[Sequence[float]], *, dp_rank: int
+        self,
+        rows: Sequence[Sequence[float]],
+        *,
+        dp_rank: int,
+        suppress_solo_escalation: bool = False,
     ) -> tuple[int | None, str]:
         """Update `step_token_cap` from all ranks' rows and return `(cap, reason)`."""
         num_ranks = len(rows)
@@ -206,6 +225,9 @@ class DPPrefillPacePolicy:
         peer_pending_loads = sum(
             max(0.0, parsed[i].pending_loads) for i in range(num_ranks) if i != dp_rank
         )
+        peer_has_decodes = any(
+            parsed[i].has_decodes > 0.0 for i in range(num_ranks) if i != dp_rank
+        )
         peer_mean = sum(peer_demands) / len(peer_demands)
         active_ranks = sum(1 for d in demands if d > 0.0)
 
@@ -217,10 +239,14 @@ class DPPrefillPacePolicy:
             return None, "saturated"
 
         is_truly_solo = (
-            active_ranks == 1 and my_demand > 0.0 and peer_pending_loads <= 0.0
+            active_ranks == 1
+            and my_demand > 0.0
+            and peer_pending_loads <= 0.0
+            and not peer_has_decodes
         )
         if is_truly_solo:
-            self._solo_steps += 1
+            if not suppress_solo_escalation:
+                self._solo_steps += 1
         else:
             self._solo_steps = 0
 
@@ -230,6 +256,7 @@ class DPPrefillPacePolicy:
             reason = "peer_kv_load"
         elif (
             is_truly_solo
+            and not suppress_solo_escalation
             and self.config.solo_escalate_steps > 0
             and self._solo_steps > self.config.solo_escalate_steps
         ):
@@ -238,7 +265,12 @@ class DPPrefillPacePolicy:
             reason = "solo_escalate"
         else:
             floor_tokens = self.min_tokens
-            reason = "peer_skew" if peer_mean > 0.0 else "peer_idle"
+            if peer_mean > 0.0:
+                reason = "peer_skew"
+            elif peer_has_decodes:
+                reason = "peer_decode"
+            else:
+                reason = "peer_idle"
 
         raw_target = int(peer_mean * self.config.skew_ratio)
         if raw_target >= self.max_budget or floor_tokens >= self.max_budget:
@@ -358,14 +390,22 @@ class DPPrefillPacer:
             1.0 if has_decodes else 0.0,
         )
 
-    def on_dp_sync(self, rows: Sequence[Sequence[float]], *, idle: bool) -> None:
+    def on_dp_sync(
+        self,
+        rows: Sequence[Sequence[float]],
+        *,
+        idle: bool,
+        held: bool = False,
+    ) -> None:
         """Apply gathered DP rows from `sync_dp_state`; reset when all idle."""
         if idle:
             self.policy.reset()
             self._bypass_next_step = False
             return
         dp_rank = self._scheduler.parallel_config.data_parallel_rank
-        cap, reason = self.policy.update(rows, dp_rank=dp_rank)
+        cap, reason = self.policy.update(
+            rows, dp_rank=dp_rank, suppress_solo_escalation=held
+        )
         self._reasons[reason] = self._reasons.get(reason, 0) + 1
         if cap is not None:
             self._cap_sum += cap
