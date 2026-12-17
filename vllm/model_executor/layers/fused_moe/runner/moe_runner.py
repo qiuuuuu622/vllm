@@ -765,6 +765,27 @@ class MoERunner(MoERunnerInterface):
             and pf.supports_expert_pipeline_combine_accumulate()
         )
 
+    def _supports_agrs_pipeline_combine_shared(self) -> bool:
+        """Whether the AG/RS async pipeline can merge ``shared_experts`` output
+        in place after ``RS`` (unlocking deferred ``RS(last)`` overlap)."""
+        moe_kernel = self._quant_method.moe_kernel
+        if (
+            self._shared_experts is None
+            or self.routed_experts.quant_method.is_monolithic
+            or moe_kernel is None
+            or not isinstance(moe_kernel.impl, mk.FusedMoEKernelModularImpl)
+            or self.moe_config.tp_size != 1
+            or self.moe_config.is_sequence_parallel
+            or self.routed_scaling_factor != 1.0
+            or self.routed_output_transform is not None
+            or self.do_naive_dispatch_combine
+            or self.moe_config.pcp_size != 1
+            or self.moe_config.is_lora_enabled
+            or isinstance(self.router, ZeroExpertRouter)
+        ):
+            return False
+        return moe_kernel.impl.prepare_finalize.supports_agrs_pipeline()
+
     def supports_padded_output_rows(self) -> bool:
         """Whether `forward(..., output_row_multiple=...)` can emit a
         zero-padded `[round_up(m, row_multiple), H]` buffer in place."""
@@ -1136,6 +1157,12 @@ class MoERunner(MoERunnerInterface):
                 and modular_impl.prepare_finalize.supports_expert_pipeline()
                 else None
             )
+            agrs_pipe_pf = (
+                modular_impl.prepare_finalize
+                if modular_impl is not None
+                and modular_impl.prepare_finalize.supports_agrs_pipeline()
+                else None
+            )
             if chunk_pipe_pf is not None:
                 chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = True
                 chunk_pipe_pf._chunk_pipeline_defer_last_combine = (
@@ -1150,6 +1177,25 @@ class MoERunner(MoERunnerInterface):
                 )
             if expert_pipe_pf is not None:
                 expert_pipe_pf._expert_pipeline_accumulate_shared_output = True
+            if agrs_pipe_pf is not None:
+                can_combine_shared = (
+                    combine_shared_output
+                    and not accumulated_shared
+                    and self._supports_agrs_pipeline_combine_shared()
+                )
+                agrs_pipe_pf._agrs_pipeline_combine_shared = can_combine_shared
+                agrs_pipe_pf._agrs_pipeline_defer_last_combine = (
+                    self._defer_last_combine_to_next_mhc
+                    and (can_combine_shared or self._shared_experts is None)
+                    and not accumulated_shared
+                    and self.moe_config.tp_size == 1
+                    and not self.moe_config.is_sequence_parallel
+                    and self.moe_config.pcp_size == 1
+                    and self.routed_scaling_factor == 1.0
+                    and self.routed_output_transform is None
+                    and not self.do_naive_dispatch_combine
+                    and not isinstance(self.router, ZeroExpertRouter)
+                )
             if wave_pf is not None and waves_buf is not None:
                 wave_pf._precomputed_wave_ids = (topk_ids, waves_buf)
             try:
@@ -1174,6 +1220,9 @@ class MoERunner(MoERunnerInterface):
                     expert_defer_pf._expert_pipeline_pre_engram_layer = False
                 if expert_pipe_pf is not None:
                     expert_pipe_pf._expert_pipeline_accumulate_shared_output = False
+                if agrs_pipe_pf is not None:
+                    agrs_pipe_pf._agrs_pipeline_combine_shared = False
+                    agrs_pipe_pf._agrs_pipeline_defer_last_combine = False
                 if wave_pf is not None:
                     wave_pf._precomputed_wave_ids = None
             if output_container is not None:
@@ -1286,6 +1335,7 @@ class MoERunner(MoERunnerInterface):
             self.supports_accumulate_into_shared_output()
             or self._supports_chunk_pipeline_accumulate_shared_output()
             or self._supports_expert_pipeline_accumulate_shared_output()
+            or self._supports_agrs_pipeline_combine_shared()
         )
         effective_row_multiple = (
             output_row_multiple
