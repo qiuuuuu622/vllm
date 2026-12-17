@@ -436,6 +436,7 @@ if TYPE_CHECKING:
     VLLM_FAST_DP_SYNC: bool = False
     VLLM_FAST_DP_SYNC_FORCE_VIRTUAL_NODES: int = 0
     VLLM_DSPARK_FUSED_MARKOV: bool = True
+    VLLM_DSPARK_MARKOV_W2_QUANT: str = ""
     VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT: bool = False
     VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE: bool = True
     VLLM_DSV41_OVERLAP_INDEXER_WQ_B: int = 0
@@ -3349,6 +3350,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSPARK_FUSED_MARKOV": lambda: (
         os.environ.get("VLLM_DSPARK_FUSED_MARKOV", "1").strip().lower()
         not in ("0", "false", "no", "off")
+    ),
+    # Opt-in post-load quantization for DSpark markov_w2 [VOCAB, RANK]:
+    # "" / "bf16" (default) or "fp8" (per-row symmetric E4M3 + FP32 scale).
+    "VLLM_DSPARK_MARKOV_W2_QUANT": lambda: os.environ.get(
+        "VLLM_DSPARK_MARKOV_W2_QUANT", ""
     ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": lambda: (
         os.environ.get("VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT", "0").strip().lower()

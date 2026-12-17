@@ -352,6 +352,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "projections (unregistered).",
     "VLLM_BF16_SAMPLER": "BF16 top-k/top-p sampler kernels.",
     "VLLM_DSPARK_FUSED_MARKOV": "Fused DSpark Markov draft kernel on SM120.",
+    "VLLM_DSPARK_MARKOV_W2_QUANT": (
+        "Post-load quantization mode of DSpark markov_w2 (bf16 or per-row fp8)."
+    ),
     "VLLM_DSV4_FUSED_TOPK_EPLB_SPLIT": "Fused DeepSeek-V4 top-k routing with the EPLB "
     "split.",
     "VLLM_SPARSE_INDEXER_GROUPED_CANDIDATE_DECODE": "Grouped candidate path of the sparse "

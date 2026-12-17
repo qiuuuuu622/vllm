@@ -82,7 +82,12 @@ from .model import (
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
 )
-from .ops.fused_markov import FusedMarkovSampler
+from .ops.fused_markov import (
+    FusedMarkovSampler,
+    markov_bias_from_fp8,
+    markov_w2_quant_mode,
+    quantize_markov_w2_fp8,
+)
 from .ops.mhc import (
     ampere_all_reduce_ready,
     boundary_all_reduce,
@@ -754,24 +759,90 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return self.model.markov_head.embed(token_ids)
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
+        fp8_pair = self.markov_bias_weight_fp8()
+        if fp8_pair is not None:
+            w_fp8, w_scale = fp8_pair
+            return markov_bias_from_fp8(markov_embed, w_fp8, w_scale)
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
+
+    def _plain_markov_processor(self) -> bool:
+        processor = self.logits_processor
+        return (
+            processor.scale == 1.0
+            and processor.soft_cap is None
+            and not processor.logits_as_input
+            and processor.head_dtype in (None, torch.bfloat16)
+        )
 
     def markov_bias_weight(self) -> torch.Tensor | None:
         """The `[vocab, rank]` matrix `markov_bias` multiplies by, for the
         vocabulary-sharded Markov chain, when `markov_bias` is a plain BF16
         product with it (else None)."""
         head = self.model.markov_head.markov_w2
-        processor = self.logits_processor
         if (
             not isinstance(head.quant_method, UnquantizedEmbeddingMethod)
             or head.weight.dtype != torch.bfloat16
-            or processor.scale != 1.0
-            or processor.soft_cap is not None
-            or processor.logits_as_input
-            or processor.head_dtype not in (None, torch.bfloat16)
+            or head.weight.numel() == 0
+            or not self._plain_markov_processor()
         ):
             return None
         return head.weight
+
+    def markov_bias_weight_fp8(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Per-row FP8 E4M3 `(weight [vocab, rank], row_scale [vocab])` when
+        `VLLM_DSPARK_MARKOV_W2_QUANT=fp8` materialized quantized `markov_w2`."""
+        head = self.model.markov_head.markov_w2
+        w_fp8 = getattr(head, "_markov_w2_fp8", None)
+        w_scale = getattr(head, "_markov_w2_fp8_scale", None)
+        if (
+            not isinstance(w_fp8, torch.Tensor)
+            or not isinstance(w_scale, torch.Tensor)
+            or w_fp8.numel() == 0
+            or w_fp8.dtype != torch.float8_e4m3fn
+            or w_scale.dtype != torch.float32
+            or not self._plain_markov_processor()
+        ):
+            return None
+        return w_fp8, w_scale
+
+    def _maybe_quantize_markov_w2(self) -> None:
+        """Quantize `markov_w2` once post-load when `VLLM_DSPARK_MARKOV_W2_QUANT=fp8`
+        and release the BF16 weight storage (~32.6 MB VRAM saved)."""
+        if markov_w2_quant_mode() != "fp8":
+            return
+        if (
+            decode_backend(self.vllm_config) == "latency_specialized"
+            or envs.VLLM_DSPARK_VOCAB_SHARDED_VERIFY
+        ):
+            return
+        head = self.model.markov_head.markov_w2
+        existing = getattr(head, "_markov_w2_fp8", None)
+        if isinstance(existing, torch.Tensor) and existing.numel() > 0:
+            return
+        weight = self.markov_bias_weight()
+        if weight is None or weight.dim() != 2 or weight.is_meta:
+            return
+        before_mb = weight.nbytes / (1024 * 1024)
+        w_fp8, w_scale = quantize_markov_w2_fp8(weight.data)
+        head.register_buffer("_markov_w2_fp8", w_fp8)
+        head.register_buffer("_markov_w2_fp8_scale", w_scale)
+        # Release the 66.2 MB BF16 tensor while preserving dtype/device metadata.
+        head.weight = nn.Parameter(
+            torch.empty(
+                (0, weight.shape[1]),
+                dtype=weight.dtype,
+                device=weight.device,
+            ),
+            requires_grad=False,
+        )
+        after_mb = (w_fp8.nbytes + w_scale.nbytes) / (1024 * 1024)
+        logger.info_once(
+            "DSpark markov_w2 quantized to per-row FP8 E4M3: "
+            "shape=%s (%.1f -> %.1f MB)",
+            tuple(w_fp8.shape),
+            before_mb,
+            after_mb,
+        )
 
     def compute_confidence(
         self, head_hidden: torch.Tensor, markov_embed: torch.Tensor
@@ -798,6 +869,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 )
             if device is not None:
                 sampler.materialize(device)
+        self._maybe_quantize_markov_w2()
         if is_weights_pre_processed():
             return
         from vllm.model_executor.model_loader.weight_snapshot import (
