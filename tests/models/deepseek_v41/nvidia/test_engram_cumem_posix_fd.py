@@ -355,6 +355,101 @@ def test_share_host_table_posix_fd_peer_failure_falls_back_cleanly(
     assert len(drv.unmapped_addrs) > 0
 
 
+def test_share_host_table_posix_fd_per_numa_local_replicas(monkeypatch, tmp_path):
+    """per_numa=True creates one 100%-local 2 MiB cuMem replica per NUMA node."""
+    drv = _FakeDriver(support_fabric=False)
+    drv.rank_to_numa = {0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 1}
+    _patch_env(monkeypatch, drv, tmp_path, chunk_bytes=4096)
+    monkeypatch.setattr(eft, "FD_BATCH_SIZE", 2)
+    num_bytes = 5 * 4096 - 17
+    world = 8
+    grp = _FakeGroup(world)
+    results: list = [None] * world
+
+    def worker(rank: int):
+        drv.current_rank = rank
+        results[rank] = eft.share_host_table(
+            num_bytes,
+            grp.make_rank(rank),
+            per_numa=True,
+            local_numa=drv.rank_to_numa[rank],
+        )
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert all(r is not None for r in results)
+    for host, gpu in results:
+        assert host.shape == (num_bytes,)
+        assert gpu.shape == (num_bytes,)
+    assert list(tmp_path.iterdir()) == []
+    assert drv._handles == {}
+    assert len(drv.set_access_calls) == world
+    # 5 chunks created on NUMA 0 (by rank 0) + 5 chunks on NUMA 1 (by rank 4).
+    chunk_numas = drv.created_numa_nodes[-10:]
+    assert chunk_numas.count(0) == 5
+    assert chunk_numas.count(1) == 5
+    # Every rank grants host access ONLY to its own local NUMA node (0% cross-NUMA).
+    per_rank_host_numas: dict[int, list[int]] = {}
+    for _, _, access in drv.set_access_calls:
+        dev_ids = [
+            a.location.id
+            for a in access
+            if a.location.type == drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        ]
+        host_numas = sorted(
+            a.location.id
+            for a in access
+            if a.location.type == drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+        )
+        assert len(dev_ids) == 1
+        per_rank_host_numas[dev_ids[0]] = host_numas
+    for r in range(world):
+        assert per_rank_host_numas[r] == [drv.rank_to_numa[r]]
+
+
+def test_share_host_table_posix_fd_per_numa_failure_cleans_up(monkeypatch, tmp_path):
+    """If one NUMA leader fails cuMem alloc, all ranks clean up without deadlock."""
+    drv = _FakeDriver(support_fabric=False)
+    drv.rank_to_numa = {0: 0, 1: 0, 2: 1, 3: 1}
+    _patch_env(monkeypatch, drv, tmp_path, chunk_bytes=4096)
+    orig_create = eft._create_table
+
+    def _fail_numa1(num_bytes, handle_type, *, numa_nodes, need_peer_export):
+        if numa_nodes == (1,):
+            raise MemoryError("simulated NUMA 1 reserve shortfall")
+        return orig_create(
+            num_bytes,
+            handle_type,
+            numa_nodes=numa_nodes,
+            need_peer_export=need_peer_export,
+        )
+
+    monkeypatch.setattr(eft, "_create_table", _fail_numa1)
+    world = 4
+    grp = _FakeGroup(world)
+    results: list = ["sentinel"] * world
+
+    def worker(rank: int):
+        drv.current_rank = rank
+        results[rank] = eft.share_host_table(
+            8192, grp.make_rank(rank), per_numa=True, local_numa=drv.rank_to_numa[rank]
+        )
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert results == [None, None, None, None]
+    assert list(tmp_path.iterdir()) == []
+    assert drv._handles == {}
+
+
 def test_numa_maps_parsing_and_shared_thp_warning_threshold(
     monkeypatch, tmp_path, caplog
 ):

@@ -220,15 +220,23 @@ def _receive_fds(path: str, count: int) -> list[int]:
     return fds
 
 
+def _gather_group_numa_nodes(
+    group: GroupCoordinator, local_numa: int | None = None
+) -> list[int]:
+    """Collect each rank's host NUMA node across `group`."""
+    node = _gpu_numa_node() if local_numa is None else int(local_numa)
+    if group.world_size <= 1:
+        return [node]
+    gathered: list[int | None] = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, node, group=group.cpu_group)
+    return [int(n) if n is not None and n >= 0 else node for n in gathered]
+
+
 def _group_numa_nodes(group: GroupCoordinator) -> tuple[int, ...]:
     """Collect sorted unique host NUMA nodes across all ranks in the group."""
-    local_numa = _gpu_numa_node()
-    if group.world_size <= 1:
-        return (local_numa,)
-    gathered: list[int | None] = [None] * group.world_size
-    torch.distributed.all_gather_object(gathered, local_numa, group=group.cpu_group)
-    unique = sorted({int(n) for n in gathered if n is not None and n >= 0})
-    return tuple(unique) if unique else (local_numa,)
+    rank_numas = _gather_group_numa_nodes(group)
+    unique = sorted(set(rank_numas))
+    return tuple(unique) if unique else (rank_numas[0],)
 
 
 def _create_table(
@@ -362,16 +370,27 @@ def _gpu_view(address: int, num_bytes: int, owner: object = None) -> torch.Tenso
 
 
 def share_host_table(
-    num_bytes: int, group: GroupCoordinator
+    num_bytes: int,
+    group: GroupCoordinator,
+    *,
+    per_numa: bool = False,
+    local_numa: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Map one table on every rank of a node-local group, or None on all of them.
+    """Map one host-NUMA cuMem table on every rank of a node-local group, or
+    None on all of them.
 
-    Rank 0 creates the table and shares its handles (FABRIC broadcast or
-    POSIX_FD over a Unix domain socket); the others import and map them.
-    Returns CPU and GPU uint8 views of the table.
+    When `per_numa=False` (or all ranks share one NUMA node), rank 0 creates
+    one table striped across the group's NUMA nodes and shares its handles
+    (FABRIC broadcast or POSIX_FD over a Unix domain socket).
+
+    When `per_numa=True` and the group spans multiple NUMA nodes, each host
+    NUMA node's leader rank creates one full 100%-local 2 MiB cuMem copy and
+    shares its handles only with peers on the same NUMA node, giving both
+    2 MiB GPU huge pages and 0% cross-socket xGMI/UPI Engram reads.
     """
     handles: list = []
     fds: list[int] = []
+    local_table: ExportedHostTable | None = None
     table: ExportedHostTable | None = None
     error: str | None = None
     server: socket.socket | None = None
@@ -381,19 +400,44 @@ def share_host_table(
     )
     if not group.broadcast_object(enabled):
         return None
-    numa_nodes: tuple[int, ...] = ()
+    rank_numas: list[int] = []
+    unique_numas: tuple[int, ...] = ()
     try:
-        numa_nodes = _group_numa_nodes(group)
+        rank_numas = _gather_group_numa_nodes(group, local_numa=local_numa)
+        unique_numas = tuple(sorted(set(rank_numas)))
     except Exception as exc:
-        if group.rank_in_group == 0:
-            error = describe_error(exc)
+        error = describe_error(exc)
+
+    use_per_numa = per_numa and len(unique_numas) > 1
+    if error is None:
+        if use_per_numa:
+            my_numa = rank_numas[group.rank_in_group]
+            members = [r for r, n in enumerate(rank_numas) if n == my_numa]
+            leader_rank = members[0]
+            is_leader = group.rank_in_group == leader_rank
+            target_numas: tuple[int, ...] = (my_numa,)
+            num_peers = len(members) - 1
+            sock_name = f"fds_numa{my_numa}"
+        else:
+            leader_rank = 0
+            is_leader = group.rank_in_group == 0
+            target_numas = unique_numas
+            num_peers = group.world_size - 1
+            sock_name = "fds"
+    else:
+        leader_rank = 0
+        is_leader = False
+        target_numas = ()
+        num_peers = 0
+        sock_name = "fds"
+
     if (
-        group.rank_in_group == 0
+        is_leader
         and error is None
         and (handle_type := host_memory_handle_type()) is not None
     ):
         try:
-            need_peers = group.world_size > 1
+            need_peers = num_peers > 0
             (
                 handles,
                 fds,
@@ -403,7 +447,7 @@ def share_host_table(
             ) = _create_table(
                 num_bytes,
                 handle_type,
-                numa_nodes=numa_nodes,
+                numa_nodes=target_numas,
                 need_peer_export=need_peers,
             )
             socket_path = ""
@@ -411,11 +455,11 @@ def share_host_table(
                 directory = tempfile.mkdtemp(prefix="vllm_engram_", dir=SHM_PATH)
                 server = socket.socket(socket.AF_UNIX)
                 server.settimeout(SOCKET_TIMEOUT_S)
-                socket_path = os.path.join(directory, "fds")
+                socket_path = os.path.join(directory, sock_name)
                 server.bind(socket_path)
-                server.listen(group.world_size)
-            table = ExportedHostTable(
-                numa_nodes=numa_nodes,
+                server.listen(num_peers + 1)
+            local_table = ExportedHostTable(
+                numa_nodes=target_numas,
                 padded_bytes=padded_bytes,
                 granularity=granularity,
                 handle_kind="fabric" if handle_type == FABRIC_HANDLE else "posix_fd",
@@ -424,13 +468,35 @@ def share_host_table(
             )
         except Exception as exc:
             error = describe_error(exc)
-    table, error = group.broadcast_object((table, error))
+
+    if use_per_numa:
+        gathered_tables: list[tuple[ExportedHostTable | None, str | None]] = [
+            (None, None)
+        ] * group.world_size
+        torch.distributed.all_gather_object(
+            gathered_tables, (local_table, error), group=group.cpu_group
+        )
+        create_errors = [
+            f"EDP rank {r}: {err}" for r, (_, err) in enumerate(gathered_tables) if err
+        ]
+        if create_errors:
+            error = "; ".join(create_errors)
+            table = None
+        else:
+            table = gathered_tables[leader_rank][0]
+            if table is None:
+                error = (
+                    f"NUMA leader rank {leader_rank} did not export a cuMem host table"
+                )
+    else:
+        table, error = group.broadcast_object((local_table, error))
+
     views = None
     try:
         if table is not None:
             if table.handle_kind == "posix_fd" and table.socket_path:
                 if server is not None:
-                    _send_fds(server, group.world_size - 1, fds)
+                    _send_fds(server, num_peers, fds)
                 else:
                     count = len(_chunk_ranges(table.padded_bytes))
                     fds = _receive_fds(table.socket_path, count)
@@ -447,15 +513,28 @@ def share_host_table(
     if table is not None:
         if not (error := gather_errors(group, error)):
             if group.rank_in_group == 0:
-                logger.info(
-                    "Engram host table mapped via cuMem (%s): %.2f GiB on NUMA %s "
-                    "(%d KiB GPU pages, %d chunks)",
-                    table.handle_kind.upper(),
-                    table.padded_bytes / 2**30,
-                    list(table.numa_nodes),
-                    table.granularity // 1024,
-                    len(_chunk_ranges(table.padded_bytes)),
-                )
+                if use_per_numa:
+                    logger.info(
+                        "Engram host table mapped via cuMem (%s, per-NUMA): "
+                        "%.2f GiB x %d NUMA nodes %s (%d KiB GPU pages, "
+                        "%d chunks/node)",
+                        table.handle_kind.upper(),
+                        table.padded_bytes / 2**30,
+                        len(unique_numas),
+                        list(unique_numas),
+                        table.granularity // 1024,
+                        len(_chunk_ranges(table.padded_bytes)),
+                    )
+                else:
+                    logger.info(
+                        "Engram host table mapped via cuMem (%s): %.2f GiB on NUMA %s "
+                        "(%d KiB GPU pages, %d chunks)",
+                        table.handle_kind.upper(),
+                        table.padded_bytes / 2**30,
+                        list(table.numa_nodes),
+                        table.granularity // 1024,
+                        len(_chunk_ranges(table.padded_bytes)),
+                    )
             return views
         views = None
     if error and group.rank_in_group == 0:

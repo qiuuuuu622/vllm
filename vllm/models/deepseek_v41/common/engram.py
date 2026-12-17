@@ -1413,15 +1413,22 @@ class DPSharedEngramStorage:
             self._is_writer = group.rank_in_group == 0
 
         views = None
-        if not per_numa:
-            if current_platform.is_cuda():
-                from vllm.models.deepseek_v41.nvidia.ops import engram_fabric_table
+        if current_platform.is_cuda():
+            from vllm.models.deepseek_v41.nvidia.ops import engram_fabric_table
 
+            if per_numa:
+                views = engram_fabric_table.share_host_table(
+                    num_bytes,
+                    group,
+                    per_numa=True,
+                    local_numa=numa_info.numa_node if numa_info is not None else None,
+                )
+            else:
                 views = engram_fabric_table.share_host_table(num_bytes, group)
-            elif current_platform.is_rocm():
-                from vllm.models.deepseek_v41.amd.ops import engram_host_table
+        elif not per_numa and current_platform.is_rocm():
+            from vllm.models.deepseek_v41.amd.ops import engram_host_table
 
-                views = engram_host_table.share_host_table(num_bytes, group)
+            views = engram_host_table.share_host_table(num_bytes, group)
         # The GPU maps cuMem host memory with 2M pages, /dev/shm with smaller ones.
         self.huge_pages = views is not None
         # Weight cache daemons serve a /dev/shm table to engines by this file.
