@@ -494,6 +494,27 @@ def _valid_output_buffer(inp: torch.Tensor, out: torch.Tensor, world_size: int) 
     return max(in_begin, out_begin) >= min(in_end, out_end)
 
 
+def _valid_rs_output_buffer(
+    inp: torch.Tensor, out: torch.Tensor, world_size: int
+) -> bool:
+    """Whether `out` is a valid non-overlapping 16-byte-aligned RS output."""
+    if (
+        not out.is_cuda
+        or not out.is_contiguous()
+        or out.dtype != inp.dtype
+        or out.device != inp.device
+        or inp.shape[0] % world_size != 0
+        or out.shape != (inp.shape[0] // world_size, inp.shape[1])
+        or out.data_ptr() % 16 != 0
+    ):
+        return False
+    in_begin = inp.data_ptr()
+    in_end = in_begin + inp.numel() * inp.element_size()
+    out_begin = out.data_ptr()
+    out_end = out_begin + out.numel() * out.element_size()
+    return max(in_begin, out_begin) >= min(in_end, out_end)
+
+
 def _convert_width_to_dtype(
     width: int, elem_dtype: torch.dtype | None, target_dtype: torch.dtype | None
 ) -> int | None:
@@ -739,6 +760,9 @@ class FlashInferPcieIpcAllReduce:
         all_gather_reduce_scatter: bool = False,
         ar_codec: str | None = None,
         rs_codec: str = "bf16",
+        *,
+        ag_rs_only: bool = False,
+        env_var: str = "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC",
     ) -> None:
         self.disabled = True
         self.group = group
@@ -748,6 +772,7 @@ class FlashInferPcieIpcAllReduce:
         self.rank = dist.get_rank(group)
         self.workspace: Any | None = None
         self.ag_rs_requested = all_gather_reduce_scatter
+        self.ag_rs_only = ag_rs_only
         self.ag_workspace: Any | None = None
         self.rs_workspace: Any | None = None
         self.hidden_dim = 0
@@ -771,9 +796,9 @@ class FlashInferPcieIpcAllReduce:
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
         self.disabled = not _eligible(
-            "all-reduce",
-            "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC",
-            _pcie_ipc_available,
+            "reduce-scatter" if ag_rs_only else "all-reduce",
+            env_var,
+            _pcie_ipc_ag_rs_available if ag_rs_only else _pcie_ipc_available,
             self.rank,
             self.world_size,
             tune_group,
@@ -781,7 +806,42 @@ class FlashInferPcieIpcAllReduce:
 
     @property
     def initialized(self) -> bool:
-        return not self.disabled and self.workspace is not None
+        return not self.disabled and bool(self._workspaces())
+
+    def setup_reduce_scatter_only(
+        self,
+        *,
+        hidden_dim: int,
+        dtype: torch.dtype,
+        capture_sizes: Sequence[int],
+        tune_cache: Path,
+        rs_widths: Iterable[int] = (),
+        pynccl_comm: Any | None = None,
+        envelope_timer: TimerFn | None = None,
+        dma_ring: "PcieDmaRing | None" = None,
+    ) -> None:
+        """Allocate and calibrate ONLY the PCIe IPC reduce-scatter workspace
+        (used on TP=1 DP groups so no unused all-reduce slab is allocated)."""
+        if self.disabled or self.rs_workspace is not None:
+            return
+        if dtype not in _SUPPORTED_DTYPES:
+            self.disabled = True
+            return
+        batches = tuple(sorted({int(size) for size in capture_sizes if size > 0}))
+        if not batches:
+            self.disabled = True
+            return
+        self.hidden_dim = int(hidden_dim)
+        self.dtype = dtype
+        widths_tuple = tuple(sorted({self.hidden_dim, *(int(w) for w in rs_widths)}))
+        self._setup_all_gather_reduce_scatter(
+            batches,
+            tune_cache,
+            rs_widths=widths_tuple,
+            pynccl_comm=pynccl_comm,
+            envelope_timer=envelope_timer,
+            dma_ring=dma_ring,
+        )
 
     def setup(
         self,
@@ -1259,9 +1319,45 @@ class FlashInferPcieIpcAllReduce:
                 return False
         return bool(workspace.supports(inp))
 
-    def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
+    def allows_reduce_scatter_shape(self, local_rows: int, width: int) -> bool:
+        """Collective-deterministic shape check for PCIe IPC reduce-scatter."""
+        workspace = self.rs_workspace
+        if (
+            self.disabled
+            or workspace is None
+            or self.dtype is None
+            or not _stream_compatible(workspace, self.device)
+            or local_rows <= 0
+            or width <= 0
+            or (width * self.dtype.itemsize) % 16 != 0
+        ):
+            return False
+        shard_numel = local_rows * width
+        max_numel = getattr(workspace, "max_numel", None)
+        if isinstance(max_numel, int) and shard_numel > max_numel:
+            return False
+        if getattr(workspace, "int8_enabled", False) and (
+            width % 128 != 0 or shard_numel % 128 != 0
+        ):
+            return False
+        rs_envelope = getattr(self, "rs_envelope", None)
+        if rs_envelope and (dec := rs_envelope.get(width)) is not None:
+            return dec.allows(local_rows)
+        rs_max_rows = getattr(self, "rs_max_rows", None)
+        if rs_max_rows:
+            return local_rows <= rs_max_rows.get(width, 0)
+        return width == self.hidden_dim
+
+    def reduce_scatter(
+        self, inp: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         assert self.rs_workspace is not None
-        return self.rs_workspace.reduce_scatter(inp)
+        if out is None:
+            return self.rs_workspace.reduce_scatter(inp)
+        if _valid_rs_output_buffer(inp, out, self.world_size):
+            return self.rs_workspace.reduce_scatter(inp, out=out)
+        result = self.rs_workspace.reduce_scatter(inp)
+        return out.copy_(result)
 
     def _resolve_dispatch_codec(self, inp: torch.Tensor) -> str | None:
         """Select wire codec (`"bf16"` / `"int8"`) for a validated 2D tensor."""
@@ -1313,6 +1409,27 @@ class FlashInferPcieIpcAllReduce:
         if workspace.supports(inp, codec=fallback):
             return fallback
         return None
+
+    def allows_gather_row_bytes(self, row_bytes: int, rows: int) -> bool:
+        """Collective-deterministic shape check for PCIe IPC all-gather."""
+        if (
+            self.disabled
+            or self.workspace is None
+            or self.dtype is None
+            or not _stream_compatible(self.workspace, self.device)
+            or rows <= 0
+            or row_bytes <= 0
+            or row_bytes % self.dtype.itemsize != 0
+        ):
+            return False
+        width = row_bytes // self.dtype.itemsize
+        max_numel = getattr(self.workspace, "max_numel", None)
+        if isinstance(max_numel, int) and rows * width > max_numel:
+            return False
+        ag_envelope = getattr(self, "ag_envelope", None)
+        if ag_envelope and (dec := ag_envelope.get(width)) is not None:
+            return dec.allows(rows)
+        return rows <= self.max_rows.get(width, 0)
 
     def should_use(
         self, inp: torch.Tensor, *, context: TransportContext | None = None
@@ -1492,6 +1609,8 @@ class FlashInferPcieIpcAllGather:
         group: ProcessGroup,
         tune_group: ProcessGroup,
         device: int | str | torch.device,
+        *,
+        env_var: str = "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC",
     ) -> None:
         self.group = group
         self.tune_group = tune_group
@@ -1507,7 +1626,7 @@ class FlashInferPcieIpcAllGather:
         self.max_rows: dict[int, int] = {}
         self.disabled = not _eligible(
             "all-gather",
-            "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC",
+            env_var,
             _pcie_ipc_ag_rs_available,
             self.rank,
             self.world_size,
@@ -1620,6 +1739,27 @@ class FlashInferPcieIpcAllGather:
         if row_bytes % self.dtype.itemsize:
             return None
         return row_bytes // self.dtype.itemsize
+
+    def allows_gather_row_bytes(self, row_bytes: int, rows: int) -> bool:
+        """Collective-deterministic shape check for PCIe IPC all-gather."""
+        if (
+            self.disabled
+            or self.workspace is None
+            or self.dtype is None
+            or not _stream_compatible(self.workspace, self.device)
+            or rows <= 0
+            or row_bytes <= 0
+            or row_bytes % self.dtype.itemsize != 0
+        ):
+            return False
+        width = row_bytes // self.dtype.itemsize
+        max_numel = getattr(self.workspace, "max_numel", None)
+        if isinstance(max_numel, int) and rows * width > max_numel:
+            return False
+        ag_envelope = getattr(self, "ag_envelope", None)
+        if ag_envelope and (dec := ag_envelope.get(width)) is not None:
+            return dec.allows(rows)
+        return rows <= self.max_rows.get(width, 0)
 
     def should_use(
         self,
@@ -1861,8 +2001,137 @@ def _tpc_shares_tp_pcie_ipc(tp_group: Any) -> bool:
     return _group_shares_tp_pcie_ipc(tp_group, parallel_state._TPC)
 
 
+def dp_all_gather_widths(
+    models: Iterable[torch.nn.Module],
+    dtype: torch.dtype,
+    hidden_size: int,
+) -> set[int]:
+    """Packed row widths (in `dtype` elements) for TP=1 DP MoE `all_gatherv`.
+
+    `UniformAllGather` packs `[a1q, topk_weights, topk_ids, (a1q_scale)]` into
+    one 16-byte-aligned byte buffer per layer (or `[topk_weights, topk_ids,
+    (a1q_scale)]` when `a1q` alone takes `PcieDmaRing`). Intentionally omits
+    unpacked `a1q` widths so multi-tensor MoE dispatches stay fused into one
+    PCIe IPC collective instead of splitting per tensor.
+    """
+    itemsize = dtype.itemsize
+    if hidden_size <= 0 or itemsize <= 0 or (hidden_size * itemsize) % 16 != 0:
+        return set()
+    top_ks: set[int] = set()
+    for model in models:
+        cfg = getattr(model, "config", None)
+        for attr in ("num_experts_per_tok", "dspark_num_experts_per_tok"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and val > 0:
+                top_ks.add(val)
+        for module in model.modules():
+            tk = getattr(module, "top_k", None)
+            if isinstance(tk, int) and tk > 0:
+                top_ks.add(tk)
+            router = getattr(module, "router", None)
+            rtk = getattr(router, "top_k", None) if router is not None else None
+            if isinstance(rtk, int) and rtk > 0:
+                top_ks.add(rtk)
+    if not top_ks:
+        top_ks.add(8)
+
+    align = 16
+    a1_bf16_bytes = ((hidden_size * itemsize + align - 1) // align) * align
+    a1_fp8_bytes = ((hidden_size + align - 1) // align) * align
+    mxfp8_scale_bytes = (
+        ((hidden_size // 32 + align - 1) // align) * align
+        if hidden_size % 128 == 0
+        else 0
+    )
+
+    widths: set[int] = set()
+    for k in sorted(top_ks):
+        tk_bytes = ((4 * k + align - 1) // align) * align
+        # BF16 dispatch: [a1_bf16, topk_weights, topk_ids] and routing-only aux.
+        for total_bytes in (a1_bf16_bytes + 2 * tk_bytes, 2 * tk_bytes):
+            if total_bytes % 16 == 0 and total_bytes % itemsize == 0:
+                widths.add(total_bytes // itemsize)
+        # MXFP8 dispatch: [a1q_fp8, topk_weights, topk_ids, a1q_scale] and aux.
+        if mxfp8_scale_bytes > 0:
+            for total_bytes in (
+                a1_fp8_bytes + 2 * tk_bytes + mxfp8_scale_bytes,
+                2 * tk_bytes + mxfp8_scale_bytes,
+            ):
+                if total_bytes % 16 == 0 and total_bytes % itemsize == 0:
+                    widths.add(total_bytes // itemsize)
+    return widths
+
+
+def _warmup_dp_flashinfer_pcie_ipc(
+    worker: "Worker",
+    *,
+    capture_sizes: Sequence[int],
+    tune_dir: Path,
+    dtype: torch.dtype,
+    models: Sequence[torch.nn.Module],
+) -> None:
+    """Initialize owned PCIe IPC AG + RS workspaces on a single-node TP=1 DP group."""
+    from vllm.distributed import parallel_state
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    dp_group = parallel_state._DP
+    if dp_group is None or dp_group.world_size <= 1:
+        return
+    communicator = dp_group.device_communicator
+    if not isinstance(communicator, CudaCommunicator) or not getattr(
+        communicator, "_owns_fi_pcie_ipc_comms", False
+    ):
+        return
+    ar_comm = communicator.fi_pcie_ipc_ar_comm
+    ag_comm = communicator.fi_pcie_ipc_ag_comm
+    if not any(c is not None and not c.disabled for c in (ar_comm, ag_comm)):
+        return
+
+    ranks = "-".join(str(rank) for rank in dp_group.ranks)
+    hidden_dim = worker.model_config.get_hidden_size()
+    pynccl_comm = communicator.pynccl_comm
+    dma_ring = communicator.pcie_dma_ring
+    if dma_ring is not None and dma_ring.disabled:
+        dma_ring = None
+    sharded_min = getattr(dma_ring, "sharded_min_bytes", 0)
+    sharded_dma = (
+        dma_ring
+        if (
+            dma_ring is not None
+            and isinstance(sharded_min, int)
+            and not isinstance(sharded_min, bool)
+            and sharded_min > 0
+        )
+        else None
+    )
+    if ar_comm is not None and not ar_comm.disabled:
+        ar_comm.setup_reduce_scatter_only(
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            capture_sizes=capture_sizes,
+            tune_cache=tune_dir / f"pcie_ipc_allreduce_dp_{ranks}.json",
+            rs_widths=(hidden_dim,),
+            pynccl_comm=pynccl_comm,
+            dma_ring=sharded_dma,
+        )
+    if ag_comm is not None and not ag_comm.disabled:
+        dp_widths = dp_all_gather_widths(models, dtype, hidden_dim)
+        ag_comm.setup(
+            widths=dp_widths,
+            dtype=dtype,
+            capture_sizes=capture_sizes,
+            tune_cache=tune_dir / f"pcie_ipc_dp_allgather_{ranks}.json",
+            max_shard_bytes=_WORKSPACE_MAX_SHARD_BYTES,
+            pynccl_comm=pynccl_comm,
+            dma_ring=sharded_dma,
+        )
+
+
 def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
-    """Initialize the TP (and shared-DCP) PCIe IPC collectives before capture."""
+    """Initialize TP (and shared-DCP / TP=1 DP) PCIe IPC collectives before capture."""
+    from vllm.distributed import parallel_state
     from vllm.distributed.device_communicators.cuda_communicator import (
         CudaCommunicator,
     )
@@ -1878,12 +2147,33 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
 
     warmup_pcie_ipc_vocab_all_to_all(tp_group)
     communicator = tp_group.device_communicator
-    if not isinstance(communicator, CudaCommunicator):
-        return
-    ar_comm = communicator.fi_pcie_ipc_ar_comm
-    ag_comm = communicator.fi_pcie_ipc_ag_comm
-    comms = [c for c in (ar_comm, ag_comm) if c is not None and not c.disabled]
-    if not comms:
+    tp_ar_comm = (
+        communicator.fi_pcie_ipc_ar_comm
+        if isinstance(communicator, CudaCommunicator)
+        else None
+    )
+    tp_ag_comm = (
+        communicator.fi_pcie_ipc_ag_comm
+        if isinstance(communicator, CudaCommunicator)
+        else None
+    )
+    tp_comms = [c for c in (tp_ar_comm, tp_ag_comm) if c is not None and not c.disabled]
+
+    dp_group = parallel_state._DP
+    dp_comm = (
+        dp_group.device_communicator
+        if dp_group is not None and dp_group.world_size > 1
+        else None
+    )
+    has_dp_comms = (
+        isinstance(dp_comm, CudaCommunicator)
+        and getattr(dp_comm, "_owns_fi_pcie_ipc_comms", False)
+        and any(
+            c is not None and not c.disabled
+            for c in (dp_comm.fi_pcie_ipc_ar_comm, dp_comm.fi_pcie_ipc_ag_comm)
+        )
+    )
+    if not tp_comms and not has_dp_comms:
         return
 
     runner = worker.model_runner
@@ -1908,72 +2198,86 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     # directory per cache root, so a new release or configuration reuses them.
     tune_dir = flashinfer_autotune_root() / "pcie_ipc"
     tune_dir.mkdir(parents=True, exist_ok=True)
-    ranks = "-".join(str(rank) for rank in tp_group.ranks)
     dtype = worker.model_config.dtype
     # The draft model of speculative decoding runs collectives too.
     draft = getattr(getattr(runner, "speculator", None), "model", None)
     models = [runner.model]
     if isinstance(draft, torch.nn.Module):
         models.append(draft)
-    dcp_shares_tp = _dcp_shares_tp_pcie_ipc(tp_group)
-    tpc_shares_tp = _tpc_shares_tp_pcie_ipc(tp_group)
-    pynccl_comm = communicator.pynccl_comm
-    # Collectives time against the DMA ring where the ring takes over.
-    dma_ring = communicator.pcie_dma_ring
-    if dma_ring is not None and dma_ring.disabled:
-        dma_ring = None
-    owns_dma_ring = getattr(communicator, "_owns_pcie_dma_ring", True)
-    ar_min = getattr(dma_ring, "all_reduce_min_bytes", 0)
-    sharded_min = getattr(dma_ring, "sharded_min_bytes", 0)
-    has_ar_dma = (
-        dma_ring is not None
-        and owns_dma_ring
-        and isinstance(ar_min, int)
-        and not isinstance(ar_min, bool)
-        and ar_min > 0
-    )
-    has_sharded_dma = (
-        dma_ring is not None
-        and isinstance(sharded_min, int)
-        and not isinstance(sharded_min, bool)
-        and sharded_min > 0
-    )
-    ar_dma_ring = dma_ring if (has_ar_dma or has_sharded_dma) else None
-    ag_dma_ring = dma_ring if has_sharded_dma else None
-    if ar_comm is not None:
-        rs_widths = dcp_reduce_scatter_widths(models, dtype) if dcp_shares_tp else set()
-        ar_comm.setup(
-            hidden_dim=worker.model_config.get_hidden_size(),
-            dtype=dtype,
-            capture_sizes=capture_sizes,
-            tune_cache=tune_dir / f"pcie_ipc_allreduce_tp_{ranks}.json",
-            widths=all_reduce_widths(models),
-            rs_widths=rs_widths,
-            pynccl_comm=pynccl_comm,
-            dma_ring=ar_dma_ring,
-        )
-    if ag_comm is not None:
-        from vllm.config import CUDAGraphMode
 
-        cudagraph_mode = getattr(
-            worker.vllm_config.compilation_config, "cudagraph_mode", None
+    if tp_comms:
+        assert isinstance(communicator, CudaCommunicator)
+        ranks = "-".join(str(rank) for rank in tp_group.ranks)
+        dcp_shares_tp = _dcp_shares_tp_pcie_ipc(tp_group)
+        tpc_shares_tp = _tpc_shares_tp_pcie_ipc(tp_group)
+        pynccl_comm = communicator.pynccl_comm
+        # Collectives time against the DMA ring where the ring takes over.
+        dma_ring = communicator.pcie_dma_ring
+        if dma_ring is not None and dma_ring.disabled:
+            dma_ring = None
+        owns_dma_ring = getattr(communicator, "_owns_pcie_dma_ring", True)
+        ar_min = getattr(dma_ring, "all_reduce_min_bytes", 0)
+        sharded_min = getattr(dma_ring, "sharded_min_bytes", 0)
+        has_ar_dma = (
+            dma_ring is not None
+            and owns_dma_ring
+            and isinstance(ar_min, int)
+            and not isinstance(ar_min, bool)
+            and ar_min > 0
         )
-        include_dcp_prefill = cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
-        ag_comm.setup(
-            widths=all_gather_widths(
-                models,
-                dtype,
-                include_dcp=dcp_shares_tp,
-                include_dcp_prefill=include_dcp_prefill,
-                include_tpc=tpc_shares_tp,
-            ),
-            dtype=dtype,
+        has_sharded_dma = (
+            dma_ring is not None
+            and isinstance(sharded_min, int)
+            and not isinstance(sharded_min, bool)
+            and sharded_min > 0
+        )
+        ar_dma_ring = dma_ring if (has_ar_dma or has_sharded_dma) else None
+        ag_dma_ring = dma_ring if has_sharded_dma else None
+        if tp_ar_comm is not None:
+            rs_widths = (
+                dcp_reduce_scatter_widths(models, dtype) if dcp_shares_tp else set()
+            )
+            tp_ar_comm.setup(
+                hidden_dim=worker.model_config.get_hidden_size(),
+                dtype=dtype,
+                capture_sizes=capture_sizes,
+                tune_cache=tune_dir / f"pcie_ipc_allreduce_tp_{ranks}.json",
+                widths=all_reduce_widths(models),
+                rs_widths=rs_widths,
+                pynccl_comm=pynccl_comm,
+                dma_ring=ar_dma_ring,
+            )
+        if tp_ag_comm is not None:
+            from vllm.config import CUDAGraphMode
+
+            cudagraph_mode = getattr(
+                worker.vllm_config.compilation_config, "cudagraph_mode", None
+            )
+            include_dcp_prefill = cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            tp_ag_comm.setup(
+                widths=all_gather_widths(
+                    models,
+                    dtype,
+                    include_dcp=dcp_shares_tp,
+                    include_dcp_prefill=include_dcp_prefill,
+                    include_tpc=tpc_shares_tp,
+                ),
+                dtype=dtype,
+                capture_sizes=capture_sizes,
+                tune_cache=tune_dir / f"pcie_ipc_tp_allgather_{ranks}.json",
+                max_shard_bytes=_all_gather_workspace_max_shard_bytes(
+                    include_dcp=dcp_shares_tp,
+                    world_size=tp_ag_comm.world_size,
+                ),
+                pynccl_comm=pynccl_comm,
+                dma_ring=ag_dma_ring,
+            )
+
+    if has_dp_comms:
+        _warmup_dp_flashinfer_pcie_ipc(
+            worker,
             capture_sizes=capture_sizes,
-            tune_cache=tune_dir / f"pcie_ipc_tp_allgather_{ranks}.json",
-            max_shard_bytes=_all_gather_workspace_max_shard_bytes(
-                include_dcp=dcp_shares_tp,
-                world_size=ag_comm.world_size,
-            ),
-            pynccl_comm=pynccl_comm,
-            dma_ring=ag_dma_ring,
+            tune_dir=tune_dir,
+            dtype=dtype,
+            models=models,
         )

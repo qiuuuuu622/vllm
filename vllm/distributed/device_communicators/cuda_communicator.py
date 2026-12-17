@@ -54,6 +54,21 @@ logger = init_logger(__name__)
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
+def _resolve_ag_rs_pcie_dma_min_bytes() -> int:
+    """Resolve PCIe DMA ring AG/RS floor in bytes.
+
+    `VLLM_AG_RS_PCIE_DMA_MIN_KB` (> 0) overrides `VLLM_AG_RS_PCIE_DMA_MIN_MB`;
+    0 preserves `VLLM_AG_RS_PCIE_DMA_MIN_MB << 20`.
+    """
+    if envs.VLLM_BATCH_INVARIANT:
+        return 0
+    min_kb = int(envs.VLLM_AG_RS_PCIE_DMA_MIN_KB)
+    if min_kb > 0:
+        return min_kb << 10
+    min_mb = int(envs.VLLM_AG_RS_PCIE_DMA_MIN_MB)
+    return (min_mb << 20) if min_mb > 0 else 0
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     _NOOP_PCIE_ROUTER: ClassVar[PcieCollectiveRouter] = PcieCollectiveRouter(0)
     pcie: PcieCollectiveRouter = _NOOP_PCIE_ROUTER
@@ -94,6 +109,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if vllm_config is not None
             else None
         )
+        ag_rs_dma_min_bytes = _resolve_ag_rs_pcie_dma_min_bytes()
+        dp_ipc_requested = (
+            envs.VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         is_intranode_dp_only = False
         if (
             group_kind == "dp"
@@ -103,7 +123,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size in (2, 4, 8)
             and current_platform.is_cuda()
             and not envs.VLLM_BATCH_INVARIANT
-            and envs.VLLM_AG_RS_PCIE_DMA_MIN_MB > 0
+            and (ag_rs_dma_min_bytes > 0 or dp_ipc_requested)
             and self.cpu_group is not None
         ):
             from vllm.distributed import parallel_state
@@ -117,13 +137,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_flashinfer_pcie_ipc_dp_ag_rs = bool(
+                is_intranode_dp_only and dp_ipc_requested
+            )
             use_aiter_allreduce = False
             dma_allreduce_min_bytes = 0
             # DCP and token-parallel groups mirror TP's ranks, so their gathers
             # and scatters share TP's PCIe DMA ring; single-node TP=1 DP groups
             # own a dedicated sharded PCIe DMA ring for AG/RS MoE dispatch/combine.
-            dma_ag_rs_min_mb = (
-                envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
+            dma_ag_rs_min_bytes = (
+                ag_rs_dma_min_bytes
                 if (group_kind in ("dcp", "tpc") or is_intranode_dp_only)
                 and not envs.VLLM_BATCH_INVARIANT
                 else 0
@@ -157,14 +180,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
+            use_flashinfer_pcie_ipc_dp_ag_rs = False
             dma_allreduce_min_bytes = (
                 PCIE_DMA_ALL_REDUCE_MIN_BYTES
                 if comm_config.pcie_dma_all_reduce and not envs.VLLM_BATCH_INVARIANT
                 else 0
             )
-            dma_ag_rs_min_mb = (
-                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
-            )
+            dma_ag_rs_min_bytes = ag_rs_dma_min_bytes
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
                 use_custom_allreduce
@@ -258,13 +280,38 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
             self._owns_fi_pcie_ipc_comms = True
+        elif (
+            use_flashinfer_pcie_ipc_dp_ag_rs
+            and self.world_size > 1
+            and self.device_group is not None
+        ):
+            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
+                all_gather_reduce_scatter=False,
+                rs_codec=(
+                    config.kernel_config.pcie_ipc_rs_codec
+                    if config is not None
+                    else "bf16"
+                ),
+                ag_rs_only=True,
+                env_var="VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC",
+            )
+            self.fi_pcie_ipc_ag_comm = FlashInferPcieIpcAllGather(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
+                env_var="VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC",
+            )
+            self._owns_fi_pcie_ipc_comms = True
         elif group_kind in ("dcp", "tpc"):
             self._maybe_share_tp_pcie_ipc()
 
         dbo_ag_subfloor_bytes = 0
         if (
             group_kind in ("tp", "dcp", "tpc")
-            and dma_ag_rs_min_mb > 0
+            and dma_ag_rs_min_bytes > 0
             and not envs.VLLM_BATCH_INVARIANT
         ):
             from vllm.distributed.device_communicators.pcie_dma_ring import (
@@ -273,11 +320,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
             dbo_ag_subfloor_bytes = resolve_pcie_dma_dbo_ag_subfloor_bytes(
                 envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB,
-                dma_ag_rs_min_mb << 20,
+                dma_ag_rs_min_bytes,
                 dbo_min_kb_is_set=envs.is_set("VLLM_AG_PCIE_DMA_DBO_MIN_KB"),
             )
         if (
-            (dma_allreduce_min_bytes > 0 or dma_ag_rs_min_mb > 0)
+            (dma_allreduce_min_bytes > 0 or dma_ag_rs_min_bytes > 0)
             and current_platform.is_cuda()
             and self.world_size > 1
             and self.device_group is not None
@@ -285,8 +332,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             shared_dma_ring = (
                 group_kind in ("dcp", "tpc")
                 and dma_allreduce_min_bytes == 0
-                and dma_ag_rs_min_mb > 0
-                and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_mb << 20)
+                and dma_ag_rs_min_bytes > 0
+                and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_bytes)
             )
             if not shared_dma_ring and group_kind != "tpc":
                 from vllm.distributed.device_communicators import pcie_dma_ring
@@ -299,7 +346,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
                 replay_numels: tuple[int, ...] = ()
                 shard_numels: tuple[int, ...] = ()
-                shard_min_bytes = dma_ag_rs_min_mb << 20
+                shard_min_bytes = dma_ag_rs_min_bytes
                 if dbo_ag_subfloor_bytes > 0 and shard_min_bytes > 0:
                     shard_min_bytes = min(shard_min_bytes, dbo_ag_subfloor_bytes)
                 if (
@@ -331,14 +378,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
                 dma_rs_codec = (
                     ""
-                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_mb <= 0
+                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_bytes <= 0
                     else envs.VLLM_RS_PCIE_DMA_CODEC
                 )
                 dma_kwargs: dict[str, Any] = {
                     "group": self.device_group,
                     "device": self.device,
                     "all_reduce_min_bytes": dma_allreduce_min_bytes,
-                    "sharded_min_bytes": dma_ag_rs_min_mb << 20,
+                    "sharded_min_bytes": dma_ag_rs_min_bytes,
                     "max_bytes": dma_max_bytes,
                     "replay_numels": replay_numels,
                     "shard_numels": shard_numels,
@@ -1181,9 +1228,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             sizes is None
             and dim == 0
-            and self.pcie.dma_ring is not None
+            and self.pcie.enabled
             and (
-                result := self.pcie.dma_scatter(
+                result := self.pcie.reduce_scatter(
                     input_tensor, TransportContext.current(), output
                 )
             )
@@ -1194,7 +1241,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             sizes is not None
             and dim == 0
-            and self.pcie.dma_ring is not None
+            and self.pcie.enabled
             and (
                 result := self._try_padded_dma_reduce_scatterv(
                     input_tensor, sizes, output
@@ -1569,14 +1616,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
         sizes: list[int],
         output: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        if not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS or self.pcie.dma_ring is None:
+        if not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS or not self.pcie.enabled:
             return None
         context = TransportContext.current()
         pad_rows = self.pcie.pad_nonuniform_scatter_rows(input_tensor, sizes, context)
         if pad_rows is None:
             return None
         padded_in = pack_zero_padded_scatter(input_tensor, sizes, pad_rows)
-        padded_out = self.pcie.dma_scatter(padded_in, context)
+        padded_out = self.pcie.reduce_scatter(padded_in, context)
         if padded_out is None:
             return None
         local_rows = sizes[self.rank_in_group]
@@ -1595,7 +1642,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor | list[torch.Tensor] | None:
         if (
             not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
-            or self.pcie.dma_ring is None
+            or not self.pcie.enabled
             or should_nccl_symm_mem_ag_rs()
         ):
             return None

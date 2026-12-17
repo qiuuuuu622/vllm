@@ -291,10 +291,14 @@ COMPILE_FACTORS: dict[str, str] = {
     # Collectives.
     "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC": "FlashInfer PCIe IPC all-gather "
     "and reduce-scatter for TP: selects the collective implementation.",
+    "VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC": "FlashInfer PCIe IPC all-gather "
+    "and reduce-scatter for single-node TP=1 DP groups.",
     "VLLM_PCIE_DMA_MAX_MB": "Capacity of the PCIe DMA ring for TP collectives; "
     "kept as a factor conservatively.",
     "VLLM_AG_RS_PCIE_DMA_MIN_MB": "Size from which TP all-gather and "
     "reduce-scatter use the PCIe DMA ring; kept as a factor conservatively.",
+    "VLLM_AG_RS_PCIE_DMA_MIN_KB": "KiB floor overriding "
+    "VLLM_AG_RS_PCIE_DMA_MIN_MB for PCIe DMA ring AG/RS.",
     "VLLM_AG_PCIE_DMA_DBO_MIN_KB": "DMA ring floor for all-gathers under DBO; "
     "kept as a factor conservatively.",
     "VLLM_RS_PCIE_DMA_CODEC": "Codec of DMA-ring reduce-scatters: changes "

@@ -537,8 +537,8 @@ def _build_sm120_masked_low_m_opt_template(
     opt_mode: str,
 ) -> dict[str, Any] | None:
     """Build and SMEM/reg-validate a 2-CTA/SM narrow-BN template for low-M
-    `GROUPED_MASKED` (`valid_shape_m <= VLLM_HUMMING_MASKED_LOW_M_MAX_M`,
-    `num_experts <= 64`)."""
+    `GROUPED_MASKED` / `GROUPED_CONTIGUOUS`
+    (`valid_shape_m <= VLLM_HUMMING_MASKED_LOW_M_MAX_M`, `num_experts <= 64`)."""
     shape_k = int(getattr(layer_config, "shape_k", 0) or 0)
     is_deep_k_w13 = shape_k >= 4096
     if opt_mode == "bn64" and is_deep_k_w13:
@@ -745,7 +745,8 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     if (
         enable_decode
         and low_m_opt_active
-        and gemm_type == HummingGemmType.GROUPED_MASKED
+        and gemm_type
+        in (HummingGemmType.GROUPED_MASKED, HummingGemmType.GROUPED_CONTIGUOUS)
         and num_experts <= _SM120_MASKED_LOW_M_OPT_MAX_EXPERTS
     ):
         masked_low_m_opt_template = _build_sm120_masked_low_m_opt_template(

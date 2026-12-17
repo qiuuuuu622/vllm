@@ -231,14 +231,26 @@ def test_humming_masked_low_m_opt_bn128_and_gates(monkeypatch):
     w13_e96 = _run_refine(num_experts=96, shape_n=4608, shape_k=5120)
     assert _lookup(w13_e96, 48)["block_shape"] == (16, 256, 64)
 
-    # GROUPED_CONTIGUOUS does not apply GROUPED_MASKED low-M override.
+    # GROUPED_CONTIGUOUS (Track C HummingGroupedExperts) receives the same
+    # low-M narrow-BN override for valid_shape_m <= MAX_M and stays stock above.
     gc_e48 = _run_refine(
         num_experts=48,
         shape_n=4608,
         shape_k=5120,
         gemm_type=_FakeGemmType.GROUPED_CONTIGUOUS,
     )
-    assert _lookup(gc_e48, 48)["block_shape"] == (16, 256, 64)
+    assert _lookup(gc_e48, 32)["block_shape"] == (16, 128, 128)
+    assert _lookup(gc_e48, 48)["block_shape"] == (16, 128, 128)
+    assert _lookup(gc_e48, 49)["block_shape"] == (16, 256, 64)
+
+    # INDEXED does not apply GROUPED_MASKED/GROUPED_CONTIGUOUS low-M override.
+    idx_e48 = _run_refine(
+        num_experts=48,
+        shape_n=4608,
+        shape_k=5120,
+        gemm_type=_FakeGemmType.INDEXED,
+    )
+    assert _lookup(idx_e48, 48)["block_shape"] == (16, 256, 64)
 
     # Fallback when shape_k % 128 != 0: lo <= 32 is NOT skipped for stg=6 upgrade.
     w2_k192 = _run_refine(num_experts=48, shape_n=5120, shape_k=192)

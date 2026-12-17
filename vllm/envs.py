@@ -554,10 +554,12 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 180
     VLLM_PCIE_DMA_MAX_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
+    VLLM_AG_RS_PCIE_DMA_MIN_KB: int = 0
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
     VLLM_RS_PCIE_DMA_CODEC: str = ""
     VLLM_PCIE_DMA_AR_CODEC: str = ""
@@ -3923,6 +3925,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_TP_AG_RS_USE_FLASHINFER_PCIE_IPC", "0"))
     ),
+    # Opt-in FlashInfer PCIe CUDA-IPC all-gather and reduce-scatter on
+    # single-node TP=1 DP groups (e.g. Track C DP8+EP8 allgather_reducescatter),
+    # replacing PyNccl SHM for small payloads below the PCIe DMA ring floor.
+    "VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC": lambda: bool(
+        int(os.getenv("VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
     # Split the sparse indexer's decode logits and top-k by request across the
     # tensor-parallel ranks (the index K cache is replicated, so every rank can
     # score any request) and all-gather the selected indices.
@@ -3948,6 +3956,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # startup calibration measured it faster than NCCL; 0 disables it.
     "VLLM_AG_RS_PCIE_DMA_MIN_MB": lambda: int(
         os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_MB", "0")
+    ),
+    # Optional KiB floor overriding VLLM_AG_RS_PCIE_DMA_MIN_MB when > 0
+    # (e.g. 256 sets the PCIe DMA ring AG/RS floor to 256 KiB instead of 1 MiB).
+    "VLLM_AG_RS_PCIE_DMA_MIN_KB": lambda: int(
+        os.getenv("VLLM_AG_RS_PCIE_DMA_MIN_KB", "0")
     ),
     # Subfloor in KiB for dim-0 all-gathers under dual-batch overlap (DBO)
     # compute contention on the FlashInfer B12X PCIe DMA ring. When unset and

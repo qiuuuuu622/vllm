@@ -468,7 +468,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
     if current_platform.is_cuda():
-        if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+        if (
+            envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
+            or envs.VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC
+        ):
             from vllm.distributed.device_communicators import (
                 flashinfer_pcie_ipc_all_reduce,
             )

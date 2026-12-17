@@ -352,13 +352,13 @@ class PcieDmaRing:
         ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
         logger.info_once(
             "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
-            "reduce-scatter / BF16 all-gather >= %d MiB "
+            "reduce-scatter / BF16 all-gather >= %g MiB "
             "(DBO AG subfloor=%d KiB; 0 = off)",
             max_bytes >> 20,
             ar_label,
             all_reduce_min_bytes / (1 << 20),
             self.rs_codec or "BF16",
-            sharded_min_bytes >> 20,
+            sharded_min_bytes / (1 << 20),
             sharded_subfloor_bytes >> 10,
         )
 

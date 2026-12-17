@@ -98,7 +98,14 @@ def dma_shard_capacities(
     top = min(hidden * rows, max_bytes // (2 * world_size))
     floor = max(256, min_bytes // (2 * world_size))
     capacities = {hidden * n for n in range(64, rows + 64, 64)}
-    for step, limit in ((64 << 10, 2 << 20), (128 << 10, 4 << 20), (256 << 10, top)):
+    steps: tuple[tuple[int, int], ...] = (
+        (64 << 10, 2 << 20),
+        (128 << 10, 4 << 20),
+        (256 << 10, top),
+    )
+    if floor < (64 << 10):
+        steps = ((16 << 10, 64 << 10), *steps)
+    for step, limit in steps:
         lo = max(step, -(-floor // step) * step)
         capacities.update(range(lo, min(limit, top) + 1, step))
     return tuple(sorted(n for n in capacities if n <= top))
@@ -387,26 +394,51 @@ class PcieCollectiveRouter:
             allow_subfloor=allow_subfloor,
         )
 
-    def reduce_scatter(
-        self, inp: torch.Tensor, context: TransportContext
+    def ipc_scatter(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         ar = self.ipc_all_reduce
         if (
-            ar is not None
-            and not envs.VLLM_BATCH_INVARIANT
-            and not current_platform.is_rocm()
-            and context is TransportContext.SM_FREE
-            and inp.numel() > 0
-            and inp.dim() >= 2
+            ar is None
+            or envs.VLLM_BATCH_INVARIANT
+            or current_platform.is_rocm()
+            or context is not TransportContext.SM_FREE
+            or not inp.is_contiguous()
+            or inp.numel() == 0
+            or inp.dim() < 2
+            or inp.shape[0] % self.world_size != 0
         ):
-            shard = (
-                inp if inp.dim() == 2 else inp.view(self.world_size * inp.shape[1], -1)
-            )
-            if ar.should_use_reduce_scatter(shard, context=context):
-                return ar.reduce_scatter(shard).view(
-                    (inp.shape[0] // self.world_size, *inp.shape[1:])
-                )
-        return self.dma_scatter(inp, context)
+            return None
+        out_shape = (inp.shape[0] // self.world_size, *inp.shape[1:])
+        if out is not None and (
+            not out.is_contiguous()
+            or out.shape != out_shape
+            or out.dtype != inp.dtype
+            or out.device != inp.device
+        ):
+            return None
+        shard = inp if inp.dim() == 2 else inp.view(inp.shape[0], -1)
+        if not ar.should_use_reduce_scatter(shard, context=context):
+            return None
+        if out is None:
+            return ar.reduce_scatter(shard).view(out_shape)
+        target = out if out.dim() == 2 else out.view(out.shape[0], -1)
+        ar.reduce_scatter(shard, target)
+        return out
+
+    def reduce_scatter(
+        self,
+        inp: torch.Tensor,
+        context: TransportContext,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        result = self.ipc_scatter(inp, context, out)
+        if result is not None:
+            return result
+        return self.dma_scatter(inp, context, out)
 
     def dma_scatter(
         self,
@@ -451,6 +483,18 @@ class PcieCollectiveRouter:
                 return None
         return None
 
+    def _ipc_allows_gather_row_bytes(
+        self, row_bytes: int, rows: int, device: torch.device
+    ) -> bool:
+        if not self.has_ipc or row_bytes <= 0 or rows <= 0:
+            return False
+        ag = self.ipc_all_gather
+        if ag is not None and getattr(ag, "device", None) == device:
+            allows_fn = getattr(ag, "allows_gather_row_bytes", None)
+            if callable(allows_fn) and allows_fn(row_bytes, rows):
+                return True
+        return False
+
     def pad_nonuniform_gather_rows(
         self,
         tensors: Sequence[torch.Tensor],
@@ -458,19 +502,27 @@ class PcieCollectiveRouter:
         context: TransportContext,
     ) -> int | None:
         """Collective-deterministic decision returning uniform `pad_rows` for
-        padded PCIe DMA `all_gatherv`, or `None` to fall back.
+        padded PCIe IPC / DMA `all_gatherv`, or `None` to fall back.
 
         Depends strictly on collective-identical metadata (`sizes`, per-tensor
-        `dtype`/`shape[1:]`/`device`, `context`, and `dma_ring` limits) — never
+        `dtype`/`shape[1:]`/`device`, `context`, and backend limits) — never
         on rank-local `shape[0]` or storage layout — so all ranks agree.
         """
         ring = self.dma_ring
+        dma_ready = (
+            ring is not None and not ring.disabled and ring.sharded_min_bytes > 0
+        )
+        ipc_ready = (
+            self.has_ipc
+            and context is TransportContext.SM_FREE
+            and self.ipc_all_gather is not None
+            and not getattr(self.ipc_all_gather, "disabled", True)
+            and getattr(self.ipc_all_gather, "workspace", None) is not None
+        )
         if (
             not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
             or envs.VLLM_BATCH_INVARIANT
-            or ring is None
-            or ring.disabled
-            or ring.sharded_min_bytes <= 0
+            or (not dma_ready and not ipc_ready)
             or not tensors
             or len(sizes) != self.world_size
             or any(s < 0 for s in sizes)
@@ -481,10 +533,15 @@ class PcieCollectiveRouter:
         if total_rows <= 0 or max_s <= 0:
             return None
 
+        target_device = (
+            ring.device
+            if dma_ready and ring is not None
+            else getattr(self.ipc_all_gather, "device", None)
+        )
         row_bytes_list: list[int] = []
         row_align = 1
         for t in tensors:
-            if t.dim() < 1 or t.device != ring.device or t.dtype.is_complex:
+            if t.dim() < 1 or t.device != target_device or t.dtype.is_complex:
                 return None
             rb = math.prod(t.shape[1:]) * t.element_size()
             if rb <= 0:
@@ -499,6 +556,27 @@ class PcieCollectiveRouter:
         if max_ratio > 0.0 and pad_rows * self.world_size > max_ratio * total_rows:
             return None
 
+        packed_rb = (
+            sum((rb + _DMA_BYTE_ALIGN - 1) & -_DMA_BYTE_ALIGN for rb in row_bytes_list)
+            if len(tensors) > 1
+            else row_bytes_list[0]
+        )
+        if ipc_ready and (
+            any(
+                self._ipc_allows_gather_row_bytes(rb, pad_rows, target_device)
+                for rb in row_bytes_list
+            )
+            or (
+                len(tensors) > 1
+                and self._ipc_allows_gather_row_bytes(
+                    packed_rb, pad_rows, target_device
+                )
+            )
+        ):
+            return pad_rows
+
+        if not dma_ready or ring is None:
+            return None
         max_bytes = ring.max_numel * 2
         curve = self._curve_for(ring, "all_gather")
         eff_allow, eff_subfloor = self._effective_ag_subfloor(context, False, 256 << 10)
@@ -517,9 +595,6 @@ class PcieCollectiveRouter:
             for rb in row_bytes_list
         )
         if not any_dma and len(tensors) > 1:
-            packed_rb = sum(
-                (rb + _DMA_BYTE_ALIGN - 1) & -_DMA_BYTE_ALIGN for rb in row_bytes_list
-            )
             packed_bytes = pad_rows * packed_rb * self.world_size
             any_dma = (
                 packed_bytes <= _NONUNIFORM_AG_PACK_DMA_MAX_BYTES
@@ -542,20 +617,35 @@ class PcieCollectiveRouter:
         context: TransportContext,
     ) -> int | None:
         """Collective-deterministic decision returning uniform `pad_rows` for
-        zero-padded PCIe DMA `reduce_scatterv`, or `None` to fall back."""
+        zero-padded PCIe IPC / DMA `reduce_scatterv`, or `None` to fall back."""
         ring = self.dma_ring
+        dma_ready = (
+            ring is not None and not ring.disabled and ring.sharded_min_bytes > 0
+        )
+        ar = self.ipc_all_reduce
+        ipc_ready = (
+            ar is not None
+            and not current_platform.is_rocm()
+            and context is TransportContext.SM_FREE
+            and not getattr(ar, "disabled", True)
+            and getattr(ar, "rs_workspace", None) is not None
+        )
         if (
             not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
             or envs.VLLM_BATCH_INVARIANT
-            or ring is None
-            or ring.disabled
-            or ring.sharded_min_bytes <= 0
+            or (not dma_ready and not ipc_ready)
             or inp.dim() < 1
             or inp.dtype != torch.bfloat16
-            or inp.device != ring.device
             or len(sizes) != self.world_size
             or any(s < 0 for s in sizes)
         ):
+            return None
+        target_device = (
+            ring.device
+            if dma_ready and ring is not None
+            else getattr(ar, "device", None)
+        )
+        if inp.device != target_device:
             return None
         total_rows = sum(sizes)
         max_s = max(sizes, default=0)
@@ -565,9 +655,11 @@ class PcieCollectiveRouter:
         if row_elems <= 0:
             return None
 
-        shard_align = (
-            _COMPRESSED_RS_SHARD_ALIGN if getattr(ring, "rs_codec", "") else 8
-        )
+        shard_align = 8
+        if dma_ready and ring is not None and getattr(ring, "rs_codec", ""):
+            shard_align = _COMPRESSED_RS_SHARD_ALIGN
+        if ipc_ready and ar is not None and getattr(ar, "rs_codec", "") == "int8":
+            shard_align = math.lcm(shard_align, _COMPRESSED_RS_SHARD_ALIGN)
         row_align = shard_align // math.gcd(row_elems, shard_align)
         pad_rows = ((max_s + row_align - 1) // row_align) * row_align
 
@@ -575,6 +667,13 @@ class PcieCollectiveRouter:
         if max_ratio > 0.0 and pad_rows * self.world_size > max_ratio * total_rows:
             return None
 
+        if ipc_ready and ar is not None:
+            allows_rs = getattr(ar, "allows_reduce_scatter_shape", None)
+            if callable(allows_rs) and allows_rs(pad_rows, row_elems):
+                return pad_rows
+
+        if not dma_ready or ring is None:
+            return None
         padded_full_bytes = pad_rows * self.world_size * row_elems * 2
         if padded_full_bytes > ring.max_numel * 2:
             return None
