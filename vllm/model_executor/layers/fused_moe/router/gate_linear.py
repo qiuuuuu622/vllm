@@ -375,6 +375,7 @@ class GateLinear(ReplicatedLinear):
             ensure_gate_workspace,
             ensure_zero_pdl_compiled,
             gate_mode,
+            gate_zero_elim_mode,
             register_sm120_gate_layer,
             supports_sm120_gate_gemm,
         )
@@ -390,7 +391,7 @@ class GateLinear(ReplicatedLinear):
         if mode in ("cute", "atomic") and weight.is_cuda:
             dev = int(weight.device.index or 0)
             ensure_gate_workspace(dev)
-            if mode == "atomic":
+            if mode == "atomic" and gate_zero_elim_mode() == "off":
                 ensure_zero_pdl_compiled(dev)
         logger.info_once(
             "D18 SM120 gate GEMM enabled (mode=%s, shape=%dx%d, out_fp32=%s).",

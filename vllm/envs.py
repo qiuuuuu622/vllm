@@ -362,6 +362,7 @@ if TYPE_CHECKING:
     VLLM_SM120_BF16_LMHEAD_AUTOTUNE: bool = False
     VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT: bool = False
     VLLM_SM120_GATE_GEMM: str = "atomic"
+    VLLM_SM120_GATE_GEMM_ZERO_ELIM: str = "off"
     VLLM_SM120_GATE_GEMM_MIN_M: int = 0
     VLLM_SM120_GATE_GEMM_MAX_DECODE_M: int = 384
     VLLM_SM120_GATE_GEMM_MIN_PREFILL_M: int = 3072
@@ -403,6 +404,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MASKED_PDL: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
+    VLLM_DSV41_TP_FAST_ROUTING_FUSED: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
     VLLM_DSV41_MHC_POST_CUTE: bool = False
     VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = True
@@ -3051,6 +3053,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "atomic"=deadlock-free atomic-FP32 split-K [default on SM120],
     # "cublaslt"=verified cuBLASLt tile=18 sk=12 fallback).
     "VLLM_SM120_GATE_GEMM": lambda: os.getenv("VLLM_SM120_GATE_GEMM", "atomic"),
+    # In-kernel split-K output zero-elimination for SM120 atomic-FP32 gate GEMM
+    # ("off"/"0"=separate PDL _zero_k [default], "1"/"prologue"=deadlock-free
+    # first-arrival CAS prologue-zero inside Sm120Bf16GateKernel, "k0_lean"=
+    # single-wave split_idx==0 prologue-zero with safe fallback to prologue).
+    "VLLM_SM120_GATE_GEMM_ZERO_ELIM": lambda: os.getenv(
+        "VLLM_SM120_GATE_GEMM_ZERO_ELIM", "off"
+    ),
     "VLLM_SM120_GATE_GEMM_MIN_M": lambda: int(
         os.getenv("VLLM_SM120_GATE_GEMM_MIN_M", "0")
     ),
@@ -3299,6 +3308,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SMEM-atomic block alignment) for Pure-TP8 SM120 decode up to 256 rows.
     "VLLM_DSV41_TP_FAST_ROUTING": lambda: (
         os.environ.get("VLLM_DSV41_TP_FAST_ROUTING", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Single-CTA fused FusedTopkAlign CuTe DSL kernel for Pure-TP8 SM120 decode
+    # (rows 32..128): eliminates the 2-kernel FastTopk -> FastAlign chain and
+    # global topk_ids round-trip with 0-ULP bitwise parity. Default OFF.
+    "VLLM_DSV41_TP_FAST_ROUTING_FUSED": lambda: (
+        os.environ.get("VLLM_DSV41_TP_FAST_ROUTING_FUSED", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # SM120 mHC PostCollapseV2Prefetch full-M Decode dispatch

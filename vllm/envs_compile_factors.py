@@ -223,6 +223,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT": "Replaces untied lm_head weight with NN view.",
     "VLLM_SM120_GATE_GEMM": "SM120 CuTe-DSL Persistent TMA Turnstile "
     "Split-K (or pinned cuBLASLt) BF16 router gate GEMM.",
+    "VLLM_SM120_GATE_GEMM_ZERO_ELIM": "In-kernel split-K output zero-elimination "
+    "for SM120 atomic-FP32 gate GEMM (eliminates separate _zero_k launch).",
     "VLLM_SM120_GATE_GEMM_MIN_M": "Minimum token count for D18 SM120 gate GEMM.",
     "VLLM_SM120_GATE_GEMM_AUTOTUNE": "Timed cuBLASLt autotune for D18 gate GEMM.",
     "VLLM_SM120_GATE_GEMM_AUX": "Also route _LowBatchReplicatedLinear above "
@@ -260,6 +262,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "Prefill in-place residual and chunk=1024.",
     "VLLM_DSV41_TP_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for "
     "Pure-TP8 decode up to 256 rows.",
+    "VLLM_DSV41_TP_FAST_ROUTING_FUSED": "Single-CTA fused FusedTopkAlign CuTe DSL "
+    "routing+alignment for Pure-TP8 SM120 decode (32..128 rows).",
     "VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux "
     "Decode dispatch and Prefill Engram in-place residual.",
     "VLLM_DSV41_MHC_POST_CUTE": "D24 SM120 CuTe DSL PostOnlyV2Prefetch "

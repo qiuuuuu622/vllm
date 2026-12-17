@@ -21,6 +21,7 @@ from contextlib import contextmanager
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     RoutingAlignment,
 )
@@ -30,8 +31,13 @@ from ..specialized_decode.moe.routed_expert_gemm import (
     _front_config,
     padding_mask,
 )
-import vllm.envs as envs
-from .fast_routing import ALIGN_THREADS, FAST_ROUTING_MAX_ROWS, fast_topk_align
+from .fast_routing import (
+    ALIGN_THREADS,
+    FAST_ROUTING_MAX_ROWS,
+    FUSED_FAST_ROUTING_MAX_ROWS,
+    fast_topk_align,
+    fused_topk_align,
+)
 from .topk_align import MAX_ROWS, topk_align
 
 
@@ -106,7 +112,12 @@ class RoutingFront:
             return given
         rows = router_logits.shape[0]
         fast_opt = envs.VLLM_DSV41_TP_FAST_ROUTING
-        max_rows = FAST_ROUTING_MAX_ROWS if fast_opt else MAX_ROWS
+        fused_opt = envs.VLLM_DSV41_TP_FAST_ROUTING_FUSED
+        max_rows = (
+            FAST_ROUTING_MAX_ROWS
+            if fast_opt
+            else (FUSED_FAST_ROUTING_MAX_ROWS if fused_opt else MAX_ROWS)
+        )
         if not 1 <= rows <= max_rows or router_logits.dtype != torch.float32:
             return None
         kernel = getattr(runner.routed_experts.quant_method, "moe_kernel", None)
@@ -118,6 +129,13 @@ class RoutingFront:
         block = block_size(rows, config.top_k)
         if block is None or (config.bias_vl is not None and input_ids is None):
             return None
+        use_fused = (
+            fused_opt
+            and 32 <= rows <= FUSED_FAST_ROUTING_MAX_ROWS
+            and router_logits.shape[1] <= ALIGN_THREADS
+            and router_logits.shape[1] % 32 == 0
+            and 1 <= config.top_k <= 32
+        )
         use_fast = (
             fast_opt
             and rows >= 32
@@ -125,7 +143,7 @@ class RoutingFront:
             and router_logits.shape[1] % 128 == 0
             and rows * config.top_k <= 2 * ALIGN_THREADS
         )
-        if not use_fast and rows > MAX_ROWS:
+        if not use_fused and not use_fast and rows > MAX_ROWS:
             return None
         is_padding = padding_mask(rows)
         if (
@@ -137,14 +155,45 @@ class RoutingFront:
             )
         ) or (is_padding is not None and is_padding.numel() < rows):
             return None
-        fn = fast_topk_align if use_fast else topk_align
-        weights, ids, sorted_ids, expert_ids, total = fn(
-            router_logits.contiguous(),
-            config,
-            block,
-            input_ids=input_ids,
-            is_padding=is_padding,
-        )
+        contiguous_logits = router_logits.contiguous()
+        result: (
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+            | None
+        ) = None
+        if use_fused:
+            result = fused_topk_align(
+                contiguous_logits,
+                config,
+                block,
+                input_ids=input_ids,
+                is_padding=is_padding,
+            )
+        if result is None:
+            if use_fast:
+                result = fast_topk_align(
+                    contiguous_logits,
+                    config,
+                    block,
+                    input_ids=input_ids,
+                    is_padding=is_padding,
+                )
+            elif rows <= MAX_ROWS:
+                result = topk_align(
+                    contiguous_logits,
+                    config,
+                    block,
+                    input_ids=input_ids,
+                    is_padding=is_padding,
+                )
+            else:
+                return None
+        weights, ids, sorted_ids, expert_ids, total = result
         experts.routing_alignment = RoutingAlignment(
             ids, block, sorted_ids, expert_ids, total
         )

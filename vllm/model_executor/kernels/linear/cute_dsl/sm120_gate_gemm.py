@@ -51,6 +51,7 @@ COUNTER_STRIDE_INTS = 64  # 256 B/tile: arr (+0 B) & done (+128 B) on distinct L
 DEFAULT_MAX_TILES = 4096
 DEFAULT_MAX_COUNTERS = DEFAULT_MAX_TILES * COUNTER_STRIDE_INTS
 DEFAULT_PARTIALS_FLOATS = 4 * 1024 * 1024  # 16 MiB persistent L2-hot scratch
+K0_LEAN_GREENCTX_SAFE_SMS = 156
 
 # ---------------------------------------------------------------------------
 # Env / Mode Parsing
@@ -58,7 +59,7 @@ DEFAULT_PARTIALS_FLOATS = 4 * 1024 * 1024  # 16 MiB persistent L2-hot scratch
 
 
 def gate_mode() -> str:
-    """Return normalized D18 gate mode: `'off'`, `'cute'`, or `'cublaslt'`."""
+    """Return normalized D18 gate mode (`off`/`cute`/`cublaslt`/`atomic`)."""
     raw = envs.VLLM_SM120_GATE_GEMM
     val = raw.strip().lower()
     if val in ("1", "true", "auto", "cute", "cutedsl", "streamk", "tma", "on"):
@@ -68,6 +69,50 @@ def gate_mode() -> str:
     if val in ("3", "atomic", "atomic_fp32", "d22"):
         return "atomic"
     return "off"
+
+
+def gate_zero_elim_mode() -> str:
+    """Return normalized in-kernel split-K zero-elimination mode for atomic gate GEMM.
+
+    Modes:
+      - `'off'` (default): separate PDL `_zero_k` launch before `Sm120Bf16GateKernel`.
+      - `'prologue'`: deadlock-free first-arrival CAS prologue-zero inside
+        `Sm120Bf16GateKernel` (safe for any SM count / 156-SM GreenCtx / multi-wave).
+      - `'k0_lean'`: single-wave `split_idx == 0` prologue-zero (auto-downgrades to
+        `'prologue'` when `total_work > min(sm_count, 156)`).
+    """
+    raw = envs.VLLM_SM120_GATE_GEMM_ZERO_ELIM.strip().lower()
+    if raw in ("1", "on", "true", "yes", "auto", "prologue"):
+        return "prologue"
+    if raw in ("k0_lean", "k0", "2"):
+        return "k0_lean"
+    return "off"
+
+
+def resolve_gate_zero_elim(
+    eff_atomic: bool,
+    *,
+    n: int,
+    total_work: int,
+    sm_count: int,
+    mode: str | None = None,
+) -> str:
+    """Resolve effective in-kernel zero-elimination mode for an atomic split-K call."""
+    if not eff_atomic or (n % 4) != 0:
+        return "off"
+    req = gate_zero_elim_mode() if mode is None else mode
+    if req == "off":
+        return "off"
+    if req == "k0_lean":
+        safe_sms = (
+            min(sm_count, K0_LEAN_GREENCTX_SAFE_SMS)
+            if sm_count >= K0_LEAN_GREENCTX_SAFE_SMS
+            else sm_count
+        )
+        if safe_sms > 0 and total_work <= safe_sms:
+            return "k0_lean"
+        return "prologue"
+    return "prologue"
 
 
 def _ll_bf16_cutoff(n: int, k: int) -> int:
@@ -1292,6 +1337,59 @@ def _build_sm120_gate_kernel_cls():
             ip=ip,
         )
 
+    @dsl_user_op
+    def _store_zero_v4(addr: Int64, *, loc=None, ip=None) -> None:
+        llvm.inline_asm(
+            None,
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "st.global.v4.u32 [$0], {0, 0, 0, 0};",
+            "l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _atomic_cas_u32(
+        addr: Int64, cmp_val: Uint32, new_val: Uint32, *, loc=None, ip=None
+    ) -> Uint32:
+        return Uint32(
+            llvm.inline_asm(
+                T.i32(),
+                [
+                    Int64(addr).ir_value(loc=loc, ip=ip),
+                    Uint32(cmp_val).ir_value(loc=loc, ip=ip),
+                    Uint32(new_val).ir_value(loc=loc, ip=ip),
+                ],
+                "atom.acq_rel.gpu.global.cas.b32 $0, [$1], $2, $3;",
+                "=r,l,r,r",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _store_release_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
+        llvm.inline_asm(
+            None,
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(value).ir_value(loc=loc, ip=ip),
+            ],
+            "st.release.gpu.global.u32 [$0], $1;",
+            "l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
     # Python 3.14 `inspect.signature` fix (`from __future__ import annotations`):
     # expose lazy CuTe-DSL imports & PTX ops in module globals before compile().
     globals().update(
@@ -1320,6 +1418,9 @@ def _build_sm120_gate_kernel_cls():
             "_atomic_ticket_u32": _atomic_ticket_u32,
             "_store_u32": _store_u32,
             "_red_add_f32": _red_add_f32,
+            "_store_zero_v4": _store_zero_v4,
+            "_atomic_cas_u32": _atomic_cas_u32,
+            "_store_release_u32": _store_release_u32,
         }
     )
 
@@ -1360,6 +1461,7 @@ def _build_sm120_gate_kernel_cls():
             cfg: Sm120GateTileConfig,
             use_coop: bool = False,
             use_atomic_fp32: bool = False,
+            atomic_zero_elim_mode: str = "off",
         ) -> None:
             self.n = int(n)
             self.k = int(k)
@@ -1368,6 +1470,18 @@ def _build_sm120_gate_kernel_cls():
             self.use_atomic_fp32 = bool(
                 use_atomic_fp32 and out_is_fp32 and cfg.split_k > 1
             )
+            if atomic_zero_elim_mode not in ("off", "prologue", "k0_lean"):
+                raise ValueError(
+                    f"Unsupported atomic_zero_elim_mode: {atomic_zero_elim_mode!r}"
+                )
+            self.atomic_zero_elim_mode = (
+                atomic_zero_elim_mode if self.use_atomic_fp32 else "off"
+            )
+            self.atomic_zero_elim = self.atomic_zero_elim_mode != "off"
+            if self.atomic_zero_elim and (self.n % 4) != 0:
+                raise ValueError(
+                    f"atomic_zero_elim requires N % 4 == 0, got N={self.n}"
+                )
             self.use_coop = bool(
                 use_coop and cfg.split_k > 1 and not self.use_atomic_fp32
             )
@@ -1449,6 +1563,40 @@ def _build_sm120_gate_kernel_cls():
                 ],
             }
             return cute.struct(SharedStorage)
+
+        @cute.jit
+        def _zero_output_tile_v4(
+            self, out_ptr, m_tile, n_tile, num_tokens, tidx
+        ):
+            """Coalesced 128-bit zeroing of FP32 `out[m_tile, n_tile]` tile."""
+            n_v4 = self.tile_n // 4
+            total_v4 = self.tile_m * n_v4
+            iters_v4 = total_v4 // self.num_compute_threads
+            full_m = (m_tile + Int32(1)) * Int32(self.tile_m) <= num_tokens
+            full_n = (n_tile + Int32(1)) * Int32(self.tile_n) <= Int32(self.n)
+            if full_m and full_n:
+                for iv in cutlass.range_constexpr(iters_v4):
+                    v_idx = tidx + Int32(iv * self.num_compute_threads)
+                    lm = v_idx // Int32(n_v4)
+                    ln4 = v_idx - lm * Int32(n_v4)
+                    gm_row = m_tile * Int32(self.tile_m) + lm
+                    gn_col = n_tile * Int32(self.tile_n) + ln4 * Int32(4)
+                    addr = out_ptr + (
+                        Int64(gm_row) * Int64(self.n) + Int64(gn_col)
+                    ) * Int64(4)
+                    _store_zero_v4(addr)
+            else:
+                for iv in cutlass.range_constexpr(iters_v4):
+                    v_idx = tidx + Int32(iv * self.num_compute_threads)
+                    lm = v_idx // Int32(n_v4)
+                    ln4 = v_idx - lm * Int32(n_v4)
+                    gm_row = m_tile * Int32(self.tile_m) + lm
+                    gn_col = n_tile * Int32(self.tile_n) + ln4 * Int32(4)
+                    if gm_row < num_tokens and gn_col < Int32(self.n):
+                        addr = out_ptr + (
+                            Int64(gm_row) * Int64(self.n) + Int64(gn_col)
+                        ) * Int64(4)
+                        _store_zero_v4(addr)
 
         @cute.jit
         def _atomic_add_output_f32(
@@ -1662,6 +1810,12 @@ def _build_sm120_gate_kernel_cls():
                 cute.group_modes(sB, 0, 2),
                 cute.group_modes(gB, 0, 2),
             )
+            if const_expr(self.atomic_zero_elim):
+                # Without a separate `_zero_k` barrier, wait once for the
+                # predecessor grid (e.g. mHC PostCollapseV2 writing `x` or
+                # reading a recycled `out` buffer, or a prior gate GEMM
+                # resetting `counters_ptr`) before TMA loads or prologue zero.
+                cute.arch.griddepcontrol_wait()
 
             if warp_idx < Int32(self.num_compute_warps):
                 consumer_state = pipeline.make_pipeline_state(
@@ -1712,6 +1866,49 @@ def _build_sm120_gate_kernel_cls():
                         n_tile = tile_idx // grid_m
                         m_tile = tile_idx - n_tile * grid_m
                     acc.fill(0.0)
+                    if const_expr(self.atomic_zero_elim):
+                        # Overlap tile zeroing behind K-tile 0 cold-L2 TMA load
+                        # while producer_warp is actively fetching sA/sB.
+                        pz_arr_addr = counters_ptr + Int64(
+                            tile_idx * Int32(COUNTER_STRIDE_INTS)
+                        ) * Int64(4)
+                        pz_done_addr = pz_arr_addr + Int64(128)
+                        if const_expr(self.atomic_zero_elim_mode == "prologue"):
+                            if tidx == Int32(0):
+                                old_arr = _atomic_cas_u32(
+                                    pz_arr_addr, Uint32(0), Uint32(1)
+                                )
+                                if old_arr == Uint32(0):
+                                    last_flag[0] = Int32(1)
+                                else:
+                                    last_flag[0] = Int32(0)
+                            cute.arch.barrier(
+                                barrier_id=1,
+                                number_of_threads=self.num_compute_threads,
+                            )
+                            if last_flag[0] == Int32(1):
+                                self._zero_output_tile_v4(
+                                    out_ptr, m_tile, n_tile, num_tokens, tidx
+                                )
+                                cute.arch.fence_acq_rel_gpu()
+                                cute.arch.barrier(
+                                    barrier_id=1,
+                                    number_of_threads=self.num_compute_threads,
+                                )
+                                if tidx == Int32(0):
+                                    _store_release_u32(pz_done_addr, Uint32(1))
+                        elif const_expr(self.atomic_zero_elim_mode == "k0_lean"):  # noqa: SIM102
+                            if split_idx == Int32(0):
+                                self._zero_output_tile_v4(
+                                    out_ptr, m_tile, n_tile, num_tokens, tidx
+                                )
+                                cute.arch.fence_acq_rel_gpu()
+                                cute.arch.barrier(
+                                    barrier_id=1,
+                                    number_of_threads=self.num_compute_threads,
+                                )
+                                if tidx == Int32(0):
+                                    _store_release_u32(pz_done_addr, Uint32(1))
 
                     # Cross-k_tile double-buffered SM120 mainloop (r_cur = k_blk & 1
                     # halves A/B fragment registers; gemm precedes consumer_wait to
@@ -1891,13 +2088,50 @@ def _build_sm120_gate_kernel_cls():
                             num_tokens,
                         )
                     elif const_expr(self.use_atomic_fp32):
-                        # Wait for PDL-overlapped zero kernel to finish before atomic add!
-                        cute.arch.griddepcontrol_wait()
-                        if work_idx + num_ctas >= total_work and tidx == Int32(0):
-                            cute.arch.griddepcontrol_launch_dependents()
-                        self._atomic_add_output_f32(
-                            acc, out_ptr, coordinates, m_tile, n_tile, num_tokens
-                        )
+                        if const_expr(self.atomic_zero_elim):
+                            ep_arr_addr = counters_ptr + Int64(
+                                tile_idx * Int32(COUNTER_STRIDE_INTS)
+                            ) * Int64(4)
+                            ep_done_addr = ep_arr_addr + Int64(128)
+                            if const_expr(self.atomic_zero_elim_mode == "prologue"):
+                                if tidx == Int32(0):
+                                    val = _load_acquire_u32(ep_done_addr)
+                                    while val == Uint32(0):
+                                        val = _load_acquire_u32(ep_done_addr)
+                                    prev = _atomic_ticket_u32(ep_done_addr)
+                                    if prev == Uint32(self.split_k):
+                                        _store_u32(ep_arr_addr, Uint32(0))
+                                        _store_u32(ep_done_addr, Uint32(0))
+                                cute.arch.barrier(
+                                    barrier_id=1,
+                                    number_of_threads=self.num_compute_threads,
+                                )
+                            elif const_expr(self.atomic_zero_elim_mode == "k0_lean"):  # noqa: SIM102
+                                if split_idx != Int32(0):
+                                    if tidx == Int32(0):
+                                        val = _load_acquire_u32(ep_done_addr)
+                                        while val == Uint32(0):
+                                            val = _load_acquire_u32(ep_done_addr)
+                                        prev = _atomic_ticket_u32(ep_done_addr)
+                                        if prev == Uint32(self.split_k - 1):
+                                            _store_u32(ep_done_addr, Uint32(0))
+                                    cute.arch.barrier(
+                                        barrier_id=1,
+                                        number_of_threads=self.num_compute_threads,
+                                    )
+                            if work_idx + num_ctas >= total_work and tidx == Int32(0):
+                                cute.arch.griddepcontrol_launch_dependents()
+                            self._atomic_add_output_f32(
+                                acc, out_ptr, coordinates, m_tile, n_tile, num_tokens
+                            )
+                        else:
+                            # Wait for PDL-overlapped zero kernel before atomic add!
+                            cute.arch.griddepcontrol_wait()
+                            if work_idx + num_ctas >= total_work and tidx == Int32(0):
+                                cute.arch.griddepcontrol_launch_dependents()
+                            self._atomic_add_output_f32(
+                                acc, out_ptr, coordinates, m_tile, n_tile, num_tokens
+                            )
                     elif const_expr(self.use_coop):
                         p_tile_idx = tile_idx * Int32(self.split_k) + split_idx
                         gP = cute.local_tile(
@@ -2258,7 +2492,7 @@ def _build_sm120_gate_kernel_cls():
 
 _cute_gate_kernel_cls: Any = None
 _cute_gate_compiled_cache: dict[
-    tuple[int, int, bool, Sm120GateTileConfig, bool, bool], Any
+    tuple[int, int, bool, Sm120GateTileConfig, bool, bool, str], Any
 ] = {}
 _gate_registered_layers: list[tuple[weakref.ref[torch.nn.Module], bool]] = []
 _gate_registered_shapes: set[tuple[int, int, int, bool]] = set()
@@ -2285,7 +2519,7 @@ def register_sm120_gate_layer(
         )
 
 
-def sm120_gate_tile_configs(
+def sm120_gate_compile_specs(
     n: int,
     k: int,
     *,
@@ -2293,8 +2527,9 @@ def sm120_gate_tile_configs(
     out_is_fp32: bool = True,
     max_tokens: int = 16384,
     sm_count: int = 188,
-) -> list[tuple[int, Sm120GateTileConfig, bool, bool]]:
-    """Return all reachable `(rep_m, cfg, use_coop, eff_atomic)` up to `max_tokens`."""
+    zero_elim_mode: str | None = None,
+) -> list[tuple[int, Sm120GateTileConfig, bool, bool, str]]:
+    """Return all reachable `(rep_m, cfg, use_coop, eff_atomic, eff_zero_elim)`."""
     eff_mode = gate_mode() if mode is None else mode
     if (
         eff_mode not in ("atomic", "cute")
@@ -2333,7 +2568,7 @@ def sm120_gate_tile_configs(
         if decode_cap < boundary <= max_tokens:
             candidates.append(boundary)
 
-    seen: dict[tuple[Sm120GateTileConfig, bool, bool], int] = {}
+    seen: dict[tuple[Sm120GateTileConfig, bool, bool, str], int] = {}
     for m in candidates:
         if not cute_gate_shape_eligible(
             m,
@@ -2347,16 +2582,50 @@ def sm120_gate_tile_configs(
         cfg = select_sm120_gate_config(m, n, k, atomic_mode=use_atomic_fp32)
         if k % cfg.tile_k != 0 or (k // cfg.tile_k) < cfg.split_k:
             continue
+        grid_m = (m + cfg.tile_m - 1) // cfg.tile_m
+        n_tiles = (n + cfg.tile_n - 1) // cfg.tile_n
+        total_work = grid_m * n_tiles * cfg.split_k
         eff_atomic = bool(use_atomic_fp32 and out_is_fp32 and cfg.split_k > 1)
         if eff_mode == "atomic":
             use_coop = False
         else:
-            grid_m = (m + cfg.tile_m - 1) // cfg.tile_m
-            n_tiles = (n + cfg.tile_n - 1) // cfg.tile_n
-            total_work = grid_m * n_tiles * cfg.split_k
             use_coop = bool(cfg.split_k > 1 and total_work <= sm_count)
-        seen.setdefault((cfg, use_coop, eff_atomic), m)
+        eff_zero_elim = resolve_gate_zero_elim(
+            eff_atomic,
+            n=n,
+            total_work=total_work,
+            sm_count=sm_count,
+            mode=zero_elim_mode,
+        )
+        seen.setdefault((cfg, use_coop, eff_atomic, eff_zero_elim), m)
 
+    return [
+        (rep_m, cfg, use_coop, eff_atomic, eff_zero_elim)
+        for (cfg, use_coop, eff_atomic, eff_zero_elim), rep_m in seen.items()
+    ]
+
+
+def sm120_gate_tile_configs(
+    n: int,
+    k: int,
+    *,
+    mode: str | None = None,
+    out_is_fp32: bool = True,
+    max_tokens: int = 16384,
+    sm_count: int = 188,
+) -> list[tuple[int, Sm120GateTileConfig, bool, bool]]:
+    """Return all reachable `(rep_m, cfg, use_coop, eff_atomic)` up to `max_tokens`."""
+    specs = sm120_gate_compile_specs(
+        n,
+        k,
+        mode=mode,
+        out_is_fp32=out_is_fp32,
+        max_tokens=max_tokens,
+        sm_count=sm_count,
+    )
+    seen: dict[tuple[Sm120GateTileConfig, bool, bool], int] = {}
+    for rep_m, cfg, use_coop, eff_atomic, _ in specs:
+        seen.setdefault((cfg, use_coop, eff_atomic), rep_m)
     return [
         (rep_m, cfg, use_coop, eff_atomic)
         for (cfg, use_coop, eff_atomic), rep_m in seen.items()
@@ -2380,6 +2649,7 @@ def _compile_sm120_cute_gate_kernel(
     m: int,
     grid_m_py: int,
     num_ctas_py: int,
+    atomic_zero_elim_mode: str = "off",
 ) -> Any:
     global _cute_gate_kernel_cls
     import cutlass.cute as cute
@@ -2388,7 +2658,13 @@ def _compile_sm120_cute_gate_kernel(
     if _cute_gate_kernel_cls is None:
         _cute_gate_kernel_cls = _build_sm120_gate_kernel_cls()
     kernel_obj = _cute_gate_kernel_cls(
-        n, k, out_is_fp32, cfg, use_coop=use_coop, use_atomic_fp32=eff_atomic
+        n,
+        k,
+        out_is_fp32,
+        cfg,
+        use_coop=use_coop,
+        use_atomic_fp32=eff_atomic,
+        atomic_zero_elim_mode=atomic_zero_elim_mode,
     )
     compiled = cute.compile(
         kernel_obj,
@@ -2446,7 +2722,7 @@ def warm_sm120_gate_gemm(*, max_tokens: int = 16384) -> int:
     compiled = 0
     for (dev_idx, n, k, out_is_fp32), weight in targets.items():
         sm_cnt = _sm_count(dev_idx)
-        configs = sm120_gate_tile_configs(
+        configs = sm120_gate_compile_specs(
             n,
             k,
             mode=mode,
@@ -2457,7 +2733,7 @@ def warm_sm120_gate_gemm(*, max_tokens: int = 16384) -> int:
         missing = [
             item
             for item in configs
-            if (n, k, out_is_fp32, item[1], item[2], item[3])
+            if (n, k, out_is_fp32, item[1], item[2], item[3], item[4])
             not in _cute_gate_compiled_cache
         ]
         if not missing:
@@ -2478,10 +2754,21 @@ def warm_sm120_gate_gemm(*, max_tokens: int = 16384) -> int:
             if ws is None:
                 continue
             partials_t, counters_t = ws
-            if any(eff_atomic for _, _, _, eff_atomic in missing):
+            if any(
+                eff_atomic and eff_zero_elim == "off"
+                for _, _, _, eff_atomic, eff_zero_elim in missing
+            ):
                 ensure_zero_pdl_compiled(dev_idx)
-            for rep_m, cfg, use_coop, eff_atomic in missing:
-                cache_key = (n, k, out_is_fp32, cfg, use_coop, eff_atomic)
+            for rep_m, cfg, use_coop, eff_atomic, eff_zero_elim in missing:
+                cache_key = (
+                    n,
+                    k,
+                    out_is_fp32,
+                    cfg,
+                    use_coop,
+                    eff_atomic,
+                    eff_zero_elim,
+                )
                 if cache_key in _cute_gate_compiled_cache:
                     continue
                 grid_m_py = (rep_m + cfg.tile_m - 1) // cfg.tile_m
@@ -2497,7 +2784,7 @@ def warm_sm120_gate_gemm(*, max_tokens: int = 16384) -> int:
                 )
                 counters_ptr = (
                     counters_t.data_ptr()
-                    if cfg.split_k > 1 and not eff_atomic
+                    if cfg.split_k > 1 and (not eff_atomic or eff_zero_elim != "off")
                     else 0
                 )
                 _cute_gate_compiled_cache[cache_key] = _compile_sm120_cute_gate_kernel(
@@ -2507,6 +2794,7 @@ def warm_sm120_gate_gemm(*, max_tokens: int = 16384) -> int:
                     cfg=cfg,
                     use_coop=use_coop,
                     eff_atomic=eff_atomic,
+                    atomic_zero_elim_mode=eff_zero_elim,
                     x=x_buf,
                     weight=w_buf,
                     out=out_buf,
@@ -2696,6 +2984,7 @@ def run_sm120_cute_gate_gemm(
     out: torch.Tensor | None = None,
     use_atomic_fp32: bool = False,
     use_coop_override: bool | None = None,
+    zero_elim_override: str | None = None,
 ) -> torch.Tensor | None:
     """Execute SM120 CuTe-DSL Persistent TMA Cooperative / Turnstile Split-K BF16 GEMM.
 
@@ -2750,6 +3039,13 @@ def run_sm120_cute_gate_gemm(
         use_coop = bool(use_coop_override and cfg.split_k > 1)
     else:
         use_coop = cfg.split_k > 1 and total_work_py <= sm_cnt
+    eff_zero_elim = resolve_gate_zero_elim(
+        eff_atomic,
+        n=n,
+        total_work=total_work_py,
+        sm_count=sm_cnt,
+        mode=zero_elim_override,
+    )
 
     if cfg.split_k > 1 and not eff_atomic:
         needed_floats = total_work_py * cfg.tile_m * cfg.tile_n
@@ -2768,21 +3064,28 @@ def run_sm120_cute_gate_gemm(
         counters_ptr_val = counters_t.data_ptr()
     else:
         dummy_floats = cfg.tile_m * cfg.tile_n
+        need_counters = (
+            total_tiles_py * COUNTER_STRIDE_INTS
+            if eff_atomic and eff_zero_elim != "off"
+            else COUNTER_STRIDE_INTS
+        )
         ws = ensure_gate_workspace(
             dev_idx,
             needed_partials_floats=dummy_floats,
-            needed_counters=COUNTER_STRIDE_INTS,
+            needed_counters=need_counters,
         )
         if ws is None:
             return None
-        partials_t, _ = ws
+        partials_t, counters_t = ws
         partials_view = partials_t[:dummy_floats].view(cfg.tile_m, cfg.tile_n)
         partials_ptr_val = 0
-        counters_ptr_val = 0
+        counters_ptr_val = (
+            counters_t.data_ptr() if eff_atomic and eff_zero_elim != "off" else 0
+        )
 
     from cutlass import Int32, Int64
 
-    key = (n, k, out_is_fp32, cfg, use_coop, eff_atomic)
+    key = (n, k, out_is_fp32, cfg, use_coop, eff_atomic, eff_zero_elim)
     compiled = _cute_gate_compiled_cache.get(key)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
@@ -2794,6 +3097,7 @@ def run_sm120_cute_gate_gemm(
             cfg=cfg,
             use_coop=use_coop,
             eff_atomic=eff_atomic,
+            atomic_zero_elim_mode=eff_zero_elim,
             x=x,
             weight=weight,
             out=out,
@@ -2806,7 +3110,7 @@ def run_sm120_cute_gate_gemm(
         )
         _cute_gate_compiled_cache[key] = compiled
 
-    if eff_atomic:
+    if eff_atomic and eff_zero_elim == "off":
         _run_zero_out_pdl(out)
     compiled(
         _to_cute_tensor(x, dynamic_m=True),
