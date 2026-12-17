@@ -900,10 +900,13 @@ class PcieDmaRing:
     ) -> torch.Tensor:
         if _is_stream_capturing(inp):
             current = torch.accelerator.current_stream(self.device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
+            if current != self.stream:
+                self.stream.wait_stream(current)
+                with torch.cuda.stream(self.stream):
+                    invoke()
+                current.wait_stream(self.stream)
+            else:
                 invoke()
-            current.wait_stream(self.stream)
         else:
             invoke()
         return out
@@ -949,10 +952,13 @@ class PcieDmaRing:
 
         if _is_stream_capturing(inp):
             current = torch.accelerator.current_stream(self.device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
+            if current != self.stream:
+                self.stream.wait_stream(current)
+                with torch.cuda.stream(self.stream):
+                    _invoke()
+                current.wait_stream(self.stream)
+            else:
                 _invoke()
-            current.wait_stream(self.stream)
         else:
             _invoke()
         return out

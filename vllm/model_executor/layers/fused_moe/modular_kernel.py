@@ -587,6 +587,37 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
     _chunk_pipeline_accumulate_shared_output: bool = False
     _chunk_pipeline_defer_last_combine: bool = False
 
+    _agrs_pipeline_combine_shared: bool = False
+    _agrs_pipeline_defer_last_combine: bool = False
+
+    def supports_agrs_pipeline(self) -> bool:
+        """Whether `run_agrs_pipeline` can run async comm-stream overlap and
+        optional 2-chunk AG/MoE/RS pipelining."""
+        return False
+
+    def run_agrs_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        combine_shared_output: bool | None = None,
+        defer_last_combine: bool | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
     def supports_chunk_pipeline(self) -> bool:
         """Whether `run_chunk_pipeline` can double-buffer multi-chunk batches."""
         return False
@@ -1940,6 +1971,12 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
+            if run_mk_shared_experts:
+                assert shared_experts is not None and shared_experts_input is not None
+                shared_experts(
+                    shared_experts_input,
+                    SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                )
             if prefetching:
                 self._l2_prefetch_join()
         else:
@@ -2545,6 +2582,33 @@ class FusedMoEKernelModularImpl:
                     )
                 return output
 
+        if (
+            self.prepare_finalize.supports_agrs_pipeline()
+            and not dbo_enabled()
+            and not accumulate_output
+            and not apply_router_weight_on_input
+            and a1_scale2 is None
+            and eplb_state is None
+            and getattr(self.fused_experts, "_lora_context", None) is None
+        ):
+            return self.prepare_finalize.run_agrs_pipeline(
+                output=output,
+                a1=a1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                fused_experts=self.fused_experts,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+                a1_scale=a1_scale,
+                in_dtype=in_dtype,
+            )
+
         return self._run_chunk(
             a1=a1,
             a1_scale=a1_scale,
@@ -2742,7 +2806,10 @@ class FusedMoEKernel:
     @property
     def can_overlap_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
-            return self.impl.prepare_finalize.supports_async()
+            return (
+                self.impl.prepare_finalize.supports_async()
+                or self.impl.prepare_finalize.supports_agrs_pipeline()
+            )
         else:
             return False
 

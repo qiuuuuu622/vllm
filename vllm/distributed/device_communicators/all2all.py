@@ -94,6 +94,15 @@ class AgRsAll2AllManager(All2AllManagerBase):
         assert len(sizes) == comm_group.world_size
         return sizes
 
+    def get_comm_group_and_sizes(
+        self, num_local_tokens: int, is_sequence_parallel: bool = False
+    ) -> tuple[Any, list[int]]:
+        """Return `(comm_group, per_rank_token_sizes)` for AG/RS collectives."""
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        sizes = self._get_sizes(num_local_tokens, dist_group)
+        assert sizes[dist_group.rank_in_group] == num_local_tokens
+        return dist_group, sizes
+
     def dispatch_router_logits(
         self,
         hidden_states: torch.Tensor,

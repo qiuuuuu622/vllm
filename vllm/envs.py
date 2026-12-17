@@ -575,6 +575,9 @@ if TYPE_CHECKING:
     VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS: bool = False
     VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO: float = 8.0
     VLLM_PCIE_DMA_RAGGED_AG_RS: bool = True
+    VLLM_AGRS_ASYNC_PIPELINE: bool = False
+    VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS: int = 4096
+    VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED: bool = True
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -4093,6 +4096,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (default enabled; set to 0 to disable for ablation).
     "VLLM_PCIE_DMA_RAGGED_AG_RS": lambda: (
         os.getenv("VLLM_PCIE_DMA_RAGGED_AG_RS", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    # Opt-in Track C (allgather_reducescatter) async overlap & 2-chunk token
+    # pipeline on a high-priority comm stream (reusing PcieDmaRing.stream when
+    # active). Overlaps shared_experts (split w13/w2) with AG/RS across all
+    # token counts, runs a zero-extra-byte 2-chunk AG/MoE/RS pipeline when
+    # sum(dp_sizes) >= VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS, and defers
+    # RS(last) via PendingChunkCombine to overlap next-layer mHC/QKV/L2Prefetch.
+    "VLLM_AGRS_ASYNC_PIPELINE": lambda: (
+        os.getenv("VLLM_AGRS_ASYNC_PIPELINE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Minimum total gathered tokens across DP ranks (sum(sizes)) to split
+    # tokens into 2 chunks inside VLLM_AGRS_ASYNC_PIPELINE=1. Defaults to 4096
+    # (512 avg tok/rank on DP8) so decode keeps 1.0x MoE weight reads while
+    # prefill/mixed batches hide AG(c1) behind MoE(c0) and RS(c0) behind
+    # MoE(c1). Set to 0 to disable 2-chunk splitting (keep single-chunk overlap).
+    "VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS": lambda: max(
+        0, int(os.getenv("VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS", "4096"))
+    ),
+    # When VLLM_AGRS_ASYNC_PIPELINE=1 and shared_experts supports split forward,
+    # run gate_up+act during AG(0) and down_proj during RS(last) (default True).
+    # Set to 0 to run full shared_experts during AG(0).
+    "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED": lambda: (
+        os.getenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "1").strip().lower()
         not in ("0", "false", "no", "off")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models

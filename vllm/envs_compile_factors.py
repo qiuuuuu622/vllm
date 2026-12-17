@@ -325,6 +325,13 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS.",
     "VLLM_PCIE_DMA_RAGGED_AG_RS": "Routes non-uniform dim-0 AG/RS through "
     "native ragged PCIe CE-DMA when supported by FlashInfer.",
+    "VLLM_AGRS_ASYNC_PIPELINE": "Async comm-stream overlap and 2-chunk token "
+    "pipeline for allgather_reducescatter MoE (shared_experts || AG/RS, "
+    "2-chunk AG/MoE/RS, and deferred RS(last) overlap).",
+    "VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS": "Minimum total gathered DP "
+    "tokens to activate 2-chunk splitting in VLLM_AGRS_ASYNC_PIPELINE.",
+    "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED": "Splits shared_experts w13/w2 "
+    "across AG(0) and RS(last) inside VLLM_AGRS_ASYNC_PIPELINE.",
     # KV cache layout.
     "VLLM_DECOUPLE_SSM_KV_PAGES": "Separate SSM state pool: changes the KV "
     "cache layout and the block size default.",
