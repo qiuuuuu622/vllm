@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 _GROUPS_PER_TILE = 16
@@ -104,6 +105,12 @@ def quantize_mxfp8_rows(
         scales.copy_(exponent)
         return codes, scales
     grid = (rows, triton.cdiv(num_groups, _GROUPS_PER_TILE))
+    use_pdl = current_platform.is_arch_support_pdl()
+    pdl_kwargs = (
+        {"launch_pdl": True}
+        if use_pdl
+        else ({"launch_pdl": False} if current_platform.is_cuda() else {})
+    )
     _quantize_mxfp8_rows_kernel[grid](
         x,
         codes.view(torch.uint8),
@@ -114,6 +121,7 @@ def quantize_mxfp8_rows(
         NUM_GROUPS=num_groups,
         GROUPS_PER_TILE=_GROUPS_PER_TILE,
         num_warps=4,
+        **pdl_kwargs,
     )
     return codes, scales
 

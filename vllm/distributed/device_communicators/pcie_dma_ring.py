@@ -42,6 +42,14 @@ DEFAULT_MAX_BYTES = 256 << 20
 MIN_AUTO_MAX_BYTES = 16 << 20
 DEFAULT_DBO_AG_SUBFLOOR_BYTES = 256 << 10
 _DMA_BYTE_ALIGN = 16
+_TORCH_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+
+
+def _is_stream_capturing(inp: torch.Tensor) -> bool:
+    fn = torch.cuda.is_current_stream_capturing
+    if inp.is_cuda or fn is not _TORCH_IS_CAPTURING:
+        return bool(fn())
+    return False
 
 
 def _is_dma_pointer_aligned(tensor: torch.Tensor) -> bool:
@@ -575,10 +583,13 @@ class PcieDmaRing:
         return self._run_sharded(self.runtime.all_gather, inp, out)
 
     def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        # On the caller's stream: under DBO that is the comm stream, which already
-        # runs above compute priority. A side stream would need record_stream on
-        # every eager hand-off tensor, and with the host running ahead each freed
-        # block then waits for the ring, growing the reserved pool by gigabytes.
+        # Eager runs on the caller's stream: under DBO that is the comm stream,
+        # which already runs above compute priority. A side stream would need
+        # record_stream on every eager hand-off tensor, and with the host
+        # running ahead each freed block then waits for the ring, growing the
+        # reserved pool by gigabytes. During CUDA graph capture, fork/join onto
+        # self.stream (priority=-1, matching all_reduce) without eager
+        # record_stream retention so ring kernels inherit high stream priority.
         if (
             inp.dtype != torch.bfloat16
             or out.dtype != torch.bfloat16
@@ -591,22 +602,33 @@ class PcieDmaRing:
                 f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
                 f"nbytes={out.nbytes})"
             )
-        if getattr(self, "_disable_sharded_eager_replay", False):
-            op(inp, plan=self.plan, out=out, use_eager_replay=False)
-            return out
-        try:
-            op(inp, plan=self.plan, out=out)
-        except RuntimeError as exc:
-            if not _is_retargeted_replay_error(exc):
-                raise
-            logger.warning_once(
-                "PCIe DMA ring retargeted graph replay failed (%s); "
-                "disabling sharded eager replay and falling back to native "
-                "DMA ring launches.",
-                exc,
-            )
-            self._disable_sharded_eager_replay = True
-            op(inp, plan=self.plan, out=out, use_eager_replay=False)
+
+        def _invoke() -> None:
+            if getattr(self, "_disable_sharded_eager_replay", False):
+                op(inp, plan=self.plan, out=out, use_eager_replay=False)
+                return
+            try:
+                op(inp, plan=self.plan, out=out)
+            except RuntimeError as exc:
+                if not _is_retargeted_replay_error(exc):
+                    raise
+                logger.warning_once(
+                    "PCIe DMA ring retargeted graph replay failed (%s); "
+                    "disabling sharded eager replay and falling back to native "
+                    "DMA ring launches.",
+                    exc,
+                )
+                self._disable_sharded_eager_replay = True
+                op(inp, plan=self.plan, out=out, use_eager_replay=False)
+
+        if _is_stream_capturing(inp):
+            current = torch.accelerator.current_stream(self.device)
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                _invoke()
+            current.wait_stream(self.stream)
+        else:
+            _invoke()
         return out
 
     def should_use_eager_replay(self, inp: torch.Tensor) -> bool:

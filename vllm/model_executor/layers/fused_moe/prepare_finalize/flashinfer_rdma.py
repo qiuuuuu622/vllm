@@ -2986,7 +2986,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         split_shared_overlap = (
             can_split_shared_experts
             and not _has_post_moe1_ovl
-            and (comm_c_last_eligible or c_last_split_eligible)
+            and (
+                comm_c_last_eligible
+                or use_disjoint_comm_c_last
+                or c_last_split_eligible
+            )
         )
         use_comm_stream_for_c_last = comm_c_last_eligible and unchain_active
         # Honor VLLM_FLASHINFER_RDMA_C_LAST_STREAM=comm in chained mode
@@ -3595,15 +3599,28 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 pending_c_last_overlap()
 
             split_shared_out: torch.Tensor | None = None
+            split_shared_mid_keepalive: Any = None
             merge_split_shared = False
             split_shared_wait_ev: torch.cuda.Event | None = None
+            run_split_shared_w2_on_moe_stream = run_shared_on_moe_stream or (
+                envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM
+                and use_moe_green_stream
+                and (
+                    use_comm_stream_for_c_last_chained
+                    or use_comm_stream_for_c_last
+                    or use_disjoint_comm_c_last
+                )
+            )
             if split_shared_overlap:
                 assert shared_experts is not None
                 assert shared_mid is not None
-                if run_shared_on_moe_stream:
+                if run_split_shared_w2_on_moe_stream:
                     assert moe_stream is not None
                     if self._ev_shared_w2_done is None:
                         self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
+                    _record_shared_experts_input_stream(
+                        self._record_stream, shared_mid, moe_stream
+                    )
                     with torch.cuda.stream(moe_stream):
                         split_shared_out = shared_experts.forward_down_proj(
                             shared_mid, store_output=False
@@ -3611,6 +3628,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         self._ev_shared_w2_done.record(moe_stream)
                     self._record_stream(split_shared_out, compute_stream)
                     split_shared_wait_ev = self._ev_shared_w2_done
+                    split_shared_mid_keepalive = shared_mid
                 else:
                     # Wait for the final MoE wave before launching w2 on
                     # compute_stream so w2 runs concurrently with C(last) on
@@ -3679,7 +3697,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 else 0
             )
             if want_decode_defer and (unchain_active or merge_split_shared):
-                if not split_shared_overlap or run_shared_on_moe_stream:
+                if not split_shared_overlap or run_split_shared_w2_on_moe_stream:
                     compute_stream.wait_event(self._ev_wave_moe[num_waves - 1])
                 _join_events_list: list[Any] = (
                     [self._ev_wave_c[w] for w in range(num_waves)]
@@ -3707,6 +3725,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
                 if split_shared_out is not None:
                     _keepalive = (*_keepalive, split_shared_out)
+                if split_shared_mid_keepalive is not None:
+                    _keepalive = (*_keepalive, split_shared_mid_keepalive)
 
                 class _UnchainDeferredJoin:
                     __slots__ = ("events", "out", "stages", "_done")
@@ -3778,6 +3798,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     compute_stream.wait_event(split_shared_wait_ev)
                 if merge_split_shared and split_shared_out is not None:
                     _add_wave_combine_outputs(combine_out, (split_shared_out,))
+            del split_shared_mid_keepalive
         del d_results
 
         return combine_out

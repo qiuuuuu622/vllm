@@ -124,6 +124,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS": "Splits shared_experts into "
     "w13 (W0 dispatch overlap) and w2 (tail-wave C_last combine overlap) "
     "inside the RDMA expert pipeline.",
+    "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM": "Runs split "
+    "shared_experts Phase 2 (w2) on compute GreenCtx moe_stream FIFO after "
+    "MoE(N-1) when C(last) executes on a comm stream.",
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": "D28-B SM budget for tail-wave C(last) RDMA "
     "combine on primary c_last_stream when overlapping shared_experts.w2 "
     "under DISJOINT_COMM_GREEN_CTX=1.",
@@ -445,6 +448,12 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "weights.",
     "VLLM_DP_PREFILL_PACE_CONFIG": "Hyperparameter overrides for "
     "scheduler-only cross-DP prefill chunk pacing.",
+    "VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS": "Runtime DP piecewise CUDA-graph skew "
+    "gate token threshold; selects eager vs existing captured graph without "
+    "altering compiled graphs, kernels, or weights.",
+    "VLLM_DP_PIECEWISE_MAX_PAD_RATIO": "Runtime DP piecewise CUDA-graph skew "
+    "gate padding ratio cap; selects eager vs existing captured graph without "
+    "altering compiled graphs, kernels, or weights.",
     "VLLM_SJF_ADAPTIVE_AGED": "Scheduler-only adaptive aged-lane budget "
     "escalation for residual_sjf prefill scheduling.",
     "VLLM_SJF_ADAPTIVE_AGED_CONFIG": "Hyperparameter overrides for "

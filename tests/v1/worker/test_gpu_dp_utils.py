@@ -382,3 +382,123 @@ def test_sync_cudagraph_extra_dp_sync_values() -> None:
     assert sync.extra_dp_sync.shape == (9, 2)
     assert sync.extra_dp_sync[:, 0].tolist() == local_extra
     assert sync.extra_dp_sync[:, 1].tolist() == [1, 0, 1, 12, 0, 1, 0, 0, 0]
+
+
+def test_dp_piecewise_skew_gate_downgrades_deterministically(monkeypatch) -> None:
+    """Skewed DP PIECEWISE steps with max_tokens > skew_min and excessive
+    padded/real ratio downgrade to eager NONE identically across all DP ranks
+    with zero extra collectives, while balanced/small/FULL/disabled steps stay
+    on CUDA graphs."""
+    from vllm import envs
+    from vllm.envs_compile_factors import NOT_COMPILE_FACTORS
+
+    assert "VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS" in NOT_COMPILE_FACTORS
+    assert "VLLM_DP_PIECEWISE_MAX_PAD_RATIO" in NOT_COMPILE_FACTORS
+    monkeypatch.delenv("VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("VLLM_DP_PIECEWISE_MAX_PAD_RATIO", raising=False)
+    assert envs.VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS == 512
+    assert envs.VLLM_DP_PIECEWISE_MAX_PAD_RATIO == 1.5
+
+    manager = _FakeFullAndPiecewiseManager(
+        full_sizes=(1, 4, 8, 16),
+        piecewise_sizes=(16, 64, 256, 512, 1024, 2048),
+    )
+
+    def _run_all_ranks(
+        per_rank_tokens: list[int],
+        per_rank_modes: list[CUDAGraphMode],
+        *,
+        full_hints: bool = False,
+    ) -> list[tuple[BatchExecutionDescriptor, dp_utils.DPSyncState, int]]:
+        dp_size = len(per_rank_tokens)
+        results = []
+        for rank in range(dp_size):
+            collectives = 0
+
+            def _fake_ar(tensor, _rank=rank):
+                nonlocal collectives
+                collectives += 1
+                for r in range(dp_size):
+                    if r == _rank:
+                        continue
+                    tensor[0][r] = per_rank_tokens[r]
+                    tensor[1][r] = per_rank_modes[r].value
+                    tensor[2][r] = 1 if full_hints else 0
+                    tensor[3][r] = 1 if full_hints else -1
+                    tensor[4][r] = 0
+                    tensor[5][r] = max(1, per_rank_tokens[r] // 16)
+                    tensor[6][r] = 0
+                    tensor[7][r] = -1
+
+            local_reqs = max(1, per_rank_tokens[rank] // 16)
+            desired = BatchExecutionDescriptor(
+                cg_mode=per_rank_modes[rank],
+                num_tokens=per_rank_tokens[rank],
+                num_reqs=local_reqs,
+                uniform_token_count=1 if full_hints else None,
+                max_query_len=1 if full_hints else None,
+            )
+            with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+                mock_group.return_value.cpu_all_reduce_ = _fake_ar
+                desc, sync = dp_utils.sync_cudagraph_and_dp_padding(
+                    cudagraph_manager=manager,  # type: ignore[arg-type]
+                    desired_batch_desc=desired,
+                    num_tokens=per_rank_tokens[rank],
+                    num_reqs=local_reqs,
+                    uniform_token_count=1 if full_hints else None,
+                    max_query_len=1 if full_hints else None,
+                    dp_size=dp_size,
+                    dp_rank=rank,
+                )
+            assert sync is not None
+            results.append((desc, sync, collectives))
+        return results
+
+    # 1. Skewed PIECEWISE: [1024, 16, 16, 16] -> max=1024 > 512,
+    #    1024*4=4096 > 1072*1.5=1608 -> all 4 ranks downgrade to NONE with local counts.
+    skewed_tokens = [1024, 16, 16, 16]
+    skewed_modes = [
+        CUDAGraphMode.PIECEWISE,
+        CUDAGraphMode.FULL,
+        CUDAGraphMode.FULL,
+        CUDAGraphMode.FULL,
+    ]
+    out = _run_all_ranks(skewed_tokens, skewed_modes)
+    for r, (desc, sync, n_coll) in enumerate(out):
+        assert n_coll == 1
+        assert desc.cg_mode == CUDAGraphMode.NONE
+        assert desc.num_tokens == skewed_tokens[r]
+        assert desc.num_reqs == max(1, skewed_tokens[r] // 16)
+        assert sync.eager is True
+        assert sync.num_tokens_across_dp.tolist() == skewed_tokens
+
+    # 2. Balanced PIECEWISE: [1024, 1024, 1024, 1024] -> ratio 1.0 <= 1.5 -> PIECEWISE.
+    bal_out = _run_all_ranks([1024, 1024, 1024, 1024], [CUDAGraphMode.PIECEWISE] * 4)
+    for desc, sync, _ in bal_out:
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+        assert desc.num_tokens == 1024
+        assert sync.eager is False
+
+    # 3. At/below skew_min=512: [512, 16, 16, 16] -> stays PIECEWISE.
+    small_out = _run_all_ranks([512, 16, 16, 16], skewed_modes)
+    for desc, sync, _ in small_out:
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+        assert desc.num_tokens == 512
+        assert sync.eager is False
+
+    # 4. Disabled via skew_min=0 or max_pad_ratio<=0 -> stays PIECEWISE.
+    monkeypatch.setenv("VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS", "0")
+    for desc, _, _ in _run_all_ranks(skewed_tokens, skewed_modes):
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+    monkeypatch.setenv("VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS", "512")
+    monkeypatch.setenv("VLLM_DP_PIECEWISE_MAX_PAD_RATIO", "0")
+    for desc, _, _ in _run_all_ranks(skewed_tokens, skewed_modes):
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+    monkeypatch.setenv("VLLM_DP_PIECEWISE_MAX_PAD_RATIO", "1.5")
+
+    # 5. FULL mode is never downgraded by the PIECEWISE skew gate.
+    full_out = _run_all_ranks([16, 1, 1, 1], [CUDAGraphMode.FULL] * 4, full_hints=True)
+    for desc, sync, _ in full_out:
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.num_tokens == 16
+        assert sync.eager is False

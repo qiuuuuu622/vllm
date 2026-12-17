@@ -49,6 +49,7 @@ from .b12x import (
     B12xMxfp8LinearKernel,
     _attach_m16_grouped_meta,
     _attach_m16_padded_2d,
+    _dense_gemm_scale_rows_arg,
     _m16_zeropad_bmm_min_tokens,
     _m16_zeropad_min_tokens,
     _fill_swizzled_scale_pad_rows,
@@ -1094,7 +1095,11 @@ def _try_cublas_grouped_dense_gemm(
     m_pad_out = m_pad if (tokens % 16) != 0 and _m16_zeropad_enabled() else tokens
     rows = empty_rows_fn(m_pad_out, total_k, device=device)
     quant_rows_fn(
-        out_valid, rows.values, rows.scale_rows, rows.scale_mma, expected_m=tokens
+        out_valid,
+        rows.values,
+        _dense_gemm_scale_rows_arg(quant_rows_fn, rows),
+        rows.scale_mma,
+        expected_m=tokens,
     )
     codes_full = rows.values
     if codes_full.ndim == 3 and codes_full.shape[2] == 1:

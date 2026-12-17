@@ -278,6 +278,24 @@ def sync_cudagraph_and_dp_padding(
                 num_reqs=num_reqs,
                 num_active_loras=desired_batch_desc.num_active_loras,
             )
+        if synced_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+            skew_min = envs.VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS
+            max_pad_ratio = envs.VLLM_DP_PIECEWISE_MAX_PAD_RATIO
+            live_dp_size = int(num_tokens_across_dp.numel())
+            if live_dp_size > 1 and skew_min > 0 and max_pad_ratio > 0:
+                max_tokens = int(num_tokens_across_dp.max())
+                total_tokens = int(num_tokens_across_dp.sum())
+                if (
+                    max_tokens > skew_min
+                    and synced_desc.num_tokens * live_dp_size
+                    > total_tokens * max_pad_ratio
+                ):
+                    synced_desc = BatchExecutionDescriptor(
+                        cg_mode=CUDAGraphMode.NONE,
+                        num_tokens=num_tokens,
+                        num_reqs=num_reqs,
+                        num_active_loras=desired_batch_desc.num_active_loras,
+                    )
         if synced_desc.cg_mode != CUDAGraphMode.NONE:
             num_tokens_across_dp_full[:] = synced_desc.num_tokens
             _record_cg_diag(synced_desc)

@@ -205,6 +205,7 @@ def _build_mock_pipeline(
     comb_sms: int = 20,
     last_comb_sms: int = 32,
     comm_green_sms: int | None = 32,
+    comb_green_sms: int | None = None,
     moe_green_sms: int | None = 156,
     comm_disjoint: bool = False,
     unchain_mode: str = "auto",
@@ -344,6 +345,7 @@ def _build_mock_pipeline(
         pipeline_moe_stream=moe_s if moe_green_sms is not None else None,  # type: ignore[arg-type]
         pipeline_moe_green_sms=moe_green_sms,
         pipeline_comm_green_sms=comm_green_sms,
+        pipeline_comb_green_sms=comb_green_sms,
         pipeline_last_combine_stream=c_last_s,  # type: ignore[arg-type]
         pipeline_wave_local_counts=(2,) * num_waves,
         pipeline_comm_disjoint=comm_disjoint,
@@ -1282,3 +1284,143 @@ def test_3wave_split_shared_experts_cudagraph_zero_dynamic_stream_event_alloc(
         shared_experts_input=_as_cuda_like(a1_cpu.clone()),
     )
     assert mlp.w13_calls == 1 and mlp.w2_calls == 1 and mlp.full_calls == 0
+
+
+def test_split_shared_w2_on_moe_stream_env_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    envs_src = (_REPO_ROOT / "vllm/envs.py").read_text(encoding="utf-8")
+    assert '"VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM"' in envs_src
+    assert "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM" in COMPILE_FACTORS
+
+    monkeypatch.delenv(
+        "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM", raising=False
+    )
+    assert envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM is False
+    for val in ("1", "true", "yes", "on"):
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM", val)
+        assert envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM is True
+    for val in ("0", "false", "no", "off"):
+        monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM", val)
+        assert envs.VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM is False
+
+
+@pytest.mark.parametrize(
+    ("comm_disjoint", "comb_green_sms", "unchain_mode", "expected_c_last_stream"),
+    [
+        (False, None, "auto", "disp"),
+        (False, None, "off", "disp"),
+        (True, 32, "auto", "comb"),
+        (True, 32, "off", "comb"),
+    ],
+)
+@pytest.mark.parametrize("defer_last_combine", [False, True])
+def test_split_shared_w2_on_moe_stream_and_disjoint_comm_c_last(
+    monkeypatch: pytest.MonkeyPatch,
+    comm_disjoint: bool,
+    comb_green_sms: int | None,
+    unchain_mode: str,
+    expected_c_last_stream: str,
+    defer_last_combine: bool,
+) -> None:
+    """When VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM=1 with
+    split_shared_overlap (including disjoint comm GreenCtx C_last) and
+    use_moe_green_stream=True:
+    - Phase 1 (w13) stays on compute_stream (d0_before_shared=off).
+    - _record_shared_experts_input_stream records shared_mid on moe_stream
+      before launching Phase 2 (w2) on moe_stream FIFO after MoE(N-1).
+    - Event sync guarantees compute_stream waits on BOTH C_last and
+      shared_w2_done before merging (eager or deferred), and compute_stream
+      waits on MoE(N-1) before returning under decode_defer."""
+    env = _build_mock_pipeline(
+        monkeypatch,
+        num_waves=3,
+        unchain_mode=unchain_mode,
+        comm_disjoint=comm_disjoint,
+        comb_green_sms=comb_green_sms,
+        last_comb_sms=32,
+        comm_green_sms=32,
+        moe_green_sms=156,
+        d0_before_shared_mode="off",
+        accumulate_shared=True,
+        defer_last_combine=defer_last_combine,
+    )
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_C_LAST_STREAM", "comm")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM", "1")
+    monkeypatch.setenv(
+        "VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE", "1" if defer_last_combine else "0"
+    )
+
+    recorded_streams: list[tuple[Any, str]] = []
+    orig_record_se = rdma_mod._record_shared_experts_input_stream
+
+    def _spy_record_se(record_fn: Any, se_in: Any, stream: Any) -> None:
+        recorded_streams.append((se_in, getattr(stream, "name", str(stream))))
+        orig_record_se(record_fn, se_in, stream)
+
+    monkeypatch.setattr(rdma_mod, "_record_shared_experts_input_stream", _spy_record_se)
+
+    torch.manual_seed(47)
+    a1_cpu = (torch.randn((8, 4096), dtype=torch.float32) * 0.2).to(torch.bfloat16)
+    mlp = _SplitTrackingMLP(4096, 256, env.timeline, env.cur_stream)
+    se = _make_shared_experts_wrapper(mlp)
+
+    try:
+        out = env.pf.run_expert_pipeline(
+            fused_experts=env.experts,  # type: ignore[arg-type]
+            output=torch.zeros((8, 4096), dtype=torch.bfloat16),
+            a1=_as_cuda_like(a1_cpu.clone()),
+            w1=torch.zeros(6, 1, 1),
+            w2=torch.zeros(6, 1, 1),
+            topk_weights=torch.ones((8, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((8, 2), dtype=torch.int32),
+            activation=rdma_mod.MoEActivation.SILU,
+            global_num_experts=12,
+            local_num_experts=6,
+            expert_map=None,
+            shared_experts=se,
+            shared_experts_input=_as_cuda_like(a1_cpu.clone()),
+        )
+        assert mlp.full_calls == 0 and mlp.w13_calls == 1 and mlp.w2_calls == 1
+        assert se.pop_ready_output() is None
+
+        # shared_mid recorded onto moe_stream before w2 launch.
+        assert any(s == "moe" for _, s in recorded_streams)
+
+        tl = env.timeline
+        w13_idx = tl.index(("compute", "shared_w13"))
+        moe2_idx = tl.index(("moe", "MoE:4..6"))
+        w2_idx = tl.index(("moe", "shared_w2"))
+        w2_rec_idx = tl.index(("moe", "record:shared_w2_done"))
+        c2_acc = 0 if unchain_mode != "off" else 1
+        c2_idx = tl.index((expected_c_last_stream, f"C2:acc={c2_acc}"))
+        assert w13_idx < moe2_idx < w2_idx < w2_rec_idx
+        assert c2_idx < w2_idx
+
+        if defer_last_combine:
+            assert rdma_mod.has_pending_chunk_combine()
+            # compute_stream must still wait on MoE(N-1) before returning!
+            assert ("compute", "wait:m2") in tl
+            assert ("compute", "wait:shared_w2_done") not in tl
+            rdma_mod.flush_pending_chunk_combine()
+            assert not rdma_mod.has_pending_chunk_combine()
+
+        wait_c2_idx = tl.index(("compute", "wait:c2"))
+        wait_w2_idx = tl.index(("compute", "wait:shared_w2_done"))
+        expected_extras = 1 if unchain_mode == "off" else (3 if comm_disjoint else 2)
+        merge_idx = tl.index(("compute", f"add_merge:{expected_extras}"))
+        assert w2_rec_idx < wait_w2_idx < merge_idx
+        assert wait_c2_idx < merge_idx
+
+        shared_ref = mlp.forward_down_proj(mlp.forward_gate_up_act(a1_cpu))
+        ref = (
+            env.wave_routed[0].float()
+            + env.wave_routed[1].float()
+            + env.wave_routed[2].float()
+            + shared_ref.float()
+        )
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
+    finally:
+        rdma_mod.flush_pending_chunk_combine()

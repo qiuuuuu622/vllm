@@ -55,3 +55,50 @@ def test_rows_kernel_matches_reference_into_strided_buffers(rows: int, hidden: i
         ref_codes.view(torch.uint8).view(rows, hidden),
     )
     assert torch.equal(scales[:, : hidden // 32], ref_exponents)
+
+
+def test_quantize_mxfp8_rows_passes_launch_pdl_without_gdc_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+
+    from vllm.model_executor.layers.quantization.utils import mxfp8_activation as mod
+
+    src = inspect.getsource(
+        getattr(mod._quantize_mxfp8_rows_kernel, "fn", mod._quantize_mxfp8_rows_kernel)
+    )
+    assert "gdc_wait" not in src
+
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            def _launch(*_args, **kwargs):
+                captured_kwargs.append(kwargs)
+
+            return _launch
+
+    class _CudaLikeTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    monkeypatch.setattr(mod, "_quantize_mxfp8_rows_kernel", _FakeKernel())
+    x = torch.zeros((4, 128), dtype=torch.bfloat16).as_subclass(_CudaLikeTensor)
+    codes = torch.empty((4, 128), dtype=torch.float8_e4m3fn)
+    scales = torch.empty((4, 4), dtype=torch.uint8)
+
+    monkeypatch.setattr(mod.current_platform, "is_arch_support_pdl", lambda: True)
+    monkeypatch.setattr(mod.current_platform, "is_cuda", lambda: True)
+    quantize_mxfp8_rows(x, codes=codes, scales=scales)
+    assert captured_kwargs[-1]["launch_pdl"] is True
+
+    monkeypatch.setattr(mod.current_platform, "is_arch_support_pdl", lambda: False)
+    monkeypatch.setattr(mod.current_platform, "is_cuda", lambda: True)
+    quantize_mxfp8_rows(x, codes=codes, scales=scales)
+    assert captured_kwargs[-1]["launch_pdl"] is False
+
+    monkeypatch.setattr(mod.current_platform, "is_arch_support_pdl", lambda: False)
+    monkeypatch.setattr(mod.current_platform, "is_cuda", lambda: False)
+    quantize_mxfp8_rows(x, codes=codes, scales=scales)
+    assert "launch_pdl" not in captured_kwargs[-1]
