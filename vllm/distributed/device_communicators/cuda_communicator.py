@@ -319,10 +319,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         shard_min_bytes,
                         dma_max_bytes,
                     )
-                dma_ar_codec = (
-                    "i8"
-                    if comm_config.lossy_all_reduce and dma_allreduce_min_bytes > 0
-                    else "bf16"
+                dma_ar_codec = pcie_dma_ring.resolve_pcie_dma_ar_codec(
+                    lossy_all_reduce=comm_config.lossy_all_reduce,
+                    all_reduce_min_bytes=dma_allreduce_min_bytes,
+                    codec_override=envs.VLLM_PCIE_DMA_AR_CODEC,
                 )
                 dma_rs_codec = (
                     ""

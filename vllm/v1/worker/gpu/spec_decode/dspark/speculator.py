@@ -197,7 +197,11 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
         )
-        self._fused_markov_sampler = FusedMarkovChainSampler.maybe_create(self)
+        self._fused_markov_sampler = (
+            None
+            if self._vocab_sharded_layout is not None
+            else FusedMarkovChainSampler.maybe_create(self)
+        )
         if current_platform.is_rocm():
             from vllm.models.kimi_k3.amd import akr_draft
 

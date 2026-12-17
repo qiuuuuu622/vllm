@@ -1125,7 +1125,7 @@ def test_vocab_sharded_single_token_sample_and_gating(monkeypatch) -> None:
         bw = SimpleNamespace(
             num_bad_words=SimpleNamespace(np=np.zeros(4, dtype=np.int32))
         )
-        tb = SimpleNamespace(use_thinking_budget=np.zeros(4, dtype=bool))
+        tb = SimpleNamespace(enabled=True, use_thinking_budget=np.zeros(4, dtype=bool))
         states = SimpleNamespace(
             min_p=SimpleNamespace(np=np.zeros(4, dtype=np.float32)),
             top_k=SimpleNamespace(np=np.full(4, 129280, dtype=np.int32)),
@@ -1156,3 +1156,167 @@ def test_vocab_sharded_single_token_sample_and_gating(monkeypatch) -> None:
     s_topk = _make_sampler()
     s_topk.sampling_states.top_k.np[0] = 50
     assert not verifier.can_verify_step(batch, None, None, s_topk, None)
+
+    # Disabled thinking_budget_state omits `use_thinking_budget` completely.
+    s_tb_disabled = _make_sampler(thinking_budget_state=SimpleNamespace(enabled=False))
+    assert verifier.can_verify_step(batch, None, None, s_tb_disabled, None)
+
+
+def test_vocab_sharded_all_nan_logits_never_emit_oob_token() -> None:
+    """Regression for #447: all-NaN warmup logits must fall back to valid token 0
+    (never sentinel `vocab_size`), preventing OOB in downstream nn.Embedding."""
+    tp_size = 8
+    vocab_size = 2053
+    layouts = _make_layouts(vocab_size, tp_size)
+    logits = torch.full((2, vocab_size), float("nan"), dtype=torch.bfloat16)
+    shards = _slice_vocab_shards(logits, layouts)
+    idx_map = torch.tensor([0, 1], dtype=torch.int32)
+    pos = torch.tensor([10, 20], dtype=torch.int64)
+    temps = torch.zeros(4, dtype=torch.float32)
+    seeds = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+
+    def run_sample(r: int, coll):
+        return vocab_sharded_sample(
+            shards[r], idx_map, pos, temps, seeds, layouts[r], coll
+        )[0]
+
+    outs, _ = _run_tp(tp_size, run_sample)
+    toks = outs[0]
+    assert toks.shape == (2,)
+    assert torch.all((toks >= 0) & (toks < vocab_size))
+    assert torch.equal(toks, torch.zeros(2, dtype=torch.int64))
+    emb = torch.nn.Embedding(vocab_size, 16)
+    assert emb(toks).shape == (2, 16)
+
+    # Same guarantee on Markov step sampling (all-NaN base + bias -> token 0).
+    bias = torch.zeros((2, vocab_size), dtype=torch.bfloat16)
+    bias_shards = _slice_vocab_shards(bias, layouts)
+
+    def run_markov(r: int, coll):
+        return vocab_sharded_markov_step_sample(
+            shards[r],
+            bias_shards[r][:, : layouts[r].valid_width],
+            idx_map,
+            pos,
+            step=0,
+            temperature=temps,
+            seeds=seeds,
+            draft_logits_cache=None,
+            layout=layouts[r],
+            collective=coll,
+        )
+
+    m_outs, _ = _run_tp(tp_size, run_markov)
+    assert torch.equal(m_outs[0], torch.zeros(2, dtype=torch.int64))
+
+
+def test_vocab_sharded_resample_handles_zero_draft_temp_and_nan_draft_logits() -> None:
+    """Regression for #447: dt_r == 0.0 and NaN draft logits must not divide by zero."""
+    tp_size = 4
+    vocab_size = 128
+    layouts = _make_layouts(vocab_size, tp_size)
+    # 1 req with 1 draft token (2 logits rows: step 0 + bonus)
+    target = torch.zeros((2, vocab_size), dtype=torch.float32)
+    target[0, 5] = 10.0
+    target[1, 7] = 10.0
+    t_shards = _slice_vocab_shards(target, layouts)
+
+    draft_full = torch.full((4, 1, vocab_size), float("nan"), dtype=torch.float32)
+    draft_full[0, 0, 1] = 10.0
+    d_shards = [
+        DraftLogitsCache(
+            4,
+            1,
+            lay.shard_width,
+            dtype=torch.float32,
+            fill=-float("inf"),
+            device="cpu",
+            vocab_sharded=True,
+            vocab_start=lay.vocab_start,
+            valid_vocab_width=lay.valid_width,
+        )
+        for lay in layouts
+    ]
+    for r, lay in enumerate(layouts):
+        d_shards[r].values[:, :, : lay.valid_width] = draft_full[
+            :, :, lay.vocab_start : lay.vocab_start + lay.valid_width
+        ]
+
+    cu = torch.tensor([0, 2], dtype=torch.int32)
+    idx_map = torch.tensor([0], dtype=torch.int32)
+    exp_idx = torch.tensor([0, 0], dtype=torch.int32)
+    exp_pos = torch.tensor([0, 1], dtype=torch.int32)
+    pos = torch.tensor([5, 6], dtype=torch.int64)
+    draft_sampled = torch.tensor([1, -1], dtype=torch.int64)
+    temps = torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32)
+    draft_temps = torch.zeros(4, dtype=torch.float32)
+    seeds = torch.tensor([11, 12, 13, 14], dtype=torch.int64)
+
+    def run_verify(r: int, coll):
+        return vocab_sharded_rejection_sample(
+            local_target_logits=t_shards[r],
+            draft_logits_cache=d_shards[r],
+            draft_sampled=draft_sampled,
+            cu_num_logits=cu,
+            pos=pos,
+            idx_mapping=idx_map,
+            expanded_idx_mapping=exp_idx,
+            expanded_local_pos=exp_pos,
+            temperature=temps,
+            seeds=seeds,
+            num_speculative_steps=1,
+            layout=layouts[r],
+            collective=coll,
+            draft_temperature=draft_temps,
+        )
+
+    v_outs, _ = _run_tp(tp_size, run_verify)
+    sampled = v_outs[0].sampled
+    assert torch.all((sampled >= 0) & (sampled < vocab_size))
+
+
+def test_sharded_markov_triton_forwards_noncontiguous_strides(monkeypatch) -> None:
+    """Regression for #447: strided `idx_map[:, step]` / `sample_pos[:, step]`
+    must pass their real stride(0) into `_sharded_markov_step_kernel`."""
+    from vllm.v1.worker.gpu.spec_decode import vocab_shard_rejection_kernels as kernels
+
+    num_reqs, n_spec, shard_width = 4, 5, 64
+    base = torch.zeros((num_reqs, shard_width), dtype=torch.bfloat16)
+    bias = torch.zeros((num_reqs, shard_width), dtype=torch.bfloat16)
+    idx_2d = torch.arange(num_reqs * n_spec, dtype=torch.int32).view(num_reqs, n_spec)
+    pos_2d = torch.arange(num_reqs * n_spec, dtype=torch.int64).view(num_reqs, n_spec)
+    idx_slice = idx_2d[:, 2]
+    pos_slice = pos_2d[:, 2]
+    assert idx_slice.stride(0) == n_spec and pos_slice.stride(0) == n_spec
+
+    calls: list[tuple[Any, ...]] = []
+
+    class _RecordKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                calls.append(args)
+
+            return _launch
+
+    monkeypatch.setattr(kernels, "_sharded_markov_step_kernel", _RecordKernel())
+    monkeypatch.setattr(kernels, "_sharded_block_argmax_reduce_kernel", _RecordKernel())
+    kernels.launch_sharded_markov_step_triton(
+        base_logits_shard=base,
+        bias_shard=bias,
+        idx_map=idx_slice,
+        sample_pos=pos_slice,
+        step=2,
+        temperature=torch.ones(32, dtype=torch.float32),
+        seeds=torch.ones(32, dtype=torch.int64),
+        cache_values=None,
+        vocab_start=0,
+        valid_width=shard_width,
+        vocab_size=shard_width * 8,
+        use_fp64=False,
+    )
+    assert len(calls) == 2
+    markov_args = calls[0]
+    # Signature: base, base_stride, bias, bias_stride, idx_map, idx_map_stride,
+    #            sample_pos, sample_pos_stride, ...
+    assert markov_args[5] == n_spec
+    assert markov_args[7] == n_spec

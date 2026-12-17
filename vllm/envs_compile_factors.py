@@ -268,6 +268,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "kept as a factor conservatively.",
     "VLLM_RS_PCIE_DMA_CODEC": "Codec of DMA-ring reduce-scatters: changes "
     "collective results.",
+    "VLLM_PCIE_DMA_AR_CODEC": "Codec of DMA-ring all-reduces: changes "
+    "collective results.",
     # KV cache layout.
     "VLLM_DECOUPLE_SSM_KV_PAGES": "Separate SSM state pool: changes the KV "
     "cache layout and the block size default.",

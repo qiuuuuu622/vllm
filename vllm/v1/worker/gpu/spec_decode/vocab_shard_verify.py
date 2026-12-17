@@ -401,6 +401,9 @@ def vocab_sharded_rejection_sample(
     t_ids = _unpack_id_from_fp32(g_stats[:, :, 1])
     t_s = g_stats[:, :, 2]
     target_global_max, target_global_argmax = _reduce_gathered_score_id(t_m, t_ids)
+    target_global_argmax = torch.where(
+        target_global_max > -float("inf"), target_global_argmax, 0
+    ).clamp(0, layout.vocab_size - 1)
     t_w = torch.where(
         t_m > -float("inf"), torch.exp(t_m - target_global_max.unsqueeze(0)), 0.0
     )
@@ -698,12 +701,11 @@ def vocab_sharded_rejection_sample(
                 req_state = idx_list[r]
                 step_i = accepted_lens[r]
                 dt_r = float(draft_temperature[req_state].item())
-                dx = (
-                    draft_logits[req_state, step_i, : layout.valid_width].to(
-                        torch.float32
-                    )
-                    / dt_r
+                dt_r = dt_r if dt_r != 0.0 else 1.0
+                dx = draft_logits[req_state, step_i, : layout.valid_width].to(
+                    torch.float32
                 )
+                dx = torch.where(torch.isnan(dx), -float("inf"), dx) / dt_r
                 tlp = tx[k_i] - target_lse[r_row]
                 if use_block_verification and step_i > 0:
                     assert cum_log_p is not None
@@ -759,11 +761,11 @@ def vocab_sharded_rejection_sample(
             continue
         r_row = resample_rows[r]
         is_b = r_row == cu_list[r + 1] - 1
-        if not is_b and win_scores_list[r] == -float("inf"):
-            # Empty residual fallback -> global target argmax (never BOS=0).
-            sampled[r, acc_len] = t_argmax_list[r_row]
+        if win_scores_list[r] == -float("inf"):
+            # Empty residual or all-NaN/-inf bonus row: never emit sentinel vocab_size.
+            sampled[r, acc_len] = t_argmax_list[r_row] if not is_b else 0
         else:
-            sampled[r, acc_len] = win_ids_list[r]
+            sampled[r, acc_len] = min(max(win_ids_list[r], 0), layout.vocab_size - 1)
 
     return VocabShardVerifyResult(
         sampled=sampled,
@@ -874,8 +876,10 @@ def vocab_sharded_markov_step_sample(
             use_fp64=use_fp64,
         )
         g_scores, g_ids = _all_gather_score_id_pair(local_score, local_id, collective)
-        _, win_ids = _reduce_gathered_score_id(g_scores, g_ids)
-        return win_ids.clamp(0, layout.vocab_size - 1)
+        win_scores, win_ids = _reduce_gathered_score_id(g_scores, g_ids)
+        return torch.where(win_scores > -float("inf"), win_ids, 0).clamp(
+            0, layout.vocab_size - 1
+        )
 
     local_score = torch.full(
         (num_reqs,), -float("inf"), dtype=score_dtype, device=device
@@ -950,5 +954,7 @@ def vocab_sharded_markov_step_sample(
         )
 
     g_scores, g_ids = _all_gather_score_id_pair(local_score, local_id, collective)
-    _, win_ids = _reduce_gathered_score_id(g_scores, g_ids)
-    return win_ids.clamp(0, layout.vocab_size - 1)
+    win_scores, win_ids = _reduce_gathered_score_id(g_scores, g_ids)
+    return torch.where(win_scores > -float("inf"), win_ids, 0).clamp(
+        0, layout.vocab_size - 1
+    )

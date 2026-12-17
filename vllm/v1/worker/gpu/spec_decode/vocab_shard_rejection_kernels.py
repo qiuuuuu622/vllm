@@ -558,7 +558,9 @@ def _sharded_markov_step_kernel(
     bias_ptr,
     bias_stride,
     idx_map_ptr,
+    idx_map_stride,
     sample_pos_ptr,
+    sample_pos_stride,
     temp_ptr,
     seeds_ptr,
     cache_ptr,
@@ -588,11 +590,13 @@ def _sharded_markov_step_kernel(
         base_ptr + req * base_stride + cols, mask=v_mask, other=-float("inf")
     )
     bias = tl.load(bias_ptr + req * bias_stride + cols, mask=v_mask, other=0.0)
-    combined = (base.to(tl.float32) + bias.to(tl.float32)).to(
+    combined_f32 = base.to(tl.float32) + bias.to(tl.float32)
+    combined_f32 = tl.where(combined_f32 != combined_f32, -float("inf"), combined_f32)
+    combined = combined_f32.to(
         cache_ptr.dtype.element_ty if HAS_CACHE else base_ptr.dtype.element_ty
     )
 
-    req_state_idx = tl.load(idx_map_ptr + req).to(tl.int64)
+    req_state_idx = tl.load(idx_map_ptr + req * idx_map_stride).to(tl.int64)
     valid_req = req_state_idx >= 0
     if HAS_CACHE:
         safe_row = tl.maximum(req_state_idx, 0)
@@ -611,7 +615,7 @@ def _sharded_markov_step_kernel(
     safe_idx = tl.maximum(req_state_idx, 0)
     temp = tl.load(temp_ptr + safe_idx, mask=valid_req, other=0.0).to(tl.float32)
     seed = tl.load(seeds_ptr + safe_idx, mask=valid_req, other=0)
-    pos = tl.load(sample_pos_ptr + req).to(tl.int64) - 1
+    pos = tl.load(sample_pos_ptr + req * sample_pos_stride).to(tl.int64) - 1
     if HAS_CACHE:
         seed = seed ^ (step_i64 << 32)
         val, local_idx = gumbel_noised_argmax(
@@ -701,7 +705,9 @@ def launch_sharded_markov_step_triton(
         bias_shard,
         bias_shard.stride(0),
         idx_map,
+        idx_map.stride(0),
         sample_pos,
+        sample_pos.stride(0),
         temperature,
         seeds,
         cache_values if cache_values is not None else base_logits_shard,

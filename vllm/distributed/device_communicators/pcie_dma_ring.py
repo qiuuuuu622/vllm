@@ -138,6 +138,38 @@ def _normalize_ar_codec(ar_codec: str) -> str:
     )
 
 
+def resolve_pcie_dma_ar_codec(
+    *,
+    lossy_all_reduce: bool,
+    all_reduce_min_bytes: int,
+    codec_override: str = "",
+) -> str:
+    """Resolve the PCIe DMA ring all-reduce codec from config and env override.
+
+    When `codec_override` is empty, defaults to `"i8"` if
+    `lossy_all_reduce and all_reduce_min_bytes > 0` else `"bf16"`.
+    An explicit `"i8"` or `"i8_ring"` override applies only when
+    `lossy_all_reduce` is enabled so lossless contracts stay intact.
+    """
+    raw = (codec_override or "").strip().lower()
+    if raw and raw not in ("bf16", "i8", "i8_ring"):
+        raise ValueError(
+            f"Unsupported PCIe DMA all-reduce codec: {codec_override!r}. "
+            "Expected '', 'bf16', 'i8', or 'i8_ring'."
+        )
+    if all_reduce_min_bytes <= 0:
+        return "bf16"
+    if not lossy_all_reduce:
+        if raw in ("i8", "i8_ring"):
+            logger.warning_once(
+                "Ignoring VLLM_PCIE_DMA_AR_CODEC=%r because "
+                "CommConfig.lossy_all_reduce is disabled; using lossless 'bf16'.",
+                codec_override,
+            )
+        return "bf16"
+    return raw or "i8"
+
+
 def _normalize_rs_codec(rs_codec: str) -> str:
     raw = (rs_codec or "").strip().lower()
     if raw in ("", "bf16"):

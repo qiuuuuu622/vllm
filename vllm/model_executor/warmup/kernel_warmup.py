@@ -475,6 +475,13 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
             flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc(worker)
 
+        from vllm.distributed.device_communicators.pcie_ipc_vocab_all_to_all import (
+            warmup_pcie_ipc_vocab_all_to_all,
+        )
+        from vllm.distributed.parallel_state import get_tp_group
+
+        warmup_pcie_ipc_vocab_all_to_all(get_tp_group())
+
         # Calibrate the MLA DCP All-to-All combine strategy once per unique model
         # geometry (disk-cached, rank-0 broadcast) after PCIe IPC setup and before
         # CUDA Graph capture, independent of FlashInfer GEMM autotune.

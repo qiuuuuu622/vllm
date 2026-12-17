@@ -153,7 +153,10 @@ class VocabShardedVerifier:
             np.any(penalties_state.use_penalty[idx_np])
             or np.any(logit_bias_state.use_logit_bias[idx_np])
             or np.any(bad_words_state.num_bad_words.np[idx_np] > 0)
-            or np.any(sampler.thinking_budget_state.use_thinking_budget[idx_np])
+            or (
+                sampler.thinking_budget_state.enabled
+                and np.any(sampler.thinking_budget_state.use_thinking_budget[idx_np])
+            )
         ):
             return False
         states = sampler.sampling_states
@@ -204,6 +207,7 @@ class VocabShardedVerifier:
             ),
         )
         view.row_mapping = row_mapping
+        view.inverse_row_mapping = req_slots.to(torch.int32)
         view.is_vocab_sharded = False
         view.vocab_start = 0
         view.valid_vocab_width = self.layout.vocab_size
