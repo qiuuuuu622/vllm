@@ -994,13 +994,17 @@ def try_l2_striped_gate_up_silu_mxfp8(
             False,
             out=gu_s,
         )
+        gu_stride = int(gu_s.stride(0))
+        gu_align8 = (
+            gu_stride >= 0 and (gu_stride % 8) == 0 and (gu_s.data_ptr() % 16) == 0
+        )
         _silu_and_mul_mxfp8_swizzled_kernel[(sm_tiles * 16, k_tiles_out)](
             gu_s,
             codes_full[s0 : s0 + sm_pad].view(torch.uint8),
             scales_u8[st0 * k_tiles_out * 512 : st1 * k_tiles_out * 512],
             sm,
             sm_pad,
-            gu_s.stride(0),
+            gu_stride // 8 if gu_align8 else gu_stride,
             N=n,
             PADDED_N=padded_n,
             K_TILES=k_tiles_out,
@@ -1009,6 +1013,7 @@ def try_l2_striped_gate_up_silu_mxfp8(
             ALPHA=float(alpha),
             BETA=float(beta),
             BLOCK_M=8,
+            STRIDE_ALIGN8=gu_align8,
             num_warps=4,
         )
 

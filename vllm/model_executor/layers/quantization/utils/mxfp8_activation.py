@@ -178,13 +178,16 @@ def _quantize_mxfp8_rows_swizzled_kernel(
     K: tl.constexpr,
     K_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    STRIDE_ALIGN8: tl.constexpr = False,
 ):
     """D26-B: Contiguous `BLOCK_M=8` BF16 -> MXFP8 `F8_128x4` row quantizer for
     standalone Prefill cuBLASLt linears.
 
     Eliminates unused `scale_rows` allocation/writes and separate M16 `zero_()`
     launches with `evict_first` on streaming BF16 input (0-ULP bit-exact to
-    `b12x` `quantize_mxfp8_rows_cute`).
+    `b12x` `quantize_mxfp8_rows_cute`). When `STRIDE_ALIGN8` is set, callers
+    pass `stride_x // 8` so Triton proves 16-byte alignment (`LDG.E.128`) even
+    with `stride_x` in `do_not_specialize`.
     """
     pid_m = tl.program_id(0)
     pid_kt = tl.program_id(1)
@@ -201,15 +204,20 @@ def _quantize_mxfp8_rows_swizzled_kernel(
 
     cols = pid_kt * 128 + tl.arange(0, 128)
     rows_i64 = rows.to(tl.int64)
+    row_offs = (
+        (rows_i64[:, None] * stride_x) * 8
+        if STRIDE_ALIGN8
+        else rows_i64[:, None] * stride_x
+    )
     vals = tl.load(
-        x_ptr + rows_i64[:, None] * stride_x + cols[None, :],
+        x_ptr + (row_offs + cols[None, :]),
         mask=valid_row[:, None],
         other=0.0,
         eviction_policy="evict_first",
     ).to(tl.float32)
     codes, sf = _mxfp8_quantize_b12x_128(vals, BLOCK_M)
     tl.store(
-        codes_ptr + rows_i64[:, None] * K + cols[None, :],
+        codes_ptr + (rows_i64[:, None] * K + cols[None, :]),
         codes,
         mask=pad_row[:, None],
         eviction_policy="evict_first",
@@ -241,19 +249,25 @@ def quantize_mxfp8_rows_swizzled(
     )
     if m_out > 0:
         block_m = 8
+        stride_x = int(x.stride(0))
+        stride_align8 = (
+            stride_x >= 0 and (stride_x % 8) == 0 and (x.data_ptr() % 16) == 0
+        )
+        stride_x_arg = stride_x // 8 if stride_align8 else stride_x
         _quantize_mxfp8_rows_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
             x,
             codes_full.view(torch.uint8),
             scales_u8,
             m,
             m_out,
-            x.stride(0),
+            stride_x_arg,
             K=k,
             K_TILES=k_tiles,
             BLOCK_M=block_m,
+            STRIDE_ALIGN8=stride_align8,
             num_warps=4,
         )
-        if not torch.cuda.is_current_stream_capturing():
+        if stride_align8 and not torch.cuda.is_current_stream_capturing():
             _SWIZZLED_QUANT_WARMED_KEYS.add((_cuda_device_index(x.device), k))
     return codes_full, scales_u8
 
@@ -275,12 +289,15 @@ def _silu_and_mul_mxfp8_swizzled_kernel(
     ALPHA: tl.constexpr,
     BETA: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    STRIDE_ALIGN8: tl.constexpr = False,
 ):
     """Fused `SiluAndMul[WithClamp]` + `b12x` bit-exact MXFP8 quantization +
     `F8_128x4` swizzled UE8M0 scales + native OPT16 M16 zero-pad.
 
     Eliminates materializing and re-reading the `[M, N]` BF16 intermediate
     between `shared_experts.gate_up_proj` and `shared_experts.down_proj`.
+    When `STRIDE_ALIGN8` is set, callers pass `stride_x // 8` so Triton proves
+    16-byte alignment (`LDG.E.128`) even with `stride_x` in `do_not_specialize`.
     """
     pid_m = tl.program_id(0)
     pid_kt = tl.program_id(1)
@@ -299,15 +316,19 @@ def _silu_and_mul_mxfp8_swizzled_kernel(
     valid_col = cols < N
     load_mask = valid_row[:, None] & valid_col[None, :]
     rows_i64 = rows.to(tl.int64)
-    row_base = x_ptr + rows_i64[:, None] * stride_x
+    row_offs = (
+        (rows_i64[:, None] * stride_x) * 8
+        if STRIDE_ALIGN8
+        else rows_i64[:, None] * stride_x
+    )
     a = tl.load(
-        row_base + cols[None, :],
+        x_ptr + (row_offs + cols[None, :]),
         mask=load_mask,
         other=0.0,
         eviction_policy="evict_first",
     ).to(tl.float32)
     b = tl.load(
-        row_base + (N + cols)[None, :],
+        x_ptr + (row_offs + (N + cols)[None, :]),
         mask=load_mask,
         other=0.0,
         eviction_policy="evict_first",
@@ -341,7 +362,7 @@ def _silu_and_mul_mxfp8_swizzled_kernel(
     )
     codes = tl.reshape(codes_g, [BLOCK_M, 128])
     tl.store(
-        codes_ptr + rows_i64[:, None] * PADDED_N + cols[None, :],
+        codes_ptr + (rows_i64[:, None] * PADDED_N + cols[None, :]),
         codes,
         mask=pad_row[:, None],
         eviction_policy="evict_first",
@@ -409,13 +430,18 @@ def silu_and_mul_mxfp8_swizzled(
     )
     if num_tokens > 0:
         block_m = 8
+        stride_x = int(x.stride(0))
+        stride_align8 = (
+            stride_x >= 0 and (stride_x % 8) == 0 and (x.data_ptr() % 16) == 0
+        )
+        stride_x_arg = stride_x // 8 if stride_align8 else stride_x
         _silu_and_mul_mxfp8_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
             x,
             codes_full.view(torch.uint8),
             scales_u8,
             num_tokens,
             m_pad,
-            x.stride(0),
+            stride_x_arg,
             N=n,
             PADDED_N=padded_n,
             K_TILES=k_tiles,
@@ -424,6 +450,7 @@ def silu_and_mul_mxfp8_swizzled(
             ALPHA=float(alpha),
             BETA=float(beta),
             BLOCK_M=block_m,
+            STRIDE_ALIGN8=stride_align8,
             num_warps=4,
         )
     if m_pad > num_tokens:

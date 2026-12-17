@@ -106,3 +106,101 @@ def test_quantize_mxfp8_rows_passes_launch_pdl_with_gdc_wait(
     quantize_mxfp8_rows(x, codes=codes, scales=scales)
     assert "launch_pdl" not in captured_kwargs[-1]
     assert captured_kwargs[-1]["LAUNCH_PDL"] is False
+
+
+def test_swizzled_mxfp8_kernels_stride_align8_vectorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both swizzled MXFP8 quantizers scale `stride_x` by 8 under `STRIDE_ALIGN8`
+    so Triton proves 16-byte alignment (`LDG.E.128`) with `stride_x` unspecialized,
+    and fall back cleanly for unaligned strides or unaligned base pointers."""
+    import inspect
+
+    from vllm.model_executor.layers.quantization.utils import mxfp8_activation as mod
+
+    for kern in (
+        mod._quantize_mxfp8_rows_swizzled_kernel,
+        mod._silu_and_mul_mxfp8_swizzled_kernel,
+    ):
+        src = inspect.getsource(getattr(kern, "fn", kern))
+        assert "STRIDE_ALIGN8: tl.constexpr = False" in src
+        assert "(rows_i64[:, None] * stride_x) * 8" in src
+        assert "x_ptr + (row_offs + cols[None, :])" in src
+
+    launches: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            def _launch(*args, **kwargs):
+                launches.append((args, kwargs))
+
+            return _launch
+
+    class _CudaLikeTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    def _make_cuda_like(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_CudaLikeTensor)
+
+    monkeypatch.setattr(mod, "_quantize_mxfp8_rows_swizzled_kernel", _FakeKernel())
+    monkeypatch.setattr(mod, "_silu_and_mul_mxfp8_swizzled_kernel", _FakeKernel())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mod, "_SWIZZLED_QUANT_WARMED_KEYS", set())
+
+    # 1. quantize_mxfp8_rows_swizzled: contiguous, aligned-strided, unaligned-strided,
+    #    and misaligned base data_ptr (sliced by +1 BF16 element = +2 bytes).
+    k = 256
+    buf = torch.zeros((8, k + 16), dtype=torch.bfloat16)
+    assert (buf.data_ptr() % 16) == 0
+
+    cases_q = [
+        ("contiguous", torch.zeros((8, k), dtype=torch.bfloat16), True),
+        ("aligned_strided", buf[:, :k], True),
+        (
+            "unaligned_strided",
+            torch.zeros((8, k + 2), dtype=torch.bfloat16)[:, :k],
+            False,
+        ),
+        ("misaligned_ptr", buf[:, 1 : 1 + k], False),
+    ]
+    for tag, raw, expect_align8 in cases_q:
+        launches.clear()
+        mod._SWIZZLED_QUANT_WARMED_KEYS.clear()
+        x = _make_cuda_like(raw)
+        mod.quantize_mxfp8_rows_swizzled(x)
+        assert len(launches) == 1, tag
+        args, kwargs = launches[0]
+        stride_arg = int(args[5])  # type: ignore[arg-type]
+        align8 = bool(kwargs["STRIDE_ALIGN8"])
+        assert align8 is expect_align8, tag
+        assert stride_arg * (8 if align8 else 1) == raw.stride(0), tag
+        assert mod.is_quantize_mxfp8_rows_swizzled_warmed(x.device, k) is expect_align8
+
+    # 2. silu_and_mul_mxfp8_swizzled: contiguous, aligned-strided, unaligned-strided,
+    #    and misaligned base data_ptr.
+    n = 128
+    width2 = 2 * n
+    buf2 = torch.zeros((8, width2 + 16), dtype=torch.bfloat16)
+    assert (buf2.data_ptr() % 16) == 0
+    cases_s = [
+        ("contiguous", torch.zeros((8, width2), dtype=torch.bfloat16), True),
+        ("aligned_strided", buf2[:, :width2], True),
+        (
+            "unaligned_strided",
+            torch.zeros((8, width2 + 2), dtype=torch.bfloat16)[:, :width2],
+            False,
+        ),
+        ("misaligned_ptr", buf2[:, 1 : 1 + width2], False),
+    ]
+    for tag, raw, expect_align8 in cases_s:
+        launches.clear()
+        x = _make_cuda_like(raw)
+        mod.silu_and_mul_mxfp8_swizzled(x)
+        assert len(launches) == 1, tag
+        args, kwargs = launches[0]
+        stride_arg = int(args[5])  # type: ignore[arg-type]
+        align8 = bool(kwargs["STRIDE_ALIGN8"])
+        assert align8 is expect_align8, tag
+        assert stride_arg * (8 if align8 else 1) == raw.stride(0), tag
