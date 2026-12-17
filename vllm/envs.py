@@ -469,6 +469,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_ENGRAM_CG_WKV_OVERLAP: bool = True
     VLLM_MXFP8_CUBLAS_UNALIGNED_M: bool = True
     VLLM_MXFP8_CUBLAS_M16_ZEROPAD: bool = True
+    VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_SIDE_MAX_M_TILES: int = 2
     VLLM_DSV41_MHC_DEFER_TO_EXPERT_PIPELINE: bool = True
@@ -3581,6 +3582,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # zero-padding at producers with [:m] output slicing (100% bit-exact).
     "VLLM_MXFP8_CUBLAS_M16_ZEROPAD": lambda: (
         os.environ.get("VLLM_MXFP8_CUBLAS_M16_ZEROPAD", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    # Allow warmed and cached cuBLASLt MXFP8 GEMMs and VLLM_PREFILL_POST_GEMM_QUANT
+    # kernels inside Piecewise CUDA Graph capture. Set to 0 to disable.
+    "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": lambda: (
+        os.environ.get("VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH", "1").strip().lower()
         not in ("0", "false", "no", "off")
     ),
     # Run CuTe DSL PostCollapse on the compute stream before launching

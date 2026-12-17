@@ -49,13 +49,15 @@ from .b12x import (
     B12xMxfp8LinearKernel,
     _attach_m16_grouped_meta,
     _attach_m16_padded_2d,
+    _cublas_in_cudagraph_enabled,
+    _cublas_unaligned_m_enabled,
+    _cuda_device_index,
     _dense_gemm_scale_rows_arg,
-    _m16_zeropad_bmm_min_tokens,
-    _m16_zeropad_min_tokens,
     _fill_swizzled_scale_pad_rows,
     _get_b12x_row_quantizers,
-    _cublas_unaligned_m_enabled,
+    _m16_zeropad_bmm_min_tokens,
     _m16_zeropad_enabled,
+    _m16_zeropad_min_tokens,
 )  # VLLM_MXFP8_CUBLAS_UNALIGNED_M, VLLM_MXFP8_CUBLAS_M16_ZEROPAD
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
@@ -64,9 +66,28 @@ _PREFILL_WO_A_PLAN_MIN_M = 2048
 _CUBLAS_BMM_MIN_M = 4096
 _CUBLAS_BMM_AUX_STREAMS: dict[int, torch.cuda.Stream] = {}
 _GROUPED_PLAN_CACHE: dict[tuple[object, ...], Any] = {}
+_INV_ROPE_CONTIG_WARMED_KEYS: set[
+    tuple[int, int, int, torch.dtype, torch.dtype]
+] = set()
 _INIT_SCALES_KWARG_SUPPORT: weakref.WeakKeyDictionary[Any, bool] = (
     weakref.WeakKeyDictionary()
 )
+
+
+def _is_inv_rope_contig_warmed(
+    device: torch.device,
+    groups: int,
+    heads_per_group: int,
+    positions_dtype: torch.dtype,
+    cos_sin_dtype: torch.dtype,
+) -> bool:
+    return (
+        _cuda_device_index(device),
+        int(groups),
+        int(heads_per_group),
+        positions_dtype,
+        cos_sin_dtype,
+    ) in _INV_ROPE_CONTIG_WARMED_KEYS
 
 
 @dataclass(frozen=True)
@@ -1692,6 +1713,16 @@ def quantize_inv_rope_grouped_contig(
             ROWS_PER_CTA=rows_per_cta,
             num_warps=4,
         )
+        if not torch.cuda.is_current_stream_capturing():
+            _INV_ROPE_CONTIG_WARMED_KEYS.add(
+                (
+                    _cuda_device_index(o.device),
+                    int(groups),
+                    int(heads_per_group),
+                    positions.dtype,
+                    cos_sin_cache.dtype,
+                )
+            )
 
     if groups == 1:
         values = values_base.squeeze(0)
@@ -1836,6 +1867,7 @@ def apply_b12x_mxfp8_inv_rope(
                 )
             return o.new_empty((0, packed.num_groups, packed.out_features))
         x_q = None
+        capturing = torch.cuda.is_current_stream_capturing()
         want_m16_pad = (
             tokens >= _m16_zeropad_bmm_min_tokens()
             and (tokens % 16) != 0
@@ -1843,7 +1875,7 @@ def apply_b12x_mxfp8_inv_rope(
             and o.dtype == torch.bfloat16
             and packed.num_groups >= 2
             and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
+            and not capturing
             and _m16_zeropad_enabled()
         )
         if (
@@ -1854,7 +1886,19 @@ def apply_b12x_mxfp8_inv_rope(
             and nope_dim == 448
             and rope_dim == 64
             and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
+            and (
+                not capturing
+                or (
+                    _cublas_in_cudagraph_enabled()
+                    and _is_inv_rope_contig_warmed(
+                        o.device,
+                        packed.num_groups,
+                        heads_per_group,
+                        positions.dtype,
+                        cos_sin_cache.dtype,
+                    )
+                )
+            )
         ):
             x_q = quantize_inv_rope_grouped_contig(
                 wo,

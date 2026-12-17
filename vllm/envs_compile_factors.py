@@ -90,6 +90,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "M % 16 != 0 via zero-copy padding and 128-row tile splitting.",
     "VLLM_MXFP8_CUBLAS_M16_ZEROPAD": "Eliminates cuBLASLt MXFP8 unaligned-M tail "
     "splits via localized 16-row zero-padding at producers.",
+    "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": "Allows warmed and cached cuBLASLt MXFP8 "
+    "GEMMs and prefill post-GEMM quant kernels inside CUDA Graph capture.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
     "monolithic C1 combine in the RDMA expert pipeline.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ACCUMULATE_SHARED": "Accumulates "
