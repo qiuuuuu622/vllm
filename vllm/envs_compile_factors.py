@@ -252,6 +252,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_HUMMING_MASKED_LOW_M_MAX_M": (
         "Inclusive valid_shape_m ceiling for VLLM_HUMMING_MASKED_LOW_M_OPT."
     ),
+    "VLLM_HUMMING_MASKED_PDL": (
+        "TMA-C-safe PDL launch enablement on monolithic Humming GROUPED_MASKED "
+        "/ GROUPED_CONTIGUOUS W2 kernels."
+    ),
     "VLLM_DSV41_MHC_POST_V2_PREFETCH": "D21-2 SM120 mHC PostCollapseV2Prefetch, StatsFinishV2, "
     "Prefill in-place residual and chunk=1024.",
     "VLLM_DSV41_TP_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for "
@@ -418,7 +422,17 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_BOUNDARY_LOAD_SPLIT": "Grid split of the boundary cache load kernel.",
     "VLLM_HUMMING_INDEXED_PROFILE": "Profile of the INDEXED Humming MoE kernels.",
     "VLLM_HUMMING_INDEXED_W13_2CTA": "2-CTA INDEXED Humming W13 kernel.",
+    "VLLM_HUMMING_INDEXED_W13_2CTA_MIN_M": (
+        "Minimum valid_shape_m for 2-CTA INDEXED Humming W13 (prefill-only gate)."
+    ),
     "VLLM_HUMMING_INDEXED_W2_2CTA": "2-CTA INDEXED Humming W2 kernel.",
+    "VLLM_HUMMING_INDEXED_LOW_M_OPT": (
+        "SM120 low-M SM saturation and prefill-only W13 2-CTA gate for "
+        "INDEXED Humming MoE."
+    ),
+    "VLLM_HUMMING_INDEXED_LOW_M_MAX_M": (
+        "Inclusive valid_shape_m ceiling for VLLM_HUMMING_INDEXED_LOW_M_OPT."
+    ),
     "VLLM_HUMMING_W2_EXACT_PAD_K": "Exact K=288 Humming W2 weights: changes processed "
     "weights.",
     "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8": "Fused W13 SiLU*Mul+MXFP8 for INDEXED "

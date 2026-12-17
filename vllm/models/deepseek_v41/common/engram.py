@@ -204,7 +204,16 @@ def _engram_lookup_launch_config(
             if has_explicit_block_r:
                 block_r = block_r_override
             elif low_m_mlp and rows <= 256:
-                block_r = 8
+                # Ultra-low-M decode (e.g. C=1 rows=6..24): use block_r=1 for
+                # rows<=16 (6 CTAs at rows=6 -> 6x PCIe UVA read MLP, 1 RTT)
+                # and block_r=2 for 17<=rows<=32 (9..16 CTAs -> 1 RTT within
+                # cap=16), keeping CTA occupancy <=16 to avoid L2 MSHR storms.
+                if rows <= 16:
+                    block_r = 1
+                elif rows <= 32:
+                    block_r = 2
+                else:
+                    block_r = 8
                 if (
                     prefetch_max_ctas is None
                     and "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ
@@ -220,7 +229,7 @@ def _engram_lookup_launch_config(
                 block_r = 16
             max_grid = min(half_sms, cap)
             num_warps = 8 if block_r >= 32 else 4
-            grid = min(triton.cdiv(rows, block_r), max_grid)
+            grid = min(max(0, triton.cdiv(rows, block_r)), max_grid)
             return grid, block_r, num_warps
     max_grid = half_sms if background else max(1, num_sms)
     block_r = 128 if rows >= 128 * max_grid else 16

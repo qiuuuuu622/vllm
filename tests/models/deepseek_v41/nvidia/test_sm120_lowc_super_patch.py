@@ -1071,10 +1071,32 @@ def test_engram_low_m_mlp_launch_config(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("VLLM_ENGRAM_PREFETCH_BLOCK_R", raising=False)
     monkeypatch.setenv("VLLM_ENGRAM_LOW_M_MLP_OPT", "1")
 
-    # C=1 TP8 (24 rows) and C=8 DP8 (160 rows): high PCIe UVA MLP with block_r=8.
+    # Ultra-low-M (rows<=16 -> block_r=1; 17<=rows<=32 -> block_r=2;
+    # 33<=rows<=256 -> block_r=8), all lifting cap>=16 for single-RTT PCIe MLP.
+    assert engram_mod._engram_lookup_launch_config(
+        rows=0, num_sms=188, cpu_offload=True, background=True
+    ) == (0, 1, 4)
+    assert engram_mod._engram_lookup_launch_config(
+        rows=1, num_sms=188, cpu_offload=True, background=True
+    ) == (1, 1, 4)
+    assert engram_mod._engram_lookup_launch_config(
+        rows=6, num_sms=188, cpu_offload=True, background=True
+    ) == (6, 1, 4)
+    assert engram_mod._engram_lookup_launch_config(
+        rows=16, num_sms=188, cpu_offload=True, background=True
+    ) == (16, 1, 4)
+    assert engram_mod._engram_lookup_launch_config(
+        rows=17, num_sms=188, cpu_offload=True, background=True
+    ) == (9, 2, 4)
     assert engram_mod._engram_lookup_launch_config(
         rows=24, num_sms=188, cpu_offload=True, background=True
-    ) == (3, 8, 4)
+    ) == (12, 2, 4)
+    assert engram_mod._engram_lookup_launch_config(
+        rows=32, num_sms=188, cpu_offload=True, background=True
+    ) == (16, 2, 4)
+    assert engram_mod._engram_lookup_launch_config(
+        rows=64, num_sms=188, cpu_offload=True, background=True
+    ) == (8, 8, 4)
     assert engram_mod._engram_lookup_launch_config(
         rows=160, num_sms=188, cpu_offload=True, background=True
     ) == (16, 8, 4)
