@@ -416,6 +416,8 @@ if TYPE_CHECKING:
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
     VLLM_DP_PREFILL_PACE: bool = False
     VLLM_DP_PREFILL_PACE_CONFIG: str = ""
+    VLLM_PREFILL_COHORT_SYNC: bool = False
+    VLLM_PREFILL_COHORT_CONFIG: str = ""
     VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS: int = 512
     VLLM_DP_PIECEWISE_MAX_PAD_RATIO: float = 1.5
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
@@ -3664,6 +3666,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # solo_escalate_steps, load_wait_tokens).
     "VLLM_DP_PREFILL_PACE_CONFIG": lambda: os.environ.get(
         "VLLM_DP_PREFILL_PACE_CONFIG", ""
+    ).strip(),
+    # Opt-in equal-completion cohort prefill scheduling + zero-RPC cross-DP
+    # finish pacing over existing DP state sync. Eliminates Wave-2 overflow
+    # and early-bird TPOT destruction under high-concurrency mixed P+D without
+    # slowing down the bottleneck DP rank. Default OFF.
+    "VLLM_PREFILL_COHORT_SYNC": lambda: (
+        os.environ.get("VLLM_PREFILL_COHORT_SYNC", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Optional key=val,... or JSON overrides for VLLM_PREFILL_COHORT_SYNC
+    # (max_cohort_tokens, max_hold_ms, dp_equalize, dp_min_tokens,
+    # max_kv_usage, cold_decode_cap).
+    "VLLM_PREFILL_COHORT_CONFIG": lambda: os.environ.get(
+        "VLLM_PREFILL_COHORT_CONFIG", ""
     ).strip(),
     # Minimum max-rank token count across DP ranks before downgrading a skewed
     # PIECEWISE CUDA graph step to eager to avoid excessive cross-DP padding.

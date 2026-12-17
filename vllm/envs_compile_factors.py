@@ -555,6 +555,11 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "weights.",
     "VLLM_DP_PREFILL_PACE_CONFIG": "Hyperparameter overrides for "
     "scheduler-only cross-DP prefill chunk pacing.",
+    "VLLM_PREFILL_COHORT_SYNC": "Scheduler-only equal-completion cohort "
+    "prefill scheduling and cross-DP finish pacing over existing DP state "
+    "sync; does not alter compiled graphs, kernels, or weights.",
+    "VLLM_PREFILL_COHORT_CONFIG": "Hyperparameter overrides for "
+    "scheduler-only equal-completion cohort prefill scheduling.",
     "VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS": "Runtime DP piecewise CUDA-graph skew "
     "gate token threshold; selects eager vs existing captured graph without "
     "altering compiled graphs, kernels, or weights.",

@@ -67,6 +67,11 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.prefill_cohort import (
+    COHORT_ROW_SIZE,
+    PrefillCohortCoordinator,
+    parse_prefill_cohort_config,
+)
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -626,6 +631,35 @@ class Scheduler(SchedulerInterface):
                 logger.warning_once(
                     "VLLM_DP_PREFILL_PACE=1 ignored: requires MoE with "
                     "data_parallel_size > 1 and enable_chunked_prefill=True."
+                )
+        # Opt-in equal-completion cohort prefill scheduling + DP finish pacing.
+        self.prefill_cohort: PrefillCohortCoordinator | None = None
+        if envs.VLLM_PREFILL_COHORT_SYNC:
+            if (
+                self.scheduler_config.enable_chunked_prefill
+                and not self.scheduler_config.residual_sjf_preempt_prefills
+            ):
+                cohort_cfg = parse_prefill_cohort_config(
+                    envs.VLLM_PREFILL_COHORT_CONFIG
+                )
+                self.prefill_cohort = PrefillCohortCoordinator(
+                    self, config=cohort_cfg
+                )
+                logger.info_once(
+                    "Prefill cohort sync enabled (VLLM_PREFILL_COHORT_SYNC=1): "
+                    "max_cohort=%d, max_hold=%.0fms, dp_equalize=%s, "
+                    "dp_min=%d, max_kv=%.2f",
+                    cohort_cfg.max_cohort_tokens,
+                    cohort_cfg.max_hold_ms,
+                    self.prefill_cohort.uses_dp_sync,
+                    self.prefill_cohort.dp_min_tokens,
+                    cohort_cfg.max_kv_usage,
+                )
+            else:
+                logger.warning_once(
+                    "VLLM_PREFILL_COHORT_SYNC=1 ignored: requires "
+                    "enable_chunked_prefill=True and "
+                    "residual_sjf_preempt_prefills=False."
                 )
         # D24 (#15): Adaptive aged-lane escalation for residual_sjf (default OFF).
         self._sjf_adaptive_aged_config: AdaptiveAgedConfig | None = None
@@ -1204,7 +1238,15 @@ class Scheduler(SchedulerInterface):
             and not defer_prefills
             and token_budget > 0
         )
-        if plan_prefills:
+        plan_cohort = (
+            self.prefill_cohort is not None
+            and not plan_prefills
+            and not defer_prefills
+            and token_budget > 0
+        )
+        cohort_limits_active = False
+        cohort_dp_capped = False
+        if plan_prefills or plan_cohort:
             # Schedule decodes through the normal eligibility/allocation path
             # before sharing the remaining budget among prefills.
             self.running.sort(key=lambda r: r.is_prefill_chunk)
@@ -1242,6 +1284,19 @@ class Scheduler(SchedulerInterface):
                         draft_slots,
                     )
                 )
+            elif (
+                plan_cohort
+                and request.is_prefill_chunk
+                and self.prefill_cohort is not None
+            ):
+                plan_cohort = False
+                prefill_limits, cohort_dp_capped = self.prefill_cohort.plan_step(
+                    prefill_budget=min(token_budget, input_budget - draft_slots),
+                    has_decodes=has_decoding_reqs,
+                    include_waiting=not preempted_reqs,
+                    long_prefill_threshold=long_prefill_token_threshold,
+                )
+                cohort_limits_active = bool(prefill_limits)
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -1289,7 +1344,10 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            cap = prefill_caps.get(request.request_id, long_prefill_token_threshold)
+            if cohort_limits_active and request.request_id in prefill_limits:
+                cap = prefill_limits[request.request_id]
+            else:
+                cap = prefill_caps.get(request.request_id, long_prefill_token_threshold)
             if 0 < cap < num_new_tokens:
                 num_new_tokens = cap
             if replay_token_budget is not None and is_running_replay:
@@ -1613,6 +1671,20 @@ class Scheduler(SchedulerInterface):
                             draft_slots,
                         )
                     )
+            elif (
+                plan_cohort
+                and self.prefill_cohort is not None
+                and token_budget > 0
+                and input_budget > draft_slots
+            ):
+                plan_cohort = False
+                prefill_limits, cohort_dp_capped = self.prefill_cohort.plan_step(
+                    prefill_budget=min(token_budget, input_budget - draft_slots),
+                    has_decodes=has_decoding_reqs,
+                    include_waiting=True,
+                    long_prefill_threshold=long_prefill_token_threshold,
+                )
+                cohort_limits_active = bool(prefill_limits)
 
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
@@ -2137,7 +2209,10 @@ class Scheduler(SchedulerInterface):
                     )
                     if request.request_id in prefill_limits and not pad_spec_decode:
                         limit = prefill_limits[request.request_id]
-                        cap = limit if cap <= 0 else min(cap, limit)
+                        if cohort_limits_active:
+                            cap = limit
+                        else:
+                            cap = limit if cap <= 0 else min(cap, limit)
                     if 0 < cap < num_new_tokens:
                         num_new_tokens = cap
                     if (
@@ -2742,6 +2817,26 @@ class Scheduler(SchedulerInterface):
                 total_num_scheduled_tokens,
                 was_capped=dp_pace_capped,
                 has_compute_work=has_compute_work,
+            )
+        if self.prefill_cohort is not None and cohort_dp_capped:
+            has_cohort_work = (
+                total_num_scheduled_tokens == 0
+                and not defer_prefills
+                and num_async_kv_loads == 0
+                and (
+                    any(not self._needs_no_more_steps(r) for r in self.running)
+                    or any(
+                        self._can_start_waiting(r)
+                        for r in itertools.islice(
+                            itertools.chain(self.kv_holding_waiting, self.waiting), 8
+                        )
+                    )
+                )
+            )
+            self.prefill_cohort.on_scheduled(
+                total_num_scheduled_tokens,
+                was_dp_capped=cohort_dp_capped,
+                has_compute_work=has_cohort_work,
             )
         if itl_budget is not None:
             step_ran_prefill = (
@@ -4480,14 +4575,19 @@ class Scheduler(SchedulerInterface):
     def collect_dp_state(self) -> Sequence[float] | None:
         hold = self.prefill_hold
         pacer = self.dp_prefill_pacer
+        cohort = self.prefill_cohort
+        cohort_sync = cohort is not None and cohort.uses_dp_sync
         sync_sd = self._dp_sync_dynamic_sd
-        if hold is None and pacer is None and not sync_sd:
+        if hold is None and pacer is None and not cohort_sync and not sync_sd:
             return None
         row: list[float] = []
         if hold is not None:
             row.extend(hold.local_row())
         if pacer is not None:
             row.extend(pacer.local_row())
+        if cohort_sync:
+            assert cohort is not None
+            row.extend(cohort.local_row())
         if sync_sd:
             row.append(float(len(self.running)))
         return tuple(row)
@@ -4497,10 +4597,13 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         hold = self.prefill_hold
         pacer = self.dp_prefill_pacer
+        cohort = self.prefill_cohort
+        cohort_sync = cohort is not None and cohort.uses_dp_sync
         sync_sd = self._dp_sync_dynamic_sd
         expected = (
             (PREFILL_HOLD_ROW_SIZE if hold is not None else 0)
             + (PACE_ROW_SIZE if pacer is not None else 0)
+            + (COHORT_ROW_SIZE if cohort_sync else 0)
             + (DP_DYNAMIC_SD_ROW_SIZE if sync_sd else 0)
         )
         if expected == 0:
@@ -4522,6 +4625,14 @@ class Scheduler(SchedulerInterface):
                 [row[offset:end] for row in scheduler_states] if valid else [],
                 idle=all_idle or not valid,
                 held=bool(hold is not None and hold.hold),
+            )
+            offset = end
+        if cohort_sync:
+            assert cohort is not None
+            end = offset + COHORT_ROW_SIZE
+            cohort.on_dp_sync(
+                [row[offset:end] for row in scheduler_states] if valid else [],
+                idle=all_idle or not valid,
             )
             offset = end
         if sync_sd:
