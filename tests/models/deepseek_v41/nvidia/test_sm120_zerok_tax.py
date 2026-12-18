@@ -638,43 +638,59 @@ def test_fused_topk_align_row_iters_buckets(
 
 
 @pytest.mark.parametrize(
-    ("fast_opt", "fused_opt", "rows", "fused_returns_none", "expected_backend"),
+    (
+        "fast_opt",
+        "fused_opt",
+        "fused_max_rows",
+        "rows",
+        "fused_returns_none",
+        "expected_backend",
+    ),
     [
         # Both OFF: stock behavior (1..32 -> topk_align, 33+ -> None)
-        (False, False, 16, False, "topk_align"),
-        (False, False, 32, False, "topk_align"),
-        (False, False, 64, False, None),
+        (False, False, 32, 16, False, "topk_align"),
+        (False, False, 32, 32, False, "topk_align"),
+        (False, False, 32, 64, False, None),
         # FAST=1, FUSED=0: legacy 2-kernel FastTopk -> FastAlign for 32..256
-        (True, False, 31, False, "topk_align"),
-        (True, False, 32, False, "fast_topk_align"),
-        (True, False, 64, False, "fast_topk_align"),
-        (True, False, 128, False, "fast_topk_align"),
-        (True, False, 256, False, "fast_topk_align"),
-        # FAST=1, FUSED=1: 1-CTA FusedTopkAlign for 32..128, FastTopk+Align for 129..256
-        (True, True, 16, False, "topk_align"),
-        (True, True, 31, False, "topk_align"),
-        (True, True, 32, False, "fused_topk_align"),
-        (True, True, 48, False, "fused_topk_align"),
-        (True, True, 64, False, "fused_topk_align"),
-        (True, True, 96, False, "fused_topk_align"),
-        (True, True, 128, False, "fused_topk_align"),
-        (True, True, 192, False, "fast_topk_align"),
-        (True, True, 256, False, "fast_topk_align"),
-        # FAST=0, FUSED=1: standalone fused routing up to 128 rows
-        (False, True, 31, False, "topk_align"),
-        (False, True, 32, False, "fused_topk_align"),
-        (False, True, 128, False, "fused_topk_align"),
-        (False, True, 129, False, None),
+        (True, False, 32, 31, False, "topk_align"),
+        (True, False, 32, 32, False, "fast_topk_align"),
+        (True, False, 32, 64, False, "fast_topk_align"),
+        (True, False, 32, 128, False, "fast_topk_align"),
+        (True, False, 32, 256, False, "fast_topk_align"),
+        # FAST=1, FUSED=1 with default cap=32: 1-CTA FusedTopkAlign at M=32,
+        # multi-CTA FastTopk+FastAlign for M=33..256 (avoids 1-SM SFU cliff).
+        (True, True, 32, 16, False, "topk_align"),
+        (True, True, 32, 31, False, "topk_align"),
+        (True, True, 32, 32, False, "fused_topk_align"),
+        (True, True, 32, 48, False, "fast_topk_align"),
+        (True, True, 32, 64, False, "fast_topk_align"),
+        (True, True, 32, 128, False, "fast_topk_align"),
+        (True, True, 32, 256, False, "fast_topk_align"),
+        # FAST=1, FUSED=1 with explicit cap=128: FusedTopkAlign for 32..128
+        (True, True, 128, 32, False, "fused_topk_align"),
+        (True, True, 128, 48, False, "fused_topk_align"),
+        (True, True, 128, 64, False, "fused_topk_align"),
+        (True, True, 128, 96, False, "fused_topk_align"),
+        (True, True, 128, 128, False, "fused_topk_align"),
+        (True, True, 128, 192, False, "fast_topk_align"),
+        (True, True, 128, 256, False, "fast_topk_align"),
+        # FAST=0, FUSED=1: standalone fused routing respects cap
+        (False, True, 32, 31, False, "topk_align"),
+        (False, True, 32, 32, False, "fused_topk_align"),
+        (False, True, 32, 64, False, None),
+        (False, True, 128, 128, False, "fused_topk_align"),
+        (False, True, 128, 129, False, None),
         # Capture-time cache miss in fused_topk_align falls back safely
-        (True, True, 64, True, "fast_topk_align"),
-        (False, True, 32, True, "topk_align"),
-        (False, True, 64, True, None),
+        (True, True, 128, 64, True, "fast_topk_align"),
+        (False, True, 32, 32, True, "topk_align"),
+        (False, True, 128, 64, True, None),
     ],
 )
 def test_routing_front_fused_dispatch_matrix(
     monkeypatch: pytest.MonkeyPatch,
     fast_opt: bool,
     fused_opt: bool,
+    fused_max_rows: int,
     rows: int,
     fused_returns_none: bool,
     expected_backend: str | None,
@@ -683,6 +699,9 @@ def test_routing_front_fused_dispatch_matrix(
 
     monkeypatch.setenv("VLLM_DSV41_TP_FAST_ROUTING", "1" if fast_opt else "0")
     monkeypatch.setenv("VLLM_DSV41_TP_FAST_ROUTING_FUSED", "1" if fused_opt else "0")
+    monkeypatch.setenv(
+        "VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS", str(fused_max_rows)
+    )
     monkeypatch.setattr(rf, "padding_mask", lambda _rows: None)
 
     called: list[str] = []

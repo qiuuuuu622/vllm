@@ -47,6 +47,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import tl, triton
 from vllm.utils.b12x import get_b12x_wo_mxfp8
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import (
@@ -95,6 +96,12 @@ def _cake_fused_mxfp8_mixed_enabled() -> bool:
     """Opt-in support for mixed decode+prefill and PIECEWISE Boundary Decoder
     steps on CAKE fused inv-RoPE + MXFP8."""
     return _cake_fused_mxfp8_decode_enabled() and envs.VLLM_CAKE_FUSED_MXFP8_MIXED
+
+
+def _cake_fused_mxfp8_fast_tail_enabled() -> bool:
+    """Opt-in single-launch vectorized Triton tail zero+scale-127 fill and
+    zero-redundant-wipe PIECEWISE allocation for CAKE fused MXFP8Rows."""
+    return _cake_fused_mxfp8_enabled() and envs.VLLM_CAKE_FUSED_MXFP8_FAST_TAIL
 
 
 def _import_cake_dsv41_mixed() -> Any | None:
@@ -361,6 +368,179 @@ def _fill_swizzled_scale_tail_rows(
         scale_phys_u8[:, cur >> 7, :, 0 : (end_row - cur), (cur >> 5) & 3, :].fill_(127)
 
 
+_FUSED_ZERO_TAIL_WARMED_DEVICES: set[int] = set()
+
+
+@triton.jit(
+    do_not_specialize=[
+        "alloc_tokens",
+        "m_tiles",
+        "start_row",
+        "tail_rows",
+    ]
+)
+def _fused_zero_mxfp8_rows_tail_kernel(
+    values_u32_ptr,
+    scales_u32_ptr,
+    alloc_tokens,
+    m_tiles,
+    start_row,
+    tail_rows,
+    ROW_WORDS: tl.constexpr,
+    K_TILES: tl.constexpr,
+):
+    """Single-launch vectorized zero + scale-127 fill for MXFP8Rows tail rows.
+
+    Replaces the unfused non-contiguous `values_base[:, start:end, :].zero_()`
+    + 1..5x 6D `_fill_swizzled_scale_tail_rows` (`at::native::elementwise_kernel`)
+    chain with one coalesced 128-bit store kernel (0-ULP bit-exact):
+      - Grid: `(num_groups * tail_rows,)` (1 CTA per `(group, row)`).
+      - `values_base`: contiguous `(G, alloc_tokens, 4096)` viewed as `int32`
+        (`ROW_WORDS = 1024` words = 4096 B/row).
+      - `scale_phys`: contiguous `(G, m_tiles, K_TILES=32, 32, 4, 4)` uint8
+        viewed as `int32` `(G, m_tiles, 32, 32, 4)`; writes `0x7F7F7F7F`
+        (four 127 = 1.0 UE8M0 bytes) across all 32 `k_tile` slots for `(g, r)`.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    g = pid // tail_rows
+    r = start_row + (pid - g * tail_rows)
+
+    val_base = (g * alloc_tokens + r) * ROW_WORDS
+    w_offs = tl.arange(0, ROW_WORDS)
+    tl.store(
+        values_u32_ptr + val_base + w_offs,
+        tl.zeros((ROW_WORDS,), dtype=tl.int32),
+    )
+
+    m_tile = r >> 7
+    r4 = (r >> 5) & 3
+    r32 = r & 31
+    kt = tl.arange(0, K_TILES).to(tl.int64)
+    sf_base = (g * m_tiles + m_tile) * K_TILES
+    sf_offs = ((sf_base + kt) * 32 + r32) * 4 + r4
+    tl.store(
+        scales_u32_ptr + sf_offs,
+        tl.full((K_TILES,), 0x7F7F7F7F, dtype=tl.int32),
+    )
+
+
+def _warmup_fused_zero_mxfp8_rows_tail(device: torch.device) -> None:
+    """Pre-compile `_fused_zero_mxfp8_rows_tail_kernel` outside CUDA Graph capture."""
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return
+    dev_idx = (
+        int(device.index)
+        if device.index is not None
+        else int(torch.accelerator.current_device_index())
+    )
+    if dev_idx in _FUSED_ZERO_TAIL_WARMED_DEVICES:
+        return
+    warm_vals = torch.empty((1, 1, 4096), dtype=torch.float8_e4m3fn, device=device)
+    warm_scales = torch.empty((1, 1, 32, 32, 4, 4), dtype=torch.uint8, device=device)
+    _fused_zero_mxfp8_rows_tail_kernel[(1,)](
+        warm_vals.view(torch.uint8).view(torch.int32),
+        warm_scales.view(torch.int32),
+        1,
+        1,
+        0,
+        1,
+        ROW_WORDS=1024,
+        K_TILES=32,
+        num_warps=4,
+    )
+    _FUSED_ZERO_TAIL_WARMED_DEVICES.add(dev_idx)
+
+
+def _fused_zero_mxfp8_rows_tail(
+    values_base: torch.Tensor,
+    scale_phys_u8: torch.Tensor,
+    start_row: int,
+    end_row: int,
+) -> bool:
+    """Zero `values_base[:, start_row:end_row, :]` and set swizzled UE8M0 scales
+    for rows `[start_row, end_row)` to 127 in one vectorized Triton launch.
+
+    Returns `True` when executed via the fused kernel, or `False` if layout,
+    device, or un-warmed capture state requires the stock fallback.
+    """
+    if values_base.ndim != 3 or scale_phys_u8.ndim != 6:
+        return False
+    num_groups, alloc_tokens, hidden = values_base.shape
+    start = max(0, int(start_row))
+    end = min(int(alloc_tokens), int(end_row))
+    tail_rows = end - start
+    if tail_rows <= 0 or num_groups <= 0:
+        return True
+    if (
+        not values_base.is_cuda
+        or not scale_phys_u8.is_cuda
+        or values_base.device != scale_phys_u8.device
+        or values_base.element_size() != 1
+        or scale_phys_u8.dtype != torch.uint8
+        or hidden != 4096
+        or scale_phys_u8.shape[0] != num_groups
+        or scale_phys_u8.shape[2:] != (32, 32, 4, 4)
+        or not values_base.is_contiguous()
+        or not scale_phys_u8.is_contiguous()
+        or (values_base.data_ptr() & 3) != 0
+        or (scale_phys_u8.data_ptr() & 3) != 0
+    ):
+        return False
+    m_tiles = int(scale_phys_u8.shape[1])
+    if (end - 1) >> 7 >= m_tiles:
+        return False
+    dev_idx = (
+        int(values_base.device.index)
+        if values_base.device.index is not None
+        else int(torch.accelerator.current_device_index())
+    )
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    if is_capturing and dev_idx not in _FUSED_ZERO_TAIL_WARMED_DEVICES:
+        return False
+    _fused_zero_mxfp8_rows_tail_kernel[(num_groups * tail_rows,)](
+        values_base.view(torch.uint8).view(torch.int32),
+        scale_phys_u8.view(torch.int32),
+        int(alloc_tokens),
+        m_tiles,
+        start,
+        tail_rows,
+        ROW_WORDS=1024,
+        K_TILES=32,
+        num_warps=4,
+    )
+    if not is_capturing:
+        _FUSED_ZERO_TAIL_WARMED_DEVICES.add(dev_idx)
+    return True
+
+
+def _zero_mxfp8_rows_tail(
+    mxfp8_rows: Any,
+    start_row: int,
+    end_row: int,
+) -> None:
+    """Zero MXFP8Rows padding/tail rows `[start_row, end_row)` and fill their
+    swizzled UE8M0 scales with 127, using the fused Triton kernel when enabled."""
+    if start_row >= end_row:
+        return
+    if _cake_fused_mxfp8_fast_tail_enabled():
+        fp8_values_base = mxfp8_rows.values.permute(2, 0, 1)
+        fp8_scale_phys = mxfp8_rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
+            torch.uint8
+        )
+        if _fused_zero_mxfp8_rows_tail(
+            fp8_values_base, fp8_scale_phys, start_row, end_row
+        ):
+            return
+    if start_row <= 0 and end_row >= int(mxfp8_rows.values.shape[0]):
+        mxfp8_rows.values.zero_()
+        mxfp8_rows.scale_mma.view(torch.uint8).fill_(127)
+        return
+    fp8_values_base = mxfp8_rows.values.permute(2, 0, 1)
+    fp8_values_base[:, start_row:end_row, :].zero_()
+    fp8_scale_phys = mxfp8_rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
+    _fill_swizzled_scale_tail_rows(fp8_scale_phys, start_row, end_row)
+
+
 def _get_device_facts(device: torch.device) -> tuple[int, bool]:
     idx = (
         int(device.index)
@@ -458,8 +638,16 @@ def _alloc_mxfp8_rows(
         values_base.zero_()
         scale_physical_base.fill_(127)
     elif alloc_tokens > num_tokens:
-        values_base[:, num_tokens:, :].zero_()
-        _fill_swizzled_scale_pad_rows(scale_physical_base, num_tokens, alloc_tokens)
+        if not (
+            _cake_fused_mxfp8_fast_tail_enabled()
+            and _fused_zero_mxfp8_rows_tail(
+                values_base, scale_physical_base, num_tokens, alloc_tokens
+            )
+        ):
+            values_base[:, num_tokens:, :].zero_()
+            _fill_swizzled_scale_pad_rows(
+                scale_physical_base, num_tokens, alloc_tokens
+            )
     values = values_base.as_strided(
         (alloc_tokens, 4096, num_groups), (4096, 1, alloc_tokens * 4096)
     )
@@ -1792,7 +1980,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 num_tokens,
                 hidden_states.device,
                 num_groups=self.n_local_groups,
-                init_padding=True,
+                init_padding=not _cake_fused_mxfp8_fast_tail_enabled(),
             )
         return super()._alloc_attn_out(num_tokens, hidden_states)
 
@@ -1888,6 +2076,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_kv_cache=swa_kv_cache,
                 swa_only=swa_only,
             )
+            if _cake_fused_mxfp8_fast_tail_enabled():
+                _warmup_fused_zero_mxfp8_rows_tail(device)
             if self._can_use_cake_fused_mxfp8_decode(
                 active_tokens, q, attn_metadata=attn_metadata
             ) or self._can_use_cake_fused_mxfp8_mixed(
@@ -1944,8 +2134,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             active_tokens = num_decode_tokens + num_prefill_tokens
             total_tokens = int(mxfp8_rows.values.shape[0])
             if active_tokens == 0:
-                mxfp8_rows.values.zero_()
-                mxfp8_rows.scale_mma.view(torch.uint8).fill_(127)
+                _zero_mxfp8_rows_tail(mxfp8_rows, 0, total_tokens)
                 return
             if num_decode_tokens > 0:
                 self._forward_decode(
@@ -1970,14 +2159,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     ],
                 )
             if active_tokens < total_tokens:
-                fp8_values_base = mxfp8_rows.values.permute(2, 0, 1)
-                fp8_values_base[:, active_tokens:, :].zero_()
-                fp8_scale_phys = mxfp8_rows.scale_mma.permute(5, 2, 4, 0, 1, 3).view(
-                    torch.uint8
-                )
-                _fill_swizzled_scale_tail_rows(
-                    fp8_scale_phys, active_tokens, total_tokens
-                )
+                _zero_mxfp8_rows_tail(mxfp8_rows, active_tokens, total_tokens)
             return
         num_decode_tokens = swa_metadata.num_decode_tokens
         # Trimming and token sharding can leave requests with no local tokens.
@@ -2050,8 +2232,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if attn_metadata is None:
             self._reserve_empty_forward_workspace()
             if is_fused_mxfp8:
-                mxfp8_rows.values.zero_()
-                mxfp8_rows.scale_mma.view(torch.uint8).fill_(127)
+                _zero_mxfp8_rows_tail(
+                    mxfp8_rows, 0, int(mxfp8_rows.values.shape[0])
+                )
             else:
                 output.zero_()
             return

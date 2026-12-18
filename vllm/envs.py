@@ -382,6 +382,7 @@ if TYPE_CHECKING:
     VLLM_SM120_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_HUMMING_INDEXED_SM120_TUNE: bool = False
     VLLM_DSV41_TP_MHC_FFN_MXFP8: bool = False
+    VLLM_DSV41_TP_PREFILL_MHC_FFN_MXFP8: bool = False
     VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K: bool = False
     VLLM_DSV41_BOUNDARY_LOAD_FUSED: bool = False
     VLLM_PCIE_IPC_ALL_GATHER_8MB: bool = False
@@ -408,6 +409,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
     VLLM_DSV41_TP_FAST_ROUTING_FUSED: bool = False
+    VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS: int = 32
     VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M: bool = True
     VLLM_DSV41_MHC_POST_CUTE: bool = False
     VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = True
@@ -481,6 +483,7 @@ if TYPE_CHECKING:
     VLLM_PCIE_IPC_TP8_UNSTAGED_MAX_BYTES: int = 40960
     VLLM_CAKE_FUSED_MXFP8_MIN_TOKENS: int = 0
     VLLM_CAKE_FUSED_MXFP8_MIXED: bool = False
+    VLLM_CAKE_FUSED_MXFP8_FAST_TAIL: bool = False
     VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS: int = 4096
     VLLM_FLASHINFER_RDMA_C_LAST_STREAM: str = "auto"
     VLLM_FLASHINFER_RDMA_EXACT_ASYM_SHARED_COMM: bool = False
@@ -3173,6 +3176,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_TP_MHC_FFN_MXFP8", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Extend VLLM_DSV41_TP_MHC_FFN_MXFP8 inplace_residual and fused FFN MXFP8
+    # quantization (CollapseNormStatsFinish QUANT_HUMMING_COMPACT) to M > 1024
+    # SM12x prefill boundaries after all_reduce (eliminates standalone
+    # quantize_mxfp8_rows + shared_experts quant on L20..39 prefill). Default OFF.
+    "VLLM_DSV41_TP_PREFILL_MHC_FFN_MXFP8": lambda: (
+        os.environ.get("VLLM_DSV41_TP_PREFILL_MHC_FFN_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D19-TP8 P3b: Extend fused SiluAndMul+MXFP8 swizzled kernel and b12x
     # prequantized linear to padded-K shared_experts.down_proj (K=288->384).
     "VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K": lambda: (
@@ -3338,11 +3349,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1", "yes", "on")
     ),
     # Single-CTA fused FusedTopkAlign CuTe DSL kernel for Pure-TP8 SM120 decode
-    # (rows 32..128): eliminates the 2-kernel FastTopk -> FastAlign chain and
-    # global topk_ids round-trip with 0-ULP bitwise parity. Default OFF.
+    # (rows 32..VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS): eliminates the
+    # 2-kernel FastTopk -> FastAlign chain and global topk_ids round-trip with
+    # 0-ULP bitwise parity. Default OFF.
     "VLLM_DSV41_TP_FAST_ROUTING_FUSED": lambda: (
         os.environ.get("VLLM_DSV41_TP_FAST_ROUTING_FUSED", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Inclusive row ceiling for single-CTA FusedTopkAlign (default 32: 1 row/warp
+    # sweet spot avoiding the 1-SM SFU serialization cliff at M=64..128).
+    "VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS": lambda: max(
+        0,
+        int(
+            os.environ.get("VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS", "32").strip()
+            or "32"
+        ),
     ),
     # SM120 mHC PostCollapseV2Prefetch full-M Decode dispatch
     # (closes 256 < M < 1024 V1 fallback on 156-SM GreenCtx, adds register-mean
@@ -3598,6 +3619,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_CAKE_FUSED_MXFP8_MIXED": lambda: (
         os.environ.get("VLLM_CAKE_FUSED_MXFP8_MIXED", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Single-launch 128-bit vectorized Triton tail zero/scale-127 fill for
+    # CAKE fused MXFP8Rows padding rows (replaces unfused non-contiguous
+    # values.zero_() + 1..5x 6D scale.fill_(127) at::native::elementwise_kernel
+    # chains and skips redundant PIECEWISE CUDA Graph init_padding full wipes).
+    # Default OFF.
+    "VLLM_CAKE_FUSED_MXFP8_FAST_TAIL": lambda: (
+        os.environ.get("VLLM_CAKE_FUSED_MXFP8_FAST_TAIL", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
     "VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS": lambda: int(
