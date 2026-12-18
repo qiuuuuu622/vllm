@@ -393,7 +393,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                     ),
                 )
                 return (
-                    self._run_mqa_kernel(q, physical_kv_cache, topk_indices_physical),
+                    self._run_mqa_kernel(
+                        q,
+                        physical_kv_cache,
+                        topk_indices_physical,
+                        is_decode=(num_decode_tokens == num_actual_toks),
+                    ),
                     None,
                 )
 
@@ -436,6 +441,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                     q[num_decode_tokens:],
                     prefill_cache,
                     topk_indices_physical,
+                    is_decode=False,
                 )
             )
             output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
@@ -516,6 +522,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             gathered.view(-1, DCP_GATHER_PAGE_ROWS, gathered.shape[-1]),
             gathered_topk,
             return_lse=False,
+            is_decode=False,
         )
         return output
 
@@ -539,6 +546,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             kv_rows.view(-1, 64, kv_rows.shape[-1]),
             topk_indices,
             valid_counts if self.dcp_world_size > 1 else None,
+            is_decode=is_decode,
         )
 
     def _run_mqa_kernel(
@@ -546,8 +554,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         topk_indices_physical: torch.Tensor,
+        *,
+        is_decode: bool = True,
     ) -> torch.Tensor:
-        output, _ = self._run_sparse_kernel(q, kv_cache, topk_indices_physical)
+        output, _ = self._run_sparse_kernel(
+            q, kv_cache, topk_indices_physical, is_decode=is_decode
+        )
         return output
 
     def do_kv_cache_update(
@@ -757,22 +769,37 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         topk_indices_physical: torch.Tensor,
         valid_counts: torch.Tensor | None = None,
         return_lse: bool = True,
+        *,
+        is_decode: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.kv_cache_dtype in SM120_PACKED_KV_FORMATS:
             return self._run_packed_kernel(
                 q, kv_cache, topk_indices_physical, valid_counts, return_lse
             )
         num_actual_toks = q.shape[0]
+        orig_heads = q.shape[1]
+        if num_actual_toks == 0:
+            return q.new_empty((0, orig_heads, self.kv_lora_rank), dtype=q.dtype), None
+        # SM120 FP8 sparse MLA prefill kernels instantiate {8, 16, 32, 64, 128}
+        # heads; pad non-power-of-two head counts (e.g. 12/24/48/96) when >64 tokens.
+        run_heads = orig_heads
+        q_in = q
+        if num_actual_toks > 64 and orig_heads not in (8, 16, 32, 64, 128):
+            for _dh in (8, 16, 32, 64, 128):
+                if _dh >= orig_heads:
+                    run_heads = _dh
+                    break
+            q_in = torch.nn.functional.pad(q, (0, 0, 0, run_heads - orig_heads))
 
         output = q.new_empty(
-            (num_actual_toks, q.shape[1], self.kv_lora_rank),
+            (num_actual_toks, run_heads, self.kv_lora_rank),
             dtype=q.dtype,
         )
 
         lse = None
         if return_lse and self.need_to_return_lse_for_decode:
             # Outputs must outlive scratch reuse by another layer or launch.
-            lse = q.new_empty((num_actual_toks, q.shape[1]), dtype=torch.float32)
+            lse = q.new_empty((num_actual_toks, run_heads), dtype=torch.float32)
 
         from vllm.utils.flashinfer import (
             flashinfer_trtllm_batch_decode_with_kv_cache_mla,
@@ -782,12 +809,17 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         # FlashInfer offers its split-K decode kernels only to calls of at most
         # 64 rows and serves larger calls with the prefill kernel; a positive
         # chunk size keeps large decode batches (e.g. MTP verify rows) on the
-        # decode kernels.
+        # decode kernels, while pure prefill runs in a single launch.
         kv_view = kv_cache.view(torch.uint8).unsqueeze(1)
         workspace = _get_workspace_buffer(q.device)
-        for rows in sm120_decode_row_chunks(num_actual_toks):
+        row_chunks = (
+            sm120_decode_row_chunks(num_actual_toks)
+            if is_decode
+            else (slice(0, num_actual_toks),)
+        )
+        for rows in row_chunks:
             flashinfer_trtllm_batch_decode_with_kv_cache_mla(
-                query=q[rows].unsqueeze(1),
+                query=q_in[rows].unsqueeze(1),
                 kv_cache=kv_view,
                 workspace_buffer=workspace,
                 qk_nope_head_dim=self.qk_nope_head_dim,
@@ -804,6 +836,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 return_lse=lse is not None,
                 lse=None if lse is None else lse[rows],
             )
+        if run_heads != orig_heads:
+            output = output[:, :orig_heads, :].contiguous()
+            if lse is not None:
+                lse = lse[:, :orig_heads].contiguous()
         if lse is not None:
             assert valid_counts is not None
             _finish_dcp_partials(output, lse, valid_counts)

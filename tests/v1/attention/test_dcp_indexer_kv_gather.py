@@ -633,3 +633,58 @@ def test_all_gather_topk_indices_uses_all_gather_into_and_u20():
     all_gather_topk_indices(per_rank[0], out, 81_920, grp, use_handoff=False)
     assert seen_shapes == [(shard_rows, dcp_topk_u20_packed_cols(topk))]
     assert torch.equal(out, full_ref)
+
+
+def test_all_gather_topk_indices_u16_uses_uint8_bytes_not_bf16():
+    """`u16` wire format must transfer raw `uint8` bytes (never `bfloat16`) so
+    `PcieTransport._dma_gather_unchecked` bypasses lossy BF16 AG codecs
+    (mxfp8_ring/fp8_ring/fp4_ring) and preserves every 16-bit index bit-exactly."""
+    world = 8
+    rows, topk = 259, 64
+    shard_rows = (rows + world - 1) // world
+    torch.manual_seed(211)
+    full_ref = torch.randint(0, DCP_TOPK_U16_SENTINEL, (rows, topk), dtype=torch.int32)
+    # Include bit patterns that are BF16 +/-Inf, NaN, and subnormals.
+    full_ref[0, 0] = 0
+    full_ref[0, 1] = 1
+    full_ref[0, 2] = 0x7F80  # BF16 +Inf (32640)
+    full_ref[0, 3] = 0x7FC0  # BF16 qNaN (32704)
+    full_ref[0, 4] = 0xFF80  # BF16 -Inf (65408)
+    full_ref[0, 5] = DCP_TOPK_U16_SENTINEL - 1  # 65534
+    full_ref[0, 6] = -1
+    full_ref[-1, :] = -1
+
+    padded = torch.full((world * shard_rows, topk), -1, dtype=torch.int32)
+    padded[:rows] = full_ref
+    per_rank = [padded[r * shard_rows : (r + 1) * shard_rows] for r in range(world)]
+    packed_all = torch.cat(
+        [
+            torch.where(p < 0, DCP_TOPK_U16_SENTINEL, p)
+            .to(torch.uint16)
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(shard_rows, -1)
+            for p in per_rank
+        ],
+        dim=0,
+    )
+
+    seen_dtypes: list[torch.dtype] = []
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _ag_into(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        seen_dtypes.append(src.dtype)
+        seen_shapes.append(tuple(src.shape))
+        assert src.dtype == torch.uint8
+        assert dst.dtype == torch.uint8
+        dst.copy_(packed_all)
+        return dst
+
+    grp = SimpleNamespace(world_size=world, all_gather_into=_ag_into)
+    out = torch.empty((rows, topk), dtype=torch.int32)
+    all_gather_topk_indices(
+        per_rank[0], out, DCP_TOPK_U16_SENTINEL, grp, use_handoff=False
+    )
+    assert seen_dtypes == [torch.uint8]
+    assert seen_shapes == [(shard_rows, topk * 2)]
+    assert torch.equal(out, full_ref)
