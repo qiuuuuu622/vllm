@@ -2239,6 +2239,12 @@ def dp_all_gather_widths(
         if hidden_size % 128 == 0
         else 0
     )
+    a1_fp4_bytes = (
+        ((hidden_size * 5 // 8 + align - 1) // align) * align
+        if hidden_size % 128 == 0
+        and envs.VLLM_AG_PCIE_DMA_CODEC.strip().lower() == "fp4_ring"
+        else 0
+    )
 
     widths: set[int] = set()
     for k in sorted(top_ks):
@@ -2255,6 +2261,11 @@ def dp_all_gather_widths(
             ):
                 if total_bytes % 16 == 0 and total_bytes % itemsize == 0:
                     widths.add(total_bytes // itemsize)
+        # Opt-in NVFP4 packed dispatch: [a1q_fp4, topk_weights, topk_ids].
+        if a1_fp4_bytes > 0:
+            total_bytes = a1_fp4_bytes + 2 * tk_bytes
+            if total_bytes % 16 == 0 and total_bytes % itemsize == 0:
+                widths.add(total_bytes // itemsize)
     return widths
 
 

@@ -34,6 +34,11 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
     quantize_mxfp8_rows,
 )
+from vllm.model_executor.layers.quantization.utils.nvfp4_ag_codec import (
+    pack_bf16_to_nvfp4_ag,
+    pack_mxfp8_to_nvfp4_ag,
+    unpack_nvfp4_ag_to_humming_mxfp8,
+)
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
@@ -42,6 +47,69 @@ from vllm.v1.worker.ubatching import (
 )
 
 _HUMMING_MXFP8_GROUP_SIZE = 32
+# Collective total-token floor for NVFP4 MoE AG compression (e.g. DP8 >= 64
+# tokens/rank -> >= 2.6 MiB MXFP8 AG). Keeps low-M decode on exact zero-dequant
+# MXFP8 over PCIe IPC oneshot with zero transcode launch overhead.
+_NVFP4_MOE_AG_MIN_TOTAL_TOKENS = 512
+
+
+def _should_use_nvfp4_moe_ag(
+    a1: torch.Tensor,
+    quant_config: FusedMoEQuantConfig | None,
+    *,
+    a1_scale: torch.Tensor | None,
+    defer_input_quant: bool,
+    lora_active: bool,
+    total_tokens: int | None = None,
+) -> bool:
+    """Collective-deterministic gate for block-16 NVFP4 MoE AG wire compression.
+
+    Engages only when ``VLLM_AG_PCIE_DMA_CODEC=fp4_ring`` is explicitly set,
+    the MoE backend consumes dynamic group-32 Humming MXFP8 inputs, hidden width
+    is 128-element aligned, and collective ``total_tokens`` (when known) meets
+    ``_NVFP4_MOE_AG_MIN_TOTAL_TOKENS``.
+    """
+    if (
+        envs.VLLM_AG_PCIE_DMA_CODEC.strip().lower() != "fp4_ring"
+        or envs.VLLM_BATCH_INVARIANT
+        or lora_active
+        or a1.ndim != 2
+        or a1.shape[-1] <= 0
+        or a1.shape[-1] % (_HUMMING_MXFP8_GROUP_SIZE * 4) != 0
+        or not _takes_humming_mxfp8_input(quant_config)
+        or not bool(moe_permute_unpermute_supported())
+    ):
+        return False
+    if total_tokens is not None and total_tokens < _NVFP4_MOE_AG_MIN_TOTAL_TOKENS:
+        return False
+    if a1_scale is not None:
+        return (
+            a1.dtype == torch.float8_e4m3fn
+            and a1_scale.ndim == 2
+            and a1_scale.shape[0] == a1.shape[0]
+            and a1_scale.shape[1] * a1_scale.element_size()
+            == a1.shape[-1] // _HUMMING_MXFP8_GROUP_SIZE
+        )
+    return defer_input_quant and a1.dtype == torch.bfloat16
+
+
+def _get_collective_ag_total_tokens(
+    num_local_tokens: int, *, is_sequence_parallel: bool
+) -> int | None:
+    """Query collective sum(sizes) across DP/EP ranks when AG/RS metadata exists."""
+    try:
+        ep_group = get_ep_group()
+        ep_comm = getattr(ep_group, "device_communicator", None)
+        a2a_mgr = getattr(ep_comm, "all2all_manager", None)
+        get_sizes = getattr(a2a_mgr, "get_comm_group_and_sizes", None)
+        if callable(get_sizes):
+            _, sizes = get_sizes(
+                num_local_tokens, is_sequence_parallel=is_sequence_parallel
+            )
+            return sum(int(s) for s in sizes)
+    except Exception:
+        return None
+    return None
 
 
 def _takes_humming_mxfp8_input(quant_config: FusedMoEQuantConfig | None) -> bool:
@@ -114,6 +182,7 @@ class _PreparedLocalInputs:
     a1q_scale_orig: torch.Tensor | None
     raw_scale_passthrough: bool
     restore_scale_dtype: torch.dtype | None
+    nvfp4_ag_hidden: int = 0
 
 
 def _quantize_and_setup_dispatch(
@@ -299,14 +368,31 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         *,
         defer_input_quant: bool = False,
         a1_scale: torch.Tensor | None = None,
+        total_tokens: int | None = None,
     ) -> _PreparedLocalInputs:
         raw_scale_passthrough = False
         restore_scale_dtype: torch.dtype | None = None
-        if a1_scale is not None:
+        nvfp4_ag_hidden = 0
+        if _should_use_nvfp4_moe_ag(
+            a1,
+            quant_config,
+            a1_scale=a1_scale,
+            defer_input_quant=defer_input_quant,
+            lora_active=self._lora_context is not None,
+            total_tokens=total_tokens,
+        ):
+            if a1_scale is not None:
+                a1q = pack_mxfp8_to_nvfp4_ag(a1, a1_scale)
+            else:
+                a1q = pack_bf16_to_nvfp4_ag(a1)
+            scales = None
+            a1q_scale_orig = None
+            nvfp4_ag_hidden = int(a1.shape[-1])
+        elif a1_scale is not None:
             a1q = a1
             if a1_scale.ndim == 0:
                 scales = None
-                a1q_scale_orig: torch.Tensor | None = a1_scale
+                a1q_scale_orig = a1_scale
             else:
                 assert a1_scale.shape[0] == a1.shape[0], (
                     f"Pre-quantized a1_scale leading dim {a1_scale.shape[0]} "
@@ -349,6 +435,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             a1q_scale_orig=a1q_scale_orig,
             raw_scale_passthrough=raw_scale_passthrough,
             restore_scale_dtype=restore_scale_dtype,
+            nvfp4_ag_hidden=nvfp4_ag_hidden,
         )
 
     @staticmethod
@@ -360,7 +447,11 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         a1q = gathered[0]
         topk_weights = gathered[1]
         topk_ids = gathered[2]
-        if prep.scales is None:
+        if prep.nvfp4_ag_hidden > 0:
+            a1q, a1q_scale = unpack_nvfp4_ag_to_humming_mxfp8(
+                a1q, prep.nvfp4_ag_hidden
+            )
+        elif prep.scales is None:
             a1q_scale = prep.a1q_scale_orig
         else:
             gathered_scales = gathered[3:]
@@ -481,11 +572,19 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
+        total_tokens = (
+            _get_collective_ag_total_tokens(
+                int(a1.shape[0]), is_sequence_parallel=self.is_sequence_parallel
+            )
+            if envs.VLLM_AG_PCIE_DMA_CODEC.strip().lower() == "fp4_ring"
+            else None
+        )
         prep = self._prepare_local_inputs(
             a1,
             quant_config,
             defer_input_quant=defer_input_quant,
             a1_scale=a1_scale,
+            total_tokens=total_tokens,
         )
         a1q = prep.a1q
         scales = prep.scales
@@ -527,7 +626,12 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         if extra_tensors is None:
             assert len(res) == 3
             a1q, topk_weights, topk_ids = res
-            a1q_scale = a1q_scale_orig
+            if prep.nvfp4_ag_hidden > 0:
+                a1q, a1q_scale = unpack_nvfp4_ag_to_humming_mxfp8(
+                    a1q, prep.nvfp4_ag_hidden
+                )
+            else:
+                a1q_scale = a1q_scale_orig
         else:
             assert len(res) == 4
             a1q, topk_weights, topk_ids, gathered_extras = res
@@ -536,7 +640,11 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 dispatched_lora_mapping = gathered_extras.pop()
                 assert lora_ctx is not None
                 lora_ctx.local_token_lora_mapping = dispatched_lora_mapping
-            if scales is not None:
+            if prep.nvfp4_ag_hidden > 0:
+                a1q, a1q_scale = unpack_nvfp4_ag_to_humming_mxfp8(
+                    a1q, prep.nvfp4_ag_hidden
+                )
+            elif scales is not None:
                 if raw_scale_passthrough:
                     assert len(gathered_extras) == 1
                     a1q_scale = gathered_extras[0]

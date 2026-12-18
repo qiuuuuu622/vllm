@@ -386,6 +386,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_bytes <= 0
                     else envs.VLLM_RS_PCIE_DMA_CODEC
                 )
+                dma_ag_codec = (
+                    ""
+                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_bytes <= 0
+                    else envs.VLLM_AG_PCIE_DMA_CODEC
+                )
                 dma_kwargs: dict[str, Any] = {
                     "group": self.device_group,
                     "device": self.device,
@@ -397,6 +402,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     "rs_codec": dma_rs_codec,
                     "ar_codec": dma_ar_codec,
                 }
+                if dma_ag_codec:
+                    dma_kwargs["ag_codec"] = dma_ag_codec
                 if dbo_ag_subfloor_bytes > 0:
                     dma_kwargs["sharded_subfloor_bytes"] = dbo_ag_subfloor_bytes
                 self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(**dma_kwargs)

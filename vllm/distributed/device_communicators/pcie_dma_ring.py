@@ -308,6 +308,28 @@ def _normalize_rs_codec(rs_codec: str) -> str:
     )
 
 
+_AG_CODECS = frozenset({"fp8_ring", "mxfp8_ring", "fp4_ring"})
+_AG_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "fp4_ring": ("mxfp8_ring", "fp8_ring", ""),
+    "mxfp8_ring": ("fp8_ring", ""),
+    "fp8_ring": ("",),
+}
+
+
+def _normalize_ag_codec(ag_codec: str) -> str:
+    raw = (ag_codec or "").strip().lower()
+    if raw in ("", "none", "bf16"):
+        return ""
+    if raw == "mx_ring":
+        return "mxfp8_ring"
+    if raw in _AG_CODECS:
+        return raw
+    raise ValueError(
+        f"Unsupported PCIe DMA all-gather codec: {ag_codec!r}. "
+        "Expected '', 'none', 'bf16', 'fp8_ring', 'mxfp8_ring', or 'fp4_ring'."
+    )
+
+
 class PcieDmaRing:
     """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
 
@@ -331,6 +353,7 @@ class PcieDmaRing:
         replay_numels: Sequence[int] = (),
         shard_numels: Sequence[int] = (),
         rs_codec: str = "",
+        ag_codec: str = "",
         sharded_subfloor_bytes: int = 0,
         ar_codec: str = "i8",
     ):
@@ -344,6 +367,7 @@ class PcieDmaRing:
             _normalize_ar_codec(ar_codec) if all_reduce_min_bytes > 0 else ""
         )
         self.rs_codec = _normalize_rs_codec(rs_codec) if sharded_min_bytes > 0 else ""
+        self.ag_codec = _normalize_ag_codec(ag_codec) if sharded_min_bytes > 0 else ""
         self.max_numel = max_bytes // 2
         self.runtime = None
         self.shard_capacity: int = 0
@@ -448,12 +472,13 @@ class PcieDmaRing:
         ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
         logger.info_once(
             "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
-            "reduce-scatter / BF16 all-gather >= %g MiB "
+            "reduce-scatter / %s all-gather >= %g MiB "
             "(DBO AG subfloor=%d KiB; 0 = off)",
             max_bytes >> 20,
             ar_label,
             all_reduce_min_bytes / (1 << 20),
             self.rs_codec or "BF16",
+            self.ag_codec or "BF16",
             sharded_min_bytes / (1 << 20),
             sharded_subfloor_bytes >> 10,
         )
@@ -461,46 +486,62 @@ class PcieDmaRing:
     def _init_dma_runtime(self, pcie: Any, dma_kwargs: dict[str, Any]) -> Any:
         requested_rs = self.rs_codec
         rs_candidates = (requested_rs, *_RS_CODEC_FALLBACKS.get(requested_rs, ()))
+        requested_ag = getattr(self, "ag_codec", "")
+        ag_candidates = (requested_ag, *_AG_CODEC_FALLBACKS.get(requested_ag, ()))
         requested_ar = dma_kwargs.get("fp8")
         ar_candidates: tuple[str | None, ...] = (
             (requested_ar, *_AR_CODEC_FALLBACKS.get(requested_ar, ()))
             if isinstance(requested_ar, str)
             else (requested_ar,)
         )
-        first_exc: ValueError | None = None
-        last_exc: ValueError | None = None
+        first_exc: Exception | None = None
+        last_exc: Exception | None = None
         for ar_codec in ar_candidates:
             for rs_codec in rs_candidates:
-                kwargs = dict(dma_kwargs)
-                kwargs["fp8"] = ar_codec
-                if rs_codec:
-                    kwargs["rs_fp8"] = rs_codec
-                try:
-                    runtime = pcie.DmaAllReduce(**kwargs)
-                except ValueError as exc:
-                    if first_exc is None:
-                        first_exc = exc
-                    last_exc = exc
-                    continue
-                if ar_codec != requested_ar:
-                    logger.warning_once(
-                        "FlashInfer B12X rejected PCIe DMA all-reduce codec "
-                        "%r (%s); falling back to %r.",
-                        requested_ar,
-                        first_exc,
-                        ar_codec or "bf16",
-                    )
-                    self.ar_codec = ar_codec or "bf16"
-                if rs_codec != requested_rs:
-                    logger.warning_once(
-                        "FlashInfer B12X rejected PCIe DMA reduce-scatter codec "
-                        "%r (%s); falling back to %r.",
-                        requested_rs,
-                        first_exc,
-                        rs_codec or "bf16",
-                    )
-                    self.rs_codec = rs_codec
-                return runtime
+                for ag_codec in ag_candidates:
+                    kwargs = dict(dma_kwargs)
+                    kwargs["fp8"] = ar_codec
+                    if rs_codec:
+                        kwargs["rs_fp8"] = rs_codec
+                    if ag_codec:
+                        kwargs["ag_fp8"] = ag_codec
+                    try:
+                        runtime = pcie.DmaAllReduce(**kwargs)
+                    except (ValueError, TypeError) as exc:
+                        if isinstance(exc, TypeError) and not ag_codec:
+                            raise
+                        if first_exc is None:
+                            first_exc = exc
+                        last_exc = exc
+                        continue
+                    if ar_codec != requested_ar:
+                        logger.warning_once(
+                            "FlashInfer B12X rejected PCIe DMA all-reduce codec "
+                            "%r (%s); falling back to %r.",
+                            requested_ar,
+                            first_exc,
+                            ar_codec or "bf16",
+                        )
+                        self.ar_codec = ar_codec or "bf16"
+                    if rs_codec != requested_rs:
+                        logger.warning_once(
+                            "FlashInfer B12X rejected PCIe DMA reduce-scatter codec "
+                            "%r (%s); falling back to %r.",
+                            requested_rs,
+                            first_exc,
+                            rs_codec or "bf16",
+                        )
+                        self.rs_codec = rs_codec
+                    if ag_codec != requested_ag:
+                        logger.warning_once(
+                            "FlashInfer B12X rejected PCIe DMA all-gather codec "
+                            "%r (%s); falling back to %r.",
+                            requested_ag,
+                            first_exc,
+                            ag_codec or "bf16",
+                        )
+                        self.ag_codec = ag_codec
+                    return runtime
         assert last_exc is not None
         raise last_exc
 
@@ -600,6 +641,9 @@ class PcieDmaRing:
         memops = tf["stream_memops_mode"]
         pieces = tf["pieces"]
         sig = f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
+        ag_codec = getattr(self, "ag_codec", "")
+        if ag_codec:
+            sig += f":ag={ag_codec}"
         if self.all_reduce_min_bytes > 0:
             ar_codec = getattr(self, "ar_codec", "")
             sig += (
@@ -730,6 +774,8 @@ class PcieDmaRing:
                     "max_bytes": self.max_numel * 2,
                     **transport_fields,
                 }
+                if getattr(self, "ag_codec", ""):
+                    sharded_key_fields["ag_codec"] = self.ag_codec
                 for op in SHARDED_OPS:
                     curve = calibrate_strategy_curve(
                         op_kind=f"dma_ring_{op}",
@@ -819,9 +865,13 @@ class PcieDmaRing:
         return self._run_sharded(self.runtime.reduce_scatter, inp, out)
 
     def all_gather(
-        self, inp: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        compressed: bool | None = None,
     ) -> torch.Tensor:
-        """BF16 dim-0 all-gather."""
+        """BF16 dim-0 all-gather (optionally compressed via `ag_codec`)."""
         assert self.runtime is not None
         if inp.dim() < 1:
             raise ValueError(
@@ -829,7 +879,14 @@ class PcieDmaRing:
             )
         if out is None:
             out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
-        return self._run_sharded(self.runtime.all_gather, inp, out)
+        extra_kwargs: dict[str, Any] = (
+            {"compressed": bool(compressed)}
+            if getattr(self, "ag_codec", "") and compressed is not None
+            else {}
+        )
+        return self._run_sharded(
+            self.runtime.all_gather, inp, out, extra_kwargs=extra_kwargs
+        )
 
     def supports_ragged_sharded(self) -> bool:
         """Whether the FlashInfer B12X DMA runtime exposes native ragged
@@ -846,8 +903,10 @@ class PcieDmaRing:
         inp: torch.Tensor,
         shard_bytes: Sequence[int],
         out: torch.Tensor | None = None,
+        *,
+        compressed: bool | None = None,
     ) -> torch.Tensor:
-        """Ragged byte-preserving dim-0 all-gather over FlashInfer CE-DMA."""
+        """Ragged dim-0 all-gather over FlashInfer CE-DMA."""
         assert self.runtime is not None
         shard_bytes_t = tuple(int(b) for b in shard_bytes)
         if len(shard_bytes_t) != self.world_size or any(
@@ -874,9 +933,18 @@ class PcieDmaRing:
                 f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
                 f"nbytes={out.nbytes}, expected={total_bytes})"
             )
+        extra_kwargs: dict[str, Any] = (
+            {"compressed": bool(compressed)}
+            if getattr(self, "ag_codec", "") and compressed is not None
+            else {}
+        )
         return self._run_ragged_sharded(
             lambda: self.runtime.all_gatherv(
-                inp, shard_bytes=shard_bytes_t, plan=self.plan, out=out
+                inp,
+                shard_bytes=shard_bytes_t,
+                plan=self.plan,
+                out=out,
+                **extra_kwargs,
             ),
             inp,
             out,
@@ -944,7 +1012,14 @@ class PcieDmaRing:
             invoke()
         return out
 
-    def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    def _run_sharded(
+        self,
+        op,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        extra_kwargs: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
         # Eager runs on the caller's stream: under DBO that is the comm stream,
         # which already runs above compute priority. A side stream would need
         # record_stream on every eager hand-off tensor, and with the host
@@ -964,13 +1039,14 @@ class PcieDmaRing:
                 f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
                 f"nbytes={out.nbytes})"
             )
+        kw = extra_kwargs or {}
 
         def _invoke() -> None:
             if getattr(self, "_disable_sharded_eager_replay", False):
-                op(inp, plan=self.plan, out=out, use_eager_replay=False)
+                op(inp, plan=self.plan, out=out, use_eager_replay=False, **kw)
                 return
             try:
-                op(inp, plan=self.plan, out=out)
+                op(inp, plan=self.plan, out=out, **kw)
             except RuntimeError as exc:
                 if not _is_retargeted_replay_error(exc):
                     raise
@@ -981,7 +1057,7 @@ class PcieDmaRing:
                     exc,
                 )
                 self._disable_sharded_eager_replay = True
-                op(inp, plan=self.plan, out=out, use_eager_replay=False)
+                op(inp, plan=self.plan, out=out, use_eager_replay=False, **kw)
 
         if _is_stream_capturing(inp):
             current = torch.accelerator.current_stream(self.device)

@@ -591,6 +591,7 @@ if TYPE_CHECKING:
     VLLM_AG_RS_PCIE_DMA_MIN_KB: int = 0
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
     VLLM_RS_PCIE_DMA_CODEC: str = ""
+    VLLM_AG_PCIE_DMA_CODEC: str = ""
     VLLM_PCIE_DMA_AR_CODEC: str = ""
     VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS: bool = False
     VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO: float = 8.0
@@ -4252,6 +4253,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "i8h_a2a",
             "fp4_ring",
             "fp4_a2a",
+        ],
+        case_sensitive=False,
+    ),
+    # Wire codec for dim-0 all-gather on the FlashInfer B12X PCIe DMA ring and
+    # Track C Humming MXFP8 MoE dispatch. Empty / "none" / "bf16" keeps the
+    # existing uncompressed (or zero-dequant MXFP8 MoE) wire; "fp8_ring" and
+    # "mxfp8_ring" compress BF16 DMA all-gathers to 1.03125 B/elem (-48.4%);
+    # "fp4_ring" enables block-16 NVFP4 (0.625 B/elem, -68.75% vs BF16 and
+    # -39.4% vs MXFP8 MoE dispatch for collective prefill batches >= 512 tokens).
+    "VLLM_AG_PCIE_DMA_CODEC": env_with_choices(
+        "VLLM_AG_PCIE_DMA_CODEC",
+        "",
+        [
+            "",
+            "none",
+            "bf16",
+            "fp8_ring",
+            "mxfp8_ring",
+            "fp4_ring",
         ],
         case_sensitive=False,
     ),

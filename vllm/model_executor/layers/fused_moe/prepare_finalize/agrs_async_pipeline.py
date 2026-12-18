@@ -482,7 +482,19 @@ def run_agrs_async_pipeline(
     if a1_scale is not None and a1_scale.ndim > 0:
         sample_tensors.append(a1_scale)
     packed_row_bytes = _estimate_packed_row_bytes(sample_tensors)
+    total_batch_tokens = sum(int(s) for s in sizes)
     if (
+        envs.VLLM_AG_PCIE_DMA_CODEC.strip().lower() == "fp4_ring"
+        and not envs.VLLM_BATCH_INVARIANT
+        and a1.ndim == 2
+        and a1.shape[-1] % 128 == 0
+        and total_batch_tokens >= 512
+    ):
+        h_cols = int(a1.shape[-1])
+        fp4_rb = ((h_cols * 5 // 8) + _DMA_BYTE_ALIGN - 1) & -_DMA_BYTE_ALIGN
+        tk_rb = _estimate_packed_row_bytes([topk_weights, topk_ids])
+        packed_row_bytes = fp4_rb + tk_rb
+    elif (
         a1_scale is None
         and defer_input_quant
         and pf._will_prequant_humming_mxfp8(a1, quant_config)
@@ -608,7 +620,11 @@ def run_agrs_async_pipeline(
     if not use_comm_stream:
         assert num_chunks == 1
         prep = pf._prepare_local_inputs(
-            a1, quant_config, defer_input_quant=defer_input_quant, a1_scale=a1_scale
+            a1,
+            quant_config,
+            defer_input_quant=defer_input_quant,
+            a1_scale=a1_scale,
+            total_tokens=total_batch_tokens,
         )
         tensors = [prep.a1q, topk_weights, topk_ids]
         if prep.scales is not None:
@@ -667,6 +683,7 @@ def run_agrs_async_pipeline(
             quant_config,
             defer_input_quant=defer_input_quant,
             a1_scale=_slice_scale(start, end),
+            total_tokens=sum(int(s) for s in chunk_sizes_list[c]),
         )
         preps.append(prep_c)
         tw_c = topk_weights[start:end]

@@ -330,11 +330,25 @@ class PcieCollectiveRouter:
                 out.data_ptr(),
             )
             return None
+        ag_codec = getattr(self.dma_ring, "ag_codec", "")
+        is_bf16 = inp.dtype == torch.bfloat16
         try:
-            self.dma_ring.all_gather(
-                inp.reshape(-1).view(torch.uint8).view(torch.bfloat16),
-                out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
-            )
+            if ag_codec:
+                # Only genuine BF16 tensors may use compressed AG codecs;
+                # reinterpreted FP8/INT32/UINT8 buffers MUST stay byte-exact.
+                if is_bf16:
+                    self.dma_ring.all_gather(inp, out=out, compressed=True)
+                else:
+                    self.dma_ring.all_gather(
+                        inp.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+                        out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+                        compressed=False,
+                    )
+            else:
+                self.dma_ring.all_gather(
+                    inp.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+                    out=out.reshape(-1).view(torch.uint8).view(torch.bfloat16),
+                )
         except (RuntimeError, ValueError) as exc:
             logger.warning_once(
                 "PCIe DMA all_gather failed for shape=%s dtype=%s (%s); "
@@ -769,14 +783,26 @@ class PcieCollectiveRouter:
         else:
             target = out
 
-        src_u8 = (
-            src.reshape(-1).view(torch.uint8)
-            if src.numel() > 0
-            else torch.empty((0,), dtype=torch.uint8, device=src.device)
-        )
-        out_u8 = target.reshape(-1).view(torch.uint8)
+        ag_codec = getattr(self.dma_ring, "ag_codec", "")
+        use_bf16_compressed = bool(ag_codec) and src.dtype == torch.bfloat16
         try:
-            self.dma_ring.all_gatherv(src_u8, shard_bytes, out=out_u8)
+            if use_bf16_compressed:
+                self.dma_ring.all_gatherv(
+                    src, shard_bytes, out=target, compressed=True
+                )
+            else:
+                src_u8 = (
+                    src.reshape(-1).view(torch.uint8)
+                    if src.numel() > 0
+                    else torch.empty((0,), dtype=torch.uint8, device=src.device)
+                )
+                out_u8 = target.reshape(-1).view(torch.uint8)
+                if ag_codec:
+                    self.dma_ring.all_gatherv(
+                        src_u8, shard_bytes, out=out_u8, compressed=False
+                    )
+                else:
+                    self.dma_ring.all_gatherv(src_u8, shard_bytes, out=out_u8)
         except (RuntimeError, ValueError) as exc:
             logger.warning_once(
                 "PCIe DMA ragged all_gatherv failed for sizes=%s dtype=%s (%s); "
