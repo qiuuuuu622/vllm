@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -207,6 +208,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
         self._context_kv_sliding_window: int | None = None
+        self._context_kv_prefix_cacheable: bool = False
 
     def _get_draft_block_steps(self, speculative_config) -> list[int]:
         """The mask-position counts the draft pass can run with."""
@@ -343,12 +345,37 @@ class DFlashSpeculator(DraftModelSpeculator):
         aux_hidden_states: list[torch.Tensor] | None,
         num_rejected: torch.Tensor,
         dummy_run: bool,
+        is_profile: bool = False,
     ) -> None:
         """Eager work before a FULL replay: stage the inputs _prepare_graph_forward
         reads and store the context rows past the graph's num_context rows."""
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         num_context = self._num_graph_context_tokens(num_graph_reqs)
+        if (
+            num_target_tokens > num_context
+            and self._can_trim_unified_context_kv(
+                input_batch, dummy_run, is_profile=is_profile
+            )
+        ):
+            self._store_hidden_states(
+                num_context, last_hidden_states, aux_hidden_states, num_context
+            )
+            if self._num_rejected is not None:
+                self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
+            assert self._context_kv_sliding_window is not None
+            self._precompute_trimmed_context_kv(
+                num_context,
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                input_batch,
+                tail_window=(
+                    self._context_kv_sliding_window + self.num_speculative_steps
+                ),
+                dummy_run=False,
+            )
+            return
         self._store_hidden_states(
             num_target_tokens, last_hidden_states, aux_hidden_states, num_context
         )
@@ -460,6 +487,19 @@ class DFlashSpeculator(DraftModelSpeculator):
             if len(draft_windows) == len(self.draft_kv_cache_group_ids)
             and draft_windows
             else None
+        )
+        self._context_kv_prefix_cacheable = bool(
+            self.vllm_config.cache_config.enable_prefix_caching
+            and any(
+                SlidingWindowManager.prefix_cacheable(
+                    kv_cache_config.kv_cache_groups[gid].manager_config
+                )
+                for gid in self.draft_kv_cache_group_ids
+                if issubclass(
+                    kv_cache_config.kv_cache_groups[gid].manager_cls,
+                    SlidingWindowManager,
+                )
+            )
         )
 
         # Per-group context slot buffers for the precompute (one row per group).
@@ -601,6 +641,109 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._context_slots(start, end, dummy_run),
         )
 
+    def _can_trim_unified_context_kv(
+        self,
+        input_batch: InputBatch | None,
+        dummy_run: bool,
+        *,
+        is_profile: bool = False,
+    ) -> bool:
+        """Whether unified (non-context_kv_only) prefill context K/V can trim
+        to each request's trailing sliding-window rows without affecting any
+        draft query attention or prefix cache."""
+        return bool(
+            envs.VLLM_DSPARK_UNIFIED_SWA_TAIL_TRIM
+            and not dummy_run
+            and not is_profile
+            and input_batch is not None
+            and self._context_kv_sliding_window is not None
+            and self._context_kv_sliding_window > 0
+            and not self._context_kv_prefix_cacheable
+            and type(self).prepare_context_anchor
+            is DFlashSpeculator.prepare_context_anchor
+            and getattr(self, "_akr_ctx", None) is None
+        )
+
+    def _precompute_trimmed_context_kv(
+        self,
+        start: int,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        input_batch: InputBatch,
+        *,
+        tail_window: int,
+        dummy_run: bool = False,
+    ) -> None:
+        """Compute and store draft context K/V for `[start, num_tokens)`,
+        restricting to each request's trailing `tail_window` rows and passing
+        `combine_hidden_states` directly into `precompute_and_store_context_kv`
+        (zero redundant copy through `self.hidden_states`)."""
+        if start >= num_tokens:
+            return
+        tail_rows_np = _sliding_window_tail_rows(
+            input_batch.query_start_loc_np,
+            input_batch.num_reqs,
+            tail_window,
+        )
+        rows_np: np.ndarray | None = None
+        if tail_rows_np is None:
+            lo, hi = start, num_tokens
+            use_slice = True
+        else:
+            mask = (tail_rows_np >= start) & (tail_rows_np < num_tokens)
+            tail_rows_np = tail_rows_np[mask]
+            if tail_rows_np.size == 0:
+                return
+            if int(tail_rows_np[-1]) - int(tail_rows_np[0]) + 1 == int(
+                tail_rows_np.size
+            ):
+                lo = int(tail_rows_np[0])
+                hi = int(tail_rows_np[-1]) + 1
+                use_slice = True
+            else:
+                use_slice = False
+                rows_np = tail_rows_np
+
+        if use_slice:
+            if aux_hidden_states:
+                aux_cat = torch.cat([h[lo:hi] for h in aux_hidden_states], dim=-1)
+                main_x = self.model.combine_hidden_states(aux_cat)
+            else:
+                main_x = last_hidden_states[lo:hi]
+            positions = self.context_positions[lo:hi]
+            slots = self._context_slots(lo, hi, dummy_run)
+        else:
+            assert rows_np is not None
+            src_device = (
+                aux_hidden_states[0].device
+                if aux_hidden_states
+                else last_hidden_states.device
+            )
+            row_idx = torch.from_numpy(rows_np).to(device=src_device, non_blocking=True)
+            if aux_hidden_states:
+                aux_cat = torch.cat(
+                    [h.index_select(0, row_idx) for h in aux_hidden_states], dim=-1
+                )
+                main_x = self.model.combine_hidden_states(aux_cat)
+            else:
+                main_x = last_hidden_states.index_select(0, row_idx)
+            positions = self.context_positions.index_select(0, row_idx)
+            full_slots = self._context_slots(0, num_tokens, dummy_run)
+            if isinstance(full_slots, list):
+                slots = [
+                    None if s is None else s.index_select(0, row_idx)
+                    for s in full_slots
+                ]
+            elif full_slots is not None:
+                slots = full_slots.index_select(0, row_idx)
+            else:
+                slots = None
+
+        if main_x.dtype != self.dtype:
+            main_x = main_x.to(self.dtype)
+        self.model.precompute_and_store_context_kv(main_x, positions, slots)
+
     def _store_context_kv(
         self,
         num_tokens: int,
@@ -608,6 +751,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         aux_hidden_states: list[torch.Tensor] | None,
         dummy_run: bool,
         input_batch: InputBatch | None = None,
+        is_profile: bool = False,
     ) -> None:
         """Store the drafter's context K/V of the target's tokens. A drafter that
         only stores its context K/V and has `store_context_kv` projects it from
@@ -650,6 +794,21 @@ class DFlashSpeculator(DraftModelSpeculator):
                     [h[:num_tokens] for h in aux_hidden_states], dim=-1
                 )
             self.model.store_context_kv(aux_cat, positions, slots)
+            return
+        if self._can_trim_unified_context_kv(
+            input_batch, dummy_run, is_profile=is_profile
+        ):
+            assert input_batch is not None
+            assert self._context_kv_sliding_window is not None
+            self._precompute_trimmed_context_kv(
+                0,
+                num_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                input_batch,
+                tail_window=self._context_kv_sliding_window,
+                dummy_run=dummy_run,
+            )
             return
         self._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
         self._precompute_context_kv(0, num_tokens, dummy_run)
@@ -841,6 +1000,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 aux_hidden_states,
                 dummy_run,
                 input_batch=input_batch,
+                is_profile=is_profile,
             )
             return self.draft_tokens[:num_reqs]
 
@@ -896,6 +1056,22 @@ class DFlashSpeculator(DraftModelSpeculator):
                 aux_hidden_states,
                 num_rejected,
                 dummy_run,
+                is_profile=is_profile,
+            )
+        elif self._can_trim_unified_context_kv(
+            input_batch, dummy_run, is_profile=is_profile
+        ):
+            assert self._context_kv_sliding_window is not None
+            self._precompute_trimmed_context_kv(
+                0,
+                num_target_tokens,
+                last_hidden_states,
+                aux_hidden_states,
+                input_batch,
+                tail_window=(
+                    self._context_kv_sliding_window + self.num_speculative_steps
+                ),
+                dummy_run=dummy_run,
             )
         else:
             self._store_hidden_states(

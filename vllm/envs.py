@@ -420,6 +420,8 @@ if TYPE_CHECKING:
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
     VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK: bool = False
+    VLLM_DSV41_REPLAY_DIRECT_SCATTER: bool = False
+    VLLM_DSPARK_UNIFIED_SWA_TAIL_TRIM: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER_CONFIG: str = ""
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
@@ -3446,6 +3448,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # chunks (0-ULP bit-exact). Default OFF.
     "VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK": lambda: (
         os.environ.get("VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Direct in-place scatter into DecoderReplayLayers._break_outputs with
+    # previous-row zeroing instead of per-step full-batch new_zeros + DtoD
+    # copy_ bursts inside PIECEWISE graph breaks (0-ULP bit-exact). Default OFF.
+    "VLLM_DSV41_REPLAY_DIRECT_SCATTER": lambda: (
+        os.environ.get("VLLM_DSV41_REPLAY_DIRECT_SCATTER", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Trim unified DFlash/DSpark prefill context-KV preparation to each
+    # request's trailing sliding-window rows (skipping non-tail rows outside the
+    # draft SWA window and redundant self.hidden_states copies) when all draft
+    # KV groups are non-prefix-cacheable sliding windows. Default OFF.
+    "VLLM_DSPARK_UNIFIED_SWA_TAIL_TRIM": lambda: (
+        os.environ.get("VLLM_DSPARK_UNIFIED_SWA_TAIL_TRIM", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # D26-B: SM120 Prefill post-GEMM quantization & activation fusion
