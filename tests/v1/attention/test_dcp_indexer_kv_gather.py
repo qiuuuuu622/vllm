@@ -456,6 +456,96 @@ def test_sm120_fused_vs_dense_dispatch_thresholds(
     ) is (IndexerScorer.SM120 if expected_sm120 else IndexerScorer.DEEP_GEMM)
 
 
+@pytest.mark.parametrize(
+    ("num_rows", "max_seq_len"),
+    [
+        (256, 4_096),
+        (1536, 32_768),
+        (4096, 65_536),
+        (8191, 98_304),
+    ],
+)
+def test_sm120_explicit_backend_bypasses_deep_gemm_preference(
+    monkeypatch: pytest.MonkeyPatch,
+    num_rows: int,
+    max_seq_len: int,
+):
+    """Explicit `--kernel-config '{"sparse_indexer_topk_backend":"flashinfer_sm120"}'`
+    must select the fused SM120 kernel even inside DeepGEMM's preferred envelope,
+    while keeping ragged-bounds / MX-scale / availability guards intact."""
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer."
+        "has_flashinfer_sm120_dsa_indexer",
+        lambda: True,
+    )
+    assert (
+        IndexerScorer.for_gathered_prefill(
+            num_rows,
+            max_seq_len,
+            "flashinfer_sm120",
+            num_heads=32,
+            head_dim=128,
+            topk=2048,
+        )
+        is IndexerScorer.SM120
+    )
+    assert (
+        IndexerScorer.for_gathered_prefill(
+            num_rows,
+            max_seq_len,
+            "flashinfer_sm120",
+            num_heads=32,
+            head_dim=128,
+            topk=2048,
+            has_ragged_bounds=False,
+        )
+        is IndexerScorer.DEEP_GEMM
+    )
+    assert (
+        IndexerScorer.for_gathered_prefill(
+            num_rows,
+            max_seq_len,
+            "flashinfer_sm120",
+            num_heads=32,
+            head_dim=128,
+            topk=2048,
+            use_mx_scales=True,
+        )
+        is IndexerScorer.DEEP_GEMM
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer."
+        "has_flashinfer_sm120_dsa_indexer",
+        lambda: False,
+    )
+    assert (
+        IndexerScorer.for_gathered_prefill(
+            num_rows,
+            max_seq_len,
+            "flashinfer_sm120",
+            num_heads=32,
+            head_dim=128,
+            topk=2048,
+        )
+        is IndexerScorer.DEEP_GEMM
+    )
+
+
+def test_indexer_num_heads_from_config_resolves_nested_dsa_config() -> None:
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+        indexer_num_heads_from_config,
+    )
+
+    assert indexer_num_heads_from_config(None) == 0
+    assert indexer_num_heads_from_config(SimpleNamespace(index_n_heads=64)) == 64
+    assert (
+        indexer_num_heads_from_config(
+            SimpleNamespace(dsa_config=SimpleNamespace(index_num_heads=32))
+        )
+        == 32
+    )
+
+
 @pytest.mark.parametrize("use_sm120", [False, True])
 def test_dbo_wait_comm_stream_called_only_before_sm120_fused(
     monkeypatch: pytest.MonkeyPatch,
@@ -688,3 +778,292 @@ def test_all_gather_topk_indices_u16_uses_uint8_bytes_not_bf16():
     assert seen_dtypes == [torch.uint8]
     assert seen_shapes == [(shard_rows, topk * 2)]
     assert torch.equal(out, full_ref)
+
+
+def test_indexer_topk_from_config_resolves_nested_dsa_config() -> None:
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+        indexer_topk_from_config,
+    )
+
+    assert indexer_topk_from_config(None) == 0
+    assert indexer_topk_from_config(SimpleNamespace(index_topk=2048)) == 2048
+    assert (
+        indexer_topk_from_config(
+            SimpleNamespace(dsa_config=SimpleNamespace(index_topk=2048))
+        )
+        == 2048
+    )
+
+
+def test_for_gathered_prefill_per_row_stays_on_deep_gemm_at_long_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit `per_row` must stay on DeepGEMM even at M>=8192 and KV>96K so
+    SM120 fused indexer is never invoked unless requested or `auto`."""
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.attention.dsa.sm120_dsa_indexer."
+        "has_flashinfer_sm120_dsa_indexer",
+        lambda: True,
+    )
+    assert (
+        IndexerScorer.for_gathered_prefill(
+            8192,
+            131_072,
+            "per_row",
+            num_heads=32,
+            head_dim=128,
+            topk=2048,
+        )
+        is IndexerScorer.DEEP_GEMM
+    )
+    assert (
+        IndexerScorer.for_gathered_prefill(
+            8192,
+            131_072,
+            "auto",
+            num_heads=32,
+            head_dim=128,
+            topk=2048,
+        )
+        is IndexerScorer.SM120
+    )
+
+
+def test_k31_blhnc_pack_deinterleave_with_interleave_1152_and_prefix_hit() -> None:
+    """Verify Kimi-K3.1 BLHNC strided cache (block_size=64, interleave=1152,
+    DCP=8) pack + deinterleave round-trips bit-exactly across multiple blocks."""
+    world_size = 8
+    cp_interleave = 1152
+    block_size = 64
+    head_dim = 128
+    val_bytes, scale_bytes, row_bytes = indexer_kv_row_layout(head_dim, head_dim, False)
+    seq_lens = [10_500, 3_000]
+    num_reqs = len(seq_lens)
+    total_seq = sum(seq_lens)
+    group_size = world_size * cp_interleave
+
+    torch.manual_seed(311)
+    ref_vals = torch.randint(0, 256, (total_seq, val_bytes), dtype=torch.uint8)
+    ref_scales = torch.randint(0, 256, (total_seq, scale_bytes), dtype=torch.uint8)
+
+    local_lens = torch.zeros((num_reqs, world_size), dtype=torch.int32)
+    for r, sl in enumerate(seq_lens):
+        for t in range(sl):
+            owner = (t // cp_interleave) % world_size
+            local_lens[r, owner] += 1
+
+    shard_caps = local_lens[:, 0]
+    shard_req_starts = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    torch.cumsum(shard_caps, 0, out=shard_req_starts[1:])
+    num_shard_rows = int(shard_caps.sum().item())
+    shard_rows = (
+        (num_shard_rows + DCP_INDEXER_GATHER_ROW_GROUP - 1)
+        // DCP_INDEXER_GATHER_ROW_GROUP
+        * DCP_INDEXER_GATHER_ROW_GROUP
+    )
+    cu_seq_lens = torch.tensor([0, *seq_lens], dtype=torch.int32).cumsum(0)
+    max_blocks = (int(shard_caps.max().item()) + block_size - 1) // block_size
+    num_phys_blocks = num_reqs * max_blocks + 3
+
+    shards = []
+    for rank in range(world_size):
+        # Strided BLHNC-like backing: 3x block stride > block_size * row_bytes.
+        backing = torch.zeros(
+            (num_phys_blocks, 3, block_size, row_bytes), dtype=torch.uint8
+        )
+        kv_cache = backing[:, 1]
+        perm = torch.randperm(num_phys_blocks, dtype=torch.int32)
+        block_table = perm[: num_reqs * max_blocks].view(num_reqs, max_blocks)
+        local_cu = torch.zeros(num_reqs + 1, dtype=torch.int32)
+        torch.cumsum(local_lens[:, rank], 0, out=local_cu[1:])
+
+        offset = 0
+        for r, sl in enumerate(seq_lens):
+            for t in range(sl):
+                cycle, rem = divmod(t, group_size)
+                owner, in_grp = divmod(rem, cp_interleave)
+                if owner != rank:
+                    continue
+                loc = cycle * cp_interleave + in_grp
+                blk = int(block_table[r, loc // block_size].item())
+                in_blk = loc % block_size
+                blk_flat = kv_cache[blk].reshape(-1)
+                v0 = in_blk * val_bytes
+                s0 = block_size * val_bytes + in_blk * scale_bytes
+                blk_flat[v0 : v0 + val_bytes] = ref_vals[offset + t]
+                blk_flat[s0 : s0 + scale_bytes] = ref_scales[offset + t]
+            offset += sl
+
+        shard = torch.full((shard_rows, row_bytes), 0xCD, dtype=torch.uint8)
+        pack_local_indexer_kv(
+            kv_cache,
+            shard,
+            block_table,
+            local_cu,
+            shard_req_starts,
+            num_shard_rows,
+            val_bytes,
+            scale_bytes,
+        )
+        shards.append(shard)
+
+    gathered = torch.cat(shards, dim=0)
+    out_vals = torch.empty_like(ref_vals)
+    out_scales = torch.empty_like(ref_scales)
+    deinterleave_indexer_kv(
+        gathered,
+        out_vals,
+        out_scales,
+        cu_seq_lens,
+        shard_req_starts,
+        total_seq,
+        shard_rows,
+        world_size,
+        cp_interleave,
+        val_bytes,
+        scale_bytes,
+    )
+    assert torch.equal(out_vals, ref_vals)
+    assert torch.equal(out_scales, ref_scales)
+
+
+def test_run_prefill_global_to_local_fallback_re_gathers_local_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug B regression: when a `dcp_kv_gather` chunk (global K) is followed by
+    a tail sub-chunk (`dcp_kv_gather=None, skip_kv_gather=True`) with DBO off
+    (`dbo_yield_count() == 0`), `run_prefill` must NOT reuse global K rows for
+    local DCP scoring."""
+    from vllm.model_executor.layers.sparse_indexer import prefill as prefill_mod
+
+    k_quant_full = torch.zeros((64, 128), dtype=torch.uint8)
+    k_scale_full = torch.zeros((64, 4), dtype=torch.uint8)
+
+    class _FakeWorkspaceManager:
+        def get_simultaneous(self, *_specs):
+            return (k_quant_full, k_scale_full)
+
+    monkeypatch.setattr(
+        prefill_mod, "current_workspace_manager", lambda: _FakeWorkspaceManager()
+    )
+    monkeypatch.setattr(
+        prefill_mod.current_platform, "fp8_dtype", lambda: torch.uint8
+    )
+    monkeypatch.setattr(prefill_mod.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(prefill_mod, "use_sm120_dsa_indexer", lambda *a, **k: False)
+    monkeypatch.setattr(prefill_mod, "mqa_logits_use_mx_scales", lambda: False)
+    monkeypatch.setattr(prefill_mod, "dbo_yield_count", lambda: 0)
+    monkeypatch.setattr(prefill_mod, "dcp_shardq_context", lambda *_a: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        prefill_mod, "mqa_logits_mx_inputs", lambda _q, qs, w, _d: (qs, w)
+    )
+
+    events: list[str] = []
+
+    def _fake_dcp_gathered(**kwargs):
+        events.append(f"global_gather:in={kwargs['k_gathered_at']}")
+        return 0
+
+    def _fake_local_gather(*_args, **_kwargs):
+        events.append("local_gather")
+
+    def _fake_mqa_logits(q_in, *_args, **_kwargs):
+        return torch.zeros((q_in[0].shape[0], 8), dtype=torch.float32)
+
+    class _FakeTopk:
+        def prefill_takes_bf16_logits(self, *_a, **_k) -> bool:
+            return False
+
+        def uses_deterministic_topk(self, *_a, **_k) -> bool:
+            return False
+
+        def forward_prefill(self, _logits, _rs, _re, out, _k) -> None:
+            out.fill_(0)
+
+    class _FakeAgg:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def merge(self, *_a, **_k):
+            events.append("local_merge")
+
+    monkeypatch.setattr(
+        prefill_mod, "_run_dcp_kv_gathered_prefill_chunk", _fake_dcp_gathered
+    )
+    monkeypatch.setattr(
+        prefill_mod.ops, "cp_gather_indexer_k_quant_cache", _fake_local_gather
+    )
+    monkeypatch.setattr(prefill_mod, "fp8_fp4_mqa_logits", _fake_mqa_logits)
+    monkeypatch.setattr(prefill_mod, "as_fp32_logits", lambda logits, _re: logits)
+    monkeypatch.setattr(prefill_mod, "get_indexer_topk", lambda _b: _FakeTopk())
+    monkeypatch.setattr(prefill_mod, "DcpTopkAggregator", _FakeAgg)
+
+    chunk0 = SimpleNamespace(
+        token_start=0,
+        token_end=256,
+        total_seq_lens=64,
+        max_local_total_seq_lens=8,
+        local_total_seq_lens=8,
+        max_seqlen_k=8,
+        max_global_seqlen_k=64,
+        dcp_kv_gather=SimpleNamespace(),
+        pcp_deinterleave_idx=None,
+        skip_kv_gather=False,
+        cu_seqlen_ks=torch.zeros(256, dtype=torch.int32),
+        cu_seqlen_ke=torch.full((256,), 8, dtype=torch.int32),
+        local_cu_seq_lens=torch.tensor([0, 8], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    chunk1 = SimpleNamespace(
+        token_start=256,
+        token_end=260,
+        total_seq_lens=64,
+        max_local_total_seq_lens=8,
+        local_total_seq_lens=8,
+        max_seqlen_k=8,
+        max_global_seqlen_k=64,
+        dcp_kv_gather=None,
+        pcp_deinterleave_idx=None,
+        skip_kv_gather=True,
+        cu_seqlen_ks=torch.zeros(4, dtype=torch.int32),
+        cu_seqlen_ke=torch.full((4,), 8, dtype=torch.int32),
+        local_cu_seq_lens=torch.tensor([0, 8], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    meta = SimpleNamespace(
+        num_decode_tokens=0,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        prefill=SimpleNamespace(
+            chunks=[chunk0, chunk1],
+            shardq_gather_indices=None,
+        ),
+    )
+    fwd_ctx = SimpleNamespace(attn_metadata={})
+    topk_buf = torch.full((260, 8), -1, dtype=torch.int32)
+    prefill_mod.run_prefill(
+        meta,
+        fwd_ctx,
+        "layer0.k_cache",
+        torch.zeros((1, 64, 132), dtype=torch.uint8),
+        torch.zeros((260, 32, 128), dtype=torch.uint8),
+        None,
+        torch.ones((260, 32), dtype=torch.float32),
+        topk_buf,
+        head_dim=128,
+        quant_block_size=128,
+        topk_tokens=8,
+        max_model_len=1024,
+        use_fp4_cache=False,
+        dcp_rank=0,
+        dcp_world_size=8,
+        cp_kv_cache_interleave_size=1152,
+        dcp_direct_topk_max_rows=0,
+        candidate_blocks=None,
+        candidate_block_size=0,
+        candidate_write=False,
+        topk_backend="per_row",
+        logits_dtype=torch.float32,
+        fused_mqa_topk=False,
+    )
+    assert events == ["global_gather:in=None", "local_gather", "local_merge"]

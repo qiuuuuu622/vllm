@@ -65,8 +65,11 @@ class IndexerScorer(Enum):
     ) -> "IndexerScorer":
         if (
             has_ragged_bounds
-            and not cls.DEEP_GEMM.capabilities.prefers(
-                num_query_rows, max_global_seqlen_k
+            and (
+                topk_backend == "flashinfer_sm120"
+                or not cls.DEEP_GEMM.capabilities.prefers(
+                    num_query_rows, max_global_seqlen_k
+                )
             )
             and can_use_sm120_dcp_kv_gather(
                 topk_backend,

@@ -129,10 +129,15 @@ def test_kimi_k3_indexer_builder_dcp_kv_gather_opt_in(
     monkeypatch.setattr(dsa_cache, "kimi_k3_indexer_uses_fp4", lambda _cfg: True)
     assert kimi_builder._supports_dcp_kv_gather() is False
 
-    # On CUDA, base DeepseekV32 stays on and KimiK3 ROCm hook stays off.
+    # On CUDA, both base DeepseekV32 and KimiK3 FP8 opt in; KimiK3 FP4 stays off.
     monkeypatch.setattr(mla_indexer.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(dsa_cache.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(dsa_cache.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(dsa_cache, "kimi_k3_indexer_uses_fp4", lambda _cfg: False)
     assert base_builder._supports_dcp_kv_gather() is True
+    assert kimi_builder._supports_dcp_kv_gather() is True
+
+    monkeypatch.setattr(dsa_cache, "kimi_k3_indexer_uses_fp4", lambda _cfg: True)
     assert kimi_builder._supports_dcp_kv_gather() is False
 
 

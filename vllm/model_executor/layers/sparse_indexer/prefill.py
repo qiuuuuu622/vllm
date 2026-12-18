@@ -186,7 +186,12 @@ def run_prefill(
         use_mx_scales=not use_fp4_cache and mqa_logits_use_mx_scales(),
         use_fp4_cache=use_fp4_cache,
     )
-    k_gathered_at = None
+    # Track global (DCP KV-gathered) and rank-local K workspace occupancy
+    # separately so a tail sub-chunk falling back from `dcp_kv_gather` to local
+    # scoring (e.g. <256 rows with `skip_kv_gather=True` and DBO disabled)
+    # never reuses global K rows with rank-local `cu_seqlen_ks/ke`.
+    k_gathered_global_at: int | None = None
+    k_gathered_local_at: int | None = None
     for chunk in prefill_chunks:
         row_start, row_end = chunk.token_start, chunk.token_end
         if (
@@ -196,7 +201,7 @@ def run_prefill(
             and candidate_blocks is None
             and not torch.cuda.is_current_stream_capturing()
         ):
-            k_gathered_at = _run_dcp_kv_gathered_prefill_chunk(
+            k_gathered_global_at = _run_dcp_kv_gathered_prefill_chunk(
                 chunk=chunk,
                 kv_cache=prefill_kv_cache,
                 k_quant_full=k_quant_full,
@@ -217,8 +222,10 @@ def run_prefill(
                 dcp_world_size=prefill_dcp_world_size,
                 topk_backend=topk_backend,
                 logits_dtype=logits_dtype,
-                k_gathered_at=k_gathered_at,
+                k_gathered_at=k_gathered_global_at,
             )
+            if k_gathered_global_at is not None:
+                k_gathered_local_at = None
             continue
 
         cu_seqlen_ks = chunk.cu_seqlen_ks
@@ -227,7 +234,7 @@ def run_prefill(
         k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
         k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
         if chunk.local_total_seq_lens > 0 and (
-            not chunk.skip_kv_gather or k_gathered_at != dbo_yield_count()
+            not chunk.skip_kv_gather or k_gathered_local_at != dbo_yield_count()
         ):
             ops.cp_gather_indexer_k_quant_cache(
                 prefill_kv_cache,
@@ -236,7 +243,8 @@ def run_prefill(
                 chunk.block_table,
                 chunk.local_cu_seq_lens,
             )
-            k_gathered_at = dbo_yield_count()
+            k_gathered_local_at = dbo_yield_count()
+            k_gathered_global_at = None
 
         # PCP + DCP KV all-gather.
         deinterleave_idx = chunk.pcp_deinterleave_idx
