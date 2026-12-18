@@ -345,6 +345,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS.",
     "VLLM_PCIE_DMA_RAGGED_AG_RS": "Routes non-uniform dim-0 AG/RS through "
     "native ragged PCIe CE-DMA when supported by FlashInfer.",
+    "VLLM_PCIE_AG_FUSED_PACK": "Opt-in single-launch vectorized int64 Triton "
+    "pack/unpack kernels for multi-tensor PCIe all_gatherv.",
     "VLLM_AGRS_ASYNC_PIPELINE": "Async comm-stream overlap and 2-chunk token "
     "pipeline for allgather_reducescatter MoE (shared_experts || AG/RS, "
     "2-chunk AG/MoE/RS, and deferred RS(last) overlap).",

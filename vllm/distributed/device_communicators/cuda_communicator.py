@@ -1772,6 +1772,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self,
         input_: torch.Tensor | list[torch.Tensor],
         sizes: list[int],
+        *,
+        context: TransportContext | None = None,
     ) -> torch.Tensor | list[torch.Tensor] | None:
         if (
             not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
@@ -1781,7 +1783,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return None
         is_single = isinstance(input_, torch.Tensor)
         tensors = [input_] if is_single else input_
-        context = TransportContext.current()
+        if context is None:
+            context = TransportContext.current()
         pad_rows = self.pcie.pad_nonuniform_gather_rows(tensors, sizes, context)
         if pad_rows is None:
             return None
@@ -1853,6 +1856,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self,
         input_: torch.Tensor | list[torch.Tensor],
         sizes: list[int],
+        *,
+        context: TransportContext | None = None,
+        packed_rb: int | None = None,
     ) -> torch.Tensor | list[torch.Tensor] | None:
         if (
             not envs.VLLM_PCIE_DMA_RAGGED_AG_RS
@@ -1869,7 +1875,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             t.device != device or t.dim() < 1 or t.dtype.is_complex for t in tensors
         ):
             return None
-        context = TransportContext.current()
+        if context is None:
+            context = TransportContext.current()
         total_rows = sum(sizes)
 
         if is_single:
@@ -1879,7 +1886,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 if not self.pcie.can_dma_gatherv(rb, sizes, context, device):
                     return None
                 return self.pcie.dma_gatherv(t, sizes, context)
-            packed_rb = packed_ragged_row_bytes([t])
+            if packed_rb is None:
+                packed_rb = packed_ragged_row_bytes([t])
             if packed_rb is None or not self.pcie.can_dma_gatherv(
                 packed_rb, sizes, context, device
             ):
@@ -1890,7 +1898,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 return None
             return unpack_ragged_row_tensors(gathered, meta, total_rows)[0]
 
-        packed_rb = packed_ragged_row_bytes(tensors)
+        if packed_rb is None:
+            packed_rb = packed_ragged_row_bytes(tensors)
         if packed_rb is None or not self.pcie.can_dma_gatherv(
             packed_rb, sizes, context, device
         ):
@@ -1925,15 +1934,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and (dma_min <= 0 or total_bytes < dma_min)
         )
         if prefer_ipc_small and (
-            result := self._try_padded_dma_all_gatherv(input_, sizes)
+            result := self._try_padded_dma_all_gatherv(input_, sizes, context=context)
         ) is not None:
             return result
         # (2) Native ragged PCIe CE-DMA (packs multi-tensor AG into ONE call).
-        if (result := self._try_ragged_dma_all_gatherv(input_, sizes)) is not None:
+        if (
+            result := self._try_ragged_dma_all_gatherv(
+                input_, sizes, context=context, packed_rb=packed_rb
+            )
+        ) is not None:
             return result
         # (3) Fall back to padded DMA when ragged DMA is unavailable/ineligible.
         if not prefer_ipc_small:
-            return self._try_padded_dma_all_gatherv(input_, sizes)
+            return self._try_padded_dma_all_gatherv(input_, sizes, context=context)
         return None
 
     def all_gatherv(

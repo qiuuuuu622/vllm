@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+import importlib
+import sys
 from collections.abc import Hashable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -74,6 +76,9 @@ logger = init_logger(__name__)
 _DEVICE_FACTS: dict[int, tuple[int, bool]] = {}
 _CAKE_FUSED_FNS: tuple[Any, Any, Any, Any] | None = None
 _CAKE_FUSED_RESOLVED = False
+_CAKE_MOD_NAME = "flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed"
+_CAKE_PLAN_SPLITS_CACHE: dict[tuple[Any, ...], tuple[int, Any]] = {}
+_CAKE_PLAN_SPLITS_CACHE_MAX = 512
 
 
 def _cake_fused_mxfp8_enabled() -> bool:
@@ -105,14 +110,10 @@ def _cake_fused_mxfp8_fast_tail_enabled() -> bool:
 
 
 def _import_cake_dsv41_mixed() -> Any | None:
-    import importlib
-    import sys
-
-    mod_name = "flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed"
-    cake_mod = sys.modules.get(mod_name)
+    cake_mod = sys.modules.get(_CAKE_MOD_NAME)
     if cake_mod is None:
         try:
-            cake_mod = importlib.import_module(mod_name)
+            cake_mod = importlib.import_module(_CAKE_MOD_NAME)
         except ImportError:
             return None
     return cake_mod
@@ -171,24 +172,44 @@ def _cake_fused_mxfp8_plan_fused_splits_fn() -> Any | None:
     return fn if callable(fn) else None
 
 
-def _carve_cake_fused_split_scratch(
-    workspace: torch.Tensor,
+def _cake_fused_mxfp8_plan_cache_tag() -> tuple[str | None, bool | None]:
+    cake_mod = _import_cake_dsv41_mixed()
+    if cake_mod is None:
+        return None, None
+    mode_fn = getattr(cake_mod, "_cake_fused_split_merge_mode", None)
+    long_fn = getattr(cake_mod, "_cake_fused_long_topk_enabled", None)
+    mode = str(mode_fn()) if callable(mode_fn) else None
+    long_topk = bool(long_fn()) if callable(long_fn) else None
+    return mode, long_topk
+
+
+def _plan_fused_splits_cached(
+    plan_fused_splits_fn: Any,
     *,
     num_tokens: int,
     topk: int,
     extra_topk: int,
-    device: torch.device,
-    num_heads: int = 64,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Carve capture-safe `(mid_out, mid_lse)` split-K scratch views from the
-    pre-allocated static FlashInfer workspace when fused split-merge plans
-    `splits > 1`, avoiding dynamic allocations during CUDA Graph capture."""
-    if num_tokens <= 0 or not _cake_fused_mxfp8_split_merge_enabled():
-        return None, None
-    plan_fused_splits_fn = _cake_fused_mxfp8_plan_fused_splits_fn()
-    if plan_fused_splits_fn is None:
-        return None, None
-    num_sms, unified_memory = _get_device_facts(device)
+    num_sms: int,
+    unified_memory: bool,
+    num_heads: int,
+) -> tuple[int, Any]:
+    mode_tag, long_tag = _cake_fused_mxfp8_plan_cache_tag()
+    cache_key: tuple[Any, ...] | None = None
+    if mode_tag is not None:
+        cache_key = (
+            id(plan_fused_splits_fn),
+            mode_tag,
+            long_tag,
+            num_tokens,
+            topk,
+            extra_topk,
+            num_sms,
+            unified_memory,
+            num_heads,
+        )
+        cached = _CAKE_PLAN_SPLITS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     plan_kwargs: dict[str, Any] = {
         "num_tokens": num_tokens,
         "topk": topk,
@@ -198,7 +219,44 @@ def _carve_cake_fused_split_scratch(
     }
     if num_heads != 64:
         plan_kwargs["num_heads"] = num_heads
-    splits, _ = plan_fused_splits_fn(**plan_kwargs)
+    result = plan_fused_splits_fn(**plan_kwargs)
+    if cache_key is not None:
+        if len(_CAKE_PLAN_SPLITS_CACHE) >= _CAKE_PLAN_SPLITS_CACHE_MAX:
+            _CAKE_PLAN_SPLITS_CACHE.clear()
+        _CAKE_PLAN_SPLITS_CACHE[cache_key] = result
+    return result
+
+
+def _carve_cake_fused_split_scratch(
+    workspace: torch.Tensor,
+    *,
+    num_tokens: int,
+    topk: int,
+    extra_topk: int,
+    device: torch.device,
+    num_heads: int = 64,
+    _split_merge_checked: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Carve capture-safe `(mid_out, mid_lse)` split-K scratch views from the
+    pre-allocated static FlashInfer workspace when fused split-merge plans
+    `splits > 1`, avoiding dynamic allocations during CUDA Graph capture."""
+    if num_tokens <= 0 or (
+        not _split_merge_checked and not _cake_fused_mxfp8_split_merge_enabled()
+    ):
+        return None, None
+    plan_fused_splits_fn = _cake_fused_mxfp8_plan_fused_splits_fn()
+    if plan_fused_splits_fn is None:
+        return None, None
+    num_sms, unified_memory = _get_device_facts(device)
+    splits, _ = _plan_fused_splits_cached(
+        plan_fused_splits_fn,
+        num_tokens=num_tokens,
+        topk=topk,
+        extra_topk=extra_topk,
+        num_sms=num_sms,
+        unified_memory=unified_memory,
+        num_heads=num_heads,
+    )
     if splits <= 1:
         return None, None
     mid_out_bytes = num_tokens * num_heads * splits * 512 * 2
@@ -1708,10 +1766,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
             ):
                 return False
-        static = self._can_use_cake_fused_mxfp8_static(num_tokens, hidden_states)
-        if static is None:
-            return False
-        (_, _, plan_splits_fn, _), extra_width = static
 
         meta = (
             attn_metadata
@@ -1746,6 +1800,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             or swa_metadata.is_valid_token is None
         ):
             return False
+
+        static = self._can_use_cake_fused_mxfp8_static(num_tokens, hidden_states)
+        if static is None:
+            return False
+        (_, _, plan_splits_fn, _), extra_width = static
 
         swa_indices = swa_metadata.decode_swa_indices
         if int(swa_indices.shape[0]) < num_tokens:
@@ -1946,6 +2005,14 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     def _alloc_attn_out(
         self, num_tokens: int, hidden_states: torch.Tensor
     ) -> "torch.Tensor | Any":
+        # Fast-reject SWA-only layers (20/40 layers) and disabled flag before
+        # running any per-layer CAKE static/metadata checks.
+        if (
+            not _cake_fused_mxfp8_enabled()
+            or getattr(self, "compress_ratio", 1) <= 0
+            or not getattr(self, "_use_cake_decode", True)
+        ):
+            return super()._alloc_attn_out(num_tokens, hidden_states)
         if self._can_use_cake_fused_mxfp8_prefill(num_tokens, hidden_states):
             logger.info_once(
                 "Opt14-B: SM120 CAKE fused inv-RoPE + MXFP8 prefill epilogue active "
@@ -2385,6 +2452,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     extra_topk=int(decode_extra_idx.shape[-1]),
                     device=q.device,
                     num_heads=int(q.shape[1]),
+                    _split_merge_checked=True,
                 )
                 if mid_out is not None and mid_lse is not None:
                     split_kwargs["mid_out"] = mid_out
@@ -2611,6 +2679,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                         extra_topk=int(extra_sparse_indices_chunk.shape[-1]),
                         device=q_chunk.device,
                         num_heads=int(q_chunk.shape[1]),
+                        _split_merge_checked=True,
                     )
                     if mid_out is not None and mid_lse is not None:
                         split_kwargs_pf["mid_out"] = mid_out

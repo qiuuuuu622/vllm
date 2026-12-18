@@ -252,6 +252,7 @@ def should_use_agrs_comm_stream(
     comm_stream: Any,
     rs_row_bytes: int = 0,
     will_split: bool = False,
+    _policy: tuple[bool, bool, bool, str | None, int, bool] | None = None,
 ) -> bool:
     """Collective-deterministic gate for running AG/RS on ``comm_stream``.
 
@@ -271,7 +272,11 @@ def should_use_agrs_comm_stream(
         memops_mode,
         dma_min,
         has_ipc,
-    ) = _inspect_pcie_dma_policy(comm_group, sizes, packed_row_bytes, rs_row_bytes)
+    ) = (
+        _policy
+        if _policy is not None
+        else _inspect_pcie_dma_policy(comm_group, sizes, packed_row_bytes, rs_row_bytes)
+    )
     if dma_uses_sm_wait:
         logger.warning_once(
             "VLLM_AGRS_ASYNC_PIPELINE=1 detected PcieDmaRing SM spin-wait "
@@ -511,9 +516,10 @@ def run_agrs_async_pipeline(
         if output.ndim >= 2
         else int(a1.shape[-1]) * out_dtype.itemsize
     )
-    _, rs_uses_dma, _, _, _, _ = _inspect_pcie_dma_policy(
+    dma_policy = _inspect_pcie_dma_policy(
         comm_group, sizes, packed_row_bytes, rs_row_bytes
     )
+    rs_uses_dma = dma_policy[1]
 
     # Keep single-chunk during unlocked CUDA startup memory profiling so
     # MoEPermuteScratch and WorkspaceManager record the full-batch high-water.
@@ -534,6 +540,7 @@ def run_agrs_async_pipeline(
         capturing=capturing,
         comm_stream=comm_stream,
         will_split=will_split,
+        _policy=dma_policy,
     )
 
     want_combine_shared = (

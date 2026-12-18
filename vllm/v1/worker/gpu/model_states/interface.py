@@ -156,6 +156,8 @@ class ModelState(ABC):
         batch_req_state: Any,
         num_tokens: int,
         dummy_run: bool,
+        *,
+        num_computed_tokens_np: np.ndarray | None = None,
     ) -> tuple[int, ...] | None:
         """Optional per-rank int32 vector to piggyback onto the step's primary
         DP `cpu_all_reduce_` collective, avoiding a second cross-node barrier."""
