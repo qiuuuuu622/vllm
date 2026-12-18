@@ -292,6 +292,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "micro-optimizations (store_u32 scale packing, min_blocks=4, late PDL).",
     "VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK": "Balanced 128-aligned chunk "
     "sizing up to FUSED_MAX_ROWS (1536) for SM120 fused prefill mHC.",
+    "VLLM_DSV41_REPLAY_DIRECT_SCATTER": "Direct in-place scatter into "
+    "DecoderReplayLayers._break_outputs inside PIECEWISE graph breaks.",
     "VLLM_PREFILL_POST_GEMM_QUANT": "D26-B SM120 Prefill post-GEMM quantization "
     "and activation fusion (1-launch Q/KV norm+quant, contiguous inv-RoPE "
     "grouped quant, swizzled row quant, L2-striped shared gate_up+SiLU, and "
@@ -558,6 +560,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "overlay, outside the compiled models.",
     "VLLM_DSPARK_SUFFIX_SKIP_MAX_REQS": "Parameter of the DSpark suffix-copy "
     "overlay, outside the compiled models.",
+    "VLLM_DSPARK_UNIFIED_SWA_TAIL_TRIM": "Runtime eager DFlash/DSpark prefill "
+    "context-KV SWA tail-row trimming outside compiled/captured target and "
+    "draft models.",
     "VLLM_ADAPTIVE_SPEC_LADDER": "Scheduler-only adaptive speculation depth "
     "selection over the existing CUDA-graph-captured ladder; does not alter "
     "compiled graphs, kernels, or weights.",
