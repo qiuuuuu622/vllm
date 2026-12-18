@@ -414,10 +414,12 @@ if TYPE_CHECKING:
     VLLM_DSV41_MHC_POST_CUTE: bool = False
     VLLM_DSV41_FUSED_FINAL_MHC_NORM: bool = True
     VLLM_DSV41_FUSE_WAVE_COMBINE_MHC: bool = False
+    VLLM_DSV41_FUSE_AGRS_SHARED_MHC: bool = False
     VLLM_DSV41_FUSED_AR_POST_COLLAPSE: bool = False
     VLLM_DSV41_PREFILL_MHC_PRENORM: str = "0"
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
+    VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER_CONFIG: str = ""
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
@@ -3400,6 +3402,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_FUSE_WAVE_COMBINE_MHC", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
+    # Extend VLLM_DSV41_FUSE_WAVE_COMBINE_MHC=1 to AG/RS async MoE pipeline
+    # (`agrs_async_pipeline.py`), fusing `output.add_(shared_out)` (including
+    # 2-chunk prefill split-overlap `ready_rows > 0` head & tail) directly into
+    # downstream SM120 CuTe DSL mHC post-mix kernels (0-ULP bit-exact).
+    # Default OFF.
+    "VLLM_DSV41_FUSE_AGRS_SHARED_MHC": lambda: (
+        os.environ.get("VLLM_DSV41_FUSE_AGRS_SHARED_MHC", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
     # SM120 Pure-TP8 fused Lamport 4+4 AllReduce[_MoE] + mHC PostCollapse +
     # RMSNorm (FlashInfer FI!26, M <= 8 / <= 80 KiB at H=5120). Opt-in.
     "VLLM_DSV41_FUSED_AR_POST_COLLAPSE": lambda: (
@@ -3426,6 +3437,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PDL launch_dependents on the final group iteration of PostPrenormFusedMma.
     "VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT": lambda: (
         os.environ.get("VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Balanced 128-aligned multi-chunk sizing up to FUSED_MAX_ROWS (1536) for
+    # SM120 fused prefill mHC (`PostPrenormFusedMma` + `CollapseNormStatsFinish`
+    # only, where `residual_out` is never re-read from L2). Cuts M=3072 from
+    # 3x1024 (6 kernels) to 2x1536 (4 kernels) and M=4096 from 4x1024 to 3
+    # chunks (0-ULP bit-exact). Default OFF.
+    "VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK": lambda: (
+        os.environ.get("VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # D26-B: SM120 Prefill post-GEMM quantization & activation fusion

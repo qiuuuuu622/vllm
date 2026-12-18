@@ -40,6 +40,9 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     PendingChunkCombine,
+    _maybe_defer_or_add_wave_combine,
+    _SplitWaveCombineDeferredJoin,
+    _WaveCombineDeferredJoin,
     flush_pending_chunk_combine,
     register_pending_chunk_combine,
 )
@@ -287,6 +290,29 @@ def should_use_agrs_comm_stream(
     if dma_min <= 0:
         return False
     return ag_uses_dma
+
+
+def _can_fuse_agrs_shared_mhc(
+    output: torch.Tensor, shared_out: torch.Tensor | None
+) -> bool:
+    """Whether AG/RS `output + shared_out` can be deferred into downstream
+    SM120 CuTe DSL mHC post-mix kernels (`VLLM_DSV41_FUSE_AGRS_SHARED_MHC=1`)."""
+    return (
+        shared_out is not None
+        and envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
+        and envs.VLLM_DSV41_FUSE_AGRS_SHARED_MHC
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and not in_piecewise_cudagraph()
+        and not torch.compiler.is_compiling()
+        and output.numel() > 0
+        and output.dtype == torch.bfloat16
+        and output.is_contiguous()
+        and shared_out.shape == output.shape
+        and shared_out.dtype == torch.bfloat16
+        and shared_out.device == output.device
+        and shared_out.is_contiguous()
+    )
 
 
 class _DeferredSharedAddJoin:
@@ -610,7 +636,15 @@ def run_agrs_async_pipeline(
         comm_group.reduce_scatterv_into_output(rs_in, output, dim=0, sizes=sizes)
         shared_out, _ = _finish_shared(None)
         if shared_out is not None and num_local_tokens > 0:
-            output.add_(shared_out)
+            if _can_fuse_agrs_shared_mhc(output, shared_out):
+                _maybe_defer_or_add_wave_combine(
+                    output,
+                    (shared_out,),
+                    defer_wave_add=True,
+                    keepalive=(output, shared_out),
+                )
+            else:
+                output.add_(shared_out)
         return output
 
     assert comm_stream is not None
@@ -720,20 +754,12 @@ def run_agrs_async_pipeline(
         shared_out, can_merge_shared = _finish_shared(shared_mid)
         shared_mid = None
 
-        # 6. For 2-chunk mode, finalize chunk 0 rows [0:m0] immediately (RS(0)
-        #    already overlapped with MoE(1)) so next-layer mHC/QKV can consume
-        #    [0:m0] while RS(1) finishes [m0:].
+        # 6. Decide deferred completion / mHC shared-add fusion before
+        #    touching chunk-0 rows so fused SM120 mHC can eliminate standalone
+        #    `output.add_(shared_out)` on both head and tail.
         last_idx = num_chunks - 1
         last_start, last_end = local_ranges[last_idx]
         tail_rows = last_end - last_start
-        if num_chunks == 2:
-            if compute_stream is not None:
-                compute_stream.wait_event(ev_rs[0])
-            if shared_out is not None and last_start > 0:
-                output[:last_start].add_(shared_out[:last_start])
-
-        # 7. Defer RS(last) + tail shared add via PendingChunkCombine when safe,
-        #    otherwise join on compute_stream before returning.
         shared_safe_for_defer = can_merge_shared or shared_experts is None
         stream_safe_for_defer = (
             not in_piecewise_cudagraph() and BreakableCUDAGraphCapture.current() is None
@@ -758,19 +784,39 @@ def run_agrs_async_pipeline(
             and not rs_uses_dma
             and envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
         )
+        fuse_shared_mhc = _can_fuse_agrs_shared_mhc(output, shared_out)
+        if num_chunks == 2:
+            if compute_stream is not None:
+                compute_stream.wait_event(ev_rs[0])
+            if shared_out is not None and last_start > 0 and not fuse_shared_mhc:
+                output[:last_start].add_(shared_out[:last_start])
+
+        # 7. Defer RS(last) + tail shared add via PendingChunkCombine when safe,
+        #    otherwise join on compute_stream before returning.
         if can_defer_prefill_split or can_defer_decode_whole:
             ready_rows = last_start if can_defer_prefill_split else 0
-            out_tail = output[last_start:last_end]
-            shared_tail = (
-                shared_out[last_start:last_end]
-                if (shared_out is not None and tail_rows > 0)
-                else None
-            )
-            done_handle: Any = (
-                _DeferredSharedAddJoin(ev_rs[last_idx], out_tail, shared_tail)
-                if shared_tail is not None
-                else ev_rs[last_idx]
-            )
+            if fuse_shared_mhc and shared_out is not None:
+                done_handle: Any = (
+                    _SplitWaveCombineDeferredJoin(
+                        (ev_rs[last_idx],), output, (shared_out,)
+                    )
+                    if can_defer_prefill_split
+                    else _WaveCombineDeferredJoin(
+                        (ev_rs[last_idx],), output, (shared_out,)
+                    )
+                )
+            else:
+                out_tail = output[last_start:last_end]
+                shared_tail = (
+                    shared_out[last_start:last_end]
+                    if (shared_out is not None and tail_rows > 0)
+                    else None
+                )
+                done_handle = (
+                    _DeferredSharedAddJoin(ev_rs[last_idx], out_tail, shared_tail)
+                    if shared_tail is not None
+                    else ev_rs[last_idx]
+                )
             register_pending_chunk_combine(
                 PendingChunkCombine(
                     tensor_data_ptr=output.data_ptr(),
@@ -790,7 +836,14 @@ def run_agrs_async_pipeline(
         if compute_stream is not None:
             compute_stream.wait_event(ev_rs[last_idx])
         last_comm_ev = None
-        if shared_out is not None and tail_rows > 0:
+        if fuse_shared_mhc and shared_out is not None:
+            _maybe_defer_or_add_wave_combine(
+                output,
+                (shared_out,),
+                defer_wave_add=True,
+                keepalive=(output, shared_out),
+            )
+        elif shared_out is not None and tail_rows > 0:
             output[last_start:last_end].add_(shared_out[last_start:last_end])
         return output
     except Exception:

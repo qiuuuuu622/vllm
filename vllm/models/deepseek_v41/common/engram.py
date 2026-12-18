@@ -2152,10 +2152,12 @@ class ParallelEngramEmbedding(nn.Module):
             # Small-page host tables miss the TLB per row; in table order, rows on
             # one page share it.
             head_end = self.head_start + self.part_n_hash_cols
-            local = indices[:, self.head_start : head_end] - self.vocab_start_idx
+            local = indices[:, self.head_start : head_end]
+            if self.vocab_start_idx != 0:
+                local = local - self.vocab_start_idx
             if (pad := self.part_n_hash_cols - local.shape[1]) > 0:
                 local = nn.functional.pad(local, (0, pad), value=-1)
-            indices, dst = local.flatten().sort()
+            indices, dst = local.reshape(-1).sort()
             dst = dst.int()
         grid, block_r, num_warps = _engram_lookup_launch_config(
             rows=rows,

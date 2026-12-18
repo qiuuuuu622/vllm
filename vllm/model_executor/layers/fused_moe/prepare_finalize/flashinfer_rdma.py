@@ -291,6 +291,47 @@ class PendingChunkCombine:
     keepalive: tuple[Any, ...]
 
 
+def _wait_join_events(events: tuple[Any, ...]) -> None:
+    """Wait for each stream event in ``events`` on the current stream."""
+    if not events:
+        return
+    cs: Any = None
+    for ev in events:
+        if ev is None:
+            continue
+        if isinstance(ev, torch.cuda.Event):
+            if torch.cuda.is_available():
+                if cs is None:
+                    cs = current_stream()
+                cs.wait_event(ev)
+        else:
+            wait_fn = getattr(ev, "wait", None)
+            if callable(wait_fn):
+                wait_fn()
+            else:
+                if cs is None:
+                    cs = current_stream()
+                wait_ev_fn = getattr(cs, "wait_event", None)
+                if callable(wait_ev_fn):
+                    wait_ev_fn(ev)
+
+
+class _EventsOnlyJoin:
+    """Idempotent join handle that waits only on stream events (no add)."""
+
+    __slots__ = ("events", "_done")
+
+    def __init__(self, events: tuple[Any, ...]) -> None:
+        self.events = events
+        self._done = False
+
+    def wait(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        _wait_join_events(self.events)
+
+
 class _WaveCombineDeferredJoin:
     """Deferred event wait + FP32-accumulated BF16 wave/shared-expert add.
 
@@ -317,10 +358,7 @@ class _WaveCombineDeferredJoin:
         if self._done:
             return
         self._done = True
-        if self.events:
-            cs = current_stream()
-            for ev in self.events:
-                cs.wait_event(ev)
+        _wait_join_events(self.events)
         _add_wave_combine_outputs(self.out, self.extras)
 
     def wait_events_and_take_extras(
@@ -347,11 +385,70 @@ class _WaveCombineDeferredJoin:
         ):
             return None
         self._done = True
-        if self.events:
-            cs = current_stream()
-            for ev in self.events:
-                cs.wait_event(ev)
+        _wait_join_events(self.events)
         return self.extras
+
+
+class _SplitWaveCombineDeferredJoin:
+    """Deferred split-overlap (`ready_rows > 0`) event wait + whole-tensor
+    extra add for SM120 prefill mHC fusion (`VLLM_DSV41_FUSE_AGRS_SHARED_MHC`).
+
+    Invariants at registration time:
+    - `out[:ready_rows]` and all `extras` (`[M, hidden]` full tensors) are
+      already ready on `current_stream()`.
+    - `out[ready_rows:]` becomes ready once `tail_events` complete.
+
+    Non-mHC fallback (`wait()`) waits `tail_events` and adds `extras` across
+    the entire `out` buffer. Fused prefill mHC (`take_split_extras()`) claims
+    `extras` immediately for head rows `[0:ready_rows]` and receives an
+    event-only join for `tail_events` before fusing tail rows `[ready_rows:]`.
+    """
+
+    __slots__ = ("tail_events", "out", "extras", "_done")
+
+    def __init__(
+        self,
+        tail_events: tuple[Any, ...],
+        out: torch.Tensor,
+        extras: tuple[torch.Tensor, ...],
+    ) -> None:
+        self.tail_events = tail_events
+        self.out = out
+        self.extras = extras
+        self._done = False
+
+    def wait(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        _wait_join_events(self.tail_events)
+        _add_wave_combine_outputs(self.out, self.extras)
+
+    def take_split_extras(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_extras: int = 2,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[Any, ...]] | None:
+        if self._done or not self.extras or len(self.extras) > max_extras:
+            return None
+        if (
+            tensor.numel() == 0
+            or self.out.data_ptr() != tensor.data_ptr()
+            or self.out.shape != tensor.shape
+            or self.out.dtype != torch.bfloat16
+            or not self.out.is_contiguous()
+            or not all(
+                t.shape == tensor.shape
+                and t.dtype == torch.bfloat16
+                and t.device == tensor.device
+                and t.is_contiguous()
+                for t in self.extras
+            )
+        ):
+            return None
+        self._done = True
+        return self.extras, self.tail_events
 
 
 _PENDING_CHUNK_COMBINE = threading.local()
@@ -498,6 +595,44 @@ def claim_pending_wave_combine(
         return None
     _PENDING_CHUNK_COMBINE.pending = None
     return extras, pending.keepalive
+
+
+def claim_pending_split_wave_combine(
+    tensor: torch.Tensor,
+    *,
+    max_extras: int = 2,
+) -> tuple[tuple[torch.Tensor, ...], PendingChunkCombine, tuple[Any, ...]] | None:
+    """Claim a pending split-overlap (`ready_rows > 0`) whole-tensor extra add
+    for fused prefill mHC consumption (`VLLM_DSV41_FUSE_AGRS_SHARED_MHC`).
+
+    Returns `(extras, tail_pending, keepalive)` where `tail_pending` carries an
+    event-only join for rows `[ready_rows:]` and no standalone add, or `None`
+    leaving the pending slot untouched if ineligible.
+    """
+    if not envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC:
+        return None
+    pending: PendingChunkCombine | None = getattr(
+        _PENDING_CHUNK_COMBINE, "pending", None
+    )
+    if (
+        pending is None
+        or pending.ready_rows <= 0
+        or pending.tensor_data_ptr != tensor.data_ptr()
+        or not isinstance(pending.done_event, _SplitWaveCombineDeferredJoin)
+    ):
+        return None
+    taken = pending.done_event.take_split_extras(tensor, max_extras=max_extras)
+    if taken is None:
+        return None
+    extras, tail_events = taken
+    _PENDING_CHUNK_COMBINE.pending = None
+    tail_pending = PendingChunkCombine(
+        tensor_data_ptr=pending.tensor_data_ptr,
+        ready_rows=pending.ready_rows,
+        done_event=_EventsOnlyJoin(tail_events),
+        keepalive=pending.keepalive,
+    )
+    return extras, tail_pending, pending.keepalive
 
 
 def _maybe_defer_or_add_wave_combine(

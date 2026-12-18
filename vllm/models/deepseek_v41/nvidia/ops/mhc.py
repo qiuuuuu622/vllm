@@ -212,6 +212,25 @@ def claim_pending_wave_combine_for_mhc(
     return claim_fn(x, max_extras=max_extras)
 
 
+def claim_pending_split_wave_combine_for_mhc(
+    x: torch.Tensor, *, max_extras: int = 2
+) -> tuple[tuple[torch.Tensor, ...], Any, tuple[Any, ...]] | None:
+    """Claim a pending split-overlap (`ready_rows > 0`) whole-tensor extra add
+    for fused SM120 prefill mHC execution (`VLLM_DSV41_FUSE_AGRS_SHARED_MHC`)."""
+    if not envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC:
+        return None
+    _rdma_pf = sys.modules.get(_RDMA_PF_MOD)
+    if _rdma_pf is None:
+        from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+            flashinfer_rdma as _rdma_pf,
+        )
+
+    claim_fn = getattr(_rdma_pf, "claim_pending_split_wave_combine", None)
+    if claim_fn is None:
+        return None
+    return claim_fn(x, max_extras=max_extras)
+
+
 def claim_or_flush_pending_wave_combine_for_mhc(
     x: torch.Tensor, *, allow_fuse: bool, max_extras: int = 2
 ) -> tuple[tuple[torch.Tensor, ...], tuple[Any, ...]]:
@@ -408,6 +427,31 @@ SM12X_PREFILL_MHC_CHUNK_THRESHOLD = 2048
 SM12X_PREFILL_MHC_CHUNK_ROWS = 1408
 SM12X_PREFILL_MHC_POST_V2_CHUNK_THRESHOLD = 1536
 SM12X_PREFILL_MHC_POST_V2_CHUNK_ROWS = 1024
+
+
+def _balanced_fused_mhc_chunk(
+    seg_rows: int,
+    *,
+    default_chunk: int = SM12X_PREFILL_MHC_POST_V2_CHUNK_ROWS,
+    max_chunk: int = SM12X_PREFILL_MHC_POST_V2_CHUNK_THRESHOLD,
+) -> int:
+    """Pick a 128-row-aligned balanced chunk size up to `max_chunk` (1536) for
+    `PostPrenormFusedMma` + `CollapseNormStatsFinish`
+    (`VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK`).
+
+    Unlike `PostCollapse + DeepGEMM` (where `residual_out` = 40 KiB/row must
+    stay in L2 between kernels), `PostPrenormFusedMma` never re-reads
+    `residual_out` and only passes `collapsed_scratch` (10 KiB/row -> 15 MiB at
+    M=1536, 11.7% of SM120's 128 MiB L2). Balancing chunks cuts M=3072 from
+    3x1024 (6 kernels) to 2x1536 (4 kernels) and M=4096 from 4x1024 to 3 chunks
+    while keeping M=2048 at balanced 2x1024.
+    """
+    if seg_rows <= default_chunk or max_chunk <= default_chunk:
+        return default_chunk
+    n_chunks = (seg_rows + max_chunk - 1) // max_chunk
+    raw = (seg_rows + n_chunks - 1) // n_chunks
+    aligned = ((raw + 127) // 128) * 128
+    return min(max_chunk, max(128, aligned))
 
 
 def _sm12x_prefill_mhc(
@@ -706,6 +750,7 @@ def _sm12x_prefill_shifted_post_pre(
     num_tokens, hc_mult, hidden_size = residual.shape
     x_extras: tuple[torch.Tensor, ...] = ()
     x_extras_keepalive: tuple[Any, ...] = ()
+    pending: Any = None
     if (
         envs.VLLM_DSV41_FUSE_WAVE_COMBINE_MHC
         and current_platform.is_cuda()
@@ -720,7 +765,12 @@ def _sm12x_prefill_shifted_post_pre(
         claimed = claim_pending_wave_combine_for_mhc(x, max_extras=2)
         if claimed is not None:
             x_extras, x_extras_keepalive = claimed
-    pending = None if x_extras else pop_pending_chunk_combine(x)
+        else:
+            split_claimed = claim_pending_split_wave_combine_for_mhc(x, max_extras=2)
+            if split_claimed is not None:
+                x_extras, pending, x_extras_keepalive = split_claimed
+    if pending is None and not x_extras:
+        pending = pop_pending_chunk_combine(x)
     can_defer_split = (
         defer_tail_out is not None
         and pending is not None
@@ -933,6 +983,11 @@ def _sm12x_prefill_shifted_post_pre(
         fused_range_kw: dict[str, tuple[torch.Tensor, ...]] = (
             {"x_extras": x_extras} if x_extras else {}
         )
+        fused_chunk = (
+            _balanced_fused_mhc_chunk(r_end - r_start, default_chunk=chunk)
+            if envs.VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK
+            else chunk
+        )
         if (
             prenorm_mode in ("fused", "fused_hilo")
             and hc_mult == HC
@@ -956,7 +1011,7 @@ def _sm12x_prefill_shifted_post_pre(
                 capture_aux,
                 r_start=r_start,
                 r_end=r_end,
-                chunk=chunk,
+                chunk=fused_chunk,
                 bf16_1x=(prenorm_mode == "fused"),
                 residual_out=residual_out,
                 post_out=post_out,
@@ -1071,12 +1126,12 @@ def _sm12x_prefill_shifted_post_pre(
         except Exception:
             wait_pending_chunk_combine(pending)
             raise
-        _tail_state: list[Any] = [pending, _run_range]
+        _tail_state: list[Any] = [pending, _run_range, x_extras_keepalive]
 
         def _finish_tail() -> None:
             if not _tail_state:
                 return
-            pend, run_fn = _tail_state
+            pend, run_fn, _extras_ka = _tail_state
             _tail_state.clear()
             wait_pending_chunk_combine(pend)
             tail_rows = num_tokens - ready_rows
@@ -1095,6 +1150,7 @@ def _sm12x_prefill_shifted_post_pre(
                 mxfp8_tail_out.append((tail_seg[1], tail_seg[2], tail_seg[3]))
             else:
                 run_fn(ready_rows, num_tokens)
+            del _extras_ka
 
         defer_tail_out.append((ready_rows, _finish_tail))
         return residual_out, post_out, comb_out, layer_out, pre_out, aux_out

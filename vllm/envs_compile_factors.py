@@ -275,6 +275,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_FUSE_WAVE_COMBINE_MHC": "SM120 CuTe DSL fusion of RDMA "
     "wave-combine / split-shared-experts BF16 add directly into downstream "
     "mHC post-mix kernels (eliminates _add_wave_combine_outputs_kernel).",
+    "VLLM_DSV41_FUSE_AGRS_SHARED_MHC": "Extends SM120 CuTe DSL mHC extra-add "
+    "fusion to AG/RS async MoE pipeline shared_out (including split-overlap "
+    "prefill ready_rows > 0).",
     "VLLM_DSV41_FUSED_AR_POST_COLLAPSE": "SM120 TP8 fused FlashInfer Lamport "
     "4+4 AllReduce[_MoE] + mHC PostCollapse + RMSNorm on DeepSeek-V4.1 "
     "boundaries.",
@@ -284,6 +287,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "SM120 Prefill mHC prenorm kernels.",
     "VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT": "SM120 Prefill mHC fused kernel "
     "micro-optimizations (store_u32 scale packing, min_blocks=4, late PDL).",
+    "VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK": "Balanced 128-aligned chunk "
+    "sizing up to FUSED_MAX_ROWS (1536) for SM120 fused prefill mHC.",
     "VLLM_PREFILL_POST_GEMM_QUANT": "D26-B SM120 Prefill post-GEMM quantization "
     "and activation fusion (1-launch Q/KV norm+quant, contiguous inv-RoPE "
     "grouped quant, swizzled row quant, L2-striped shared gate_up+SiLU, and "
