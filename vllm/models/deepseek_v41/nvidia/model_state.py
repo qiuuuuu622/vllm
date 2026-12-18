@@ -794,6 +794,8 @@ class DeepseekV41ModelState(DefaultModelState):
         self._dummy_qsl_one = torch.tensor([0, 1], dtype=torch.int32, device=device)
         self._dp_boundary_skip_agreed: torch.Tensor | None = None
         self._dp_boundary_skip_remaining: int = 0
+        self._dp_replay_agreed: torch.Tensor | None = None
+        self._dp_replay_remaining: int = 0
         self._boundary_cache: DeepseekV4BoundaryCache | None = getattr(
             model, "boundary_cache", None
         )
@@ -1143,22 +1145,91 @@ class DeepseekV41ModelState(DefaultModelState):
             int(local_full_has_mm),
         )
 
+    def _compute_replay_dp_local_vote(
+        self,
+        batch_req_state: Any,
+        dummy_run: bool,
+        num_computed_tokens_np: np.ndarray | None,
+    ) -> tuple[int, int, int] | None:
+        """Compute local 3-int replay vote `(local_need, num_padded, valid)` to
+        piggyback onto `dispatch_cg_and_sync_dp` on unified DP8+EP8 runs,
+        eliminating the second cross-DP `cpu_all_reduce_` barrier in
+        `_prepare_replay_batch`."""
+        layers = getattr(self, "decoder_replay_layers", None)
+        keeps_rows_table = getattr(self, "_keeps_rows_np", None)
+        if (
+            layers is None
+            or keeps_rows_table is None
+            or getattr(self, "pcp_size", 1) > 1
+            or self.vllm_config.parallel_config.data_parallel_size <= 1
+        ):
+            return None
+        if dummy_run or batch_req_state is None:
+            # Idle DP ranks construct a dummy batch (`seq_lens == query_lens`,
+            # `prefilling` all False), which `_compute_replay_trim_plan` always
+            # maps to `is_dummy=True`, `num_padded=1`, `local_need=False`.
+            return (0, 1, 1)
+        if num_computed_tokens_np is None:
+            return (0, 1, 0)
+        spec_config = self.vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.enable_adaptive_verification
+            and batch_req_state.num_draft_tokens_np is not None
+        ):
+            # Adaptive verification may resize decode query lengths after DP sync;
+            # signal fallback so all ranks take `_agree_across_dp` instead.
+            return (0, 1, 0)
+        num_reqs = len(batch_req_state.req_ids)
+        if num_reqs <= 0:
+            return (0, 1, 1)
+        idx_mapping_np = batch_req_state.idx_mapping_np[:num_reqs]
+        query_lens = batch_req_state.num_scheduled_tokens[:num_reqs]
+        seq_lens = num_computed_tokens_np[idx_mapping_np] + query_lens
+        prefilling = batch_req_state.is_prefilling_np[:num_reqs]
+        keeps_rows = keeps_rows_table[idx_mapping_np]
+        kept_lens, _, _, is_dummy, local_need = _compute_replay_trim_plan(
+            query_lens=query_lens,
+            seq_lens=seq_lens,
+            prefilling=prefilling,
+            keeps_rows=keeps_rows,
+            prefill_len=batch_req_state.prefill_len_np[:num_reqs],
+            computed=batch_req_state.num_computed_prefill_tokens_np[:num_reqs],
+            window=layers.window,
+            skip_tail_min_remaining=self._skip_tail_min_remaining,
+            is_capture=False,
+            force_replay_batch=False,
+        )
+        num_tokens = int(kept_lens.sum())
+        replay_cgs = getattr(self, "replay_cudagraphs", None)
+        cudagraphs = replay_cgs[0] if replay_cgs else None
+        if cudagraphs is not None and not is_dummy:
+            local_need |= num_tokens <= cudagraphs.max_num_tokens
+        return (int(local_need), max(num_tokens, 1), 1)
+
     def get_extra_dp_sync_values(
         self,
         batch_req_state: Any,
         num_tokens: int,
         dummy_run: bool,
+        *,
+        num_computed_tokens_np: np.ndarray | None = None,
     ) -> tuple[int, ...] | None:
-        """Piggyback the 9 boundary-skip DP agreement values onto the step's
-        primary `dispatch_cg_and_sync_dp` collective so `_prepare_boundary_skip_batch`
-        never pays a second cross-node DP `cpu_all_reduce_` barrier."""
+        """Piggyback either the 9 boundary-skip DP agreement values or the 3
+        unified-DP replay agreement values onto the step's primary
+        `dispatch_cg_and_sync_dp` collective so `prepare_attn` never pays a
+        second cross-DP `cpu_all_reduce_` barrier."""
         if (
             getattr(self, "_boundary_cache", None) is None
             or getattr(self, "_boundary_group_id", None) is None
             or self.vllm_config.is_dsv41_encoder_only_prefill
             or self.vllm_config.parallel_config.data_parallel_size <= 1
         ):
-            return None
+            if self.vllm_config.is_dsv41_encoder_only_prefill:
+                return None
+            return self._compute_replay_dp_local_vote(
+                batch_req_state, dummy_run, num_computed_tokens_np
+            )
         if dummy_run or batch_req_state is None:
             return self._compute_boundary_skip_local_vote(
                 is_dummy_batch=True,
@@ -1187,9 +1258,23 @@ class DeepseekV41ModelState(DefaultModelState):
         if extra is not None and extra.shape[0] == 9:
             self._dp_boundary_skip_agreed = extra
             self._dp_boundary_skip_remaining = max(1, int(num_ubatches))
+            self._dp_replay_agreed = None
+            self._dp_replay_remaining = 0
+        elif (
+            extra is not None
+            and extra.shape[0] == 3
+            and num_ubatches == 1
+            and bool((extra[2] == 1).all())
+        ):
+            self._dp_boundary_skip_agreed = None
+            self._dp_boundary_skip_remaining = 0
+            self._dp_replay_agreed = extra[:2]
+            self._dp_replay_remaining = 1
         else:
             self._dp_boundary_skip_agreed = None
             self._dp_boundary_skip_remaining = 0
+            self._dp_replay_agreed = None
+            self._dp_replay_remaining = 0
 
     def requires_eager(
         self,
@@ -1374,29 +1459,38 @@ class DeepseekV41ModelState(DefaultModelState):
             num_reqs = input_batch.num_reqs
             # Decode rows sit above the hit, so only prefills carry a replay
             # start; dummy batches (captures, profiling) carry none.
-            replay_start_np = np.where(
-                input_batch.is_prefilling_np[:num_reqs],
-                self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
-                0,
-            ).astype(np.int32)
-            boundary_end_np = np.where(
-                input_batch.is_prefilling_np[:num_reqs],
-                self._boundary_replay_end_np[input_batch.idx_mapping_np[:num_reqs]],
-                0,
-            ).astype(np.int32)
-            replay_has_nonzero = bool(replay_start_np.any())
-            boundary_has_nonzero = bool(boundary_end_np.any())
-            replay_start = self._upload_replay_start(
-                replay_start_np,
-                num_reqs,
-                ubatch_idx,
-            )
+            if not input_batch.has_prefill:
+                replay_has_nonzero = False
+                boundary_has_nonzero = False
+                boundary_end_np: np.ndarray | None = None
+                replay_start = self._zero_replay_start(num_reqs, ubatch_idx)
+            else:
+                idx_slice = input_batch.idx_mapping_np[:num_reqs]
+                prefill_mask = input_batch.is_prefilling_np[:num_reqs]
+                replay_start_np = np.where(
+                    prefill_mask,
+                    self._replay_start_np[idx_slice],
+                    0,
+                ).astype(np.int32)
+                boundary_end_np = np.where(
+                    prefill_mask,
+                    self._boundary_replay_end_np[idx_slice],
+                    0,
+                ).astype(np.int32)
+                replay_has_nonzero = bool(replay_start_np.any())
+                boundary_has_nonzero = bool(boundary_end_np.any())
+                replay_start = self._upload_replay_start(
+                    replay_start_np,
+                    num_reqs,
+                    ubatch_idx,
+                )
             local_slot_mappings = slot_mappings
             if window and self.pcp_size > 1:
                 local_slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
                     get_pcp_group().rank_in_group
                 ]
             if window and (replay_has_nonzero or boundary_has_nonzero):
+                assert boundary_end_np is not None
                 boundary_end = self._upload_boundary_replay_end(
                     boundary_end_np, num_reqs, ubatch_idx
                 )
@@ -1779,6 +1873,18 @@ class DeepseekV41ModelState(DefaultModelState):
                 positions = md.cache_positions.index_select(0, import_gpu)
                 built[id(md)] = (export_gpu, slots, positions)
             md.token_parallel_rows = built[id(md)]
+
+    def _zero_replay_start(self, num_reqs: int, ubatch_idx: int = 0) -> torch.Tensor:
+        """Fast zero-alloc path returning an all-zero replay_start slice."""
+        out = self._replay_start[ubatch_idx][:num_reqs]
+        dirty_flags = getattr(self, "_replay_start_dirty", None)
+        if dirty_flags is not None:
+            if dirty_flags[ubatch_idx]:
+                self._replay_start[ubatch_idx].zero_()
+                dirty_flags[ubatch_idx] = False
+            return out
+        out.zero_()
+        return out
 
     def _upload_replay_start(
         self,
@@ -2862,6 +2968,9 @@ class DeepseekV41ModelState(DefaultModelState):
             and layers.graph_uses_replay_batch(input_batch.num_tokens_after_padding)
         )
         if cudagraph_mode != CUDAGraphMode.NONE and not force_replay_batch:
+            if capture_desc is None and ubatch_idx == 0:
+                self._dp_replay_agreed = None
+                self._dp_replay_remaining = 0
             self._sync_replay_ubatch_slices(
                 ubatch_idx, input_batch.num_tokens_after_padding
             )
@@ -2924,9 +3033,29 @@ class DeepseekV41ModelState(DefaultModelState):
             num_padded = max(num_tokens, 1)
         dp_tokens = None
         if self.vllm_config.parallel_config.data_parallel_size > 1:
-            needs_replay_batch, dp_tokens = self._agree_across_dp(
-                needs_replay_batch, num_padded
+            pre_agreed = (
+                getattr(self, "_dp_replay_agreed", None)
+                if (
+                    capture_desc is None
+                    and ubatch_idx == 0
+                    and pcp is None
+                    and getattr(self, "_dp_replay_remaining", 0) > 0
+                )
+                else None
             )
+            if pre_agreed is not None:
+                self._dp_replay_agreed = None
+                self._dp_replay_remaining = 0
+                if force_replay_batch or bool(pre_agreed[0].any()):
+                    needs_replay_batch = True
+                    dp_tokens = pre_agreed[1].clone()
+                else:
+                    needs_replay_batch = False
+                    dp_tokens = None
+            else:
+                needs_replay_batch, dp_tokens = self._agree_across_dp(
+                    needs_replay_batch, num_padded
+                )
         if not needs_replay_batch:
             self._sync_replay_ubatch_slices(
                 ubatch_idx, input_batch.num_tokens_after_padding
@@ -3016,18 +3145,24 @@ class DeepseekV41ModelState(DefaultModelState):
             model_specific_attn_metadata=ReplayAttnMetadata(kv_start_arg),
         )
         # The first replay layer wrote every row's window KV: its window starts
-        # are the batch's.
+        # are the batch's. Skip the duplicate SWA metadata build when
+        # `kv_start == replay_start` element-for-element (empty replay batch or
+        # zero `kv_floor` across all requests).
         first_swa = layers.first_swa_prefix
-        attn_metadata[first_swa] = super().prepare_attn(
-            kept_batch,
-            CUDAGraphMode.NONE,
-            replay_block_tables,
-            kept_slot_mappings,
-            first_swa_groups,
-            kv_cache_config,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=ReplayAttnMetadata(replay_start_arg),
-        )[first_swa]
+        first_swa_identical = pcp is None and (
+            num_tokens == 0 or not bool((kv_floor > 0).any())
+        )
+        if not (first_swa_identical and first_swa in attn_metadata):
+            attn_metadata[first_swa] = super().prepare_attn(
+                kept_batch,
+                CUDAGraphMode.NONE,
+                replay_block_tables,
+                kept_slot_mappings,
+                first_swa_groups,
+                kv_cache_config,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=ReplayAttnMetadata(replay_start_arg),
+            )[first_swa]
         if self.pcp_size > 1:
             is_padding = kept_batch.is_padding
         else:

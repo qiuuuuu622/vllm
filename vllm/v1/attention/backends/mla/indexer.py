@@ -39,7 +39,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.deep_gemm import (
     get_num_sms,
     get_paged_mqa_logits_metadata,
@@ -2368,6 +2368,121 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode.schedule_metadata.copy_(schedule_metadata)
 
 
+_PREFILL_CHUNK_PREP_MAX_REQS = 1024
+
+
+@triton.jit(do_not_specialize=["num_reqs", "qs_start", "qs_stop"])
+def _prefill_chunk_prep_kernel(
+    compressed_seq_lens_ptr,
+    query_start_loc_ptr,
+    uncompressed_seq_lens_ptr,
+    cu_seq_lens_ptr,
+    rebased_qsl_ptr,
+    cu_seqlens_q_ptr,
+    q_causal_offsets_ptr,
+    num_reqs,
+    qs_start,
+    qs_stop,
+    REBASE_QSL: tl.constexpr,
+    COMPUTE_SEG_BOUNDS: tl.constexpr,
+    BLOCK_REQS: tl.constexpr,
+):
+    """Single-CTA prep for `build_prefill_chunk_metadata`: computes `cu_seq_lens`,
+    optional rebased `query_start_loc`, and optional SM120 segment bounds
+    (`cu_seqlens_q`, `q_causal_offsets`) in 1 kernel launch instead of ~13."""
+    offs = tl.arange(0, BLOCK_REQS)
+    mask = offs < num_reqs
+    zero_mask = offs == 0
+    zeros = tl.zeros([BLOCK_REQS], dtype=tl.int32)
+
+    c_len = tl.load(compressed_seq_lens_ptr + offs, mask=mask, other=0).to(tl.int32)
+    cu_c = tl.cumsum(c_len, axis=0)
+    tl.store(cu_seq_lens_ptr + offs, zeros, mask=zero_mask)
+    tl.store(cu_seq_lens_ptr + offs + 1, cu_c, mask=mask)
+
+    if REBASE_QSL or COMPUTE_SEG_BOUNDS:
+        q_base = tl.load(query_start_loc_ptr)
+        q_s = tl.load(query_start_loc_ptr + offs, mask=mask, other=q_base) - q_base
+        q_e = tl.load(query_start_loc_ptr + offs + 1, mask=mask, other=q_base) - q_base
+        if REBASE_QSL:
+            tl.store(rebased_qsl_ptr + offs, zeros, mask=zero_mask)
+            tl.store(rebased_qsl_ptr + offs + 1, q_e, mask=mask)
+        if COMPUTE_SEG_BOUNDS:
+            req_q_len = q_e - q_s
+            slice_start = tl.minimum(tl.maximum(q_s, qs_start), qs_stop)
+            slice_end = tl.minimum(tl.maximum(q_e, qs_start), qs_stop)
+            seg_q_len = (slice_end - slice_start).to(tl.int32)
+            cu_q = tl.cumsum(seg_q_len, axis=0)
+            tl.store(cu_seqlens_q_ptr + offs, zeros, mask=zero_mask)
+            tl.store(cu_seqlens_q_ptr + offs + 1, cu_q, mask=mask)
+            u_seq = tl.load(uncompressed_seq_lens_ptr + offs, mask=mask, other=0).to(
+                tl.int64
+            )
+            causal_off = u_seq - req_q_len.to(tl.int64) + (slice_start - q_s).to(
+                tl.int64
+            )
+            tl.store(q_causal_offsets_ptr + offs, causal_off, mask=mask)
+
+
+def _launch_prefill_chunk_prep(
+    compressed_seq_lens_slice: torch.Tensor,
+    query_start_loc_slice: torch.Tensor,
+    uncompressed_seq_lens_slice: torch.Tensor,
+    *,
+    num_reqs: int,
+    qs_start: int,
+    qs_stop: int,
+    rebase_qsl: bool,
+    compute_seg_bounds: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Run fused 1-CTA prefill chunk prep kernel on CUDA."""
+    device = compressed_seq_lens_slice.device
+    cu_seq_lens = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+    rebased_qsl = (
+        torch.empty(num_reqs + 1, dtype=query_start_loc_slice.dtype, device=device)
+        if rebase_qsl
+        else query_start_loc_slice
+    )
+    if compute_seg_bounds:
+        cu_seqlens_q: torch.Tensor | None = torch.empty(
+            num_reqs + 1, dtype=torch.int32, device=device
+        )
+        q_causal_offsets: torch.Tensor | None = torch.empty(
+            num_reqs, dtype=torch.int64, device=device
+        )
+        cu_seqlens_q_arg = cu_seqlens_q
+        q_causal_offsets_arg = q_causal_offsets
+    else:
+        cu_seqlens_q = None
+        q_causal_offsets = None
+        cu_seqlens_q_arg = cu_seq_lens
+        q_causal_offsets_arg = cu_seq_lens
+
+    block_reqs = 64 if num_reqs <= 64 else _PREFILL_CHUNK_PREP_MAX_REQS
+    _prefill_chunk_prep_kernel[(1,)](
+        compressed_seq_lens_slice,
+        query_start_loc_slice,
+        uncompressed_seq_lens_slice,
+        cu_seq_lens,
+        rebased_qsl,
+        cu_seqlens_q_arg,
+        q_causal_offsets_arg,
+        num_reqs,
+        int(qs_start),
+        int(qs_stop),
+        REBASE_QSL=rebase_qsl,
+        COMPUTE_SEG_BOUNDS=compute_seg_bounds,
+        BLOCK_REQS=block_reqs,
+        num_warps=2 if block_reqs <= 64 else 4,
+    )
+    return cu_seq_lens, rebased_qsl, cu_seqlens_q, q_causal_offsets
+
+
 def build_prefill_chunk_metadata(
     start_idx: int,
     end_idx: int,
@@ -2402,13 +2517,69 @@ def build_prefill_chunk_metadata(
     device = block_table.device
     token_to_seq = torch.empty(total_seq_lens, dtype=torch.int32, device=device)
 
-    if pcp_plan is not None:
-        cu_seq_lens = pcp_plan.global_cu
+    total_query_len = int(
+        (query_start_loc_cpu[end_idx] - query_start_loc_cpu[start_idx]).item()
+    )
+    if query_slice is not None:
+        qs_start = min(query_slice.start, total_query_len)
+        qs_stop = min(query_slice.stop, total_query_len)
     else:
-        cu_seq_lens = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
-        # Assigning to slice avoids cpu sync.
-        cu_seq_lens[:1] = 0
-        torch.cumsum(compressed_seq_lens[start_idx:end_idx], dim=0, out=cu_seq_lens[1:])
+        qs_start = 0
+        qs_stop = total_query_len
+    output_query_len = qs_stop - qs_start
+    assert 0 <= output_query_len <= total_query_len - qs_start, (
+        f"query slice [{qs_start}, {qs_stop}) does not fit this rank's "
+        f"{total_query_len} tokens; the metadata tail would stay uninitialized"
+    )
+
+    want_seg_bounds = (
+        compute_segment_bounds
+        and pcp_plan is None
+        and dcp_world_size == 1
+        and positions is None
+    )
+    need_rebase_qsl = not (start_idx == 0 and int(query_start_loc_cpu[0]) == 0)
+    use_fused_prep = (
+        pcp_plan is None
+        and HAS_TRITON
+        and device.type == "cuda"
+        and 1 <= num_reqs <= _PREFILL_CHUNK_PREP_MAX_REQS
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    cu_seqlens_q: torch.Tensor | None = None
+    q_causal_offsets: torch.Tensor | None = None
+    if use_fused_prep:
+        (
+            cu_seq_lens,
+            query_start_loc,
+            cu_seqlens_q,
+            q_causal_offsets,
+        ) = _launch_prefill_chunk_prep(
+            compressed_seq_lens[start_idx:end_idx],
+            query_start_loc[start_idx : end_idx + 1],
+            uncompressed_seq_lens[start_idx:end_idx],
+            num_reqs=num_reqs,
+            qs_start=qs_start,
+            qs_stop=qs_stop,
+            rebase_qsl=need_rebase_qsl,
+            compute_seg_bounds=want_seg_bounds,
+        )
+    else:
+        if pcp_plan is not None:
+            cu_seq_lens = pcp_plan.global_cu
+        else:
+            cu_seq_lens = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+            # Assigning to slice avoids cpu sync.
+            cu_seq_lens[:1] = 0
+            torch.cumsum(
+                compressed_seq_lens[start_idx:end_idx], dim=0, out=cu_seq_lens[1:]
+            )
+        if need_rebase_qsl:
+            query_start_loc = (
+                query_start_loc[start_idx : end_idx + 1] - query_start_loc[start_idx]
+            )
+        else:
+            query_start_loc = query_start_loc[: end_idx + 1]
 
     max_global_seqlen_k = int(compressed_seq_lens_cpu[start_idx:end_idx].max())
     max_seqlen_k = max_global_seqlen_k
@@ -2448,9 +2619,6 @@ def build_prefill_chunk_metadata(
         # DCP ranks, sizing this chunk's local compressed logits.
         max_seqlen_k = int(local_seq_lens_cpu.max())
 
-    query_start_loc = (
-        query_start_loc[start_idx : end_idx + 1] - query_start_loc[start_idx]
-    )
     if positions is not None:
         positions = positions[
             query_start_loc_cpu[start_idx] : query_start_loc_cpu[end_idx]
@@ -2459,21 +2627,6 @@ def build_prefill_chunk_metadata(
             # The kernel is warmed up for a 16-byte aligned pointer; leading
             # decode tokens shift a chunk's slice off it.
             positions = positions.clone()
-
-    total_query_len = int(
-        (query_start_loc_cpu[end_idx] - query_start_loc_cpu[start_idx]).item()
-    )
-    if query_slice is not None:
-        qs_start = min(query_slice.start, total_query_len)
-        qs_stop = min(query_slice.stop, total_query_len)
-    else:
-        qs_start = 0
-        qs_stop = total_query_len
-    output_query_len = qs_stop - qs_start
-    assert 0 <= output_query_len <= total_query_len - qs_start, (
-        f"query slice [{qs_start}, {qs_stop}) does not fit this rank's "
-        f"{total_query_len} tokens; the metadata tail would stay uninitialized"
-    )
 
     dcp_kv_gather: DCPIndexerKVGatherMetadata | None = None
     if (
@@ -2617,14 +2770,7 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
-    cu_seqlens_q: torch.Tensor | None = None
-    q_causal_offsets: torch.Tensor | None = None
-    if (
-        compute_segment_bounds
-        and pcp_plan is None
-        and dcp_world_size == 1
-        and positions is None
-    ):
+    if want_seg_bounds and cu_seqlens_q is None:
         req_q_start = query_start_loc[:-1]
         req_q_end = query_start_loc[1:]
         req_q_len = req_q_end - req_q_start

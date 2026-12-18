@@ -595,6 +595,7 @@ if TYPE_CHECKING:
     VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS: bool = False
     VLLM_PCIE_DMA_PAD_NONUNIFORM_MAX_RATIO: float = 8.0
     VLLM_PCIE_DMA_RAGGED_AG_RS: bool = True
+    VLLM_PCIE_AG_FUSED_PACK: bool = False
     VLLM_AGRS_ASYNC_PIPELINE: bool = False
     VLLM_AGRS_ASYNC_PIPELINE_MIN_SPLIT_TOKENS: int = 6144
     VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED: str = "auto"
@@ -4303,6 +4304,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PCIE_DMA_RAGGED_AG_RS": lambda: (
         os.getenv("VLLM_PCIE_DMA_RAGGED_AG_RS", "1").strip().lower()
         not in ("0", "false", "no", "off")
+    ),
+    # Opt-in single-launch vectorized int64 Triton pack/unpack for multi-tensor
+    # PCIe all_gatherv (UniformAllGather and ragged unpack_ragged_row_tensors),
+    # replacing 3-4 strided copy/contiguous launches per chunk with 1 launch.
+    "VLLM_PCIE_AG_FUSED_PACK": lambda: (
+        os.getenv("VLLM_PCIE_AG_FUSED_PACK", "0").strip().lower()
+        in ("1", "true", "yes", "on")
     ),
     # Opt-in Track C (allgather_reducescatter) async overlap & 2-chunk token
     # pipeline on a high-priority comm stream (reusing PcieDmaRing.stream when
