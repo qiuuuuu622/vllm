@@ -187,20 +187,43 @@ class _FakeRdmaBuffer:
 
 
 def test_hidden_size_roundup_and_capacity_alignment():
-    assert (
-        FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(2048) == 4096
-    )
-    assert (
-        FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(4096) == 4096
-    )
-    assert (
-        FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(5000) == 5120
-    )
-    assert (
-        FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(7168) == 7168
-    )
-    with pytest.raises(ValueError, match="maximum supported hidden size"):
-        FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(8192)
+    with mock.patch.object(
+        FlashInferRdmaPrepareAndFinalize,
+        "runtime_supported_hidden_sizes",
+        return_value=(3584, 4096, 5120, 6144, 7168),
+    ):
+        assert (
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(2048)
+            == 3584
+        )
+        assert (
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(3584)
+            == 3584
+        )
+        assert (
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(4096)
+            == 4096
+        )
+        assert (
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(5000)
+            == 5120
+        )
+        assert (
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(7168)
+            == 7168
+        )
+        with pytest.raises(ValueError, match="maximum supported hidden size"):
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(8192)
+
+    with mock.patch.object(
+        FlashInferRdmaPrepareAndFinalize,
+        "runtime_supported_hidden_sizes",
+        return_value=(4096, 5120, 6144, 7168),
+    ):
+        assert (
+            FlashInferRdmaPrepareAndFinalize.maybe_roundup_layer_hidden_size(3584)
+            == 4096
+        )
 
     for world_size in (1, 2, 3, 4, 8):
         for raw in (1, 2, 3, 5, 16, 33, 64):

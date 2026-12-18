@@ -622,6 +622,12 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         """Whether `run_chunk_pipeline` can double-buffer multi-chunk batches."""
         return False
 
+    def max_top_k(self) -> int | None:
+        """Maximum top-k per dispatch/combine call supported by the backend,
+        or None if unconstrained. Callers slice larger top-k into multiple
+        passes and accumulate the results."""
+        return None
+
     def supports_chunk_pipeline_combine_accumulate(self) -> bool:
         """Whether `run_chunk_pipeline` can accumulate routed outputs directly
         into `shared_experts` output inside the combine kernel."""
@@ -2060,7 +2066,12 @@ class FusedMoEKernelModularImpl:
         if is_forward_context_available():
             ctx = get_forward_context()
             if ctx.dp_metadata is not None:
-                dp_max = int(ctx.dp_metadata.num_tokens_across_dp_cpu.max().item())
+                if ctx.dp_metadata.local_sizes is not None:
+                    # Sequence-parallel / chunked per-EP-rank sizes derived
+                    # identically on every rank from num_tokens_across_dp_cpu.
+                    dp_max = max(ctx.dp_metadata.local_sizes, default=0)
+                else:
+                    dp_max = int(ctx.dp_metadata.num_tokens_across_dp_cpu.max().item())
                 if dp_max > max_tokens:
                     max_tokens = dp_max
             if dbo_enabled() and ctx.ubatch_slices is not None:
@@ -2147,6 +2158,60 @@ class FusedMoEKernelModularImpl:
         output: torch.Tensor,
         accumulate_output: bool,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
+        pf_max_top_k = self.prepare_finalize.max_top_k()
+        if pf_max_top_k is not None and topk_ids.size(1) > pf_max_top_k:
+            assert not apply_router_weight_on_input, (
+                "top_k slicing is not supported with apply_router_weight_on_input=True."
+            )
+            num_top_k = topk_ids.size(1)
+            k_ranges = [
+                (k, min(k + pf_max_top_k, num_top_k))
+                for k in range(0, num_top_k, pf_max_top_k)
+            ]
+            slice_tmp: torch.Tensor | None = None
+            for idx, (k_start, k_end) in enumerate(k_ranges):
+                is_first = idx == 0
+                is_last = idx == len(k_ranges) - 1
+                ids_slice = topk_ids[:, k_start:k_end].contiguous()
+                weights_slice = topk_weights[:, k_start:k_end].contiguous()
+                if is_first:
+                    slice_out = output
+                    slice_accum = accumulate_output
+                else:
+                    if slice_tmp is None:
+                        slice_tmp = torch.empty_like(output)
+                    slice_out = slice_tmp
+                    slice_accum = False
+                res = self._run_chunk(
+                    a1=a1,
+                    a1_scale=a1_scale,
+                    a1_scale2=a1_scale2,
+                    in_dtype=in_dtype,
+                    w1=w1,
+                    w2=w2,
+                    topk_ids=ids_slice,
+                    topk_weights=weights_slice,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=local_num_experts,
+                    expert_map=expert_map,
+                    apply_router_weight_on_input=False,
+                    apply_router_weight_in_prepare=False,
+                    shared_experts=shared_experts if is_last else None,
+                    shared_experts_input=shared_experts_input if is_last else None,
+                    eplb_state=eplb_state if is_first else None,
+                    output=slice_out,
+                    accumulate_output=slice_accum,
+                )
+                assert not isinstance(res, UnfinalizedMoEOutput), (
+                    "top_k-sliced modular MoE cannot return UnfinalizedMoEOutput."
+                )
+                if dbo_enabled():
+                    dbo_maybe_run_recv_hook()
+                if not is_first:
+                    output.add_(res)
+            return output
+
         if a1_scale2 is not None:
             assert self.prepare_finalize.num_dispatchers() == 1, (
                 f"{type(self.prepare_finalize).__name__} does not dispatch "
@@ -2352,8 +2417,16 @@ class FusedMoEKernelModularImpl:
             if chunk_cap is not None and chunk_cap > 0
             else 1
         )
+        pf_max_top_k = self.prepare_finalize.max_top_k()
+        needs_topk_split = (
+            pf_max_top_k is not None and topk_ids.size(1) > pf_max_top_k
+        )
         if self.prepare_finalize.supports_expert_pipeline():
             unsupported_reasons: list[str] = []
+            if needs_topk_split:
+                unsupported_reasons.append(
+                    f"top_k={topk_ids.size(1)} exceeds max_top_k={pf_max_top_k}"
+                )
             if not self.fused_experts.supports_expert_slice():
                 unsupported_reasons.append(
                     f"{type(self.fused_experts).__name__} does not support "
@@ -2548,7 +2621,10 @@ class FusedMoEKernelModularImpl:
             and pipeline_chunk_cap is not None
             and pipeline_chunk_cap > 0
             and not accumulate_output
-            and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK
+            and (
+                envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK
+                or needs_topk_split
+            )
         )
         if pipeline_num_chunks > 1 or use_single_chunk_pipeline:
             assert chunk_cap is not None and pipeline_chunk_cap is not None

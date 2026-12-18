@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
+    expert_params_lookup,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
@@ -190,14 +191,17 @@ def shard_sequence_parallel_mlp(
 def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
     """Whether the active MoE backend preserves the SP shared-expert contract.
 
-    MegaMoE invokes the shared expert directly. DeepEP v2 invokes it through
-    `MoERunner`, but its EP combine returns the routed output in the local
-    sequence-sharded layout, so the shared expert can use the same
-    all-gather/partial-GEMM/reduce-scatter implementation.
+    MegaMoE invokes the shared expert directly. DeepEP v2, FlashInfer RDMA, and
+    AllGather/ReduceScatter invoke it through `MoERunner`, and their EP combine
+    returns the routed output in the local sequence-sharded layout (with
+    `SharedExperts._disable_shared_experts_overlap` forcing synchronous
+    `NO_OVERLAP` when `shard_sequence_parallel=True`), so the shared expert can
+    use the same all-gather/partial-GEMM/reduce-scatter implementation.
     """
     return (
         vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
-        or vllm_config.parallel_config.all2all_backend == "deepep_v2"
+        or vllm_config.parallel_config.all2all_backend
+        in ("deepep_v2", "flashinfer_rdma", "allgather_reducescatter")
     )
 
 
@@ -547,16 +551,31 @@ class KimiMoE(nn.Module):
         # has decided (_hybrid_ep_layer).
         self._hybrid_ep: Any = _HYBRID_EP_UNBUILT
 
+        parallel_config = vllm_config.parallel_config
+        ep_group = get_ep_group()
+        self.ep_size = ep_group.world_size
+        self.ep_rank = ep_group.rank_in_group
+        self.enable_eplb = parallel_config.enable_eplb and not self.use_mega_moe
+        self.n_routed_experts = num_experts
+        self.n_shared_experts = config.num_shared_experts or 0
+        self.n_redundant_experts = (
+            parallel_config.eplb_config.num_redundant_experts or 0
+            if self.enable_eplb
+            else 0
+        )
+        self.n_logical_experts = self.n_routed_experts
+        self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
+
         if self.use_mega_moe:
-            ep_group = get_ep_group()
-            ep_size = ep_group.world_size
-            ep_rank = ep_group.rank_in_group
+            ep_size = self.ep_size
+            ep_rank = self.ep_rank
             if num_experts % ep_size != 0:
                 raise ValueError(
                     f"Kimi K3 num_experts={num_experts} must be divisible by "
                     f"EP size {ep_size}."
                 )
             num_local_experts = num_experts // ep_size
+            self.n_local_physical_experts = num_local_experts
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             if use_sequence_parallel:
                 # The layer only sees this rank's shard of the batch.
@@ -598,6 +617,8 @@ class KimiMoE(nn.Module):
                 scoring_func=config.moe_router_activation_func,
                 e_score_correction_bias=self.gate.e_score_correction_bias,
                 routed_scaling_factor=self.routed_scaling_factor,
+                enable_eplb=self.enable_eplb,
+                num_redundant_experts=self.n_redundant_experts,
                 # Down projection runs outside MoERunner so it can overlap the
                 # router gate on the aux stream (see forward()); the original
                 # hidden states are passed to forward() as shared_experts_input
@@ -607,6 +628,9 @@ class KimiMoE(nn.Module):
                 is_sequence_parallel=use_sequence_parallel,
                 skip_padding=True,
                 runner_cls=LatentMoERunner if self.use_latent_moe else None,
+            )
+            self.n_local_physical_experts = (
+                self.experts.expert_map_manager.local_num_experts
             )
         if self.padded_moe_intermediate_size != moe_intermediate_size:
             # Zero what a direct reload zero-fills at begin (weights and scales,
@@ -1456,15 +1480,26 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         elif self.config.is_moe:
             # Params for weights, fp8 weight scales, fp8 activation scales
             # (param_name, weight_name, expert_id, shard_id)
+            num_redundant_experts = next(
+                (
+                    layer.mlp.n_redundant_experts
+                    for layer in self.layers
+                    if isinstance(layer, KimiDecoderLayer)
+                    and isinstance(layer.mlp, KimiMoE)
+                ),
+                0,
+            )
             expert_params_mapping = fused_moe_make_expert_params_mapping(
                 self,
                 ckpt_gate_proj_name="w1",
                 ckpt_down_proj_name="w2",
                 ckpt_up_proj_name="w3",
                 num_experts=self.config.num_experts,
+                num_redundant_experts=num_redundant_experts,
             )
         else:
             expert_params_mapping = []
+        expert_params_for = expert_params_lookup(expert_params_mapping)
         params_dict = dict(self.named_parameters())
 
         # Under the MXFP4 quant interface the routed experts register unpacked
@@ -1516,27 +1551,34 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
+                is_expert_weight = False
                 for (
                     expert_param_name,
                     expert_weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in expert_params_mapping:
-                    if expert_weight_name not in name:
+                ) in expert_params_for(name):
+                    # A checkpoint expert may map to multiple physical replicas
+                    # under EPLB; keep `name` intact and try every matching slot
+                    # so local primary and redundant replicas are all loaded.
+                    is_expert_weight = True
+                    name_mapped = name.replace(expert_weight_name, expert_param_name)
+                    if is_pp_missing_parameter(name_mapped, self):
                         continue
-                    name = name.replace(expert_weight_name, expert_param_name)
-                    if is_pp_missing_parameter(name, self):
-                        continue
-                    param = params_dict[name]
+                    param = params_dict[name_mapped]
                     weight_loader = param.weight_loader
-                    weight_loader(
+                    success = weight_loader(
                         param,
                         loaded_weight,
-                        name,
+                        name_mapped,
                         expert_id=expert_id,
                         shard_id=expert_shard_id,
+                        return_success=True,
                     )
-                    break
+                    if success:
+                        loaded_params.add(name_mapped)
+                if is_expert_weight:
+                    continue
                 else:
                     # Rename indexer checkpoint names into the module tree
                     # before the param lookup below.
@@ -1609,6 +1651,43 @@ class KimiLinearForCausalLM(
         # The final norm is applied in compute_logits unless the specialized decode
         # applies it in forward.
         self.needs_norm_in_logits = True
+        self.set_moe_parameters()
+
+    def set_moe_parameters(self) -> None:
+        self.moe_mlp_layers = [
+            layer.mlp
+            for layer in self.model.layers
+            if isinstance(layer, KimiDecoderLayer) and isinstance(layer.mlp, KimiMoE)
+        ]
+        self.moe_layers = [moe.experts for moe in self.moe_mlp_layers]
+        self.num_moe_layers = len(self.moe_layers)
+        if not self.num_moe_layers:
+            return
+        example_moe = self.moe_mlp_layers[0]
+        self.num_expert_groups = getattr(self.config, "num_expert_group", None) or 1
+        self.num_logical_experts = example_moe.n_logical_experts
+        self.num_physical_experts = example_moe.n_physical_experts
+        self.num_local_physical_experts = example_moe.n_local_physical_experts
+        self.num_routed_experts = example_moe.n_routed_experts
+        self.num_shared_experts = example_moe.n_shared_experts
+        self.num_redundant_experts = example_moe.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        if not self.num_moe_layers:
+            return
+        assert self.num_local_physical_experts == num_local_physical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for moe in self.moe_mlp_layers:
+            moe.n_local_physical_experts = num_local_physical_experts
+            moe.n_physical_experts = num_physical_experts
+            moe.n_redundant_experts = self.num_redundant_experts
+            moe.experts.update_expert_map()
 
     def build_specialized_decode(self) -> None:
         from .specialized_decode.runtime.decode import SpecializedDecode
