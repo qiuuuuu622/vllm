@@ -476,10 +476,132 @@ class TestCrossDPEqualFinish:
             assert step <= 32
 
         assert len(finish_steps) == 136
-        # All 136 requests across all 8 skewed DP ranks finish within <= 2 steps
-        # of the bottleneck rank (26 steps for 15 * 5243 / 3072 = 25.6 steps)!
+        # All 136 requests across all 8 skewed DP ranks finish on the exact same
+        # final step (0 early leaks, 26 steps for 15 * 5243 / 3072 = 25.6 steps)!
         assert max(finish_steps.values()) <= 28
-        assert max(finish_steps.values()) - min(finish_steps.values()) <= 2
+        assert max(finish_steps.values()) - min(finish_steps.values()) == 0
+
+    def test_penultimate_step_never_completes_columns_early(self) -> None:
+        """Non-finishing cohort steps must retain >= 1 token per request so
+        sub-block residuals never dump requests into decode 1 step early."""
+        # Exact C=176 penultimate-step shape: 20 reqs x 125 tok = 2500 > 2432.
+        cands = [pc.CohortCandidate(f"r{i}", 125, 2500.0, True) for i in range(20)]
+        limits = pc.plan_cohort_prefill_limits(
+            cands,
+            prefill_budget=2432,
+            free_slots=12,
+            block_size=64,
+            has_decodes=False,
+            long_prefill_threshold=256,
+            kv_usage=0.06,
+            config=pc.PrefillCohortConfig(max_hold_ms=4600.0),
+        )
+        assert sum(limits.values()) == 2432
+        assert all(125 - limits[f"r{i}"] >= 1 for i in range(20))
+
+        # Tight slack case: total_rem=4104 > budget=4096 across 24 reqs.
+        cands_tight = [
+            pc.CohortCandidate(f"t{i}", 171, 2500.0, True) for i in range(24)
+        ]
+        limits_tight = pc.plan_cohort_prefill_limits(
+            cands_tight,
+            prefill_budget=4096,
+            free_slots=8,
+            block_size=64,
+            has_decodes=False,
+            long_prefill_threshold=256,
+            kv_usage=0.06,
+            config=pc.PrefillCohortConfig(max_hold_ms=4600.0),
+        )
+        assert sum(limits_tight.values()) == 24 * 170
+        assert all(171 - limits_tight[f"t{i}"] == 1 for i in range(24))
+
+    def test_dp8_c192_b4096_zero_early_finishers(self) -> None:
+        """DP8 C=192 (22..26 reqs/rank, budget=4096, max_hold_ms=4600) finishes
+        all 192 requests on the exact same step across all 8 ranks."""
+        import time
+
+        now = time.time()
+        cfg = pc.PrefillCohortConfig(max_hold_ms=4600.0)
+        scheds = [
+            _FakeScheduler(max_budget=4096, block_size=64, dp_size=8, dp_rank=r)
+            for r in range(8)
+        ]
+        coords = [pc.PrefillCohortCoordinator(s, config=cfg) for s in scheds]
+        counts = [26, 25, 24, 24, 24, 24, 23, 22]
+        assert sum(counts) == 192
+        for r, n_req in enumerate(counts):
+            for i in range(n_req):
+                rem = 2500 + ((r * 31 + i * 17) % 300)
+                scheds[r].waiting.append(
+                    _FakeReq(
+                        f"r{r}_{i}",
+                        num_tokens=262144,
+                        cached_hit=262144 - rem,
+                        arrival_time=now,
+                    )
+                )
+
+        finish_steps: dict[str, int] = {}
+        step = 0
+        while any(
+            (s.waiting or any(q.is_prefill_chunk for q in s.running)) for s in scheds
+        ):
+            step += 1
+            rows = [list(c.local_row()) for c in coords]
+            for c in coords:
+                c.on_dp_sync(rows, idle=False)
+            for s, c in zip(scheds, coords):
+                decodes = sum(1 for q in s.running if not q.is_prefill_chunk)
+                pf_budget = 4096 - decodes * 3
+                limits, _ = c.plan_step(
+                    prefill_budget=pf_budget,
+                    has_decodes=decodes > 0,
+                    include_waiting=True,
+                    long_prefill_threshold=256,
+                )
+                for q in s.running:
+                    if not q.is_prefill_chunk:
+                        continue
+                    take = min(
+                        q.num_tokens - q.num_computed_tokens,
+                        limits.get(q.request_id, q.num_tokens - q.num_computed_tokens),
+                    )
+                    if take > 0:
+                        q.num_computed_tokens += take
+                        if q.num_computed_tokens >= q.num_tokens:
+                            q.is_prefill_chunk = False
+                            finish_steps[q.request_id] = step
+                skipped: deque[_FakeReq] = deque()
+                while s.waiting:
+                    q = s.waiting.popleft()
+                    lim = limits.get(q.request_id)
+                    if lim == 0:
+                        skipped.append(q)
+                        continue
+                    rem = s._get_residual_sjf_tokens(q)
+                    take = min(rem, lim) if lim is not None else rem
+                    q.num_computed_tokens = (q.num_tokens - rem) + take
+                    q.status = RequestStatus.RUNNING
+                    if q.num_computed_tokens >= q.num_tokens:
+                        q.is_prefill_chunk = False
+                        finish_steps[q.request_id] = step
+                    else:
+                        q.is_prefill_chunk = True
+                    s.running.append(q)
+                s.waiting = skipped
+            assert step <= 25
+
+        assert len(finish_steps) == 192
+        assert max(finish_steps.values()) <= 18
+        assert max(finish_steps.values()) - min(finish_steps.values()) == 0
+
+    def test_tiny_backlog_lighter_rank_stays_below_rem(self) -> None:
+        sched = _FakeScheduler(max_budget=4096, block_size=64, dp_size=8, dp_rank=6)
+        coord = pc.PrefillCohortCoordinator(sched)
+        rows = [[4200.0]] * 6 + [[60.0], [4200.0]]
+        coord.on_dp_sync(rows, idle=False)
+        assert coord.dp_step_token_cap == 59
 
 
 class TestEnvAndWiringAudit:

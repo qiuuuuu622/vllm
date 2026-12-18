@@ -171,8 +171,9 @@ def _water_fill_top_down(
 
     Guarantees `sum(alloc.values()) <= budget`, `sum(alloc.values()) > 0`
     whenever `budget > 0` and `cohort` is non-empty, KV block alignment for
-    non-finishing chunks when feasible, and synchronized final-step completion
-    (short requests receive `0` while taller peers remain > `block_size`).
+    non-finishing chunks when feasible, and exact synchronized final-step
+    completion (whenever `total_rem > budget`, every column retains >= 1 token
+    so no request enters decode prematurely on the penultimate step).
     """
     if budget <= 0 or not cohort:
         return {c.req_id: 0 for c in cohort}
@@ -181,65 +182,21 @@ def _water_fill_top_down(
     if total_rem <= budget:
         return {c.req_id: c.rem_tokens for c in cohort}
 
-    rems = [c.rem_tokens for c in cohort]
-    lo, hi = 0, max(rems)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if sum(r - mid for r in rems if r > mid) >= budget:
-            lo = mid
-        else:
-            hi = mid - 1
-    level = lo
-
     ordered = sorted(
         cohort,
         key=lambda c: (-c.rem_tokens, not c.is_running, -c.age_ms, c.req_id),
     )
-    alloc: dict[str, int] = {c.req_id: 0 for c in cohort}
-    used = 0
 
-    for c in ordered:
-        want = c.rem_tokens - level
-        if want <= 0:
-            continue
-        if c.rem_tokens - want > 0 and want >= block_size:
-            want = _align_down(want, block_size)
-        take = min(want, budget - used)
-        if take > 0:
-            alloc[c.req_id] = take
-            used += take
-            if used >= budget:
-                break
-
-    # Distribute block-alignment slack fairly (one `block_size` per tallest
-    # active column per pass) without prematurely completing a short column
-    # while tall columns remain > 1 block.
-    while used < budget:
-        tallest_after = max(c.rem_tokens - alloc[c.req_id] for c in ordered)
-        progressed = False
-        for c in ordered:
-            if used >= budget:
-                break
-            cur = alloc[c.req_id]
-            left = c.rem_tokens - cur
-            if left <= 0:
-                continue
-            rem_b = budget - used
-            if cur == 0 and tallest_after > block_size and left <= rem_b:
-                continue
-            step_chunk = block_size if block_size > 1 and rem_b >= block_size else rem_b
-            add = min(left, step_chunk)
-            if left - add > 0 and add >= block_size:
-                add = _align_down(add, block_size)
-            if add > 0:
-                alloc[c.req_id] = cur + add
-                used += add
-                progressed = True
-        if not progressed:
-            break
-
-    # Forward-progress guarantee if block alignment zeroed every tiny share.
-    if used == 0:
+    # Non-finishing cohort step: reserve >= 1 token per request so no column
+    # finishes early on the penultimate step and absorbs peer prefill stalls.
+    caps = {c.req_id: max(0, c.rem_tokens - 1) for c in cohort}
+    max_nonfin = sum(caps.values())
+    eff_budget = min(budget, max_nonfin)
+    if eff_budget <= 0:
+        # Degenerate tiny-budget case (all rem==1 and budget < len(cohort)):
+        # guarantee strict forward progress without livelock.
+        alloc: dict[str, int] = {c.req_id: 0 for c in cohort}
+        used = 0
         for c in ordered:
             if used >= budget:
                 break
@@ -247,6 +204,72 @@ def _water_fill_top_down(
             if take > 0:
                 alloc[c.req_id] = take
                 used += take
+        return alloc
+
+    rems = [c.rem_tokens for c in cohort]
+    lo, hi = 1, max(rems)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sum(r - mid for r in rems if r > mid) >= eff_budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    level = lo
+
+    alloc = {c.req_id: 0 for c in cohort}
+    used = 0
+
+    for c in ordered:
+        want = min(c.rem_tokens - level, caps[c.req_id])
+        if want <= 0:
+            continue
+        if want >= block_size:
+            want = _align_down(want, block_size)
+        take = min(want, eff_budget - used, caps[c.req_id])
+        if take > 0:
+            alloc[c.req_id] = take
+            used += take
+            if used >= eff_budget:
+                break
+
+    # Distribute block-alignment slack fairly (one `block_size` per tallest
+    # active column per pass) while never completing any column prematurely.
+    while used < eff_budget:
+        tallest_after = max(c.rem_tokens - alloc[c.req_id] for c in ordered)
+        progressed = False
+        for c in ordered:
+            if used >= eff_budget:
+                break
+            cur = alloc[c.req_id]
+            cap_left = caps[c.req_id] - cur
+            if cap_left <= 0:
+                continue
+            rem_b = eff_budget - used
+            if cur == 0 and tallest_after > block_size and c.rem_tokens <= rem_b:
+                continue
+            step_chunk = block_size if block_size > 1 and rem_b >= block_size else rem_b
+            add = min(cap_left, step_chunk)
+            if cap_left > add and add >= block_size:
+                add = _align_down(add, block_size)
+            if add > 0:
+                alloc[c.req_id] = cur + add
+                used += add
+                progressed = True
+        if not progressed:
+            # Top up remaining sub-block slack without crossing any column's cap.
+            for c in ordered:
+                if used >= eff_budget:
+                    break
+                cap_left = caps[c.req_id] - alloc[c.req_id]
+                if cap_left <= 0:
+                    continue
+                add = min(cap_left, eff_budget - used)
+                if add > 0:
+                    alloc[c.req_id] += add
+                    used += add
+                    progressed = True
+            if not progressed:
+                break
 
     return alloc
 
@@ -495,8 +518,11 @@ class PrefillCohortCoordinator:
         steps_left = max_rem / float(self.max_budget)
         ideal = my_rem / steps_left
         aligned = _align_down(int(ideal), self.block_size)
+        my_rem_int = int(my_rem)
         cap = max(self.dp_min_tokens, aligned)
-        if cap >= self.max_budget or cap >= int(my_rem):
+        if my_rem_int > 1 and cap >= my_rem_int:
+            cap = min(cap, my_rem_int - 1)
+        if cap >= self.max_budget or cap >= my_rem_int:
             self.dp_step_token_cap = None
             return
         self.dp_step_token_cap = cap
