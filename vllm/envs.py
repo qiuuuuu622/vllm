@@ -342,6 +342,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX: bool = False
     VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED: str = "0"
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE: bool = False
+    VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS: int = 32
     VLLM_FLASHINFER_RDMA_DBO_COMM_STREAM: bool = True
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX: bool = False
@@ -2950,6 +2951,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Falls back with zero overhead when num_chunks == 1.
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE", "0").lower()
+        in ("true", "1")
+    ),
+    # Hybrid dual-mode FlashInfer RDMA MoE pipeline (default OFF). When
+    # enabled together with VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1, keeps
+    # single-chunk / CUDA-Graph decode batches on the N-wave expert pipeline
+    # while allocating full-E cross-chunk buffers so multi-chunk non-capturing
+    # prefill batches (num_chunks >= 2) run `run_chunk_pipeline` (1x full-E
+    # rank-dedup wire traffic, 50% fewer RDMA launches, cross-chunk overlap,
+    # and full-E Humming PDL) instead of serial chunked N-wave calls.
+    "VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE", "0").lower()
         in ("true", "1")
     ),
     # SM budget for Dispatch/Combine on comm_stream in the cross-chunk RDMA MoE
