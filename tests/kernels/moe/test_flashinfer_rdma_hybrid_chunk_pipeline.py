@@ -3,9 +3,9 @@
 """Unit tests for the hybrid FlashInfer RDMA MoE pipeline.
 
 Hybrid mode (`VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE=1` alongside
-`VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1`) keeps decode / CUDA-Graph batches
-(`num_chunks == 1`) on the 2-wave expert-sliced RDMA pipeline while routing
-multi-chunk eager prefill batches (`num_chunks >= 2`) to the full-E cross-chunk
+`VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1`) keeps single-chunk decode on the
+expert pipeline and routes multi-chunk prefill (eager and fixed two-slot
+CUDA Graph plans) to the full-E cross-chunk
 RDMA pipeline (halving RDMA launches, avoiding 2-wave +26% rank-dedup wire
 inflation, and keeping full-E Humming PDL intact).
 """
@@ -469,6 +469,22 @@ def test_hybrid_init_validation_and_preallocation():
         assert data.shape == (16, cap, hidden)
         assert counts.shape == (16,)
 
+    # Alternating prefill and decode reuse storage, simultaneous waves stay disjoint.
+    chunks = {key[0]: tensors for key, tensors in cache.items()}
+    for wave, chunk in ((w0, c0), (w1, c1)):
+        outputs = pf._get_dispatch_out(
+            wave,
+            num_experts=8,
+            hidden_size=hidden,
+            output_dtype="wire",
+            device=wave.device,
+        )
+        assert outputs is not None
+        for view, full in zip(outputs, chunks[id(chunk)], strict=True):
+            assert view.shape == (8, *full.shape[1:])
+            assert view.is_contiguous() and view.data_ptr() == full.data_ptr()
+    assert chunks[id(c0)][0].data_ptr() != chunks[id(c1)][0].data_ptr()
+
     # Raw MXFP8 prequant support checks BOTH wave buffers and chunk buffers.
     mxfp8_w0 = _SimRdmaBuffer(
         capacity=cap,
@@ -608,7 +624,9 @@ def test_hybrid_numerical_equivalence_and_2x_launch_reduction(with_shared: bool)
         assert all(acc for _, acc in hyb_c0.combine_calls + hyb_c1.combine_calls)
 
 
-def test_hybrid_keeps_decode_and_cudagraph_capture_on_expert_pipeline(monkeypatch):
+def test_hybrid_keeps_decode_and_capture_without_comm_stream_on_expert_pipeline(
+    monkeypatch,
+):
     torch.manual_seed(7)
     hidden = 4096
     num_experts = 16
@@ -649,7 +667,7 @@ def test_hybrid_keeps_decode_and_cudagraph_capture_on_expert_pipeline(monkeypatc
     assert experts.slice_calls == [(0, 8), (8, 16)]
     assert experts.full_calls == []
 
-    # 2. CUDA Graph capture guard: even with M > cap, stays on run_expert_pipeline.
+    # Without a communication stream, capture keeps the expert pipeline.
     orig_run_ep = pf.run_expert_pipeline
     ep_called = []
 
@@ -731,7 +749,10 @@ def test_hybrid_adaptive_asym_chunk0_and_dp_unequal_ranks(monkeypatch):
     torch.testing.assert_close(out, x_small * 0.5, atol=2e-2, rtol=2e-2)
 
 
-def test_hybrid_streams_shared_on_moe_stream_pending_hooks_and_defer_last(monkeypatch):
+@pytest.mark.parametrize("capturing", [False, True])
+def test_hybrid_streams_shared_on_moe_stream_pending_hooks_and_defer_last(
+    monkeypatch, capturing: bool
+):
     """Verify hybrid chunk pipeline isolates `shared_experts` onto `moe_stream`
     when `DISPATCH_BEFORE_SHARED=always`, pops and invokes mHC / Engram SM
     reserve / post-MoE1 overlap callbacks with zero leak, and defers C(last)."""
@@ -807,8 +828,9 @@ def test_hybrid_streams_shared_on_moe_stream_pending_hooks_and_defer_last(monkey
         chunk_pipeline_moe_stream=moe_s,  # type: ignore[arg-type]
         chunk_pipeline_moe_green_sms=172,
     )
-    monkeypatch.setattr(pf, "_use_chunk_pipeline_cuda_streams", lambda _t: True)
-    monkeypatch.setattr(pf, "_record_stream", lambda _t, _s: None)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
     pf._chunk_pipeline_accumulate_shared_output = True
     pf._chunk_pipeline_defer_last_combine = True
 
@@ -824,36 +846,35 @@ def test_hybrid_streams_shared_on_moe_stream_pending_hooks_and_defer_last(monkey
         lambda: hook_events.append(f"post_moe1:{cur_stream_name[0]}")
     )
 
-    x = torch.randn((16, hidden), dtype=torch.bfloat16)
+    rows = 3 * cap if capturing else 2 * cap
+    x = torch.randn((rows, hidden), dtype=torch.bfloat16)
     w1_t = torch.ones((num_experts, 8, hidden), dtype=torch.bfloat16) * 0.5
     w2_t = torch.zeros((num_experts, hidden, 4), dtype=torch.bfloat16)
-    ids = torch.randint(0, num_experts, (16, 4), dtype=torch.int32)
-    wts = torch.full((16, 4), 0.25, dtype=torch.float32)
+    ids = torch.arange(rows * 4, dtype=torch.int32).view(rows, 4) % num_experts
+    wts = torch.full((rows, 4), 0.25, dtype=torch.float32)
 
     try:
-        out = pf.run_chunk_pipeline(
-            output=torch.empty_like(x),
-            a1=x,
+        out = FusedMoEKernelModularImpl(pf, experts).apply(
+            hidden_states=x,
             w1=w1_t,
             w2=w2_t,
             topk_weights=wts,
             topk_ids=ids,
-            activation=MoEActivation.SILU,
             global_num_experts=num_experts,
-            local_num_experts=num_experts,
-            expert_map=None,
-            fused_experts=experts,
-            chunk_cap=cap,
-            num_chunks=2,
             shared_experts=se,
             shared_experts_input=x,
         )
         assert isinstance(out, torch.Tensor)
+        expected = ["dispatch", "dispatch", "combine"]
+        if capturing:
+            expected.extend(["dispatch", "combine"])
+        assert [op for op, _ in timeline if op != "shared"] == expected + ["combine"]
+        torch.testing.assert_close(out, x * 0.75, rtol=0.01, atol=0)
         # shared_experts was isolated onto compute GreenCtx moe_stream!
         assert ("shared", "moe") in timeline
         assert all(s == "disp" for op, s in timeline if op in ("dispatch", "combine"))
         # Engram SM reserve reduced 172 -> 160 SMs cleanly.
-        assert experts.seen_num_sms == [160, 160]
+        assert experts.seen_num_sms == [160] * (rows // cap)
         # Both mHC and post-MoE1 callbacks ran on compute_stream with zero leaks.
         assert hook_events == ["mhc:compute:True", "post_moe1:compute"]
         assert pop_pending_mhc_coefficients() is None
@@ -1004,6 +1025,15 @@ def test_all2all_utils_hybrid_wiring_2slot_3slot_fallback_and_draft_skip(monkeyp
     assert pf1._chunk_moe_green_sms == 172
     # OVERLAP_QKV_COMBINE=2 keeps C(last) on comm GreenCtx (no full-SM stream).
     assert pf1._chunk_last_combine_stream is None
+    assert pf1.supports_chunk_pipeline_capture()
+    for key, value in (
+        ("ADAPTIVE_CHUNKS", "1"),
+        ("FIRST_CHUNK_RATIO", "0.5"),
+        ("FIRST_CHUNK_MAX_TOKENS", "128"),
+    ):
+        with monkeypatch.context() as cfg:
+            cfg.setenv(f"VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_{key}", value)
+            assert not pf1.supports_chunk_pipeline_capture()
     # Verify slot IDs and capped dispatch_num_contexts=24 on full-E chunk handles.
     wave_calls = [c for c in mgr1.calls if c["num_experts"] == 200]
     chunk_calls = [c for c in mgr1.calls if c["num_experts"] == 400]
@@ -1049,6 +1079,7 @@ def test_all2all_utils_hybrid_wiring_2slot_3slot_fallback_and_draft_skip(monkeyp
     )
     assert isinstance(pf3, FlashInferRdmaPrepareAndFinalize)
     assert len(pf3._chunk_buffers) == 3
+    assert not pf3.supports_chunk_pipeline_capture()
     assert pf3._chunk_comm_disjoint is True
     assert pf3._chunk_moe_green_sms == 156
     assert pf3._chunk_combine_stream is not None
@@ -1066,6 +1097,7 @@ def test_all2all_utils_hybrid_wiring_2slot_3slot_fallback_and_draft_skip(monkeyp
     assert isinstance(pf4, FlashInferRdmaPrepareAndFinalize)
     assert pf4.supports_expert_pipeline() is True
     assert pf4.supports_chunk_pipeline() is False
+    assert not pf4.supports_chunk_pipeline_capture()
     assert pf4._hybrid_chunk_pipeline is False
     assert len(mgr4.calls) == 2
 
