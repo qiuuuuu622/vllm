@@ -159,6 +159,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED": "Isolates low-M shared_experts onto compute "
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE": "Hybrid RDMA MoE pipeline: "
+    "2-wave expert pipeline for decode/CG and full-E cross-chunk pipeline "
+    "for multi-chunk prefill.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": "SM split of the chunked "
     "RDMA MoE pipeline.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MOE_SMS": "SM split of the chunked "

@@ -613,7 +613,8 @@ def maybe_make_prepare_finalize(
             global_to_physical, _, _ = routing_tables
 
         sp_size = moe.moe_parallel_config.sp_size
-        raw_capacity = cdiv(moe.max_num_tokens, sp_size)
+        raw_unclamped_capacity = cdiv(moe.max_num_tokens, sp_size)
+        raw_capacity = raw_unclamped_capacity
         max_chunk_tokens = envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS
         if max_chunk_tokens < 0:
             raise ValueError(
@@ -667,6 +668,13 @@ def maybe_make_prepare_finalize(
         low_m_single_wave_max_tokens = 0
         pipeline_dispatch_out_cache = None
         chunk_pipeline_comm_sms: tuple[int, int] | None = None
+        chunk_pipeline_buffers: tuple[Any, ...] | None = None
+        chunk_pipeline_comm_stream = None
+        chunk_pipeline_combine_stream = None
+        chunk_pipeline_moe_stream = None
+        chunk_pipeline_moe_green_sms: int | None = None
+        chunk_pipeline_last_combine_stream = None
+        chunk_pipeline_comm_disjoint = False
         num_expert_waves = max(2, envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_WAVES)
         pipeline_wave_local_counts: tuple[int, ...] | None = None
         pipeline_comm_disjoint = False
@@ -735,6 +743,19 @@ def maybe_make_prepare_finalize(
 
         if use_expert_pipeline:
             assert pipeline_wave_local_counts is not None
+            is_draft_layer = moe.experts_per_token <= 4 and moe.num_local_experts <= 8
+            has_chunk_split_policy = (
+                (0 < max_chunk_tokens < raw_unclamped_capacity)
+                or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+                or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO != 0.0
+                or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS != 0
+            )
+            want_hybrid_chunk_pipeline = (
+                envs.VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE
+                and not use_ubatching
+                and not is_draft_layer
+                and has_chunk_split_policy
+            )
             wave_global_counts = tuple(
                 c * all2all_manager.world_size for c in pipeline_wave_local_counts
             )
@@ -749,19 +770,45 @@ def maybe_make_prepare_finalize(
             ep_green_req = envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_GREEN_CTX
             disp_sms_override = envs.VLLM_FLASHINFER_RDMA_PIPELINE_DISPATCH_SMS
             comb_sms_override = envs.VLLM_FLASHINFER_RDMA_PIPELINE_COMBINE_SMS
-            want_disjoint_comm_ctx = (
-                ep_green_req > 0
-                and num_expert_waves >= 3
+            want_hybrid_disjoint_comm_ctx = (
+                want_hybrid_chunk_pipeline
+                and ep_green_req > 0
+                and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX
+                and envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX
+            )
+            want_ep_disjoint_comm_ctx = (
+                num_expert_waves >= 3
                 and envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_DISJOINT_COMM_GREEN_CTX
+            )
+            want_disjoint_comm_ctx = ep_green_req > 0 and (
+                want_ep_disjoint_comm_ctx or want_hybrid_disjoint_comm_ctx
             )
             ep_green_ctx = None
             prefer_exact_asym_shared = envs.VLLM_FLASHINFER_RDMA_EXACT_ASYM_SHARED_COMM
             if ep_green_req > 0:
                 if want_disjoint_comm_ctx:
+                    disjoint_disp_req = (
+                        disp_sms_override
+                        if disp_sms_override is not None
+                        else (
+                            envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
+                            if want_hybrid_disjoint_comm_ctx
+                            else None
+                        )
+                    )
+                    disjoint_comb_req = (
+                        comb_sms_override
+                        if comb_sms_override is not None
+                        else (
+                            envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
+                            if want_hybrid_disjoint_comm_ctx
+                            else None
+                        )
+                    )
                     disjoint_req = cuda_green_ctx.resolve_disjoint_comm_group_sms(
                         ep_green_req,
-                        disp_sms=disp_sms_override,
-                        comb_sms=comb_sms_override,
+                        disp_sms=disjoint_disp_req,
+                        comb_sms=disjoint_comb_req,
                     )
                     exact_asym_clamped = (
                         prefer_exact_asym_shared
@@ -1188,6 +1235,247 @@ def maybe_make_prepare_finalize(
             ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
+            if want_hybrid_chunk_pipeline:
+                chunk_full_duplex = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FULL_DUPLEX
+                chunk_comm_env_set = (
+                    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS" in os.environ
+                )
+                if ep_green_ctx is not None and ep_green_ctx.has_disjoint_comm_ctxs:
+                    disp_ctx_sms, comb_ctx_sms = ep_green_ctx.disjoint_comm_sms[:2]
+                    chunk_disp_sms = (
+                        envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
+                        if envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS is not None
+                        else (
+                            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
+                            if chunk_comm_env_set
+                            else disp_ctx_sms
+                        )
+                    )
+                    chunk_comb_sms = (
+                        envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
+                        if envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS is not None
+                        else (
+                            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
+                            if chunk_comm_env_set
+                            else comb_ctx_sms
+                        )
+                    )
+                else:
+                    chunk_comm_default = (
+                        envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
+                        if chunk_comm_env_set
+                        else (
+                            ep_green_ctx.comm_sms
+                            if ep_green_ctx is not None
+                            else envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS
+                        )
+                    )
+                    chunk_disp_sms = (
+                        envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS
+                        if envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS is not None
+                        else chunk_comm_default
+                    )
+                    chunk_comb_sms = (
+                        envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS
+                        if envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS is not None
+                        else chunk_comm_default
+                    )
+                if chunk_disp_sms <= 0 or chunk_comb_sms <= 0:
+                    raise ValueError(
+                        "Hybrid FlashInfer RDMA chunk pipeline SM budgets must be > 0, "
+                        f"got dispatch_num_sms={chunk_disp_sms}, "
+                        f"combine_num_sms={chunk_comb_sms}."
+                    )
+                if ep_green_ctx is not None:
+                    if chunk_full_duplex and ep_green_ctx.has_disjoint_comm_ctxs:
+                        disp_ctx_sms, comb_ctx_sms = ep_green_ctx.disjoint_comm_sms[:2]
+                        chunk_disp_sms = max(1, min(chunk_disp_sms, disp_ctx_sms))
+                        chunk_comb_sms = max(1, min(chunk_comb_sms, comb_ctx_sms))
+                    elif chunk_full_duplex:
+                        if chunk_disp_sms + chunk_comb_sms > ep_green_ctx.comm_sms:
+                            logger.warning_once(
+                                "Hybrid RDMA full-duplex chunk pipeline comm SMs "
+                                "(D=%d + C=%d) exceed shared comm GreenCtx (%d SMs); "
+                                "falling back to 2-slot double-buffer chunk pipeline "
+                                "to guarantee deadlock-free overlap.",
+                                chunk_disp_sms,
+                                chunk_comb_sms,
+                                ep_green_ctx.comm_sms,
+                            )
+                            chunk_full_duplex = False
+                            chunk_disp_sms = max(
+                                1, min(chunk_disp_sms, ep_green_ctx.comm_sms)
+                            )
+                            chunk_comb_sms = max(
+                                1, min(chunk_comb_sms, ep_green_ctx.comm_sms)
+                            )
+                    else:
+                        comm_cap = (
+                            int(ep_green_ctx.disjoint_comm_sms[0])
+                            if ep_green_ctx.has_disjoint_comm_ctxs
+                            else int(ep_green_ctx.comm_sms)
+                        )
+                        chunk_disp_sms = max(1, min(chunk_disp_sms, comm_cap))
+                        chunk_comb_sms = max(1, min(chunk_comb_sms, comm_cap))
+
+                chunk_num_slots = 3 if chunk_full_duplex else 2
+                chunk_ctx_extra: dict[str, int] = {}
+                if envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS is None:
+                    # Bound full-E dispatch contexts at
+                    # min(local_experts, max(24, D_sms)) to halve CX8 QP usage
+                    # on E=400 while avoiding the 8-ctx lock cliff.
+                    chunk_disp_ctx = min(
+                        max(1, moe.num_local_experts), max(24, chunk_disp_sms)
+                    )
+                    if chunk_disp_ctx < moe.num_local_experts:
+                        chunk_ctx_extra["dispatch_num_contexts"] = chunk_disp_ctx
+
+                chunk_pipeline_buffers = tuple(
+                    all2all_manager.get_handle(
+                        {
+                            **base_args,
+                            "num_experts": moe.num_experts,
+                            "slot_id": num_expert_waves + 2 + slot_idx,
+                            "use_ubatching": False,
+                            "dispatch_num_sms": chunk_disp_sms,
+                            "combine_num_sms": chunk_comb_sms,
+                            **chunk_ctx_extra,
+                        }
+                    )
+                    for slot_idx in range(chunk_num_slots)
+                )
+                cbuf0_cfg = getattr(chunk_pipeline_buffers[0], "config", None)
+                ceff_d = getattr(cbuf0_cfg, "dispatch_num_sms", None)
+                ceff_c = getattr(cbuf0_cfg, "combine_num_sms", None)
+                chunk_pipeline_comm_sms = (
+                    int(ceff_d)
+                    if isinstance(ceff_d, int) and ceff_d > 0
+                    else chunk_disp_sms,
+                    int(ceff_c)
+                    if isinstance(ceff_c, int) and ceff_c > 0
+                    else chunk_comb_sms,
+                )
+                if ep_green_ctx is not None:
+                    if chunk_full_duplex and ep_green_ctx.has_disjoint_comm_ctxs:
+                        c_streams = get_or_create_comm_green_streams(
+                            count=2, priority=-1
+                        )
+                        if c_streams is None or len(c_streams) != 2:
+                            c_streams = ep_green_ctx.disjoint_comm_streams[:2]
+                        disp_ctx_sms, comb_ctx_sms = ep_green_ctx.disjoint_comm_sms[:2]
+                        if (
+                            len(c_streams) == 2
+                            and chunk_pipeline_comm_sms[0] <= disp_ctx_sms
+                            and chunk_pipeline_comm_sms[1] <= comb_ctx_sms
+                        ):
+                            chunk_pipeline_comm_stream = c_streams[0]
+                            chunk_pipeline_combine_stream = c_streams[1]
+                            chunk_pipeline_moe_stream = ep_green_ctx.compute_stream
+                            chunk_pipeline_moe_green_sms = ep_green_ctx.compute_sms
+                            chunk_pipeline_comm_disjoint = True
+                        else:
+                            logger.warning_once(
+                                "Post-clamp hybrid chunk comm SMs (D=%d, C=%d) exceed "
+                                "disjoint GreenCtx partitions (%d, %d SMs); falling "
+                                "back to high-priority primary comm streams.",
+                                chunk_pipeline_comm_sms[0],
+                                chunk_pipeline_comm_sms[1],
+                                disp_ctx_sms,
+                                comb_ctx_sms,
+                            )
+                            if callable(get_stream):
+                                try:
+                                    chunk_pipeline_comm_stream = get_stream(
+                                        priority=-1, slot=0
+                                    )
+                                    chunk_pipeline_combine_stream = get_stream(
+                                        priority=-1, slot=1
+                                    )
+                                except TypeError:
+                                    chunk_pipeline_comm_stream = get_stream(priority=-1)
+                                    chunk_pipeline_combine_stream = get_stream(
+                                        priority=-1, channel=1
+                                    )
+                    elif chunk_full_duplex:
+                        c_streams = get_or_create_comm_green_streams(
+                            count=2, priority=-1
+                        )
+                        if (
+                            c_streams is not None
+                            and len(c_streams) == 2
+                            and chunk_pipeline_comm_sms[0] + chunk_pipeline_comm_sms[1]
+                            <= ep_green_ctx.comm_sms
+                        ):
+                            chunk_pipeline_comm_stream = c_streams[0]
+                            chunk_pipeline_combine_stream = c_streams[1]
+                            chunk_pipeline_moe_stream = ep_green_ctx.compute_stream
+                            chunk_pipeline_moe_green_sms = ep_green_ctx.compute_sms
+                            chunk_pipeline_comm_disjoint = True
+                        else:
+                            logger.warning_once(
+                                "Post-clamp hybrid full-duplex chunk comm SMs "
+                                "(D=%d + C=%d) exceed shared comm GreenCtx (%d SMs); "
+                                "downgrading hybrid chunk pipeline to 2-slot mode.",
+                                chunk_pipeline_comm_sms[0],
+                                chunk_pipeline_comm_sms[1],
+                                ep_green_ctx.comm_sms,
+                            )
+                            chunk_full_duplex = False
+                            chunk_pipeline_buffers = chunk_pipeline_buffers[:2]
+                            chunk_pipeline_comm_stream = ep_green_ctx.comm_stream
+                            chunk_pipeline_combine_stream = None
+                            chunk_pipeline_moe_stream = ep_green_ctx.compute_stream
+                            chunk_pipeline_moe_green_sms = ep_green_ctx.compute_sms
+                    else:
+                        comm_cap = (
+                            int(ep_green_ctx.disjoint_comm_sms[0])
+                            if ep_green_ctx.has_disjoint_comm_ctxs
+                            else int(ep_green_ctx.comm_sms)
+                        )
+                        if (
+                            chunk_pipeline_comm_sms[0] <= comm_cap
+                            and chunk_pipeline_comm_sms[1] <= comm_cap
+                        ):
+                            chunk_pipeline_comm_stream = (
+                                ep_green_ctx.disjoint_comm_streams[0]
+                                if ep_green_ctx.has_disjoint_comm_ctxs
+                                else ep_green_ctx.comm_stream
+                            )
+                            chunk_pipeline_moe_stream = ep_green_ctx.compute_stream
+                            chunk_pipeline_moe_green_sms = ep_green_ctx.compute_sms
+                            if envs.VLLM_DSV41_OVERLAP_QKV_COMBINE <= 0:
+                                chunk_pipeline_last_combine_stream = (
+                                    pipeline_last_combine_stream
+                                )
+                        elif callable(get_stream):
+                            try:
+                                chunk_pipeline_comm_stream = get_stream(
+                                    priority=-1, slot=0
+                                )
+                            except TypeError:
+                                chunk_pipeline_comm_stream = get_stream(priority=-1)
+                else:
+                    chunk_pipeline_comm_stream = pipeline_comm_stream
+                    if chunk_full_duplex:
+                        chunk_pipeline_combine_stream = (
+                            pipeline_combine_stream
+                            if pipeline_combine_stream is not pipeline_comm_stream
+                            else None
+                        )
+                logger.info_once(
+                    "Enabled FlashInfer RDMA hybrid prefill chunk pipeline "
+                    "(E=%d, capacity=%d, slots=%d, full_duplex=%s, D=%d/C=%d SMs, "
+                    "disp_ctx=%s, green_moe=%s, disjoint=%s).",
+                    moe.num_experts,
+                    capacity,
+                    len(chunk_pipeline_buffers),
+                    chunk_full_duplex,
+                    chunk_pipeline_comm_sms[0],
+                    chunk_pipeline_comm_sms[1],
+                    chunk_ctx_extra.get("dispatch_num_contexts", "default"),
+                    chunk_pipeline_moe_green_sms,
+                    chunk_pipeline_comm_disjoint,
+                )
             c_last_desc = (
                 f"comm-GreenCtx C{num_expert_waves - 1}={actual_last_comb_sms}"
                 if c_last_stream_mode == "comm"
@@ -1479,6 +1767,13 @@ def maybe_make_prepare_finalize(
             low_m_single_wave_max_tokens=low_m_single_wave_max_tokens,
             pipeline_dispatch_out_cache=pipeline_dispatch_out_cache,
             chunk_pipeline_comm_sms=chunk_pipeline_comm_sms,
+            chunk_pipeline_buffers=chunk_pipeline_buffers,
+            chunk_pipeline_comm_stream=chunk_pipeline_comm_stream,
+            chunk_pipeline_combine_stream=chunk_pipeline_combine_stream,
+            chunk_pipeline_moe_stream=chunk_pipeline_moe_stream,
+            chunk_pipeline_moe_green_sms=chunk_pipeline_moe_green_sms,
+            chunk_pipeline_last_combine_stream=chunk_pipeline_last_combine_stream,
+            chunk_pipeline_comm_disjoint=chunk_pipeline_comm_disjoint,
             prealloc_output_dtype=prealloc_output_dtype,
             pipeline_wave_local_counts=pipeline_wave_local_counts,
             pipeline_comm_disjoint=pipeline_comm_disjoint,

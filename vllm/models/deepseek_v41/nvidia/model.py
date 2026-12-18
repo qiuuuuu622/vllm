@@ -700,10 +700,15 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         when M exceeds the BF16 decode GEMV ceiling (`SM12X_DECODE_GEMV`)."""
         if not self.can_take_prequantized_mxfp8_rows(hidden_states):
             return None
-        # For chunk_pipeline, leave unfused BF16 fallback to `run_chunk_pipeline`'s
-        # chunk-0-first quantizer; fused `PostCollapse` enters via `forward_prequantized`.
+        # For chunk_pipeline (or hybrid mode on multi-chunk prefill), leave
+        # unfused BF16 fallback to `run_chunk_pipeline`'s chunk-0-first
+        # quantizer; fused `PostCollapse` enters via `forward_prequantized`.
         if self._ffn_uses_chunk_pipeline():
-            return None
+            if not self._ffn_uses_expert_pipeline():
+                return None
+            max_chunk = envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS
+            if max_chunk > 0 and hidden_states.shape[0] > max_chunk:
+                return None
         # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: pad unaligned large-M prequantized codes to 16-row boundary
         # while keeping logical `[m, k]` view for routed experts & shared_gu.
         m_rows, k_cols = int(hidden_states.shape[0]), int(hidden_states.shape[1])
