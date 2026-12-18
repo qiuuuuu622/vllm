@@ -820,7 +820,8 @@ class PcieCollectiveRouter:
         max_elems = max(shard_elems, default=0)
         if total_elems <= 0 or max_elems <= 0:
             return False
-        rs_compressed = bool(getattr(ring, "rs_codec", ""))
+        rs_codec = str(getattr(ring, "rs_codec", ""))
+        rs_compressed = bool(rs_codec)
         elem_align = _COMPRESSED_RS_SHARD_ALIGN if rs_compressed else 8
         if any(e % elem_align != 0 for e in shard_elems):
             return False
@@ -830,9 +831,14 @@ class PcieCollectiveRouter:
         cap = int(getattr(ring, "shard_capacity", 0))
         stage_stride = int(getattr(ring, "fp8_stage_stride", 0))
         if rs_compressed:
-            max_wire_bytes = (
-                max_elems + (max_elems // _COMPRESSED_RS_SHARD_ALIGN) * 4
-            )
+            if rs_codec.startswith("fp4"):
+                max_wire_bytes = (max_elems // 2) + (
+                    max_elems // _COMPRESSED_RS_SHARD_ALIGN
+                ) * 16
+            else:
+                max_wire_bytes = (
+                    max_elems + (max_elems // _COMPRESSED_RS_SHARD_ALIGN) * 4
+                )
             if stage_stride > 0 and max_wire_bytes > stage_stride:
                 return False
             if cap > 0 and max_wire_bytes > cap:

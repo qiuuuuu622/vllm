@@ -4131,12 +4131,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Wire codec for dim-0 BF16 reduce-scatter on the FlashInfer B12X PCIe DMA
     # ring. Empty or "bf16" keeps uncompressed BF16; "i8_ring" and "i8_a2a"
-    # enable block-INT8 compressed reduce-scatter transport, while "i8h_ring"
-    # and "i8h_a2a" add 128-pt randomized Hadamard rotation.
+    # enable block-INT8 compressed reduce-scatter transport, "i8h_ring" and
+    # "i8h_a2a" add 128-pt randomized Hadamard rotation, and "fp4_ring" /
+    # "fp4_a2a" enable block-16 NVFP4 (E2M1 + BF16 scale, 0.625 B/elem).
     "VLLM_RS_PCIE_DMA_CODEC": env_with_choices(
         "VLLM_RS_PCIE_DMA_CODEC",
         "",
-        ["", "bf16", "i8_ring", "i8_a2a", "i8h_ring", "i8h_a2a"],
+        [
+            "",
+            "bf16",
+            "i8_ring",
+            "i8_a2a",
+            "i8h_ring",
+            "i8h_a2a",
+            "fp4_ring",
+            "fp4_a2a",
+        ],
         case_sensitive=False,
     ),
     # Wire codec for BF16 all-reduce on the FlashInfer B12X PCIe DMA ring.

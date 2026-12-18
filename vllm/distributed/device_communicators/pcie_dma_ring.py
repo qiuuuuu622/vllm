@@ -274,10 +274,14 @@ def resolve_pcie_dma_ar_codec(
     return raw or "i8"
 
 
-_RS_CODECS = frozenset({"i8_ring", "i8_a2a", "i8h_ring", "i8h_a2a"})
+_RS_CODECS = frozenset(
+    {"i8_ring", "i8_a2a", "i8h_ring", "i8h_a2a", "fp4_ring", "fp4_a2a"}
+)
 _RS_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
     "i8h_ring": ("i8_ring", ""),
     "i8h_a2a": ("i8_a2a", ""),
+    "fp4_ring": ("i8h_ring", "i8_ring", ""),
+    "fp4_a2a": ("i8h_a2a", "i8_a2a", ""),
 }
 
 
@@ -289,7 +293,8 @@ def _normalize_rs_codec(rs_codec: str) -> str:
         return raw
     raise ValueError(
         f"Unsupported PCIe DMA reduce-scatter codec: {rs_codec!r}. "
-        "Expected '', 'bf16', 'i8_ring', 'i8_a2a', 'i8h_ring', or 'i8h_a2a'."
+        "Expected '', 'bf16', 'i8_ring', 'i8_a2a', 'i8h_ring', 'i8h_a2a', "
+        "'fp4_ring', or 'fp4_a2a'."
     )
 
 
@@ -297,8 +302,9 @@ class PcieDmaRing:
     """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
 
     Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
-    transfers BF16 by default or block INT8 / INT8+RHT when `rs_codec` is
-    `"i8_ring"`, `"i8_a2a"`, `"i8h_ring"`, or `"i8h_a2a"`; all-reduce
+    transfers BF16 by default or compressed block INT8 / INT8+RHT / block-16
+    NVFP4 when `rs_codec` is `"i8_ring"`, `"i8_a2a"`, `"i8h_ring"`,
+    `"i8h_a2a"`, `"fp4_ring"`, or `"fp4_a2a"`; all-reduce
     transfers lossless BF16 (`ar_codec="bf16"`) or compressed
     INT8/INT8+RHT/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
     `"i8h_ring"`, `"i8h_a2a"`, `"mx"`, `"mx_ring"`, `"mx_a2a"`). A zero minimum
