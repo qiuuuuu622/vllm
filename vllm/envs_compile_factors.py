@@ -681,4 +681,13 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT": "Host-side CUDA event blocking "
     "policy for AsyncOutput D2H synchronization; does not alter compiled "
     "graphs, kernels, or processed weights.",
+    "VLLM_ASYNC_OUTPUT_POOLED_D2H": "Host-side pinned D2H ring-buffer and CUDA "
+    "event pooling for AsyncOutput; does not alter compiled graphs, kernels, "
+    "or processed weights.",
+    "VLLM_UNIPROC_ASYNC_OUTPUT_POLL": "Host-side non-blocking event polling on "
+    "UniProcExecutor.AsyncOutputFuture for input-queue overlap during GPU wait; "
+    "does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_ASYNC_OUTPUT_POLL_SLEEP_US": "Host-side poll sleep interval in "
+    "microseconds for AsyncOutput CUDA event polling; does not alter compiled "
+    "graphs, kernels, or processed weights.",
 }

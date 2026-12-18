@@ -107,6 +107,7 @@ from vllm.v1.worker.gpu import pcp_manager as pcp
 from vllm.v1.worker.gpu.async_utils import (
     AsyncCacheOnlyOutput,
     AsyncOutput,
+    AsyncOutputD2HPool,
     AsyncPoolingOutput,
     StepTimingCollector,
     new_d2h_stream,
@@ -390,6 +391,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self._query_start_loc_h2d_pool = PinnedH2DBufferPool(
             self.max_num_reqs + 1, dtype=torch.int32
+        )
+        # Opt-in pre-allocated pinned D2H ring buffers + reusable CUDA events
+        # for AsyncOutput (avoids per-step CachingHostAllocator / cudaHostAlloc
+        # and cudaEventCreate/Destroy churn on the hot path).
+        self._async_output_d2h_pool: AsyncOutputD2HPool | None = (
+            AsyncOutputD2HPool(
+                ring_size=max(4, vllm_config.max_concurrent_batches + 2),
+                max_num_reqs=self.max_num_reqs,
+                max_sampled_cols=self.num_speculative_steps + 1,
+            )
+            if (
+                envs.VLLM_ASYNC_OUTPUT_POOLED_D2H
+                and not current_platform.is_confidential_compute()
+            )
+            else None
         )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
@@ -2861,6 +2877,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            d2h_pool=getattr(self, "_async_output_d2h_pool", None),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

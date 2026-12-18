@@ -356,6 +356,9 @@ if TYPE_CHECKING:
     VLLM_DSV41_L2_PREFETCH_STREAM: bool = False
     VLLM_DSV41_L2_PREFETCH_MAX_ROWS: int = 288
     VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT: bool = False
+    VLLM_ASYNC_OUTPUT_POOLED_D2H: bool = False
+    VLLM_UNIPROC_ASYNC_OUTPUT_POLL: bool = False
+    VLLM_ASYNC_OUTPUT_POLL_SLEEP_US: int = -1
     VLLM_DSV41_FAST_QROPE_FOOTER: int = 1
     VLLM_DSV41_QROPE_PREFILL_EVICT: bool = False
     VLLM_SM120_BF16_LMHEAD: int = 0
@@ -3029,6 +3032,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT": lambda: (
         os.environ.get("VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT", "0").strip().lower()
         in ("true", "1")
+    ),
+    # Pre-allocate a ring of pinned D2H staging buffers and reusable CUDA
+    # events for AsyncOutput to eliminate per-step CachingHostAllocator /
+    # cudaHostAlloc stalls and cudaEventCreate/Destroy driver lock churn.
+    "VLLM_ASYNC_OUTPUT_POOLED_D2H": lambda: (
+        os.environ.get("VLLM_ASYNC_OUTPUT_POOLED_D2H", "0").strip().lower()
+        in ("true", "1")
+    ),
+    # Enable non-blocking event polling (poll() + wait_briefly()) on
+    # UniProcExecutor.AsyncOutputFuture so EngineCoreProc drains incoming
+    # ADD/ABORT requests concurrently while waiting for GPU completion and
+    # resolves ready outputs via cudaEventQuery without cudaEventSynchronize.
+    "VLLM_UNIPROC_ASYNC_OUTPUT_POLL": lambda: (
+        os.environ.get("VLLM_UNIPROC_ASYNC_OUTPUT_POLL", "0").strip().lower()
+        in ("true", "1")
+    ),
+    # Microsecond sleep interval between cudaEventQuery polls while awaiting
+    # AsyncOutput completion (-1 = disabled for AsyncOutput.get_output() and
+    # defaults to 50 us under VLLM_UNIPROC_ASYNC_OUTPUT_POLL=1; 0 = sched_yield
+    # spin; >0 = time.sleep(us * 1e-6), yielding the GIL and CPU cores).
+    "VLLM_ASYNC_OUTPUT_POLL_SLEEP_US": lambda: int(
+        os.environ.get("VLLM_ASYNC_OUTPUT_POLL_SLEEP_US", "-1").strip() or "-1"
     ),
     # Vectorized 2D Q-RoPE + fast IEEE-754 KV MXFP8 footer insert on SM12x
     # (0=stock, 1=enabled [default]: 1-CTA Prefill + 2D vec Decode + fast pad).

@@ -137,6 +137,12 @@ class _WithIterationRecords(AsyncModelRunnerOutput):
         self._output = output
         self._records = records
 
+    def is_ready(self) -> bool:
+        is_ready_fn = getattr(self._output, "is_ready", None)
+        if is_ready_fn is None:
+            return True
+        return bool(is_ready_fn())
+
     def get_output(self) -> ModelRunnerOutput:
         output = self._output.get_output()
         output.iteration_records = self._records
