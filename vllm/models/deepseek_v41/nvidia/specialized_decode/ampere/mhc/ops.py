@@ -297,17 +297,20 @@ def prepare(device_index: int, hidden: int) -> None:
                 _prenorm_accum_buf(device_index)
                 _collapsed_scratch_buf(device_index, hidden)
                 bf16_1x = prenorm_mode == "fused"
+                collapse_opt = _prefill_mhc_collapse_opt_enabled()
                 for wa in (False, True):
                     _post_prenorm_fused_mma_launcher(
-                        device_index, hidden, wa, MMA_SLICE, bf16_1x
+                        device_index, hidden, wa, MMA_SLICE, bf16_1x, collapse_opt
                     )
-                _collapse_norm_stats_finish_launcher(device_index, hidden, QUANT_NONE)
+                _collapse_norm_stats_finish_launcher(
+                    device_index, hidden, QUANT_NONE, collapse_opt
+                )
                 if envs.VLLM_DSV41_MHC_FUSE_MXFP8:
                     _collapse_norm_stats_finish_launcher(
-                        device_index, hidden, QUANT_B12X_SWIZZLED
+                        device_index, hidden, QUANT_B12X_SWIZZLED, collapse_opt
                     )
                     _collapse_norm_stats_finish_launcher(
-                        device_index, hidden, QUANT_HUMMING_COMPACT
+                        device_index, hidden, QUANT_HUMMING_COMPACT, collapse_opt
                     )
             _accum_buf_p2(device_index)
             _counters_p2(device_index)

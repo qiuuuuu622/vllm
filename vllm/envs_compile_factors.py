@@ -263,7 +263,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_TP_FAST_ROUTING": "D22 SM120 PDL-chained FastTopk + FastAlign for "
     "Pure-TP8 decode up to 256 rows.",
     "VLLM_DSV41_TP_FAST_ROUTING_FUSED": "Single-CTA fused FusedTopkAlign CuTe DSL "
-    "routing+alignment for Pure-TP8 SM120 decode (32..128 rows).",
+    "routing+alignment for Pure-TP8 SM120 decode.",
+    "VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS": "Inclusive row ceiling for "
+    "single-CTA FusedTopkAlign before falling back to multi-CTA FastTopk+FastAlign.",
     "VLLM_DSV41_MHC_POST_V2_PREFETCH_FULL_M": "D23 SM120 mHC PostCollapseV2Prefetch full-M + write_aux "
     "Decode dispatch and Prefill Engram in-place residual.",
     "VLLM_DSV41_MHC_POST_CUTE": "D24 SM120 CuTe DSL PostOnlyV2Prefetch "
@@ -445,6 +447,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_PCIE_IPC_ALL_GATHER_8MB": "TP8 PCIe-IPC all-gather workspace; kept as a factor "
     "conservatively.",
     "VLLM_DSV41_TP_MHC_FFN_MXFP8": "TP8 mHC/FFN MXFP8 fusion.",
+    "VLLM_DSV41_TP_PREFILL_MHC_FFN_MXFP8": "Extends TP8 mHC/FFN MXFP8 fusion and "
+    "inplace_residual to M > 1024 SM12x prefill boundaries.",
     "VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K": "TP8 shared-expert SiLU*Mul and MXFP8 fusion.",
     "VLLM_DSV41_BOUNDARY_LOAD_SPLIT": "Grid split of the boundary cache load kernel.",
     "VLLM_HUMMING_INDEXED_PROFILE": "Profile of the INDEXED Humming MoE kernels.",
@@ -486,6 +490,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "inv-RoPE+MXFP8 path.",
     "VLLM_CAKE_FUSED_MXFP8_MIXED": "CAKE fused inv-RoPE+MXFP8 for mixed "
     "decode+prefill steps.",
+    "VLLM_CAKE_FUSED_MXFP8_FAST_TAIL": "Single-launch vectorized Triton tail "
+    "zero+scale-127 fill and zero-redundant-wipe PIECEWISE allocation for CAKE "
+    "fused MXFP8Rows.",
     "VLLM_DSV41_METADATA_GRAPH_MAX_DP_KEYS": "Number of FULL decode metadata graph "
     "keys; kept as a factor conservatively.",
     "VLLM_FLASHINFER_RDMA_C_LAST_STREAM": "Stream of the last RDMA combine wave; kept as a "

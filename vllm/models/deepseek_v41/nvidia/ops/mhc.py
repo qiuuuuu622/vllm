@@ -2638,6 +2638,11 @@ def mhc_shifted_post_pre(
             )
         else:
             x = get_tp_group().all_reduce(x)
+            if (
+                envs.VLLM_DSV41_TP_MHC_FFN_MXFP8
+                and envs.VLLM_DSV41_TP_PREFILL_MHC_FFN_MXFP8
+            ):
+                reduce_results = False
     if stream is not None:
         stream_aux: torch.Tensor | None = None
         if layer_input is None:

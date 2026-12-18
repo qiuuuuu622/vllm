@@ -113,10 +113,14 @@ class RoutingFront:
         rows = router_logits.shape[0]
         fast_opt = envs.VLLM_DSV41_TP_FAST_ROUTING
         fused_opt = envs.VLLM_DSV41_TP_FAST_ROUTING_FUSED
+        fused_max_rows = min(
+            FUSED_FAST_ROUTING_MAX_ROWS,
+            max(0, envs.VLLM_DSV41_TP_FAST_ROUTING_FUSED_MAX_ROWS),
+        )
         max_rows = (
             FAST_ROUTING_MAX_ROWS
             if fast_opt
-            else (FUSED_FAST_ROUTING_MAX_ROWS if fused_opt else MAX_ROWS)
+            else (max(MAX_ROWS, fused_max_rows) if fused_opt else MAX_ROWS)
         )
         if not 1 <= rows <= max_rows or router_logits.dtype != torch.float32:
             return None
@@ -131,7 +135,7 @@ class RoutingFront:
             return None
         use_fused = (
             fused_opt
-            and 32 <= rows <= FUSED_FAST_ROUTING_MAX_ROWS
+            and 32 <= rows <= fused_max_rows
             and router_logits.shape[1] <= ALIGN_THREADS
             and router_logits.shape[1] % 32 == 0
             and 1 <= config.top_k <= 32
