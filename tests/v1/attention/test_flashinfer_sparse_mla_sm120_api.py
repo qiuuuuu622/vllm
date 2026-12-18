@@ -649,3 +649,98 @@ def test_sm120_dsv4_splitk_workspace_sizing_and_cg_guard(monkeypatch) -> None:
         v4_fi.sm120_splitk_workspace_bytes(128, 128, 4096),
         v4_fi.sm120_splitk_workspace_bytes(128, 128, 0),
     ]
+
+
+def test_sm120_fp8_sparse_kernel_prefill_skips_decode_chunk_and_pads_heads(
+    monkeypatch,
+) -> None:
+    """SM120 FP8 sparse MLA pads non-power-of-two heads (>64 tokens), skips
+    0-token launches, and runs pure prefill (`is_decode=False`) in a single
+    launch even when `VLLM_SPARSE_MLA_SM120_DECODE_CHUNK=180`."""
+    import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 as sm120_mod
+
+    monkeypatch.setenv("VLLM_SPARSE_MLA_SM120_DECODE_CHUNK", "180")
+    monkeypatch.setattr(
+        sm120_mod,
+        "_get_workspace_buffer",
+        lambda device: torch.empty(16, dtype=torch.uint8, device=device),
+    )
+
+    calls: list[tuple[int, int]] = []
+
+    def fake_trtllm_mla(**kwargs) -> None:
+        query = kwargs["query"]
+        calls.append((query.shape[0], query.shape[2]))
+        kwargs["out"].fill_(1.0)
+
+    monkeypatch.setattr(
+        fi_utils,
+        "flashinfer_trtllm_batch_decode_with_kv_cache_mla",
+        fake_trtllm_mla,
+    )
+
+    impl = object.__new__(FlashInferMLASparseSM120Impl)
+    impl.kv_cache_dtype = "fp8_ds_mla"
+    impl.kv_lora_rank = 512
+    impl.qk_nope_head_dim = 128
+    impl.qk_rope_head_dim = 64
+    impl.scale = 1.0
+    impl.kv_scale_format = "ue8m0"
+    impl.need_to_return_lse_for_decode = False
+
+    kv_cache = torch.zeros((4, 64, 656), dtype=torch.uint8)
+    topk = torch.zeros((400, 32), dtype=torch.int32)
+
+    # 0-token guard skips kernel launch cleanly.
+    out0, lse0 = impl._run_sparse_kernel(
+        torch.empty((0, 12, 576), dtype=torch.bfloat16),
+        kv_cache,
+        topk[:0],
+        return_lse=False,
+        is_decode=False,
+    )
+    assert calls == []
+    assert out0.shape == (0, 12, 512)
+    assert lse0 is None
+
+    # Pure prefill (`is_decode=False`): 1 launch, 12 heads padded to 16 and sliced back.
+    q = torch.zeros((400, 12, 576), dtype=torch.bfloat16)
+    out_p, _ = impl._run_sparse_kernel(
+        q, kv_cache, topk, return_lse=False, is_decode=False
+    )
+    assert calls == [(400, 16)]
+    assert out_p.shape == (400, 12, 512)
+
+    # Decode (`is_decode=True`): continues honoring VLLM_SPARSE_MLA_SM120_DECODE_CHUNK.
+    calls.clear()
+    out_d, _ = impl._run_sparse_kernel(
+        q, kv_cache, topk, return_lse=False, is_decode=True
+    )
+    assert calls == [(180, 16), (180, 16), (40, 16)]
+    assert out_d.shape == (400, 12, 512)
+
+
+def test_flashmla_sparse_quantized_supports_multiple_of_64_on_sm100(
+    monkeypatch,
+) -> None:
+    """SM100 quantized FlashMLA accepts packed hybrid MultipleOf(64) blocks."""
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, get_kv_quant_mode
+
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda n: n == 100
+    )
+    spec = MLAAttentionSpec(
+        block_size=1152,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        kv_quant_mode=get_kv_quant_mode("fp8_ds_mla"),
+    )
+    assert FlashMLASparseBackend.get_supported_kernel_block_sizes(spec) == [
+        MultipleOf(64)
+    ]
+    customized = FlashMLASparseBackend.customize_spec(spec)
+    assert customized.block_stride_alignment == MultipleOf(64)

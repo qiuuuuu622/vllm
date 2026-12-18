@@ -483,15 +483,20 @@ def all_gather_topk_indices(
         return
     fmt = dcp_topk_wire_format(num_positions)
     if fmt == "u16":
-        # View as BF16 so PCIe IPC, PcieDmaRing, and PyNccl transfer 2-byte
-        # words verbatim without requiring native uint16 NCCL types.
+        # View as uint8 bytes (NOT bfloat16!) so PcieDmaRing bypasses lossy BF16
+        # AG codecs (mxfp8_ring/fp8_ring/fp4_ring) and PyNccl transfers 2-byte
+        # integer indices verbatim without requiring native uint16 NCCL types.
         wire = (
             torch.where(local_topk < 0, DCP_TOPK_U16_SENTINEL, local_topk)
             .to(torch.uint16)
-            .view(torch.bfloat16)
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(local_topk.shape[0], -1)
         )
         gathered_wire = _all_gather_dim0(dcp_group, wire, use_handoff=use_handoff)
-        out.copy_(gathered_wire[:rows].view(torch.uint16))
+        out.copy_(
+            gathered_wire[:rows].contiguous().view(torch.uint16).reshape(rows, cols)
+        )
         out.masked_fill_(out == DCP_TOPK_U16_SENTINEL, -1)
     elif fmt == "u20":
         wire = pack_topk_u20(local_topk)

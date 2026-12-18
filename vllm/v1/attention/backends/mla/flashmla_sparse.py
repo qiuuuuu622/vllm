@@ -197,21 +197,14 @@ class FlashMLASparseBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        if (
-            isinstance(kv_cache_spec, AttentionSpec)
-            and kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
-            and current_platform.is_device_capability_family(100)
-        ):
-            return [64]
+        # Quantized FlashMLA reads 64-token pages via _fp8_kv_pages / block_stride_rows
+        # on SM90 and SM100, enabling packed BLHNC hybrid blocks (e.g. 1152-tok).
         return [MultipleOf(64)]
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        # Off SM100 the quantized kernel reads 64-token pages, only needed
-        # when blocks span several.
-        if spec.kv_quant_mode != KVQuantMode.NONE and (
-            not current_platform.is_device_capability_family(100)
-        ):
+        # Quantized FlashMLA reads 64-token pages; align packed block stride to 64 rows.
+        if spec.kv_quant_mode != KVQuantMode.NONE:
             return replace(spec, block_stride_alignment=MultipleOf(64))
         return align_blocks_to_rows(spec)
 
