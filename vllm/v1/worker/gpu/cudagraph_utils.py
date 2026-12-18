@@ -31,6 +31,10 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_max_tokens,
     decode_cudagraph_capture_shapes,
 )
+from vllm.distributed.device_communicators.pcie_dma_ring import (
+    flush_pending_pcie_dma_retire,
+    pcie_dma_hier_capture_scope,
+)
 from vllm.distributed.parallel_state import (
     get_pp_group,
     graph_capture,
@@ -660,6 +664,7 @@ class CudaGraphManager:
                         torch.cuda.graph(
                             graph, pool, stream=self._capture_stream(desc)
                         ),
+                        pcie_dma_hier_capture_scope(),
                     ):
                         forward_fn(CUDAGraphMode.FULL)
                         # Join offloader's copy stream after forward to avoid
@@ -759,6 +764,7 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
+        flush_pending_pcie_dma_retire()
         self.graphs[desc].replay()
 
     def init_breakable_cg_runner(
@@ -773,6 +779,7 @@ class CudaGraphManager:
             )
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        flush_pending_pcie_dma_retire()
         if not self.use_breakable_cg:
             # Default: Use torch-compiled piecewise cudagraph.
             return model(**model_inputs)

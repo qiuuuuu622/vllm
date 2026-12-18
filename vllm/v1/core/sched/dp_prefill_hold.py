@@ -563,6 +563,9 @@ class PrefillHold:
             return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
 
         budget = self.policy.prefill_budget(decodes)
+        pacer = getattr(sched, "dp_prefill_pacer", None)
+        if pacer is not None and pacer.step_token_cap is not None:
+            budget = min(budget, pacer.step_token_cap)
         if budget <= 0:
             return _RankRow(done, period, done_tokens, 1.0, 0.0, decodes, 0.0)
 

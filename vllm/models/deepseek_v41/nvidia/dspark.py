@@ -29,6 +29,7 @@ from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -65,6 +66,10 @@ from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
     rope_quant_insert,
 )
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dspark.l2_persist import (
+    get_markov_l2_persist_weight,
+    prepare_markov_l2_persist,
+)
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .dspark_checkpoint import is_dspark_checkpoint_weight, shared_dspark_checkpoint
@@ -78,21 +83,30 @@ from .model import (
     _use_mega_gate,
     _use_sequence_parallel,
     defer_moe_finalize,
+    defer_wave_add_to_next_mhc,
     make_deepseek_v4_expert_params_mapping,
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
 )
-from .ops.fused_markov import FusedMarkovSampler
+from .ops.fused_markov import (
+    FusedMarkovSampler,
+    markov_bias_from_fp8,
+    markov_w2_quant_mode,
+    quantize_markov_w2_fp8,
+)
 from .ops.mhc import (
     ampere_all_reduce_ready,
     boundary_all_reduce,
+    claim_or_flush_pending_wave_combine_for_mhc,
     hc_expand,
     mhc_all_reduce_ready,
     mhc_post_collapse_norm_final_cute,
     mhc_post_cute,
+    moe_all_reduce,
     supports_ampere_mhc_overlap,
     supports_sm120_mhc_post_collapse_norm_final,
     supports_sm120_mhc_post_cute,
+    try_pcie_ipc_fused_moe_post_collapse,
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
@@ -141,6 +155,7 @@ class DSparkDeepseekV4Model(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            disable_tp=envs.VLLM_REPLICATE_EMBED,
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
@@ -216,6 +231,14 @@ class DSparkDeepseekV4Model(nn.Module):
                 None,
                 fuse_mhc_all_reduce=False,
             )
+            if (
+                vllm_config.parallel_config.tensor_parallel_size == 1
+                and not self.use_sequence_parallel
+                and not self.fuse_mhc_all_reduce
+            ):
+                defer_wave_add_to_next_mhc(
+                    cast(list[DeepseekV4DecoderLayer], list(self.layers))
+                )
         self.context_wkv_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.head_dim] * self.num_dspark_layers,
@@ -270,6 +293,20 @@ class DSparkDeepseekV4Model(nn.Module):
             and config.hidden_size % 512 == 0
             and self.norm.weight.dtype == torch.bfloat16
         )
+        if (
+            envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+            and vllm_config.lora_config is None
+            and self.fuse_final_mhc_norm
+            and not self.use_sequence_parallel
+            and len(self.layers) > 0
+        ):
+            last_layer = cast(DeepseekV4DecoderLayer, self.layers[-1])
+            if (
+                last_layer.ffn is not None
+                and not last_layer.token_parallel
+                and last_layer.ffn.finalize_in_layer
+            ):
+                last_layer.ffn.finalize_in_layer = False
 
     def process_weights_after_loading(self) -> None:
         """Materialize plain tensor buffers created under meta init so all
@@ -421,23 +458,68 @@ class DSparkDeepseekV4Model(nn.Module):
                 residual,
                 mega_gate_metadata=mega_gate_metadata,
             )
-        if self.fuse_mhc_all_reduce:
-            hidden_states = boundary_all_reduce(hidden_states)
         assert (
             residual is not None
             and post_mix is not None
             and res_mix is not None
             and pre_mix is not None
         )
-        if self.fuse_final_mhc_norm:
-            if supports_sm120_mhc_post_collapse_norm_final(
+        if isinstance(hidden_states, MoEOutput):
+            claim_or_flush_pending_wave_combine_for_mhc(residual, allow_fuse=False)
+            if (
+                self.fuse_final_mhc_norm
+                and (
+                    fused := try_pcie_ipc_fused_moe_post_collapse(
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        pre_mix,
+                        self.norm.weight,
+                        self.norm.variance_epsilon,
+                        write_aux=False,
+                    )
+                )
+                is not None
+            ):
+                _, hidden_states, _ = fused
+                if self.use_sequence_parallel:
+                    hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                return hidden_states
+            hidden_states = moe_all_reduce(hidden_states)
+        elif self.fuse_mhc_all_reduce:
+            claim_or_flush_pending_wave_combine_for_mhc(hidden_states, allow_fuse=False)
+            hidden_states = boundary_all_reduce(hidden_states)
+        assert isinstance(hidden_states, torch.Tensor)
+        can_fuse_draft_final_norm = (
+            self.fuse_final_mhc_norm
+            and supports_sm120_mhc_post_collapse_norm_final(
                 hidden_states,
                 residual,
                 post_mix,
                 res_mix,
                 pre_mix,
                 self.norm.weight,
-            ):
+            )
+        )
+        can_fuse_draft_post_cute = (
+            not can_fuse_draft_final_norm
+            and supports_sm120_mhc_post_cute(
+                hidden_states, residual, post_mix, res_mix
+            )
+        )
+        draft_x_extras, draft_x_ka = claim_or_flush_pending_wave_combine_for_mhc(
+            hidden_states,
+            allow_fuse=(
+                not self.fuse_mhc_all_reduce
+                and (can_fuse_draft_final_norm or can_fuse_draft_post_cute)
+            ),
+        )
+        if self.fuse_final_mhc_norm:
+            if can_fuse_draft_final_norm:
+                draft_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                    {"x_extras": draft_x_extras} if draft_x_extras else {}
+                )
                 hidden_states, _ = mhc_post_collapse_norm_final_cute(
                     hidden_states,
                     residual,
@@ -447,14 +529,24 @@ class DSparkDeepseekV4Model(nn.Module):
                     self.norm.weight,
                     self.norm.variance_epsilon,
                     write_aux=False,
+                    **draft_extra_kw,
                 )
+                del draft_x_ka
             else:
                 if supports_sm120_mhc_post_cute(
                     hidden_states, residual, post_mix, res_mix
                 ):
-                    hidden_states, _ = mhc_post_cute(
-                        hidden_states, residual, post_mix, res_mix
+                    draft_post_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                        {"x_extras": draft_x_extras} if draft_x_extras else {}
                     )
+                    hidden_states, _ = mhc_post_cute(
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        **draft_post_kw,
+                    )
+                    del draft_x_ka
                 else:
                     hidden_states = mhc_post_tilelang(
                         hidden_states, residual, post_mix, res_mix
@@ -463,9 +555,15 @@ class DSparkDeepseekV4Model(nn.Module):
                 hidden_states = self.norm(hidden_states)
         else:
             if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
+                draft_post_kw = {"x_extras": draft_x_extras} if draft_x_extras else {}
                 hidden_states, _ = mhc_post_cute(
-                    hidden_states, residual, post_mix, res_mix
+                    hidden_states,
+                    residual,
+                    post_mix,
+                    res_mix,
+                    **draft_post_kw,
                 )
+                del draft_x_ka
             else:
                 hidden_states = mhc_post_tilelang(
                     hidden_states, residual, post_mix, res_mix
@@ -753,24 +851,90 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         return self.model.markov_head.embed(token_ids)
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
+        fp8_pair = self.markov_bias_weight_fp8()
+        if fp8_pair is not None:
+            w_fp8, w_scale = fp8_pair
+            return markov_bias_from_fp8(markov_embed, w_fp8, w_scale)
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
+
+    def _plain_markov_processor(self) -> bool:
+        processor = self.logits_processor
+        return (
+            processor.scale == 1.0
+            and processor.soft_cap is None
+            and not processor.logits_as_input
+            and processor.head_dtype in (None, torch.bfloat16)
+        )
 
     def markov_bias_weight(self) -> torch.Tensor | None:
         """The `[vocab, rank]` matrix `markov_bias` multiplies by, for the
         vocabulary-sharded Markov chain, when `markov_bias` is a plain BF16
         product with it (else None)."""
         head = self.model.markov_head.markov_w2
-        processor = self.logits_processor
         if (
             not isinstance(head.quant_method, UnquantizedEmbeddingMethod)
             or head.weight.dtype != torch.bfloat16
-            or processor.scale != 1.0
-            or processor.soft_cap is not None
-            or processor.logits_as_input
-            or processor.head_dtype not in (None, torch.bfloat16)
+            or head.weight.numel() == 0
+            or not self._plain_markov_processor()
         ):
             return None
         return head.weight
+
+    def markov_bias_weight_fp8(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Per-row FP8 E4M3 `(weight [vocab, rank], row_scale [vocab])` when
+        `VLLM_DSPARK_MARKOV_W2_QUANT=fp8` materialized quantized `markov_w2`."""
+        head = self.model.markov_head.markov_w2
+        w_fp8 = getattr(head, "_markov_w2_fp8", None)
+        w_scale = getattr(head, "_markov_w2_fp8_scale", None)
+        if (
+            not isinstance(w_fp8, torch.Tensor)
+            or not isinstance(w_scale, torch.Tensor)
+            or w_fp8.numel() == 0
+            or w_fp8.dtype != torch.float8_e4m3fn
+            or w_scale.dtype != torch.float32
+            or not self._plain_markov_processor()
+        ):
+            return None
+        return w_fp8, w_scale
+
+    def _maybe_quantize_markov_w2(self) -> None:
+        """Quantize `markov_w2` once post-load when `VLLM_DSPARK_MARKOV_W2_QUANT=fp8`
+        and release the BF16 weight storage (~32.6 MB VRAM saved)."""
+        if markov_w2_quant_mode() != "fp8":
+            return
+        if (
+            decode_backend(self.vllm_config) == "latency_specialized"
+            or envs.VLLM_DSPARK_VOCAB_SHARDED_VERIFY
+        ):
+            return
+        head = self.model.markov_head.markov_w2
+        existing = getattr(head, "_markov_w2_fp8", None)
+        if isinstance(existing, torch.Tensor) and existing.numel() > 0:
+            return
+        weight = self.markov_bias_weight()
+        if weight is None or weight.dim() != 2 or weight.is_meta:
+            return
+        before_mb = weight.nbytes / (1024 * 1024)
+        w_fp8, w_scale = quantize_markov_w2_fp8(weight.data)
+        head.register_buffer("_markov_w2_fp8", w_fp8)
+        head.register_buffer("_markov_w2_fp8_scale", w_scale)
+        # Release the 66.2 MB BF16 tensor while preserving dtype/device metadata.
+        head.weight = nn.Parameter(
+            torch.empty(
+                (0, weight.shape[1]),
+                dtype=weight.dtype,
+                device=weight.device,
+            ),
+            requires_grad=False,
+        )
+        after_mb = (w_fp8.nbytes + w_scale.nbytes) / (1024 * 1024)
+        logger.info_once(
+            "DSpark markov_w2 quantized to per-row FP8 E4M3: "
+            "shape=%s (%.1f -> %.1f MB)",
+            tuple(w_fp8.shape),
+            before_mb,
+            after_mb,
+        )
 
     def compute_confidence(
         self, head_hidden: torch.Tensor, markov_embed: torch.Tensor
@@ -797,6 +961,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 )
             if device is not None:
                 sampler.materialize(device)
+        self._maybe_quantize_markov_w2()
+        if envs.VLLM_DSPARK_MARKOV_L2_PERSIST:
+            prepare_markov_l2_persist(get_markov_l2_persist_weight(self))
         if is_weights_pre_processed():
             return
         from vllm.model_executor.model_loader.weight_snapshot import (

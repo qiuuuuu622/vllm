@@ -16,7 +16,7 @@ from .common import (
     _mxfp8_scale_bytes,
 )
 from .kernels import (
-    FUSED_MAX_ROWS,
+    _fused_max_rows,
     _prenorm_accum_buf,
     _accum_buf_p2,
     _coefficients_mma_p2_pdl_launcher,
@@ -26,8 +26,10 @@ from .kernels import (
     _dbo_enabled,
     _prefill_m_tiles,
     _prefill_mhc_collapse_opt_enabled,
+    _post_prenorm_fused_mma_extras_launcher,
     _post_prenorm_fused_mma_launcher,
     _select_first_stream,
+    _validate_x_extras,
 )
 from .packing import (
     _get_or_pack_mhc_fn,
@@ -166,6 +168,7 @@ def mhc_post_pre_fused(
     mxfp8_scales_swizzled_out: torch.Tensor | None = None,
     mxfp8_pad_rows: int = 0,
     max_m_tiles: int | None = None,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> (
     tuple[
         torch.Tensor,
@@ -187,8 +190,9 @@ def mhc_post_pre_fused(
     if _dbo_enabled():
         return None
     rows, hc, hidden = residual.shape
+    max_rows = _fused_max_rows()
     assert hc == HC and residual.dtype == torch.bfloat16 and residual.is_contiguous()
-    assert hidden % (2 * VEC * 32) == 0 and rows <= FUSED_MAX_ROWS
+    assert hidden % (2 * VEC * 32) == 0 and rows <= max_rows
     assert x.shape == (rows, hidden) and x.dtype == torch.bfloat16 and x.is_contiguous()
     assert post_mix.dtype == comb_mix.dtype == torch.float32
     post_in = post_mix.reshape(rows, HC).contiguous()
@@ -345,24 +349,47 @@ def mhc_post_pre_fused(
     accum = _prenorm_accum_buf(device.index)
     st_ptr = torch.cuda.current_stream(device).cuda_stream
     collapse_opt = _prefill_mhc_collapse_opt_enabled()
-    _post_prenorm_fused_mma_launcher(
-        device.index, hidden, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
-    ).launch(
-        x.data_ptr(),
-        residual.data_ptr(),
-        post_in.data_ptr(),
-        comb_in.data_ptr(),
-        pre_in.data_ptr(),
-        pre_stride,
-        fn_packed.data_ptr(),
-        out.data_ptr(),
-        collapsed.data_ptr(),
-        0 if not capture_aux else aux.data_ptr(),
-        accum.data_ptr(),
-        rows,
-        m_tiles,
-        st_ptr,
-    )
+    if x_extras:
+        n_ex, x1_ptr, x2_ptr = _validate_x_extras(x, x_extras)
+        _post_prenorm_fused_mma_extras_launcher(
+            device.index, hidden, n_ex, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
+        ).launch(
+            x.data_ptr(),
+            x1_ptr,
+            x2_ptr,
+            residual.data_ptr(),
+            post_in.data_ptr(),
+            comb_in.data_ptr(),
+            pre_in.data_ptr(),
+            pre_stride,
+            fn_packed.data_ptr(),
+            out.data_ptr(),
+            collapsed.data_ptr(),
+            0 if not capture_aux else aux.data_ptr(),
+            accum.data_ptr(),
+            rows,
+            m_tiles,
+            st_ptr,
+        )
+    else:
+        _post_prenorm_fused_mma_launcher(
+            device.index, hidden, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
+        ).launch(
+            x.data_ptr(),
+            residual.data_ptr(),
+            post_in.data_ptr(),
+            comb_in.data_ptr(),
+            pre_in.data_ptr(),
+            pre_stride,
+            fn_packed.data_ptr(),
+            out.data_ptr(),
+            collapsed.data_ptr(),
+            0 if not capture_aux else aux.data_ptr(),
+            accum.data_ptr(),
+            rows,
+            m_tiles,
+            st_ptr,
+        )
     _collapse_norm_stats_finish_launcher(
         device.index, hidden, mxfp8_mode, collapse_opt
     ).launch(
@@ -426,6 +453,7 @@ def mhc_post_pre_fused_range(
     seg_swiz: torch.Tensor | None = None,
     seg_rows: int = 0,
     seg_m_pad: int = 0,
+    x_extras: tuple[torch.Tensor, ...] = (),
 ) -> bool:
     """Zero-allocation hoisted multi-chunk launcher for D26-A Prefill ranges.
 
@@ -438,7 +466,8 @@ def mhc_post_pre_fused_range(
     if _dbo_enabled():
         return False
     _, hc, hidden = residual.shape
-    assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= FUSED_MAX_ROWS
+    max_rows = _fused_max_rows()
+    assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= max_rows
     device = residual.device
     if bf16_1x:
         fn_packed, _ = _get_or_pack_mhc_fn_bf16(fn, MMA_SLICE)
@@ -453,9 +482,17 @@ def mhc_post_pre_fused_range(
     )
     eff_qmode = mxfp8_mode if emit_mx else QUANT_NONE
     collapse_opt = _prefill_mhc_collapse_opt_enabled()
-    l1 = _post_prenorm_fused_mma_launcher(
-        dev_idx, hidden, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
-    )
+    if x_extras:
+        n_ex, x1_base, x2_base = _validate_x_extras(x, x_extras)
+        l1 = _post_prenorm_fused_mma_extras_launcher(
+            dev_idx, hidden, n_ex, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
+        )
+    else:
+        x1_base = 0
+        x2_base = 0
+        l1 = _post_prenorm_fused_mma_launcher(
+            dev_idx, hidden, capture_aux, MMA_SLICE, bf16_1x, collapse_opt
+        )
     l2 = _collapse_norm_stats_finish_launcher(dev_idx, hidden, eff_qmode, collapse_opt)
     collapsed_ptr = _collapsed_scratch_buf(dev_idx, hidden).data_ptr()
     accum_ptr = _prenorm_accum_buf(dev_idx).data_ptr()
@@ -525,22 +562,42 @@ def mhc_post_pre_fused_range(
             c_compact_ptr = 0
             c_swiz_ptr = 0
 
-        l1.launch(
-            x_base + start * x_row_bytes,
-            res_in_base + start * res_row_bytes,
-            post_in_base + start * post_row_bytes,
-            comb_in_base + start * comb_row_bytes,
-            pre_in_base + start * pre_row_bytes,
-            pre_stride,
-            fn_ptr,
-            res_out_base + start * res_row_bytes,
-            collapsed_ptr,
-            aux_base + start * x_row_bytes if aux_base else 0,
-            accum_ptr,
-            cr,
-            m_tiles,
-            st_ptr,
-        )
+        if x_extras:
+            l1.launch(
+                x_base + start * x_row_bytes,
+                x1_base + start * x_row_bytes,
+                x2_base + start * x_row_bytes if x2_base else 0,
+                res_in_base + start * res_row_bytes,
+                post_in_base + start * post_row_bytes,
+                comb_in_base + start * comb_row_bytes,
+                pre_in_base + start * pre_row_bytes,
+                pre_stride,
+                fn_ptr,
+                res_out_base + start * res_row_bytes,
+                collapsed_ptr,
+                aux_base + start * x_row_bytes if aux_base else 0,
+                accum_ptr,
+                cr,
+                m_tiles,
+                st_ptr,
+            )
+        else:
+            l1.launch(
+                x_base + start * x_row_bytes,
+                res_in_base + start * res_row_bytes,
+                post_in_base + start * post_row_bytes,
+                comb_in_base + start * comb_row_bytes,
+                pre_in_base + start * pre_row_bytes,
+                pre_stride,
+                fn_ptr,
+                res_out_base + start * res_row_bytes,
+                collapsed_ptr,
+                aux_base + start * x_row_bytes if aux_base else 0,
+                accum_ptr,
+                cr,
+                m_tiles,
+                st_ptr,
+            )
         l2.launch(
             collapsed_ptr,
             nw_ptr,

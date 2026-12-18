@@ -894,3 +894,114 @@ def test_nosync_off_outside_sm12x_and_for_nvfp4(monkeypatch, capability):
     )
     quantization.nvfp4_moe_method(None, SimpleNamespace())  # type: ignore[arg-type]
     assert logs[-1][0] == "the NVFP4 routed experts"
+
+
+def test_humming_mxfp4_unified_hybrid_target_vs_draft_loading(monkeypatch):
+    """In unified hybrid mode, target layers pass raw `PrequantizedMoEWeights`
+    to `FlashInferNosyncMoE`, rebind `TransformedCakeMegaWeights` releasing
+    checkpoint storage, and skip Humming; DSpark draft layers keep Humming."""
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
+        NosyncSettings,
+    )
+
+    seen: list[str] = []
+    logs: list[tuple[str, bool]] = []
+
+    def humming(self, layer):
+        seen.append("humming")
+
+    def raw_pack(layer):
+        seen.append("raw_pack")
+        return SimpleNamespace(
+            w13=layer.w13_weight.data,
+            w2=layer.w2_weight.data,
+            w13_scale=layer.w13_weight_scale.data,
+            w2_scale=layer.w2_weight_scale.data,
+        )
+
+    class FakeHybridNosync:
+        capacity = 512
+        nosync_capacity = 64
+
+        def __init__(self, moe, settings, weights):
+            assert settings.unified_hybrid
+            seen.append("build")
+            self._transformed = SimpleNamespace(
+                w1_fp4=weights.w13.clone(),
+                w2_fp4=weights.w2.clone(),
+                w1_sfb=weights.w13_scale.clone(),
+                w2_sfb=weights.w2_scale.clone(),
+            )
+
+        def transformed_weights(self):
+            return self._transformed
+
+        def warmup(self):
+            seen.append("warmup")
+
+    monkeypatch.setattr(Mxfp4MoEMethod, "process_weights_after_loading", humming)
+    monkeypatch.setattr(quantization, "unsupported_reasons", lambda layer, settings: ())
+    monkeypatch.setattr(
+        quantization, "warn_if_gin_traffic_class_unset", lambda s: seen.append("tc")
+    )
+    monkeypatch.setattr(quantization, "prequantized_expert_weights", raw_pack)
+    monkeypatch.setattr(
+        quantization,
+        "nosync_expert_weights",
+        lambda layer: (_ for _ in ()).throw(
+            AssertionError("hybrid mode must not call nosync_expert_weights")
+        ),
+    )
+    monkeypatch.setattr(
+        quantization,
+        "log_nosync_off",
+        lambda subject, reasons, info=False: logs.append((subject, info)),
+    )
+    monkeypatch.setattr(quantization, "FlashInferNosyncMoE", FakeHybridNosync)
+
+    hybrid_settings = NosyncSettings(
+        transport="auto",
+        max_tokens_per_rank=64,
+        unified_hybrid=True,
+        cake_max_rows=512,
+        cake_return_codec="bf16",
+    )
+
+    # Target layer (42 < 43) -> unified hybrid cake+nosync, checkpoint released.
+    target_method = object.__new__(quantization.HummingMxfp4MoEMethod)
+    target_method.moe_kernel = None
+    target_method._nosync_settings = hybrid_settings
+    target_method._num_target_layers = 43
+    target_method.moe = SimpleNamespace(ep_size=8)
+    target_layer = _expert_layer(42)
+    storages = [
+        StorageWeakRef(getattr(target_layer, n).untyped_storage())
+        for n in _EXPERT_PARAMS
+    ]
+    target_method.process_weights_after_loading(target_layer)
+    assert seen == ["raw_pack", "build", "tc", "warmup"]
+    assert logs == []
+    assert isinstance(target_method._nosync, FakeHybridNosync)
+    assert target_method.moe_kernel is None
+    assert target_method.supports_internal_mk
+    assert target_method.get_fused_moe_quant_config(target_layer) is None
+    tw = target_method._nosync.transformed_weights()
+    assert [getattr(target_layer, n).data_ptr() for n in _EXPERT_PARAMS] == [
+        t.data_ptr() for t in (tw.w1_fp4, tw.w2_fp4, tw.w1_sfb, tw.w2_sfb)
+    ]
+    del tw
+    assert [s.expired() for s in storages] == [True, True, True, True]
+
+    # DSpark draft layer (43 >= 43) -> keeps Humming.
+    seen.clear()
+    draft_method = object.__new__(quantization.HummingMxfp4MoEMethod)
+    draft_method.moe_kernel = None
+    draft_method._nosync_settings = hybrid_settings
+    draft_method._num_target_layers = 43
+    draft_method.moe = SimpleNamespace(ep_size=8)
+    draft_method.process_weights_after_loading(_expert_layer(43))
+    assert seen == ["humming"]
+    assert draft_method._nosync is None
+    assert logs == [("the DSpark/MTP draft layers", True)]

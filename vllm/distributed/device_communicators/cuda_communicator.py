@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, overload
 
@@ -32,10 +33,19 @@ from .collectives.all_reduce import build_all_reduce_selector
 from .collectives.backend import ALL_REDUCE
 from .collectives.pcie import PCIE_DMA_ALL_REDUCE_MIN_BYTES
 from .collectives.selector import CollectiveSelector
-from .pcie_all_gatherv import UniformAllGather
+from .pcie_all_gatherv import (
+    UniformAllGather,
+    pack_ragged_row_tensors,
+    pack_zero_padded_scatter,
+    packed_ragged_row_bytes,
+    pad_tensor_for_gather,
+    unpack_padded_gathered,
+    unpack_ragged_row_tensors,
+)
 from .pcie_transport import (
     PcieCollectiveRouter,
     TransportContext,
+    _is_stream_capturing,
     dma_shard_capacities,
 )
 
@@ -47,6 +57,21 @@ logger = init_logger(__name__)
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+
+
+def _resolve_ag_rs_pcie_dma_min_bytes() -> int:
+    """Resolve PCIe DMA ring AG/RS floor in bytes.
+
+    `VLLM_AG_RS_PCIE_DMA_MIN_KB` (> 0) overrides `VLLM_AG_RS_PCIE_DMA_MIN_MB`;
+    0 preserves `VLLM_AG_RS_PCIE_DMA_MIN_MB << 20`.
+    """
+    if envs.VLLM_BATCH_INVARIANT:
+        return 0
+    min_kb = int(envs.VLLM_AG_RS_PCIE_DMA_MIN_KB)
+    if min_kb > 0:
+        return min_kb << 10
+    min_mb = int(envs.VLLM_AG_RS_PCIE_DMA_MIN_MB)
+    return (min_mb << 20) if min_mb > 0 else 0
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -89,6 +114,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if vllm_config is not None
             else None
         )
+        ag_rs_dma_min_bytes = _resolve_ag_rs_pcie_dma_min_bytes()
+        dp_ipc_requested = (
+            envs.VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         is_intranode_dp_only = False
         if (
             group_kind == "dp"
@@ -98,7 +128,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size in (2, 4, 8)
             and current_platform.is_cuda()
             and not envs.VLLM_BATCH_INVARIANT
-            and envs.VLLM_AG_RS_PCIE_DMA_MIN_MB > 0
+            and (ag_rs_dma_min_bytes > 0 or dp_ipc_requested)
             and self.cpu_group is not None
         ):
             from vllm.distributed import parallel_state
@@ -112,13 +142,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_flashinfer_pcie_ipc_dp_ag_rs = bool(
+                is_intranode_dp_only and dp_ipc_requested
+            )
             use_aiter_allreduce = False
             dma_allreduce_min_bytes = 0
             # DCP and token-parallel groups mirror TP's ranks, so their gathers
             # and scatters share TP's PCIe DMA ring; single-node TP=1 DP groups
             # own a dedicated sharded PCIe DMA ring for AG/RS MoE dispatch/combine.
-            dma_ag_rs_min_mb = (
-                envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
+            dma_ag_rs_min_bytes = (
+                ag_rs_dma_min_bytes
                 if (group_kind in ("dcp", "tpc") or is_intranode_dp_only)
                 and not envs.VLLM_BATCH_INVARIANT
                 else 0
@@ -152,14 +185,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
+            use_flashinfer_pcie_ipc_dp_ag_rs = False
             dma_allreduce_min_bytes = (
                 PCIE_DMA_ALL_REDUCE_MIN_BYTES
                 if comm_config.pcie_dma_all_reduce and not envs.VLLM_BATCH_INVARIANT
                 else 0
             )
-            dma_ag_rs_min_mb = (
-                0 if envs.VLLM_BATCH_INVARIANT else envs.VLLM_AG_RS_PCIE_DMA_MIN_MB
-            )
+            dma_ag_rs_min_bytes = ag_rs_dma_min_bytes
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
                 use_custom_allreduce
@@ -253,13 +285,38 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
             self._owns_fi_pcie_ipc_comms = True
+        elif (
+            use_flashinfer_pcie_ipc_dp_ag_rs
+            and self.world_size > 1
+            and self.device_group is not None
+        ):
+            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
+                all_gather_reduce_scatter=False,
+                rs_codec=(
+                    config.kernel_config.pcie_ipc_rs_codec
+                    if config is not None
+                    else "bf16"
+                ),
+                ag_rs_only=True,
+                env_var="VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC",
+            )
+            self.fi_pcie_ipc_ag_comm = FlashInferPcieIpcAllGather(
+                group=self.device_group,
+                tune_group=self.cpu_group,
+                device=self.device,
+                env_var="VLLM_DP_AG_RS_USE_FLASHINFER_PCIE_IPC",
+            )
+            self._owns_fi_pcie_ipc_comms = True
         elif group_kind in ("dcp", "tpc"):
             self._maybe_share_tp_pcie_ipc()
 
         dbo_ag_subfloor_bytes = 0
         if (
             group_kind in ("tp", "dcp", "tpc")
-            and dma_ag_rs_min_mb > 0
+            and dma_ag_rs_min_bytes > 0
             and not envs.VLLM_BATCH_INVARIANT
         ):
             from vllm.distributed.device_communicators.pcie_dma_ring import (
@@ -268,11 +325,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
             dbo_ag_subfloor_bytes = resolve_pcie_dma_dbo_ag_subfloor_bytes(
                 envs.VLLM_AG_PCIE_DMA_DBO_MIN_KB,
-                dma_ag_rs_min_mb << 20,
+                dma_ag_rs_min_bytes,
                 dbo_min_kb_is_set=envs.is_set("VLLM_AG_PCIE_DMA_DBO_MIN_KB"),
             )
         if (
-            (dma_allreduce_min_bytes > 0 or dma_ag_rs_min_mb > 0)
+            (dma_allreduce_min_bytes > 0 or dma_ag_rs_min_bytes > 0)
             and current_platform.is_cuda()
             and self.world_size > 1
             and self.device_group is not None
@@ -280,8 +337,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             shared_dma_ring = (
                 group_kind in ("dcp", "tpc")
                 and dma_allreduce_min_bytes == 0
-                and dma_ag_rs_min_mb > 0
-                and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_mb << 20)
+                and dma_ag_rs_min_bytes > 0
+                and self._maybe_share_tp_pcie_dma_ring(dma_ag_rs_min_bytes)
             )
             if not shared_dma_ring and group_kind != "tpc":
                 from vllm.distributed.device_communicators import pcie_dma_ring
@@ -294,7 +351,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
                 replay_numels: tuple[int, ...] = ()
                 shard_numels: tuple[int, ...] = ()
-                shard_min_bytes = dma_ag_rs_min_mb << 20
+                shard_min_bytes = dma_ag_rs_min_bytes
                 if dbo_ag_subfloor_bytes > 0 and shard_min_bytes > 0:
                     shard_min_bytes = min(shard_min_bytes, dbo_ag_subfloor_bytes)
                 if (
@@ -326,20 +383,27 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
                 dma_rs_codec = (
                     ""
-                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_mb <= 0
+                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_bytes <= 0
                     else envs.VLLM_RS_PCIE_DMA_CODEC
+                )
+                dma_ag_codec = (
+                    ""
+                    if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_bytes <= 0
+                    else envs.VLLM_AG_PCIE_DMA_CODEC
                 )
                 dma_kwargs: dict[str, Any] = {
                     "group": self.device_group,
                     "device": self.device,
                     "all_reduce_min_bytes": dma_allreduce_min_bytes,
-                    "sharded_min_bytes": dma_ag_rs_min_mb << 20,
+                    "sharded_min_bytes": dma_ag_rs_min_bytes,
                     "max_bytes": dma_max_bytes,
                     "replay_numels": replay_numels,
                     "shard_numels": shard_numels,
                     "rs_codec": dma_rs_codec,
                     "ar_codec": dma_ar_codec,
                 }
+                if dma_ag_codec:
+                    dma_kwargs["ag_codec"] = dma_ag_codec
                 if dbo_ag_subfloor_bytes > 0:
                     dma_kwargs["sharded_subfloor_bytes"] = dbo_ag_subfloor_bytes
                 self.pcie_dma_ring = pcie_dma_ring.PcieDmaRing(**dma_kwargs)
@@ -835,6 +899,127 @@ class CudaCommunicator(DeviceCommunicatorBase):
             torch.distributed.all_reduce(out, group=self.device_group)
         return out
 
+    def supports_all_reduce_post_collapse(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_bytes: int | None = None,
+        mxfp8_mode: int = 0,
+    ) -> bool:
+        comm = self.fi_pcie_ipc_ar_comm
+        if comm is None:
+            return False
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
+        return comm.supports_all_reduce_post_collapse(tensor, **kwargs)
+
+    def supports_all_reduce_moe_post_collapse(
+        self,
+        shared: torch.Tensor,
+        route_weights: torch.Tensor | None = None,
+        *,
+        max_bytes: int | None = None,
+        mxfp8_mode: int = 0,
+    ) -> bool:
+        comm = self.fi_pcie_ipc_ar_comm
+        if comm is None:
+            return False
+        kwargs: dict[str, Any] = {}
+        if max_bytes is not None:
+            kwargs["max_bytes"] = max_bytes
+        if mxfp8_mode != 0:
+            kwargs["mxfp8_mode"] = mxfp8_mode
+        return comm.supports_all_reduce_moe_post_collapse(
+            shared, route_weights, **kwargs
+        )
+
+    def all_reduce_post_collapse(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        comm = self.fi_pcie_ipc_ar_comm
+        assert comm is not None
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
+        return comm.all_reduce_post_collapse(
+            inp,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+            **extra_kwargs,
+        )
+
+    def all_reduce_moe_post_collapse(
+        self,
+        routes: torch.Tensor,
+        route_weights: torch.Tensor,
+        route_ids: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        *,
+        write_aux: bool = False,
+        inplace_residual: bool = False,
+        mxfp8_mode: int = 0,
+        mxfp8_pad_rows: int = 0,
+        mxfp8_out: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+        | None = None,
+        enable_pdl: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        comm = self.fi_pcie_ipc_ar_comm
+        assert comm is not None
+        extra_kwargs: dict[str, Any] = {}
+        if mxfp8_mode != 0:
+            extra_kwargs["mxfp8_mode"] = mxfp8_mode
+            extra_kwargs["mxfp8_pad_rows"] = mxfp8_pad_rows
+            extra_kwargs["mxfp8_out"] = mxfp8_out
+        return comm.all_reduce_moe_post_collapse(
+            routes,
+            route_weights,
+            route_ids,
+            shared,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            write_aux=write_aux,
+            inplace_residual=inplace_residual,
+            enable_pdl=enable_pdl,
+            **extra_kwargs,
+        )
+
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
         input_ = input_.contiguous()
         ca_comm = self.ca_comm
@@ -1176,10 +1361,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             sizes is None
             and dim == 0
-            and self.pcie.dma_ring is not None
+            and self.pcie.enabled
             and (
-                result := self.pcie.dma_scatter(
+                result := self.pcie.reduce_scatter(
                     input_tensor, TransportContext.current(), output
+                )
+            )
+            is not None
+        ):
+            return result
+
+        if (
+            sizes is not None
+            and dim == 0
+            and self.pcie.enabled
+            and (
+                result := self._try_nonuniform_pcie_reduce_scatterv(
+                    input_tensor, sizes, output
                 )
             )
             is not None
@@ -1530,6 +1728,227 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor | list[torch.Tensor]:
         return self._all_gatherv_fallback(inputs, 0, None)
 
+    def _get_uniform_all_gather(self) -> UniformAllGather:
+        gatherer = self._uniform_all_gather
+        if (
+            gatherer is None
+            or gatherer.router is not self.pcie
+            or gatherer.world_size != self.world_size
+        ):
+            gatherer = UniformAllGather(
+                self.pcie,
+                self._all_gatherv_uniform_fallback,
+                world_size=self.world_size,
+            )
+            self._uniform_all_gather = gatherer
+        return gatherer
+
+    def _try_padded_dma_reduce_scatterv(
+        self,
+        input_tensor: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS or not self.pcie.enabled:
+            return None
+        context = TransportContext.current()
+        pad_rows = self.pcie.pad_nonuniform_scatter_rows(input_tensor, sizes, context)
+        if pad_rows is None:
+            return None
+        padded_in = pack_zero_padded_scatter(input_tensor, sizes, pad_rows)
+        padded_out = self.pcie.reduce_scatter(padded_in, context)
+        if padded_out is None:
+            return None
+        local_rows = sizes[self.rank_in_group]
+        if output is not None:
+            if local_rows > 0:
+                output.copy_(padded_out[:local_rows])
+            return output
+        if local_rows == pad_rows:
+            return padded_out
+        return padded_out[:local_rows].clone()
+
+    def _try_padded_dma_all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        sizes: list[int],
+        *,
+        context: TransportContext | None = None,
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if (
+            not envs.VLLM_PCIE_DMA_PAD_NONUNIFORM_AG_RS
+            or not self.pcie.enabled
+            or should_nccl_symm_mem_ag_rs()
+        ):
+            return None
+        is_single = isinstance(input_, torch.Tensor)
+        tensors = [input_] if is_single else input_
+        if context is None:
+            context = TransportContext.current()
+        pad_rows = self.pcie.pad_nonuniform_gather_rows(tensors, sizes, context)
+        if pad_rows is None:
+            return None
+        local_rows = sizes[self.rank_in_group]
+        padded_tensors = [
+            pad_tensor_for_gather(t, local_rows, pad_rows) for t in tensors
+        ]
+        if is_single:
+            gathered = self.pcie.all_gather(padded_tensors[0], context)
+            if gathered is None:
+                gathered = self._all_gatherv_uniform_fallback(padded_tensors[0])
+            return unpack_padded_gathered(gathered, sizes, pad_rows)
+        gathered_list = self._get_uniform_all_gather().gather(padded_tensors, context)
+        return [unpack_padded_gathered(g, sizes, pad_rows) for g in gathered_list]
+
+    def _try_ragged_dma_reduce_scatterv(
+        self,
+        input_tensor: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if (
+            not envs.VLLM_PCIE_DMA_RAGGED_AG_RS
+            or not self.pcie.enabled
+            or _is_stream_capturing(input_tensor)
+        ):
+            return None
+        context = TransportContext.current()
+        return self.pcie.dma_scatterv(
+            input_tensor,
+            sizes,
+            context,
+            out=output,
+            rank=self.rank_in_group,
+        )
+
+    def _try_nonuniform_pcie_reduce_scatterv(
+        self,
+        input_tensor: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        context = TransportContext.current()
+        ring = self.pcie.dma_ring
+        dma_min = (
+            ring.sharded_min_bytes if (ring is not None and not ring.disabled) else 0
+        )
+        # (1) Keep fast PCIe IPC oneshot when small (< sharded_min_bytes).
+        prefer_ipc_small = (
+            self.pcie.has_ipc
+            and context is TransportContext.SM_FREE
+            and (dma_min <= 0 or input_tensor.nbytes < dma_min)
+        )
+        if prefer_ipc_small and (
+            result := self._try_padded_dma_reduce_scatterv(input_tensor, sizes, output)
+        ) is not None:
+            return result
+        # (2) Native ragged PCIe CE-DMA (zero padding waste, arbitrary skew).
+        if (
+            result := self._try_ragged_dma_reduce_scatterv(input_tensor, sizes, output)
+        ) is not None:
+            return result
+        # (3) Fall back to padded DMA when ragged DMA is unavailable/ineligible.
+        if not prefer_ipc_small:
+            return self._try_padded_dma_reduce_scatterv(input_tensor, sizes, output)
+        return None
+
+    def _try_ragged_dma_all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        sizes: list[int],
+        *,
+        context: TransportContext | None = None,
+        packed_rb: int | None = None,
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if (
+            not envs.VLLM_PCIE_DMA_RAGGED_AG_RS
+            or not self.pcie.enabled
+            or should_nccl_symm_mem_ag_rs()
+        ):
+            return None
+        is_single = isinstance(input_, torch.Tensor)
+        tensors = [input_] if is_single else input_
+        if not tensors or _is_stream_capturing(tensors[0]):
+            return None
+        device = tensors[0].device
+        if any(
+            t.device != device or t.dim() < 1 or t.dtype.is_complex for t in tensors
+        ):
+            return None
+        if context is None:
+            context = TransportContext.current()
+        total_rows = sum(sizes)
+
+        if is_single:
+            t = tensors[0]
+            rb = math.prod(t.shape[1:]) * t.element_size()
+            if rb > 0 and rb % 16 == 0:
+                if not self.pcie.can_dma_gatherv(rb, sizes, context, device):
+                    return None
+                return self.pcie.dma_gatherv(t, sizes, context)
+            if packed_rb is None:
+                packed_rb = packed_ragged_row_bytes([t])
+            if packed_rb is None or not self.pcie.can_dma_gatherv(
+                packed_rb, sizes, context, device
+            ):
+                return None
+            packed, meta = pack_ragged_row_tensors([t])
+            gathered = self.pcie.dma_gatherv(packed, sizes, context)
+            if gathered is None:
+                return None
+            return unpack_ragged_row_tensors(gathered, meta, total_rows)[0]
+
+        if packed_rb is None:
+            packed_rb = packed_ragged_row_bytes(tensors)
+        if packed_rb is None or not self.pcie.can_dma_gatherv(
+            packed_rb, sizes, context, device
+        ):
+            return None
+        packed, meta = pack_ragged_row_tensors(tensors)
+        gathered = self.pcie.dma_gatherv(packed, sizes, context)
+        if gathered is None:
+            return None
+        return unpack_ragged_row_tensors(gathered, meta, total_rows)
+
+    def _try_nonuniform_pcie_all_gatherv(
+        self,
+        input_: torch.Tensor | list[torch.Tensor],
+        sizes: list[int],
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if not self.pcie.enabled:
+            return None
+        tensors = [input_] if isinstance(input_, torch.Tensor) else input_
+        if not tensors:
+            return None
+        context = TransportContext.current()
+        ring = self.pcie.dma_ring
+        dma_min = (
+            ring.sharded_min_bytes if (ring is not None and not ring.disabled) else 0
+        )
+        packed_rb = packed_ragged_row_bytes(tensors)
+        total_bytes = sum(sizes) * packed_rb if packed_rb is not None else 0
+        # (1) Keep fast PCIe IPC oneshot when small (< sharded_min_bytes).
+        prefer_ipc_small = (
+            self.pcie.has_ipc
+            and context is TransportContext.SM_FREE
+            and (dma_min <= 0 or total_bytes < dma_min)
+        )
+        if prefer_ipc_small and (
+            result := self._try_padded_dma_all_gatherv(input_, sizes, context=context)
+        ) is not None:
+            return result
+        # (2) Native ragged PCIe CE-DMA (packs multi-tensor AG into ONE call).
+        if (
+            result := self._try_ragged_dma_all_gatherv(
+                input_, sizes, context=context, packed_rb=packed_rb
+            )
+        ) is not None:
+            return result
+        # (3) Fall back to padded DMA when ragged DMA is unavailable/ineligible.
+        if not prefer_ipc_small:
+            return self._try_padded_dma_all_gatherv(input_, sizes, context=context)
+        return None
+
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],
@@ -1541,6 +1960,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if sizes is not None and all(s == sizes[0] for s in sizes):
             sizes = None
         if sizes is not None:
+            if (
+                result := self._try_nonuniform_pcie_all_gatherv(input_, sizes)
+            ) is not None:
+                return result
             return self._all_gatherv_fallback(input_, dim, sizes)
         pcie_enabled = self.pcie.enabled
         if isinstance(input_, torch.Tensor):
@@ -1564,19 +1987,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         context = (
             TransportContext.current() if pcie_enabled else TransportContext.SM_FREE
         )
-        gatherer = self._uniform_all_gather
-        if (
-            gatherer is None
-            or gatherer.router is not self.pcie
-            or gatherer.world_size != self.world_size
-        ):
-            gatherer = UniformAllGather(
-                self.pcie,
-                self._all_gatherv_uniform_fallback,
-                world_size=self.world_size,
-            )
-            self._uniform_all_gather = gatherer
-        return gatherer.gather(input_, context)
+        return self._get_uniform_all_gather().gather(input_, context)
 
     def _all_gatherv_fallback(
         self,

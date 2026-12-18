@@ -29,7 +29,9 @@ from .common import (
 from .post import (
     PostCollapse,
     PostCollapseV2Prefetch,
+    PostCollapseV2PrefetchExtras,
     PostOnlyV2Prefetch,
+    PostOnlyV2PrefetchExtras,
 )
 from .coefficients import (
     Coefficients,
@@ -50,6 +52,7 @@ from .coefficients_p2 import (
 from .prefill_fused import (
     CollapseNormStatsFinish,
     PostPrenormFusedMma,
+    PostPrenormFusedMmaExtras,
 )
 
 
@@ -175,6 +178,28 @@ def _post_only_v2_prefetch_kernel(
 
 
 @cache
+def _post_only_v2_prefetch_extras_kernel(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    write_aux: bool = False,
+):
+    """SM120 `PostOnlyV2PrefetchExtras` fusing 1 or 2 BF16 extra inputs."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostOnlyV2PrefetchExtras(
+                hidden,
+                num_x_extras=num_x_extras,
+                min_blocks=2,
+                write_aux=write_aux,
+            ),
+            *(Int64(0),) * 8,
+            Int32(1),
+            _fake_stream(),
+        )
+
+
+@cache
 def _post_collapse_v2_prefetch_kernel(
     device_index: int,
     hidden: int,
@@ -193,6 +218,36 @@ def _post_collapse_v2_prefetch_kernel(
                 write_residual=write_residual,
             ),
             *(Int64(0),) * 5,
+            Int32(4),
+            *(Int64(0),) * 7,
+            Int32(1),
+            Int32(1),
+            Float32(1e-6),
+            _fake_stream(),
+        )
+
+
+@cache
+def _post_collapse_v2_prefetch_extras_kernel(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    quant_mode: int = QUANT_NONE,
+    write_aux: bool = False,
+    write_residual: bool = True,
+):
+    """SM120 `PostCollapseV2PrefetchExtras` fusing 1 or 2 BF16 extra inputs."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostCollapseV2PrefetchExtras(
+                hidden,
+                num_x_extras=num_x_extras,
+                quant_mode=quant_mode,
+                min_blocks=2,
+                write_aux=write_aux,
+                write_residual=write_residual,
+            ),
+            *(Int64(0),) * 7,
             Int32(4),
             *(Int64(0),) * 7,
             Int32(1),
@@ -241,12 +296,54 @@ def _address(tensor: torch.Tensor | None) -> Int64:
     return Int64(0 if tensor is None else tensor.data_ptr())
 
 
+def _validate_x_extras(
+    x: torch.Tensor, x_extras: tuple[torch.Tensor, ...]
+) -> tuple[int, int, int]:
+    """Validate 1 or 2 contiguous BF16 extra inputs matching `x` and return
+    `(count, ptr1, ptr2)`."""
+    n = len(x_extras)
+    assert 1 <= n <= 2, f"x_extras supports 1 or 2 tensors, got {n}"
+    for extra in x_extras:
+        assert (
+            extra.shape == x.shape
+            and extra.dtype == torch.bfloat16
+            and extra.device == x.device
+            and extra.is_contiguous()
+        )
+    ptr1 = int(x_extras[0].data_ptr())
+    ptr2 = int(x_extras[1].data_ptr()) if n == 2 else 0
+    return n, ptr1, ptr2
+
+
 @cache
 def _counters(device_index: int) -> torch.Tensor:
     """The per-device ticket counters of `Coefficients`, zeroed once."""
     return torch.zeros(
         MAX_ROW_GROUPS, dtype=torch.int32, device=torch.device("cuda", device_index)
     )
+
+
+_P2_AUTO_SLICES = (32, 64, MMA_SLICE)
+
+_P2_UNPACKED_MODES = ("p2", "p2_s32", "p2_s64")
+
+_P2_PREPACK_HILO_MODES = (
+    "p2_prepack",
+    "p2_prepack_s32",
+    "p2_prepack_s64",
+    "p2_prepack_s256",
+    "p2_prepack_auto",
+)
+
+_P2_PREPACK_BF16_MODES = (
+    "p2_prepack_bf16",
+    "p2_prepack_bf16_s32",
+    "p2_prepack_bf16_s64",
+    "p2_prepack_bf16_s256",
+    "p2_prepack_bf16_auto",
+)
+
+_P2_AUTO_MODES = ("p2_prepack_auto", "p2_prepack_bf16_auto")
 
 
 def _mhc_coeff_mode() -> str:
@@ -258,9 +355,17 @@ def _mhc_coeff_mode() -> str:
     - "mt_only": stock CoefficientsMma(slice_cols=128) with raised m_tiles cap
     - "p2" ("p2_s128"): Phase 2 Win 2A CoefficientsMmaP2(slice_cols=128, prepacked=False)
     - "p2_s64": Phase 2 Win 2A CoefficientsMmaP2(slice_cols=64, prepacked=False)
+    - "p2_s32": Phase 2 Win 2A CoefficientsMmaP2(slice_cols=32, prepacked=False)
     - "p2_prepack" ("p2_prepack_s128"): Phase 2 Win 2B CoefficientsMmaP2(slice_cols=128, prepacked=True)
     - "p2_prepack_s64": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=64, prepacked=True)
+    - "p2_prepack_s32": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=32, prepacked=True)
     - "p2_prepack_s256": Phase 2 Win 2B CoefficientsMmaP2(slice_cols=256, prepacked=True)
+    - "p2_prepack_auto": dynamic slice (g<=1: 32, 2<=g<=4: 64, g>4: 128)
+    - "p2_prepack_bf16" ("p2_prepack_bf16_s128"): single-BF16 prepacked (0.98 MB), slice_cols=128
+    - "p2_prepack_bf16_s64": single-BF16 prepacked, slice_cols=64
+    - "p2_prepack_bf16_s32": single-BF16 prepacked (0.98 MB, 160 CTAs), slice_cols=32
+    - "p2_prepack_bf16_s256": single-BF16 prepacked, slice_cols=256
+    - "p2_prepack_bf16_auto": single-BF16 prepacked dynamic slice (g<=1: 32, 2<=g<=4: 64, g>4: 128)
     """
     raw = envs.VLLM_DSV41_MHC_COEFF_MMA.lower()
     if not raw or raw in ("0", "false", "no", "off"):
@@ -271,44 +376,102 @@ def _mhc_coeff_mode() -> str:
         return "p2"
     if raw in ("p2_prepack", "p2_prepack_s128"):
         return "p2_prepack"
+    if raw in ("p2_prepack_bf16", "p2_prepack_bf16_s128"):
+        return "p2_prepack_bf16"
     if raw in (
         "s32",
         "s128",
         "mt_only",
-        "p2_s64",
-        "p2_prepack_s64",
-        "p2_prepack_s256",
+        *_P2_UNPACKED_MODES,
+        *_P2_PREPACK_HILO_MODES,
+        *_P2_PREPACK_BF16_MODES,
     ):
         return raw
     raise ValueError(
         f"Unknown VLLM_DSV41_MHC_COEFF_MMA={raw!r}; expected "
-        "0|1|s64|s32|s128|mt_only|p2|p2_s64|p2_prepack|p2_prepack_s64|p2_prepack_s256"
+        "0|1|s64|s32|s128|mt_only|p2|p2_s32|p2_s64|p2_prepack|p2_prepack_s32|"
+        "p2_prepack_s64|p2_prepack_s256|p2_prepack_auto|p2_prepack_bf16|"
+        "p2_prepack_bf16_s32|p2_prepack_bf16_s64|p2_prepack_bf16_s256|"
+        "p2_prepack_bf16_auto"
     )
 
 
 def _mhc_coeff_p2_flags(mode: str) -> tuple[bool, bool]:
     """Return `(is_p2, use_prepack)` for a resolved `VLLM_DSV41_MHC_COEFF_MMA` mode."""
-    if mode in ("p2", "p2_s64"):
+    if mode in _P2_UNPACKED_MODES:
         return True, False
-    if mode in ("p2_prepack", "p2_prepack_s64", "p2_prepack_s256"):
+    if mode in _P2_PREPACK_HILO_MODES or mode in _P2_PREPACK_BF16_MODES:
         return True, True
     return False, False
 
 
-def _mhc_coeff_max_m_tiles(mode: str) -> int:
+def _mhc_coeff_p2_bf16_1x(mode: str) -> bool:
+    """Whether `mode` uses single-BF16 (`0.98 MB`) prepacked weights in P2."""
+    return mode in _P2_PREPACK_BF16_MODES
+
+
+def _mhc_coeff_p2_is_auto(mode: str) -> bool:
+    """Whether `mode` dynamically selects `slice_cols` by row-group count."""
+    return mode in _P2_AUTO_MODES
+
+
+def _mhc_coeff_slice_for_groups(mode: str, groups: int) -> int:
+    """Resolve `slice_cols` for `mode` and row-group count `groups`."""
+    if mode in _P2_AUTO_MODES:
+        if groups <= 1:
+            return 32
+        if groups <= 4:
+            return 64
+        return MMA_SLICE
+    return {
+        "s32": 32,
+        "s64": 64,
+        "s128": 128,
+        "mt_only": 128,
+        "p2": 128,
+        "p2_s32": 32,
+        "p2_s64": 64,
+        "p2_prepack": 128,
+        "p2_prepack_s32": 32,
+        "p2_prepack_s64": 64,
+        "p2_prepack_s256": 256,
+        "p2_prepack_bf16": 128,
+        "p2_prepack_bf16_s32": 32,
+        "p2_prepack_bf16_s64": 64,
+        "p2_prepack_bf16_s256": 256,
+    }[mode]
+
+
+def _mhc_coeff_p2_slices(mode: str) -> tuple[int, ...]:
+    """All `slice_cols` values a P2 mode may dispatch at runtime."""
+    if mode in _P2_AUTO_MODES:
+        return _P2_AUTO_SLICES
+    return (_mhc_coeff_slice_for_groups(mode, 1),)
+
+
+def _mhc_coeff_max_m_tiles(mode: str, slice_cols: int | None = None) -> int:
     raw = envs.VLLM_DSV41_MHC_COEFF_MAX_M_TILES
     if raw >= 0:
         return raw
+    if mode in _P2_AUTO_MODES:
+        sc = MMA_SLICE if slice_cols is None else slice_cols
+        return {32: 4, 64: 8, MMA_SLICE: 4}.get(sc, 4)
     return {
         "s64": 4,
         "s32": 2,
         "s128": 4,
         "mt_only": 7,
         "p2": 4,
+        "p2_s32": 4,
         "p2_s64": 4,
         "p2_prepack": 4,
+        "p2_prepack_s32": 4,
         "p2_prepack_s64": 8,
         "p2_prepack_s256": 12,
+        "p2_prepack_bf16": 4,
+        "p2_prepack_bf16_s32": 4,
+        "p2_prepack_bf16_s64": 8,
+        "p2_prepack_bf16_s256": 12,
     }.get(mode, 4)
 
 
@@ -338,17 +501,7 @@ def _mhc_coeff_plan(
         return False, 0, 0
     use_atomic = mode != "mt_only"
     is_p2 = mode.startswith("p2")
-    slice_cols = {
-        "s32": 32,
-        "s64": 64,
-        "s128": 128,
-        "mt_only": 128,
-        "p2": 128,
-        "p2_s64": 64,
-        "p2_prepack": 128,
-        "p2_prepack_s64": 64,
-        "p2_prepack_s256": 256,
-    }[mode]
+    slice_cols = _mhc_coeff_slice_for_groups(mode, groups)
     if hidden % slice_cols != 0:
         return False, 0, 0
     if groups <= 1:
@@ -363,7 +516,7 @@ def _mhc_coeff_plan(
     cfg_cap = (
         max_m_tiles_override
         if max_m_tiles_override is not None
-        else _mhc_coeff_max_m_tiles(mode)
+        else _mhc_coeff_max_m_tiles(mode, slice_cols)
     )
     target = hw_cap if cfg_cap == 0 else min(hw_cap, cfg_cap)
     target = max(1, min(target, groups))
@@ -400,6 +553,7 @@ def _coefficients_mma_p2_kernel(
     slice_cols: int = MMA_SLICE,
     prepacked: bool = False,
     use_pdl: bool = False,
+    bf16_1x: bool = False,
 ):
     """`CoefficientsMmaP2` compiled for a device, variant, slice width & packing mode."""
     with torch.accelerator.device_index(device_index):
@@ -410,6 +564,7 @@ def _coefficients_mma_p2_kernel(
                 slice_cols=slice_cols,
                 prepacked=prepacked,
                 use_pdl=use_pdl,
+                bf16_1x=bf16_1x,
             ),
             *(Int64(0),) * 12,
             Int32(1),
@@ -426,9 +581,22 @@ FUSED_MAX_ROWS = 1536
 
 FUSED_MAX_ROW_GROUPS = FUSED_MAX_ROWS // ROW_GROUP
 
+FUSED_MAX_ROWS_CEILING = 2048
+
 TAIL_P2_MAX_ROWS = 768
 
 FUSED_MIN_ROWS_SINGLE_CHUNK = 128
+
+
+def _fused_max_rows() -> int:
+    """Effective row ceiling per SM120 fused prefill mHC launch.
+
+    Defaults to `FUSED_MAX_ROWS = 1536`; raising via
+    `VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS=2048` lets `M=2048` prefill steps
+    execute as a single 2-kernel boundary (`20.97 MB` collapsed scratch in
+    SM120's `128 MiB` L2) instead of 2x1024 (4 kernels).
+    """
+    return int(envs.VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS)
 
 
 def _prefill_mhc_prenorm_mode() -> str:
@@ -620,6 +788,17 @@ _FUSED_CTYPES_SPEC = (
 
 _FUSED_BOX_SPEC = (Int64,) * 5 + (Int32,) + (Int64,) * 5 + (Int32, Int32, cuda.CUstream)
 
+_FUSED_EXTRAS_CTYPES_SPEC = (
+    (ctypes.c_int64,) * 7
+    + (ctypes.c_int32,)
+    + (ctypes.c_int64,) * 5
+    + (ctypes.c_int32, ctypes.c_int32, ctypes.c_uint64)
+)
+
+_FUSED_EXTRAS_BOX_SPEC = (
+    (Int64,) * 7 + (Int32,) + (Int64,) * 5 + (Int32, Int32, cuda.CUstream)
+)
+
 _FINISH_CTYPES_SPEC = (
     (ctypes.c_int64,) * 12
     + (ctypes.c_int32, ctypes.c_int32)
@@ -656,6 +835,24 @@ def _post_prenorm_fused_mma_launcher(
         device_index, hidden, write_aux, slice_cols, bf16_1x, late_pdl
     )
     return _FastCuteLauncher(device_index, fn, _FUSED_CTYPES_SPEC, _FUSED_BOX_SPEC)
+
+
+@cache
+def _post_prenorm_fused_mma_extras_launcher(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    write_aux: bool = False,
+    slice_cols: int = MMA_SLICE,
+    bf16_1x: bool = True,
+    late_pdl: bool = False,
+) -> _FastCuteLauncher:
+    fn = _post_prenorm_fused_mma_extras_kernel(
+        device_index, hidden, num_x_extras, write_aux, slice_cols, bf16_1x, late_pdl
+    )
+    return _FastCuteLauncher(
+        device_index, fn, _FUSED_EXTRAS_CTYPES_SPEC, _FUSED_EXTRAS_BOX_SPEC
+    )
 
 
 @cache
@@ -713,6 +910,37 @@ def _post_prenorm_fused_mma_kernel(
 
 
 @cache
+def _post_prenorm_fused_mma_extras_kernel(
+    device_index: int,
+    hidden: int,
+    num_x_extras: int,
+    write_aux: bool = False,
+    slice_cols: int = MMA_SLICE,
+    bf16_1x: bool = True,
+    late_pdl: bool = False,
+):
+    """SM120 `PostPrenormFusedMmaExtras` fusing 1 or 2 BF16 extra inputs."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            PostPrenormFusedMmaExtras(
+                hidden,
+                num_x_extras=num_x_extras,
+                write_aux=write_aux,
+                slice_cols=slice_cols,
+                bf16_1x=bf16_1x,
+                min_blocks=2,
+                late_pdl=late_pdl,
+            ),
+            *(Int64(0),) * 7,
+            Int32(4),
+            *(Int64(0),) * 5,
+            Int32(1),
+            Int32(1),
+            _fake_stream(),
+        )
+
+
+@cache
 def _collapse_norm_stats_finish_kernel(
     device_index: int,
     hidden: int,
@@ -738,27 +966,36 @@ def _collapse_norm_stats_finish_kernel(
 
 
 @cache
-def _prenorm_accum_buf(device_index: int) -> torch.Tensor:
-    """Dedicated per-device self-resetting FP32 accumulator (`192 KB`, L2-hot,
-    supports up to `FUSED_MAX_ROWS = 1536`) isolated from Decode's
-    `_accum_buf_p2`."""
+def _prenorm_accum_buf_sized(device_index: int, max_rows: int) -> torch.Tensor:
     return torch.zeros(
-        (FUSED_MAX_ROW_GROUPS, P2_ACCUM_GROUP_FLOATS),
+        (max_rows // ROW_GROUP, P2_ACCUM_GROUP_FLOATS),
         dtype=torch.float32,
         device=torch.device("cuda", device_index),
     )
 
 
+def _prenorm_accum_buf(device_index: int) -> torch.Tensor:
+    """Dedicated per-device self-resetting FP32 accumulator (`192 KB` at 1536,
+    `256 KB` at 2048, L2-hot) isolated from Decode's `_accum_buf_p2`."""
+    return _prenorm_accum_buf_sized(device_index, _fused_max_rows())
+
+
 @cache
-def _collapsed_scratch_buf(device_index: int, hidden: int) -> torch.Tensor:
-    """Per-device L2-hot reusable `(FUSED_MAX_ROWS, hidden)` BF16 scratch
-    (`15.7 MB` at `hidden=5120`, `10.49 MB` touched per `M=1024` chunk) bridging
-    `PostPrenormFusedMma` and `CollapseNormStatsFinish`."""
+def _collapsed_scratch_buf_sized(
+    device_index: int, hidden: int, max_rows: int
+) -> torch.Tensor:
     return torch.empty(
-        (FUSED_MAX_ROWS, hidden),
+        (max_rows, hidden),
         dtype=torch.bfloat16,
         device=torch.device("cuda", device_index),
     )
+
+
+def _collapsed_scratch_buf(device_index: int, hidden: int) -> torch.Tensor:
+    """Per-device L2-hot reusable `(max_rows, hidden)` BF16 scratch (`15.7 MB`
+    at 1536, `20.97 MB` at 2048 for `hidden=5120`) bridging
+    `PostPrenormFusedMma` and `CollapseNormStatsFinish`."""
+    return _collapsed_scratch_buf_sized(device_index, hidden, _fused_max_rows())
 
 
 @cache

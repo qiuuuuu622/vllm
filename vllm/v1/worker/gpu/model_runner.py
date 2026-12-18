@@ -107,6 +107,7 @@ from vllm.v1.worker.gpu import pcp_manager as pcp
 from vllm.v1.worker.gpu.async_utils import (
     AsyncCacheOnlyOutput,
     AsyncOutput,
+    AsyncOutputD2HPool,
     AsyncPoolingOutput,
     StepTimingCollector,
     new_d2h_stream,
@@ -390,6 +391,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self._query_start_loc_h2d_pool = PinnedH2DBufferPool(
             self.max_num_reqs + 1, dtype=torch.int32
+        )
+        # Pre-allocated read-only request-index buffers for draft-free steps
+        # (avoids per-step torch.arange/torch.zeros GPU allocs on prefill).
+        self._arange_reqs_np = np.arange(self.max_num_reqs + 1, dtype=np.int32)
+        self._arange_reqs_np.flags.writeable = False
+        self._arange_reqs_i32 = torch.arange(
+            self.max_num_reqs + 1, device=self.device, dtype=torch.int32
+        )
+        self._zeros_reqs_i32 = torch.zeros(
+            self.max_num_reqs, device=self.device, dtype=torch.int32
+        )
+        # Opt-in pre-allocated pinned D2H ring buffers + reusable CUDA events
+        # for AsyncOutput (avoids per-step CachingHostAllocator / cudaHostAlloc
+        # and cudaEventCreate/Destroy churn on the hot path).
+        self._async_output_d2h_pool: AsyncOutputD2HPool | None = (
+            AsyncOutputD2HPool(
+                ring_size=max(4, vllm_config.max_concurrent_batches + 2),
+                max_num_reqs=self.max_num_reqs,
+                max_sampled_cols=self.num_speculative_steps + 1,
+            )
+            if (
+                envs.VLLM_ASYNC_OUTPUT_POOLED_D2H
+                and not current_platform.is_confidential_compute()
+            )
+            else None
         )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
@@ -1733,14 +1759,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_reqs + 1, device=self.device, dtype=torch.int32
-            )
+            arange_np = getattr(self, "_arange_reqs_np", None)
+            if arange_np is not None and num_reqs + 1 <= arange_np.shape[0]:
+                cu_num_logits_np = arange_np[: num_reqs + 1]
+            else:
+                cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+            arange_gpu = getattr(self, "_arange_reqs_i32", None)
+            if (
+                arange_gpu is not None
+                and num_reqs + 1 <= arange_gpu.shape[0]
+                and arange_gpu.device == self.device
+            ):
+                cu_num_logits = arange_gpu[: num_reqs + 1]
+            else:
+                cu_num_logits = torch.arange(
+                    num_reqs + 1, device=self.device, dtype=torch.int32
+                )
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(
-                num_reqs, dtype=torch.int32, device=self.device
-            )
+            zeros_gpu = getattr(self, "_zeros_reqs_i32", None)
+            if (
+                zeros_gpu is not None
+                and num_reqs <= zeros_gpu.shape[0]
+                and zeros_gpu.device == self.device
+            ):
+                expanded_local_pos = zeros_gpu[:num_reqs]
+            else:
+                expanded_local_pos = torch.zeros(
+                    num_reqs, dtype=torch.int32, device=self.device
+                )
         else:
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
             if num_draft_tokens_per_req is None:
@@ -2270,9 +2316,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         scheduler_config = getattr(self, "scheduler_config", None)
         extra_dp_sync_values = (
             self.model_state.get_extra_dp_sync_values(
-                batch_req_state, num_toks, dummy_run
+                batch_req_state,
+                num_toks,
+                dummy_run,
+                num_computed_tokens_np=self.req_states.num_computed_tokens_np,
             )
-            if self.dp_size > 1 and self.pcp_manager is None and not is_profile
+            if (
+                self.dp_size > 1
+                and self.pcp_manager is None
+                and not is_profile
+                and context_len == 0
+            )
             else None
         )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
@@ -2861,6 +2915,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            d2h_pool=getattr(self, "_async_output_d2h_pool", None),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

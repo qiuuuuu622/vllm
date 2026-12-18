@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sized
 from concurrent.futures import Future
 from multiprocessing import Lock
 from typing import Any
@@ -25,6 +26,25 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOu
 from vllm.v1.serial_utils import run_method
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
+# Default microsecond sleep between cudaEventQuery polls in
+# `_PollingAsyncOutputFuture.wait_briefly()` when
+# `VLLM_ASYNC_OUTPUT_POLL_SLEEP_US` is unset (< 0).
+_DEFAULT_UNIPROC_POLL_SLEEP_US = 50
+
+
+def _yield_cpu() -> None:
+    if hasattr(os, "sched_yield"):
+        os.sched_yield()
+    else:
+        time.sleep(0)
+
+
+def _supports_async_poll(output: AsyncModelRunnerOutput) -> bool:
+    inner = getattr(output, "_output", None)
+    if isinstance(inner, AsyncModelRunnerOutput):
+        return _supports_async_poll(inner)
+    return callable(getattr(output, "is_ready", None))
+
 
 class AsyncOutputFuture(Future):
     def __init__(self, async_output: AsyncModelRunnerOutput, single_value: bool):
@@ -32,17 +52,70 @@ class AsyncOutputFuture(Future):
         self.single_value = single_value
         super().__init__()
 
-    def result(self, timeout=None):
-        if timeout is not None:
-            raise RuntimeError("timeout not implemented")
-
+    def _resolve(self) -> None:
         if not super().done():
             try:
                 output = self.async_output.get_output()
                 self.set_result(output if self.single_value else [output])
             except Exception as e:
                 self.set_exception(e)
+
+    def result(self, timeout=None):
+        if timeout is not None:
+            raise RuntimeError("timeout not implemented")
+
+        self._resolve()
         return super().result()
+
+
+class _PollingAsyncOutputFuture(AsyncOutputFuture):
+    """Non-blocking polling variant of `AsyncOutputFuture` for `EngineCoreProc`.
+
+    Exposes `poll()` and `wait_briefly(pending, deadline)` so
+    `EngineCoreProc._handle_inputs_while_waiting()` can ingest incoming
+    ADD/ABORT requests concurrently while the GPU executes prior steps, and
+    settle outputs once `cudaEventQuery` reports completion without entering a
+    blocking `cudaEventSynchronize` call.
+    """
+
+    def __init__(
+        self,
+        async_output: AsyncModelRunnerOutput,
+        single_value: bool,
+        poll_sleep_us: int,
+    ):
+        super().__init__(async_output, single_value)
+        self._poll_sleep_s = poll_sleep_us * 1e-6 if poll_sleep_us > 0 else 0.0
+
+    def poll(self) -> bool:
+        if super().done():
+            return True
+        try:
+            if not self.async_output.is_ready():  # type: ignore[attr-defined]
+                return False
+        except Exception:
+            # Surface device errors via get_output() in _resolve().
+            pass
+        self._resolve()
+        return True
+
+    def wait_briefly(self, pending: Sized, deadline: float) -> None:
+        monotonic = time.monotonic
+        sleep_s = self._poll_sleep_s
+        is_ready = self.async_output.is_ready  # type: ignore[attr-defined]
+        while not pending and monotonic() < deadline:
+            try:
+                if is_ready():
+                    return
+            except Exception:
+                return
+            if sleep_s > 0.0:
+                remaining = deadline - monotonic()
+                if remaining <= 0.0:
+                    return
+                time.sleep(min(sleep_s, remaining))
+            else:
+                _yield_cpu()
 
 
 class UniProcExecutor(Executor):
@@ -105,6 +178,13 @@ class UniProcExecutor(Executor):
         try:
             result = run_method(self.driver_worker, method, args, kwargs)
             if isinstance(result, AsyncModelRunnerOutput):
+                if envs.VLLM_UNIPROC_ASYNC_OUTPUT_POLL and _supports_async_poll(result):
+                    poll_sleep_us = envs.VLLM_ASYNC_OUTPUT_POLL_SLEEP_US
+                    if poll_sleep_us < 0:
+                        poll_sleep_us = _DEFAULT_UNIPROC_POLL_SLEEP_US
+                    return _PollingAsyncOutputFuture(
+                        result, single_value, poll_sleep_us
+                    )
                 return AsyncOutputFuture(result, single_value)
             future = Future[Any]()
             future.set_result(result if single_value else [result])

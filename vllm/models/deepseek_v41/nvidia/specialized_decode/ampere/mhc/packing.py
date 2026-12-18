@@ -14,7 +14,9 @@ from .common import (
 )
 from .kernels import (
     _mhc_coeff_mode,
+    _mhc_coeff_p2_bf16_1x,
     _mhc_coeff_p2_flags,
+    _mhc_coeff_p2_slices,
 )
 
 
@@ -33,7 +35,7 @@ def pack_mhc_fn(fn: torch.Tensor, slice_cols: int = MMA_SLICE) -> torch.Tensor:
     (int32/uint32 words, identical byte footprint `1.97 MB` at `hidden=5120`,
     zero precision loss vs `CoefficientsMma`)."""
     assert fn.ndim == 2 and fn.shape[0] == MIXES and fn.dtype == torch.float32
-    assert slice_cols in (64, MMA_SLICE, 256)
+    assert slice_cols in (32, 64, MMA_SLICE, 256)
     assert fn.shape[1] % (HC * slice_cols) == 0
     hidden = fn.shape[1] // HC
     ctas = hidden // slice_cols
@@ -69,7 +71,7 @@ def pack_mhc_fn_bf16(fn: torch.Tensor, slice_cols: int = MMA_SLICE) -> torch.Ten
     (int32/uint32 words, `0.98 MB` at `hidden=5120`, bit-exact to
     `pack_mhc_fn(fn, slice_cols)[..., :2]`)."""
     assert fn.ndim == 2 and fn.shape[0] == MIXES and fn.dtype == torch.float32
-    assert slice_cols in (64, MMA_SLICE, 256)
+    assert slice_cols in (32, 64, MMA_SLICE, 256)
     assert fn.shape[1] % (HC * slice_cols) == 0
     hidden = fn.shape[1] // HC
     ctas = hidden // slice_cols
@@ -149,16 +151,30 @@ def _get_or_pack_mhc_fn(
 
 
 def prepack_mhc_fn(
-    fn: torch.Tensor, slice_cols: int | None = None
+    fn: torch.Tensor,
+    slice_cols: int | None = None,
+    *,
+    bf16_1x: bool | None = None,
 ) -> torch.Tensor | None:
-    """Eagerly pre-pack `fn` into the P2 cache (optional; otherwise lazy on warmup)."""
+    """Eagerly pre-pack `fn` into the P2 cache (optional; otherwise lazy on warmup).
+
+    For dynamic `p2_prepack[_bf16]_auto` modes (`slice_cols is None`), packs
+    all active slice widths `(32, 64, 128)` up front so CUDA graph captures
+    never miss the cache across any batch-size bucket.
+    """
     if slice_cols is None:
         mode = _mhc_coeff_mode()
         is_p2, use_prepack = _mhc_coeff_p2_flags(mode)
         if not (is_p2 and use_prepack):
             return None
-        slice_cols = {"p2_prepack": 128, "p2_prepack_s64": 64, "p2_prepack_s256": 256}[
-            mode
-        ]
-    packed, _ = _get_or_pack_mhc_fn(fn, slice_cols)
+        use_bf16 = _mhc_coeff_p2_bf16_1x(mode) if bf16_1x is None else bf16_1x
+        packer = _get_or_pack_mhc_fn_bf16 if use_bf16 else _get_or_pack_mhc_fn
+        last: torch.Tensor | None = None
+        for sc in _mhc_coeff_p2_slices(mode):
+            if fn.ndim == 2 and fn.shape[1] % (HC * sc) == 0:
+                last, _ = packer(fn, sc)
+        return last
+    use_bf16 = False if bf16_1x is None else bf16_1x
+    packer = _get_or_pack_mhc_fn_bf16 if use_bf16 else _get_or_pack_mhc_fn
+    packed, _ = packer(fn, slice_cols)
     return packed

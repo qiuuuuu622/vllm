@@ -8,13 +8,16 @@ from typing import Any
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.kernels.linear.mxfp8.b12x_bmm import (
+    _TP8_FUSED_WO_A_MAX_UNFUSED_ROWS,
     PackedGroupedMxfp8Weight,
     _run_grouped_dense_gemm,
+    _run_single_group_dense_gemm,
+    _single_group_inv_rope_target,
     apply_b12x_mxfp8_inv_rope,
 )
-from vllm.utils.b12x import get_b12x_wo_mxfp8
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
 )
@@ -25,6 +28,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
+from vllm.utils.b12x import get_b12x_gemm, get_b12x_wo_mxfp8
 
 
 def _fused_wo_a_max_tokens(layer: nn.Module) -> int:
@@ -92,8 +96,9 @@ def register_dsv41_o_proj_warmup(layer: nn.Module) -> None:
 
 
 def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
-    """Whether multi-group b12x MXFP8 `wo_a` can hand pre-swizzled MXFP8
-    activations directly to `wo_b`, skipping BF16 transpose copy and `wo_b`'s
+    """Whether b12x MXFP8 `wo_a` (multi-group `PackedGroupedMxfp8Weight` or
+    single-group Pure-TP8 `MXFP8LinearWeight`) can hand pre-swizzled MXFP8
+    activations directly to `wo_b`, skipping BF16 materialization and `wo_b`'s
     separate MXFP8 row-quantization launch."""
     _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS = max(SM12X_DECODE_GEMV.max_rows, 32)
     if num_tokens <= _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS:
@@ -105,19 +110,102 @@ def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
     packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
     packed_b = getattr(wo_b, "b12x_mxfp8_packed_weight", None)
     if (
-        not isinstance(packed_a, PackedGroupedMxfp8Weight)
+        packed_a is None
         or packed_b is None
         or getattr(wo_a, "bias", None) is not None
         or not getattr(wo_b, "prequantized_input", False)
         or getattr(wo_b, "requires_unquantized_input", False)
+        or not getattr(wo_b, "input_is_parallel", True)
     ):
         return False
-    total_k = packed_a.num_groups * packed_a.out_features
+    if isinstance(packed_a, PackedGroupedMxfp8Weight):
+        total_k = packed_a.num_groups * packed_a.out_features
+        return (
+            packed_a.num_groups > 1
+            and packed_a.out_features % 128 == 0
+            and getattr(packed_b, "in_features", None) == total_k
+            and getattr(packed_b, "padded_in_features", None) == total_k
+        )
+    if (
+        not envs.VLLM_TP8_FUSED_WO_A_MXFP8
+        or num_tokens <= _TP8_FUSED_WO_A_MAX_UNFUSED_ROWS
+        or getattr(layer, "n_local_groups", None) != 1
+    ):
+        return False
+    in_a = getattr(packed_a, "in_features", None)
+    padded_in_a = getattr(packed_a, "padded_in_features", None)
+    out_a = getattr(packed_a, "out_features", None)
     return (
-        packed_a.num_groups > 1
+        isinstance(in_a, int)
+        and isinstance(out_a, int)
+        and in_a == padded_in_a
+        and in_a % 128 == 0
+        and out_a % 128 == 0
+        and getattr(packed_b, "in_features", None) == out_a
+        and getattr(packed_b, "padded_in_features", None) == out_a
+    )
+
+
+def _can_consume_b12x_grouped_mxfp8_wo_a(layer: nn.Module) -> bool:
+    """Whether `layer.wo_a` can consume grouped `MXFP8Rows` (`8` groups of
+    width `4096`) directly via `_run_grouped_dense_gemm` for any `M >= 1`.
+
+    Unlike `_can_fuse_b12x_wo_a_to_wo_b`, this has no `M <= 32` floor: at
+    `M <= 32`, `dsv41_o_proj` runs `wo_a` on the pre-quantized `MXFP8Rows`
+    directly and emits BF16 `[M, G * N]` to `wo_b`, preserving `wo_b`'s
+    `decode_gemv` (`M <= 24`) / low-M fast paths.
+    """
+    wo_a = getattr(layer, "wo_a", None)
+    if wo_a is None:
+        return False
+    packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    if (
+        not isinstance(packed_a, PackedGroupedMxfp8Weight)
+        or getattr(wo_a, "bias", None) is not None
+        or getattr(wo_a, "requires_unquantized_input", False)
+    ):
+        return False
+    return (
+        packed_a.num_groups == 8
+        and packed_a.in_features == 4096
         and packed_a.out_features % 128 == 0
-        and getattr(packed_b, "in_features", None) == total_k
-        and getattr(packed_b, "padded_in_features", None) == total_k
+        and get_b12x_wo_mxfp8() is not None
+        and get_b12x_gemm() is not None
+    )
+
+
+def _can_consume_b12x_single_mxfp8_wo_a(layer: nn.Module, num_tokens: int) -> bool:
+    """Whether single-group (Pure-TP8, H=8) `layer.wo_a` can consume pre-quantized
+    `MXFP8Rows` (`1` group of width `4096`) directly via `_run_single_group_dense_gemm`.
+
+    Strictly requires `num_tokens > SM12X_DECODE_GEMV.max_rows` (24) so small-M
+    Pure-TP8 decode keeps the fused inv-RoPE FP8 `_wo_a_decode_gemv` fast path.
+    """
+    if num_tokens <= SM12X_DECODE_GEMV.max_rows:
+        return False
+    if getattr(layer, "n_local_groups", None) != 1:
+        return False
+    wo_a = getattr(layer, "wo_a", None)
+    if wo_a is None:
+        return False
+    packed_a = getattr(wo_a, "b12x_mxfp8_packed_weight", None)
+    if (
+        packed_a is None
+        or isinstance(packed_a, PackedGroupedMxfp8Weight)
+        or getattr(wo_a, "bias", None) is not None
+        or getattr(wo_a, "requires_unquantized_input", False)
+    ):
+        return False
+    if get_b12x_wo_mxfp8() is None:
+        return False
+    return (
+        _single_group_inv_rope_target(
+            packed_a,
+            heads_per_group=8,
+            nope_dim=448,
+            rope_dim=64,
+        )
+        is not None
     )
 
 
@@ -155,24 +243,39 @@ def dsv41_o_proj(
         # m_pad rows.
         tokens = int(getattr(rows_values, "_m16_logical_m", rows_values.shape[0]))
         if tokens == 0:
+            out_width = (
+                packed_a.num_groups * packed_a.out_features
+                if isinstance(packed_a, PackedGroupedMxfp8Weight)
+                else packed_a.out_features
+            )
             z_empty = rows_values.new_empty(
-                (0, packed_a.num_groups * packed_a.out_features),
+                (0, out_width),
                 dtype=torch.bfloat16,
             )
             return wo_b_proj(z_empty)
         use_mma_out = use_default_wo_b and _can_fuse_b12x_wo_a_to_wo_b(layer, tokens)
-        z_out = _run_grouped_dense_gemm(
-            mxfp8_rows,
-            packed_a,
-            tokens=tokens,
-            out_dtype=torch.bfloat16,
-            return_mxfp8_mma=use_mma_out,
-        )
+        if isinstance(packed_a, PackedGroupedMxfp8Weight):
+            z_out = _run_grouped_dense_gemm(
+                mxfp8_rows,
+                packed_a,
+                tokens=tokens,
+                out_dtype=torch.bfloat16,
+                return_mxfp8_mma=use_mma_out,
+            )
+        else:
+            z_out = _run_single_group_dense_gemm(
+                mxfp8_rows,
+                packed_a,
+                tokens=tokens,
+                out_dtype=torch.bfloat16,
+                return_mxfp8_mma=use_mma_out,
+                scales_clean=bool(getattr(rows_values, "_m16_scales_clean", False)),
+            )
         if isinstance(z_out, QuantizedActivation):
             return wo_b_proj(z_out)
-        if use_mma_out:
-            return wo_b_proj(z_out)
-        return wo_b_proj(z_out.flatten(1))
+        if isinstance(z_out, torch.Tensor) and z_out.ndim == 3:
+            return wo_b_proj(z_out.flatten(1))
+        return wo_b_proj(z_out)
     o = attn_out[:, : layer.n_local_heads, :]
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
     if 1 <= o.shape[0] <= _fused_wo_a_max_tokens(layer) and _can_fuse_wo_a(layer):

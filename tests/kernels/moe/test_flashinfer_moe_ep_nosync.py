@@ -397,6 +397,119 @@ class _FakeFlashInfer:
                 weights.w2_scale.clone(),
             )
 
+        @dataclasses.dataclass(frozen=True)
+        class TransformedCakeMegaWeights:
+            w1_fp4: torch.Tensor
+            w1_sfb: torch.Tensor
+            w2_fp4: torch.Tensor
+            w2_sfb: torch.Tensor
+            w1_b8: torch.Tensor
+            w2_b8: torch.Tensor
+
+        class FakeNosyncSublayer:
+            def __init__(self, limit: int) -> None:
+                self.limit = limit
+                self.warmed_up = False
+                self.calls: list[Any] = []
+                self._staged: Any = None
+
+            def warmup(self) -> None:
+                self.warmed_up = True
+
+            def stage_inputs(self, tensors, *, compile_tokens_per_rank=None):
+                self._staged = tensors
+                self.calls.append((tensors, compile_tokens_per_rank))
+
+            def compute_staged(self, *, output):
+                output.copy_(self._staged.hidden_states * 3)
+                return output
+
+        class FakeCakeBase:
+            def __init__(self, transformed: TransformedCakeMegaWeights) -> None:
+                self._transformed = transformed
+                self.warmed_up = False
+                self.calls: list[Any] = []
+                self._staged: Any = None
+
+            def get_transformed_weights(self) -> TransformedCakeMegaWeights:
+                return self._transformed
+
+            def warmup(self) -> None:
+                self.warmed_up = True
+
+            def stage_inputs(
+                self,
+                tensors,
+                *,
+                compile_tokens_per_rank=None,
+                rows_by_rank=None,
+            ):
+                self._staged = tensors
+                self.calls.append((tensors, compile_tokens_per_rank, rows_by_rank))
+
+            def compute_staged(self, *, output):
+                output.copy_(self._staged.hidden_states * 5)
+                return output
+
+        class MoEEpNosyncLayer:
+            def __init__(
+                self, bootstrap, fleet_params, weights, backend, nosync_options
+            ):
+                self.args = (bootstrap, fleet_params, weights, backend, nosync_options)
+                self._transformed = TransformedCakeMegaWeights(
+                    w1_fp4=weights.w13.clone(),
+                    w1_sfb=weights.w13_scale.clone(),
+                    w2_fp4=weights.w2.clone(),
+                    w2_sfb=weights.w2_scale.clone(),
+                    w1_b8=torch.empty(0, dtype=torch.uint8),
+                    w2_b8=torch.empty(0, dtype=torch.uint8),
+                )
+                self.base = FakeCakeBase(self._transformed)
+                self.nosync: FakeNosyncSublayer | None = None
+                self._limit = nosync_options.max_tokens_per_rank
+                self._staged: Any = None
+                self.warmed_up = False
+                self.disable_nosync_on_warmup = False
+                outer.layers.append(self)
+
+            def warmup(self) -> None:
+                self.warmed_up = True
+                self.base.warmup()
+                if not self.disable_nosync_on_warmup:
+                    self.nosync = FakeNosyncSublayer(self._limit)
+
+            def stage_inputs(
+                self,
+                tensors,
+                *,
+                compile_tokens_per_rank=None,
+                rows_by_rank=None,
+            ) -> None:
+                use_nosync = (
+                    self.nosync is not None
+                    and compile_tokens_per_rank is not None
+                    and compile_tokens_per_rank <= self._limit
+                )
+                if use_nosync:
+                    self._staged = self.nosync
+                    self.nosync.stage_inputs(
+                        tensors, compile_tokens_per_rank=compile_tokens_per_rank
+                    )
+                else:
+                    self._staged = self.base
+                    self.base.stage_inputs(
+                        tensors,
+                        compile_tokens_per_rank=compile_tokens_per_rank,
+                        rows_by_rank=rows_by_rank,
+                    )
+
+            def compute_staged(self, *, output):
+                return self._staged.compute_staged(output=output)
+
+        def moe_ep_layer(bootstrap, fleet_params, weights, *, backend, nosync=None):
+            assert nosync is not None
+            return MoEEpNosyncLayer(bootstrap, fleet_params, weights, backend, nosync)
+
         record = lambda **kwargs: SimpleNamespace(**kwargs)  # noqa: E731
         self.module = types.ModuleType("flashinfer.moe_ep")
         self.module.__dict__.update(
@@ -404,9 +517,13 @@ class _FakeFlashInfer:
             FleetParams=record,
             MegaConfig=record,
             MoEEpTensors=record,
+            NosyncOptions=record,
             PrequantizedMoEWeights=record,
+            Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig=record,
             Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig=record,
+            MoEEpLayer=moe_ep_layer,
             MoEEpMegaLayer=MoEEpMegaLayer,
+            MoEEpNosyncLayer=MoEEpNosyncLayer,
             preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights=preprocess,
         )
 
@@ -639,3 +756,349 @@ def test_legacy_megakernel_config_without_activation_param(flashinfer):
     kernel = flashinfer.layers[0].args[3].megakernel
     assert isinstance(kernel, LegacyConfig)
     assert kernel.transport == "auto"
+
+
+def test_unified_hybrid_env_unlocks_non_pd_instances(monkeypatch):
+    """`VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED=1` unlocks unified (non-P/D)
+    instances without requiring CLI `--kernel-config`, while `=0` keeps the
+    existing P/D decode-only gate intact."""
+    parallel = SimpleNamespace(use_ubatching=False, enable_elastic_ep=False)
+    vllm_config = SimpleNamespace(
+        kernel_config=KernelConfig(),
+        parallel_config=parallel,
+        kv_transfer_config=None,
+    )
+    monkeypatch.setenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED", "0")
+    assert nosync.nosync_settings(vllm_config) is None
+
+    monkeypatch.setenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED", "1")
+    monkeypatch.delenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS", raising=False)
+    monkeypatch.delenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC", raising=False)
+    monkeypatch.delenv(
+        "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE", raising=False
+    )
+    settings = nosync.nosync_settings(vllm_config)
+    assert settings == nosync.NosyncSettings(
+        transport="auto",
+        max_tokens_per_rank=64,
+        activation="mxfp8",
+        unified_hybrid=True,
+        cake_max_rows=512,
+        cake_return_codec="bf16",
+        cake_transport_table="",
+    )
+    assert settings.resolved_cake_transport_table == "auto"
+    assert settings.uses_gin
+
+    monkeypatch.setenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS", "512")
+    monkeypatch.setenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS", "1536")
+    monkeypatch.setenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC", "int8")
+    monkeypatch.setenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE", "all_lsa")
+    vllm_config.kernel_config = KernelConfig(
+        flashinfer_moe_ep_nosync=True,
+        flashinfer_moe_ep_nosync_transport="nic",
+        flashinfer_moe_ep_nosync_activation="mxfp4",
+    )
+    settings = nosync.nosync_settings(vllm_config)
+    assert settings is not None
+    assert settings.max_tokens_per_rank == 224  # clamped to nosync limit
+    assert settings.cake_max_rows == 1536
+    assert settings.cake_return_codec == "int8"
+    assert settings.resolved_cake_transport_table == "all_lsa"
+    assert settings.activation == "mxfp4"
+    assert not settings.uses_gin
+
+
+@pytest.mark.parametrize(
+    ("moe_kwargs", "settings_kwargs", "spans_hosts", "expected"),
+    [
+        # Valid SM120 single-node EP8 DSv4.1-Flash unified deployments
+        ({"ep_size": 8, "dp_size": 8, "intermediate_size": 1536}, {}, False, None),
+        ({"ep_size": 8, "dp_size": 8, "swiglu_limit": None}, {}, False, None),
+        (
+            {"ep_size": 8, "dp_size": 8},
+            {"cake_max_rows": 1536, "cake_return_codec": "int8"},
+            False,
+            None,
+        ),
+        # Cake geometry & config rejections
+        (
+            {"ep_size": 1, "dp_size": 2, "num_experts": 64},
+            {},
+            False,
+            "at least 2",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8, "hidden_dim": 5376},
+            {},
+            False,
+            "multiple of 512",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8, "hidden_dim": 7936},
+            {},
+            False,
+            "up to 7680",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8, "num_experts": 1088},
+            {},
+            False,
+            "at most 1024",
+        ),
+        (
+            {"ep_size": 4, "dp_size": 4, "num_experts": 544},
+            {},
+            False,
+            "at most 128",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8, "swiglu_limit": 10.5},
+            {},
+            False,
+            "non-negative integer",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8},
+            {"cake_return_codec": "fp8"},
+            False,
+            "return_codec",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8},
+            {"cake_transport_table": "bogus"},
+            False,
+            "transport_table",
+        ),
+        (
+            {"ep_size": 8, "dp_size": 8},
+            {"cake_transport_table": "all_lsa"},
+            True,
+            "across hosts",
+        ),
+    ],
+)
+def test_unified_hybrid_deployment_checks(
+    moe_kwargs, settings_kwargs, spans_hosts, expected
+):
+    moe = _moe(**moe_kwargs)
+    settings = nosync.NosyncSettings(
+        transport="auto",
+        max_tokens_per_rank=64,
+        unified_hybrid=True,
+        **settings_kwargs,
+    )
+    reasons = nosync.deployment_unsupported_reasons(
+        moe, settings, capability=(12, 0), spans_hosts=spans_hosts
+    )
+    if expected is None:
+        assert reasons == ()
+    else:
+        assert len(reasons) == 1 and expected in reasons[0], reasons
+
+
+def test_unified_hybrid_runtime_prerequisites(monkeypatch):
+    hybrid = nosync.NosyncSettings(
+        transport="auto", max_tokens_per_rank=64, unified_hybrid=True
+    )
+    hybrid_lsa = dataclasses.replace(hybrid, cake_transport_table="all_lsa")
+    monkeypatch.setattr(nosync, "has_flashinfer_moe_ep_nosync_hybrid", lambda: False)
+    monkeypatch.setattr(nosync, "_get_runtime_nccl_version", lambda: 23007)
+    monkeypatch.setattr(
+        torch.distributed,
+        "ProcessGroupNCCL",
+        type("ProcessGroupNCCL", (), {"_comm_ptr": None}),
+        raising=False,
+    )
+    assert "MoEEpNosyncLayer" in nosync.runtime_unsupported_reasons(hybrid)[0]
+
+    monkeypatch.setattr(nosync, "has_flashinfer_moe_ep_nosync_hybrid", lambda: True)
+    assert nosync.runtime_unsupported_reasons(hybrid) == ()
+    # all_lsa does not require GIN / NCCL Device API
+    monkeypatch.setattr(nosync, "_get_runtime_nccl_version", lambda: 22803)
+    assert nosync.runtime_unsupported_reasons(hybrid_lsa) == ()
+
+
+def test_unified_hybrid_construction_binding_warmup_and_dispatch(
+    monkeypatch, flashinfer
+):
+    """Unified hybrid builds `MoEEpLayer(cake + NosyncOptions)` with raw
+    `PrequantizedMoEWeights`, rebinds `TransformedCakeMegaWeights` releasing
+    checkpoint storage, warms both cake and nosync sublayers, and dispatches
+    via `stage_inputs(..., compile_tokens_per_rank=..., rows_by_rank=...)` +
+    `compute_staged(output=...)` for both FULL Decode CG (`nosync`) and
+    Piecewise Prefill CG / eager (`cake` + tail `nosync`)."""
+    moe = _moe(
+        ep_size=4,
+        dp_size=4,
+        num_experts=8,
+        hidden_dim=512,
+        intermediate_size=256,
+        swiglu_limit=10.0,
+        max_num_tokens=1536,
+    )
+    settings = nosync.NosyncSettings(
+        transport="auto",
+        max_tokens_per_rank=64,
+        unified_hybrid=True,
+        cake_max_rows=512,
+        cake_return_codec="bf16",
+    )
+    param_layer = _expert_layer(experts=2, hidden=512, intermediate=256)
+    names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    checkpoint = {
+        n: StorageWeakRef(getattr(param_layer, n).untyped_storage()) for n in names
+    }
+    raw_pack = nosync.prequantized_expert_weights(param_layer)
+    hybrid = nosync.FlashInferNosyncMoE(moe, settings, raw_pack)
+    assert flashinfer.preprocessed == []  # no standalone nosync preprocessing
+    assert hybrid.capacity == 512 and hybrid.nosync_capacity == 64
+
+    fi_layer = flashinfer.layers[0]
+    bootstrap, fleet, pack, backend, nosync_opts = fi_layer.args
+    assert (bootstrap.world_size, bootstrap.rank, bootstrap.device) == (4, 1, 1)
+    assert (
+        fleet.num_experts,
+        fleet.max_tokens_per_rank,
+        fleet.token_hidden_size,
+    ) == (8, 512, 512)
+    assert pack is raw_pack and backend.quantize_input
+    assert backend.megakernel.intermediate_size == 256
+    assert backend.megakernel.top_k == 6
+    assert backend.megakernel.swiglu_limit == 10
+    assert backend.megakernel.transport_table == "auto"
+    assert backend.megakernel.return_codec == "bf16"
+    assert nosync_opts.max_tokens_per_rank == 64
+    assert nosync_opts.transport is None
+    assert nosync_opts.activation == "mxfp8"
+
+    # Rebind transformed cake weights -> checkpoint storage is released.
+    tw = hybrid.transformed_weights()
+    assert nosync.expert_weight_bytes(tw) == sum(
+        t.nbytes for t in (tw.w1_fp4, tw.w2_fp4, tw.w1_sfb, tw.w2_sfb)
+    )
+    nosync.bind_expert_weights(param_layer, tw)
+    del raw_pack, pack, tw
+    fi_layer.args = ()
+    assert [checkpoint[n].expired() for n in names] == [True, True, True, True]
+
+    # Warmup syncs/barriers and warms BOTH base (cake) and nosync sublayer.
+    events: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(
+        torch.distributed, "barrier", lambda group: events.append(("barrier", group))
+    )
+    hybrid.warmup()
+    assert events == ["sync", ("barrier", "gloo"), "sync", ("barrier", "gloo")]
+    assert fi_layer.warmed_up and fi_layer.base.warmed_up
+    assert fi_layer.nosync is not None and fi_layer.nosync.warmed_up
+
+    # 1) FULL Decode CUDA Graph capture: M=48 <= 64 -> nosync, rows_by_rank=None.
+    capturing = [True]
+    context = SimpleNamespace(dp_metadata=None)
+    monkeypatch.setattr(
+        nosync,
+        "current_platform",
+        SimpleNamespace(is_current_stream_capturing=lambda: capturing[0]),
+    )
+    monkeypatch.setattr(nosync, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(nosync, "get_forward_context", lambda: context)
+
+    x_dec = torch.randn(48, 512, dtype=torch.bfloat16)
+    ids_dec = torch.randint(0, 8, (48, 6), dtype=torch.int32)
+    w_dec = torch.rand(48, 6, dtype=torch.bfloat16)
+    out_dec = hybrid.apply(x_dec, w_dec, ids_dec)
+    assert torch.equal(out_dec, x_dec * 3)  # nosync sublayer multiplier = 3
+    assert len(fi_layer.nosync.calls) == 1
+    assert fi_layer.nosync.calls[0][1] == 48
+    assert len(fi_layer.base.calls) == 0
+
+    # 2) Piecewise Prefill CG capture: M=1536, cake_max_rows=512 -> 3 cake chunks.
+    fi_layer.nosync.calls.clear()
+    x_pre = torch.randn(1536, 512, dtype=torch.bfloat16)
+    out_pre = hybrid.apply(
+        x_pre,
+        torch.rand(1536, 6, dtype=torch.bfloat16),
+        torch.randint(0, 8, (1536, 6), dtype=torch.int32),
+    )
+    assert torch.equal(out_pre, x_pre * 5)  # cake base multiplier = 5
+    assert [(t.hidden_states.shape[0], b, r) for t, b, r in fi_layer.base.calls] == [
+        (512, 512, None),
+        (512, 512, None),
+        (512, 512, None),
+    ]
+    assert len(fi_layer.nosync.calls) == 0
+
+    # 3) Eager uneven DP step: dp=[544, 10, 0, 0] -> chunk 0 (512 -> cake),
+    # chunk 1 (32 -> nosync) on EVERY rank with identical bounds & hints.
+    capturing[0] = False
+    context.dp_metadata = SimpleNamespace(
+        num_tokens_across_dp_cpu=torch.tensor([544, 10, 0, 0], dtype=torch.int32)
+    )
+    for rank_rows in (544, 10, 0):
+        fi_layer.base.calls.clear()
+        fi_layer.nosync.calls.clear()
+        x = torch.randn(rank_rows, 512, dtype=torch.bfloat16)
+        out = hybrid.apply(
+            x,
+            torch.rand(rank_rows, 6, dtype=torch.bfloat16),
+            torch.randint(0, 8, (rank_rows, 6), dtype=torch.int64),
+        )
+        assert len(fi_layer.base.calls) == 1
+        assert fi_layer.base.calls[0][1:] == (512, [512, 10, 0, 0])
+        assert len(fi_layer.nosync.calls) == 1
+        assert fi_layer.nosync.calls[0][1] == 32
+        first = min(rank_rows, 512)
+        assert torch.equal(out[:first], x[:first] * 5)
+        assert torch.equal(out[first:], x[first:] * 3)
+
+    # 4) All-idle eager step: dp=[0, 0, 0, 0] -> 1 nosync call with bound=0.
+    fi_layer.base.calls.clear()
+    fi_layer.nosync.calls.clear()
+    context.dp_metadata = SimpleNamespace(
+        num_tokens_across_dp_cpu=torch.tensor([0, 0, 0, 0], dtype=torch.int32)
+    )
+    x_empty = torch.empty(0, 512, dtype=torch.bfloat16)
+    out_empty = hybrid.apply(
+        x_empty,
+        torch.empty(0, 6, dtype=torch.float32),
+        torch.empty(0, 6, dtype=torch.int64),
+    )
+    assert out_empty.shape == (0, 512)
+    assert len(fi_layer.nosync.calls) == 1 and fi_layer.nosync.calls[0][1] == 0
+
+    # 5) Corrupted rank rows > agreed bound fails loudly before launching.
+    fi_layer.base.calls.clear()
+    fi_layer.nosync.calls.clear()
+    context.dp_metadata = SimpleNamespace(
+        num_tokens_across_dp_cpu=torch.tensor([16, 16, 16, 16], dtype=torch.int32)
+    )
+    with pytest.raises(RuntimeError, match="its peers agreed on"):
+        hybrid.apply(
+            torch.zeros(32, 512, dtype=torch.bfloat16),
+            torch.rand(32, 6),
+            torch.zeros(32, 6, dtype=torch.int64),
+        )
+    assert not fi_layer.base.calls and not fi_layer.nosync.calls
+
+
+def test_unified_hybrid_warns_when_nosync_sublayer_disabled(monkeypatch, flashinfer):
+    moe = _moe(ep_size=4, dp_size=4, num_experts=8, hidden_dim=512, swiglu_limit=None)
+    settings = nosync.NosyncSettings(
+        transport="auto", max_tokens_per_rank=64, unified_hybrid=True
+    )
+    hybrid = nosync.FlashInferNosyncMoE(
+        moe, settings, nosync.prequantized_expert_weights(_expert_layer())
+    )
+    fi_layer = flashinfer.layers[0]
+    assert fi_layer.args[3].megakernel.swiglu_limit == 0  # None -> unclamped 0
+    fi_layer.disable_nosync_on_warmup = True
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        nosync, "logger", SimpleNamespace(warning_once=lambda *a: warnings.append(a))
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group: None)
+    hybrid.warmup()
+    assert len(warnings) == 1 and "cake only" in warnings[0][0]

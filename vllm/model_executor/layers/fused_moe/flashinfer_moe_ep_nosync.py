@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.kernel import (
     FlashInferMoeEpNosyncActivation,
@@ -43,6 +44,7 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     has_flashinfer_moe_ep_nosync,
     has_flashinfer_moe_ep_nosync_activation,
+    has_flashinfer_moe_ep_nosync_hybrid,
 )
 from vllm.utils.import_utils import _get_runtime_nccl_version
 
@@ -64,6 +66,29 @@ _MAX_LOCAL_EXPERTS_WIDE = 64
 _MAX_TOP_K = 8
 _MAX_HIDDEN = 7936
 _ALIGNMENT = 256
+_MAX_NOSYNC_TOKENS_PER_RANK = 224
+# Limits of the sibling SM120 cake kernel used as the large-batch base in
+# unified hybrid mode (`sm120_mxfp4_mxfp8_bf16_cake`).
+_CAKE_MIN_RANKS = 2
+_CAKE_MAX_EXPERTS = 1024
+_CAKE_MAX_LOCAL_EXPERTS = 128
+_CAKE_MAX_HIDDEN = 7680
+_CAKE_HIDDEN_ALIGNMENT = 512
+_CAKE_ROW_ALIGNMENT = 128
+_CAKE_MAX_ROWS = 32640
+_CAKE_RETURN_CODECS = ("bf16", "int8")
+_CAKE_TRANSPORT_TABLES = (
+    "auto",
+    "tuned",
+    "all_gin",
+    "all_lsa",
+    "lsa_where_reachable",
+)
+_TRANSPORT_TO_CAKE_TABLE = {
+    "auto": "auto",
+    "nic": "all_gin",
+    "p2p": "all_lsa",
+}
 # GIN puts need the NCCL Device API; NCCL takes the traffic class of their
 # queue pairs from the first of these variables that is set.
 _GIN_MIN_NCCL_VERSION = 23007  # 2.30.7
@@ -82,10 +107,23 @@ class NosyncSettings:
     activation: FlashInferMoeEpNosyncActivation = "mxfp8"
     microbatching: bool = False
     elastic_ep: bool = False
+    unified_hybrid: bool = False
+    cake_max_rows: int = 512
+    cake_return_codec: str = "bf16"
+    cake_transport_table: str = ""
+
+    @property
+    def resolved_cake_transport_table(self) -> str:
+        """`transport_table` passed to `sm120_mxfp4_mxfp8_bf16_cake`."""
+        if self.cake_transport_table:
+            return self.cake_transport_table
+        return _TRANSPORT_TO_CAKE_TABLE[self.transport]
 
     @property
     def uses_gin(self) -> bool:
         """Whether some pairs of ranks may talk over NCCL GIN."""
+        if self.unified_hybrid:
+            return self.resolved_cake_transport_table != "all_lsa"
         return self.transport != "p2p"
 
 
@@ -103,31 +141,60 @@ def kv_role_reason(kv_transfer_config: KVTransferConfig | None) -> str | None:
 
 def nosync_settings(vllm_config: VllmConfig | None = None) -> NosyncSettings | None:
     """The opt-in of the current config, or None when it is off or this is not
-    a decode instance."""
+    a decode instance (unless `VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED=1` opts
+    into the unified P+D hybrid cake+nosync layer)."""
     if vllm_config is None:
         vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is None or not getattr(
-        vllm_config.kernel_config, "flashinfer_moe_ep_nosync", False
-    ):
+    if vllm_config is None:
         return None
     kernel_config = vllm_config.kernel_config
-    role = kv_role_reason(vllm_config.kv_transfer_config)
-    if role is not None:
-        logger.warning_once(
-            "flashinfer_moe_ep_nosync runs on P/D decode instances (KV consumers "
-            "only), and this instance is %s: its routed experts keep the "
-            "configured MoE path, since prefills would run in calls of at most "
-            "224 tokens per rank.",
-            role,
-        )
+    unified = envs.VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED
+    enabled = bool(getattr(kernel_config, "flashinfer_moe_ep_nosync", False))
+    if not enabled and not unified:
         return None
     parallel_config = vllm_config.parallel_config
+    if not unified:
+        role = kv_role_reason(vllm_config.kv_transfer_config)
+        if role is not None:
+            logger.warning_once(
+                "flashinfer_moe_ep_nosync runs on P/D decode instances (KV consumers "
+                "only), and this instance is %s: its routed experts keep the "
+                "configured MoE path, since prefills would run in calls of at most "
+                "224 tokens per rank.",
+                role,
+            )
+            return None
+        return NosyncSettings(
+            transport=kernel_config.flashinfer_moe_ep_nosync_transport,
+            max_tokens_per_rank=kernel_config.flashinfer_moe_ep_nosync_max_tokens,
+            activation=kernel_config.flashinfer_moe_ep_nosync_activation,
+            microbatching=parallel_config.use_ubatching,
+            elastic_ep=parallel_config.enable_elastic_ep,
+        )
+    nosync_max_tokens = envs.VLLM_FLASHINFER_MOE_EP_NOSYNC_MAX_TOKENS
+    if nosync_max_tokens <= 0:
+        nosync_max_tokens = getattr(
+            kernel_config,
+            "flashinfer_moe_ep_nosync_max_tokens",
+            _MAX_NOSYNC_TOKENS_PER_RANK,
+        )
+    nosync_max_tokens = min(_MAX_NOSYNC_TOKENS_PER_RANK, nosync_max_tokens)
+    cake_max_rows = max(
+        _CAKE_ROW_ALIGNMENT,
+        min(_CAKE_MAX_ROWS, envs.VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_MAX_ROWS),
+    )
     return NosyncSettings(
-        transport=kernel_config.flashinfer_moe_ep_nosync_transport,
-        max_tokens_per_rank=kernel_config.flashinfer_moe_ep_nosync_max_tokens,
-        activation=kernel_config.flashinfer_moe_ep_nosync_activation,
+        transport=getattr(kernel_config, "flashinfer_moe_ep_nosync_transport", "auto"),
+        max_tokens_per_rank=nosync_max_tokens,
+        activation=getattr(
+            kernel_config, "flashinfer_moe_ep_nosync_activation", "mxfp8"
+        ),
         microbatching=parallel_config.use_ubatching,
         elastic_ep=parallel_config.enable_elastic_ep,
+        unified_hybrid=True,
+        cake_max_rows=cake_max_rows,
+        cake_return_codec=envs.VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC,
+        cake_transport_table=envs.VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE,
     )
 
 
@@ -169,6 +236,11 @@ def deployment_unsupported_reasons(
     ep_size = parallel.ep_size
     if not parallel.use_all2all_kernels:
         reasons.append("no expert-parallel all2all, needs DP+EP")
+    elif settings.unified_hybrid and ep_size < _CAKE_MIN_RANKS:
+        reasons.append(
+            f"{ep_size} EP ranks, unified hybrid cake+nosync needs at least "
+            f"{_CAKE_MIN_RANKS}"
+        )
     elif ep_size > _MAX_RANKS:
         reasons.append(f"{ep_size} EP ranks, at most {_MAX_RANKS}")
     if parallel.pcp_size > 1:
@@ -185,16 +257,30 @@ def deployment_unsupported_reasons(
         reasons.append(f"{moe.activation.value} activation, needs SwiGLU")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         reasons.append("SwiGLU alpha or beta")
+    if (
+        settings.unified_hybrid
+        and moe.swiglu_limit is not None
+        and (
+            not math.isfinite(moe.swiglu_limit)
+            or moe.swiglu_limit < 0
+            or not float(moe.swiglu_limit).is_integer()
+        )
+    ):
+        reasons.append(
+            f"SwiGLU limit {moe.swiglu_limit!r}, cake needs a non-negative integer"
+        )
     if moe.has_bias:
         reasons.append("expert bias")
     if moe.in_dtype != torch.bfloat16:
         reasons.append(f"{moe.in_dtype} activations, needs bfloat16")
     if moe.experts_per_token > _MAX_TOP_K:
         reasons.append(f"top-{moe.experts_per_token} routing, at most {_MAX_TOP_K}")
-    if moe.hidden_dim % _ALIGNMENT or moe.hidden_dim > _MAX_HIDDEN:
+    hidden_align = _CAKE_HIDDEN_ALIGNMENT if settings.unified_hybrid else _ALIGNMENT
+    max_hidden = _CAKE_MAX_HIDDEN if settings.unified_hybrid else _MAX_HIDDEN
+    if moe.hidden_dim % hidden_align or moe.hidden_dim > max_hidden:
         reasons.append(
-            f"hidden size {moe.hidden_dim}, needs a multiple of {_ALIGNMENT} "
-            f"up to {_MAX_HIDDEN}"
+            f"hidden size {moe.hidden_dim}, needs a multiple of {hidden_align} "
+            f"up to {max_hidden}"
         )
     if moe.intermediate_size_per_partition % _ALIGNMENT:
         reasons.append(
@@ -207,14 +293,37 @@ def deployment_unsupported_reasons(
         if ep_size <= _ONE_HOST_BUILD_RANKS
         else _MAX_LOCAL_EXPERTS_WIDE
     )
+    if settings.unified_hybrid:
+        max_local = min(max_local, _CAKE_MAX_LOCAL_EXPERTS)
     if remainder:
         reasons.append(f"{moe.num_experts} experts over {ep_size} EP ranks")
+    elif settings.unified_hybrid and moe.num_experts > _CAKE_MAX_EXPERTS:
+        reasons.append(
+            f"{moe.num_experts} experts, cake allows at most {_CAKE_MAX_EXPERTS}"
+        )
     elif local_experts > max_local:
         reasons.append(
             f"{local_experts} experts per rank, at most {max_local} with "
             f"{ep_size} ranks"
         )
-    if settings.transport == "p2p" and spans_hosts:
+    if settings.unified_hybrid:
+        if settings.cake_return_codec not in _CAKE_RETURN_CODECS:
+            reasons.append(
+                f"cake return_codec {settings.cake_return_codec!r}, needs one of "
+                f"{_CAKE_RETURN_CODECS}"
+            )
+        table = settings.resolved_cake_transport_table
+        if table not in _CAKE_TRANSPORT_TABLES:
+            reasons.append(
+                f"cake transport_table {table!r}, needs one of "
+                f"{_CAKE_TRANSPORT_TABLES}"
+            )
+        if not settings.uses_gin and spans_hosts:
+            reasons.append(
+                f"cake transport_table {table!r} across hosts, needs 'auto' or "
+                "'all_gin'"
+            )
+    elif settings.transport == "p2p" and spans_hosts:
         reasons.append("transport 'p2p' across hosts, needs 'auto' or 'nic'")
     return tuple(reasons)
 
@@ -222,7 +331,21 @@ def deployment_unsupported_reasons(
 def runtime_unsupported_reasons(settings: NosyncSettings) -> tuple[str, ...]:
     """What this process lacks to run the kernel with `settings`."""
     reasons: list[str] = []
-    if not has_flashinfer_moe_ep_nosync():
+    if settings.unified_hybrid:
+        if not has_flashinfer_moe_ep_nosync_hybrid():
+            reasons.append(
+                "FlashInfer without hybrid MoEEpNosyncLayer + "
+                "sm120_mxfp4_mxfp8_bf16_cake"
+            )
+        elif (
+            settings.activation != "mxfp8"
+            and not has_flashinfer_moe_ep_nosync_activation()
+        ):
+            reasons.append(
+                "FlashInfer without sm120_mxfp4_mxfp8_bf16_nosync "
+                f"activation={settings.activation!r}"
+            )
+    elif not has_flashinfer_moe_ep_nosync():
         reasons.append("FlashInfer without sm120_mxfp4_mxfp8_bf16_nosync")
     elif (
         settings.activation != "mxfp8" and not has_flashinfer_moe_ep_nosync_activation()
@@ -262,7 +385,7 @@ def unsupported_reasons(
     """Every reason a layer cannot run the kernel; empty when it can."""
     moe = layer.moe_config
     spans_hosts = (
-        settings.transport == "p2p"
+        not settings.uses_gin
         and moe.moe_parallel_config.use_all2all_kernels
         and ep_group_spans_hosts()
     )
@@ -299,6 +422,22 @@ def ep_group_spans_hosts() -> bool:
     return bool(getattr(manager, "internode", True))
 
 
+def prequantized_expert_weights(layer: torch.nn.Module) -> Any:
+    """Wrap a layer's checkpoint MXFP4 parameters as FlashInfer's
+    `PrequantizedMoEWeights` without duplicating tensors.
+
+    Used in unified hybrid mode so `MoEEpLayer(cake, nosync=...)` preprocesses
+    the weights once into `TransformedCakeMegaWeights` and shares the packed
+    FP4 tensors with the nosync sublayer (`0.0 GiB` extra FP4 VRAM).
+    """
+    import flashinfer.moe_ep as fi
+
+    w13, w2, w13_scale, w2_scale = (getattr(layer, n).data for n in _EXPERT_PARAMS)
+    return fi.PrequantizedMoEWeights(
+        w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale
+    )
+
+
 def nosync_expert_weights(layer: torch.nn.Module) -> Any:
     """The kernel's layout of a layer's MXFP4 experts (FlashInfer's
     `NosyncMegaWeights`).
@@ -320,13 +459,49 @@ def nosync_expert_weights(layer: torch.nn.Module) -> Any:
     )
 
 
+def _expert_weight_tensors(weights: Any) -> tuple[torch.Tensor, ...]:
+    if hasattr(weights, "w1_fp4"):
+        return (weights.w1_fp4, weights.w2_fp4, weights.w1_sfb, weights.w2_sfb)
+    return (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale)
+
+
+def expert_weight_bytes(weights: Any) -> int:
+    """Byte size of the layer's expert tensors in the kernel's layout."""
+    return sum(t.nbytes for t in _expert_weight_tensors(weights))
+
+
 def bind_expert_weights(layer: torch.nn.Module, weights: Any) -> None:
     """Make the layer's expert parameters the kernel's tensors, which releases
     the checkpoint layout: the layer holds one copy of its experts, the one the
     kernel reads, and weight snapshots save and restore it in place."""
-    tensors = (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale)
-    for name, tensor in zip(_EXPERT_PARAMS, tensors):
+    for name, tensor in zip(_EXPERT_PARAMS, _expert_weight_tensors(weights)):
         getattr(layer, name).data = tensor
+
+
+def _rank_token_bounds(
+    num_tokens: int, cpu_group: Any, ep_size: int
+) -> tuple[int, list[int] | None]:
+    """Return `(max_tokens_across_ranks, rows_by_rank_or_None)`.
+
+    During CUDA graph capture every rank captures the same padded bucket, so
+    `num_tokens` is exact and no per-rank schedule hint is attached. On eager
+    DP+EP steps `DPMetadata.num_tokens_across_dp_cpu` provides both the exact
+    max bound and the per-rank counts without a host-device sync.
+    """
+    if current_platform.is_current_stream_capturing():
+        return num_tokens, None
+    if is_forward_context_available():
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is not None:
+            rows_by_rank = [
+                int(v) for v in dp_metadata.num_tokens_across_dp_cpu.tolist()
+            ]
+            if rows_by_rank:
+                return (
+                    max(rows_by_rank),
+                    rows_by_rank if len(rows_by_rank) == ep_size else None,
+                )
+    return max_rank_tokens(num_tokens, cpu_group, ep_size), None
 
 
 def max_rank_tokens(num_tokens: int, cpu_group: Any, ep_size: int) -> int:
@@ -366,11 +541,19 @@ def _config_accepts_activation(config_cls: Any) -> bool:
 
 
 class FlashInferNosyncMoE:
-    """A MoE layer's routed experts on the nosync kernel.
+    """A MoE layer's routed experts on FlashInfer's SM120 MegaMoE.
 
-    The layers share one workspace, which the first `warmup` allocates. Both
-    and every kernel call are collective over the EP group: all ranks build and
-    warm up the same layers in the same order and make the same calls.
+    In P/D decode mode (`settings.unified_hybrid=False`), runs plain
+    `MoEEpMegaLayer(sm120_mxfp4_mxfp8_bf16_nosync)`. In unified P+D hybrid
+    mode (`settings.unified_hybrid=True`), runs `MoEEpNosyncLayer` with
+    `sm120_mxfp4_mxfp8_bf16_cake` as the large-batch base and
+    `sm120_mxfp4_mxfp8_bf16_nosync` for small calls, sharing packed FP4
+    weights via FlashInfer's `shared_fp4`.
+
+    The layers share pooled workspaces, which the first `warmup` allocates.
+    Construction, `warmup`, and every kernel call are collective over the EP
+    group: all ranks build and warm up the same layers in the same order and
+    make the same calls.
     """
 
     def __init__(
@@ -379,42 +562,95 @@ class FlashInferNosyncMoE:
         import flashinfer.moe_ep as fi
 
         ep_group = get_ep_group()
-        # Fixed for the process: CUDA graphs capture the workspace's buffers.
-        self.capacity = min(settings.max_tokens_per_rank, moe.max_num_tokens)
-        limit = moe.swiglu_limit
-        megakernel_cls: Any = fi.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig
-        megakernel_kwargs: dict[str, Any] = {
-            "intermediate_size": weights.w2.shape[2] * 2,
-            "top_k": moe.experts_per_token,
-            "swiglu_limit": math.inf if limit is None else float(limit),
-            "transport": settings.transport,
-        }
-        if settings.activation != "mxfp8" or _config_accepts_activation(megakernel_cls):
-            megakernel_kwargs["activation"] = settings.activation
-        self._layer = fi.MoEEpMegaLayer(
-            fi.BootstrapConfig(
-                world_size=ep_group.world_size,
-                rank=ep_group.rank_in_group,
-                device=torch.accelerator.current_device_index(),
-                process_group=ep_group.device_group,
-            ),
-            fi.FleetParams(
-                num_experts=moe.num_experts,
-                max_tokens_per_rank=self.capacity,
-                token_hidden_size=moe.hidden_dim,
-            ),
-            # No source pack: FlashInfer takes the transformed weights instead.
-            cast(Any, None),
-            fi.MegaConfig(
-                megakernel=megakernel_cls(**megakernel_kwargs),
-                quantize_input=True,
-                preprocess_weights=False,
-                transformed_weights=weights,
-            ),
+        self._hybrid = settings.unified_hybrid
+        self._weights = None if self._hybrid else weights
+        bootstrap = fi.BootstrapConfig(
+            world_size=ep_group.world_size,
+            rank=ep_group.rank_in_group,
+            device=torch.accelerator.current_device_index(),
+            process_group=ep_group.device_group,
         )
+        limit = moe.swiglu_limit
+        if self._hybrid:
+            # Fixed for the process: CUDA graphs capture the workspaces' buffers.
+            self.capacity = min(settings.cake_max_rows, moe.max_num_tokens)
+            self.nosync_capacity = min(settings.max_tokens_per_rank, self.capacity)
+            cake_cls: Any = fi.Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig
+            cake_cfg = cake_cls(
+                intermediate_size=weights.w2.shape[2] * 2,
+                top_k=moe.experts_per_token,
+                swiglu_limit=0 if limit is None else int(limit),
+                transport_table=settings.resolved_cake_transport_table,
+                return_codec=settings.cake_return_codec,
+            )
+            nosync_opts_cls: Any = fi.NosyncOptions
+            nosync_opts_kwargs: dict[str, Any] = {
+                "max_tokens_per_rank": self.nosync_capacity,
+                "transport": None,
+            }
+            if settings.activation != "mxfp8" or _config_accepts_activation(
+                nosync_opts_cls
+            ):
+                nosync_opts_kwargs["activation"] = settings.activation
+            self._layer = fi.MoEEpLayer(
+                bootstrap,
+                fi.FleetParams(
+                    num_experts=moe.num_experts,
+                    max_tokens_per_rank=self.capacity,
+                    token_hidden_size=moe.hidden_dim,
+                ),
+                weights,
+                backend=fi.MegaConfig(
+                    megakernel=cake_cfg,
+                    quantize_input=True,
+                ),
+                nosync=nosync_opts_cls(**nosync_opts_kwargs),
+            )
+        else:
+            # Fixed for the process: CUDA graphs capture the workspace's buffers.
+            self.capacity = min(settings.max_tokens_per_rank, moe.max_num_tokens)
+            self.nosync_capacity = self.capacity
+            megakernel_cls: Any = fi.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig
+            megakernel_kwargs: dict[str, Any] = {
+                "intermediate_size": weights.w2.shape[2] * 2,
+                "top_k": moe.experts_per_token,
+                "swiglu_limit": math.inf if limit is None else float(limit),
+                "transport": settings.transport,
+            }
+            if settings.activation != "mxfp8" or _config_accepts_activation(
+                megakernel_cls
+            ):
+                megakernel_kwargs["activation"] = settings.activation
+            self._layer = fi.MoEEpMegaLayer(
+                bootstrap,
+                fi.FleetParams(
+                    num_experts=moe.num_experts,
+                    max_tokens_per_rank=self.capacity,
+                    token_hidden_size=moe.hidden_dim,
+                ),
+                # No source pack: FlashInfer takes the transformed weights instead.
+                cast(Any, None),
+                fi.MegaConfig(
+                    megakernel=megakernel_cls(**megakernel_kwargs),
+                    quantize_input=True,
+                    preprocess_weights=False,
+                    transformed_weights=weights,
+                ),
+            )
         self._tensors = fi.MoEEpTensors
         self._cpu_group = ep_group.cpu_group
         self._ep_size = ep_group.world_size
+
+    def transformed_weights(self) -> Any:
+        """The kernel's transformed expert weights (used to rebind module
+        parameters so checkpoint storage is released immediately)."""
+        if self._hybrid:
+            base = getattr(self._layer, "base", self._layer)
+            get_tw = getattr(base, "get_transformed_weights", None)
+            if callable(get_tw):
+                return get_tw()
+            return getattr(base, "_transformed", None)
+        return self._weights
 
     def warmup(self) -> None:
         """Run one call so that CUDA graphs can capture the kernel.
@@ -425,11 +661,25 @@ class FlashInferNosyncMoE:
         torch.accelerator.synchronize()
         torch.distributed.barrier(group=self._cpu_group)
         self._layer.warmup()
+        if self._hybrid:
+            nosync_sublayer = getattr(self._layer, "nosync", None)
+            if nosync_sublayer is None:
+                logger.warning_once(
+                    "flashinfer_moe_ep_nosync: unified hybrid layer fell back "
+                    "to cake only because FlashInfer disabled the nosync sublayer."
+                )
+            else:
+                torch.accelerator.synchronize()
+                torch.distributed.barrier(group=self._cpu_group)
+                nosync_sublayer.warmup()
 
     def num_chunks(self, num_tokens: int) -> int:
         """The kernel calls every rank makes for this call: enough for the
         rank with the most tokens, at least one."""
-        bound = max_rank_tokens(num_tokens, self._cpu_group, self._ep_size)
+        if self._hybrid:
+            bound, _ = _rank_token_bounds(num_tokens, self._cpu_group, self._ep_size)
+        else:
+            bound = max_rank_tokens(num_tokens, self._cpu_group, self._ep_size)
         return max(1, -(-bound // self.capacity))
 
     def apply(
@@ -441,11 +691,52 @@ class FlashInferNosyncMoE:
         """The routed experts' weighted sum for this rank's rows.
 
         Chunk `c` takes rows `[c * capacity, (c + 1) * capacity)`; a rank with
-        fewer rows passes short or empty chunks, which the kernel takes (it
-        runs one masked row for a rank without tokens). The kernel writes each
-        chunk's rows into the output directly.
+        fewer rows passes short or empty chunks, which the kernel takes. In
+        unified hybrid mode, uses `stage_inputs(..., compile_tokens_per_rank=...,
+        rows_by_rank=...)` + `compute_staged(output=...)` so both FULL Decode
+        and Piecewise Prefill CUDA graphs capture cleanly and eager calls incur
+        zero GPU-CPU host syncs.
         """
         rows = hidden_states.shape[0]
+        if self._hybrid:
+            bound, rows_by_rank = _rank_token_bounds(
+                rows, self._cpu_group, self._ep_size
+            )
+            chunks = max(1, -(-bound // self.capacity))
+            if rows > bound or rows > chunks * self.capacity:
+                raise RuntimeError(
+                    f"{rows} rows on this rank exceed the {chunks} hybrid MegaMoE "
+                    f"calls of {self.capacity} tokens (bound {bound}) its peers "
+                    "agreed on"
+                )
+            topk_ids = topk_ids.to(torch.int64)
+            topk_weights = topk_weights.to(torch.float32)
+            output = torch.empty_like(hidden_states)
+            for chunk in range(chunks):
+                chunk_start = chunk * self.capacity
+                chunk_bound = min(self.capacity, max(0, bound - chunk_start))
+                start = min(chunk_start, rows)
+                end = min(start + self.capacity, rows)
+                chunk_rows_by_rank = (
+                    None
+                    if rows_by_rank is None
+                    else [
+                        min(self.capacity, max(0, r - chunk_start))
+                        for r in rows_by_rank
+                    ]
+                )
+                self._layer.stage_inputs(
+                    self._tensors(
+                        hidden_states=hidden_states[start:end],
+                        topk_ids=topk_ids[start:end],
+                        topk_weights=topk_weights[start:end],
+                    ),
+                    compile_tokens_per_rank=chunk_bound,
+                    rows_by_rank=chunk_rows_by_rank,
+                )
+                self._layer.compute_staged(output=output[start:end])
+            return output
+
         chunks = self.num_chunks(rows)
         if rows > chunks * self.capacity:
             raise RuntimeError(

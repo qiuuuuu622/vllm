@@ -1,15 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.distributed import get_ep_group
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     moe_permute_unpermute_supported,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+    flush_pending_chunk_combine,
+)
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExperts,
+    SharedExpertsInput,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -23,6 +34,11 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
     quantize_mxfp8_rows,
 )
+from vllm.model_executor.layers.quantization.utils.nvfp4_ag_codec import (
+    pack_bf16_to_nvfp4_ag,
+    pack_mxfp8_to_nvfp4_ag,
+    unpack_nvfp4_ag_to_humming_mxfp8,
+)
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
@@ -30,8 +46,70 @@ from vllm.v1.worker.ubatching import (
     dbo_yield_and_switch_from_comm_to_compute,
 )
 
-
 _HUMMING_MXFP8_GROUP_SIZE = 32
+# Collective total-token floor for NVFP4 MoE AG compression (e.g. DP8 >= 64
+# tokens/rank -> >= 2.6 MiB MXFP8 AG). Keeps low-M decode on exact zero-dequant
+# MXFP8 over PCIe IPC oneshot with zero transcode launch overhead.
+_NVFP4_MOE_AG_MIN_TOTAL_TOKENS = 512
+
+
+def _should_use_nvfp4_moe_ag(
+    a1: torch.Tensor,
+    quant_config: FusedMoEQuantConfig | None,
+    *,
+    a1_scale: torch.Tensor | None,
+    defer_input_quant: bool,
+    lora_active: bool,
+    total_tokens: int | None = None,
+) -> bool:
+    """Collective-deterministic gate for block-16 NVFP4 MoE AG wire compression.
+
+    Engages only when ``VLLM_AG_PCIE_DMA_CODEC=fp4_ring`` is explicitly set,
+    the MoE backend consumes dynamic group-32 Humming MXFP8 inputs, hidden width
+    is 128-element aligned, and collective ``total_tokens`` (when known) meets
+    ``_NVFP4_MOE_AG_MIN_TOTAL_TOKENS``.
+    """
+    if (
+        envs.VLLM_AG_PCIE_DMA_CODEC.strip().lower() != "fp4_ring"
+        or envs.VLLM_BATCH_INVARIANT
+        or lora_active
+        or a1.ndim != 2
+        or a1.shape[-1] <= 0
+        or a1.shape[-1] % (_HUMMING_MXFP8_GROUP_SIZE * 4) != 0
+        or not _takes_humming_mxfp8_input(quant_config)
+        or not bool(moe_permute_unpermute_supported())
+    ):
+        return False
+    if total_tokens is not None and total_tokens < _NVFP4_MOE_AG_MIN_TOTAL_TOKENS:
+        return False
+    if a1_scale is not None:
+        return (
+            a1.dtype == torch.float8_e4m3fn
+            and a1_scale.ndim == 2
+            and a1_scale.shape[0] == a1.shape[0]
+            and a1_scale.shape[1] * a1_scale.element_size()
+            == a1.shape[-1] // _HUMMING_MXFP8_GROUP_SIZE
+        )
+    return defer_input_quant and a1.dtype == torch.bfloat16
+
+
+def _get_collective_ag_total_tokens(
+    num_local_tokens: int, *, is_sequence_parallel: bool
+) -> int | None:
+    """Query collective sum(sizes) across DP/EP ranks when AG/RS metadata exists."""
+    try:
+        ep_group = get_ep_group()
+        ep_comm = getattr(ep_group, "device_communicator", None)
+        a2a_mgr = getattr(ep_comm, "all2all_manager", None)
+        get_sizes = getattr(a2a_mgr, "get_comm_group_and_sizes", None)
+        if callable(get_sizes):
+            _, sizes = get_sizes(
+                num_local_tokens, is_sequence_parallel=is_sequence_parallel
+            )
+            return sum(int(s) for s in sizes)
+    except Exception:
+        return None
+    return None
 
 
 def _takes_humming_mxfp8_input(quant_config: FusedMoEQuantConfig | None) -> bool:
@@ -92,8 +170,19 @@ def _quantize_humming_mxfp8_packed(
     a1q_scale = torch.empty(
         (num_rows, packed_groups), dtype=torch.int32, device=src.device
     )
-    quantize_mxfp8_rows(src, a1q, a1q_scale.view(torch.uint8))
+    if num_rows > 0:
+        quantize_mxfp8_rows(src, a1q, a1q_scale.view(torch.uint8))
     return a1q, a1q_scale
+
+
+@dataclass(slots=True)
+class _PreparedLocalInputs:
+    a1q: torch.Tensor
+    scales: list[torch.Tensor] | None
+    a1q_scale_orig: torch.Tensor | None
+    raw_scale_passthrough: bool
+    restore_scale_dtype: torch.dtype | None
+    nvfp4_ag_hidden: int = 0
 
 
 def _quantize_and_setup_dispatch(
@@ -168,6 +257,214 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        self._agrs_pipeline_combine_shared = False
+        self._agrs_pipeline_defer_last_combine = False
+        self._agrs_events: tuple[list[Any], list[Any], list[Any], list[Any]] | None = (
+            None
+        )
+
+    def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
+        if (
+            envs.VLLM_AGRS_ASYNC_PIPELINE
+            and current_platform.is_cuda()
+            and torch.cuda.is_available()
+            and not self.is_sequence_parallel
+            and self._num_dispatchers > 1
+            and self._agrs_events is None
+        ):
+            self._agrs_events = (
+                [torch.cuda.Event(), torch.cuda.Event()],
+                [torch.cuda.Event(), torch.cuda.Event()],
+                [torch.cuda.Event(), torch.cuda.Event()],
+                [torch.cuda.Event(), torch.cuda.Event()],
+            )
+
+    def _get_agrs_pipeline_events(
+        self, *, event_factory: Callable[[], Any] | None = None
+    ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+        if event_factory is not None:
+            return (
+                [event_factory(), event_factory()],
+                [event_factory(), event_factory()],
+                [event_factory(), event_factory()],
+                [event_factory(), event_factory()],
+            )
+        if self._agrs_events is None:
+            self._agrs_events = (
+                [torch.cuda.Event(), torch.cuda.Event()],
+                [torch.cuda.Event(), torch.cuda.Event()],
+                [torch.cuda.Event(), torch.cuda.Event()],
+                [torch.cuda.Event(), torch.cuda.Event()],
+            )
+        return self._agrs_events
+
+    def supports_agrs_pipeline(self) -> bool:
+        return (
+            envs.VLLM_AGRS_ASYNC_PIPELINE
+            and current_platform.is_cuda()
+            and self._num_dispatchers > 1
+            and not self.is_sequence_parallel
+            and self._lora_context is None
+            and not dbo_enabled()
+        )
+
+    def run_agrs_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: mk.FusedMoEExpertsModular,
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        combine_shared_output: bool | None = None,
+        defer_last_combine: bool | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.agrs_async_pipeline import (  # noqa: E501
+            run_agrs_async_pipeline,
+        )
+
+        return run_agrs_async_pipeline(
+            self,
+            output=output,
+            a1=a1,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=activation,
+            global_num_experts=global_num_experts,
+            local_num_experts=local_num_experts,
+            expert_map=expert_map,
+            fused_experts=fused_experts,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+            combine_shared_output=combine_shared_output,
+            defer_last_combine=defer_last_combine,
+            a1_scale=a1_scale,
+            in_dtype=in_dtype,
+        )
+
+    def _will_prequant_humming_mxfp8(
+        self, a1: torch.Tensor, quant_config: FusedMoEQuantConfig
+    ) -> bool:
+        return self._lora_context is None and _can_prequant_humming_mxfp8(
+            a1, quant_config
+        )
+
+    def _prepare_local_inputs(
+        self,
+        a1: torch.Tensor,
+        quant_config: FusedMoEQuantConfig,
+        *,
+        defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
+        total_tokens: int | None = None,
+    ) -> _PreparedLocalInputs:
+        raw_scale_passthrough = False
+        restore_scale_dtype: torch.dtype | None = None
+        nvfp4_ag_hidden = 0
+        if _should_use_nvfp4_moe_ag(
+            a1,
+            quant_config,
+            a1_scale=a1_scale,
+            defer_input_quant=defer_input_quant,
+            lora_active=self._lora_context is not None,
+            total_tokens=total_tokens,
+        ):
+            if a1_scale is not None:
+                a1q = pack_mxfp8_to_nvfp4_ag(a1, a1_scale)
+            else:
+                a1q = pack_bf16_to_nvfp4_ag(a1)
+            scales = None
+            a1q_scale_orig = None
+            nvfp4_ag_hidden = int(a1.shape[-1])
+        elif a1_scale is not None:
+            a1q = a1
+            if a1_scale.ndim == 0:
+                scales = None
+                a1q_scale_orig = a1_scale
+            else:
+                assert a1_scale.shape[0] == a1.shape[0], (
+                    f"Pre-quantized a1_scale leading dim {a1_scale.shape[0]} "
+                    f"!= a1 leading dim {a1.shape[0]}"
+                )
+                dispatch_scale = a1_scale
+                if (
+                    _takes_humming_mxfp8_input(quant_config)
+                    and dispatch_scale.ndim == 2
+                    and dispatch_scale.element_size() == 1
+                    and dispatch_scale.shape[1] % 4 == 0
+                ):
+                    dispatch_scale = (
+                        dispatch_scale.contiguous()
+                        .view(torch.uint8)
+                        .view(torch.int32)
+                    )
+                elif dispatch_scale.dtype == getattr(torch, "float8_e8m0fnu", None):
+                    restore_scale_dtype = dispatch_scale.dtype
+                    dispatch_scale = dispatch_scale.contiguous().view(torch.uint8)
+                scales = [dispatch_scale]
+                a1q_scale_orig = None
+                raw_scale_passthrough = True
+        elif (
+            defer_input_quant
+            and self._lora_context is None
+            and _can_prequant_humming_mxfp8(a1, quant_config)
+        ):
+            a1q, a1q_scale_packed = _quantize_humming_mxfp8_packed(a1)
+            scales = [a1q_scale_packed]
+            a1q_scale_orig = None
+            raw_scale_passthrough = True
+        else:
+            a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                a1, quant_config, defer_input_quant
+            )
+        return _PreparedLocalInputs(
+            a1q=a1q,
+            scales=scales,
+            a1q_scale_orig=a1q_scale_orig,
+            raw_scale_passthrough=raw_scale_passthrough,
+            restore_scale_dtype=restore_scale_dtype,
+            nvfp4_ag_hidden=nvfp4_ag_hidden,
+        )
+
+    @staticmethod
+    def _unwrap_gathered_inputs(
+        gathered: list[torch.Tensor],
+        prep: _PreparedLocalInputs,
+        quant_config: FusedMoEQuantConfig,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        a1q = gathered[0]
+        topk_weights = gathered[1]
+        topk_ids = gathered[2]
+        if prep.nvfp4_ag_hidden > 0:
+            a1q, a1q_scale = unpack_nvfp4_ag_to_humming_mxfp8(
+                a1q, prep.nvfp4_ag_hidden
+            )
+        elif prep.scales is None:
+            a1q_scale = prep.a1q_scale_orig
+        else:
+            gathered_scales = gathered[3:]
+            if prep.raw_scale_passthrough:
+                assert len(gathered_scales) == 1
+                a1q_scale = gathered_scales[0]
+                if prep.restore_scale_dtype is not None:
+                    a1q_scale = a1q_scale.view(prep.restore_scale_dtype)
+            else:
+                a1q_scale = _unwrap_scale_and_prepare_for_moe(
+                    gathered_scales, quant_config
+                )
+        return a1q, a1q_scale, topk_weights, topk_ids
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -263,64 +560,37 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         a1_scale: torch.Tensor | None = None,
     ) -> mk.PrepareResultType:
         """Quantize and Dispatch Topk Weights and Topk Ids."""
-        raw_scale_passthrough = False
-        restore_scale_dtype: torch.dtype | None = None
+        flush_pending_chunk_combine()
         if a1_scale is not None:
             assert not apply_router_weight_on_input, (
                 "Cannot apply router weight on pre-quantized input"
             )
-            a1q = a1
-            if a1_scale.ndim == 0:
-                scales = None
-                a1q_scale_orig = a1_scale
-            else:
-                assert a1_scale.shape[0] == a1.shape[0], (
-                    f"Pre-quantized a1_scale leading dim {a1_scale.shape[0]} "
-                    f"!= a1 leading dim {a1.shape[0]}"
-                )
-                dispatch_scale = a1_scale
-                if (
-                    _takes_humming_mxfp8_input(quant_config)
-                    and dispatch_scale.ndim == 2
-                    and dispatch_scale.element_size() == 1
-                    and dispatch_scale.shape[1] % 4 == 0
-                ):
-                    # Pack 1-byte UE8M0 group-32 scales into int32 [M, H//128]
-                    # (zero-copy when contiguous) so Path A matches Path B's
-                    # wire dtype/shape across mixed DP rank batch sizes and
-                    # stays PyNCCL-compatible for float8_e8m0fnu inputs.
-                    dispatch_scale = (
-                        dispatch_scale.contiguous()
-                        .view(torch.uint8)
-                        .view(torch.int32)
-                    )
-                elif dispatch_scale.dtype == getattr(torch, "float8_e8m0fnu", None):
-                    restore_scale_dtype = dispatch_scale.dtype
-                    dispatch_scale = dispatch_scale.contiguous().view(torch.uint8)
-                scales = [dispatch_scale]
-                a1q_scale_orig = None
-                raw_scale_passthrough = True
-        else:
-            if apply_router_weight_on_input:
-                topk = topk_ids.size(1)
-                assert topk == 1, (
-                    "apply_router_weight_on_input is only implemented for topk=1"
-                )
-                a1 = a1 * topk_weights.to(a1.dtype)
+        elif apply_router_weight_on_input:
+            topk = topk_ids.size(1)
+            assert topk == 1, (
+                "apply_router_weight_on_input is only implemented for topk=1"
+            )
+            a1 = a1 * topk_weights.to(a1.dtype)
 
-            if (
-                defer_input_quant
-                and self._lora_context is None
-                and _can_prequant_humming_mxfp8(a1, quant_config)
-            ):
-                a1q, a1q_scale_packed = _quantize_humming_mxfp8_packed(a1)
-                scales = [a1q_scale_packed]
-                a1q_scale_orig = None
-                raw_scale_passthrough = True
-            else:
-                a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
-                    a1, quant_config, defer_input_quant
-                )
+        total_tokens = (
+            _get_collective_ag_total_tokens(
+                int(a1.shape[0]), is_sequence_parallel=self.is_sequence_parallel
+            )
+            if envs.VLLM_AG_PCIE_DMA_CODEC.strip().lower() == "fp4_ring"
+            else None
+        )
+        prep = self._prepare_local_inputs(
+            a1,
+            quant_config,
+            defer_input_quant=defer_input_quant,
+            a1_scale=a1_scale,
+            total_tokens=total_tokens,
+        )
+        a1q = prep.a1q
+        scales = prep.scales
+        a1q_scale_orig = prep.a1q_scale_orig
+        raw_scale_passthrough = prep.raw_scale_passthrough
+        restore_scale_dtype = prep.restore_scale_dtype
 
         # When LoRA is active, dispatch the per-token LoRA id along with
         # hidden_states so every rank receives the correct mapping for the
@@ -356,7 +626,12 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         if extra_tensors is None:
             assert len(res) == 3
             a1q, topk_weights, topk_ids = res
-            a1q_scale = a1q_scale_orig
+            if prep.nvfp4_ag_hidden > 0:
+                a1q, a1q_scale = unpack_nvfp4_ag_to_humming_mxfp8(
+                    a1q, prep.nvfp4_ag_hidden
+                )
+            else:
+                a1q_scale = a1q_scale_orig
         else:
             assert len(res) == 4
             a1q, topk_weights, topk_ids, gathered_extras = res
@@ -365,7 +640,11 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 dispatched_lora_mapping = gathered_extras.pop()
                 assert lora_ctx is not None
                 lora_ctx.local_token_lora_mapping = dispatched_lora_mapping
-            if scales is not None:
+            if prep.nvfp4_ag_hidden > 0:
+                a1q, a1q_scale = unpack_nvfp4_ag_to_humming_mxfp8(
+                    a1q, prep.nvfp4_ag_hidden
+                )
+            elif scales is not None:
                 if raw_scale_passthrough:
                     assert len(gathered_extras) == 1
                     a1q_scale = gathered_extras[0]
@@ -389,6 +668,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
+        flush_pending_chunk_combine()
         if isinstance(weight_and_reduce_impl, TopKWeightAndReduceDelegate):
             weight_and_reduce_impl = TopKWeightAndReduceContiguous()
 

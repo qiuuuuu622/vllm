@@ -194,6 +194,7 @@ from .ops.mhc import (
     ampere_projection_splits,
     boundary_all_reduce,
     can_use_engram_fused_mhc,
+    claim_or_flush_pending_wave_combine_for_mhc,
     defers_every_moe_finalize,
     hc_expand,
     init_ampere_all_reduce,
@@ -214,6 +215,7 @@ from .ops.mhc import (
     supports_mhc_overlap,
     supports_sm120_mhc_post_collapse_norm_final,
     supports_sm120_mhc_post_cute,
+    try_pcie_ipc_fused_moe_post_collapse,
     use_ampere_mhc,
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
@@ -698,10 +700,15 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         when M exceeds the BF16 decode GEMV ceiling (`SM12X_DECODE_GEMV`)."""
         if not self.can_take_prequantized_mxfp8_rows(hidden_states):
             return None
-        # For chunk_pipeline, leave unfused BF16 fallback to `run_chunk_pipeline`'s
-        # chunk-0-first quantizer; fused `PostCollapse` enters via `forward_prequantized`.
+        # For chunk_pipeline (or hybrid mode on multi-chunk prefill), leave
+        # unfused BF16 fallback to `run_chunk_pipeline`'s chunk-0-first
+        # quantizer; fused `PostCollapse` enters via `forward_prequantized`.
         if self._ffn_uses_chunk_pipeline():
-            return None
+            if not self._ffn_uses_expert_pipeline():
+                return None
+            max_chunk = envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS
+            if max_chunk > 0 and hidden_states.shape[0] > max_chunk:
+                return None
         # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: pad unaligned large-M prequantized codes to 16-row boundary
         # while keeping logical `[m, k]` view for routed experts & shared_gu.
         m_rows, k_cols = int(hidden_states.shape[0]), int(hidden_states.shape[1])
@@ -1169,21 +1176,28 @@ class DeepseekV4DecoderLayer(nn.Module):
             gate_outside_runner=self.token_parallel,
         )
 
-        # SM12x decode steps of a few rows prefetch the projections' weights
-        # into L2 during the boundaries' all-reduces (ops/weight_prefetch.py).
-        # Skip at TP=1 where there is no boundary all-reduce to hide behind.
+        # SM12x decode steps up to `VLLM_DSV41_L2_PREFETCH_MAX_ROWS` prefetch
+        # the projections' weights into L2 during the boundaries' all-reduces
+        # (ops/weight_prefetch.py). Skip at TP=1 where there is no boundary
+        # all-reduce to hide behind, or when disabled (`=0`).
         self.weight_prefetch = None
+        l2_prefetch_max_rows = envs.VLLM_DSV41_L2_PREFETCH_MAX_ROWS
         if (
-            current_platform.is_cuda()
+            l2_prefetch_max_rows > 0
+            and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
             and self.attn.wo_b.tp_size > 1
         ):
             from .ops.weight_prefetch import LayerWeightPrefetch
 
             attn = self.attn
+            engram_wkv = (
+                getattr(self.engram, "wkv", None) if self.engram is not None else None
+            )
             # In the order a step reads them.
             self.weight_prefetch = LayerWeightPrefetch(
                 [
+                    engram_wkv,
                     attn.fused_wqa_wkv,
                     attn.compressor,
                     attn.indexer,
@@ -1194,12 +1208,21 @@ class DeepseekV4DecoderLayer(nn.Module):
                     attn.wo_b,
                 ],
                 [self.ffn.gate, self.ffn.shared_experts],
+                max_rows=l2_prefetch_max_rows,
             )
         # The attention output's all-reduce runs in the second boundary instead
-        # of wo_b, after the MoE front's prefetch is launched, so that prefetch
-        # streams during the all-reduce rather than beside the boundary's mHC.
+        # of wo_b, after the MoE front's prefetch is launched (or to fuse with
+        # SM120 Lamport 4+4 PostCollapse + RMSNorm when enabled), so that
+        # prefetch streams during the all-reduce rather than beside mHC.
         self.reduce_attn_in_boundary = (
-            self.weight_prefetch is not None
+            (
+                self.weight_prefetch is not None
+                or (
+                    envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(120)
+                )
+            )
             and self.attn.wo_b.reduce_results
             and self.attn.wo_b.tp_size > 1
         )
@@ -1392,11 +1415,16 @@ class DeepseekV4DecoderLayer(nn.Module):
         packed_b = getattr(wo_b, "b12x_mxfp8_packed_weight", None)
         wo_b_kernel = getattr(getattr(wo_b, "quant_method", None), "kernel", None)
         if (
+            packed_a is None
+            or packed_b is None
+            or type(wo_b_kernel) is not B12xMxfp8LinearKernel
+            or getattr(wo_a, "bias", None) is not None
+            or getattr(wo_b, "requires_unquantized_input", False)
+            or not getattr(wo_b, "input_is_parallel", True)
+        ):
+            return
+        if (
             isinstance(packed_a, PackedGroupedMxfp8Weight)
-            and packed_b is not None
-            and type(wo_b_kernel) is B12xMxfp8LinearKernel
-            and getattr(wo_a, "bias", None) is None
-            and not getattr(wo_b, "requires_unquantized_input", False)
             and packed_a.num_groups > 1
             and packed_a.out_features % 128 == 0
         ):
@@ -1404,6 +1432,24 @@ class DeepseekV4DecoderLayer(nn.Module):
             if (
                 getattr(packed_b, "in_features", None) == total_k
                 and getattr(packed_b, "padded_in_features", None) == total_k
+            ):
+                wo_b.prequantized_input = True
+        elif (
+            envs.VLLM_TP8_FUSED_WO_A_MXFP8
+            and not isinstance(packed_a, PackedGroupedMxfp8Weight)
+            and getattr(self.attn, "n_local_groups", None) == 1
+        ):
+            in_a = getattr(packed_a, "in_features", None)
+            padded_in_a = getattr(packed_a, "padded_in_features", None)
+            out_a = getattr(packed_a, "out_features", None)
+            if (
+                isinstance(in_a, int)
+                and isinstance(out_a, int)
+                and in_a == padded_in_a
+                and in_a % 128 == 0
+                and out_a % 128 == 0
+                and getattr(packed_b, "in_features", None) == out_a
+                and getattr(packed_b, "padded_in_features", None) == out_a
             ):
                 wo_b.prequantized_input = True
 
@@ -1490,7 +1536,10 @@ class DeepseekV4DecoderLayer(nn.Module):
     def _collect_attn_prefetch_tensors(self, num_tokens: int) -> list[torch.Tensor]:
         """Collect SM120 L2-prefetchable `L+1` attention projection weights
         (`decode_gemv` or `b12x_mxfp8_packed_weight`), capped at 48 MiB."""
-        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            SM12X_DECODE_GEMV,
+            decode_gemv_bypasses_layer_to_b12x_zcgemv,
+        )
 
         use_gemv = num_tokens <= SM12X_DECODE_GEMV.max_rows
         attn = self.attn
@@ -1522,7 +1571,14 @@ class DeepseekV4DecoderLayer(nn.Module):
         def _visit(mod: nn.Module | None) -> None:
             if mod is None:
                 return
-            gemv = getattr(mod, "decode_gemv", None) if use_gemv else None
+            bypass_to_zcgemv = use_gemv and decode_gemv_bypasses_layer_to_b12x_zcgemv(
+                mod, num_tokens
+            )
+            gemv = (
+                getattr(mod, "decode_gemv", None)
+                if (use_gemv and not bypass_to_zcgemv)
+                else None
+            )
             if gemv is not None:
                 _add(getattr(gemv, "blocks", None))
                 _add(getattr(gemv, "scales", None))
@@ -1601,17 +1657,24 @@ class DeepseekV4DecoderLayer(nn.Module):
         ):
             return
         from vllm.model_executor.kernels.l2_prefetch import L2Prefetch
-        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            SM12X_DECODE_GEMV,
+            sm120_decode_gemv_b12x_zcgemv_max_m,
+        )
 
         cache = getattr(self, "_l2_prefetch_tables", None)
         if cache is None:
             cache = {}
             self._l2_prefetch_tables = cache
         dev: torch.device | None = None
-        for bucket, probe_tokens in (
+        zc_max_m = sm120_decode_gemv_b12x_zcgemv_max_m()
+        probe_buckets: list[tuple[int, int]] = [
             (0, SM12X_DECODE_GEMV.max_rows),
             (1, SM12X_DECODE_GEMV.max_rows + 1),
-        ):
+        ]
+        if zc_max_m > 0:
+            probe_buckets.append((2, zc_max_m))
+        for bucket, probe_tokens in probe_buckets:
             if bucket in cache:
                 if dev is None and getattr(cache[bucket], "_addrs", None) is not None:
                     dev = cache[bucket]._addrs.device
@@ -1646,9 +1709,18 @@ class DeepseekV4DecoderLayer(nn.Module):
             or not current_platform.is_device_capability_family(120)
         ):
             return None
-        from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            SM12X_DECODE_GEMV,
+            sm120_decode_gemv_b12x_zcgemv_max_m,
+        )
 
-        bucket = 0 if num_tokens <= SM12X_DECODE_GEMV.max_rows else 1
+        zc_max_m = sm120_decode_gemv_b12x_zcgemv_max_m()
+        if zc_max_m > 0 and 0 < num_tokens <= zc_max_m:
+            bucket = 2
+        elif num_tokens <= SM12X_DECODE_GEMV.max_rows:
+            bucket = 0
+        else:
+            bucket = 1
         cache = getattr(self, "_l2_prefetch_tables", None)
         if cache is None:
             cache = {}
@@ -1739,7 +1811,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             prefetch = None
         _l2_pf_done_ev: torch.cuda.Event | None = None
         if prefetch is not None:
-            prefetch.launch("attention")
+            prefetch.launch("attention", positions.shape[0])
         elif (
             residual is not None
             and envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
@@ -1908,10 +1980,9 @@ class DeepseekV4DecoderLayer(nn.Module):
                         layer_hash_ids,
                         allow_capture=_allow_decode_engram_ovl,
                     )
-            finally:
+            except Exception:
                 flush_pending_chunk_combine()
-            if self.fuse_mhc_all_reduce:
-                x = boundary_all_reduce(x)
+                raise
             use_engram_fused_mhc = (
                 envs.VLLM_DSV41_ENGRAM_FUSED_MHC
                 and mhc_stream is None
@@ -1925,6 +1996,16 @@ class DeepseekV4DecoderLayer(nn.Module):
                 and self.engram.can_use_fused_mhc_post_pre()
                 and can_use_engram_fused_mhc(residual, self.attn_norm.weight, pre_mix)
             )
+            can_fuse_engram_post_cute = (
+                not self.fuse_mhc_all_reduce
+                and not use_engram_fused_mhc
+                and supports_sm120_mhc_post_cute(x, residual, post_mix, res_mix)
+            )
+            engram_x_extras, engram_x_ka = claim_or_flush_pending_wave_combine_for_mhc(
+                x, allow_fuse=can_fuse_engram_post_cute
+            )
+            if self.fuse_mhc_all_reduce:
+                x = boundary_all_reduce(x)
             if use_engram_fused_mhc:
                 assert pre_mix is not None
                 if precomputed_engram is not None:
@@ -1976,13 +2057,18 @@ class DeepseekV4DecoderLayer(nn.Module):
                     previous_aux = aux
             else:
                 if supports_sm120_mhc_post_cute(x, residual, post_mix, res_mix):
+                    engram_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                        {"x_extras": engram_x_extras} if engram_x_extras else {}
+                    )
                     previous_post, post_aux = mhc_post_cute(
                         x,
                         residual,
                         post_mix,
                         res_mix,
                         write_aux=capture_previous_aux,
+                        **engram_extra_kw,
                     )
+                    del engram_x_ka
                     if capture_previous_aux:
                         previous_aux = post_aux
                 else:
@@ -2132,7 +2218,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             else:
                 torch.cuda.current_stream().wait_stream(mhc_stream)
         if prefetch is not None:
-            prefetch.launch("ffn")
+            prefetch.launch("ffn", positions.shape[0])
         deferred_mhc_coeff: list[Callable[[torch.cuda.Event | None], None]] = []
         can_defer_mhc_coeff = (
             mhc_stream is not None
@@ -2882,30 +2968,54 @@ def defer_moe_finalize(
 def defer_last_chunk_combine(
     layers: Sequence[DeepseekV4DecoderLayer | DeepseekV4EncoderBoundaryLayer],
     finalize_boundary_layer: DeepseekV4DecoderLayer | None,
+    *,
+    defer_final_wave_add: bool = False,
 ) -> None:
     """Allow cross-chunk RDMA MoE layers to defer final-chunk combine `C(last)`
     to the successor layer's chunked prefill mHC (or Engram cuBLASLt `wkv`
-    overlap when `VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2`)."""
+    overlap when `VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2`), and allow whole-tensor
+    wave/shared-expert adds to defer into the successor mHC boundary when
+    `VLLM_DSV41_FUSE_WAVE_COMBINE_MHC=1`."""
     for layer, successor in zip(layers, [*layers[1:], None]):
         successor_engram = getattr(successor, "engram", None)
         if (
             isinstance(layer, DeepseekV4DecoderLayer)
             and layer.ffn is not None
             and not layer.token_parallel
-            and successor is not None
             and isinstance(layer.ffn.experts, MoERunner)
         ):
-            if successor_engram is not None:
-                layer.ffn.experts._is_pre_engram_layer = True
-            if (
-                successor_engram is None
-                or envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
-                or (
-                    envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
-                    and hasattr(successor_engram, "try_precompute_wkv_cublas")
-                )
-            ) and successor is not finalize_boundary_layer:
-                layer.ffn.experts._defer_last_combine_to_next_mhc = True
+            if successor is not None:
+                if successor_engram is not None:
+                    layer.ffn.experts._is_pre_engram_layer = True
+                if successor is not finalize_boundary_layer:
+                    layer.ffn.experts._defer_wave_add_to_next_mhc = True
+                    if (
+                        successor_engram is None
+                        or envs.VLLM_DSV41_DECODE_OVERLAP_QKV_COMBINE > 0
+                        or (
+                            envs.VLLM_DSV41_OVERLAP_QKV_COMBINE >= 2
+                            and hasattr(successor_engram, "try_precompute_wkv_cublas")
+                        )
+                    ):
+                        layer.ffn.experts._defer_last_combine_to_next_mhc = True
+            elif defer_final_wave_add:
+                layer.ffn.experts._defer_wave_add_to_next_mhc = True
+
+
+def defer_wave_add_to_next_mhc(
+    layers: Sequence[DeepseekV4DecoderLayer],
+) -> None:
+    """Allow RDMA MoE layers whose output feeds directly into an mHC post-mix
+    boundary (e.g. DSpark draft layers) to defer whole-tensor wave/shared adds
+    when `VLLM_DSV41_FUSE_WAVE_COMBINE_MHC=1`."""
+    for layer in layers:
+        if (
+            isinstance(layer, DeepseekV4DecoderLayer)
+            and layer.ffn is not None
+            and not layer.token_parallel
+            and isinstance(layer.ffn.experts, MoERunner)
+        ):
+            layer.ffn.experts._defer_wave_add_to_next_mhc = True
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
@@ -3077,18 +3187,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.candidate_block_buffer = None
 
         if get_pp_group().is_first_rank:
+            replicate_embed = envs.VLLM_REPLICATE_EMBED
+            if replicate_embed and getattr(config, "tie_word_embeddings", False):
+                assert get_tensor_model_parallel_world_size() == 1, (
+                    "VLLM_REPLICATE_EMBED is unsupported with tied word embeddings "
+                    "(the replicated table cannot tie to a vocab-parallel lm_head)"
+                )
             # On SM80 embed_input_ids sums the vocabulary shards with the
             # two-shot kernel too (and so does the DSpark draft model, which
             # shares this module).
             # Token-parallel layers take their rows of the sum: the forward
-            # reduce-scatters the shards' partial embeddings itself.
+            # reduce-scatters the shards' partial embeddings itself unless
+            # `embed_tokens` is replicated (`disable_tp=True`).
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                reduce_results=not (
-                    ampere_all_reduce or _token_parallel_end(vllm_config)
-                ),
+                disable_tp=replicate_embed,
+                reduce_results=replicate_embed
+                or not (ampere_all_reduce or _token_parallel_end(vllm_config)),
                 prefix=f"{prefix}.embed_tokens",
             )
         else:
@@ -3372,7 +3489,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 and not self.use_sequence_parallel
                 and not self.fuse_mhc_all_reduce
             ):
-                defer_last_chunk_combine(local_layers, finalize_boundary_layer)
+                defer_last_chunk_combine(
+                    local_layers,
+                    finalize_boundary_layer,
+                    defer_final_wave_add=get_pp_group().is_last_rank,
+                )
         if self.token_parallel_end not in (0, self.decoder_replay_start):
             raise NotImplementedError(
                 "DeepSeek-V4.1 token-parallel layers gather every row back "
@@ -3465,6 +3586,22 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         else:
             self._mtp_hidden_buffer = None
+
+        if (
+            envs.VLLM_DSV41_FUSED_AR_POST_COLLAPSE
+            and vllm_config.lora_config is None
+            and self._can_fuse_final_mhc_norm()
+            and not self.use_sequence_parallel
+            and self.end_layer > self.start_layer
+        ):
+            last_layer = self.layers[self.end_layer - 1]
+            if (
+                isinstance(last_layer, DeepseekV4DecoderLayer)
+                and last_layer.ffn is not None
+                and not last_layer.token_parallel
+                and last_layer.ffn.finalize_in_layer
+            ):
+                last_layer.ffn.finalize_in_layer = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
@@ -3561,11 +3698,23 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             dec_engram_mask,
         )
         assert isinstance(dec_x, torch.Tensor)
-        flush_pending_chunk_combine()
+        can_fuse_enc_post = (
+            not self.fuse_mhc_all_reduce
+            and supports_sm120_mhc_post_cute(dec_x, dec_res, dec_post_mix, dec_res_mix)
+        )
+        enc_x_extras, enc_x_ka = claim_or_flush_pending_wave_combine_for_mhc(
+            dec_x, allow_fuse=can_fuse_enc_post
+        )
         if self.fuse_mhc_all_reduce:
             dec_x = boundary_all_reduce(dec_x)
         if supports_sm120_mhc_post_cute(dec_x, dec_res, dec_post_mix, dec_res_mix):
-            dec_res_20, _ = mhc_post_cute(dec_x, dec_res, dec_post_mix, dec_res_mix)
+            enc_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                {"x_extras": enc_x_extras} if enc_x_extras else {}
+            )
+            dec_res_20, _ = mhc_post_cute(
+                dec_x, dec_res, dec_post_mix, dec_res_mix, **enc_extra_kw
+            )
+            del enc_x_ka
         else:
             dec_res_20 = mhc_post_tilelang(dec_x, dec_res, dec_post_mix, dec_res_mix)
         return (dec_res_20, dec_pre_mix)
@@ -3659,7 +3808,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             elif embedding is not None and embedding.accepts(input_ids):
                 hidden_states, streams = embedding(input_ids)
             elif self.token_parallel_step:
-                hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
+                if self.embed_tokens.tp_size == 1:
+                    hidden_states = sp_shard(self.embed_tokens(input_ids))
+                else:
+                    hidden_states = sp_reduce_scatter(self.embed_tokens(input_ids))
                 embedded_rows = True
             else:
                 hidden_states = self.embed_input_ids(input_ids)
@@ -4178,14 +4330,39 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         pre_mix: torch.Tensor | None = None,
         fuse_final_norm: bool = False,
     ) -> torch.Tensor:
-        # Without a successor boundary, the last layer finalized its own MoE.
-        assert isinstance(hidden_states, torch.Tensor)
-        flush_pending_chunk_combine()
-        # The last layer has no successor to fold its post into.
-        if self.fuse_mhc_all_reduce:
-            hidden_states = boundary_all_reduce(hidden_states)
         need_final_aux = self.end_layer in self.aux_hidden_state_layers
-        if (
+        if isinstance(hidden_states, MoEOutput):
+            flush_pending_chunk_combine()
+            if (
+                fuse_final_norm
+                and isinstance(self.norm, RMSNorm)
+                and (
+                    fused := try_pcie_ipc_fused_moe_post_collapse(
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        pre_mix,
+                        self.norm.weight,
+                        self.norm.variance_epsilon,
+                        write_aux=need_final_aux,
+                    )
+                )
+                is not None
+            ):
+                _, normed, final_aux = fused
+                if need_final_aux:
+                    if self.use_sequence_parallel:
+                        final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+                    aux_hidden_by_layer[self.end_layer] = final_aux
+                return normed
+            hidden_states = moe_all_reduce(hidden_states)
+        # The last layer has no successor to fold its post into.
+        elif self.fuse_mhc_all_reduce:
+            flush_pending_chunk_combine()
+            hidden_states = boundary_all_reduce(hidden_states)
+        assert isinstance(hidden_states, torch.Tensor)
+        can_fuse_final_norm = (
             fuse_final_norm
             and isinstance(self.norm, RMSNorm)
             and supports_sm120_mhc_post_collapse_norm_final(
@@ -4196,8 +4373,23 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 pre_mix,
                 self.norm.weight,
             )
-        ):
+        )
+        can_fuse_final_post = not can_fuse_final_norm and supports_sm120_mhc_post_cute(
+            hidden_states, residual, post_mix, res_mix
+        )
+        final_x_extras, final_x_ka = claim_or_flush_pending_wave_combine_for_mhc(
+            hidden_states,
+            allow_fuse=(
+                not self.fuse_mhc_all_reduce
+                and (can_fuse_final_norm or can_fuse_final_post)
+            ),
+        )
+        if can_fuse_final_norm:
             assert pre_mix is not None
+            assert isinstance(self.norm, RMSNorm)
+            final_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                {"x_extras": final_x_extras} if final_x_extras else {}
+            )
             normed, final_aux = mhc_post_collapse_norm_final_cute(
                 hidden_states,
                 residual,
@@ -4207,20 +4399,27 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.norm.weight,
                 self.norm.variance_epsilon,
                 write_aux=need_final_aux,
+                **final_extra_kw,
             )
+            del final_x_ka
             if need_final_aux:
                 if self.use_sequence_parallel:
                     final_aux = sp_all_gather(final_aux)[:full_num_tokens]
                 aux_hidden_by_layer[self.end_layer] = final_aux
             return normed
         if supports_sm120_mhc_post_cute(hidden_states, residual, post_mix, res_mix):
+            final_post_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                {"x_extras": final_x_extras} if final_x_extras else {}
+            )
             hidden_states, final_aux = mhc_post_cute(
                 hidden_states,
                 residual,
                 post_mix,
                 res_mix,
                 write_aux=need_final_aux,
+                **final_post_kw,
             )
+            del final_x_ka
             if need_final_aux:
                 if self.use_sequence_parallel:
                     final_aux = sp_all_gather(final_aux)[:full_num_tokens]
@@ -4725,6 +4924,31 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             else:
                 layer.hc_attn_fn_broadcast.copy_(broadcast)
 
+    def prepack_mhc_weights(self) -> None:
+        """Eagerly pre-pack `hc_{attn,ffn}_fn` for SM120 `CoefficientsMmaP2`
+        prepack modes before CUDA Graph capture so every batch-size bucket
+        hits the prepacked cache without capture-time misses."""
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.start_layer < self.end_layer
+        ):
+            return
+        from .specialized_decode.ampere.mhc.kernels import (
+            _mhc_coeff_mode,
+            _mhc_coeff_p2_flags,
+        )
+
+        is_p2, use_prepack = _mhc_coeff_p2_flags(_mhc_coeff_mode())
+        if not (is_p2 and use_prepack):
+            return
+        from .specialized_decode.ampere.mhc.packing import prepack_mhc_fn
+
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            if isinstance(layer, DeepseekV4DecoderLayer):
+                prepack_mhc_fn(layer.hc_attn_fn)
+                prepack_mhc_fn(layer.hc_ffn_fn)
+
     def _forward_with_boundary_skip(
         self,
         boundary_skip: BoundarySkipBatch,
@@ -4947,15 +5171,33 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             )
                         )
                         assert isinstance(dec_x, torch.Tensor)
-                        flush_pending_chunk_combine()
+                        can_fuse_b_post = (
+                            not self.fuse_mhc_all_reduce
+                            and supports_sm120_mhc_post_cute(
+                                dec_x, dec_res, dec_post_mix, dec_res_mix
+                            )
+                        )
+                        b_x_extras, b_x_ka = (
+                            claim_or_flush_pending_wave_combine_for_mhc(
+                                dec_x, allow_fuse=can_fuse_b_post
+                            )
+                        )
                         if self.fuse_mhc_all_reduce:
                             dec_x = boundary_all_reduce(dec_x)
                         if supports_sm120_mhc_post_cute(
                             dec_x, dec_res, dec_post_mix, dec_res_mix
                         ):
-                            dec_res_20, _ = mhc_post_cute(
-                                dec_x, dec_res, dec_post_mix, dec_res_mix
+                            b_extra_kw: dict[str, tuple[torch.Tensor, ...]] = (
+                                {"x_extras": b_x_extras} if b_x_extras else {}
                             )
+                            dec_res_20, _ = mhc_post_cute(
+                                dec_x,
+                                dec_res,
+                                dec_post_mix,
+                                dec_res_mix,
+                                **b_extra_kw,
+                            )
+                            del b_x_ka
                         else:
                             dec_res_20 = mhc_post_tilelang(
                                 dec_x, dec_res, dec_post_mix, dec_res_mix
@@ -5403,6 +5645,7 @@ class DeepseekV41LLMForCausalLM(
         )
 
         self.model.finalize_mhc_broadcast_weights()
+        self.model.prepack_mhc_weights()
         if is_weights_pre_processed():
             return
         config = self.model.vllm_config

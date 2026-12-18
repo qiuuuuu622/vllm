@@ -43,9 +43,11 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_nosync import (
     bind_expert_weights,
     capability_reason,
     device_capability,
+    expert_weight_bytes,
     log_nosync_off,
     nosync_expert_weights,
     nosync_settings,
+    prequantized_expert_weights,
     unsupported_reasons,
     warn_if_gin_traffic_class_unset,
 )
@@ -533,7 +535,11 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
             return
         settings = self._nosync_settings
         assert settings is not None
-        weights = nosync_expert_weights(experts)
+        weights = (
+            prequantized_expert_weights(experts)
+            if settings.unified_hybrid
+            else nosync_expert_weights(experts)
+        )
         try:
             nosync = FlashInferNosyncMoE(self.moe, settings, weights)
         except ValueError as error:  # FlashInfer's own geometry checks
@@ -541,26 +547,42 @@ class HummingMxfp4MoEMethod(Mxfp4MoEMethod):
             del weights
             super().process_weights_after_loading(experts)
             return
-        bind_expert_weights(experts, weights)
-        expert_bytes = sum(
-            t.nbytes
-            for t in (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale)
+        bound_weights = (
+            nosync.transformed_weights() if settings.unified_hybrid else weights
         )
-        del weights
+        bind_expert_weights(experts, bound_weights)
+        expert_bytes = expert_weight_bytes(bound_weights)
+        del weights, bound_weights
         warn_if_gin_traffic_class_unset(settings)
         nosync.warmup()
         self._nosync = nosync
-        logger.info_once(
-            "flashinfer_moe_ep_nosync: the routed experts run on FlashInfer's SM120 "
-            "nosync MegaMoE over %d EP ranks (transport %r, activation %r) in calls "
-            "of up to %d tokens per rank, larger batches in chunks; each layer holds "
-            "its experts once, %.0f MiB in the kernel's layout.",
-            self.moe.ep_size,
-            settings.transport,
-            settings.activation,
-            nosync.capacity,
-            expert_bytes / 2**20,
-        )
+        if settings.unified_hybrid:
+            logger.info_once(
+                "flashinfer_moe_ep_nosync: the routed experts run on FlashInfer's "
+                "unified hybrid SM120 MegaMoE over %d EP ranks "
+                "(cake cap=%d, return_codec=%r, transport_table=%r; "
+                "nosync cap=%d, activation=%r; shared FP4 weights); "
+                "each layer holds %.0f MiB in the kernel's layout.",
+                self.moe.ep_size,
+                nosync.capacity,
+                settings.cake_return_codec,
+                settings.resolved_cake_transport_table,
+                nosync.nosync_capacity,
+                settings.activation,
+                expert_bytes / 2**20,
+            )
+        else:
+            logger.info_once(
+                "flashinfer_moe_ep_nosync: the routed experts run on FlashInfer's "
+                "SM120 nosync MegaMoE over %d EP ranks (transport %r, activation %r) "
+                "in calls of up to %d tokens per rank, larger batches in chunks; "
+                "each layer holds its experts once, %.0f MiB in the kernel's layout.",
+                self.moe.ep_size,
+                settings.transport,
+                settings.activation,
+                nosync.capacity,
+                expert_bytes / 2**20,
+            )
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts

@@ -872,6 +872,7 @@ class PostCollapseV2Prefetch:
         self.min_blocks = min_blocks
         self.write_aux = write_aux
         self.write_residual = write_residual
+        self.num_x_extras = 0
 
     @cute.jit
     def __call__(
@@ -948,11 +949,59 @@ class PostCollapseV2Prefetch:
         cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        hidden = self.hidden
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.warps))
+        self._run_post_collapse_body(
+            x,
+            Int64(0),
+            Int64(0),
+            residual,
+            post,
+            comb,
+            pre,
+            pre_stride,
+            weight,
+            residual_out,
+            layer_input,
+            aux,
+            mxfp8_codes,
+            mxfp8_scales_compact,
+            mxfp8_scales_swizzled,
+            rows,
+            mxfp8_pad_rows,
+            eps,
+            sSums,
+            row,
+            tid,
+        )
 
+    @cute.jit
+    def _run_post_collapse_body(
+        self,
+        x: Int64,
+        x_extra1: Int64,
+        x_extra2: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        mxfp8_codes: Int64,
+        mxfp8_scales_compact: Int64,
+        mxfp8_scales_swizzled: Int64,
+        rows: Int32,
+        mxfp8_pad_rows: Int32,
+        eps: Float32,
+        sSums: cute.Tensor,
+        row: Int32,
+        tid: Int32,
+    ):
+        hidden = self.hidden
         p = load_weights4(pre + Int64(row) * Int64(pre_stride) * 4)
         q = load_weights4(post + Int64(row) * (HC * 4))
         c = [load_weights4(comb + (Int64(row) * HC + k) * (HC * 4)) for k in range(HC)]
@@ -960,14 +1009,21 @@ class PostCollapseV2Prefetch:
         col0 = Int64(tid) * (VEC * 2)
         col1 = Int64(tid + Int32(self.threads)) * (VEC * 2)
         row_res = Int64(row) * (HC * hidden * 2)
+        row_x = Int64(row) * (hidden * 2)
         s0 = row_res + col0
         s1 = row_res + col1
 
         words0 = [load_words_nc(residual + s0 + j * hidden * 2, 4) for j in range(HC)]
         cute.arch.griddepcontrol_wait()
-        xs0_w = issue_words_nc(x + Int64(row) * (hidden * 2) + col0, 4)
+        xs0_w = issue_words_nc(x + row_x + col0, 4)
+        x1_0_w: Any = None
+        x2_0_w: Any = None
+        if cutlass.const_expr(self.num_x_extras >= 1):
+            x1_0_w = issue_words_nc(x_extra1 + row_x + col0, 4)
+        if cutlass.const_expr(self.num_x_extras >= 2):
+            x2_0_w = issue_words_nc(x_extra2 + row_x + col0, 4)
         words1 = [issue_words_nc(residual + s1 + j * hidden * 2, 4) for j in range(HC)]
-        xs1_w = issue_words_nc(x + Int64(row) * (hidden * 2) + col1, 4)
+        xs1_w = issue_words_nc(x + row_x + col1, 4)
 
         squares = Float32(0.0)
         collapsed_chunks = []
@@ -975,7 +1031,26 @@ class PostCollapseV2Prefetch:
             col_bytes = col0 if chunk == 0 else col1
             streams = s0 if chunk == 0 else s1
             words = words0 if chunk == 0 else words1
-            xs = unpack(xs0_w if chunk == 0 else xs1_w)
+            if cutlass.const_expr(chunk == 0):
+                xs = unpack(xs0_w)
+                if cutlass.const_expr(self.num_x_extras >= 1):
+                    e1 = unpack(x1_0_w)
+                    xs = [xs[i] + e1[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras >= 2):
+                    e2 = unpack(x2_0_w)
+                    xs = [xs[i] + e2[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras > 0):
+                    _, xs = rounded(xs)
+            else:
+                xs = unpack(xs1_w)
+                if cutlass.const_expr(self.num_x_extras >= 1):
+                    e1 = unpack(issue_words_nc(x_extra1 + row_x + col1, 4))
+                    xs = [xs[i] + e1[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras >= 2):
+                    e2 = unpack(issue_words_nc(x_extra2 + row_x + col1, 4))
+                    xs = [xs[i] + e2[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras > 0):
+                    _, xs = rounded(xs)
             collapsed = [Float32(0.0)] * VEC
             means = [Float32(0.0)] * VEC
             for j in cutlass.range_constexpr(HC):
@@ -1105,6 +1180,141 @@ class PostCollapseV2Prefetch:
                 word = word + stride_words
 
 
+class PostCollapseV2PrefetchExtras(PostCollapseV2Prefetch):
+    """SM120 `PostCollapseV2Prefetch` fusing 1 or 2 BF16 wave-combine /
+    split-shared-expert extra input tensors directly into the post-mix load
+    (0-ULP bit-exact to `_add_wave_combine_outputs_kernel` + `PostCollapse`),
+    eliminating the standalone Triton add launch and `[M, hidden]` BF16
+    write-then-re-read round-trip while staying <=96 regs (2 CTAs/SM)."""
+
+    def __init__(
+        self,
+        hidden: int,
+        num_x_extras: int = 1,
+        quant_mode: int = QUANT_NONE,
+        min_blocks: int = 2,
+        write_aux: bool = False,
+        write_residual: bool = True,
+    ):
+        assert num_x_extras in (1, 2)
+        super().__init__(
+            hidden,
+            quant_mode=quant_mode,
+            min_blocks=min_blocks,
+            write_aux=write_aux,
+            write_residual=write_residual,
+        )
+        self.num_x_extras = int(num_x_extras)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: Int64,
+        x_extra1: Int64,
+        x_extra2: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        mxfp8_codes: Int64,
+        mxfp8_scales_compact: Int64,
+        mxfp8_scales_swizzled: Int64,
+        rows: Int32,
+        mxfp8_pad_rows: Int32,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        @cute.struct
+        class Storage:
+            sums: cute.struct.MemRange[Float32, self.warps]
+
+        self.kernel(
+            x,
+            x_extra1,
+            x_extra2,
+            residual,
+            post,
+            comb,
+            pre,
+            pre_stride,
+            weight,
+            residual_out,
+            layer_input,
+            aux,
+            mxfp8_codes,
+            mxfp8_scales_compact,
+            mxfp8_scales_swizzled,
+            rows,
+            mxfp8_pad_rows,
+            eps,
+            Storage,
+        ).launch(
+            grid=(rows, 1, 1),
+            block=[self.threads, 1, 1],
+            min_blocks_per_mp=self.min_blocks,
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: Int64,
+        x_extra1: Int64,
+        x_extra2: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        mxfp8_codes: Int64,
+        mxfp8_scales_compact: Int64,
+        mxfp8_scales_swizzled: Int64,
+        rows: Int32,
+        mxfp8_pad_rows: Int32,
+        eps: Float32,
+        Storage: cutlass.Constexpr,
+    ):
+        cute.arch.griddepcontrol_launch_dependents()
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        smem = cutlass.memory.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sSums = storage.sums.get_tensor(cute.make_layout(self.warps))
+        self._run_post_collapse_body(
+            x,
+            x_extra1,
+            x_extra2,
+            residual,
+            post,
+            comb,
+            pre,
+            pre_stride,
+            weight,
+            residual_out,
+            layer_input,
+            aux,
+            mxfp8_codes,
+            mxfp8_scales_compact,
+            mxfp8_scales_swizzled,
+            rows,
+            mxfp8_pad_rows,
+            eps,
+            sSums,
+            row,
+            tid,
+        )
+
+
 class PostOnlyV2Prefetch:
     """D24 SM120 standalone mHC post-mix (`vecs_per_thread=2`, `min_blocks=2`,
     zero shared memory, optional fused stream-mean `write_aux`).
@@ -1127,6 +1337,7 @@ class PostOnlyV2Prefetch:
         self.threads = hidden // (2 * VEC)
         self.min_blocks = min_blocks
         self.write_aux = write_aux
+        self.num_x_extras = 0
 
     @cute.jit
     def __call__(
@@ -1170,28 +1381,80 @@ class PostOnlyV2Prefetch:
         cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
-        hidden = self.hidden
+        self._run_post_only_body(
+            x,
+            Int64(0),
+            Int64(0),
+            residual,
+            post,
+            comb,
+            residual_out,
+            aux,
+            row,
+            tid,
+        )
 
+    @cute.jit
+    def _run_post_only_body(
+        self,
+        x: Int64,
+        x_extra1: Int64,
+        x_extra2: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        residual_out: Int64,
+        aux: Int64,
+        row: Int32,
+        tid: Int32,
+    ):
+        hidden = self.hidden
         q = load_weights4(post + Int64(row) * (HC * 4))
         c = [load_weights4(comb + (Int64(row) * HC + k) * (HC * 4)) for k in range(HC)]
 
         col0 = Int64(tid) * (VEC * 2)
         col1 = Int64(tid + Int32(self.threads)) * (VEC * 2)
         row_res = Int64(row) * (HC * hidden * 2)
+        row_x = Int64(row) * (hidden * 2)
         s0 = row_res + col0
         s1 = row_res + col1
 
         words0 = [load_words_nc(residual + s0 + j * hidden * 2, 4) for j in range(HC)]
         cute.arch.griddepcontrol_wait()
-        xs0_w = issue_words_nc(x + Int64(row) * (hidden * 2) + col0, 4)
+        xs0_w = issue_words_nc(x + row_x + col0, 4)
+        x1_0_w: Any = None
+        x2_0_w: Any = None
+        if cutlass.const_expr(self.num_x_extras >= 1):
+            x1_0_w = issue_words_nc(x_extra1 + row_x + col0, 4)
+        if cutlass.const_expr(self.num_x_extras >= 2):
+            x2_0_w = issue_words_nc(x_extra2 + row_x + col0, 4)
         words1 = [issue_words_nc(residual + s1 + j * hidden * 2, 4) for j in range(HC)]
-        xs1_w = issue_words_nc(x + Int64(row) * (hidden * 2) + col1, 4)
+        xs1_w = issue_words_nc(x + row_x + col1, 4)
 
         for chunk in cutlass.range_constexpr(2):
             col_bytes = col0 if chunk == 0 else col1
             streams = s0 if chunk == 0 else s1
             words = words0 if chunk == 0 else words1
-            xs = unpack(xs0_w if chunk == 0 else xs1_w)
+            if cutlass.const_expr(chunk == 0):
+                xs = unpack(xs0_w)
+                if cutlass.const_expr(self.num_x_extras >= 1):
+                    e1 = unpack(x1_0_w)
+                    xs = [xs[i] + e1[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras >= 2):
+                    e2 = unpack(x2_0_w)
+                    xs = [xs[i] + e2[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras > 0):
+                    _, xs = rounded(xs)
+            else:
+                xs = unpack(xs1_w)
+                if cutlass.const_expr(self.num_x_extras >= 1):
+                    e1 = unpack(issue_words_nc(x_extra1 + row_x + col1, 4))
+                    xs = [xs[i] + e1[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras >= 2):
+                    e2 = unpack(issue_words_nc(x_extra2 + row_x + col1, 4))
+                    xs = [xs[i] + e2[i] for i in range(VEC)]
+                if cutlass.const_expr(self.num_x_extras > 0):
+                    _, xs = rounded(xs)
             means = [Float32(0.0)] * VEC
             for j in cutlass.range_constexpr(HC):
                 values = [q[j] * xs[e] for e in range(VEC)]
@@ -1209,3 +1472,81 @@ class PostOnlyV2Prefetch:
             if cutlass.const_expr(self.write_aux):
                 means = [means[e] * Float32(1.0 / HC) for e in range(VEC)]
                 store_words(aux + Int64(row) * (hidden * 2) + col_bytes, pack(means))
+
+
+class PostOnlyV2PrefetchExtras(PostOnlyV2Prefetch):
+    """SM120 `PostOnlyV2Prefetch` fusing 1 or 2 BF16 wave-combine /
+    split-shared-expert extra input tensors directly into standalone mHC
+    post-mix (Engram, Boundary Encoder, final-layer fallback)."""
+
+    def __init__(
+        self,
+        hidden: int,
+        num_x_extras: int = 1,
+        min_blocks: int = 2,
+        write_aux: bool = False,
+    ):
+        assert num_x_extras in (1, 2)
+        super().__init__(hidden, min_blocks=min_blocks, write_aux=write_aux)
+        self.num_x_extras = int(num_x_extras)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: Int64,
+        x_extra1: Int64,
+        x_extra2: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        residual_out: Int64,
+        aux: Int64,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            x,
+            x_extra1,
+            x_extra2,
+            residual,
+            post,
+            comb,
+            residual_out,
+            aux,
+            rows,
+        ).launch(
+            grid=(rows, 1, 1),
+            block=[self.threads, 1, 1],
+            min_blocks_per_mp=self.min_blocks,
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: Int64,
+        x_extra1: Int64,
+        x_extra2: Int64,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        residual_out: Int64,
+        aux: Int64,
+        rows: Int32,
+    ):
+        cute.arch.griddepcontrol_launch_dependents()
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        self._run_post_only_body(
+            x,
+            x_extra1,
+            x_extra2,
+            residual,
+            post,
+            comb,
+            residual_out,
+            aux,
+            row,
+            tid,
+        )

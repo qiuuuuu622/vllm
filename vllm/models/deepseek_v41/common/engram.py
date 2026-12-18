@@ -196,18 +196,40 @@ def _engram_lookup_launch_config(
         else:
             cap = envs.VLLM_ENGRAM_PREFETCH_MAX_CTAS
         if cap > 0:
-            max_grid = min(half_sms, cap)
             block_r_override = envs.VLLM_ENGRAM_PREFETCH_BLOCK_R
-            if block_r_override is not None and block_r_override > 0:
+            has_explicit_block_r = block_r_override is not None and block_r_override > 0
+            low_m_mlp = (
+                not has_explicit_block_r and is_sm120 and envs.VLLM_ENGRAM_LOW_M_MLP_OPT
+            )
+            if has_explicit_block_r:
                 block_r = block_r_override
+            elif low_m_mlp and rows <= 256:
+                # Ultra-low-M decode (e.g. C=1 rows=6..24): use block_r=1 for
+                # rows<=16 (6 CTAs at rows=6 -> 6x PCIe UVA read MLP, 1 RTT)
+                # and block_r=2 for 17<=rows<=32 (9..16 CTAs -> 1 RTT within
+                # cap=16), keeping CTA occupancy <=16 to avoid L2 MSHR storms.
+                if rows <= 16:
+                    block_r = 1
+                elif rows <= 32:
+                    block_r = 2
+                else:
+                    block_r = 8
+                if (
+                    prefetch_max_ctas is None
+                    and "VLLM_ENGRAM_PREFETCH_MAX_CTAS" not in os.environ
+                ):
+                    cap = max(cap, 16)
+            elif low_m_mlp and rows <= 512:
+                block_r = 16
             elif is_sm120 and not _is_multinode_distributed():
                 # Single-node SM120 (TP8/EP8/5P-EP4): block_r=32, warps=8
                 # doubles PCIe MLP without competing with inter-node RoCE DMA.
                 block_r = 32
             else:
                 block_r = 16
+            max_grid = min(half_sms, cap)
             num_warps = 8 if block_r >= 32 else 4
-            grid = min(triton.cdiv(rows, block_r), max_grid)
+            grid = min(max(0, triton.cdiv(rows, block_r)), max_grid)
             return grid, block_r, num_warps
     max_grid = half_sms if background else max(1, num_sms)
     block_r = 128 if rows >= 128 * max_grid else 16
@@ -2130,10 +2152,12 @@ class ParallelEngramEmbedding(nn.Module):
             # Small-page host tables miss the TLB per row; in table order, rows on
             # one page share it.
             head_end = self.head_start + self.part_n_hash_cols
-            local = indices[:, self.head_start : head_end] - self.vocab_start_idx
+            local = indices[:, self.head_start : head_end]
+            if self.vocab_start_idx != 0:
+                local = local - self.vocab_start_idx
             if (pad := self.part_n_hash_cols - local.shape[1]) > 0:
                 local = nn.functional.pad(local, (0, pad), value=-1)
-            indices, dst = local.flatten().sort()
+            indices, dst = local.reshape(-1).sort()
             dst = dst.int()
         grid, block_r, num_warps = _engram_lookup_launch_config(
             rows=rows,

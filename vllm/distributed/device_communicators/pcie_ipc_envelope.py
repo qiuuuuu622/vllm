@@ -429,6 +429,38 @@ def _nccl_settings() -> dict[str, str]:
     }
 
 
+def _normalize_fi_env_flag(raw: str | None) -> str:
+    """Normalize a FlashInfer boolean/int env flag to canonical `"0"`, `"1"`,
+    or stripped lowercase text so equivalent spellings share one cache key."""
+    val = (raw or "").strip().lower()
+    if val in ("", "0", "false", "no", "off"):
+        return "0"
+    if val in ("1", "true", "yes", "on"):
+        return "1"
+    return val
+
+
+def _fi_pcie_ipc_settings() -> dict[str, str]:
+    """FlashInfer PCIe IPC runtime switches that alter kernel selection or
+    latency (`LAMPORT_4P4`, SM90+ `ENABLE_PDL`, and `TUNING`)."""
+    return {
+        "FLASHINFER_PCIE_IPC_LAMPORT_4P4": _normalize_fi_env_flag(
+            os.environ.get("FLASHINFER_PCIE_IPC_LAMPORT_4P4", "")
+        ),
+        "FLASHINFER_PCIE_IPC_ENABLE_PDL": _normalize_fi_env_flag(
+            os.environ.get("FLASHINFER_PCIE_IPC_ENABLE_PDL", "")
+        ),
+        "FLASHINFER_PCIE_IPC_TUNING": _normalize_fi_env_flag(
+            os.environ.get("FLASHINFER_PCIE_IPC_TUNING", "")
+        ),
+    }
+
+
+def fi_pcie_ipc_lamport_4p4_enabled() -> bool:
+    """Whether `FLASHINFER_PCIE_IPC_LAMPORT_4P4` is enabled."""
+    return _fi_pcie_ipc_settings()["FLASHINFER_PCIE_IPC_LAMPORT_4P4"] == "1"
+
+
 def build_env_signature(
     device: torch.device,
     world_size: int,
@@ -467,6 +499,7 @@ def build_env_signature(
         "nccl_version": _nccl_version(),
         "nccl_settings": _nccl_settings(),
         "fi_tune_version": _resolve_fi_tune_version(workspace),
+        "fi_pcie_ipc_settings": _fi_pcie_ipc_settings(),
     }
 
 
@@ -578,6 +611,7 @@ def calibrate_pcie_ipc_envelope(
     timer: TimerFn = time_cuda_op,
     baseline: str = "nccl",
     timing_mode: str | None = None,
+    anchor_rows_by_width: Mapping[int, Sequence[int]] | None = None,
 ) -> dict[int, EnvelopeDecision]:
     """Benchmark FlashInfer PCIe IPC vs the fastest fallback per width (cached).
 
@@ -658,6 +692,15 @@ def calibrate_pcie_ipc_envelope(
     for width in missing_widths:
         entry_id, key_fields, eligible = width_keys[width]
         coarse_probes = select_probe_buckets(eligible, eligible[-1])
+        if anchor_rows_by_width:
+            eligible_set = set(eligible)
+            extra = [
+                int(r)
+                for r in anchor_rows_by_width.get(width, ())
+                if int(r) in eligible_set
+            ]
+            if extra:
+                coarse_probes = tuple(sorted({*coarse_probes, *extra}))
 
         if codec == "auto" and make_ipc_codec_fn is not None:
             measured_choices: dict[int, str | None] = {}

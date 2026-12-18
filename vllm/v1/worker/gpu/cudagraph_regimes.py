@@ -133,19 +133,25 @@ def _iter_candidate_objects(
                 yield from visit(layer)
 
     try:
+        from vllm.distributed import parallel_state
         from vllm.distributed.parallel_state import (
             get_tp_group,
             model_parallel_is_initialized,
         )
 
         if model_parallel_is_initialized():
-            comm = getattr(get_tp_group(), "device_communicator", None)
-            if comm is not None:
-                yield from visit(comm)
-                for attr in _COMM_DELEGATE_ATTRS:
-                    sub = getattr(comm, attr, None)
-                    if sub is not None:
-                        yield from visit(sub)
+            groups = [get_tp_group()]
+            dp_group = parallel_state._DP
+            if dp_group is not None and dp_group.world_size > 1:
+                groups.append(dp_group)
+            for group in groups:
+                comm = getattr(group, "device_communicator", None)
+                if comm is not None:
+                    yield from visit(comm)
+                    for attr in _COMM_DELEGATE_ATTRS:
+                        sub = getattr(comm, attr, None)
+                        if sub is not None:
+                            yield from visit(sub)
     except Exception:
         pass
 

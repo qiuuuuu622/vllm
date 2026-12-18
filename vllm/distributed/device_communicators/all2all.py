@@ -94,6 +94,15 @@ class AgRsAll2AllManager(All2AllManagerBase):
         assert len(sizes) == comm_group.world_size
         return sizes
 
+    def get_comm_group_and_sizes(
+        self, num_local_tokens: int, is_sequence_parallel: bool = False
+    ) -> tuple[Any, list[int]]:
+        """Return `(comm_group, per_rank_token_sizes)` for AG/RS collectives."""
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        sizes = self._get_sizes(num_local_tokens, dist_group)
+        assert sizes[dist_group.rank_in_group] == num_local_tokens
+        return dist_group, sizes
+
     def dispatch_router_logits(
         self,
         hidden_states: torch.Tensor,
@@ -1592,6 +1601,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
         use_ubatching: bool = False,
         dispatch_num_sms: int | None = None,
         combine_num_sms: int | None = None,
+        dispatch_num_contexts: int | None = None,
+        combine_num_contexts: int | None = None,
         device_num_sms: int | None = None,
         green_ctx_comm_sms: int | None = None,
     ) -> Any:
@@ -1713,13 +1724,17 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             if opaque_small_cap:
                 dispatch_mode_override = "coalesced"
 
+        if dispatch_num_contexts is None:
+            dispatch_num_contexts = envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS
+        if combine_num_contexts is None:
+            combine_num_contexts = envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS
         optional_overrides: dict[str, Any] = {
             "dispatch_mode": dispatch_mode_override,
             "combine_mode": combine_mode_override,
             "dispatch_num_sms": dispatch_num_sms,
             "combine_num_sms": combine_num_sms,
-            "dispatch_num_contexts": envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS,
-            "combine_num_contexts": envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS,
+            "dispatch_num_contexts": dispatch_num_contexts,
+            "combine_num_contexts": combine_num_contexts,
         }
         explicit_overrides = {
             k: v for k, v in optional_overrides.items() if v is not None
@@ -1836,6 +1851,8 @@ class FlashInferRdmaAll2AllManager(All2AllManagerBase):
             use_ubatching=use_ubatching,
             dispatch_num_sms=kwargs.get("dispatch_num_sms"),
             combine_num_sms=kwargs.get("combine_num_sms"),
+            dispatch_num_contexts=kwargs.get("dispatch_num_contexts"),
+            combine_num_contexts=kwargs.get("combine_num_contexts"),
             device_num_sms=self._get_device_num_sms(),
             green_ctx_comm_sms=green_ctx_comm_sms,
         )

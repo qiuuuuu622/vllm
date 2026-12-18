@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 import torch
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import (
     ForwardContext,
@@ -89,6 +90,18 @@ class DecoderReplayLayers:
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
         self._break_outputs: list[torch.Tensor] | None = None
+        self._break_dirty_rows_buf: torch.Tensor | None = None
+        self._break_dirty_num_rows: int = 0
+        self._break_dirty_all: bool = False
+        self._break_dirty_len: int = 0
+        self._direct_scatter_active: bool = False
+        self._direct_scattered: bool = False
+
+    def _reset_break_dirty_state(self) -> None:
+        self._break_dirty_rows_buf = None
+        self._break_dirty_num_rows = 0
+        self._break_dirty_all = False
+        self._break_dirty_len = 0
 
     def __call__(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
@@ -166,14 +179,46 @@ class DecoderReplayLayers:
     ) -> tuple[torch.Tensor, ...]:
         """A graph break running `run`, which returns the replay layers' batch
         rows: they land in fixed buffers the next segment reads."""
-        outputs = run(hidden_states, *states)
+        if self._break_outputs is None:
+            self._reset_break_dirty_state()
+        use_direct = bool(envs.VLLM_DSV41_REPLAY_DIRECT_SCATTER)
+        self._direct_scatter_active = use_direct
+        self._direct_scattered = False
+        try:
+            outputs = run(hidden_states, *states)
+        finally:
+            self._direct_scatter_active = False
+        if self._direct_scattered:
+            self._direct_scattered = False
+            return outputs
         if self._break_outputs is None:
             # Sized by the first call: the largest model graph is captured first.
-            self._break_outputs = [torch.empty_like(out) for out in outputs]
-        return tuple(
+            self._break_outputs = [
+                torch.zeros_like(out) if use_direct else torch.empty_like(out)
+                for out in outputs
+            ]
+            if use_direct and outputs:
+                self._break_dirty_rows_buf = torch.empty(
+                    outputs[0].shape[0],
+                    dtype=torch.int64,
+                    device=outputs[0].device,
+                )
+        result = tuple(
             buf[: out.shape[0]].copy_(out)
             for buf, out in zip(self._break_outputs, outputs)
         )
+        if use_direct and outputs:
+            # If earlier trimmed steps left rows dirty beyond this call's slice,
+            # widen the full-zero bound to the full buffer capacity.
+            dirty_len = (
+                self._break_outputs[0].shape[0]
+                if self._break_dirty_num_rows > 0
+                else int(outputs[0].shape[0])
+            )
+            self._break_dirty_all = True
+            self._break_dirty_len = max(self._break_dirty_len, dirty_len)
+            self._break_dirty_num_rows = 0
+        return result
 
     def _run(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
@@ -221,6 +266,79 @@ class DecoderReplayLayers:
             row_outputs = self.run_layers(*row_inputs)
         return self._scatter(row_outputs, num_tokens)
 
+    def _try_direct_scatter(
+        self,
+        row_outputs: tuple[torch.Tensor, ...],
+        rows: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[torch.Tensor, ...] | None:
+        if rows.dtype != torch.int64:
+            return None
+        if self._break_outputs is None:
+            self._reset_break_dirty_state()
+            self._break_outputs = [
+                out.new_zeros((num_tokens, *out.shape[1:])) for out in row_outputs
+            ]
+            self._break_dirty_rows_buf = torch.empty(
+                num_tokens, dtype=torch.int64, device=rows.device
+            )
+        else:
+            if len(self._break_outputs) != len(row_outputs):
+                return None
+            for buf, out in zip(self._break_outputs, row_outputs):
+                if (
+                    buf.shape[0] < num_tokens
+                    or buf.shape[1:] != out.shape[1:]
+                    or buf.dtype != out.dtype
+                    or buf.device != out.device
+                ):
+                    return None
+            buf_cap = self._break_outputs[0].shape[0]
+            if self._break_dirty_rows_buf is None:
+                self._break_dirty_rows_buf = torch.empty(
+                    buf_cap, dtype=torch.int64, device=rows.device
+                )
+                self._break_dirty_all = True
+                self._break_dirty_len = buf_cap
+                self._break_dirty_num_rows = 0
+            if self._break_dirty_all:
+                dirty_end = (
+                    self._break_dirty_len if self._break_dirty_len > 0 else buf_cap
+                )
+                for buf in self._break_outputs:
+                    buf[:dirty_end].zero_()
+                self._break_dirty_all = False
+                self._break_dirty_len = 0
+            elif self._break_dirty_num_rows > 0:
+                prev_n = self._break_dirty_num_rows
+                if prev_n * 2 >= buf_cap:
+                    for buf in self._break_outputs:
+                        buf.zero_()
+                else:
+                    prev_rows = self._break_dirty_rows_buf[:prev_n]
+                    for buf in self._break_outputs:
+                        buf.index_fill_(0, prev_rows, 0)
+                self._break_dirty_num_rows = 0
+
+        n_rows = int(rows.numel())
+        if n_rows > 0:
+            for buf, out in zip(self._break_outputs, row_outputs):
+                buf.index_copy_(0, rows, out[:n_rows])
+            if (
+                self._break_dirty_rows_buf is not None
+                and self._break_dirty_rows_buf.device == rows.device
+                and n_rows <= self._break_dirty_rows_buf.shape[0]
+            ):
+                self._break_dirty_rows_buf[:n_rows].copy_(rows)
+                self._break_dirty_num_rows = n_rows
+            else:
+                self._break_dirty_all = True
+                self._break_dirty_len = num_tokens
+        else:
+            self._break_dirty_num_rows = 0
+
+        return tuple(buf[:num_tokens] for buf in self._break_outputs)
+
     def _scatter(
         self, row_outputs: tuple[torch.Tensor, ...], num_tokens: int
     ) -> tuple[torch.Tensor, ...]:
@@ -228,6 +346,11 @@ class DecoderReplayLayers:
         replay_batch = self.replay_batch
         assert replay_batch is not None
         rows = replay_batch.rows
+        if self._direct_scatter_active and row_outputs:
+            scattered = self._try_direct_scatter(row_outputs, rows, num_tokens)
+            if scattered is not None:
+                self._direct_scattered = True
+                return scattered
         return tuple(
             out.new_zeros((num_tokens, *out.shape[1:])).index_copy_(
                 0, rows, out[: rows.numel()]

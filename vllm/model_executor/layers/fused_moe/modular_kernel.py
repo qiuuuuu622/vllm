@@ -546,6 +546,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
 
     _expert_pipeline_accumulate_shared_output: bool = False
     _expert_pipeline_defer_last_combine: bool = False
+    _expert_pipeline_defer_wave_add: bool = False
 
     def supports_expert_pipeline(self) -> bool:
         """Whether `run_expert_pipeline` can execute partitioned expert waves."""
@@ -585,6 +586,37 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
 
     _chunk_pipeline_accumulate_shared_output: bool = False
     _chunk_pipeline_defer_last_combine: bool = False
+
+    _agrs_pipeline_combine_shared: bool = False
+    _agrs_pipeline_defer_last_combine: bool = False
+
+    def supports_agrs_pipeline(self) -> bool:
+        """Whether `run_agrs_pipeline` can run async comm-stream overlap and
+        optional 2-chunk AG/MoE/RS pipelining."""
+        return False
+
+    def run_agrs_pipeline(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        combine_shared_output: bool | None = None,
+        defer_last_combine: bool | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
 
     def supports_chunk_pipeline(self) -> bool:
         """Whether `run_chunk_pipeline` can double-buffer multi-chunk batches."""
@@ -1939,6 +1971,12 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
                 self.fused_experts.finalize_weight_and_reduce_impl(),
             )
+            if run_mk_shared_experts:
+                assert shared_experts is not None and shared_experts_input is not None
+                shared_experts(
+                    shared_experts_input,
+                    SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                )
             if prefetching:
                 self._l2_prefetch_join()
         else:
@@ -2036,6 +2074,55 @@ class FusedMoEKernelModularImpl:
         if max_tokens <= chunk_cap:
             return 1
         return cdiv(max_tokens, chunk_cap)
+
+    def _plan_chunk_pipeline_split(
+        self,
+        local_num_tokens: int,
+        num_chunks: int,
+        chunk_cap: int,
+    ) -> tuple[int, int, tuple[int, ...] | None]:
+        """Resolve DP-lockstep ``(num_chunks, chunk_cap, chunk_sizes)`` for
+        `run_chunk_pipeline` honoring adaptive and asymmetric chunk-0 envs."""
+        first_chunk_ratio = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO
+        first_chunk_max_tokens = (
+            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS
+        )
+        want_asym_chunk0 = first_chunk_ratio != 0.0 or first_chunk_max_tokens != 0
+        if not (
+            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS or want_asym_chunk0
+        ):
+            return num_chunks, chunk_cap, None
+
+        from .prepare_finalize.flashinfer_rdma import (
+            plan_adaptive_rdma_chunks,
+            plan_rdma_chunk_sizes,
+        )
+
+        dp_max_tokens = self._max_token_count_across_dp(local_num_tokens)
+        target_chunks = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS
+        min_split = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS
+        min_chunk = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS
+        if want_asym_chunk0:
+            chunk_sizes = plan_rdma_chunk_sizes(
+                dp_max_tokens,
+                chunk_cap,
+                adaptive=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS,
+                target_chunks=target_chunks,
+                min_split_tokens=min_split,
+                min_chunk_tokens=min_chunk,
+                first_chunk_ratio=first_chunk_ratio,
+                first_chunk_max_tokens=first_chunk_max_tokens,
+            )
+            return len(chunk_sizes), max(chunk_sizes), chunk_sizes
+        planned_num_chunks, planned_chunk_cap = plan_adaptive_rdma_chunks(
+            dp_max_tokens,
+            chunk_cap,
+            adaptive=True,
+            target_chunks=target_chunks,
+            min_split_tokens=min_split,
+            min_chunk_tokens=min_chunk,
+        )
+        return planned_num_chunks, planned_chunk_cap, None
 
     def _run_chunk(
         self,
@@ -2309,6 +2396,39 @@ class FusedMoEKernelModularImpl:
             pipeline_l2_prefetcher = (
                 self.l2_prefetcher if self._l2_prefetch_enabled() else None
             )
+            if (
+                self.prepare_finalize.supports_chunk_pipeline()
+                and chunk_cap is not None
+                and chunk_cap > 0
+                and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
+            ):
+                hybrid_num_chunks, hybrid_chunk_cap, hybrid_chunk_sizes = (
+                    self._plan_chunk_pipeline_split(a1.size(0), num_chunks, chunk_cap)
+                )
+                if hybrid_num_chunks > 1:
+                    hybrid_chunk_kwargs: dict[str, Any] = {}
+                    if hybrid_chunk_sizes is not None:
+                        hybrid_chunk_kwargs["chunk_sizes"] = hybrid_chunk_sizes
+                    return self.prepare_finalize.run_chunk_pipeline(
+                        output=output,
+                        a1=a1,
+                        w1=w1,
+                        w2=w2,
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        activation=activation,
+                        global_num_experts=global_num_experts,
+                        local_num_experts=local_num_experts,
+                        expert_map=expert_map,
+                        fused_experts=self.fused_experts,
+                        chunk_cap=hybrid_chunk_cap,
+                        num_chunks=hybrid_num_chunks,
+                        shared_experts=shared_experts,
+                        shared_experts_input=shared_experts_input,
+                        a1_scale=a1_scale,
+                        in_dtype=in_dtype,
+                        **hybrid_chunk_kwargs,
+                    )
             if num_chunks > 1:
                 assert chunk_cap is not None
                 num_local_tokens = a1.size(0)
@@ -2404,19 +2524,10 @@ class FusedMoEKernelModularImpl:
         pipeline_num_chunks = num_chunks
         pipeline_chunk_cap = chunk_cap
         pipeline_chunk_sizes: tuple[int, ...] | None = None
-        first_chunk_ratio = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO
-        first_chunk_max_tokens = (
-            envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS
-        )
-        want_asym_chunk0 = first_chunk_ratio != 0.0 or first_chunk_max_tokens != 0
         if (
             chunk_cap is not None
             and chunk_cap > 0
             and not accumulate_output
-            and (
-                envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
-                or want_asym_chunk0
-            )
             and self.prepare_finalize.supports_chunk_pipeline()
             and not dbo_enabled()
             and not apply_router_weight_on_input
@@ -2428,37 +2539,9 @@ class FusedMoEKernelModularImpl:
             and getattr(self.fused_experts, "_lora_context", None) is None
             and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
         ):
-            from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
-                plan_adaptive_rdma_chunks,
-                plan_rdma_chunk_sizes,
+            pipeline_num_chunks, pipeline_chunk_cap, pipeline_chunk_sizes = (
+                self._plan_chunk_pipeline_split(a1.size(0), num_chunks, chunk_cap)
             )
-
-            dp_max_tokens = self._max_token_count_across_dp(a1.size(0))
-            target_chunks = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS
-            min_split = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_SPLIT_TOKENS
-            min_chunk = envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS
-            if want_asym_chunk0:
-                pipeline_chunk_sizes = plan_rdma_chunk_sizes(
-                    dp_max_tokens,
-                    chunk_cap,
-                    adaptive=envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS,
-                    target_chunks=target_chunks,
-                    min_split_tokens=min_split,
-                    min_chunk_tokens=min_chunk,
-                    first_chunk_ratio=first_chunk_ratio,
-                    first_chunk_max_tokens=first_chunk_max_tokens,
-                )
-                pipeline_num_chunks = len(pipeline_chunk_sizes)
-                pipeline_chunk_cap = max(pipeline_chunk_sizes)
-            else:
-                pipeline_num_chunks, pipeline_chunk_cap = plan_adaptive_rdma_chunks(
-                    dp_max_tokens,
-                    chunk_cap,
-                    adaptive=True,
-                    target_chunks=target_chunks,
-                    min_split_tokens=min_split,
-                    min_chunk_tokens=min_chunk,
-                )
 
         use_single_chunk_pipeline = (
             pipeline_num_chunks == 1
@@ -2543,6 +2626,33 @@ class FusedMoEKernelModularImpl:
                         "Token-chunked modular MoE cannot return UnfinalizedMoEOutput."
                     )
                 return output
+
+        if (
+            self.prepare_finalize.supports_agrs_pipeline()
+            and not dbo_enabled()
+            and not accumulate_output
+            and not apply_router_weight_on_input
+            and a1_scale2 is None
+            and eplb_state is None
+            and getattr(self.fused_experts, "_lora_context", None) is None
+        ):
+            return self.prepare_finalize.run_agrs_pipeline(
+                output=output,
+                a1=a1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                fused_experts=self.fused_experts,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+                a1_scale=a1_scale,
+                in_dtype=in_dtype,
+            )
 
         return self._run_chunk(
             a1=a1,
@@ -2741,7 +2851,10 @@ class FusedMoEKernel:
     @property
     def can_overlap_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
-            return self.impl.prepare_finalize.supports_async()
+            return (
+                self.impl.prepare_finalize.supports_async()
+                or self.impl.prepare_finalize.supports_agrs_pipeline()
+            )
         else:
             return False
 

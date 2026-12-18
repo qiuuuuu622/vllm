@@ -3,8 +3,10 @@
 """PCIe copy-engine ring: reduce-scatter / all-gather and BF16 / INT8 all-reduce."""
 
 import math
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+import os
+import weakref
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +45,64 @@ MIN_AUTO_MAX_BYTES = 16 << 20
 DEFAULT_DBO_AG_SUBFLOOR_BYTES = 256 << 10
 _DMA_BYTE_ALIGN = 16
 _TORCH_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+# Creation-ordered weakrefs to active PcieDmaRing instances (SPMD deterministic
+# order across ranks so multi-ring flushes never invert barrier ordering).
+_ACTIVE_DMA_RINGS: list[weakref.ref["PcieDmaRing"]] = []
+
+
+def _iter_active_dma_rings() -> list["PcieDmaRing"]:
+    live: list[PcieDmaRing] = []
+    kept: list[weakref.ref[PcieDmaRing]] = []
+    for ref in _ACTIVE_DMA_RINGS:
+        ring = ref()
+        if ring is not None:
+            kept.append(ref)
+            if not ring.disabled and ring.runtime is not None:
+                live.append(ring)
+    if len(kept) != len(_ACTIVE_DMA_RINGS):
+        _ACTIVE_DMA_RINGS[:] = kept
+    return live
+
+
+def _register_active_dma_ring(ring: "PcieDmaRing") -> None:
+    if any(ref() is ring for ref in _ACTIVE_DMA_RINGS):
+        return
+    _ACTIVE_DMA_RINGS.append(weakref.ref(ring))
+
+
+def _unregister_active_dma_ring(ring: "PcieDmaRing") -> None:
+    _ACTIVE_DMA_RINGS[:] = [
+        ref
+        for ref in _ACTIVE_DMA_RINGS
+        if (obj := ref()) is not None and obj is not ring
+    ]
+
+
+def flush_pending_pcie_dma_retire() -> None:
+    """Flush any pending eager hierarchical ping-pong retire before external
+    CUDA graph replay (O(1) no-op when no bank is unretired)."""
+    if not _ACTIVE_DMA_RINGS:
+        return
+    for ring in _iter_active_dma_rings():
+        flush = getattr(ring.runtime, "flush_hier_retire", None)
+        if flush is not None:
+            flush()
+
+
+@contextmanager
+def pcie_dma_hier_capture_scope() -> Iterator[None]:
+    """Scope multi-layer FULL CUDA graph capture so FlashInfer hierarchical
+    collectives ping-pong across scratch banks 0/1 and emit a single trailing
+    retire at the end of the captured graph."""
+    if not _ACTIVE_DMA_RINGS:
+        yield
+        return
+    with ExitStack() as stack:
+        for ring in _iter_active_dma_rings():
+            scope = getattr(ring.runtime, "hier_capture_scope", None)
+            if scope is not None:
+                stack.enter_context(scope())
+        yield
 
 
 def _is_stream_capturing(inp: torch.Tensor) -> bool:
@@ -60,6 +120,13 @@ def _is_dma_pointer_aligned(tensor: torch.Tensor) -> bool:
         and (tensor.storage_offset() * tensor.element_size()) % _DMA_BYTE_ALIGN == 0
         and tensor.data_ptr() % _DMA_BYTE_ALIGN == 0
     )
+
+
+def _is_ragged_dma_aligned(tensor: torch.Tensor) -> bool:
+    """Alignment check for ragged DMA allowing 0-element local shards."""
+    if tensor.numel() == 0:
+        return bool(tensor.is_contiguous())
+    return _is_dma_pointer_aligned(tensor)
 
 
 def _is_retargeted_replay_error(exc: BaseException) -> bool:
@@ -128,13 +195,59 @@ def resolve_pcie_dma_dbo_ag_subfloor_bytes(
     return min(sharded_min_bytes, DEFAULT_DBO_AG_SUBFLOOR_BYTES)
 
 
+_LOSSY_AR_CODECS = (
+    "i8",
+    "i8_ring",
+    "i8_a2a",
+    "i8h",
+    "i8h_ring",
+    "i8h_a2a",
+    "i8h_fp4",
+    "mx",
+    "mx_ring",
+    "mx_a2a",
+    "fp4",
+    "fp4_ring",
+    "fp4_a2a",
+)
+_VALID_AR_CODECS = ("bf16", *_LOSSY_AR_CODECS)
+_AR_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "i8h_fp4": ("i8h_ring", "i8"),
+    "fp4_ring": ("i8h_ring", "i8"),
+    "fp4_a2a": ("i8h_a2a", "i8"),
+    "fp4": ("i8h", "i8"),
+}
+
+
+def _normalize_b12x_stream_memops(value: str | None) -> str:
+    """Normalize FlashInfer B12X stream memops mode to 'off', 'write', or 'full'."""
+    raw = (value or "").strip().lower()
+    if raw in ("", "0", "false", "off", "no"):
+        return "off"
+    if raw in ("1", "true", "on", "yes", "full", "memop", "write_wait", "write-wait"):
+        return "full"
+    if raw in ("write", "write_only", "write-only"):
+        return "write"
+    return raw
+
+
+def _parse_b12x_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 def _normalize_ar_codec(ar_codec: str) -> str:
     raw = (ar_codec or "").strip().lower()
-    if raw in ("bf16", "i8", "i8_ring"):
+    if raw in _VALID_AR_CODECS:
         return raw
     raise ValueError(
         f"Unsupported PCIe DMA all-reduce codec: {ar_codec!r}. "
-        "Expected 'bf16', 'i8', or 'i8_ring'."
+        f"Expected one of {_VALID_AR_CODECS}."
     )
 
 
@@ -148,19 +261,20 @@ def resolve_pcie_dma_ar_codec(
 
     When `codec_override` is empty, defaults to `"i8"` if
     `lossy_all_reduce and all_reduce_min_bytes > 0` else `"bf16"`.
-    An explicit `"i8"` or `"i8_ring"` override applies only when
-    `lossy_all_reduce` is enabled so lossless contracts stay intact.
+    An explicit lossy override (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
+    `"i8h_ring"`, `"i8h_a2a"`, `"mx"`, `"mx_ring"`, `"mx_a2a"`) applies only
+    when `lossy_all_reduce` is enabled so lossless contracts stay intact.
     """
     raw = (codec_override or "").strip().lower()
-    if raw and raw not in ("bf16", "i8", "i8_ring"):
+    if raw and raw not in _VALID_AR_CODECS:
         raise ValueError(
             f"Unsupported PCIe DMA all-reduce codec: {codec_override!r}. "
-            "Expected '', 'bf16', 'i8', or 'i8_ring'."
+            f"Expected '' or one of {_VALID_AR_CODECS}."
         )
     if all_reduce_min_bytes <= 0:
         return "bf16"
     if not lossy_all_reduce:
-        if raw in ("i8", "i8_ring"):
+        if raw in _LOSSY_AR_CODECS:
             logger.warning_once(
                 "Ignoring VLLM_PCIE_DMA_AR_CODEC=%r because "
                 "CommConfig.lossy_all_reduce is disabled; using lossless 'bf16'.",
@@ -170,15 +284,49 @@ def resolve_pcie_dma_ar_codec(
     return raw or "i8"
 
 
+_RS_CODECS = frozenset(
+    {"i8_ring", "i8_a2a", "i8h_ring", "i8h_a2a", "fp4_ring", "fp4_a2a"}
+)
+_RS_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "i8h_ring": ("i8_ring", ""),
+    "i8h_a2a": ("i8_a2a", ""),
+    "fp4_ring": ("i8h_ring", "i8_ring", ""),
+    "fp4_a2a": ("i8h_a2a", "i8_a2a", ""),
+}
+
+
 def _normalize_rs_codec(rs_codec: str) -> str:
     raw = (rs_codec or "").strip().lower()
     if raw in ("", "bf16"):
         return ""
-    if raw in ("i8_ring", "i8_a2a"):
+    if raw in _RS_CODECS:
         return raw
     raise ValueError(
         f"Unsupported PCIe DMA reduce-scatter codec: {rs_codec!r}. "
-        "Expected '', 'bf16', 'i8_ring', or 'i8_a2a'."
+        "Expected '', 'bf16', 'i8_ring', 'i8_a2a', 'i8h_ring', 'i8h_a2a', "
+        "'fp4_ring', or 'fp4_a2a'."
+    )
+
+
+_AG_CODECS = frozenset({"fp8_ring", "mxfp8_ring", "fp4_ring"})
+_AG_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "fp4_ring": ("mxfp8_ring", "fp8_ring", ""),
+    "mxfp8_ring": ("fp8_ring", ""),
+    "fp8_ring": ("",),
+}
+
+
+def _normalize_ag_codec(ag_codec: str) -> str:
+    raw = (ag_codec or "").strip().lower()
+    if raw in ("", "none", "bf16"):
+        return ""
+    if raw == "mx_ring":
+        return "mxfp8_ring"
+    if raw in _AG_CODECS:
+        return raw
+    raise ValueError(
+        f"Unsupported PCIe DMA all-gather codec: {ag_codec!r}. "
+        "Expected '', 'none', 'bf16', 'fp8_ring', 'mxfp8_ring', or 'fp4_ring'."
     )
 
 
@@ -186,9 +334,13 @@ class PcieDmaRing:
     """Prepared FlashInfer B12X DMA transport for large BF16 collectives.
 
     Dim-0 all-gather transfers BF16 words on the wire; dim-0 reduce-scatter
-    transfers BF16 by default or block INT8 when `rs_codec` is `"i8_ring"`
-    or `"i8_a2a"`; all-reduce transfers lossless BF16 (`ar_codec="bf16"`) or
-    block INT8 (`ar_codec="i8"` / `"i8_ring"`). A zero minimum disables that use.
+    transfers BF16 by default or compressed block INT8 / INT8+RHT / block-16
+    NVFP4 when `rs_codec` is `"i8_ring"`, `"i8_a2a"`, `"i8h_ring"`,
+    `"i8h_a2a"`, `"fp4_ring"`, or `"fp4_a2a"`; all-reduce
+    transfers lossless BF16 (`ar_codec="bf16"`) or compressed
+    INT8/INT8+RHT/MXFP8 (`"i8"`, `"i8_ring"`, `"i8_a2a"`, `"i8h"`,
+    `"i8h_ring"`, `"i8h_a2a"`, `"mx"`, `"mx_ring"`, `"mx_a2a"`). A zero minimum
+    disables that use.
     """
 
     def __init__(
@@ -201,6 +353,7 @@ class PcieDmaRing:
         replay_numels: Sequence[int] = (),
         shard_numels: Sequence[int] = (),
         rs_codec: str = "",
+        ag_codec: str = "",
         sharded_subfloor_bytes: int = 0,
         ar_codec: str = "i8",
     ):
@@ -214,8 +367,11 @@ class PcieDmaRing:
             _normalize_ar_codec(ar_codec) if all_reduce_min_bytes > 0 else ""
         )
         self.rs_codec = _normalize_rs_codec(rs_codec) if sharded_min_bytes > 0 else ""
+        self.ag_codec = _normalize_ag_codec(ag_codec) if sharded_min_bytes > 0 else ""
         self.max_numel = max_bytes // 2
         self.runtime = None
+        self.shard_capacity: int = 0
+        self.fp8_stage_stride: int = 0
         self._small_replay_numels: frozenset[int] = frozenset()
         self._disable_sharded_eager_replay = False
         enabled = [b for b in (all_reduce_min_bytes, sharded_min_bytes) if b > 0]
@@ -241,7 +397,7 @@ class PcieDmaRing:
 
         self.device = device
         ar_fp8: str | None = (
-            self.ar_codec if self.ar_codec in ("i8", "i8_ring") else None
+            self.ar_codec if self.ar_codec in _LOSSY_AR_CODECS else None
         )
         self.alignment = self.world_size * (FP8_QUANT_BLOCK if ar_fp8 else 8)
         dma_kwargs: dict[str, Any] = {
@@ -251,9 +407,9 @@ class PcieDmaRing:
             "fp8": ar_fp8,
             "stream_priority": _RING_STREAM_PRIORITY,
         }
-        if self.rs_codec:
-            dma_kwargs["rs_fp8"] = self.rs_codec
-        self.runtime = pcie.DmaAllReduce(**dma_kwargs)
+        self.runtime = self._init_dma_runtime(pcie, dma_kwargs)
+        self.shard_capacity = int(getattr(self.runtime, "shard_capacity", 0))
+        self.fp8_stage_stride = int(getattr(self.runtime, "_fp8_stage_stride", 0))
         self.session = PreparationSession(device=device, autotune=False)
         query = pcie.query_from_runtime(
             self.runtime, surface="DmaAllReduce.all_reduce", call={}
@@ -309,18 +465,85 @@ class PcieDmaRing:
         torch.accelerator.synchronize(device)
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
+        _register_active_dma_ring(self)
+        mark_flushed = getattr(self.runtime, "mark_external_graph_flushed", None)
+        if mark_flushed is not None:
+            mark_flushed()
         ar_label = "BF16" if self.ar_codec in ("", "bf16") else self.ar_codec
         logger.info_once(
             "PCIe DMA ring ready (max=%d MiB): %s all-reduce >= %g MiB, %s "
-            "reduce-scatter / BF16 all-gather >= %d MiB "
+            "reduce-scatter / %s all-gather >= %g MiB "
             "(DBO AG subfloor=%d KiB; 0 = off)",
             max_bytes >> 20,
             ar_label,
             all_reduce_min_bytes / (1 << 20),
             self.rs_codec or "BF16",
-            sharded_min_bytes >> 20,
+            self.ag_codec or "BF16",
+            sharded_min_bytes / (1 << 20),
             sharded_subfloor_bytes >> 10,
         )
+
+    def _init_dma_runtime(self, pcie: Any, dma_kwargs: dict[str, Any]) -> Any:
+        requested_rs = self.rs_codec
+        rs_candidates = (requested_rs, *_RS_CODEC_FALLBACKS.get(requested_rs, ()))
+        requested_ag = getattr(self, "ag_codec", "")
+        ag_candidates = (requested_ag, *_AG_CODEC_FALLBACKS.get(requested_ag, ()))
+        requested_ar = dma_kwargs.get("fp8")
+        ar_candidates: tuple[str | None, ...] = (
+            (requested_ar, *_AR_CODEC_FALLBACKS.get(requested_ar, ()))
+            if isinstance(requested_ar, str)
+            else (requested_ar,)
+        )
+        first_exc: Exception | None = None
+        last_exc: Exception | None = None
+        for ar_codec in ar_candidates:
+            for rs_codec in rs_candidates:
+                for ag_codec in ag_candidates:
+                    kwargs = dict(dma_kwargs)
+                    kwargs["fp8"] = ar_codec
+                    if rs_codec:
+                        kwargs["rs_fp8"] = rs_codec
+                    if ag_codec:
+                        kwargs["ag_fp8"] = ag_codec
+                    try:
+                        runtime = pcie.DmaAllReduce(**kwargs)
+                    except (ValueError, TypeError) as exc:
+                        if isinstance(exc, TypeError) and not ag_codec:
+                            raise
+                        if first_exc is None:
+                            first_exc = exc
+                        last_exc = exc
+                        continue
+                    if ar_codec != requested_ar:
+                        logger.warning_once(
+                            "FlashInfer B12X rejected PCIe DMA all-reduce codec "
+                            "%r (%s); falling back to %r.",
+                            requested_ar,
+                            first_exc,
+                            ar_codec or "bf16",
+                        )
+                        self.ar_codec = ar_codec or "bf16"
+                    if rs_codec != requested_rs:
+                        logger.warning_once(
+                            "FlashInfer B12X rejected PCIe DMA reduce-scatter codec "
+                            "%r (%s); falling back to %r.",
+                            requested_rs,
+                            first_exc,
+                            rs_codec or "bf16",
+                        )
+                        self.rs_codec = rs_codec
+                    if ag_codec != requested_ag:
+                        logger.warning_once(
+                            "FlashInfer B12X rejected PCIe DMA all-gather codec "
+                            "%r (%s); falling back to %r.",
+                            requested_ag,
+                            first_exc,
+                            ag_codec or "bf16",
+                        )
+                        self.ag_codec = ag_codec
+                    return runtime
+        assert last_exc is not None
+        raise last_exc
 
     def should_use(self, inp: torch.Tensor) -> bool:
         return (
@@ -373,19 +596,62 @@ class PcieDmaRing:
             and full_numel % (self.world_size * 8) == 0
         )
 
+    def _transport_key_fields(self) -> dict[str, Any]:
+        """Effective FlashInfer B12X DMA transport settings that affect timing."""
+        rt = self.runtime
+        topo = getattr(rt, "topology_mode", None)
+        if topo is None:
+            topo = os.getenv("B12X_PCIE_DMA_TOPOLOGY", "").strip().lower()
+        hier_cap = getattr(rt, "_hier_auto_max_wire_bytes", None)
+        if hier_cap is None:
+            hier_mb = _parse_b12x_int_env("B12X_PCIE_DMA_HIER_MAX_WIRE_MB", 0)
+            hier_cap = max(0, hier_mb) << 20
+        memops_raw = getattr(rt, "stream_memops_mode", None)
+        if memops_raw is None:
+            memops_raw = getattr(rt, "_stream_memops_mode", None)
+        if memops_raw is None:
+            memops_raw = os.getenv("B12X_PCIE_DMA_STREAM_MEMOPS", "0")
+        memops = _normalize_b12x_stream_memops(str(memops_raw))
+        if memops == "full":
+            flush = getattr(rt, "_stream_memops_flush", None)
+            if flush is None:
+                flush_raw = (
+                    os.getenv("B12X_PCIE_DMA_STREAM_MEMOPS_FLUSH", "0").strip().lower()
+                )
+                flush = flush_raw not in ("", "0", "false", "off", "no")
+            if flush:
+                memops = "full+flush"
+        pieces = getattr(rt, "_pieces_override", None)
+        if pieces is None:
+            pieces = _parse_b12x_int_env("B12X_PCIE_DMA_PIECES", 0)
+        return {
+            "topology_mode": str(topo),
+            "hier_auto_max_wire_bytes": int(hier_cap),
+            "stream_memops_mode": memops,
+            "pieces": int(pieces),
+        }
+
     def dispatch_signature(self) -> str:
         """What decides the sizes the ring takes, for the caches of collectives
         that time against it."""
         curves = {op: curve.to_list() for op, curve in sorted(self.curves.items())}
+        tf = self._transport_key_fields()
+        topo = tf["topology_mode"]
+        hier_cap = tf["hier_auto_max_wire_bytes"]
+        memops = tf["stream_memops_mode"]
+        pieces = tf["pieces"]
         sig = f"dma_ring:{self.sharded_min_bytes}:{self.rs_codec}:{curves}"
+        ag_codec = getattr(self, "ag_codec", "")
+        if ag_codec:
+            sig += f":ag={ag_codec}"
         if self.all_reduce_min_bytes > 0:
             ar_codec = getattr(self, "ar_codec", "")
-            topo = getattr(self.runtime, "topology_mode", "")
-            hier_cap = getattr(self.runtime, "_hier_auto_max_wire_bytes", 0)
             sig += (
                 f":ar={self.all_reduce_min_bytes}:{ar_codec}:"
-                f"{self.max_numel * 2}:{topo}:{hier_cap}"
+                f"{self.max_numel * 2}:{topo}:{hier_cap}:{memops}:{pieces}"
             )
+        else:
+            sig += f":t={topo}:{hier_cap}:{memops}:{pieces}"
         return sig
 
     def calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
@@ -497,6 +763,7 @@ class PcieDmaRing:
             return make
 
         env_sig = build_env_signature(self.device, ws, tune_group)
+        transport_fields = self._transport_key_fields()
         curves: dict[str, StrategyCurve[str]] = {}
         try:
             if sharded_points:
@@ -505,11 +772,10 @@ class PcieDmaRing:
                     **env_sig,
                     "rs_codec": self.rs_codec,
                     "max_bytes": self.max_numel * 2,
-                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
-                    "hier_auto_max_wire_bytes": getattr(
-                        self.runtime, "_hier_auto_max_wire_bytes", 0
-                    ),
+                    **transport_fields,
                 }
+                if getattr(self, "ag_codec", ""):
+                    sharded_key_fields["ag_codec"] = self.ag_codec
                 for op in SHARDED_OPS:
                     curve = calibrate_strategy_curve(
                         op_kind=f"dma_ring_{op}",
@@ -533,10 +799,7 @@ class PcieDmaRing:
                     **env_sig,
                     "ar_codec": getattr(self, "ar_codec", ""),
                     "max_bytes": self.max_numel * 2,
-                    "topology_mode": getattr(self.runtime, "topology_mode", ""),
-                    "hier_auto_max_wire_bytes": getattr(
-                        self.runtime, "_hier_auto_max_wire_bytes", 0
-                    ),
+                    **transport_fields,
                 }
                 if timer is None or timer is time_cuda_op_cudagraph:
                     ar_key_fields["timing_mode"] = "cudagraph"
@@ -602,9 +865,13 @@ class PcieDmaRing:
         return self._run_sharded(self.runtime.reduce_scatter, inp, out)
 
     def all_gather(
-        self, inp: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        compressed: bool | None = None,
     ) -> torch.Tensor:
-        """BF16 dim-0 all-gather."""
+        """BF16 dim-0 all-gather (optionally compressed via `ag_codec`)."""
         assert self.runtime is not None
         if inp.dim() < 1:
             raise ValueError(
@@ -612,9 +879,147 @@ class PcieDmaRing:
             )
         if out is None:
             out = inp.new_empty((inp.shape[0] * self.world_size, *inp.shape[1:]))
-        return self._run_sharded(self.runtime.all_gather, inp, out)
+        extra_kwargs: dict[str, Any] = (
+            {"compressed": bool(compressed)}
+            if getattr(self, "ag_codec", "") and compressed is not None
+            else {}
+        )
+        return self._run_sharded(
+            self.runtime.all_gather, inp, out, extra_kwargs=extra_kwargs
+        )
 
-    def _run_sharded(self, op, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    def supports_ragged_sharded(self) -> bool:
+        """Whether the FlashInfer B12X DMA runtime exposes native ragged
+        `all_gatherv` and `reduce_scatterv`."""
+        return (
+            not self.disabled
+            and self.runtime is not None
+            and hasattr(self.runtime, "all_gatherv")
+            and hasattr(self.runtime, "reduce_scatterv")
+        )
+
+    def all_gatherv(
+        self,
+        inp: torch.Tensor,
+        shard_bytes: Sequence[int],
+        out: torch.Tensor | None = None,
+        *,
+        compressed: bool | None = None,
+    ) -> torch.Tensor:
+        """Ragged dim-0 all-gather over FlashInfer CE-DMA."""
+        assert self.runtime is not None
+        shard_bytes_t = tuple(int(b) for b in shard_bytes)
+        if len(shard_bytes_t) != self.world_size or any(
+            b < 0 or b % _DMA_BYTE_ALIGN != 0 for b in shard_bytes_t
+        ):
+            raise ValueError(
+                f"PCIe DMA all_gatherv requires {self.world_size} 16-byte "
+                f"aligned non-negative shard_bytes, got {shard_bytes_t}"
+            )
+        total_bytes = sum(shard_bytes_t)
+        if out is None:
+            if total_bytes % inp.element_size() == 0:
+                out = inp.new_empty((total_bytes // inp.element_size(),))
+            else:
+                out = torch.empty((total_bytes,), dtype=torch.uint8, device=inp.device)
+        if (
+            out.nbytes != total_bytes
+            or not _is_ragged_dma_aligned(inp)
+            or not _is_ragged_dma_aligned(out)
+        ):
+            raise ValueError(
+                "PCIe DMA ragged all_gatherv requires 16-byte aligned "
+                f"contiguous tensors; got inp=({inp.dtype}, ptr={inp.data_ptr():#x}, "
+                f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
+                f"nbytes={out.nbytes}, expected={total_bytes})"
+            )
+        extra_kwargs: dict[str, Any] = (
+            {"compressed": bool(compressed)}
+            if getattr(self, "ag_codec", "") and compressed is not None
+            else {}
+        )
+        return self._run_ragged_sharded(
+            lambda: self.runtime.all_gatherv(
+                inp,
+                shard_bytes=shard_bytes_t,
+                plan=self.plan,
+                out=out,
+                **extra_kwargs,
+            ),
+            inp,
+            out,
+        )
+
+    def reduce_scatterv(
+        self,
+        inp: torch.Tensor,
+        shard_elems: Sequence[int],
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Ragged dim-0 BF16 reduce-scatter over FlashInfer CE-DMA."""
+        assert self.runtime is not None
+        shard_elems_t = tuple(int(n) for n in shard_elems)
+        if len(shard_elems_t) != self.world_size or any(n < 0 for n in shard_elems_t):
+            raise ValueError(
+                f"PCIe DMA reduce_scatterv requires {self.world_size} "
+                f"non-negative shard_elems, got {shard_elems_t}"
+            )
+        total_elems = sum(shard_elems_t)
+        if inp.dtype != torch.bfloat16 or inp.numel() != total_elems:
+            raise ValueError(
+                f"PCIe DMA reduce_scatterv requires bfloat16 input with "
+                f"{total_elems} elements, got dtype={inp.dtype}, "
+                f"shape={tuple(inp.shape)}"
+            )
+        if out is None:
+            rank = int(getattr(self.runtime, "rank", 0))
+            out = inp.new_empty((shard_elems_t[rank],))
+        if (
+            out.dtype != torch.bfloat16
+            or not _is_ragged_dma_aligned(inp)
+            or not _is_ragged_dma_aligned(out)
+        ):
+            raise ValueError(
+                "PCIe DMA ragged reduce_scatterv requires 16-byte aligned "
+                f"contiguous bfloat16 tensors; got inp=({inp.dtype}, "
+                f"ptr={inp.data_ptr():#x}, nbytes={inp.nbytes}), "
+                f"out=({out.dtype}, ptr={out.data_ptr():#x}, nbytes={out.nbytes})"
+            )
+        return self._run_ragged_sharded(
+            lambda: self.runtime.reduce_scatterv(
+                inp, shard_elems=shard_elems_t, plan=self.plan, out=out
+            ),
+            inp,
+            out,
+        )
+
+    def _run_ragged_sharded(
+        self,
+        invoke: Callable[[], Any],
+        inp: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        if _is_stream_capturing(inp):
+            current = torch.accelerator.current_stream(self.device)
+            if current != self.stream:
+                self.stream.wait_stream(current)
+                with torch.cuda.stream(self.stream):
+                    invoke()
+                current.wait_stream(self.stream)
+            else:
+                invoke()
+        else:
+            invoke()
+        return out
+
+    def _run_sharded(
+        self,
+        op,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        extra_kwargs: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
         # Eager runs on the caller's stream: under DBO that is the comm stream,
         # which already runs above compute priority. A side stream would need
         # record_stream on every eager hand-off tensor, and with the host
@@ -634,13 +1039,14 @@ class PcieDmaRing:
                 f"nbytes={inp.nbytes}), out=({out.dtype}, ptr={out.data_ptr():#x}, "
                 f"nbytes={out.nbytes})"
             )
+        kw = extra_kwargs or {}
 
         def _invoke() -> None:
             if getattr(self, "_disable_sharded_eager_replay", False):
-                op(inp, plan=self.plan, out=out, use_eager_replay=False)
+                op(inp, plan=self.plan, out=out, use_eager_replay=False, **kw)
                 return
             try:
-                op(inp, plan=self.plan, out=out)
+                op(inp, plan=self.plan, out=out, **kw)
             except RuntimeError as exc:
                 if not _is_retargeted_replay_error(exc):
                     raise
@@ -651,14 +1057,17 @@ class PcieDmaRing:
                     exc,
                 )
                 self._disable_sharded_eager_replay = True
-                op(inp, plan=self.plan, out=out, use_eager_replay=False)
+                op(inp, plan=self.plan, out=out, use_eager_replay=False, **kw)
 
         if _is_stream_capturing(inp):
             current = torch.accelerator.current_stream(self.device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
+            if current != self.stream:
+                self.stream.wait_stream(current)
+                with torch.cuda.stream(self.stream):
+                    _invoke()
+                current.wait_stream(self.stream)
+            else:
                 _invoke()
-            current.wait_stream(self.stream)
         else:
             _invoke()
         return out
@@ -667,6 +1076,7 @@ class PcieDmaRing:
         return inp.numel() in self._small_replay_numels
 
     def destroy(self) -> None:
+        _unregister_active_dma_ring(self)
         if self.runtime is not None:
             self.stream.synchronize()
             self.runtime.close()
