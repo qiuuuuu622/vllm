@@ -412,6 +412,8 @@ def test_shard_sequence_parallel_mlp_gating(
     [
         ("deep_gemm_mega_moe", "naive", True),
         ("auto", "deepep_v2", True),
+        ("auto", "flashinfer_rdma", True),
+        ("auto", "allgather_reducescatter", True),
         ("auto", "deepep_low_latency", False),
     ],
 )

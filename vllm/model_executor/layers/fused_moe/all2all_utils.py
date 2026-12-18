@@ -697,6 +697,17 @@ def maybe_make_prepare_finalize(
                     "with DBO (use_ubatching=True); falling back to monolithic "
                     "FlashInfer RDMA."
                 )
+            elif (
+                moe.experts_per_token
+                > FlashInferRdmaPrepareAndFinalize.MAX_RDMA_TOP_K
+            ):
+                logger.warning_once(
+                    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 requires "
+                    "experts_per_token <= %d (got %d); falling back from "
+                    "expert pipeline.",
+                    FlashInferRdmaPrepareAndFinalize.MAX_RDMA_TOP_K,
+                    moe.experts_per_token,
+                )
             elif planned_waves is None:
                 logger.warning_once(
                     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 (waves=%d, "

@@ -1433,11 +1433,16 @@ def test_sm120_grouped_contiguous_prefill_2cta_e_tiers_and_gm_unchanged(
     )
     assert _lookup(pdl_guarded, 23_040)["use_pdl"] is True
 
-    # GROUPED_CONTIGUOUS E=64 (<=95) also fits Tier 1 TMA 48x256x128 c=2.
-    gc_64 = _lookup(_run(64, _FakeGemmType.GROUPED_CONTIGUOUS), 23_040)
-    assert gc_64["block_shape"] == (48, 256, 128)
-    assert gc_64["num_ctas_per_sm"] == 2
-    assert gc_64["use_tma"] is True
+    # GROUPED_CONTIGUOUS E=19 (Kimi-K3.1 EP48) and E=64 (<=95) both fit
+    # Tier 1 TMA 48x256x128 c=2.
+    for e_cnt, vm in ((19, 8_192), (64, 23_040)):
+        gc_c2 = _lookup(_run(e_cnt, _FakeGemmType.GROUPED_CONTIGUOUS), vm)
+        assert gc_c2["block_shape"] == (48, 256, 128)
+        assert gc_c2["warp_shape"] == (48, 64, 128)
+        assert gc_c2["num_ctas_per_sm"] == 2
+        assert gc_c2["num_stages"] == 2
+        assert gc_c2["use_tma"] is True
+        assert gc_c2["use_tma_c"] is False
 
     # GROUPED_CONTIGUOUS E=104 and E=128 fall back to 80x256x128 w80x32 stg=3 c=1 TMA.
     for e_cnt, vm in ((104, 23_040), (128, 30_000)):
@@ -1456,10 +1461,11 @@ def test_sm120_grouped_contiguous_prefill_2cta_e_tiers_and_gm_unchanged(
 
     # Disabling VLLM_HUMMING_MASKED_PREFILL_2CTA falls back to 80x256x128 c=1.
     monkeypatch.setenv("VLLM_HUMMING_MASKED_PREFILL_2CTA", "0")
-    gc_off = _lookup(_run(104, _FakeGemmType.GROUPED_CONTIGUOUS), 23_040)
-    assert gc_off["block_shape"] == (80, 256, 128)
-    assert gc_off["num_ctas_per_sm"] == 1
-    assert gc_off["num_stages"] == 3
+    for e_cnt, vm in ((19, 8_192), (104, 23_040)):
+        gc_off = _lookup(_run(e_cnt, _FakeGemmType.GROUPED_CONTIGUOUS), vm)
+        assert gc_off["block_shape"] == (80, 256, 128)
+        assert gc_off["num_ctas_per_sm"] == 1
+        assert gc_off["num_stages"] == 3
 
 
 def test_fused_w13_disables_pdl_and_keeps_co_live_workspaces_disjoint():

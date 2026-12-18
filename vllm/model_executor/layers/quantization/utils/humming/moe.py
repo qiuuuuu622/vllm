@@ -524,7 +524,8 @@ def _should_pair_interleave_humming_w13(
         alpha=getattr(moe_config, "swiglu_alpha", None) or 1.0,
         beta=getattr(moe_config, "swiglu_beta", None) or 0.0,
     )
-    if masked_activation_params(moe_config.activation, act_cfg) is None:
+    act_params = masked_activation_params(moe_config.activation, act_cfg)
+    if act_params is None or act_params.is_situ:
         return False
 
     if (

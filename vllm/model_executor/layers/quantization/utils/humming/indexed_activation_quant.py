@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
 )
 from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (
+    MaskedActivationParams,
     _div_approx,
     _ex2_approx_ftz,
     masked_activation_params,
@@ -45,7 +46,7 @@ def select_rows_per_cta(rows: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class IndexedActivationQuantPlan:
-    params: tuple[bool, float, float, float]
+    params: MaskedActivationParams | tuple[bool, float, float, float]
     quantize_mxfp8: bool
 
 
@@ -189,7 +190,7 @@ def resolve_indexed_activation_quant(
         return None
 
     params = masked_activation_params(activation, activation_config)
-    if params is None:
+    if params is None or params.is_situ:
         return None
 
     from vllm.utils.humming import InputQuantizationMode, dtypes
@@ -231,7 +232,7 @@ def indexed_gated_activation_quant(
     has_expert_map = expert_map is not None
     expert_map_arg = expert_map if expert_map is not None else flat_ids
 
-    clamped, limit, alpha, beta = plan.params
+    clamped, limit, alpha, beta = plan.params[:4]
     rows_per_cta = select_rows_per_cta(rows)
 
     if plan.quantize_mxfp8:

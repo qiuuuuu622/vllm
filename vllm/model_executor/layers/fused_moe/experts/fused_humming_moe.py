@@ -704,7 +704,7 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
             prefill_2cta_on
             and gemm_type
             in (HummingGemmType.GROUPED_MASKED, HummingGemmType.GROUPED_CONTIGUOUS)
-            and num_experts >= 32
+            and num_experts >= 16
         ):
             # Tier 1: D22 champion (48x256x128 c=2 stg=2 TMA tma_c=False) fits
             # GROUPED_MASKED (E<=199) and GROUPED_CONTIGUOUS (E<=95) at 50,176 B
@@ -1888,6 +1888,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         params = masked_activation_params(moe_config.activation, act_cfg)
         if (
             params is None
+            or params.is_situ
             or envs.VLLM_HUMMING_USE_F16_ACCUM
             or gate_up_dim != 2 * intermediate_dim
             or not masked_mxfp8_supported(w2_cfg, intermediate_dim)
@@ -1903,7 +1904,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 f"(activation={moe_config.activation}, gate_up_dim={gate_up_dim}, "
                 f"intermediate_dim={intermediate_dim})."
             )
-        clamped, limit, alpha, beta = params
+        clamped, limit, alpha, beta = params[:4]
         self._w13_fused_silu_mxfp8 = True
         self._w13_fused_auto_gate = envs.VLLM_HUMMING_FUSED_W13_AUTO_GATE
         self._w13_fused_single_wave_max_m = max(
@@ -2229,7 +2230,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             get_humming_activation,
         )
         from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
-            contiguous_paired_gated_activation_mxfp8,
+            contiguous_gated_activation_mxfp8,
             masked_activation_params,
             masked_gated_activation,
             masked_gated_activation_mxfp8,
@@ -2339,7 +2340,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
                 )
                 group_scales_out = None
         elif (
-            paired_gate_up
+            (paired_gate_up or num_valid_tokens is not None)
             and layout == "normal"
             and activation is not None
             and quanted_input is not None
@@ -2347,16 +2348,20 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             and token_scales is None
             and not has_transform
             and masked_mxfp8_supported(config, quanted_input.size(1))
-            and masked_activation_params(activation, self.activation_config) is not None
+            and (
+                contig_params := masked_activation_params(
+                    activation, self.activation_config
+                )
+            )
+            is not None
         ):
-            contig_params = masked_activation_params(activation, self.activation_config)
-            assert contig_params is not None
-            inputs, group_scales_out = contiguous_paired_gated_activation_mxfp8(
+            inputs, group_scales_out = contiguous_gated_activation_mxfp8(
                 inputs,
                 quanted_input,
                 workspace_group_scales,
                 contig_params,
                 num_valid_tokens=num_valid_tokens,
+                paired_gate_up=paired_gate_up,
             )
         else:
             if paired_gate_up and activation is not None:
