@@ -940,6 +940,49 @@ class Scheduler(SchedulerInterface):
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
 
+    def _resolve_pad_spec_tokens(
+        self,
+        scheduled_running_reqs: list[Request],
+        scheduled_new_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+    ) -> int:
+        """Return the placeholder draft count for padding a 1-token waiting
+        decode/handoff request, or 0 to leave it unpadded.
+
+        Static speculative decoding keeps its fixed `self.num_spec_tokens`.
+        Under `dynamic_sd_lookup` (`num_speculative_tokens_per_batch_size`
+        ladders), match the step's uniform running draft count `pad_k > 0`
+        whenever all already-scheduled requests share that draft count. An
+        empty running batch returns 0 so a lone 1-token handoff runs `q=1`
+        directly in a full decode CUDA graph without wasted draft slots.
+        """
+        if self.num_spec_tokens <= 0 or self.dynamic_spec_controller is not None:
+            return 0
+        if self.dynamic_sd_lookup is None:
+            return self.num_spec_tokens
+        if not scheduled_running_reqs:
+            return 0
+        pad_k: int | None = None
+        for req in scheduled_running_reqs:
+            req_id = req.request_id
+            k = len(scheduled_spec_decode_tokens.get(req_id, ()))
+            if k <= 0 or num_scheduled_tokens.get(req_id) != 1 + k:
+                return 0
+            if pad_k is None:
+                pad_k = k
+            elif k != pad_k:
+                return 0
+        assert pad_k is not None
+        for req in scheduled_new_reqs:
+            req_id = req.request_id
+            if (
+                len(scheduled_spec_decode_tokens.get(req_id, ())) != pad_k
+                or num_scheduled_tokens.get(req_id) != 1 + pad_k
+            ):
+                return 0
+        return pad_k
+
     def _mamba_block_aligned_split(
         self,
         request: Request,
@@ -2075,6 +2118,7 @@ class Scheduler(SchedulerInterface):
                 evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+                pad_spec_tokens = 0
 
                 # SWA bounded replay: recompute the tail of the hit without
                 # rewriting its cached KV. An async load replays once the KV
@@ -2176,33 +2220,36 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (
-                            self.num_spec_tokens > 0
-                            and self.dynamic_sd_lookup is None
-                            and self.dynamic_spec_controller is None
-                        )
-                        and self.num_sampled_tokens_per_step > 0
+                        self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)
                     ):
-                        padded_num_tokens = 1 + self.num_spec_tokens
-                        # Pad only when there is room for the sampled token(s).
-                        if (
-                            num_computed_tokens
-                            + padded_num_tokens
-                            + self.num_sampled_tokens_per_step
-                            <= self.max_model_len
-                        ):
-                            if padded_num_tokens > request_token_budget or (
-                                replay_token_budget is not None
-                                and is_waiting_replay
-                                and padded_num_tokens > replay_token_budget
+                        candidate_pad_k = self._resolve_pad_spec_tokens(
+                            scheduled_running_reqs,
+                            scheduled_new_reqs,
+                            num_scheduled_tokens,
+                            scheduled_spec_decode_tokens,
+                        )
+                        if candidate_pad_k > 0:
+                            padded_num_tokens = 1 + candidate_pad_k
+                            # Pad only when there is room for the sampled token(s).
+                            if (
+                                num_computed_tokens
+                                + padded_num_tokens
+                                + self.num_sampled_tokens_per_step
+                                <= self.max_model_len
                             ):
-                                # Prefer to not schedule than schedule un-padded.
-                                break
-                            num_new_tokens = padded_num_tokens
-                            pad_spec_decode = True
+                                if padded_num_tokens > request_token_budget or (
+                                    replay_token_budget is not None
+                                    and is_waiting_replay
+                                    and padded_num_tokens > replay_token_budget
+                                ):
+                                    # Prefer to not schedule than schedule un-padded.
+                                    break
+                                num_new_tokens = padded_num_tokens
+                                pad_spec_decode = True
+                                pad_spec_tokens = candidate_pad_k
 
                     cap = prefill_caps.get(
                         request.request_id, long_prefill_token_threshold
@@ -2267,16 +2314,17 @@ class Scheduler(SchedulerInterface):
                             break
                         if (
                             pad_spec_decode
-                            and num_new_tokens != 1 + self.num_spec_tokens
+                            and num_new_tokens != 1 + pad_spec_tokens
                         ):
                             # Alignment clipped the placeholder rows. The split
                             # aligns prefill chunks, but the padded tail rows are
                             # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
+                            # request must keep all 1 + pad_spec_tokens rows or the
                             # sampler's row count stops matching its query rows,
                             # so drop the padding instead of shortening it.
                             num_new_tokens = 1
                             pad_spec_decode = False
+                            pad_spec_tokens = 0
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -2539,10 +2587,10 @@ class Scheduler(SchedulerInterface):
                     request, num_computed_tokens, num_new_tokens
                 )
                 if pad_spec_decode:
-                    assert num_new_tokens == 1 + self.num_spec_tokens
+                    assert num_new_tokens == 1 + pad_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [
                         -1
-                    ] * self.num_spec_tokens
+                    ] * pad_spec_tokens
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
