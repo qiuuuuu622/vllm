@@ -19,6 +19,8 @@ from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
     get_indexer_dcp_gather_workspace,
     indexer_head_dim_from_config,
     indexer_kv_row_layout,
+    indexer_num_heads_from_config,
+    indexer_topk_from_config,
 )
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_KEYS,
@@ -1231,17 +1233,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # fused_mqa_topk on budget-planned chunks.
         model_config = self.vllm_config.model_config
         cfg = model_config.hf_text_config if model_config is not None else None
+        raw_index_heads = indexer_num_heads_from_config(cfg)
+        index_head_dim = indexer_head_dim_from_config(cfg)
+        index_topk = indexer_topk_from_config(cfg) // (
+            getattr(cfg, "index_kpool", None) or 1
+        )
         self.fused_mqa_topk_eligible = cfg is not None and use_fused_mqa_topk(
-            query_shape=(
-                getattr(cfg, "index_n_heads", 0),
-                getattr(cfg, "index_head_dim", 0),
-            ),
-            topk=getattr(cfg, "index_topk", 0)
-            // (getattr(cfg, "index_kpool", None) or 1),
+            query_shape=(raw_index_heads, index_head_dim),
+            topk=index_topk,
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
-        raw_index_heads = getattr(cfg, "index_n_heads", 0)
         # GLM-5.3-Flash zero-pads index_n_heads < 32 to 32 before scoring.
         effective_index_heads = (
             max(raw_index_heads, 32)
@@ -1251,9 +1253,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.sm120_dsa_indexer_eligible = cfg is not None and use_sm120_dsa_indexer(
             self.vllm_config.kernel_config.sparse_indexer_topk_backend,
             num_heads=effective_index_heads,
-            head_dim=getattr(cfg, "index_head_dim", 0),
-            topk=getattr(cfg, "index_topk", 0)
-            // (getattr(cfg, "index_kpool", None) or 1),
+            head_dim=index_head_dim,
+            topk=index_topk,
             full_context=self.dcp_world_size == 1 and not self.use_shardq,
             use_fp4_cache=self.indexer_uses_fp4,
         )
@@ -1279,9 +1280,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and can_use_sm120_dcp_kv_gather(
                 self.vllm_config.kernel_config.sparse_indexer_topk_backend,
                 num_heads=effective_index_heads,
-                head_dim=getattr(cfg, "index_head_dim", 0),
-                topk=getattr(cfg, "index_topk", 0)
-                // (getattr(cfg, "index_kpool", None) or 1),
+                head_dim=index_head_dim,
+                topk=index_topk,
                 use_fp4_cache=self.indexer_uses_fp4,
             )
         )
@@ -1972,8 +1972,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     and int(prefill_query_lens_cpu.sum().item())
                     >= DCP_INDEXER_KV_GATHER_MIN_ROWS
                 )
-                if dcp_kv_gather_active and getattr(
-                    self, "dcp_kv_gather_sm120_eligible", False
+                # On CUDA, IndexerScorer.DEEP_GEMM already row-splits `local_m`
+                # internally by `dense_logits_rows(max_global_k)` while SM120
+                # needs no logits buffer, so avoid logits-budget query splits
+                # (which create extra KV/top-k all-gathers and <256-row tails).
+                if dcp_kv_gather_active and (
+                    current_platform.is_cuda()
+                    or getattr(self, "dcp_kv_gather_sm120_eligible", False)
                 ):
                     chunk_shard_limit = min(
                         dcp_kv_gather_max_shard,

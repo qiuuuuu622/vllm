@@ -90,6 +90,31 @@ def indexer_head_dim_from_config(cfg: Any) -> int:
     )
 
 
+def indexer_num_heads_from_config(cfg: Any) -> int:
+    """Resolve the indexer head count from top-level or nested `dsa_config`."""
+    if cfg is None:
+        return 0
+    dsa_cfg = getattr(cfg, "dsa_config", None)
+    return int(
+        getattr(cfg, "index_n_heads", 0)
+        or getattr(cfg, "index_num_heads", 0)
+        or getattr(dsa_cfg, "index_n_heads", 0)
+        or getattr(dsa_cfg, "index_num_heads", 0)
+        or 0
+    )
+
+
+def indexer_topk_from_config(cfg: Any) -> int:
+    """Resolve the indexer top-k count from top-level or nested `dsa_config`."""
+    if cfg is None:
+        return 0
+    return int(
+        getattr(cfg, "index_topk", 0)
+        or getattr(getattr(cfg, "dsa_config", None), "index_topk", 0)
+        or 0
+    )
+
+
 def indexer_kv_row_layout(
     head_dim: int, quant_block_size: int, use_fp4_cache: bool
 ) -> tuple[int, int, int]:
