@@ -291,7 +291,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT": "SM120 Prefill mHC fused kernel "
     "micro-optimizations (store_u32 scale packing, min_blocks=4, late PDL).",
     "VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK": "Balanced 128-aligned chunk "
-    "sizing up to FUSED_MAX_ROWS (1536) for SM120 fused prefill mHC.",
+    "sizing up to FUSED_MAX_ROWS for SM120 fused prefill mHC.",
+    "VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS": "Row ceiling (1024..2048, "
+    "128-aligned) per SM120 fused prefill mHC launch.",
     "VLLM_DSV41_REPLAY_DIRECT_SCATTER": "Direct in-place scatter into "
     "DecoderReplayLayers._break_outputs inside PIECEWISE graph breaks.",
     "VLLM_PREFILL_POST_GEMM_QUANT": "D26-B SM120 Prefill post-GEMM quantization "

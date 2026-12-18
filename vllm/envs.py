@@ -421,6 +421,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_PREFILL_MHC_M_TILES: int = -1
     VLLM_DSV41_PREFILL_MHC_COLLAPSE_OPT: bool = False
     VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK: bool = False
+    VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS: int = 1536
     VLLM_DSV41_REPLAY_DIRECT_SCATTER: bool = False
     VLLM_DSPARK_UNIFIED_SWA_TAIL_TRIM: bool = False
     VLLM_ADAPTIVE_SPEC_LADDER: bool = False
@@ -3462,6 +3463,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Maximum rows per SM120 fused prefill mHC launch (`PostPrenormFusedMma` +
+    # `CollapseNormStatsFinish` only, where `residual_out` is never re-read
+    # from L2). Default 1536; raising to 2048 (20.97 MB collapsed scratch in
+    # SM120's 128 MiB L2) runs Track A M=2048 boundaries as 1x2048 (2 kernels)
+    # instead of 2x1024 (4 kernels), cutting launches & fn weight reads by 50%
+    # (0-ULP bit-exact). Valid range: 1024..2048 in 128-row steps.
+    "VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS": lambda: (
+        (
+            lambda raw: (
+                1536
+                if not raw
+                else (
+                    lambda val: (
+                        val
+                        if (1024 <= val <= 2048 and val % 128 == 0)
+                        else (_ for _ in ()).throw(
+                            ValueError(
+                                "VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS must be a "
+                                f"multiple of 128 in [1024, 2048], got {raw!r}"
+                            )
+                        )
+                    )
+                )(int(raw))
+            )
+        )(os.environ.get("VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS", "").strip())
+    ),
     # Direct in-place scatter into DecoderReplayLayers._break_outputs with
     # previous-row zeroing instead of per-step full-batch new_zeros + DtoD
     # copy_ bursts inside PIECEWISE graph breaks (0-ULP bit-exact). Default OFF.
@@ -4231,9 +4258,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Wire codec for BF16 all-reduce on the FlashInfer B12X PCIe DMA ring.
     # Empty uses the default ("i8" when CommConfig.lossy_all_reduce is True,
     # else "bf16"); "bf16" forces lossless BF16, while compressed codecs
-    # ("i8", "i8_ring", "i8_a2a", "i8h", "i8h_ring", "i8h_a2a", "mx",
-    # "mx_ring", "mx_a2a") apply only when CommConfig.lossy_all_reduce is
-    # enabled.
+    # ("i8", "i8_ring", "i8_a2a", "i8h", "i8h_ring", "i8h_a2a", "i8h_fp4",
+    # "mx", "mx_ring", "mx_a2a", "fp4", "fp4_ring", "fp4_a2a") apply only when
+    # CommConfig.lossy_all_reduce is enabled.
     "VLLM_PCIE_DMA_AR_CODEC": env_with_choices(
         "VLLM_PCIE_DMA_AR_CODEC",
         "",
@@ -4246,9 +4273,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "i8h",
             "i8h_ring",
             "i8h_a2a",
+            "i8h_fp4",
             "mx",
             "mx_ring",
             "mx_a2a",
+            "fp4",
+            "fp4_ring",
+            "fp4_a2a",
         ],
         case_sensitive=False,
     ),

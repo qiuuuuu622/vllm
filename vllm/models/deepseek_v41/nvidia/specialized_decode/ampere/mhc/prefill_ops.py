@@ -16,7 +16,7 @@ from .common import (
     _mxfp8_scale_bytes,
 )
 from .kernels import (
-    FUSED_MAX_ROWS,
+    _fused_max_rows,
     _prenorm_accum_buf,
     _accum_buf_p2,
     _coefficients_mma_p2_pdl_launcher,
@@ -190,8 +190,9 @@ def mhc_post_pre_fused(
     if _dbo_enabled():
         return None
     rows, hc, hidden = residual.shape
+    max_rows = _fused_max_rows()
     assert hc == HC and residual.dtype == torch.bfloat16 and residual.is_contiguous()
-    assert hidden % (2 * VEC * 32) == 0 and rows <= FUSED_MAX_ROWS
+    assert hidden % (2 * VEC * 32) == 0 and rows <= max_rows
     assert x.shape == (rows, hidden) and x.dtype == torch.bfloat16 and x.is_contiguous()
     assert post_mix.dtype == comb_mix.dtype == torch.float32
     post_in = post_mix.reshape(rows, HC).contiguous()
@@ -465,7 +466,8 @@ def mhc_post_pre_fused_range(
     if _dbo_enabled():
         return False
     _, hc, hidden = residual.shape
-    assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= FUSED_MAX_ROWS
+    max_rows = _fused_max_rows()
+    assert hc == HC and hidden % (2 * VEC * 32) == 0 and chunk <= max_rows
     device = residual.device
     if bf16_1x:
         fn_packed, _ = _get_or_pack_mhc_fn_bf16(fn, MMA_SLICE)

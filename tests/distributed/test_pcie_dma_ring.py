@@ -1744,7 +1744,7 @@ def test_pcie_dma_ar_codec_env_valid_values(
 def test_pcie_dma_ar_codec_env_rejects_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", "fp4_ring")
+    monkeypatch.setenv("VLLM_PCIE_DMA_AR_CODEC", "invalid_ar_codec")
     with pytest.raises(ValueError, match="VLLM_PCIE_DMA_AR_CODEC"):
         _ = envs.VLLM_PCIE_DMA_AR_CODEC
 

@@ -581,9 +581,22 @@ FUSED_MAX_ROWS = 1536
 
 FUSED_MAX_ROW_GROUPS = FUSED_MAX_ROWS // ROW_GROUP
 
+FUSED_MAX_ROWS_CEILING = 2048
+
 TAIL_P2_MAX_ROWS = 768
 
 FUSED_MIN_ROWS_SINGLE_CHUNK = 128
+
+
+def _fused_max_rows() -> int:
+    """Effective row ceiling per SM120 fused prefill mHC launch.
+
+    Defaults to `FUSED_MAX_ROWS = 1536`; raising via
+    `VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS=2048` lets `M=2048` prefill steps
+    execute as a single 2-kernel boundary (`20.97 MB` collapsed scratch in
+    SM120's `128 MiB` L2) instead of 2x1024 (4 kernels).
+    """
+    return int(envs.VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS)
 
 
 def _prefill_mhc_prenorm_mode() -> str:
@@ -953,27 +966,36 @@ def _collapse_norm_stats_finish_kernel(
 
 
 @cache
-def _prenorm_accum_buf(device_index: int) -> torch.Tensor:
-    """Dedicated per-device self-resetting FP32 accumulator (`192 KB`, L2-hot,
-    supports up to `FUSED_MAX_ROWS = 1536`) isolated from Decode's
-    `_accum_buf_p2`."""
+def _prenorm_accum_buf_sized(device_index: int, max_rows: int) -> torch.Tensor:
     return torch.zeros(
-        (FUSED_MAX_ROW_GROUPS, P2_ACCUM_GROUP_FLOATS),
+        (max_rows // ROW_GROUP, P2_ACCUM_GROUP_FLOATS),
         dtype=torch.float32,
         device=torch.device("cuda", device_index),
     )
 
 
+def _prenorm_accum_buf(device_index: int) -> torch.Tensor:
+    """Dedicated per-device self-resetting FP32 accumulator (`192 KB` at 1536,
+    `256 KB` at 2048, L2-hot) isolated from Decode's `_accum_buf_p2`."""
+    return _prenorm_accum_buf_sized(device_index, _fused_max_rows())
+
+
 @cache
-def _collapsed_scratch_buf(device_index: int, hidden: int) -> torch.Tensor:
-    """Per-device L2-hot reusable `(FUSED_MAX_ROWS, hidden)` BF16 scratch
-    (`15.7 MB` at `hidden=5120`, `10.49 MB` touched per `M=1024` chunk) bridging
-    `PostPrenormFusedMma` and `CollapseNormStatsFinish`."""
+def _collapsed_scratch_buf_sized(
+    device_index: int, hidden: int, max_rows: int
+) -> torch.Tensor:
     return torch.empty(
-        (FUSED_MAX_ROWS, hidden),
+        (max_rows, hidden),
         dtype=torch.bfloat16,
         device=torch.device("cuda", device_index),
     )
+
+
+def _collapsed_scratch_buf(device_index: int, hidden: int) -> torch.Tensor:
+    """Per-device L2-hot reusable `(max_rows, hidden)` BF16 scratch (`15.7 MB`
+    at 1536, `20.97 MB` at 2048 for `hidden=5120`) bridging
+    `PostPrenormFusedMma` and `CollapseNormStatsFinish`."""
+    return _collapsed_scratch_buf_sized(device_index, hidden, _fused_max_rows())
 
 
 @cache

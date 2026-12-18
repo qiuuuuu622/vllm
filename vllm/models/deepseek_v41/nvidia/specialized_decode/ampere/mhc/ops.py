@@ -33,10 +33,10 @@ from .common import (
     _mxfp8_scale_bytes,
 )
 from .kernels import (
-    FUSED_MAX_ROWS,
     FUSED_MIN_ROWS_SINGLE_CHUNK,
     TAIL_P2_MAX_ROWS,
     _accum_buf,
+    _fused_max_rows,
     _prenorm_accum_buf,
     _accum_buf_p2,
     _address,
@@ -1211,7 +1211,7 @@ def mhc_post_pre(
         )
         if (
             prenorm_mode in ("fused", "fused_hilo")
-            and FUSED_MIN_ROWS_SINGLE_CHUNK <= rows <= FUSED_MAX_ROWS
+            and FUSED_MIN_ROWS_SINGLE_CHUNK <= rows <= _fused_max_rows()
             and residual.ndim == 3
             and residual.shape[1] == HC
             and residual.shape[-1] % (2 * VEC * 32) == 0

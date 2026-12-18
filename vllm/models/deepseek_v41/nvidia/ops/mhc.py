@@ -518,8 +518,8 @@ def _sm12x_prefill_shifted_post_pre_chunk(
 
     from ..specialized_decode.ampere.mhc.common import HC, MMA_SLICE, VEC
     from ..specialized_decode.ampere.mhc.kernels import (
-        FUSED_MAX_ROWS,
         TAIL_P2_MAX_ROWS,
+        _fused_max_rows,
         _mhc_post_v2_prefetch_enabled,
         _mhc_post_v2_prefetch_full_m_enabled,
         _dbo_enabled,
@@ -541,7 +541,7 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     if (
         not skip_next_mix
         and prenorm_mode in ("fused", "fused_hilo")
-        and 0 < num_tokens <= FUSED_MAX_ROWS
+        and 0 < num_tokens <= _fused_max_rows()
         and hc_mult == HC
         and hidden_size % (2 * VEC * 32) == 0
     ):
@@ -732,16 +732,25 @@ def _sm12x_prefill_shifted_post_pre(
     )
     from ..specialized_decode.ampere.mhc.kernels import (
         _dbo_enabled,
+        _fused_max_rows,
         _prefill_mhc_prenorm_mode,
     )
     from ..specialized_decode.ampere.mhc.prefill_ops import mhc_post_pre_fused_range
 
     post_v2_prefetch = envs.VLLM_DSV41_MHC_POST_V2_PREFETCH
     prenorm_mode = "off" if _dbo_enabled() else _prefill_mhc_prenorm_mode()
+    fused_max = _fused_max_rows()
     if post_v2_prefetch or prenorm_mode != "off":
-        # Respect KB VETO against chunk >= 1408 for multi-chunk Prefill
-        # (chunk = 1024), while keeping single-chunk <= 1536 (M=1408).
-        chunk_threshold = SM12X_PREFILL_MHC_POST_V2_CHUNK_THRESHOLD
+        # Respect KB VETO against chunk >= 1408 for legacy PostCollapse+DeepGEMM
+        # (chunk = 1024, threshold = 1536). Fused `PostPrenormFusedMma` never
+        # re-reads `residual_out` from L2, so an explicit
+        # `VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS` (up to 2048) raises only the
+        # fused single-chunk threshold.
+        chunk_threshold = (
+            max(SM12X_PREFILL_MHC_POST_V2_CHUNK_THRESHOLD, fused_max)
+            if prenorm_mode in ("fused", "fused_hilo")
+            else SM12X_PREFILL_MHC_POST_V2_CHUNK_THRESHOLD
+        )
         chunk = SM12X_PREFILL_MHC_POST_V2_CHUNK_ROWS
     else:
         chunk_threshold = SM12X_PREFILL_MHC_CHUNK_THRESHOLD
@@ -984,9 +993,11 @@ def _sm12x_prefill_shifted_post_pre(
             {"x_extras": x_extras} if x_extras else {}
         )
         fused_chunk = (
-            _balanced_fused_mhc_chunk(r_end - r_start, default_chunk=chunk)
+            _balanced_fused_mhc_chunk(
+                r_end - r_start, default_chunk=chunk, max_chunk=fused_max
+            )
             if envs.VLLM_DSV41_PREFILL_MHC_BALANCED_CHUNK
-            else chunk
+            else min(chunk, fused_max)
         )
         if (
             prenorm_mode in ("fused", "fused_hilo")

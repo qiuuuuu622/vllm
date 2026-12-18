@@ -202,11 +202,21 @@ _LOSSY_AR_CODECS = (
     "i8h",
     "i8h_ring",
     "i8h_a2a",
+    "i8h_fp4",
     "mx",
     "mx_ring",
     "mx_a2a",
+    "fp4",
+    "fp4_ring",
+    "fp4_a2a",
 )
 _VALID_AR_CODECS = ("bf16", *_LOSSY_AR_CODECS)
+_AR_CODEC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "i8h_fp4": ("i8h_ring", "i8"),
+    "fp4_ring": ("i8h_ring", "i8"),
+    "fp4_a2a": ("i8h_a2a", "i8"),
+    "fp4": ("i8h", "i8"),
+}
 
 
 def _normalize_b12x_stream_memops(value: str | None) -> str:
@@ -449,31 +459,48 @@ class PcieDmaRing:
         )
 
     def _init_dma_runtime(self, pcie: Any, dma_kwargs: dict[str, Any]) -> Any:
-        requested = self.rs_codec
-        candidates = (requested, *_RS_CODEC_FALLBACKS.get(requested, ()))
+        requested_rs = self.rs_codec
+        rs_candidates = (requested_rs, *_RS_CODEC_FALLBACKS.get(requested_rs, ()))
+        requested_ar = dma_kwargs.get("fp8")
+        ar_candidates: tuple[str | None, ...] = (
+            (requested_ar, *_AR_CODEC_FALLBACKS.get(requested_ar, ()))
+            if isinstance(requested_ar, str)
+            else (requested_ar,)
+        )
         first_exc: ValueError | None = None
         last_exc: ValueError | None = None
-        for codec in candidates:
-            kwargs = dict(dma_kwargs)
-            if codec:
-                kwargs["rs_fp8"] = codec
-            try:
-                runtime = pcie.DmaAllReduce(**kwargs)
-            except ValueError as exc:
-                if first_exc is None:
-                    first_exc = exc
-                last_exc = exc
-                continue
-            if codec != requested:
-                logger.warning_once(
-                    "FlashInfer B12X rejected PCIe DMA reduce-scatter codec "
-                    "%r (%s); falling back to %r.",
-                    requested,
-                    first_exc,
-                    codec or "bf16",
-                )
-                self.rs_codec = codec
-            return runtime
+        for ar_codec in ar_candidates:
+            for rs_codec in rs_candidates:
+                kwargs = dict(dma_kwargs)
+                kwargs["fp8"] = ar_codec
+                if rs_codec:
+                    kwargs["rs_fp8"] = rs_codec
+                try:
+                    runtime = pcie.DmaAllReduce(**kwargs)
+                except ValueError as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                    last_exc = exc
+                    continue
+                if ar_codec != requested_ar:
+                    logger.warning_once(
+                        "FlashInfer B12X rejected PCIe DMA all-reduce codec "
+                        "%r (%s); falling back to %r.",
+                        requested_ar,
+                        first_exc,
+                        ar_codec or "bf16",
+                    )
+                    self.ar_codec = ar_codec or "bf16"
+                if rs_codec != requested_rs:
+                    logger.warning_once(
+                        "FlashInfer B12X rejected PCIe DMA reduce-scatter codec "
+                        "%r (%s); falling back to %r.",
+                        requested_rs,
+                        first_exc,
+                        rs_codec or "bf16",
+                    )
+                    self.rs_codec = rs_codec
+                return runtime
         assert last_exc is not None
         raise last_exc
 
