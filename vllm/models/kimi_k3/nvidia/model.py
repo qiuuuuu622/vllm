@@ -40,6 +40,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     abort_pending_chunk_combine,
     flush_pending_chunk_combine,
+    has_pending_chunk_combine,
     pop_pending_chunk_combine,
     wait_pending_chunk_combine,
 )
@@ -133,7 +134,9 @@ from vllm.models.kimi_k3.nvidia.ops.attn_res import (
 )
 from vllm.models.kimi_k3.nvidia.ring_hop_overlap import (
     sp_embed_tokens_lossless_rs,
+    try_run_eager_attention_with_deferred_combine,
     try_run_ring_hop_attention,
+    try_run_ring_hop_attention_with_deferred_combine,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import NestedTensors
@@ -431,9 +434,10 @@ def _enable_kimi_defer_last_combine(
     cudagraph_mode: CUDAGraphMode,
     defer_mode: int | None = None,
 ) -> None:
-    """Opt Kimi-K3 MoE layers into chunk-pipeline ``C(last)`` deferral when
+    """Opt Kimi-K3 layers into chunk-pipeline ``C(last)`` deferral when
     explicitly requested via ``VLLM_KIMI_K3_DEFER_LAST_COMBINE`` (1=Phase 1,
-    2=Phase 1+2), pure eager execution (``CompilationMode.NONE`` and
+    2=Phase 1+2, 3=Phase 1+2+3 next-layer attention projection overlap),
+    pure eager execution (``CompilationMode.NONE`` and
     ``CUDAGraphMode.NONE``), and SP/TP=1."""
     mode = (
         int(envs.VLLM_KIMI_K3_DEFER_LAST_COMBINE)
@@ -448,6 +452,7 @@ def _enable_kimi_defer_last_combine(
     ):
         return
     for layer in layers:
+        layer._defer_last_combine_mode = mode
         moe = getattr(layer, "block_sparse_moe", None)
         experts = getattr(moe, "experts", None)
         if isinstance(experts, MoERunner):
@@ -1616,6 +1621,7 @@ class KimiDecoderLayer(nn.Module):
         )
 
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
+        self._defer_last_combine_mode: int = 0
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
@@ -1925,6 +1931,177 @@ class KimiDecoderLayer(nn.Module):
             residual,
         )
 
+    def _try_pre_attn_and_attention_defer3(
+        self,
+        positions: torch.Tensor,
+        delta: torch.Tensor,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor, bool] | None:
+        """Level-3 ``VLLM_KIMI_K3_DEFER_LAST_COMBINE``: keep ``C(last)``
+        in-flight across ``attn_res[:ready_rows]`` AND next-layer KDA/DSA
+        attention input projections on ``[:ready_rows]`` before calling
+        ``wait_pending_chunk_combine(pending)``.
+
+        Returns:
+          - ``None`` when no pending combine targeting ``delta`` exists.
+          - ``(attn_out, True)`` when BOTH pre-attn norm and attention ran.
+          - ``(norm_out, False)`` when Level 3 fell back to Level 2 (pre-attn
+            norm completed; caller runs standard attention on ``norm_out``).
+
+        """
+        if (
+            getattr(self, "_defer_last_combine_mode", 0) < 3
+            or not self.use_attn_res
+            or not has_pending_chunk_combine()
+            or in_piecewise_cudagraph()
+            or in_cudagraph_capture_or_warmup()
+            or torch.compiler.is_compiling()
+            or envs.VLLM_BATCH_INVARIANT
+        ):
+            return None
+        pending = pop_pending_chunk_combine(delta)
+        if pending is None:
+            return None
+
+        waited = False
+        block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+        norm_w = self.self_attention_res_norm.weight
+        qk_w = self.self_attention_res_proj.weight.squeeze(0)
+        out_norm_w = self.input_layernorm.weight
+        eps = self.self_attention_res_norm.variance_epsilon
+        out_norm_eps = self.input_layernorm.variance_epsilon
+        try:
+            num_tokens = prefix_sum.shape[0]
+            ready_rows = pending.ready_rows
+            min_split_rows = 256
+            if (
+                not (min_split_rows <= ready_rows <= num_tokens - min_split_rows)
+                or not prefix_sum.is_contiguous()
+                or not delta.is_contiguous()
+                or delta.shape[0] != num_tokens
+                or residual.ndim != 3
+                or residual.shape[0] != num_tokens
+                or uses_native_sm100_attn_res(
+                    prefix_sum,
+                    delta,
+                    residual,
+                    num_blocks=self.prev_valid_blocks,
+                    block_write_idx=block_write_idx,
+                )
+            ):
+                wait_pending_chunk_combine(pending)
+                waited = True
+                norm_out = attn_res(
+                    prefix_sum,
+                    delta,
+                    residual,
+                    norm_w,
+                    qk_w,
+                    out_norm_w,
+                    num_blocks=self.prev_valid_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=out_norm_eps,
+                )
+                return norm_out, False
+
+            hidden_size = int(prefix_sum.shape[1])
+
+            def _run_slice_norm(
+                start: int,
+                end: int,
+                out_slice: torch.Tensor,
+                want_mxfp8: bool,
+            ) -> QuantizedActivation | None:
+                if (
+                    want_mxfp8
+                    and envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
+                    and envs.VLLM_PREFILL_QUANT_FUSION
+                    and hidden_size % 128 == 0
+                ):
+                    _, q_act = attn_res_with_mxfp8(
+                        prefix_sum[start:end],
+                        delta[start:end],
+                        residual[start:end],
+                        norm_w,
+                        qk_w,
+                        out_norm_w,
+                        num_blocks=self.prev_valid_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=out_norm_eps,
+                        out=out_slice,
+                    )
+                    return q_act
+                attn_res(
+                    prefix_sum[start:end],
+                    delta[start:end],
+                    residual[start:end],
+                    norm_w,
+                    qk_w,
+                    out_norm_w,
+                    num_blocks=self.prev_valid_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=out_norm_eps,
+                    out=out_slice,
+                )
+                return None
+
+            def _run_head_norm(
+                out_slice: torch.Tensor, want_mxfp8: bool
+            ) -> QuantizedActivation | None:
+                return _run_slice_norm(0, ready_rows, out_slice, want_mxfp8)
+
+            def _wait_combine() -> None:
+                nonlocal waited
+                wait_pending_chunk_combine(pending)
+                waited = True
+
+            def _run_tail_norm(
+                out_slice: torch.Tensor, want_mxfp8: bool
+            ) -> QuantizedActivation | None:
+                return _run_slice_norm(ready_rows, num_tokens, out_slice, want_mxfp8)
+
+            if self.use_sequence_parallel:
+                ring_out = try_run_ring_hop_attention_with_deferred_combine(
+                    self,
+                    positions,
+                    prefix_sum,
+                    ready_rows=ready_rows,
+                    run_head_norm=_run_head_norm,
+                    wait_combine=_wait_combine,
+                    run_tail_norm=_run_tail_norm,
+                )
+                if ring_out is not None:
+                    return ring_out, True
+
+            eager_out = try_run_eager_attention_with_deferred_combine(
+                self,
+                positions,
+                prefix_sum,
+                ready_rows=ready_rows,
+                run_head_norm=_run_head_norm,
+                wait_combine=_wait_combine,
+                run_tail_norm=_run_tail_norm,
+                sp_all_gather_fn=sp_all_gather,
+                sp_reduce_scatter_fn=sp_reduce_scatter,
+            )
+            if eager_out is not None:
+                return eager_out, True
+
+            # Unsupported attention module: fall back identically to Level 2.
+            norm_out = prefix_sum.new_empty(prefix_sum.shape)
+            _run_head_norm(norm_out[:ready_rows], False)
+            _wait_combine()
+        except BaseException:
+            if not waited:
+                _abort_pending_combine_comm_only(pending)
+            raise
+        _run_tail_norm(norm_out[ready_rows:], False)
+        return norm_out, False
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1944,38 +2121,58 @@ class KimiDecoderLayer(nn.Module):
             )
             and self.self_attn.can_consume_prequantized_mxfp8(prefix_sum)
         )
-        if can_pre_attn_fuse:
-            assert residual is not None
-            assert prefix_sum is not None
-            hidden_states, pre_attn_mxfp8, prefix_sum, residual = (
-                self._pre_attn_norm_mxfp8(hidden_states, residual, prefix_sum)
+        defer3_res: tuple[torch.Tensor, bool] | None = None
+        if (
+            not can_pre_attn_fuse
+            and getattr(self, "_defer_last_combine_mode", 0) >= 3
+            and self.use_attn_res
+            and hidden_states is not None
+            and residual is not None
+            and prefix_sum is not None
+        ):
+            defer3_res = self._try_pre_attn_and_attention_defer3(
+                positions, hidden_states, residual, prefix_sum
             )
+        if defer3_res is not None:
+            hidden_states, attn_done = defer3_res
         else:
-            hidden_states, prefix_sum, residual = self._pre_attn_norm(
-                hidden_states, residual, prefix_sum
-            )
+            attn_done = False
+            if can_pre_attn_fuse:
+                assert residual is not None
+                assert prefix_sum is not None
+                hidden_states, pre_attn_mxfp8, prefix_sum, residual = (
+                    self._pre_attn_norm_mxfp8(hidden_states, residual, prefix_sum)
+                )
+            else:
+                hidden_states, prefix_sum, residual = self._pre_attn_norm(
+                    hidden_states, residual, prefix_sum
+                )
         assert hidden_states is not None
 
-        if self.use_sequence_parallel:
-            ring_hop_out = try_run_ring_hop_attention(self, hidden_states, positions)
-            if ring_hop_out is not None:
-                hidden_states = ring_hop_out
+        if not attn_done:
+            if self.use_sequence_parallel:
+                ring_hop_out = try_run_ring_hop_attention(
+                    self, hidden_states, positions
+                )
+                if ring_hop_out is not None:
+                    hidden_states = ring_hop_out
+                else:
+                    hidden_states = sp_all_gather(hidden_states)
+                    # Remove SP padding before attention.
+                    hidden_states = hidden_states[: positions.shape[0]]
+                    M = hidden_states.shape[0]
+                    # Attention.
+                    hidden_states = self._run_self_attn(positions, hidden_states)
+                    # GEMM-RS returns the local sequence shard; standard O-proj
+                    # preserves M.
+                    if hidden_states.shape[0] == M:
+                        # Add SP padding if needed, and then perform reduce scatter.
+                        hidden_states = sp_reduce_scatter(hidden_states)
             else:
-                hidden_states = sp_all_gather(hidden_states)
-                # Remove SP padding before attention.
-                hidden_states = hidden_states[: positions.shape[0]]
-                M = hidden_states.shape[0]
                 # Attention.
-                hidden_states = self._run_self_attn(positions, hidden_states)
-                # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
-                if hidden_states.shape[0] == M:
-                    # Add SP padding if needed, and then perform reduce scatter.
-                    hidden_states = sp_reduce_scatter(hidden_states)
-        else:
-            # Attention.
-            hidden_states = self._run_self_attn(
-                positions, hidden_states, prequantized_mxfp8=pre_attn_mxfp8
-            )
+                hidden_states = self._run_self_attn(
+                    positions, hidden_states, prequantized_mxfp8=pre_attn_mxfp8
+                )
 
         if (
             self.use_attn_res

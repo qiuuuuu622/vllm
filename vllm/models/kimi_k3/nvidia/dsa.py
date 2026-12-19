@@ -468,6 +468,19 @@ class KimiK3DSAIndexer(nn.Module):
             skip_topk_clear=skip_topk_clear,
         )
 
+    def plan_scored_rows(
+        self, num_tokens: int, device: torch.device
+    ) -> tuple[slice | torch.Tensor | None, bool]:
+        """Return ``(rows, skip_topk_clear)`` selecting which tokens this rank
+        projects and scores in ``forward()``."""
+        rows: slice | torch.Tensor | None = (
+            self._shardq_indexer_rows() if self.use_fused_k_insert else None
+        )
+        skip_topk_clear = False
+        if rows is None:
+            rows, skip_topk_clear = self._dcp_kv_gather_plan(num_tokens, device)
+        return rows, skip_topk_clear
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -475,6 +488,7 @@ class KimiK3DSAIndexer(nn.Module):
         positions: torch.Tensor | None = None,
         rotary_emb: nn.Module | None = None,
         precomputed_wkv: torch.Tensor | None = None,
+        precomputed_index_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if index_q_input is None:
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
@@ -483,19 +497,31 @@ class KimiK3DSAIndexer(nn.Module):
         # A ShardQ or pure-prefill DCP KV-gather step scores only this rank's
         # rows: project and quantize the query of just those (the op detects
         # the compact query).
-        rows: slice | torch.Tensor | None = (
-            self._shardq_indexer_rows() if self.use_fused_k_insert else None
+        rows, skip_topk_clear = self.plan_scored_rows(
+            hidden_states.shape[0], hidden_states.device
         )
-        skip_topk_clear = False
-        if rows is None:
-            rows, skip_topk_clear = self._dcp_kv_gather_plan(
-                hidden_states.shape[0], hidden_states.device
+        if precomputed_index_q is not None:
+            if rows is None:
+                expected_q_rows = int(hidden_states.shape[0])
+            elif isinstance(rows, slice):
+                expected_q_rows = len(
+                    range(*rows.indices(int(hidden_states.shape[0])))
+                )
+            else:
+                expected_q_rows = int(rows.shape[0])
+            index_q = precomputed_index_q.view(
+                -1, self.index_num_heads, self.index_head_dim
             )
-        if rows is not None:
-            index_q_input = index_q_input[rows]
-        index_q = self.wq_index(index_q_input)[0].view(
-            -1, self.index_num_heads, self.index_head_dim
-        )
+            assert index_q.shape[0] == expected_q_rows, (
+                f"precomputed_index_q rows {index_q.shape[0]} != "
+                f"expected {expected_q_rows}"
+            )
+        else:
+            if rows is not None:
+                index_q_input = index_q_input[rows]
+            index_q = self.wq_index(index_q_input)[0].view(
+                -1, self.index_num_heads, self.index_head_dim
+            )
         wkv_out = (
             precomputed_wkv
             if precomputed_wkv is not None

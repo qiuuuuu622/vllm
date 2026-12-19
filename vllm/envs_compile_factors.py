@@ -392,7 +392,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "token count for FlashKDA K1 inline width-4 causal conv1d fusion "
     "(default 8192).",
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "Opt-in Kimi-K3 SP latent-MoE deferred "
-    "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2).",
+    "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2, "
+    "3=Phase 1+2+3 next-layer attention projection overlap).",
     "VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX": "Opt-in B300 Kimi-K3 DCP=1 wide "
     "specialized attention token cap override (0 keeps default).",
     "VLLM_KIMI_K3_B300_WIDE_MOE_MAX": "Opt-in B300 Kimi-K3 DCP=1 WideMoE "
