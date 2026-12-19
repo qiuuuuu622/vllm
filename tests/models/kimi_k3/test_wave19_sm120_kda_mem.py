@@ -1046,7 +1046,7 @@ def test_wave19_redteam_triton_ckpt_spec_and_bidir_rs_slots(
         hidden_states,
         ring,
         shard_rows,
-        full_num_tokens,
+        gathered_rows,
         *,
         use_mxfp8_direct,
         projected_qkvgfab,
@@ -1086,7 +1086,7 @@ def test_wave19_redteam_triton_ckpt_spec_and_bidir_rs_slots(
             comm=None,
             ring=fake_ring,
             shard_rows=4,
-            full_num_tokens=32,
+            num_tokens=32,
             allow_ws=True,
         )
     expected_ckpt_bytes = rho._specs_total_bytes((ckpt_spec,))
