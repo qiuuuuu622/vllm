@@ -355,13 +355,20 @@ class Attention:
         self.prefetch.fork("oproj_down", self.layer.layer_idx, b)
         return out
 
+    def run_wide_local(self, x, caches, metadata, slot_mapping, q):
+        """A wide step's specialized input projection and core, returning the
+        pre-o_proj local `[b, 12288 // tp]` BF16 rows without running o_proj or
+        TP all-reduce."""
+        projected, local = self.storage[x.shape[0]]
+        projected = self.projection.run(x, projected)
+        self.run_core(projected, local, caches, metadata, slot_mapping, q)
+        return local
+
     def run_wide(self, x, caches, metadata, slot_mapping, q):
         """A wide step's attention (`x`: the normalized rows of a batch in
         `self.wide`): the specialized input projection and core, then the stock
         o_proj with its TP all-reduce, as the stock module ends. Returns its output."""
-        projected, local = self.storage[x.shape[0]]
-        projected = self.projection.run(x, projected)
-        self.run_core(projected, local, caches, metadata, slot_mapping, q)
+        local = self.run_wide_local(x, caches, metadata, slot_mapping, q)
         attention = self.layer.self_attn
         fused = getattr(attention, "gemm_rs_ar", None)
         if fused is not None and fused.should_run(local):

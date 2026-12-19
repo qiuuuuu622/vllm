@@ -80,11 +80,19 @@ class PreparedAttnRes:
         self.aux: Any = None
         self.wide_ring: Any = None
         self.wide_aux: Any = None
+        self.wide_uses_persistent: bool = False
         self.stats: Any = None
 
     def _compile(self, slots, cap, aux=False, stats=0):
         arch = architecture(self.device)
         return compile_consumer(*self.key, slots, cap, arch, aux, stats)
+
+    def _compile_wide(self, slots, cap, aux=False):
+        from .wide import compile_wide_consumer, wide_attn_res_sm_count
+
+        arch = architecture(self.device)
+        max_ctas = wide_attn_res_sm_count(self.device)
+        return compile_wide_consumer(*self.key, slots, cap, max_ctas, arch, aux)
 
     @classmethod
     def for_target(cls, target, *, final=False, has_delta=True):
@@ -105,13 +113,20 @@ class PreparedAttnRes:
         shape = tuple(mailbox.shape[:2])
         self.ring = self._compile(*shape), to_cute(mailbox), shape
 
-    def bind_wide_ring(self, mailbox):
+    def bind_wide_ring(self, mailbox, *, use_wide_attn_res: bool = False):
         """Lamport input for WideMoE's `[1, max_m, 7168]` tail mailbox (kept
-        separate from narrow `self.ring` and `self.stats`)."""
+        separate from narrow `self.ring` and `self.stats`).
+
+        When `use_wide_attn_res=True`, compiles the persistent SM-matched
+        multi-row Pre-PDL `WideAttnRes` kernel instead of 7*M-CTA
+        `ClusterAttnRes`.
+        """
         shape = tuple(mailbox.shape[:2])
-        self.wide_ring = self._compile(*shape), to_cute(mailbox), shape
+        self.wide_uses_persistent = bool(use_wide_attn_res)
+        compiler = self._compile_wide if use_wide_attn_res else self._compile
+        self.wide_ring = compiler(*shape), to_cute(mailbox), shape
         if self.aux is not None:
-            self.wide_aux = self._compile(*shape, True)
+            self.wide_aux = compiler(*shape, True)
 
     def bind_aux(self):
         """Variants that also store the updated prefix rows (a stock aux stream)."""
@@ -122,7 +137,12 @@ class PreparedAttnRes:
         self.aux = self._compile(0, 0, True), ring
         if self.wide_ring is not None:
             slots, cap = self.wide_ring[2]
-            self.wide_aux = self._compile(slots, cap, True)
+            compiler = (
+                self._compile_wide
+                if getattr(self, "wide_uses_persistent", False)
+                else self._compile
+            )
+            self.wide_aux = compiler(slots, cap, True)
 
     def bind_statistics(self, mixture, scal, rows):
         """`rows` run the precomputed variants of the bound codes (ordinary, ring,
