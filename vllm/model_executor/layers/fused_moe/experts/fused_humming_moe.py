@@ -78,6 +78,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 from vllm.utils.platform_utils import num_compute_units
@@ -96,6 +97,37 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+@triton.jit(debug=True, do_not_specialize=["cap"])
+def _compact_row_cap_guard_kernel(
+    actual_rows_ptr,
+    cap,
+):
+    """1-thread GPU device-side guard verifying `0 <= expert_offsets[-1] <= cap`.
+
+    Compiled with `debug=True` so `tl.device_assert` always emits a real CUDA
+    device-side trap even when `TRITON_DEBUG` is unset.
+    """
+    actual = tl.load(actual_rows_ptr).to(tl.int64)
+    tl.device_assert(
+        (actual >= 0) & (actual <= cap),
+        "VLLM_HUMMING_COMPACT_ROW_CAP overflow: received compact rows "
+        "exceeded cap.",
+    )
+
+
+def _launch_compact_row_cap_device_guard(
+    expert_offsets: torch.Tensor,
+    cap: int,
+) -> None:
+    """Launch a zero-sync 1-thread GPU bounds guard on the current CUDA stream."""
+    last_row_count = expert_offsets.reshape(-1)[-1:]
+    _compact_row_cap_guard_kernel[(1,)](
+        last_row_count,
+        int(cap),
+        num_warps=1,
+    )
 
 # SM120 grouped_masked W4A16 tuning thresholds (tokens per local expert):
 # - Promote BM=8 -> BM=16 once avg tokens/expert > 3.5 so skewed/Poisson hot
@@ -4151,6 +4183,9 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
           is inactive or the strict CPU token upper bound fits within the cap.
         - Skips host sync and dynamic reallocation during CUDA Graph capture or
           warmup (`in_cudagraph_capture_or_warmup()`).
+        - When opt-in `VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD=1` is enabled
+          on CUDA, launches a 1-thread GPU device-side assert on
+          `expert_offsets[-1]` and returns `cap` with zero host synchronization.
         - Otherwise inspects `expert_offsets[-1]` in eager mode and returns a
           rounded fallback row count `<= full_input_rows` when actual rows
           exceed `self._compact_max_rows`.
@@ -4176,6 +4211,22 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
                 cap,
                 full_rows,
             )
+            return cap
+
+        if (
+            envs.VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD
+            and expert_offsets.is_cuda
+            and HAS_TRITON
+            and not torch.compiler.is_compiling()
+        ):
+            logger.info_once(
+                "Using zero-sync GPU device guard for "
+                "VLLM_HUMMING_COMPACT_ROW_CAP=%d (full_compact_max_rows=%d); "
+                "host .item() sync and dynamic fallback buffers are bypassed.",
+                cap,
+                full_rows,
+            )
+            _launch_compact_row_cap_device_guard(expert_offsets, cap)
             return cap
 
         actual_rows = int(expert_offsets[-1].item())
