@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_dcp_group,
     get_tensor_model_parallel_world_size,
 )
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
@@ -317,18 +318,27 @@ class DCPPrefillGather:
         return rows
 
 
-def dcp_prefill_gather_shard_rows(vllm_config: VllmConfig) -> int:
+def dcp_prefill_gather_shard_rows(
+    vllm_config: VllmConfig,
+    *,
+    apply_token_cap: bool = True,
+) -> int:
     """Rows of one rank's shard the DCP prefill gather workspace holds: a
     max-length request in whole interleave groups, plus slack for the rounding of
-    the other requests of a step. Steps beyond it grow on demand via
-    `ensure_capacity()` or keep the query all-gather."""
+    the other requests of a step.
+
+    When `apply_token_cap=True` (default), caps initial pre-allocation and
+    multi-request packing by `VLLM_DCP_GATHER_MAX_TOKENS` (when > 0). Pass
+    `apply_token_cap=False` for the uncapped `max_model_len` eligibility ceiling
+    used with on-demand workspace growth via `get_slot()`."""
     parallel_config = vllm_config.parallel_config
     interleave = VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config)
     group = interleave * parallel_config.decode_context_parallel_size
     max_len = vllm_config.model_config.max_model_len
-    cap = envs.VLLM_DCP_GATHER_MAX_TOKENS
-    if cap > 0:
-        max_len = min(max_len, cap)
+    if apply_token_cap:
+        cap = envs.VLLM_DCP_GATHER_MAX_TOKENS
+        if cap > 0:
+            max_len = min(max_len, cap)
     rows = math.ceil(max_len / group) * interleave
     rows += 16 * interleave
     return math.ceil(rows / DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
@@ -635,18 +645,31 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                     kv_cache_spec, mla_layer, self.device
                 )
                 self.use_shardq = self.dcp_shardq is not None
-        self.dcp_gather_shard_rows = (
-            dcp_prefill_gather_shard_rows(vllm_config)
-            if self.dcp_world_size > 1
+        dcp_gather_enabled = (
+            self.dcp_world_size > 1
             and not self.use_pcp
             and self.dcp_shardq is None
             and getattr(attention_layer.impl, "supports_dcp_prefill_gather", False)
+        )
+        # Pre-allocation and multi-request packing respect
+        # `VLLM_DCP_GATHER_MAX_TOKENS` to save startup VRAM, while the
+        # eligibility ceiling (`dcp_gather_max_shard_rows`) covers the full
+        # `max_model_len` so >cap prompts stay on `dcp_prefill_gather` via
+        # `get_slot()` on-demand workspace growth.
+        self.dcp_gather_pack_shard_rows = (
+            dcp_prefill_gather_shard_rows(vllm_config) if dcp_gather_enabled else 0
+        )
+        self.dcp_gather_max_shard_rows = (
+            dcp_prefill_gather_shard_rows(vllm_config, apply_token_cap=False)
+            if dcp_gather_enabled
             else 0
         )
+        # Startup/pack alias kept for callers inspecting a single cap.
+        self.dcp_gather_shard_rows = self.dcp_gather_pack_shard_rows
         # Mixed-batch split runs decode combine + prefill KV gather in one layer
         # pass (two collectives), so keep it off under DBO's single-handoff slot.
         self.supports_dcp_mixed_prefill_gather = (
-            self.dcp_gather_shard_rows > 0
+            self.dcp_gather_pack_shard_rows > 0
             and not parallel_config.use_ubatching
             and bool(
                 getattr(
@@ -659,8 +682,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         ensure_workspace = getattr(
             attention_layer.impl, "ensure_dcp_gather_workspace", None
         )
-        if self.dcp_gather_shard_rows and ensure_workspace is not None:
-            ensure_workspace(self.dcp_gather_shard_rows)
+        if self.dcp_gather_pack_shard_rows and ensure_workspace is not None:
+            ensure_workspace(self.dcp_gather_pack_shard_rows)
         # Bytes the two DCP prefill paths move: the gather a KV cache row per
         # context token, the default path each query token's DCP-group query
         # (gathered) and output (reduce-scattered) plus its LSE.
@@ -895,8 +918,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_is_mqa = (
             prefill is None or prefill.route is SparseMLAPrefillRoute.SPARSE_MQA
         )
+        dcp_gather_max_rows = getattr(
+            self, "dcp_gather_max_shard_rows", self.dcp_gather_shard_rows
+        )
         if (
-            self.dcp_gather_shard_rows
+            dcp_gather_max_rows
             and num_prefills
             and prefill_is_mqa
             and shardq_split is None
@@ -936,9 +962,29 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         num_rows = int(capacity.sum())
         if num_rows == 0:
             return None
+        pack_shard_rows = getattr(
+            self, "dcp_gather_pack_shard_rows", self.dcp_gather_shard_rows
+        )
+        max_shard_rows = getattr(
+            self, "dcp_gather_max_shard_rows", self.dcp_gather_shard_rows
+        )
         shard_rows = triton.cdiv(num_rows, DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
-        if shard_rows > self.dcp_gather_shard_rows:
-            return None
+        if shard_rows > pack_shard_rows:
+            # Never rely on on-demand workspace growth during CUDA graph
+            # capture or warmup: both must reuse identical pre-allocated
+            # workspace buffers.
+            if in_cudagraph_capture_or_warmup() or shard_rows > max_shard_rows:
+                return None
+            max_req_shard_rows = (
+                triton.cdiv(int(capacity.max()), DCP_GATHER_PAGE_ROWS)
+                * DCP_GATHER_PAGE_ROWS
+            )
+            # Multi-request batches of individually <=pack prompts keep the
+            # pack cap so normal traffic does not grow the workspace; steps
+            # carrying a >pack prompt (single or co-scheduled) stay on
+            # dcp_prefill_gather up to max_model_len via get_slot() growth.
+            if (num_reqs - num_decodes) > 1 and max_req_shard_rows <= pack_shard_rows:
+                return None
         # Short chunks over long contexts move fewer bytes as queries.
         gather_bytes = shard_rows * self.dcp_world_size * self._dcp_gather_row_bytes
         num_prefill_tokens = common_attn_metadata.num_actual_tokens - num_decode_tokens

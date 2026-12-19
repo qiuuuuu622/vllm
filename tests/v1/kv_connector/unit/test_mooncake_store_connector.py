@@ -1005,8 +1005,8 @@ def test_lookup_client_refreshes_changed_or_expired_query(
         _wait_completed(state)
         assert first.result().hit_length == 32
         if change == "expired":
-            # Prefetched long before the scheduler's first probe.
-            clock[0] = 3.0
+            # Prefetched long before the scheduler's first probe (past 30s TTL).
+            clock[0] = 31.0
         else:
             assert client.lookup("req", num_tokens, hashes, non_block=True) is not None
             if change == "tokens":
@@ -1014,7 +1014,7 @@ def test_lookup_client_refreshes_changed_or_expired_query(
             elif change == "hash":
                 hashes[-1] = b"different-tail"
             else:
-                clock[0] = 3.0
+                clock[0] = 31.0
 
         client.lookup("req", num_tokens, hashes, non_block=True)
         refreshed = client._lookups["req"].future
@@ -1031,7 +1031,7 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, lookup_peer, prefet
     """A lookup still pending past the TTL is kept, not sent again."""
     # Keep the RPC deadline beyond the clock advance that expires the result TTL.
     client, peer = _make_lookup_client(
-        lookup_peer, {"lookup_prefetch_limit": 1, "lookup_timeout_s": 5.0}
+        lookup_peer, {"lookup_prefetch_limit": 1, "lookup_timeout_s": 35.0}
     )
     clock = [0.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
@@ -1041,13 +1041,63 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, lookup_peer, prefet
         else:
             assert client.lookup("req", 48, [], non_block=True) is None
         first = client._lookups["req"].future
-        clock[0] = 3.0
+        clock[0] = 31.0
         assert client.lookup("req", 48, [], non_block=True) is None
         assert client._lookups["req"].future is first
         peer.reply_hit(peer.wait_for_requests(1)[0], 32)
         assert first.result(timeout=5).hit_length == 32
         assert client.lookup("req", 48, [], non_block=True).hit_length == 32
         assert len(peer.requests) == 1
+    finally:
+        client.close()
+
+
+def test_default_lookup_prefetch_ttl_survives_long_step_gap(monkeypatch, lookup_peer):
+    """Default `lookup_prefetch_ttl_s == 30.0` keeps completed async lookups
+    valid across multi-second (>2.0s) EP/prefill step gaps without livelocking
+    on repeated ExistKey RPCs, while still refreshing once past 30.0s."""
+    client, peer = _make_lookup_client(
+        lookup_peer, {"lookup_prefetch_limit": 16}, responder=lambda _: hit(32)
+    )
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+    num_tokens, hashes = 48, [b"h0", b"h1", b"h2"]
+    try:
+        assert client._lookup_ttl_s == pytest.approx(30.0)
+        assert client.prefetch("req", num_tokens, hashes)
+        state = client._lookups["req"]
+        first = state.future
+        _wait_completed(state)
+        assert first.result().hit_length == 32
+        assert len(peer.requests) == 1
+
+        # Simulate a 6.5s slow EP32 prefill chunk (previously expired at 2.0s).
+        clock[0] = 6.5
+        assert not client.is_pending("req", num_tokens, hashes)
+        result = client.lookup("req", num_tokens, hashes, non_block=True)
+        assert result is not None and result.hit_length == 32
+        assert client._lookups["req"].future is first
+        assert len(peer.requests) == 1
+
+        # Still fresh just under the 30.0s default TTL.
+        clock[0] = 29.5
+        assert not client.is_pending("req", num_tokens, hashes)
+        result = client.lookup("req", num_tokens, hashes, non_block=True)
+        assert result is not None and result.hit_length == 32
+        assert len(peer.requests) == 1
+
+        # Past 30.0s default TTL: marked stale and refreshed once.
+        clock[0] = 30.5
+        assert client.is_pending("req", num_tokens, hashes)
+        client.lookup("req", num_tokens, hashes, non_block=True)
+        refreshed = client._lookups["req"].future
+        assert refreshed is not first
+        assert refreshed.result(timeout=5).hit_length == 32
+        assert len(peer.requests) == 2
+
+        # Consuming/discarding removes the entry cleanly (no stale leak).
+        client.discard("req")
+        assert "req" not in client._lookups
     finally:
         client.close()
 
