@@ -742,8 +742,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         assert self.topk_indices_buffer is not None
         device = kv_cache.device
         q_dtype = self._model_dtype
+        # The decode query arrives DCP-gathered in the head dim (`_gather_query`).
         q = torch.empty(
-            (num_tokens, self.num_heads, self.kv_lora_rank + self.qk_rope_head_dim),
+            (
+                num_tokens,
+                self.num_heads * self.dcp_world_size,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+            ),
             dtype=q_dtype,
             device=device,
         )
@@ -759,12 +764,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         )
         block_size = getattr(meta, "block_size", 64)
         kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
+        # Plan the call decode makes: with DCP it also returns the LSE.
         self._run_sparse_kernel(
             q,
             kv_rows.view(-1, 64, kv_rows.shape[-1]),
             topk,
             valid_counts,
-            return_lse=False,
         )
 
     def _run_sparse_kernel(
