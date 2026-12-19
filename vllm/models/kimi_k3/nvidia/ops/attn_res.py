@@ -1415,6 +1415,7 @@ def attn_res_with_mxfp8(
     output_norm_eps: float,
     *,
     emit_humming_scales: bool = False,
+    out: torch.Tensor | None = None,
 ):
     """Run AttnRes and emit both the BF16 output and its `F8_128x4` swizzled
     MXFP8 `QuantizedActivation` in one kernel pass on SM120.
@@ -1472,6 +1473,7 @@ def attn_res_with_mxfp8(
             block_write_idx,
             eps,
             output_norm_eps,
+            out=out,
         )
         quant_act = quantize_mxfp8_activation_swizzled(output)
         if emit_humming_scales:
@@ -1482,7 +1484,14 @@ def attn_res_with_mxfp8(
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
 
-    output = prefix.new_empty(prefix.shape)
+    if out is None:
+        output = prefix.new_empty(prefix.shape)
+    else:
+        assert out.shape == prefix.shape
+        assert out.dtype == prefix.dtype
+        assert out.device == prefix.device
+        assert out.stride(-1) == 1
+        output = out
     m_pad = _resolve_m16_pad(num_tokens)
     m_tiles = (m_pad + 127) // 128 if m_pad > 0 else 0
     k_tiles = hidden_size // 128

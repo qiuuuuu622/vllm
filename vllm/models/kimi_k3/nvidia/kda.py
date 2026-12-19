@@ -1115,11 +1115,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def process_weights_after_loading(self) -> None:
         self._can_fuse_o_norm_o_proj_mxfp8 = False
         self._can_fuse_in_proj_mxfp8 = False
+        decode_attn_res_fuse = getattr(
+            envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False
+        )
+        defer_last_combine = int(getattr(envs, "VLLM_KIMI_K3_DEFER_LAST_COMBINE", 0))
         if (
-            not (
-                envs.VLLM_PREFILL_QUANT_FUSION
-                or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
-            )
+            not (envs.VLLM_PREFILL_QUANT_FUSION or decode_attn_res_fuse)
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
         ):
@@ -1129,11 +1130,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
 
         # Detect whether in_proj_qkvgfab can consume prequantized MXFP8 rows
-        # directly (used when VLLM_KIMI_K3_RING_HOP_OVERLAP=1 or
-        # VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE=1).
+        # directly (used when VLLM_KIMI_K3_RING_HOP_OVERLAP=1,
+        # VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE=1, or
+        # VLLM_KIMI_K3_DEFER_LAST_COMBINE>=3).
         if (
             getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False)
-            or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            or decode_attn_res_fuse
+            or defer_last_combine >= 3
         ):
             in_proj = getattr(self, "in_proj_qkvgfab", None)
             in_packed = getattr(in_proj, "b12x_mxfp8_packed_weight", None)

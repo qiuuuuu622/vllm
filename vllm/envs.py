@@ -2472,7 +2472,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in Kimi-K3.1 SP latent-MoE deferred last-chunk RDMA combine:
     # 0 = off (default), 1 = Phase 1 only (overlap routed_output_transform
     # [:ready_rows] with C(last) and join inside MoERunner), 2 = Phase 1 +
-    # Phase 2 (also overlap next-layer SM120 Triton attn_res[:ready_rows]).
+    # Phase 2 (also overlap next-layer SM120 Triton attn_res[:ready_rows]),
+    # 3 = Phase 1 + Phase 2 + Phase 3 (also overlap next-layer KDA/DSA
+    # attention input projections on [:ready_rows] before joining C(last)).
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": lambda: int(
         os.getenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "0").strip() or "0"
     ),
