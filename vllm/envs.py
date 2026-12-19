@@ -438,6 +438,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MASKED_LOW_M_OPT: str = ""
     VLLM_HUMMING_MASKED_LOW_M_MAX_M: int = 48
     VLLM_HUMMING_MASKED_PDL: bool = False
+    VLLM_HUMMING_COMPACT_ROW_CAP: int = 0
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
     VLLM_DSV41_TP_FAST_ROUTING_FUSED: bool = False
@@ -3603,6 +3604,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MASKED_PDL": lambda: (
         os.environ.get("VLLM_HUMMING_MASKED_PDL", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Opt-in row cap for D28 compact GROUPED_CONTIGUOUS Humming MoE workspaces
+    # (0 = disabled, allocate full worst-case compact_max_rows). A positive cap
+    # (e.g. 65536..131072 on 4P EP32 C=1024) caps persistent WorkspaceManager
+    # Humming compact buffers with safe dynamic fallback if a skewed batch
+    # exceeds the cap.
+    "VLLM_HUMMING_COMPACT_ROW_CAP": lambda: int(
+        os.environ.get("VLLM_HUMMING_COMPACT_ROW_CAP", "0") or "0"
     ),
     # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,

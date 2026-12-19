@@ -793,4 +793,7 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY": "Controls whether PcieDmaRing "
     "pre-captures retargeted eager sharded replay graphs and full-size eager "
     "replay staging buffers; does not alter compiled graphs, kernels, or weights.",
+    "VLLM_HUMMING_COMPACT_ROW_CAP": "Opt-in row cap for D28 compact "
+    "GROUPED_CONTIGUOUS Humming MoE workspaces (with dynamic fallback on "
+    "overflow); does not alter compiled graphs, kernels, or processed weights.",
 }

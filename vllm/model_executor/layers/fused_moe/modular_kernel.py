@@ -1835,21 +1835,65 @@ class FusedMoEKernelModularImpl:
                 return output_alias
             return a1q.new_empty(expected_empty_shape, dtype=in_dtype)
 
-        workspace13, workspace2, fused_out, fused_out_is_specialized = (
-            self._allocate_buffers(
-                in_dtype,
-                a1q.device,
-                M_full,
-                M_full,
-                N,
-                K,
-                top_k,
-                global_num_experts,
-                local_num_experts,
-                expert_tokens_meta,
-                activation,
-            )
+        compact_rows_cm = None
+        compact_cap_active_fn = getattr(
+            self.fused_experts, "compact_row_cap_is_active", None
         )
+        resolve_compact_rows_fn = getattr(
+            self.fused_experts, "resolve_compact_exec_rows", None
+        )
+        alloc_compact_fallback_fn = getattr(
+            self.fused_experts, "allocate_compact_fallback_buffers", None
+        )
+        compact_rows_override_fn = getattr(
+            self.fused_experts, "_compact_exec_rows_override", None
+        )
+        use_compact_fallback = False
+        compact_active_rows: int | None = None
+        if (
+            expert_tokens_meta is not None
+            and expert_tokens_meta.expert_offsets is not None
+            and callable(compact_cap_active_fn)
+            and callable(resolve_compact_rows_fn)
+            and callable(alloc_compact_fallback_fn)
+            and compact_cap_active_fn()
+        ):
+            compact_active_rows = resolve_compact_rows_fn(
+                expert_offsets=expert_tokens_meta.expert_offsets,
+                topk_ids=topk_ids,
+                full_input_rows=a1q.size(0),
+            )
+            cur_compact_cap = getattr(self.fused_experts, "_compact_max_rows", None)
+            if cur_compact_cap is not None and compact_active_rows > cur_compact_cap:
+                workspace13, workspace2, fused_out = alloc_compact_fallback_fn(
+                    compact_rows=compact_active_rows,
+                    in_dtype=in_dtype,
+                    device=a1q.device,
+                    M=topk_ids.size(0),
+                    topk=top_k,
+                    activation=activation,
+                )
+                fused_out_is_specialized = False
+                use_compact_fallback = True
+            if callable(compact_rows_override_fn):
+                compact_rows_cm = compact_rows_override_fn(compact_active_rows)
+
+        if not use_compact_fallback:
+            workspace13, workspace2, fused_out, fused_out_is_specialized = (
+                self._allocate_buffers(
+                    in_dtype,
+                    a1q.device,
+                    M_full,
+                    M_full,
+                    N,
+                    K,
+                    top_k,
+                    global_num_experts,
+                    local_num_experts,
+                    expert_tokens_meta,
+                    activation,
+                )
+            )
 
         use_output_alias = (
             not fused_out_is_specialized
@@ -1896,24 +1940,30 @@ class FusedMoEKernelModularImpl:
             extra_kwargs["a1q_scale2"] = a1q_scale2
         if accumulate_output:
             extra_kwargs["accumulate_output"] = True
-        unfinalized = self.fused_experts.apply(
-            output=fused_out,
-            hidden_states=a1q,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            expert_map=expert_map,
-            a1q_scale=a1q_scale,
-            a2_scale=self.fused_experts.a2_scale,
-            workspace13=workspace13,
-            workspace2=workspace2,
-            expert_tokens_meta=expert_tokens_meta,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            **extra_kwargs,
-        )
+        if compact_rows_cm is not None:
+            compact_rows_cm.__enter__()
+        try:
+            unfinalized = self.fused_experts.apply(
+                output=fused_out,
+                hidden_states=a1q,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                expert_map=expert_map,
+                a1q_scale=a1q_scale,
+                a2_scale=self.fused_experts.a2_scale,
+                workspace13=workspace13,
+                workspace2=workspace2,
+                expert_tokens_meta=expert_tokens_meta,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                **extra_kwargs,
+            )
+        finally:
+            if compact_rows_cm is not None:
+                compact_rows_cm.__exit__(None, None, None)
 
         # Experts that stopped after GEMM2 wrote nothing into `fused_out`; the
         # top-k reduction they left open belongs to whoever takes this.
