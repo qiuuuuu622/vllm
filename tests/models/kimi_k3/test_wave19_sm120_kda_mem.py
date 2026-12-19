@@ -591,15 +591,22 @@ def test_ring_hop_kda_and_dsa_workspace_head_tail_disjoint_and_slot_bufs(
                     "bf16_out": bf16_out,
                 }
             )
-            num_slots = mxfp8_codes.shape[0]
+            assert mxfp8_codes.ndim == 2 and tuple(mxfp8_codes.shape) == (
+                full_m,
+                hidden,
+            )
+            assert mxfp8_scales.ndim == 2 and mxfp8_scales.shape[0] == world
+            if bf16_out is not None:
+                assert bf16_out.ndim == 2 and tuple(bf16_out.shape) == (full_m, hidden)
             for owner in range(world):
-                s = owner % num_slots
-                codes_c = mxfp8_codes[s]
-                scales_c = mxfp8_scales[s]
+                r0 = owner * shard_rows
+                r1 = r0 + shard_rows
+                codes_c = mxfp8_codes[r0:r1]
+                scales_c = mxfp8_scales[owner]
                 codes_c.fill_(float(owner + 1))
                 scales_c.fill_(127)
                 if bf16_out is not None:
-                    bf16_c = bf16_out[s]
+                    bf16_c = bf16_out[r0:r1]
                     bf16_c.fill_(float(owner + 1))
                     on_chunk_ready(owner, codes_c, scales_c, bf16_c)
                 else:
@@ -787,8 +794,14 @@ def test_ring_hop_kda_and_dsa_workspace_head_tail_disjoint_and_slot_bufs(
     assert cap_sm120["qkv_lora"].untyped_storage().data_ptr() == ws_ptr
     assert cap_sm120["gate_out"].untyped_storage().data_ptr() == ws_ptr
     assert cap_sm120["wkv_out"].untyped_storage().data_ptr() == ws_ptr
+    assert ag_records[-1]["mxfp8_codes"].untyped_storage().data_ptr() == ws_ptr
+    assert ag_records[-1]["mxfp8_scales"].untyped_storage().data_ptr() == ws_ptr
     assert ag_records[-1]["bf16_out"].untyped_storage().data_ptr() == ws_ptr
+    assert _disjoint(ag_records[-1]["mxfp8_codes"], cap_sm120["qkv_lora"])
+    assert _disjoint(ag_records[-1]["mxfp8_scales"], cap_sm120["qkv_lora"])
     assert _disjoint(ag_records[-1]["bf16_out"], cap_sm120["qkv_lora"])
+    assert _disjoint(ag_records[-1]["bf16_out"], cap_sm120["gate_out"])
+    assert _disjoint(ag_records[-1]["bf16_out"], cap_sm120["wkv_out"])
     assert _disjoint(rs_records[-1]["slot_bufs"], cap_sm120["gate_out"])
     assert out_sm120.untyped_storage().data_ptr() != ws_ptr
 
@@ -987,7 +1000,7 @@ def test_wave19_redteam_triton_ckpt_spec_and_bidir_rs_slots(
     - P1-2: `kda.py` guards `scatter_states` on int32/int64 indices.
     - P2: `kda_conv.py` asserts `out.stride(0) >= num_tokens * part_dim`.
     """
-    from vllm.models.kimi_k3.nvidia import ring_hop_overlap as rho
+    rho, _ = _load_ring_hop_with_ws(monkeypatch)
 
     # P1-1: bidir vs unidirectional RS slot counts (runtime attr & env fallback).
     assert (

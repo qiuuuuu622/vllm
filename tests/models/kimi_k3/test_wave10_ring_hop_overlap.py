@@ -1252,12 +1252,13 @@ def test_router_curve_respected_for_ag_rs_and_embed(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 10. Wave 17B-2: KDA 3-slot cyclic MXFP8 & DSA dual FP4->(MXFP8+BF16)
+# 10. Wave 17B-2: Non-cyclic 2D KDA MXFP8 & DSA dual FP4->(MXFP8+BF16)
 # ---------------------------------------------------------------------------
 
 
-def test_kda_ring_hop_3slot_cyclic_mxfp8(monkeypatch):
-    """When FlashInfer supports cyclic MXFP8, KDA allocates 3 slots instead of world."""
+def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch):
+    """KDA always allocates non-cyclic 2D (full_m, hidden) MXFP8 staging
+    (zero 3D cyclic AG buffers / zero reverse compute->ring event waits)."""
     torch.manual_seed(17)
     world, rank = 8, 3
     shard_rows = 1024
@@ -1322,7 +1323,7 @@ def test_kda_ring_hop_3slot_cyclic_mxfp8(monkeypatch):
     assert actual is not None
     assert len(ring.ag_calls) == 1
     assert ring.ag_calls[0]["mxfp8_direct"] is True
-    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (3, shard_rows, hidden)
+    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (full_m, hidden)
     assert ring.ag_calls[0]["bf16_out_shape"] is None
     ref_proj = torch.mm(
         full_hidden.to(torch.float8_e4m3fn).to(torch.bfloat16), w_in.t()
@@ -1335,9 +1336,9 @@ def test_kda_ring_hop_3slot_cyclic_mxfp8(monkeypatch):
 def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
     monkeypatch, has_gate: bool, is_sparse: bool
 ):
-    """DSA uses single-pass dual FP4->(MXFP8+BF16) 3-slot cyclic when wkv_index runs,
-    or pure MXFP8 direct when non-sparse, with 0 quantize_mxfp8 calls and a
-    2-byte hidden proxy."""
+    """DSA uses single-pass dual FP4->(MXFP8+BF16) with non-cyclic 2D staging
+    when wkv_index runs, or pure non-cyclic 2D MXFP8 direct when non-sparse,
+    with 0 quantize_mxfp8 calls and a 2-byte zero-initialized hidden proxy."""
     torch.manual_seed(171)
     world, rank = 8, 2
     shard_rows = 1024
@@ -1428,12 +1429,12 @@ def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
     actual = mod.try_run_ring_hop_attention(layer, local_shard, positions)
     assert actual is not None
 
-    # Verify direct FP4->MXFP8 (3-slot cyclic) and ZERO separate quant launches.
+    # Verify direct FP4->MXFP8 (non-cyclic 2D) and ZERO separate quant launches.
     assert len(ring.ag_calls) == 1
     assert ring.ag_calls[0]["mxfp8_direct"] is True
-    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (3, shard_rows, hidden)
+    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (full_m, hidden)
     if is_sparse:
-        assert ring.ag_calls[0]["bf16_out_shape"] == (3, shard_rows, hidden)
+        assert ring.ag_calls[0]["bf16_out_shape"] == (full_m, hidden)
     else:
         assert ring.ag_calls[0]["bf16_out_shape"] is None
     assert not any(c["op"] == "quant" for c in rec["mxfp8_act_calls"])
@@ -1534,7 +1535,7 @@ def test_pcie_dma_ring_dual_capability_detection_backward_compat(monkeypatch):
     assert envs_mod.VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8 is True
     assert "VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8" in cf_mod.COMPILE_FACTORS
 
-    # Verify bidir_ring_enabled=True disables cyclic MXFP8 on PcieDmaRing.
+    # Verify cyclic AG MXFP8 is unconditionally disabled on PcieDmaRing.
     supports_cyclic = _extract_method(
         "vllm/distributed/device_communicators/pcie_dma_ring.py",
         "PcieDmaRing",
@@ -1542,6 +1543,6 @@ def test_pcie_dma_ring_dual_capability_detection_backward_compat(monkeypatch):
         ns,
     )
     obj_dual.runtime.supports_streamed_ag_cyclic_mxfp8 = lambda: True
-    assert supports_cyclic(obj_dual) is True
+    assert supports_cyclic(obj_dual) is False
     obj_dual.runtime.supports_streamed_ag_cyclic_mxfp8 = lambda: False
     assert supports_cyclic(obj_dual) is False
