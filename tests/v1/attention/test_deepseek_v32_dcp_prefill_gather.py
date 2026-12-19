@@ -328,3 +328,233 @@ def test_dcp_prefill_gather_metadata_for_512_aligned_split_ubatches() -> None:
         assert gather.local_offsets.shape == (expected_rows,)
         # Every block referenced belongs to the request's prefix of blocks.
         assert gather.local_blocks[-1].item() == expected_rows // 64
+
+
+@pytest.mark.parametrize(
+    (
+        "cp_interleave",
+        "expected_pack_rows",
+        "expected_645k_rows",
+        "expected_645k_shard",
+    ),
+    [
+        # interleave=1: 645,408 / 8 = 80,676 rows -> 64-row aligned 80,704 (> 32,832).
+        (1, 32_832, 80_676, 80_704),
+        # K3.1 interleave=1152: pack cap = 51,840 (414,720 tok); 645,408 -> 81,792.
+        (1152, 51_840, 81_792, 81_792),
+    ],
+)
+def test_dcp_prefill_gather_645k_uncapped_vs_pack_cap_and_growth(
+    monkeypatch: pytest.MonkeyPatch,
+    cp_interleave: int,
+    expected_pack_rows: int,
+    expected_645k_rows: int,
+    expected_645k_shard: int,
+) -> None:
+    """With default `VLLM_DCP_GATHER_MAX_TOKENS=262144`:
+    - startup pre-allocation (`apply_token_cap=True`) stays capped at 262K;
+    - a single 645,408-token prompt (`shard_rows > 51,840`) stays on
+      `dcp_prefill_gather` (up to uncapped `max_model_len=1M`) via on-demand
+      `_DCPGatherWorkspace.get_slot()` growth;
+    - multi-request batches of individually `<= pack` prompts (e.g. two 250K
+      prompts) preserve the startup pack cap and do not grow the workspace;
+    - steps exceeding `max_model_len` are still rejected."""
+    from vllm.config import CacheConfig, ParallelConfig
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadataBuilder,
+        dcp_prefill_gather_shard_rows,
+    )
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+        _DCPGatherWorkspace,
+    )
+
+    monkeypatch.delenv("VLLM_DCP_GATHER_MAX_TOKENS", raising=False)
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=1_048_576),
+        cache_config=CacheConfig(block_size=64),
+        kv_transfer_config=None,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=cp_interleave,
+            _allow_auto_resolve_cp_interleave_size=False,
+            distributed_executor_backend="external_launcher",
+        ),
+    )
+
+    pack_rows = dcp_prefill_gather_shard_rows(cfg)  # type: ignore[arg-type]
+    max_rows = dcp_prefill_gather_shard_rows(
+        cfg,  # type: ignore[arg-type]
+        apply_token_cap=False,
+    )
+    assert pack_rows == expected_pack_rows
+    assert pack_rows < expected_645k_shard < max_rows
+
+    builder = SparseMLACommonMetadataBuilder.__new__(SparseMLACommonMetadataBuilder)
+    builder.device = torch.device("cpu")
+    builder.dcp_world_size = 8
+    builder.cp_kv_cache_interleave_size = cp_interleave
+    builder.dcp_gather_pack_shard_rows = pack_rows
+    builder.dcp_gather_max_shard_rows = max_rows
+    builder.dcp_gather_shard_rows = pack_rows
+    builder._dcp_gather_row_bytes = 656
+    builder._dcp_query_token_bytes = 96 * 2180  # K3.1 H=96 BF16 AG+RS+LSE
+    builder.dcp_manager = None
+    builder.kv_cache_spec = SimpleNamespace(block_size=64)  # type: ignore[assignment]
+
+    def _common(seq_lens: list[int], num_tokens: int) -> SimpleNamespace:
+        max_blocks = max(s // 8 // 64 + 4 for s in seq_lens)
+        return SimpleNamespace(
+            num_reqs=len(seq_lens),
+            num_actual_tokens=num_tokens,
+            seq_lens_cpu_upper_bound=torch.tensor(seq_lens, dtype=torch.int32),
+            block_table_tensor=torch.zeros(
+                (len(seq_lens), max_blocks), dtype=torch.int32
+            ),
+        )
+
+    # 1. Single 645,408-token prompt with 8K prefill chunk stays on gather.
+    gather_645k = builder._build_dcp_prefill_gather(
+        _common([645_408], 8192)  # type: ignore[arg-type]
+    )
+    assert gather_645k is not None
+    assert gather_645k.num_rows == expected_645k_rows
+    assert gather_645k.shard_rows == expected_645k_shard
+    assert gather_645k.shard_rows > pack_rows
+
+    # 2. Multi-request batch of two 250K prompts (each <= pack, sum > pack)
+    #    preserves the startup multi-request packing cap.
+    assert (
+        builder._build_dcp_prefill_gather(
+            _common([250_000, 250_000], 8192)  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+    # 3. Multi-request batch within startup pack cap succeeds.
+    gather_2x100k = builder._build_dcp_prefill_gather(
+        _common([100_000, 100_000], 8192)  # type: ignore[arg-type]
+    )
+    assert gather_2x100k is not None
+    assert gather_2x100k.shard_rows <= pack_rows
+
+    # 4. Co-scheduled 645K + 2K residual/SJF step stays on gather (within 1M)
+    #    while 2x645K (> max_model_len ceiling) is rejected.
+    gather_645k_plus_2k = builder._build_dcp_prefill_gather(
+        _common([645_408, 2_048], 8192)  # type: ignore[arg-type]
+    )
+    assert gather_645k_plus_2k is not None
+    assert pack_rows < gather_645k_plus_2k.shard_rows <= max_rows
+    assert (
+        builder._build_dcp_prefill_gather(
+            _common([645_408, 645_408], 16_384)  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+    # 5. `_DCPGatherWorkspace.get_slot()` pre-allocated at startup pack cap
+    #    grows on demand to serve the 645K shard (tiny row_bytes=1 for CPU RAM).
+    ws = _DCPGatherWorkspace(
+        shard_rows=pack_rows, world_size=8, row_bytes=1, slots=1, device="cpu"
+    )
+    assert ws[0][0].shape == (pack_rows, 1)
+    shard, gathered = ws.get_slot(0, gather_645k.shard_rows)
+    assert shard.shape == (expected_645k_shard, 1)
+    assert gathered.shape == (8 * expected_645k_shard, 1)
+
+
+def test_dcp_prefill_gather_cudagraph_warmup_and_capture_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#67 Rule #3: on-demand workspace growth past `dcp_gather_pack_shard_rows`
+    must be disabled identically in CUDA graph warmup and capture, decode-only
+    batches must never activate `dcp_prefill_gather`, and `sparse_mla_attention`
+    must not use bare `is_current_stream_capturing()`."""
+    import inspect
+
+    import vllm.model_executor.layers.attention.sparse_mla_attention as sparse_mla
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import cudagraph_capture_warmup
+
+    # AST/source guard: never check bare is_current_stream_capturing() directly.
+    src = inspect.getsource(sparse_mla)
+    assert "is_current_stream_capturing" not in src
+    assert "in_cudagraph_capture_or_warmup" in src
+
+    builder = sparse_mla.SparseMLACommonMetadataBuilder.__new__(
+        sparse_mla.SparseMLACommonMetadataBuilder
+    )
+    builder.metadata_cls = sparse_mla.SparseMLACommonMetadata
+    builder.device = torch.device("cpu")
+    builder.dcp_world_size = 8
+    builder.cp_kv_cache_interleave_size = 1152
+    builder.dcp_gather_pack_shard_rows = 51_840
+    builder.dcp_gather_max_shard_rows = 149_760
+    builder.dcp_gather_shard_rows = 51_840
+    builder.supports_dcp_mixed_prefill_gather = False
+    builder._dcp_gather_row_bytes = 656
+    builder._dcp_query_token_bytes = 96 * 2180
+    builder.dcp_manager = None
+    builder._prefill_backend = None
+    builder.topk_tokens = 2048
+    builder.reorder_batch_threshold = 5
+    builder.use_pcp = False
+    builder.use_shardq = False
+    builder.use_sp_shardq = False
+    builder.dcp_shardq = None
+    builder.req_id_per_token_buffer = torch.zeros(512, dtype=torch.int32)
+    builder.kv_cache_spec = SimpleNamespace(block_size=64)  # type: ignore[assignment]
+    builder.vllm_config = SimpleNamespace(  # type: ignore[assignment]
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+
+    common_645k = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=8192,
+        seq_lens_cpu_upper_bound=torch.tensor([645_408], dtype=torch.int32),
+        block_table_tensor=torch.zeros((1, 1280), dtype=torch.int32),
+    )
+    # Eager outside capture/warmup -> accepts 645K via on-demand growth.
+    assert (
+        builder._build_dcp_prefill_gather(common_645k)  # type: ignore[arg-type]
+        is not None
+    )
+
+    # Inside CUDA graph warmup (FULL or PIECEWISE) -> blocks on-demand growth.
+    for cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+        with cudagraph_capture_warmup(cg_mode):
+            assert (
+                builder._build_dcp_prefill_gather(common_645k)  # type: ignore[arg-type]
+                is None
+            )
+
+    # Inside actual CUDA graph capture -> matches warmup identically (returns None).
+    monkeypatch.setattr(sparse_mla, "in_cudagraph_capture_or_warmup", lambda: True)
+    assert (
+        builder._build_dcp_prefill_gather(common_645k)  # type: ignore[arg-type]
+        is None
+    )
+    monkeypatch.undo()
+
+    # Pure decode batch (SM120 FULL_DECODE_ONLY + DSpark spec=4 -> 5 tokens/req):
+    # dcp_prefill_gather is always None across eager, warmup, and capture.
+    qsl = torch.tensor([0, 5, 10], dtype=torch.int32)
+    seq = torch.tensor([645_408, 645_408], dtype=torch.int32)
+    decode_common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=10,
+        max_query_len=5,
+        max_seq_len=645_408,
+        max_logits_per_req=None,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        seq_lens=seq,
+        seq_lens_cpu_upper_bound=seq,
+        block_table_tensor=torch.zeros((2, 1280), dtype=torch.int32),
+        slot_mapping=torch.arange(10, dtype=torch.int64),
+        causal=True,
+        token_to_req_indices=lambda buf: buf[:10],
+    )
+    assert builder.build(0, decode_common).dcp_prefill_gather is None  # type: ignore[arg-type]
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        assert builder.build(0, decode_common).dcp_prefill_gather is None  # type: ignore[arg-type]
