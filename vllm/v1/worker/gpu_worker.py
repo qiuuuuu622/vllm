@@ -102,6 +102,7 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
     MemorySnapshot,
+    device_memory_info,
     format_gib,
     memory_profiling,
 )
@@ -1249,6 +1250,12 @@ class Worker(WorkerBase):
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+        else:
+            # capture_model() flushes warmup-only allocator segments via
+            # empty_cache(); mirror that here so full-budget serving warmup
+            # buffers do not remain pinned in eager mode.
+            gc.collect()
+            torch.accelerator.empty_cache()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -1298,6 +1305,27 @@ class Worker(WorkerBase):
                 - redundancy_buffer_memory
             )
 
+            physical_mem_suffix = ""
+            try:
+                dev = getattr(self, "device", None)
+                live_free, live_total = device_memory_info(dev)
+                live_used = live_total - live_free
+                init_used = (
+                    self.init_snapshot.total_memory - self.init_snapshot.free_memory
+                )
+                torch_alloc = torch.accelerator.memory_allocated(dev)
+                torch_res = torch.accelerator.memory_reserved(dev)
+                physical_mem_suffix = (
+                    f" Post-warmup physical memory: "
+                    f"{format_gib(live_used)}/{format_gib(live_total)} GiB used "
+                    f"({format_gib(live_free)} GiB free; "
+                    f"init baseline={format_gib(init_used)} GiB, "
+                    f"torch allocated={format_gib(torch_alloc)} GiB, "
+                    f"torch reserved={format_gib(torch_res)} GiB)."
+                )
+            except Exception:
+                pass
+
             msg = (
                 f"Free memory on device "
                 f"({format_gib(self.init_snapshot.free_memory)}/"
@@ -1318,6 +1346,7 @@ class Worker(WorkerBase):
                 f"({format_gib(kv_cache_memory_bytes_to_gpu_limit)} GiB) to fully "
                 f"utilize gpu memory. Current kv cache memory in use is "
                 f"{format_gib(self.available_kv_cache_memory_bytes)} GiB."
+                f"{physical_mem_suffix}"
             )
 
             logger.info(msg)
@@ -1351,6 +1380,9 @@ class Worker(WorkerBase):
             from vllm.models.kimi_k3.amd import akr_prefill_warmup
 
             akr_prefill_warmup.run(self.vllm_config)
+
+        if self.model_config.enforce_eager:
+            torch.accelerator.empty_cache()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

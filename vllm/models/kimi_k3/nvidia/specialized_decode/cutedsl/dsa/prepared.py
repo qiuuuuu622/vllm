@@ -46,11 +46,15 @@ from ..mla.prepared import pad_requests
 from ..mla.query_wide import fi_heads
 from ..mla.value import MlaGate, MlaValue, value_bmm
 from .attn_ds import (
+    TOPK,
     flashmla_core,
     flashmla_core_physical,
     flashmla_dcp_core,
+    flat_fp8_ds_mla_rows,
     resolve_fp8_kv_pages,
 )
+from .attn_ds_96h import DS_HEADS as DS96_HEADS
+from .attn_ds_96h import compile_ds_mla_96h, run_ds_mla_96h
 from .attn_fi import FlashInferCore, dsa_on_flashinfer, fi_kernels, kernel_for
 from .attn_sparse import compile_sparse, run_sparse, sparse_for
 from .dcp_stage import (
@@ -235,6 +239,92 @@ def kv_cache_blocks():
     return -(-blocks * cache.block_size // INDEX_PAGE)
 
 
+def _known_cache_block_size(layer: Any, impl: Any) -> int | None:
+    """Return the known MLA KV cache block size before KV allocation, if any."""
+    for obj in (impl, layer):
+        bs = getattr(obj, "block_size", None)
+        if isinstance(bs, int) and bs > 0:
+            return bs
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return None
+    cache = getattr(config, "cache_config", None)
+    if cache is None:
+        return None
+    eff = getattr(cache, "effective_attention_block_size", None)
+    if isinstance(eff, int) and eff > 0:
+        return eff
+    bs = getattr(cache, "block_size", None)
+    if (
+        isinstance(bs, int)
+        and bs > 0
+        and getattr(cache, "user_specified_block_size", True)
+    ):
+        return bs
+    return None
+
+
+def _dcp_merge_interleave_and_range_ok(
+    indexer: Any,
+    dcp_size: int,
+    block_size: int | None,
+    *,
+    allow_unknown_block_size: bool = False,
+) -> bool:
+    """Validate `cp_kv_cache_interleave_size` in `(1, block_size)` and that
+    `dcp_decode_logits_width` fits the 18-bit local / 21-bit global-id range.
+
+    When `allow_unknown_block_size=True` (used in `PreparedDsa.__init__` before
+    the KV cache block size is finalized), an unknown `block_size=None` defers
+    the exact `interleave == block_size` equality check to `prepare_cache(kv)`,
+    while still enforcing `interleave >= 1` and the local-index capacity bound.
+    """
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+        dcp_decode_logits_width,
+    )
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        dcp_topk_merge_interleave_supported,
+        max_local_tokens,
+    )
+
+    interleave = getattr(indexer, "cp_kv_cache_interleave_size", 1)
+    if interleave < 1:
+        logger.warning_once(
+            "Kimi K3.1 DCP #63 TopkExchange disabled: invalid "
+            "cp_kv_cache_interleave_size=%d.",
+            interleave,
+        )
+        return False
+    if not (
+        allow_unknown_block_size and block_size is None
+    ) and not dcp_topk_merge_interleave_supported(interleave, block_size):
+        logger.warning_once(
+            "Kimi K3.1 DCP #63 TopkExchange disabled: unsupported "
+            "cp_kv_cache_interleave_size=%d (expected 1 or block_size=%s).",
+            interleave,
+            block_size,
+        )
+        return False
+    max_local_len = dcp_decode_logits_width(
+        indexer.max_model_len, dcp_size, interleave
+    )
+    local_cap = max_local_tokens(dcp_size, interleave)
+    if max_local_len > local_cap:
+        logger.warning_once(
+            "Kimi K3.1 DCP #63 TopkExchange disabled: max_local_len=%d exceeds "
+            "capacity=%d for dcp=%d, interleave=%d (max_model_len=%d).",
+            max_local_len,
+            local_cap,
+            dcp_size,
+            interleave,
+            indexer.max_model_len,
+        )
+        return False
+    return True
+
+
 FP8_DS_MLA_ROW_BYTES = 656
 
 
@@ -344,8 +434,10 @@ class PreparedDsa:
         )
         # Opt-in B300 (SM100/103) fp8_ds_mla DCP>1 #63 one-round merge +
         # NVLink LL64 TopkExchange: requires FlashMLASparseImpl with
-        # `topk_length` support, interleave=1, non-HiSparse, non-PCP, and a
-        # live #63 rescue workspace (`dcp_local_topk > 0`).
+        # `topk_length` support, interleave in (1, block_size) within local
+        # index capacity, non-HiSparse, non-PCP, and a live #63 rescue
+        # workspace (`dcp_local_topk > 0`).
+        known_block_size = _known_cache_block_size(layer, self.impl)
         self.fp8_ds_mla_dcp_merge = (
             envs.VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE
             and not self.fp8
@@ -356,9 +448,14 @@ class PreparedDsa:
             and self.box is not None
             and not use_pcp
             and not use_hisparse
-            and getattr(self.indexer, "cp_kv_cache_interleave_size", 1) == 1
             and fp8_scale_compatible
             and getattr(self.indexer, "dcp_local_topk", 0) > 0
+            and _dcp_merge_interleave_and_range_ok(
+                self.indexer,
+                self.dcp,
+                known_block_size,
+                allow_unknown_block_size=True,
+            )
         )
         # Under DCP on FlashInfer (or opt-in fp8_ds_mla): the #63 merge's
         # owned-row outputs (indexer_stage).
@@ -452,18 +549,40 @@ class PreparedDsa:
         elif self.dcp == 1:
             self.cores = dict.fromkeys(self.shapes, "flashmla")
         else:
-            self.cores = dict.fromkeys(self.shapes, "dcp")
+            from vllm.platforms import current_platform
+
+            self.native_96h_ds_mla = (
+                envs.VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA
+                and isinstance(self.impl, FlashMLASparseImpl)
+                and kv_cache_dtype in ("fp8_ds_mla", "fp8")
+                and self.box is not None
+                and self.dcp * self.heads == DS96_HEADS
+                and self.box.q_heads >= DS96_HEADS
+                and self.box.q.dtype == torch.bfloat16
+                and current_platform.is_device_capability_family(100)
+            )
+            core_kind = "dsmla96" if self.native_96h_ds_mla else "dcp"
+            self.cores = dict.fromkeys(self.shapes, core_kind)
             rows, device = max(pitches), self.device
             padded = dcp.q_heads
             self.rows = torch.zeros(
                 (rows, 1, padded, 512), dtype=torch.bfloat16, device=device
             )
+            self.lse = (
+                torch.empty((rows, 1, padded), dtype=torch.float32, device=device)
+                if self.native_96h_ds_mla
+                else None
+            )
             self.dummy_table = torch.zeros((rows, 1), dtype=torch.int32, device=device)
             self.cache_lens = torch.full(
                 (rows,), self.indexer.max_model_len, dtype=torch.int32, device=device
             )
+        if not hasattr(self, "native_96h_ds_mla"):
+            self.native_96h_ds_mla = False
+            self.lse = None
         self.kernels, self.overlap_kernels = {}, {}
         self.sparse_kernels: dict = {}
+        self.ds_96h_kernels: dict = {}
         local_topk = self.indexer_stage.local_topk
         static = (
             fused_indexer_static_unsupported(self.indexer, *s) for s in self.shapes
@@ -548,6 +667,14 @@ class PreparedDsa:
                 fused = False
             if self.fp8_ds_mla_dcp_merge:
                 self.fp8_ds_mla_dcp_merge = False
+            if self.native_96h_ds_mla:
+                self.native_96h_ds_mla = False
+                self.cores = dict.fromkeys(self.shapes, "dcp")
+        if self.native_96h_ds_mla:
+            pages_chk, _ = resolve_fp8_kv_pages(kv, kv.shape[1])
+            if flat_fp8_ds_mla_rows(pages_chk) is None:
+                self.native_96h_ds_mla = False
+                self.cores = dict.fromkeys(self.shapes, "dcp")
         if not (fused and self.fp8):  # late query modes remain FlashInfer-only
             # Without FlashInfer fused path, keep QUERY_OVERLAP_UNFUSED
             # (fork/front/serial) so BF16 MlaQuery stays on its proven schedule.
@@ -591,6 +718,28 @@ class PreparedDsa:
                 self.sparse_kernels[batch] = compile_sparse(
                     *args, self.device.index, push=push
                 )
+            if self.cores[batch, q] == "dsmla96":
+                assert self.box is not None
+                box = self.box
+                push = (self.heads, self.dcp) if pushed else None
+                ds_widths = {TOPK}
+                stage_topk = getattr(self.indexer_stage, "topk", None)
+                if stage_topk is not None:
+                    ds_widths.add(int(stage_topk))
+                dcp_rows = getattr(self.indexer_stage, "dcp_rows", None)
+                if dcp_rows is not None:
+                    ds_widths.add(int(dcp_rows.shape[1]))
+                for w in ds_widths:
+                    key = (batch, w)
+                    if key not in self.ds_96h_kernels:
+                        self.ds_96h_kernels[key] = compile_ds_mla_96h(
+                            batch,
+                            box.q_heads,
+                            w,
+                            box.cap,
+                            self.device.index,
+                            push=push,
+                        )
         rows = max(self.pitches)
         if fused:
             # Every mode but the late ones has the select right before the decode
@@ -610,8 +759,19 @@ class PreparedDsa:
                     len(hold),
                 )
         stage = self.indexer_stage
+        # Re-validate interleave & local-index range against the bound KV block
+        # size (PD+DCP auto-adjusts `cp_kv_cache_interleave_size` from 1 to
+        # `kv.shape[1]` after `PreparedDsa.__init__` and before `prepare_cache`).
+        dcp_merge_ok = True
+        if stage.local_topk and self.dcp > 1:
+            dcp_merge_ok = _dcp_merge_interleave_and_range_ok(
+                self.indexer, self.dcp, int(kv.shape[1])
+            )
+            if not dcp_merge_ok and self.fp8_ds_mla_dcp_merge:
+                self.fp8_ds_mla_dcp_merge = False
         if (
-            stage.local_topk
+            dcp_merge_ok
+            and stage.local_topk
             and (self.fp8 or self.fp8_ds_mla_dcp_merge)
             and not any(unsupported)
         ):
@@ -628,19 +788,30 @@ class PreparedDsa:
             if self.fp8_ds_mla_dcp_merge:
                 logger.info_once(
                     "Kimi K3.1 fp8_ds_mla DCP=%d #63 TopkExchange enabled "
-                    "(local_topk=%d, page=%d, max_rows=%d, exchange_shapes=%d)",
+                    "(local_topk=%d, page=%d, interleave=%d, max_rows=%d, "
+                    "exchange_shapes=%d)",
                     self.dcp,
                     stage.local_topk,
                     kv.shape[1],
+                    getattr(self.indexer, "cp_kv_cache_interleave_size", 1),
                     rows,
                     len(stage.fused.exchange_kernels),
                 )
+        if self.native_96h_ds_mla:
+            logger.info_once(
+                "Kimi K3.1 B300 Native 96-head fp8_ds_mla CuTeDSL decode enabled "
+                "(dcp=%d, heads=%d, padded=%d, compiled_kernels=%d)",
+                self.dcp,
+                self.dcp * self.heads,
+                self.box.q_heads,
+                len(self.ds_96h_kernels),
+            )
         return self
 
     def pushes(self, batch, q):
         """Whether the sparse decode of (batch, q) pushes its rows into DcpValue's
         "bf16" mailbox itself (DcpValue `pushed`)."""
-        if self.box is None or self.cores[batch, q] != "sparse":
+        if self.box is None or self.cores[batch, q] not in ("sparse", "dsmla96"):
             return False
         return self.box.mailbox(batch).format != PROJECTED
 
@@ -825,6 +996,32 @@ class PreparedDsa:
             )
         if join is not None:
             join()
+        if self.cores[batch, q] == "dsmla96":
+            kv_flat = flat_fp8_ds_mla_rows(pages)
+            kernel = self.ds_96h_kernels.get((batch, int(slots.shape[1])))
+            assert (
+                kv_flat is not None and kernel is not None and self.lse is not None
+            ), (
+                f"dsmla96 invariant violated: batch={batch}, "
+                f"slots_width={int(slots.shape[1])}, kv_flat={kv_flat is not None}"
+            )
+            push = (
+                (self.box.mailbox(batch), self.parity, self.box.rank)
+                if self.pushes(batch, q)
+                else None
+            )
+            run_ds_mla_96h(
+                kernel,
+                self.box.q[self.parity],
+                kv_flat,
+                slots,
+                valid,
+                self.rows[:batch, 0],
+                self.lse[:batch, 0],
+                self.impl.softmax_scale,
+                push=push,
+            )
+            return self.rows[:batch], self.lse[:batch], valid
         out, table, lens = (
             t[:batch] for t in (self.rows, self.dummy_table, self.cache_lens)
         )

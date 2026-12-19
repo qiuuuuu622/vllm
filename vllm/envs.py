@@ -289,6 +289,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT: bool = False
     VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2: bool = False
     VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE: bool = False
+    VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA: bool = False
     VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY: bool = False
     VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK: bool = False
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX: int = 0
@@ -617,6 +618,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_TP_SPLIT: bool = False
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 180
     VLLM_PCIE_DMA_MAX_MB: int = 0
+    VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY: bool | None = None
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_KB: int = 0
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
@@ -718,6 +720,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_DSA_MULTISTREAM: bool = False
     VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM: bool = False
     VLLM_DCP_MIXED_PREFILL_GATHER: bool = True
+    VLLM_DCP_GATHER_MAX_TOKENS: int = 262144
     VLLM_SIMPLE_CPU_OFFLOAD_SETTLE_LOAD_STEPS: bool = False
     VLLM_DP_SETTLE_KV_LOAD_STEPS: bool = False
     VLLM_DSV41_BOUNDARY_REPLAY_COALESCE_STEPS: int = 1
@@ -2513,6 +2516,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Opt-in B300 (SM100/103) K3.1 DCP>1 Native 96-head fp8_ds_mla (656 B KV)
+    # CuTeDSL sparse decode kernel (`DsMla96Decode`), replacing FlashMLA's
+    # 96->128 head-padded kernel + split-KV combine + per-layer
+    # `get_mla_metadata()` rebuilds.
+    "VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Opt-in B300 (SM100/103) K3.1 fp8_ds_mla Split Query (QueryNorm + Q_B
     # split-K GEMM + MlaAbsorb from SPLIT_FROM=21 rows, both DCP=1 and DCP>1),
     # replacing MlaQuery's multi-wave per-head RMSNorm/DSMEM grid.
@@ -2579,8 +2590,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional schedule override for wide KimiK3LatentMoETailOp (max_m > 128):
     # "" / "legacy" (default, strict opt-in) = stock 32-CTA cluster collective +
     #   64x32@1x8 GEMM + 128-thread LamportCopy;
-    # "auto" = WideFlat 2-phase collective + adaptive wide MMA tiler
-    #   (<=128: 64x32@1x8, 129-256: 64x64@2x2, >256: 128x64@2x2) + 256T Copy;
+    # "auto" = WideFlat 2-phase collective + wide MMA tiler
+    #   (<=128: 64x32@1x8, >128: 64x64@2x2) + 256T Copy;
     # "flat-legacy" = WideFlat collective + 64x32@1x8 GEMM + 128T Copy;
     # "<BM>x<BN>@<CM>x<CN>" = WideFlat collective + explicit wide GEMM tiler.
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": lambda: (
@@ -4458,6 +4469,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 auto-sizes from max_num_batched_tokens * hidden_size * 2 rounded up to
     # the next power of two within [16, 256] MiB (256 MiB if config is absent).
     "VLLM_PCIE_DMA_MAX_MB": lambda: int(os.getenv("VLLM_PCIE_DMA_MAX_MB", "0")),
+    # Control whether PcieDmaRing pre-captures retargeted CUDA graphs for
+    # dim-0 sharded AG/RS (`prepare_sharded_replay`, which requires full-size
+    # 2x max_bytes staging buffers in `prepare_eager_replay`). Unset (None)
+    # auto-disables sharded eager replay when FlashInfer's monotonic
+    # `eager_epoch` mode is active (already zero-memset native eager), cutting
+    # up to 456-512 MiB of permanent U_init VRAM; 1 forces on, 0 forces off.
+    "VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY": lambda: (
+        None
+        if (v := os.getenv("VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY", "").strip().lower())
+        in ("", "auto")
+        else v in ("1", "true", "on", "yes")
+    ),
     # Dim-0 BF16 reduce-scatters and all-gathers of the tensor-parallel group
     # (sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE)
     # whose gathered size is at least this many MiB run on the FlashInfer B12X
@@ -5036,6 +5059,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DCP_MIXED_PREFILL_GATHER": lambda: bool(
         int(os.getenv("VLLM_DCP_MIXED_PREFILL_GATHER", "1"))
+    ),
+    # Cap initial pre-allocation of the shared DCP prefill KV and Indexer KV
+    # gather workspaces (`_DCPGatherWorkspace` / `IndexerDCPGatherWorkspace`)
+    # in global tokens (default 262144; 0 disables the cap and pre-allocates
+    # for the full `max_model_len`). Requests longer than this cap still work:
+    # both workspaces grow on demand via `ensure_capacity()` / `get_slot()`.
+    "VLLM_DCP_GATHER_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_DCP_GATHER_MAX_TOKENS", "262144")
     ),
     # Settle async scheduling steps that launch SimpleCPUOffloadConnector H2D
     # KV loads before scheduling the next step (opt-in; default off because

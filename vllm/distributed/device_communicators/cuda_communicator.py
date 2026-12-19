@@ -391,6 +391,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     if envs.VLLM_BATCH_INVARIANT or dma_ag_rs_min_bytes <= 0
                     else envs.VLLM_AG_PCIE_DMA_CODEC
                 )
+                parallel_cfg = (
+                    getattr(config, "parallel_config", None)
+                    if config is not None
+                    else None
+                )
                 dma_kwargs: dict[str, Any] = {
                     "group": self.device_group,
                     "device": self.device,
@@ -401,6 +406,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     "shard_numels": shard_numels,
                     "rs_codec": dma_rs_codec,
                     "ar_codec": dma_ar_codec,
+                    "allow_large_ar_eager_replay": bool(
+                        parallel_cfg is None
+                        or getattr(parallel_cfg, "enable_dbo", False)
+                    ),
                 }
                 if dma_ag_codec:
                     dma_kwargs["ag_codec"] = dma_ag_codec
