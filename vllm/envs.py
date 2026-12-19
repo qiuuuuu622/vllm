@@ -299,6 +299,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS: int = 0
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES: bool = False
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE: str = ""
+    VLLM_KIMI_K3_B300_WIDE_ATTN_RES: bool = False
+    VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION: bool = False
     VLLM_HUMMING_PREFILL_2CTA_MIN_M: int = 4097
     VLLM_SM120_DCP_COALESCED_QGATHER: bool = False
     VLLM_SM120_DCP_V_FIRST_AGRS: bool = False
@@ -2596,6 +2598,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "<BM>x<BN>@<CM>x<CN>" = WideFlat collective + explicit wide GEMM tiler.
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": lambda: (
         os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE", "").strip().lower()
+    ),
+    # Opt-in B300 (SM100/103) persistent multi-row Pre-PDL WideAttnRes across
+    # M=65..768: replaces 7*M-CTA ClusterAttnRes in 92L WideMoE tail direct
+    # fusion and enables persistent Pre-PDL WideAttnRes on all 93L Post-Attn
+    # (and non-fused Pre-Attn/Final) sites in SpecializedDecode.run_wide().
+    "VLLM_KIMI_K3_B300_WIDE_ATTN_RES": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_ATTN_RES", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) FP32-exact wide o_proj + TwoShot Lamport AR +
+    # WideAttnRes fusion across M=65..768 (93L Post-Attn, TP8/TP16, strictly
+    # deterministic FP32 reduction with zero NVLS multimem.ld_reduce.bf16x2).
+    "VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # Opt-in minimum M cutoff for SM120 Humming 2-CTA/SM prefill kernel
     # (48x256x128 c=2) when VLLM_HUMMING_MASKED_PREFILL_2CTA=1 and E <= 32.

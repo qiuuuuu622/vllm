@@ -427,6 +427,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "WideMoE tail direct Lamport fusion into next-layer ClusterAttnRes.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": "Optional B300 Kimi-K3 wide "
     "KimiK3LatentMoETailOp collective/GEMM tiler schedule override.",
+    "VLLM_KIMI_K3_B300_WIDE_ATTN_RES": "Opt-in B300 Kimi-K3 persistent "
+    "multi-row Pre-PDL WideAttnRes kernel across M=65..768 (185 sites).",
+    "VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION": "Opt-in B300 Kimi-K3 FP32-exact "
+    "wide o_proj + TwoShot AR + WideAttnRes fusion across M=65..768.",
     "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
     "minimum-M cutoff override for E <= 32.",
     "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "

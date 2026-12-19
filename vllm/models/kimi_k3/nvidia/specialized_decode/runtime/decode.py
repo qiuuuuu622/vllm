@@ -12,8 +12,13 @@ import vllm.envs as envs
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -57,6 +62,65 @@ logger = init_logger(__name__)
 
 # The attention layer kinds of the wide-step caps.
 WIDE = sorted({*(kind for kind, _ in WIDE_ROWS), "kda"})
+_WIDE_ATTN_RES_MIN_M = 65
+_WIDE_ATTN_RES_MAX_M = 768
+_WIDE_ATTN_RES_HIDDEN = 7168
+_WIDE_OPROJ_FULL_IN = 12288
+
+
+def _wide_attn_res_enabled() -> bool:
+    """Fail-closed SM100/SM103 gate for persistent multi-row WideAttnRes."""
+    return bool(
+        envs.VLLM_KIMI_K3_B300_WIDE_ATTN_RES
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    )
+
+
+def _wide_oproj_fusion_enabled(tp: int) -> bool:
+    """Fail-closed SM100/SM103 gate for wide o_proj + TwoShot + WideAttnRes."""
+    if not envs.VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION:
+        return False
+    if tp not in (8, 16):
+        return False
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ):
+        return False
+    vllm_config = get_current_vllm_config()
+    if vllm_config.parallel_config.use_ubatching:
+        return False
+    return (
+        get_symmetric_memory_topology(get_tp_group().cpu_group)
+        is not SymmetricMemoryTopology.UNSUPPORTED
+    )
+
+
+def _can_use_wide_oproj_fusion(decoder, tp: int) -> bool:
+    """Per-layer fail-closed check for wide o_proj + FP32 TwoShot + WideAttnRes."""
+    if tp not in (8, 16) or not getattr(decoder, "use_attn_res", False):
+        return False
+    attn = getattr(decoder, "self_attn", None)
+    if attn is None or getattr(attn, "gemm_rs_ar", None) is not None:
+        return False
+    o_proj = getattr(attn, "o_proj", None)
+    if o_proj is None:
+        return False
+    if not isinstance(getattr(o_proj, "quant_method", None), UnquantizedLinearMethod):
+        return False
+    if getattr(o_proj, "bias", None) is not None:
+        return False
+    if not getattr(o_proj, "reduce_results", True):
+        return False
+    weight = getattr(o_proj, "weight", None)
+    if weight is None:
+        return False
+    return (
+        tuple(weight.shape) == (_WIDE_ATTN_RES_HIDDEN, _WIDE_OPROJ_FULL_IN // tp)
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+    )
 
 
 class Step(NamedTuple):
@@ -239,25 +303,107 @@ class SpecializedDecode:
             if isinstance(moe, PreparedMoE):
                 consumer.bind_ring(moe.tail.tail_box.out.buffer)
                 self.fused_before[layer.layer_idx] = consumer
-        # Opt-in WideMoE tail fusion directly into the next (or final) ClusterAttnRes:
+        # Opt-in WideMoE tail fusion directly into the next (or final) AttnRes:
         # eliminates all 92 LamportCopyKernel launches and intermediate hidden copies
-        # by having ClusterAttnRes poll & re-arm KimiK3LatentMoETailOp's mailbox.
+        # by polling & re-arming KimiK3LatentMoETailOp's mailbox directly.
+        # When VLLM_KIMI_K3_B300_WIDE_ATTN_RES=1 (SM100/103), replaces 7*M-CTA
+        # ClusterAttnRes with persistent 148-CTA multi-row Pre-PDL WideAttnRes.
+        use_wide_attn_res = _wide_attn_res_enabled()
+        all_attn_res = all(getattr(layer, "use_attn_res", False) for layer in layers)
+        no_aux_ar_stream = not getattr(backbone, "_aux_attn_res_stream", False)
         if (
-            envs.VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES
-            and not getattr(backbone, "_aux_attn_res_stream", False)
-            and all(getattr(layer, "use_attn_res", False) for layer in layers)
+            (envs.VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES or use_wide_attn_res)
+            and no_aux_ar_stream
+            and all_attn_res
         ):
             for layer, consumer in zip(layers, followers):
                 wmoe = self.wide_moe.get(layer.layer_idx)
                 if wmoe is not None and wmoe.tail_op is not None:
-                    consumer.bind_wide_ring(wmoe.tail_op._up_projection._mailbox)
+                    consumer.bind_wide_ring(
+                        wmoe.tail_op._up_projection._mailbox,
+                        use_wide_attn_res=use_wide_attn_res,
+                    )
                     self.wide_fused_before[layer.layer_idx] = consumer
             if self.wide_fused_before:
                 logger.info_once(
-                    "Kimi K3.1 WideMoE tail direct ClusterAttnRes fusion enabled "
+                    "Kimi K3.1 WideMoE tail direct %s fusion enabled "
                     "(%d layers; LamportCopyKernel eliminated)",
+                    "WideAttnRes" if use_wide_attn_res else "ClusterAttnRes",
                     len(self.wide_fused_before),
                 )
+        # Opt-in persistent multi-row Pre-PDL WideAttnRes (Part A) and FP32-exact
+        # wide o_proj + TwoShot AR + WideAttnRes (Part B) across M=65..768.
+        self.wide_pre_attn: dict[int, Any] = {}
+        self.wide_post_attn: dict[int, Any] = {}
+        self.wide_post_oproj: dict[int, Any] = {}
+        self.wide_final: Any = None
+        self.wide_post_hidden: torch.Tensor | None = None
+        self.wide_oproj_partial: torch.Tensor | None = None
+        self.wide_twoshot: Any = None
+        wide_ar_rows = [
+            b for b in self.wide if _WIDE_ATTN_RES_MIN_M <= b <= _WIDE_ATTN_RES_MAX_M
+        ]
+        wide_ar_cap = max(wide_ar_rows, default=0)
+        use_wide_oproj = (
+            wide_ar_cap > 0
+            and no_aux_ar_stream
+            and all_attn_res
+            and _wide_oproj_fusion_enabled(self.tp)
+        )
+        if (use_wide_attn_res or use_wide_oproj) and wide_ar_cap > 0 and all_attn_res and no_aux_ar_stream:  # noqa: E501
+            from ..cutedsl.attn_res.wide import PreparedWideAttnRes
+
+            if use_wide_attn_res:
+                for layer in layers:
+                    self.wide_post_attn[layer.layer_idx] = (
+                        PreparedWideAttnRes.for_post_attn(layer)
+                    )
+                    if layer is not layers[0]:
+                        self.wide_pre_attn[layer.layer_idx] = (
+                            PreparedWideAttnRes.for_target(layer, has_delta=True)
+                        )
+                self.wide_final = PreparedWideAttnRes.for_target(
+                    backbone, final=True, has_delta=True
+                )
+                logger.info_once(
+                    "Kimi K3.1 persistent Pre-PDL WideAttnRes enabled "
+                    "(max_m=%d, post_attn=%d, pre_attn=%d, final=1)",
+                    wide_ar_cap,
+                    len(self.wide_post_attn),
+                    len(self.wide_pre_attn),
+                )
+            if use_wide_oproj:
+                oproj_layers = [
+                    layer
+                    for layer in layers
+                    if _can_use_wide_oproj_fusion(layer, self.tp)
+                ]
+                if oproj_layers:
+                    self.wide_twoshot = TwoShot(
+                        self.group,
+                        self.device,
+                        self.tp,
+                        self.rank,
+                        width=_WIDE_ATTN_RES_HIDDEN,
+                        cap=wide_ar_cap,
+                        parities=2,
+                    )
+                    for layer in oproj_layers:
+                        post_ar = self.wide_post_attn.get(layer.layer_idx)
+                        if post_ar is None:
+                            post_ar = PreparedWideAttnRes.for_post_attn(
+                                layer, compile_ordinary=False
+                            )
+                        post_ar.bind_twoshot(self.wide_twoshot, layer.layer_idx % 2)
+                        self.wide_post_oproj[layer.layer_idx] = post_ar
+                    logger.info_once(
+                        "Kimi K3.1 FP32-exact wide o_proj + TwoShot + "
+                        "WideAttnRes fusion enabled (tp=%d, max_m=%d, "
+                        "layers=%d)",
+                        self.tp,
+                        wide_ar_cap,
+                        len(self.wide_post_oproj),
+                    )
         # The AttnRes entering each aux layer (or the final one) also stores the
         # updated prefix: the stock aux stream (prefix sum plus the last MLP output).
         self.aux_layers = tuple(backbone.aux_hidden_state_layers)
@@ -278,7 +424,13 @@ class SpecializedDecode:
             ),
             default=0,
         )
+        if self.wide_pre_attn:
+            wide_cap = max(wide_cap, wide_ar_cap)
         self.wide_hidden = empty((wide_cap, 7168)) if wide_cap > 0 else None
+        if self.wide_post_attn or self.wide_post_oproj:
+            self.wide_post_hidden = empty((wide_ar_cap, 7168))
+        if self.wide_post_oproj:
+            self.wide_oproj_partial = empty((wide_ar_cap, 7168))
 
     def bind_statistics_ahead(self, layers):
         """For the `statistics_rows` of this (TP, DCP), each KDA layer that follows
@@ -341,7 +493,14 @@ class SpecializedDecode:
         self.feed_forward = {}
         self.wide_moe = {}
         self.wide_fused_before = {}
+        self.wide_pre_attn = {}
+        self.wide_post_attn = {}
+        self.wide_post_oproj = {}
+        self.wide_final = None
         self.wide_hidden = None
+        self.wide_post_hidden = None
+        self.wide_oproj_partial = None
+        self.wide_twoshot = None
         if not self.wide:
             return
         providers = {"dsa": DepAttention, "kda": DepKda}
@@ -416,7 +575,14 @@ class SpecializedDecode:
         # Wide steps' MoE layers (moe.wide), bounded independently by wide_moe_cap.
         self.wide_moe = {}
         self.wide_fused_before = {}
+        self.wide_pre_attn = {}
+        self.wide_post_attn = {}
+        self.wide_post_oproj = {}
+        self.wide_final = None
         self.wide_hidden = None
+        self.wide_post_hidden = None
+        self.wide_oproj_partial = None
+        self.wide_twoshot = None
         moe_rows = tuple(b for b in self.wide if b <= self.wide_moe_cap)
         wide = wide_batches(moe_rows)
         wide_state = WideScratch(tp, device, wide) if wide else None
@@ -611,29 +777,119 @@ class SpecializedDecode:
         b, q, slots, positions = x.shape[0], step.q, step.slot_mapping, step.positions
         aux = [x] if backbone.start_layer in self.aux_layers else []
         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+        wide_pre_attn = getattr(self, "wide_pre_attn", None) or {}
+        wide_post_attn = getattr(self, "wide_post_attn", None) or {}
+        wide_post_oproj = getattr(self, "wide_post_oproj", None) or {}
+        wide_final = getattr(self, "wide_final", None)
+        wide_hidden = getattr(self, "wide_hidden", None)
+        wide_post_hidden = getattr(self, "wide_post_hidden", None)
+        wide_oproj_partial = getattr(self, "wide_oproj_partial", None)
+        has_wide_in_place = bool(
+            self.wide_fused_before
+            or wide_pre_attn
+            or wide_post_attn
+            or wide_post_oproj
+            or wide_final is not None
+        )
         prefix_sum = (
             x.clone()
             if (
                 (inputs_embeds is not None or backbone.start_layer in self.aux_layers)
-                and self.wide_fused_before
+                and has_wide_in_place
             )
             else x
         )
+        wide_ar_batch = 65 <= b <= 768 and x.shape[1] == 7168
         hidden, pre_ready = None, False
         for layer, md in zip(self.layers, step.metadata):
             if not pre_ready:
-                hidden, prefix_sum, residual = layer._pre_attn_norm(
-                    hidden, residual, prefix_sum
-                )
+                pre_ar = wide_pre_attn.get(layer.layer_idx)
+                if (
+                    pre_ar is not None
+                    and wide_ar_batch
+                    and hidden is not None
+                    and hidden.is_contiguous()
+                    and hidden.dtype == torch.bfloat16
+                    and prefix_sum is not None
+                    and prefix_sum.is_contiguous()
+                    and residual.is_contiguous()
+                    and prefix_sum.dtype == torch.bfloat16
+                ):
+                    if (
+                        wide_hidden is not None
+                        and b <= wide_hidden.shape[0]
+                        and hidden.data_ptr() != wide_hidden.data_ptr()
+                    ):
+                        pre_target = wide_hidden[:b]
+                    else:
+                        pre_target = torch.empty(
+                            (b, x.shape[1]), dtype=x.dtype, device=x.device
+                        )
+                    hidden = pre_ar.run(hidden, prefix_sum, residual, pre_target)
+                else:
+                    hidden, prefix_sum, residual = layer._pre_attn_norm(
+                        hidden, residual, prefix_sum
+                    )
             attention = self.attention.get(layer.layer_idx)
-            if attention is not None and b in attention.wide:
+            post_oproj = wide_post_oproj.get(layer.layer_idx)
+            if (
+                post_oproj is not None
+                and wide_ar_batch
+                and attention is not None
+                and b in attention.wide
+                and wide_oproj_partial is not None
+                and b <= wide_oproj_partial.shape[0]
+                and prefix_sum is not None
+                and prefix_sum.is_contiguous()
+                and residual.is_contiguous()
+                and prefix_sum.dtype == torch.bfloat16
+            ):
                 caches = caches_of(layer.self_attn)
-                hidden = attention.run_wide(hidden, caches, md, slots, q)
+                local = attention.run_wide_local(hidden, caches, md, slots, q)
+                partial_out = wide_oproj_partial[:b]
+                torch.mm(local, layer.self_attn.o_proj.weight.t(), out=partial_out)
+                if wide_post_hidden is not None and b <= wide_post_hidden.shape[0]:
+                    post_target = wide_post_hidden[:b]
+                else:
+                    post_target = torch.empty(
+                        (b, x.shape[1]), dtype=x.dtype, device=x.device
+                    )
+                hidden = post_oproj.run_twoshot(
+                    partial_out, prefix_sum, residual, post_target
+                )
             else:
-                hidden = layer._run_self_attn(positions, hidden)
-            hidden, prefix_sum, residual = layer._post_attn_norm(
-                hidden, residual, prefix_sum
-            )
+                if attention is not None and b in attention.wide:
+                    caches = caches_of(layer.self_attn)
+                    hidden = attention.run_wide(hidden, caches, md, slots, q)
+                else:
+                    hidden = layer._run_self_attn(positions, hidden)
+                post_ar = wide_post_attn.get(layer.layer_idx)
+                if (
+                    post_ar is not None
+                    and wide_ar_batch
+                    and hidden is not None
+                    and hidden.is_contiguous()
+                    and hidden.dtype == torch.bfloat16
+                    and prefix_sum is not None
+                    and prefix_sum.is_contiguous()
+                    and residual.is_contiguous()
+                    and prefix_sum.dtype == torch.bfloat16
+                ):
+                    if (
+                        wide_post_hidden is not None
+                        and b <= wide_post_hidden.shape[0]
+                        and hidden.data_ptr() != wide_post_hidden.data_ptr()
+                    ):
+                        post_target = wide_post_hidden[:b]
+                    else:
+                        post_target = torch.empty(
+                            (b, x.shape[1]), dtype=x.dtype, device=x.device
+                        )
+                    hidden = post_ar.run(hidden, prefix_sum, residual, post_target)
+                else:
+                    hidden, prefix_sum, residual = layer._post_attn_norm(
+                        hidden, residual, prefix_sum
+                    )
             # moe.wide for the rows it prepared (65-WIDE_ROWS); dense MLP and any
             # other wide rows (a step cap below 64): stock.
             moe = self.wide_moe.get(layer.layer_idx)
@@ -656,7 +912,6 @@ class SpecializedDecode:
                     )
                     # Pre-allocate (or slice static scratch) BEFORE moe.run() so
                     # nothing can raise/OOM between run_to_mailbox() and re-arm.
-                    wide_hidden = getattr(self, "wide_hidden", None)
                     is_final = consumer is getattr(self, "final", None)
                     if (
                         wide_hidden is not None
@@ -696,6 +951,20 @@ class SpecializedDecode:
                     )
                 )
         if pre_ready:
+            return (hidden, aux) if aux else hidden
+        if (
+            wide_final is not None
+            and wide_ar_batch
+            and hidden is not None
+            and hidden.is_contiguous()
+            and hidden.dtype == torch.bfloat16
+            and prefix_sum is not None
+            and prefix_sum.is_contiguous()
+            and residual.is_contiguous()
+            and prefix_sum.dtype == torch.bfloat16
+        ):
+            final_out = torch.empty((b, x.shape[1]), dtype=x.dtype, device=x.device)
+            hidden = wide_final.run(hidden, prefix_sum, residual, final_out)
             return (hidden, aux) if aux else hidden
         final = backbone.output_attn_res_norm
         hidden = attn_res(
