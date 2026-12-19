@@ -37,6 +37,7 @@ from vllm.distributed.device_communicators.pcie_transport import (
     TransportContext,
     dma_ring_wins,
 )
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     run_b12x_mxfp8_prequantized_out,
@@ -256,12 +257,32 @@ def _linear_prequant_or_copy(
         out.copy_(linear(x)[0])
 
 
+def _rs_chunk_token_rows(
+    chunk_idx: int, shard_rows: int, num_tokens: int
+) -> tuple[int, int]:
+    """Token rows ``[r0, r1)`` of reduce-scatter chunk ``chunk_idx``.
+
+    ``sp_shard`` pads a batch to a multiple of the TP size, so the last chunk
+    ends in up to ``world_size - 1`` padding rows that the attention core does
+    not produce.
+    """
+    r0 = chunk_idx * shard_rows
+    return r0, min(r0 + shard_rows, num_tokens)
+
+
+def _zero_sp_padding_rows(slot_buf: torch.Tensor, token_rows: int) -> None:
+    """Zero the padding rows of a reduce-scatter slot, as ``sp_reduce_scatter``
+    pads its input with zeros."""
+    if token_rows < slot_buf.shape[0]:
+        slot_buf[token_rows:].zero_()
+
+
 def _stream_kda_ag_proj(
     attn: Any,
     hidden_states: torch.Tensor,
     ring: PcieDmaRing,
     shard_rows: int,
-    full_num_tokens: int,
+    gathered_rows: int,
     *,
     use_mxfp8_direct: bool,
     projected_qkvgfab: torch.Tensor,
@@ -288,7 +309,7 @@ def _stream_kda_ag_proj(
     if use_mxfp8_direct:
         scale_bytes_per_shard = (shard_rows // 128) * (attn.hidden_size // 128) * 512
         ag_specs = (
-            ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+            ((gathered_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
             ((ring.world_size, scale_bytes_per_shard), torch.uint8),
         )
         mxfp8_codes, mxfp8_scales = _alloc_head_simultaneous(
@@ -327,7 +348,7 @@ def _stream_kda_ag_proj(
     else:
         (ag_buf,) = _alloc_head_simultaneous(
             device,
-            (((full_num_tokens, attn.hidden_size), dtype),),
+            (((gathered_rows, attn.hidden_size), dtype),),
             tail_reserved_bytes=tail_reserved_bytes,
             allow_ws=allow_ws,
         )
@@ -357,7 +378,7 @@ def _run_kda_ring_hop(
     comm: Any | None,
     ring: PcieDmaRing,
     shard_rows: int,
-    full_num_tokens: int,
+    num_tokens: int,
     *,
     allow_ws: bool = True,
 ) -> torch.Tensor | None:
@@ -365,6 +386,7 @@ def _run_kda_ring_hop(
         return None
     if getattr(attn.o_proj, "reduce_results", True):
         return None
+    gathered_rows = shard_rows * ring.world_size
 
     use_mxfp8_direct = bool(
         getattr(attn, "_can_fuse_in_proj_mxfp8", False)
@@ -382,7 +404,7 @@ def _run_kda_ring_hop(
     ):
         return None
 
-    full_bytes = full_num_tokens * attn.hidden_size * 2
+    full_bytes = gathered_rows * attn.hidden_size * 2
     can_stream_rs = _router_allows_dma(
         comm, ring, full_bytes, "reduce_scatter"
     ) and ring.can_stream_ring_hop_rs(
@@ -404,14 +426,13 @@ def _run_kda_ring_hop(
     use_prealloc_core = bool(
         getattr(attn, "_supports_preallocated_core_attn_out", False)
     )
+    # The all-gather fills every gathered row; the core produces token rows.
     tail_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
-        ((full_num_tokens, in_proj_width), dtype),
-        ((full_num_tokens, attn.local_projection_size), dtype),
+        ((gathered_rows, in_proj_width), dtype),
+        ((gathered_rows, attn.local_projection_size), dtype),
     ]
     if use_prealloc_core:
-        tail_specs.append(
-            ((1, full_num_tokens, attn.local_num_heads, attn.head_dim), dtype)
-        )
+        tail_specs.append(((1, num_tokens, attn.local_num_heads, attn.head_dim), dtype))
 
     # Size head reservation to cover AG comm scratch, KDA core workspace, and RS
     # cyclic slot_bufs so none of them can reallocate or alias the tail slab.
@@ -426,13 +447,13 @@ def _run_kda_ring_hop(
         scale_bytes_per_shard = (shard_rows // 128) * (attn.hidden_size // 128) * 512
         ag_head_bytes = _specs_total_bytes(
             (
-                ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+                ((gathered_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
                 ((ring.world_size, scale_bytes_per_shard), torch.uint8),
             )
         )
     else:
         ag_head_bytes = _specs_total_bytes(
-            (((full_num_tokens, attn.hidden_size), dtype),)
+            (((gathered_rows, attn.hidden_size), dtype),)
         )
     rs_num_slots = _streamed_rs_num_slots(ring)
     rs_head_bytes = (
@@ -455,7 +476,7 @@ def _run_kda_ring_hop(
         hidden_states,
         ring,
         shard_rows,
-        full_num_tokens,
+        gathered_rows,
         use_mxfp8_direct=use_mxfp8_direct,
         projected_qkvgfab=projected_qkvgfab,
         g1_flat=g1_flat,
@@ -468,17 +489,19 @@ def _run_kda_ring_hop(
         and envs.VLLM_PREFILL_QUANT_FUSION
         and shard_rows > SM12X_DECODE_GEMV.max_rows
     )
+    # The core runs on the batch's tokens only, as the standard path slices
+    # the SP padding off the gathered hidden states before attention.
     if prealloc_core_out is not None:
         core_attn_out, g2, skipped_o_norm_tokens = attn.forward_preprojected_core(
-            projected_qkvgfab,
-            g1_flat,
+            projected_qkvgfab[:num_tokens],
+            g1_flat[:num_tokens],
             skip_o_norm=fuse_o_norm_mxfp8,
             core_attn_out=prealloc_core_out,
         )
     else:
         core_attn_out, g2, skipped_o_norm_tokens = attn.forward_preprojected_core(
-            projected_qkvgfab,
-            g1_flat,
+            projected_qkvgfab[:num_tokens],
+            g1_flat[:num_tokens],
             skip_o_norm=fuse_o_norm_mxfp8,
         )
     del g1_flat
@@ -497,7 +520,7 @@ def _run_kda_ring_hop(
             full_out = attn.o_proj(o_in)[0]
         else:
             full_out = attn.o_proj(
-                core_attn_out.reshape(full_num_tokens, attn.local_projection_size)
+                core_attn_out.reshape(num_tokens, attn.local_projection_size)
             )[0]
         return sp_reduce_scatter(full_out)
 
@@ -515,9 +538,8 @@ def _run_kda_ring_hop(
         core_3d = core_attn_out[0]
 
         def _produce_kda_fused_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
-            r0 = chunk_idx * shard_rows
-            r1 = r0 + shard_rows
-            valid_in_chunk = max(0, min(shard_rows, skipped_o_norm_tokens - r0))
+            r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
+            valid_in_chunk = max(0, min(r1 - r0, skipped_o_norm_tokens - r0))
             o_in = rms_norm_gated_mxfp8_swizzled(
                 core_3d[r0:r1],
                 g2[r0:r1],
@@ -526,7 +548,8 @@ def _run_kda_ring_hop(
                 activation=attn.o_norm.activation,
                 num_valid_tokens=valid_in_chunk,
             )
-            _linear_prequant_or_copy(attn.o_proj, o_in, slot_buf)
+            _linear_prequant_or_copy(attn.o_proj, o_in, slot_buf[: r1 - r0])
+            _zero_sp_padding_rows(slot_buf, r1 - r0)
 
         return ring.reduce_scatter_ring_streamed(
             rs_out,
@@ -534,12 +557,12 @@ def _run_kda_ring_hop(
             slot_bufs=rs_slot_bufs,
         )
 
-    core_2d = core_attn_out.reshape(full_num_tokens, attn.local_projection_size)
+    core_2d = core_attn_out.reshape(num_tokens, attn.local_projection_size)
 
     def _produce_kda_bf16_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
-        r0 = chunk_idx * shard_rows
-        r1 = r0 + shard_rows
-        slot_buf.copy_(attn.o_proj(core_2d[r0:r1])[0])
+        r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
+        slot_buf[: r1 - r0].copy_(attn.o_proj(core_2d[r0:r1])[0])
+        _zero_sp_padding_rows(slot_buf, r1 - r0)
 
     return ring.reduce_scatter_ring_streamed(
         rs_out,
@@ -554,7 +577,7 @@ def _stream_dsa_ag_proj(
     hidden_states: torch.Tensor,
     ring: PcieDmaRing,
     shard_rows: int,
-    full_num_tokens: int,
+    gathered_rows: int,
     *,
     can_stream_rs: bool,
     allow_ws: bool,
@@ -640,12 +663,12 @@ def _stream_dsa_ag_proj(
 
     scale_bytes_per_shard = (shard_rows // 128) * (attn.hidden_size // 128) * 512
     dual_ag_specs = (
-        ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+        ((gathered_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
         ((ring.world_size, scale_bytes_per_shard), torch.uint8),
-        ((full_num_tokens, attn.hidden_size), dtype),
+        ((gathered_rows, attn.hidden_size), dtype),
     )
     mxfp8_only_ag_specs = (
-        ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+        ((gathered_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
         ((ring.world_size, scale_bytes_per_shard), torch.uint8),
     )
     ag_head_bytes = 0
@@ -661,12 +684,12 @@ def _stream_dsa_ag_proj(
     )
 
     tail_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
-        ((full_num_tokens, qkv_lora_dim), dtype)
+        ((gathered_rows, qkv_lora_dim), dtype)
     ]
     if has_g_proj:
-        tail_specs.append(((full_num_tokens, gate_dim), dtype))
+        tail_specs.append(((gathered_rows, gate_dim), dtype))
     if fuse_wkv:
-        tail_specs.append(((full_num_tokens, wkv_dim), dtype))
+        tail_specs.append(((gathered_rows, wkv_dim), dtype))
     allow_dsa_tail = allow_ws and not _dsa_mla_uses_workspace(mla)
     tail_views, tail_bytes = _alloc_tail_slab(
         device,
@@ -730,7 +753,7 @@ def _stream_dsa_ag_proj(
         # are all precomputed; MLA / indexer only read hidden_states shape
         # and device metadata.
         hidden_proxy = hidden_states.new_zeros((1, 1)).expand(
-            full_num_tokens, attn.hidden_size
+            gathered_rows, attn.hidden_size
         )
         return hidden_proxy, qkv_lora, gate_out, wkv_out, tail_bytes
 
@@ -767,14 +790,12 @@ def _stream_dsa_ag_proj(
             mxfp8_scales=mxfp8_scales,
         )
         hidden_proxy = hidden_states.new_zeros((1, 1)).expand(
-            full_num_tokens, attn.hidden_size
+            gathered_rows, attn.hidden_size
         )
         return hidden_proxy, qkv_lora, gate_out, wkv_out, tail_bytes
 
     # Fallback path passes `ag_buf` into `mla(...)`, so keep it standalone.
-    ag_buf = torch.empty(
-        (full_num_tokens, attn.hidden_size), dtype=dtype, device=device
-    )
+    ag_buf = torch.empty((gathered_rows, attn.hidden_size), dtype=dtype, device=device)
 
     def _on_dsa_bf16_chunk(owner: int, x_chunk: torch.Tensor) -> None:
         r0 = owner * shard_rows
@@ -816,7 +837,7 @@ def _run_dsa_ring_hop(
     comm: Any | None,
     ring: PcieDmaRing,
     shard_rows: int,
-    full_num_tokens: int,
+    num_tokens: int,
     *,
     allow_ws: bool = True,
 ) -> torch.Tensor | None:
@@ -837,7 +858,8 @@ def _run_dsa_ring_hop(
     ):
         return None
 
-    full_bytes = full_num_tokens * attn.hidden_size * 2
+    gathered_rows = shard_rows * ring.world_size
+    full_bytes = gathered_rows * attn.hidden_size * 2
     can_stream_rs = _router_allows_dma(
         comm, ring, full_bytes, "reduce_scatter"
     ) and ring.can_stream_ring_hop_rs(
@@ -856,10 +878,18 @@ def _run_dsa_ring_hop(
         hidden_states,
         ring,
         shard_rows,
-        full_num_tokens,
+        gathered_rows,
         can_stream_rs=can_stream_rs,
         allow_ws=allow_ws,
     )
+    # MLA runs on the batch's tokens only, as the standard path slices the SP
+    # padding off the gathered hidden states before attention.
+    ag_buf = ag_buf[:num_tokens]
+    qkv_lora = qkv_lora[:num_tokens]
+    if gate_out is not None:
+        gate_out = gate_out[:num_tokens]
+    if wkv_out is not None:
+        wkv_out = wkv_out[:num_tokens]
 
     if not can_stream_rs:
         full_out = mla(
@@ -912,10 +942,10 @@ def _run_dsa_ring_hop(
         assert gate is not None
 
         def _produce_dsa_fused_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
-            r0 = chunk_idx * shard_rows
-            r1 = r0 + shard_rows
+            r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
             o_in = gate_sigmoid_mul_mxfp8_swizzled(attn_out[r0:r1], gate[r0:r1])
-            _linear_prequant_or_copy(mla.o_proj, o_in, slot_buf)
+            _linear_prequant_or_copy(mla.o_proj, o_in, slot_buf[: r1 - r0])
+            _zero_sp_padding_rows(slot_buf, r1 - r0)
 
         return ring.reduce_scatter_ring_streamed(
             rs_out,
@@ -924,14 +954,14 @@ def _run_dsa_ring_hop(
         )
 
     def _produce_dsa_bf16_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
-        r0 = chunk_idx * shard_rows
-        r1 = r0 + shard_rows
+        r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
         chunk = (
             attn_out[r0:r1] * gate[r0:r1].sigmoid()
             if gate is not None
             else attn_out[r0:r1]
         )
-        slot_buf.copy_(mla.o_proj(chunk)[0])
+        slot_buf[: r1 - r0].copy_(mla.o_proj(chunk)[0])
+        _zero_sp_padding_rows(slot_buf, r1 - r0)
 
     return ring.reduce_scatter_ring_streamed(
         rs_out,
@@ -959,7 +989,7 @@ def try_run_ring_hop_attention(
         or not hidden_states.is_cuda
         or hidden_states.dtype != torch.bfloat16
         or hidden_states.ndim != 2
-        or torch.cuda.is_current_stream_capturing()
+        or in_cudagraph_capture_or_warmup()
     ):
         return None
 
@@ -969,14 +999,17 @@ def try_run_ring_hop_attention(
 
     shard_rows = int(hidden_states.shape[0])
     hidden_size = int(hidden_states.shape[1])
-    full_num_tokens = int(positions.shape[0])
+    num_tokens = int(positions.shape[0])
+    gathered_rows = shard_rows * ring.world_size
+    # `sp_shard` pads the batch to a multiple of the TP size, so the gathered
+    # rows exceed the batch's tokens by up to `world_size - 1` padding rows.
     if (
         shard_rows < _MIN_STREAMED_SHARD_ROWS
-        or full_num_tokens != shard_rows * ring.world_size
+        or not 0 <= gathered_rows - num_tokens < ring.world_size
     ):
         return None
 
-    full_bytes = full_num_tokens * hidden_size * 2
+    full_bytes = gathered_rows * hidden_size * 2
     if not _router_allows_dma(comm, ring, full_bytes, "all_gather"):
         return None
 
@@ -1003,7 +1036,7 @@ def try_run_ring_hop_attention(
                 comm,
                 ring,
                 shard_rows,
-                full_num_tokens,
+                num_tokens,
                 allow_ws=allow_ws,
             )
         if isinstance(attn, KimiK3DSAAttention):
@@ -1014,7 +1047,7 @@ def try_run_ring_hop_attention(
                 comm,
                 ring,
                 shard_rows,
-                full_num_tokens,
+                num_tokens,
                 allow_ws=allow_ws,
             )
         return None
@@ -1048,7 +1081,7 @@ def sp_embed_tokens_lossless_rs(
         or embed_tokens.weight.dtype != torch.bfloat16
         or dbo_enabled()
         or torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
+        or in_cudagraph_capture_or_warmup()
     ):
         return None
 
@@ -1069,9 +1102,7 @@ def sp_embed_tokens_lossless_rs(
             # PCIe collective router is active: it could re-route into lossy
             # compressed DMA reduce-scatter (e.g. fp4_ring).
             return None
-        padded_rows = (
-            (int(input_ids.shape[0]) + tp_size - 1) // tp_size
-        ) * tp_size
+        padded_rows = ((int(input_ids.shape[0]) + tp_size - 1) // tp_size) * tp_size
         full_bytes = padded_rows * int(embed_tokens.weight.shape[1]) * 2
         if not _router_allows_dma(comm, ring, full_bytes, "reduce_scatter"):
             return None

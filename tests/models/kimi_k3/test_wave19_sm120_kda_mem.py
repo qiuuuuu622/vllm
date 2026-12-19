@@ -501,11 +501,14 @@ def _load_ring_hop_with_ws(monkeypatch: pytest.MonkeyPatch):
     sp_mod.sp_reduce_scatter = lambda x: x  # type: ignore[attr-defined]
     ub_mod = sys.modules["vllm.v1.worker.ubatching"]
     ub_mod.dbo_enabled = lambda: False  # type: ignore[attr-defined]
+    fwd_ctx_mod = types.ModuleType("vllm.forward_context")
+    fwd_ctx_mod.in_cudagraph_capture_or_warmup = lambda: False  # type: ignore[attr-defined]
 
     for name, mod in (
         ("vllm.distributed", dist_mod),
         ("vllm.distributed.device_communicators", types.ModuleType("dc")),
         ("vllm.distributed.device_communicators.pcie_transport", pcie_t),
+        ("vllm.forward_context", fwd_ctx_mod),
         ("vllm.model_executor", types.ModuleType("me")),
         ("vllm.model_executor.kernels", types.ModuleType("mek")),
         ("vllm.model_executor.kernels.linear", types.ModuleType("mekl")),
@@ -1046,7 +1049,7 @@ def test_wave19_redteam_triton_ckpt_spec_and_bidir_rs_slots(
         hidden_states,
         ring,
         shard_rows,
-        full_num_tokens,
+        gathered_rows,
         *,
         use_mxfp8_direct,
         projected_qkvgfab,
@@ -1086,7 +1089,7 @@ def test_wave19_redteam_triton_ckpt_spec_and_bidir_rs_slots(
             comm=None,
             ring=fake_ring,
             shard_rows=4,
-            full_num_tokens=32,
+            num_tokens=32,
             allow_ws=True,
         )
     expected_ckpt_bytes = rho._specs_total_bytes((ckpt_spec,))

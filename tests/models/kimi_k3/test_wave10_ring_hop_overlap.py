@@ -20,6 +20,7 @@ import ast
 import importlib.util
 import sys
 import types
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -56,9 +57,7 @@ def _extract_function(rel_path: str, fn_name: str, ns: dict[str, Any]):
     src = src_path.read_text()
     tree = ast.parse(src, filename=str(src_path))
     fn_node = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == fn_name
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name
     )
     snippet = ast.get_source_segment(src, fn_node)
     assert snippet is not None
@@ -364,6 +363,7 @@ def _build_stubs(
     prefill_quant_fusion: bool = True,
     dbo_active: bool = False,
     capturing: bool = False,
+    warmup: bool = False,
 ):
     envs_mod = types.ModuleType("vllm.envs")
     envs_mod.VLLM_KIMI_K3_RING_HOP_OVERLAP = ring_hop_enabled  # type: ignore[attr-defined]
@@ -412,9 +412,7 @@ def _build_stubs(
     )
     qutils_mod.kMxfp8Dynamic = "mxfp8_dynamic"  # type: ignore[attr-defined]
 
-    embed_mod = types.ModuleType(
-        "vllm.model_executor.layers.vocab_parallel_embedding"
-    )
+    embed_mod = types.ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
     embed_mod.VocabParallelEmbedding = _FakeVocabParallelEmbedding  # type: ignore[attr-defined]
 
     sp_mod = types.ModuleType("vllm.models.common.ops.sequence_parallel")
@@ -522,12 +520,18 @@ def _build_stubs(
     )
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
 
+    fwd_ctx_mod = types.ModuleType("vllm.forward_context")
+    fwd_ctx_mod.in_cudagraph_capture_or_warmup = (  # type: ignore[attr-defined]
+        lambda: warmup or torch.cuda.is_current_stream_capturing()
+    )
+
     stubs = {
         "vllm": vllm_pkg,
         "vllm.envs": envs_mod,
         "vllm.distributed": dist_mod,
         "vllm.distributed.device_communicators": dev_comm_pkg,
         "vllm.distributed.device_communicators.pcie_transport": pcie_transport_mod,
+        "vllm.forward_context": fwd_ctx_mod,
         "vllm.model_executor.layers.fusion.quant_activation": quant_act_mod,
         "vllm.model_executor.layers.linear": linear_mod,
         "vllm.model_executor.layers.quantization.utils.quant_utils": qutils_mod,
@@ -730,16 +734,29 @@ def test_run_b12x_mxfp8_prequantized_out_guards(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _pad_sp_rows(x: torch.Tensor, rows: int) -> torch.Tensor:
+    """Zero-pad ``x`` to ``rows`` rows, as ``sp_reduce_scatter`` pads its input."""
+    return torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
+
+
 @pytest.mark.parametrize("use_mxfp8_direct", [True, False])
 @pytest.mark.parametrize("skipped_mode", ["full", "partial_tail", "none"])
 @pytest.mark.parametrize("fb_unquant", [True, False])
+@pytest.mark.parametrize(("rank", "pad_rows"), [(1, 0), (3, 3)])
 def test_kda_ring_hop_exact_parity(
-    monkeypatch, use_mxfp8_direct: bool, skipped_mode: str, fb_unquant: bool
+    monkeypatch,
+    use_mxfp8_direct: bool,
+    skipped_mode: str,
+    fb_unquant: bool,
+    rank: int,
+    pad_rows: int,
 ):
     torch.manual_seed(42)
-    world, rank = 4, 1
+    world = 4
     shard_rows = 1024
-    full_m = world * shard_rows
+    gathered_rows = world * shard_rows
+    # `pad_rows` SP padding rows end the last rank's shard (rank 3).
+    full_m = gathered_rows - pad_rows
     hidden = 256
     local_proj = 256
     head_dim = 128
@@ -747,8 +764,11 @@ def test_kda_ring_hop_exact_parity(
     in_proj_pad = 14  # 4*256 + 128 + 2 + 14 = 1168 (16-aligned)
     in_proj_w_dim = 4 * local_proj + head_dim + local_heads + in_proj_pad
 
-    full_hidden = (torch.randn(full_m, hidden) * 0.25).to(torch.bfloat16)
-    local_shard = full_hidden[rank * shard_rows : (rank + 1) * shard_rows].contiguous()
+    gathered_hidden = (torch.randn(gathered_rows, hidden) * 0.25).to(torch.bfloat16)
+    full_hidden = gathered_hidden[:full_m]
+    local_shard = gathered_hidden[
+        rank * shard_rows : (rank + 1) * shard_rows
+    ].contiguous()
     positions = torch.arange(full_m, dtype=torch.long)
 
     w_in = (torch.randn(in_proj_w_dim, hidden) * 0.05).to(torch.bfloat16)
@@ -765,7 +785,7 @@ def test_kda_ring_hop_exact_parity(
     ring = _FakeStreamedRing(
         world_size=world,
         rank=rank,
-        all_shards=full_hidden,
+        all_shards=gathered_hidden,
         allow_mxfp8_direct=use_mxfp8_direct,
     )
     stubs, rec = _build_stubs(monkeypatch, ring=ring)
@@ -811,9 +831,9 @@ def test_kda_ring_hop_exact_parity(
     # Check ring hop invocations.
     assert len(ring.ag_calls) == 1
     assert ring.ag_calls[0]["mxfp8_direct"] is use_mxfp8_direct
-    assert ring.ag_calls[0]["owners"] == [1, 0, 3, 2]
+    assert ring.ag_calls[0]["owners"] == [(rank - hop) % world for hop in range(world)]
     assert len(ring.rs_calls) == 1
-    assert ring.rs_calls[0]["order"] == [0, 3, 2, 1]
+    assert ring.rs_calls[0]["order"] == [(rank - 1 - s) % world for s in range(world)]
 
     # Compute sequential reference matching the exact same quantization boundary.
     ref_in = (
@@ -850,13 +870,20 @@ def test_kda_ring_hop_exact_parity(
             if c["op"] == "rms_norm_gated"
         ]
         expected_valid = [
-            max(0, min(shard_rows, skipped_val - chunk_idx * shard_rows))
+            max(
+                0,
+                min(
+                    min(shard_rows, full_m - chunk_idx * shard_rows),
+                    skipped_val - chunk_idx * shard_rows,
+                ),
+            )
             for chunk_idx in ring.rs_calls[0]["order"]
         ]
         assert valid_counts == expected_valid
     else:
         ref_full_o = torch.mm(ref_core.reshape(full_m, local_proj), w_o.t())
 
+    ref_full_o = _pad_sp_rows(ref_full_o, gathered_rows)
     ref_shard = ref_full_o[rank * shard_rows : (rank + 1) * shard_rows]
     assert torch.equal(actual, ref_shard)
 
@@ -868,11 +895,16 @@ def test_kda_ring_hop_exact_parity(
 
 @pytest.mark.parametrize("fuse_wkv", [True, False])
 @pytest.mark.parametrize("has_gate", [True, False])
-def test_dsa_ring_hop_exact_parity(monkeypatch, fuse_wkv: bool, has_gate: bool):
+@pytest.mark.parametrize(("rank", "pad_rows"), [(2, 0), (3, 1), (3, 3)])
+def test_dsa_ring_hop_exact_parity(
+    monkeypatch, fuse_wkv: bool, has_gate: bool, rank: int, pad_rows: int
+):
     torch.manual_seed(7)
-    world, rank = 4, 2
+    world = 4
     shard_rows = 1024
-    full_m = world * shard_rows
+    gathered_rows = world * shard_rows
+    # `pad_rows` SP padding rows end the last rank's shard (rank 3).
+    full_m = gathered_rows - pad_rows
     hidden = 256
     q_lora = 128
     kv_lora = 64
@@ -882,8 +914,11 @@ def test_dsa_ring_hop_exact_parity(monkeypatch, fuse_wkv: bool, has_gate: bool):
     gate_dim = num_heads * v_dim
     wkv_dim = 64
 
-    full_hidden = (torch.randn(full_m, hidden) * 0.25).to(torch.bfloat16)
-    local_shard = full_hidden[rank * shard_rows : (rank + 1) * shard_rows].contiguous()
+    gathered_hidden = (torch.randn(gathered_rows, hidden) * 0.25).to(torch.bfloat16)
+    full_hidden = gathered_hidden[:full_m]
+    local_shard = gathered_hidden[
+        rank * shard_rows : (rank + 1) * shard_rows
+    ].contiguous()
     positions = torch.arange(full_m, dtype=torch.long)
 
     w_qkv = (torch.randn(qkv_dim, hidden) * 0.05).to(torch.bfloat16)
@@ -891,7 +926,7 @@ def test_dsa_ring_hop_exact_parity(monkeypatch, fuse_wkv: bool, has_gate: bool):
     w_wkv = (torch.randn(wkv_dim, hidden) * 0.05).to(torch.bfloat16)
     w_o = (torch.randn(hidden, gate_dim) * 0.05).to(torch.bfloat16)
 
-    ring = _FakeStreamedRing(world_size=world, rank=rank, all_shards=full_hidden)
+    ring = _FakeStreamedRing(world_size=world, rank=rank, all_shards=gathered_hidden)
     stubs, _ = _build_stubs(monkeypatch, ring=ring)
     mod = _load_ring_hop_module(monkeypatch, stubs=stubs)
 
@@ -927,6 +962,7 @@ def test_dsa_ring_hop_exact_parity(monkeypatch, fuse_wkv: bool, has_gate: bool):
             precomputed_wkv=None,
             return_gate_with_skip_o_proj=False,
         ):
+            captured_mla["num_hidden_rows"] = int(h.shape[0])
             captured_mla["precomputed_qkv_lora"] = precomputed_qkv_lora.clone()
             captured_mla["precomputed_gate"] = (
                 None if precomputed_gate is None else precomputed_gate.clone()
@@ -953,6 +989,7 @@ def test_dsa_ring_hop_exact_parity(monkeypatch, fuse_wkv: bool, has_gate: bool):
     assert actual is not None
     assert tuple(actual.shape) == (shard_rows, hidden)
 
+    assert captured_mla["num_hidden_rows"] == full_m
     use_shared = has_gate or fuse_wkv
     ref_qkv_in = (
         full_hidden.to(torch.float8_e4m3fn).to(torch.bfloat16)
@@ -979,6 +1016,7 @@ def test_dsa_ring_hop_exact_parity(monkeypatch, fuse_wkv: bool, has_gate: bool):
         assert captured_mla["precomputed_gate"] is None
         ref_full_o = torch.mm(ref_attn, w_o.t())
 
+    ref_full_o = _pad_sp_rows(ref_full_o, gathered_rows)
     assert torch.equal(actual, ref_full_o[rank * shard_rows : (rank + 1) * shard_rows])
 
 
@@ -994,12 +1032,26 @@ def test_try_run_ring_hop_attention_guards(monkeypatch):
 
     x = torch.zeros((1024, 256), dtype=torch.bfloat16)
     pos = torch.arange(4096)
-    layer = types.SimpleNamespace(
-        use_sequence_parallel=True, self_attn=object()
-    )
+    layer = types.SimpleNamespace(use_sequence_parallel=True, self_attn=object())
 
-    # Non-divisible positions (SP padding present).
-    assert mod.try_run_ring_hop_attention(layer, x, torch.arange(4095)) is None
+    # SP padding (up to world - 1 rows) passes the shape gate and routes on the
+    # gathered bytes; positions the shards do not cover that way are rejected.
+    routed: list[tuple[int, str]] = []
+    real_router = mod._router_allows_dma
+
+    def _record_router(comm, ring_, full_bytes, op):
+        routed.append((full_bytes, op))
+        return real_router(comm, ring_, full_bytes, op)
+
+    monkeypatch.setattr(mod, "_router_allows_dma", _record_router)
+    assert mod.try_run_ring_hop_attention(layer, x, torch.arange(4093)) is None
+    assert routed == [(4096 * 256 * 2, "all_gather")]
+    routed.clear()
+    for num_tokens in (4092, 4097):
+        assert (
+            mod.try_run_ring_hop_attention(layer, x, torch.arange(num_tokens)) is None
+        )
+    assert routed == []
     # Below min shard rows.
     assert (
         mod.try_run_ring_hop_attention(
@@ -1027,12 +1079,159 @@ def test_try_run_ring_hop_attention_guards(monkeypatch):
     # Capturing off.
     stubs_cg, _ = _build_stubs(monkeypatch, ring=ring, capturing=True)
     mod_cg = _load_ring_hop_module(monkeypatch, stubs=stubs_cg)
+    monkeypatch.setattr(
+        mod_cg,
+        "_get_tp_comm_and_ring",
+        lambda: (_ for _ in ()).throw(AssertionError("should short-circuit")),
+    )
     assert mod_cg.try_run_ring_hop_attention(layer, x, pos) is None
+
+    # CUDA Graph warmup off (even when is_current_stream_capturing() is False).
+    stubs_wu, _ = _build_stubs(monkeypatch, ring=ring, capturing=False, warmup=True)
+    mod_wu = _load_ring_hop_module(monkeypatch, stubs=stubs_wu)
+    monkeypatch.setattr(
+        mod_wu,
+        "_get_tp_comm_and_ring",
+        lambda: (_ for _ in ()).throw(AssertionError("should short-circuit")),
+    )
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert mod_wu.try_run_ring_hop_attention(layer, x, pos) is None
 
     # DBO off.
     stubs_dbo, _ = _build_stubs(monkeypatch, ring=ring, dbo_active=True)
     mod_dbo = _load_ring_hop_module(monkeypatch, stubs=stubs_dbo)
     assert mod_dbo.try_run_ring_hop_attention(layer, x, pos) is None
+
+
+def test_ring_hop_skips_cudagraph_warmup_and_capture(monkeypatch):
+    """`try_run_ring_hop_attention` and `sp_embed_tokens_lossless_rs` must both
+    return `None` during CUDA Graph warmup (even when
+    `is_current_stream_capturing()` is False) AND during capture, using the
+    real `vllm.forward_context` warmup/capture helper."""
+    src = (_VLLM_ROOT / "vllm/models/kimi_k3/nvidia/ring_hop_overlap.py").read_text()
+    assert "is_current_stream_capturing" not in src
+    assert "in_cudagraph_capture_or_warmup" in src
+
+    capturing_state = {"active": False}
+    fc_ns: dict[str, Any] = {
+        "Any": Any,
+        "CUDAGraphMode": str,
+        "contextmanager": contextmanager,
+        "_cudagraph_capture_warmup_modes": [],
+        "current_platform": types.SimpleNamespace(
+            is_current_stream_capturing=lambda: capturing_state["active"]
+        ),
+    }
+    _extract_function("vllm/forward_context.py", "in_cudagraph_capture_warmup", fc_ns)
+    in_cg_or_wu = _extract_function(
+        "vllm/forward_context.py", "in_cudagraph_capture_or_warmup", fc_ns
+    )
+    cg_warmup_ctx = contextmanager(
+        _extract_function("vllm/forward_context.py", "cudagraph_capture_warmup", fc_ns)
+    )
+
+    torch.manual_seed(120)
+    world, rank, shard_rows = 4, 0, 1024
+    gathered_rows = world * shard_rows
+    hidden, local_proj, head_dim, local_heads = 256, 256, 128, 2
+    in_proj_w_dim = 4 * local_proj + head_dim + local_heads
+
+    gathered_hidden = (torch.randn(gathered_rows, hidden) * 0.25).to(torch.bfloat16)
+    local_shard = gathered_hidden[:shard_rows].contiguous()
+    positions = torch.arange(gathered_rows, dtype=torch.long)
+
+    ring = _FakeStreamedRing(
+        world_size=world,
+        rank=rank,
+        all_shards=gathered_hidden,
+        allow_mxfp8_direct=True,
+        supports_lossless_rs=True,
+    )
+    stubs, _ = _build_stubs(monkeypatch, ring=ring)
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda *a, **kw: capturing_state["active"],
+    )
+    stubs["vllm.forward_context"].in_cudagraph_capture_or_warmup = in_cg_or_wu
+    mod = _load_ring_hop_module(monkeypatch, stubs=stubs)
+
+    w_in = (torch.randn(in_proj_w_dim, hidden) * 0.05).to(torch.bfloat16)
+    w_fb = (torch.randn(local_proj, head_dim) * 0.05).to(torch.bfloat16)
+    w_o = (torch.randn(hidden, local_proj) * 0.05).to(torch.bfloat16)
+    o_norm_w = torch.ones(head_dim, dtype=torch.bfloat16)
+
+    class _EligibleKDA(_FakeKimiK3DeltaAttention):
+        def __init__(self):
+            self.hidden_size = hidden
+            self.local_projection_size = local_proj
+            self.head_dim = head_dim
+            self.local_num_heads = local_heads
+            self.in_proj_padding = 0
+            self.gemm_rs_ar = None
+            self._can_fuse_in_proj_mxfp8 = True
+            self._can_fuse_o_norm_o_proj_mxfp8 = True
+            self.in_proj_qkvgfab = _FakeLinear(w_in)
+            self.f_b_proj = _FakeLinear(w_fb, unquant=True)
+            self.o_proj = _FakeLinear(w_o, reduce_results=False)
+            self.o_norm = types.SimpleNamespace(
+                weight=o_norm_w, eps=1e-5, activation="sigmoid"
+            )
+
+        def forward_preprojected_core(
+            self, projected_qkvgfab, g1_flat, *, skip_o_norm: bool
+        ):
+            q_part = projected_qkvgfab[:, :local_proj]
+            g_part = projected_qkvgfab[:, 3 * local_proj : 4 * local_proj]
+            core = (q_part + g1_flat).reshape(1, gathered_rows, local_heads, head_dim)
+            g2 = g_part.reshape(gathered_rows, local_heads, head_dim)
+            return core, g2, gathered_rows
+
+    layer = types.SimpleNamespace(use_sequence_parallel=True, self_attn=_EligibleKDA())
+    embed = _FakeVocabParallelEmbedding(
+        (torch.randn(64, 128) * 0.5).to(torch.bfloat16), tp_size=world, tp_rank=rank
+    )
+    ids = torch.arange(world * 128, dtype=torch.long)
+
+    # 1. Eager (outside warmup and capture): both fast paths execute.
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is not None
+    assert mod.sp_embed_tokens_lossless_rs(embed, ids) is not None
+    assert len(ring.ag_calls) == 1
+    assert len(ring.rs_calls) == 1
+    assert len(ring.plain_rs_calls) == 1
+    assert embed.unreduced_calls == 1
+
+    # 2. CUDA Graph warmup with is_current_stream_capturing() == False:
+    #    both must return None without touching the ring or embedding.
+    with cg_warmup_ctx("FULL"):
+        assert torch.cuda.is_current_stream_capturing() is False
+        assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is None
+        assert mod.sp_embed_tokens_lossless_rs(embed, ids) is None
+    assert len(ring.ag_calls) == 1
+    assert len(ring.rs_calls) == 1
+    assert len(ring.plain_rs_calls) == 1
+    assert embed.unreduced_calls == 1
+
+    # 3. CUDA Graph capture (is_current_stream_capturing() == True):
+    #    both must return None without touching the ring or embedding.
+    capturing_state["active"] = True
+    try:
+        assert torch.cuda.is_current_stream_capturing() is True
+        assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is None
+        assert mod.sp_embed_tokens_lossless_rs(embed, ids) is None
+    finally:
+        capturing_state["active"] = False
+    assert len(ring.ag_calls) == 1
+    assert len(ring.rs_calls) == 1
+    assert len(ring.plain_rs_calls) == 1
+    assert embed.unreduced_calls == 1
+
+    # 4. Eager again after capture ends: both fast paths execute again.
+    assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is not None
+    assert mod.sp_embed_tokens_lossless_rs(embed, ids) is not None
+    assert len(ring.ag_calls) == 2
+    assert len(ring.plain_rs_calls) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1091,6 +1290,12 @@ def test_sp_embed_tokens_lossless_rs_and_nccl_fallback(monkeypatch):
     stubs_cg, _ = _build_stubs(monkeypatch, ring=ring, capturing=True)
     mod_cg = _load_ring_hop_module(monkeypatch, stubs=stubs_cg)
     assert mod_cg.sp_embed_tokens_lossless_rs(embed, ids) is None
+
+    # 7. CUDA Graph warmup returns None (even when capturing is False).
+    stubs_wu, _ = _build_stubs(monkeypatch, ring=ring, capturing=False, warmup=True)
+    mod_wu = _load_ring_hop_module(monkeypatch, stubs=stubs_wu)
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert mod_wu.sp_embed_tokens_lossless_rs(embed, ids) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1208,9 +1413,7 @@ def test_mla_forward_signature_has_precomputed_kwargs():
         if isinstance(n, ast.ClassDef) and n.name == "MultiHeadLatentAttentionWrapper"
     )
     fwd = next(
-        n
-        for n in cls.body
-        if isinstance(n, ast.FunctionDef) and n.name == "forward"
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward"
     )
     all_args = [a.arg for a in fwd.args.args] + [a.arg for a in fwd.args.kwonlyargs]
     for required in (
@@ -1256,13 +1459,16 @@ def test_router_curve_respected_for_ag_rs_and_embed(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch):
-    """KDA always allocates non-cyclic 2D (full_m, hidden) MXFP8 staging
+@pytest.mark.parametrize(("rank", "pad_rows"), [(3, 0), (7, 5)])
+def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch, rank: int, pad_rows: int):
+    """KDA always allocates non-cyclic 2D (gathered rows, hidden) MXFP8 staging
     (zero 3D cyclic AG buffers / zero reverse compute->ring event waits)."""
     torch.manual_seed(17)
-    world, rank = 8, 3
+    world = 8
     shard_rows = 1024
-    full_m = world * shard_rows
+    gathered_rows = world * shard_rows
+    # `pad_rows` SP padding rows end the last rank's shard (rank 7).
+    full_m = gathered_rows - pad_rows
     hidden = 256
     local_proj = 256
     head_dim = 128
@@ -1270,8 +1476,11 @@ def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch):
     in_proj_pad = 14
     in_proj_w_dim = 4 * local_proj + head_dim + local_heads + in_proj_pad
 
-    full_hidden = (torch.randn(full_m, hidden) * 0.25).to(torch.bfloat16)
-    local_shard = full_hidden[rank * shard_rows : (rank + 1) * shard_rows].contiguous()
+    gathered_hidden = (torch.randn(gathered_rows, hidden) * 0.25).to(torch.bfloat16)
+    full_hidden = gathered_hidden[:full_m]
+    local_shard = gathered_hidden[
+        rank * shard_rows : (rank + 1) * shard_rows
+    ].contiguous()
     positions = torch.arange(full_m, dtype=torch.long)
 
     w_in = (torch.randn(in_proj_w_dim, hidden) * 0.05).to(torch.bfloat16)
@@ -1282,7 +1491,7 @@ def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch):
     ring = _FakeStreamedRing(
         world_size=world,
         rank=rank,
-        all_shards=full_hidden,
+        all_shards=gathered_hidden,
         allow_mxfp8_direct=True,
         allow_mxfp8_bf16_dual=True,
     )
@@ -1323,7 +1532,7 @@ def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch):
     assert actual is not None
     assert len(ring.ag_calls) == 1
     assert ring.ag_calls[0]["mxfp8_direct"] is True
-    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (full_m, hidden)
+    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (gathered_rows, hidden)
     assert ring.ag_calls[0]["bf16_out_shape"] is None
     ref_proj = torch.mm(
         full_hidden.to(torch.float8_e4m3fn).to(torch.bfloat16), w_in.t()
@@ -1333,16 +1542,19 @@ def test_kda_ring_hop_noncyclic_2d_mxfp8(monkeypatch):
 
 @pytest.mark.parametrize("has_gate", [True, False])
 @pytest.mark.parametrize("is_sparse", [True, False])
+@pytest.mark.parametrize(("rank", "pad_rows"), [(2, 0), (7, 5)])
 def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
-    monkeypatch, has_gate: bool, is_sparse: bool
+    monkeypatch, has_gate: bool, is_sparse: bool, rank: int, pad_rows: int
 ):
     """DSA uses single-pass dual FP4->(MXFP8+BF16) with non-cyclic 2D staging
     when wkv_index runs, or pure non-cyclic 2D MXFP8 direct when non-sparse,
     with 0 quantize_mxfp8 calls and a 2-byte zero-initialized hidden proxy."""
     torch.manual_seed(171)
-    world, rank = 8, 2
+    world = 8
     shard_rows = 1024
-    full_m = world * shard_rows
+    gathered_rows = world * shard_rows
+    # `pad_rows` SP padding rows end the last rank's shard (rank 7).
+    full_m = gathered_rows - pad_rows
     hidden = 256
     q_lora, kv_lora, rope_dim = 128, 64, 32
     qkv_dim = q_lora + kv_lora + rope_dim
@@ -1350,8 +1562,11 @@ def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
     gate_dim = num_heads * v_dim
     wkv_dim = 64
 
-    full_hidden = (torch.randn(full_m, hidden) * 0.25).to(torch.bfloat16)
-    local_shard = full_hidden[rank * shard_rows : (rank + 1) * shard_rows].contiguous()
+    gathered_hidden = (torch.randn(gathered_rows, hidden) * 0.25).to(torch.bfloat16)
+    full_hidden = gathered_hidden[:full_m]
+    local_shard = gathered_hidden[
+        rank * shard_rows : (rank + 1) * shard_rows
+    ].contiguous()
     positions = torch.arange(full_m, dtype=torch.long)
 
     w_qkv = (torch.randn(qkv_dim, hidden) * 0.05).to(torch.bfloat16)
@@ -1362,7 +1577,7 @@ def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
     ring = _FakeStreamedRing(
         world_size=world,
         rank=rank,
-        all_shards=full_hidden,
+        all_shards=gathered_hidden,
         allow_mxfp8_direct=True,
         allow_mxfp8_bf16_dual=True,
     )
@@ -1432,9 +1647,9 @@ def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
     # Verify direct FP4->MXFP8 (non-cyclic 2D) and ZERO separate quant launches.
     assert len(ring.ag_calls) == 1
     assert ring.ag_calls[0]["mxfp8_direct"] is True
-    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (full_m, hidden)
+    assert ring.ag_calls[0]["mxfp8_codes_shape"] == (gathered_rows, hidden)
     if is_sparse:
-        assert ring.ag_calls[0]["bf16_out_shape"] == (full_m, hidden)
+        assert ring.ag_calls[0]["bf16_out_shape"] == (gathered_rows, hidden)
     else:
         assert ring.ag_calls[0]["bf16_out_shape"] is None
     assert not any(c["op"] == "quant" for c in rec["mxfp8_act_calls"])
@@ -1453,10 +1668,16 @@ def test_dsa_ring_hop_dual_fp4_mxfp8_bf16_zero_quant_launch(
         )
     else:
         assert captured_mla["precomputed_wkv"] is None
+    ref_attn = torch.cat([ref_qkv[:, :q_lora], ref_qkv[:, :q_lora]], dim=-1)
     if has_gate:
-        assert torch.equal(
-            captured_mla["precomputed_gate"], torch.mm(ref_mxfp8, w_g.t())
-        )
+        ref_gate = torch.mm(ref_mxfp8, w_g.t())
+        assert torch.equal(captured_mla["precomputed_gate"], ref_gate)
+        gated = (ref_attn.float() * torch.sigmoid(ref_gate.float())).to(torch.bfloat16)
+        ref_full_o = torch.mm(gated.to(torch.float8_e4m3fn).to(torch.bfloat16), w_o.t())
+    else:
+        ref_full_o = torch.mm(ref_attn, w_o.t())
+    ref_full_o = _pad_sp_rows(ref_full_o, gathered_rows)
+    assert torch.equal(actual, ref_full_o[rank * shard_rows : (rank + 1) * shard_rows])
 
 
 def test_pcie_dma_ring_dual_capability_detection_backward_compat(monkeypatch):
@@ -1487,8 +1708,17 @@ def test_pcie_dma_ring_dual_capability_detection_backward_compat(monkeypatch):
             return bool(mxfp8_bf16_dual or mxfp8_direct)
 
         def all_gather_ring_streamed(
-            self, inp, *, plan, on_chunk_ready, comm_stream=None, out=None,
-            mxfp8_codes=None, mxfp8_scales=None, bf16_out=None, compressed=None
+            self,
+            inp,
+            *,
+            plan,
+            on_chunk_ready,
+            comm_stream=None,
+            out=None,
+            mxfp8_codes=None,
+            mxfp8_scales=None,
+            bf16_out=None,
+            compressed=None,
         ):
             pass
 
@@ -1499,8 +1729,16 @@ def test_pcie_dma_ring_dual_capability_detection_backward_compat(monkeypatch):
             return True
 
         def all_gather_ring_streamed(
-            self, inp, *, plan, on_chunk_ready, comm_stream=None, out=None,
-            mxfp8_codes=None, mxfp8_scales=None, compressed=None
+            self,
+            inp,
+            *,
+            plan,
+            on_chunk_ready,
+            comm_stream=None,
+            out=None,
+            mxfp8_codes=None,
+            mxfp8_scales=None,
+            compressed=None,
         ):
             pass
 
