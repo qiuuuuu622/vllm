@@ -4164,9 +4164,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         128,
         int(os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS", "512")),
     ),
-    # D26-C (#18): Gate split_w2_first/split_w2_last synchronization in
-    # run_chunk_pipeline. -1 preserves legacy always-split when GreenCtx is
-    # active; 0 disables split_w2; N > 0 splits only when chunk_cap >= N.
+    # Gate split_w2_first/split_w2_last synchronization in run_chunk_pipeline.
+    # -1 preserves legacy always-split when GreenCtx is active; 0 disables
+    # split_w2 so W13 and W2 execute back-to-back on compute GreenCtx
+    # moe_stream overlapped with D(1)/C(last-1); N > 0 splits each boundary
+    # chunk only when its planned token count (chunk_sizes[c] or chunk_cap) >= N.
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS", "-1")
     ),

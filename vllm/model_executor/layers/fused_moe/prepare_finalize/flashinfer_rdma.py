@@ -5944,18 +5944,29 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         split_w2_min_tokens = (
             envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS
         )
-        allow_split_w2 = (
+        split_w2_base = (
             use_moe_green_stream
             and eff_moe_green_sms is not None
             and has_split_w13_w2
             and num_steps >= 2
             and not full_duplex
-            and (
-                split_w2_min_tokens < 0
-                or (split_w2_min_tokens > 0 and chunk_cap >= split_w2_min_tokens)
-            )
         )
-        split_w2_first = allow_split_w2
+
+        def _should_split_w2_for_step(step_idx: int) -> bool:
+            if not split_w2_base:
+                return False
+            if split_w2_min_tokens < 0:
+                return True
+            if split_w2_min_tokens == 0:
+                return False
+            chunk_idx = step_plan[step_idx][0]
+            step_tokens = (
+                chunk_sizes[chunk_idx] if chunk_sizes is not None else chunk_cap
+            )
+            return step_tokens >= split_w2_min_tokens
+
+        split_w2_first = _should_split_w2_for_step(0)
+        split_w2_last = _should_split_w2_for_step(num_steps - 1)
 
         chunk_global_tokens: list[int] | None = None
         _is_fwd_ctx = globals().get("is_forward_context_available")
@@ -6278,7 +6289,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
                         self._ev_moe_entry.record(compute_stream)
                         moe_entry_recorded = True
-                if (c == 0 or c == num_steps - 1) and allow_split_w2:
+                if (c == 0 and split_w2_first) or (
+                    c == num_steps - 1 and split_w2_last
+                ):
                     assert callable(apply_w13_fn) and callable(apply_w2_fn)
                     if c == 0:
                         if self._ev_w13_first is None:
@@ -6494,7 +6507,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if self._ev_shared_w2_done is None:
                     self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
                 with torch.cuda.stream(moe_stream):
-                    if allow_split_w2:
+                    if split_w2_last:
                         moe_stream.wait_event(self._ev_chunk_moe[last_idx])
                     shared_experts(
                         deferred_se_input,

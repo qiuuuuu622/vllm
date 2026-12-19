@@ -3334,3 +3334,466 @@ def test_chunk_pipeline_single_chunk_opt_in(monkeypatch, full_duplex: bool):
     assert ("wait", "compute", "ev_d0") in event_log
     assert ("record", "compute", "ev_moe0") in event_log
     assert ("wait", "compute", "ev_c0") in event_log
+
+
+def _run_green_ctx_w2_overlap_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    num_chunks: int,
+    chunk_cap: int = 4,
+    chunk_sizes: tuple[int, ...] | None = None,
+    split_w2_min_tokens: int = 0,
+    defer_last: bool = False,
+    shared_on_moe: bool = False,
+    overlap_tail_shared: bool = False,
+    use_shared_experts: bool = True,
+) -> tuple[
+    list[tuple[str, str, int | None]],
+    list[tuple[str, ...]],
+    torch.Tensor,
+    torch.Tensor,
+    Any,
+]:
+    """Run `run_chunk_pipeline` under mocked GreenCtx streams and return
+    `(expert_calls, timeline, out, a1, pending_after)`."""
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+        flush_pending_chunk_combine,
+        has_pending_chunk_combine,
+        pop_pending_chunk_combine,
+    )
+
+    flush_pending_chunk_combine()
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS",
+        str(split_w2_min_tokens),
+    )
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED",
+        "always" if shared_on_moe else "0",
+    )
+    monkeypatch.setenv(
+        "VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE",
+        "1" if overlap_tail_shared else "0",
+    )
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE",
+        "1" if defer_last else "0",
+    )
+
+    num_tokens = sum(chunk_sizes) if chunk_sizes is not None else chunk_cap * num_chunks
+    eff_cap = max(chunk_sizes) if chunk_sizes is not None else chunk_cap
+    hidden = 4096
+    inter = 32
+    num_experts = 8
+    top_k = 2
+
+    torch.manual_seed(120 + num_chunks)
+    a1 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn((num_experts, inter, hidden), dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16) * 0.05
+    topk_ids = torch.stack(
+        [
+            torch.arange(num_tokens, dtype=torch.int32) % num_experts,
+            (torch.arange(num_tokens, dtype=torch.int32) + 1) % num_experts,
+        ],
+        dim=-1,
+    )
+    topk_weights = torch.full((num_tokens, top_k), 0.5, dtype=torch.float32)
+    moe_cfg = _make_moe_config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden=hidden,
+        inter=inter,
+        max_num_tokens=num_tokens,
+    )
+
+    timeline: list[tuple[str, ...]] = []
+    active_stream = ["compute"]
+
+    class _FakeEvent:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self, stream: Any) -> None:
+            timeline.append(("record", stream.name, self.name))
+
+        def wait(self, stream: Any = None) -> None:
+            target = stream.name if stream is not None else active_stream[0]
+            timeline.append(("wait_ev", target, self.name))
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_event(self, ev: _FakeEvent) -> None:
+            timeline.append(("wait", self.name, ev.name))
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(s: _FakeStream):
+        prev = active_stream[0]
+        active_stream[0] = s.name
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    comp_s = _FakeStream("compute")
+    comm_s = _FakeStream("comm")
+    moe_s = _FakeStream("moe")
+    last_comb_s = _FakeStream("last_comb")
+
+    class _SplitTrackingExperts(_TrackingBatchedExperts):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.split_calls: list[tuple[str, str, int | None]] = []
+
+        def apply_w13_and_prepare_w2(
+            self,
+            *,
+            hidden_states: torch.Tensor,
+            w1: torch.Tensor,
+            topk_ids: torch.Tensor,
+            activation: MoEActivation,
+            a1q_scale: torch.Tensor | None,
+            workspace13: torch.Tensor,
+            workspace2: torch.Tensor,
+            expert_tokens_meta: mk.ExpertTokensMetadata | None,
+            apply_router_weight_on_input: bool,
+            num_sms: int | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int, int]:
+            self.split_calls.append(("w13", active_stream[0], num_sms))
+            timeline.append(("moe_w13", active_stream[0], str(num_sms)))
+            return hidden_states, a1q_scale, None, hidden_states.shape[0], hidden
+
+        def apply_w2(
+            self,
+            *,
+            output: torch.Tensor,
+            w2_inputs: torch.Tensor,
+            w2: torch.Tensor,
+            w2_input_scale: torch.Tensor | None,
+            w2_input_scale_2: torch.Tensor | None,
+            valid_shape_m: int,
+            hidden_dim: int,
+            expert_tokens_meta: mk.ExpertTokensMetadata | None,
+            num_sms: int | None = None,
+        ) -> None:
+            self.split_calls.append(("w2", active_stream[0], num_sms))
+            timeline.append(("moe_w2", active_stream[0], str(num_sms)))
+            output.copy_(w2_inputs)
+
+        def apply_with_num_sms(
+            self,
+            output: torch.Tensor,
+            hidden_states: torch.Tensor,
+            w1: torch.Tensor,
+            w2: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            activation: MoEActivation,
+            global_num_experts: int,
+            expert_map: torch.Tensor | None,
+            a1q_scale: torch.Tensor | None,
+            a2_scale: torch.Tensor | None,
+            workspace13: torch.Tensor,
+            workspace2: torch.Tensor,
+            expert_tokens_meta: mk.ExpertTokensMetadata | None,
+            apply_router_weight_on_input: bool,
+            *,
+            num_sms: int | None = None,
+            w2_num_sms: int | None = None,
+        ) -> None:
+            self.split_calls.append(("fused", active_stream[0], num_sms))
+            timeline.append(("moe_fused", active_stream[0], str(num_sms)))
+            output.copy_(hidden_states)
+
+    class _FakeSeparateSharedExperts:
+        def __init__(self) -> None:
+            from types import SimpleNamespace
+
+            self._out: torch.Tensor | None = None
+            self._layer = SimpleNamespace(gate_up_proj=None)
+
+        def uses_mk_internal_overlap(self, _inp: Any) -> bool:
+            return True
+
+        def __call__(self, inp: torch.Tensor, order: SharedExpertsOrder) -> None:
+            assert order == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+            timeline.append(("shared_experts", active_stream[0]))
+            self._out = inp.clone()
+
+        def pop_ready_output(self) -> torch.Tensor | None:
+            res = self._out
+            self._out = None
+            return res
+
+        def restore_output(self, t: torch.Tensor) -> None:
+            self._out = t
+
+    bufs = tuple(
+        _SimRdmaMoeAlltoAll(
+            capacity=eff_cap,
+            hidden=hidden,
+            num_experts=num_experts,
+            timeline=timeline,
+            slot_name=f"s{i}",
+            active_stream_getter=lambda: active_stream[0],
+        )
+        for i in range(2)
+    )
+    pf = FlashInferRdmaPrepareAndFinalize(
+        buffers=bufs,
+        max_tokens_per_rank=eff_cap,
+        num_dispatchers=1,
+        chunk_pipeline=True,
+        pipeline_comm_stream=comm_s,  # type: ignore[arg-type]
+        pipeline_moe_stream=moe_s,  # type: ignore[arg-type]
+        pipeline_moe_green_sms=156,
+        pipeline_last_combine_stream=last_comb_s,  # type: ignore[arg-type]
+    )
+    pf._chunk_pipeline_defer_separate_shared = defer_last
+    pf._ev_prep_done = _FakeEvent("ev_prep")  # type: ignore[assignment]
+    pf._ev_moe_entry = _FakeEvent("ev_moe_entry")  # type: ignore[assignment]
+    pf._ev_w13_first = _FakeEvent("ev_w13_first")  # type: ignore[assignment]
+    pf._ev_w13_last = _FakeEvent("ev_w13_last")  # type: ignore[assignment]
+    pf._ev_shared_w2_done = _FakeEvent("ev_shared_tail")  # type: ignore[assignment]
+    pf._ev_rest_quant_done = _FakeEvent("ev_rest_q")  # type: ignore[assignment]
+    pf._ev_chunk_d = [_FakeEvent(f"ev_d{i}") for i in range(num_chunks)]  # type: ignore[assignment]
+    pf._ev_chunk_moe = [_FakeEvent(f"ev_moe{i}") for i in range(num_chunks)]  # type: ignore[assignment]
+    pf._ev_chunk_c = [_FakeEvent(f"ev_c{i}") for i in range(num_chunks)]  # type: ignore[assignment]
+
+    experts = _SplitTrackingExperts(
+        moe_cfg,
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        eff_cap,
+        1,
+        active_stream_getter=lambda: active_stream[0],
+    )
+    shared = _FakeSeparateSharedExperts() if use_shared_experts else None
+    se_in = torch.ones((num_tokens, 64), dtype=torch.bfloat16) if shared else None
+    out = torch.empty_like(a1)
+
+    try:
+        with (
+            mock.patch.object(pf, "_use_pipeline_cuda_streams", return_value=True),
+            mock.patch.object(pf, "_record_stream"),
+            mock.patch(
+                "vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma."
+                "current_stream",
+                return_value=comp_s,
+            ),
+            mock.patch("torch.cuda.stream", side_effect=_fake_stream_ctx),
+        ):
+            pf.run_chunk_pipeline(
+                output=out,
+                a1=a1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=MoEActivation.SILU,
+                global_num_experts=num_experts,
+                local_num_experts=num_experts,
+                expert_map=None,
+                fused_experts=experts,
+                chunk_cap=eff_cap,
+                num_chunks=num_chunks,
+                chunk_sizes=chunk_sizes,
+                shared_experts=shared,  # type: ignore[arg-type]
+                shared_experts_input=se_in,
+                defer_last_combine=defer_last,
+            )
+        pending = (
+            pop_pending_chunk_combine(out) if has_pending_chunk_combine() else None
+        )
+    finally:
+        flush_pending_chunk_combine()
+
+    return experts.split_calls, timeline, out, a1, pending
+
+
+@pytest.mark.parametrize("num_chunks", [2, 3])
+@pytest.mark.parametrize("defer_last", [False, True])
+@pytest.mark.parametrize("shared_on_moe", [False, True])
+def test_chunk_pipeline_green_ctx_w2_overlap_no_comm_wait_bubbles(
+    monkeypatch: pytest.MonkeyPatch,
+    num_chunks: int,
+    defer_last: bool,
+    shared_on_moe: bool,
+):
+    """With SPLIT_W2_MIN_TOKENS=0, both 2-chunk (C=1024) and 3-chunk (C=688)
+    GreenCtx pipelines run W13 and W2 back-to-back on compute GreenCtx
+    `moe_stream` without waiting on concurrent D(1) or C(last-1), while
+    preserving exact data-dependency events before every chunk's Combine."""
+    chunk_cap = 4
+    calls, timeline, out, a1, pending = _run_green_ctx_w2_overlap_scenario(
+        monkeypatch,
+        num_chunks=num_chunks,
+        chunk_cap=chunk_cap,
+        split_w2_min_tokens=0,
+        defer_last=defer_last,
+        shared_on_moe=shared_on_moe,
+    )
+
+    # Every chunk executes W13 + W2 back-to-back on compute GreenCtx `moe` (156 SMs).
+    assert calls == [("fused", "moe", 156)] * num_chunks
+
+    # Bubbles #1 and #2 eliminated: compute_stream NEVER waits on ev_w13_* or
+    # ev_d1 before W2, and moe_stream NEVER waits on ev_moe0 at c==1.
+    assert ("wait", "compute", "ev_w13_first") not in timeline
+    assert ("wait", "compute", "ev_w13_last") not in timeline
+    assert ("wait", "compute", "ev_d1") not in timeline
+    assert ("wait", "moe", "ev_moe0") not in timeline
+
+    # Shared experts overlaps D(0) before MoE(0) on the expected stream.
+    se_entry = ("shared_experts", "moe" if shared_on_moe else "compute")
+    assert se_entry in timeline
+    d0_idx = timeline.index(("dispatch", "comm", "s0", str(chunk_cap)))
+    se_idx = timeline.index(se_entry)
+    moe_indices = [
+        i for i, e in enumerate(timeline) if e == ("moe_fused", "moe", "156")
+    ]
+    assert len(moe_indices) == num_chunks
+    assert d0_idx < se_idx < moe_indices[0]
+
+    # Exact per-chunk data-dependency ordering:
+    #   wait(moe <- ev_d[c]) < moe(c) < record(moe, ev_moe[c])
+    #   < wait(c_stream <- ev_moe[c]) < combine(c) < record(c_stream, ev_c[c])
+    combine_indices = [i for i, e in enumerate(timeline) if e[0] == "combine"]
+    assert len(combine_indices) == num_chunks
+    for c in range(num_chunks):
+        c_stream = "last_comb" if c == num_chunks - 1 else "comm"
+        wait_d_idx = timeline.index(("wait", "moe", f"ev_d{c}"))
+        rec_moe_idx = timeline.index(("record", "moe", f"ev_moe{c}"))
+        wait_moe_idx = timeline.index(("wait", c_stream, f"ev_moe{c}"))
+        rec_c_idx = timeline.index(("record", c_stream, f"ev_c{c}"))
+        assert (
+            wait_d_idx
+            < moe_indices[c]
+            < rec_moe_idx
+            < wait_moe_idx
+            < combine_indices[c]
+            < rec_c_idx
+        )
+        if c >= 2:
+            # Slot reuse guard before MoE(c) overwrites ws13/expert_out[c % 2].
+            wait_reuse_idx = timeline.index(("wait", "moe", f"ev_c{c - 2}"))
+            assert wait_reuse_idx < moe_indices[c]
+
+    # Last combine on primary high-priority stream serializes behind C(last-1).
+    wait_prev_c_idx = timeline.index(("wait", "last_comb", f"ev_c{num_chunks - 2}"))
+    assert wait_prev_c_idx < combine_indices[-1]
+
+    # Pipeline exit synchronization & deferred C(last) contract.
+    last_ev_c = f"ev_c{num_chunks - 1}"
+    prev_ev_c = f"ev_c{num_chunks - 2}"
+    wait_moe_last_idx = timeline.index(("wait", "compute", f"ev_moe{num_chunks - 1}"))
+    assert wait_moe_last_idx > combine_indices[-1]
+    if defer_last:
+        assert pending is not None
+        assert pending.ready_rows == (num_chunks - 1) * chunk_cap
+        assert pending.done_event.name == last_ev_c
+        assert ("wait", "compute", last_ev_c) not in timeline
+        # compute_stream waits on C(last-1) ONLY at exit (after MoE(last) & C(last)
+        # enqueue), never before W2(last).
+        wait_prev_exit_idx = timeline.index(("wait", "compute", prev_ev_c))
+        assert wait_prev_exit_idx > wait_moe_last_idx
+    else:
+        assert pending is None
+        assert ("wait", "compute", prev_ev_c) not in timeline
+        assert timeline.index(("wait", "compute", last_ev_c)) > wait_moe_last_idx
+
+    # Identity experts with top_k=2, weight=0.5 -> output == a1.
+    torch.testing.assert_close(out, a1)
+
+
+def test_chunk_pipeline_green_ctx_asymmetric_chunk_sizes_split_w2_per_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Positive SPLIT_W2_MIN_TOKENS gates c==0 and c==last independently by each
+    boundary chunk's DP-consistent `chunk_sizes[c]` rather than global chunk_cap."""
+    # Case 1: Asymmetric small chunk 0 (4 < 8) keeps W13+W2 fused on moe_stream
+    # while large chunk 2 (8 >= 8) splits onto compute_stream.
+    calls1, tl1, out1, a1_1, _ = _run_green_ctx_w2_overlap_scenario(
+        monkeypatch,
+        num_chunks=3,
+        chunk_cap=8,
+        chunk_sizes=(4, 8, 8),
+        split_w2_min_tokens=8,
+        defer_last=False,
+    )
+    assert calls1 == [
+        ("fused", "moe", 156),
+        ("fused", "moe", 156),
+        ("w13", "moe", 156),
+        ("w2", "compute", None),
+    ]
+    assert ("wait", "compute", "ev_d1") not in tl1
+    assert ("wait", "moe", "ev_moe0") not in tl1
+    assert ("record", "moe", "ev_moe0") in tl1
+    assert ("wait", "compute", "ev_c1") in tl1
+    assert ("record", "compute", "ev_moe2") in tl1
+    torch.testing.assert_close(out1, a1_1)
+
+    # Case 2: Large chunk 0 (8 >= 8) splits while small tail chunk 2 (4 < 8)
+    # stays fused on moe_stream, and tail-overlap shared_experts does not emit a
+    # redundant wait(moe <- ev_moe2) since W2(2) ran on moe_stream.
+    calls2, tl2, out2, a1_2, _ = _run_green_ctx_w2_overlap_scenario(
+        monkeypatch,
+        num_chunks=3,
+        chunk_cap=8,
+        chunk_sizes=(8, 8, 4),
+        split_w2_min_tokens=8,
+        defer_last=False,
+        overlap_tail_shared=True,
+    )
+    assert calls2 == [
+        ("w13", "moe", 156),
+        ("w2", "compute", None),
+        ("fused", "moe", 156),
+        ("fused", "moe", 156),
+    ]
+    assert ("wait", "compute", "ev_d1") in tl2
+    assert ("record", "compute", "ev_moe0") in tl2
+    assert ("wait", "moe", "ev_moe0") in tl2
+    assert ("wait", "compute", "ev_c1") not in tl2
+    assert ("record", "moe", "ev_moe2") in tl2
+    assert ("wait", "moe", "ev_moe2") not in tl2
+    torch.testing.assert_close(out2, a1_2)
+
+
+def test_chunk_pipeline_tail_shared_overlap_vs_defer_last_combine(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE=1 moves shared_experts from
+    the D(0) window to C(last) and forces C(last) synchronous (disabling
+    deferred C(last) overlap for Kimi-K3.1)."""
+    _, tl_tail, _, _, pending_tail = _run_green_ctx_w2_overlap_scenario(
+        monkeypatch,
+        num_chunks=2,
+        chunk_cap=4,
+        split_w2_min_tokens=0,
+        defer_last=True,
+        overlap_tail_shared=True,
+    )
+    assert pending_tail is None
+    assert ("wait", "compute", "ev_c1") in tl_tail
+    se_idx = tl_tail.index(("shared_experts", "moe"))
+    comb_last_idx = max(i for i, e in enumerate(tl_tail) if e[0] == "combine")
+    assert comb_last_idx < se_idx < tl_tail.index(("wait", "compute", "ev_c1"))
+
+    # With tail shared overlap OFF, shared_experts runs during D(0) and C(last)
+    # remains deferred.
+    _, tl_head, _, _, pending_head = _run_green_ctx_w2_overlap_scenario(
+        monkeypatch,
+        num_chunks=2,
+        chunk_cap=4,
+        split_w2_min_tokens=0,
+        defer_last=True,
+        overlap_tail_shared=False,
+    )
+    assert pending_head is not None and pending_head.ready_rows == 4
+    assert ("wait", "compute", "ev_c1") not in tl_head
+    assert tl_head.index(("shared_experts", "compute")) < max(
+        i for i, e in enumerate(tl_head) if e[0] == "combine"
+    )
