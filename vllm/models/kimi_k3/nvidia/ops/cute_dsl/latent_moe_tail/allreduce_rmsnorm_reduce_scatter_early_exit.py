@@ -26,6 +26,7 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
     VEC_BF16,
     bf16x8_to_packed_u32x4,
     fragment_is_dirty,
+    load_acquire_gpu_u32,
     load_global_u32x4,
     load_shared_f32x2,
     load_shared_f32x4,
@@ -44,6 +45,12 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 )
 
 _SEVEN_CTA_MAX_M = 4
+_WIDE_FLAT_DEFAULT_MIN_M = 129
+_WIDE_FLAT_THREADS = 448
+_WIDE_FLAT_WARPS = _WIDE_FLAT_THREADS // 32  # 14 full warps
+_WIDE_FLAT_SUBGROUPS = 4  # 4 * 112 = 448 threads -> 112 shard vectors (896 BF16)
+_WIDE_FLAT_SHARD_VECTORS = 112
+_WIDE_FLAT_SMEM_FLOATS = 2 * _WIDE_FLAT_SUBGROUPS * VEC_BF16 * _WIDE_FLAT_SHARD_VECTORS
 
 
 def _make_top16_bf16_finalize_asm() -> str:
@@ -899,6 +906,722 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
 
 
 _COMPILED: dict[tuple[object, ...], Any] = {}
+_WIDE_FLAT_COMPILED: dict[tuple[object, ...], Any] = {}
+
+
+class WideFlatAllReduceRMSNormWithReduceScatter:
+    """Non-cluster 2-phase (publish-all -> clear-dirty -> poll-all) wide-M
+    routed AllReduce+RMSNorm + shared ReduceScatter for TP=8 Kimi-K3
+    (latent_dim=3584, hidden_dim=7168, top_k=0).
+
+    Design invariants:
+    - cluster=(1, 1, 1), threads=448 (14 full warps), roles=2.
+    - token_ctas <= sm_count // 2 so total CTAs (<= sm_count) are guaranteed
+      simultaneously resident across all 8 ranks (deadlock-free Lamport).
+    - Phase 1 blasts all tokens owned by a CTA back-to-back before Phase 2
+      clears the prior dirty Lamport generation (overlapping NVLink flight),
+      collapsing M/32 serial NVLink RTT stalls down to 1 RTT per call.
+    - Both roles use deterministic FP32 software reduction (never NVLS
+      hardware BF16 ld_reduce, avoiding SM103 BF16 rounding drift).
+    - Role 1 splits the 8-rank ReduceScatter receive across all 4 subgroups
+      (2 source ranks per thread) with bank-conflict-free SoA double-buffered
+      SMEM (28 KiB), eliminating the 75% idle CTAs of the 4-CTA cluster kernel.
+    """
+
+    def __init__(
+        self,
+        *,
+        rank: int,
+        tp_size: int,
+        latent_dim: int,
+        hidden_dim: int,
+        max_m: int,
+        max_token_ctas: int,
+        fp32_internal: bool = False,
+    ) -> None:
+        if (tp_size, latent_dim, hidden_dim) != (8, 3584, 7168):
+            raise ValueError(
+                "WideFlatAllReduceRMSNormWithReduceScatter requires "
+                "(tp_size=8, latent_dim=3584, hidden_dim=7168), got "
+                f"({tp_size}, {latent_dim}, {hidden_dim})."
+            )
+        if not 0 <= rank < tp_size:
+            raise ValueError(f"rank must be in [0,{tp_size}), got {rank}")
+        if max_m < 1 or max_token_ctas < 1:
+            raise ValueError(
+                f"max_m ({max_m}) and max_token_ctas ({max_token_ctas}) must be >= 1"
+            )
+        self.rank = rank
+        self.tp_size = tp_size
+        self.latent_dim = latent_dim
+        self.hidden_dim = hidden_dim
+        self.shard_dim = hidden_dim // tp_size  # 896
+        self.shard_vectors = _WIDE_FLAT_SHARD_VECTORS  # 112
+        self.threads = _WIDE_FLAT_THREADS  # 448
+        self.warps = _WIDE_FLAT_WARPS  # 14
+        self.roles = 2
+        self.token_ctas = min(max_m, max_token_ctas)
+        self.fp32_internal = fp32_internal
+
+    @cute.jit
+    def __call__(
+        self,
+        latent_source: cute.Tensor,
+        gamma: cute.Tensor,
+        latent_output: cute.Tensor,
+        routed_workspace: cute.Tensor,
+        latent_flags: cute.Tensor,
+        latent_multicast_ptr: Int64,
+        shared_source: cute.Tensor,
+        shared_output: cute.Tensor,
+        shared_workspace: cute.Tensor,
+        shared_flags: cute.Tensor,
+        shared_peer_ptrs: cute.Tensor,
+        m: Int32,
+        epsilon: Float32,
+        stream: cuda.CUstream,
+    ):
+        grid_x = cutlass.min(m, Int32(self.token_ctas))
+        self.kernel(
+            latent_source,
+            gamma,
+            latent_output,
+            routed_workspace,
+            latent_flags,
+            latent_multicast_ptr,
+            shared_source,
+            shared_output,
+            shared_workspace,
+            shared_flags,
+            shared_peer_ptrs,
+            m,
+            epsilon,
+        ).launch(
+            grid=(grid_x, 1, self.roles),
+            block=(self.threads, 1, 1),
+            smem=_WIDE_FLAT_SMEM_FLOATS * 4,
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        latent_source: cute.Tensor,
+        gamma: cute.Tensor,
+        latent_output: cute.Tensor,
+        routed_workspace: cute.Tensor,
+        latent_flags: cute.Tensor,
+        latent_multicast_ptr: Int64,
+        shared_source: cute.Tensor,
+        shared_output: cute.Tensor,
+        shared_workspace: cute.Tensor,
+        shared_flags: cute.Tensor,
+        shared_peer_ptrs: cute.Tensor,
+        m: Int32,
+        epsilon: Float32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        token_cta, _, role = cute.arch.block_idx()
+        grid_x, _, _ = cute.arch.grid_dim()
+        smem = cutlass.memory.SmemAllocator()
+        smem_buf = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((_WIDE_FLAT_SMEM_FLOATS,)),
+            byte_alignment=16,
+        )
+
+        cute.arch.griddepcontrol_wait()
+
+        if role == Int32(0):
+            # ---------------- routed AllReduce + RMSNorm ----------------
+            current_index = cute.arch.load((latent_flags.iterator + 0).llvm_ptr, Uint32)
+            dirty_index = cute.arch.load((latent_flags.iterator + 1).llvm_ptr, Uint32)
+            bytes_per_buffer = cute.arch.load(
+                (latent_flags.iterator + 2).llvm_ptr, Uint32
+            )
+            dirty_num_stages = cute.arch.load(
+                (latent_flags.iterator + 3).llvm_ptr, Uint32
+            )
+            bytes_to_clear = cute.arch.load(
+                (latent_flags.iterator + 4).llvm_ptr, Uint32
+            )
+            current_elements = Int64(current_index) * (
+                Int64(bytes_per_buffer) // Int64(2)
+            )
+            dirty_elements = Int64(dirty_index) * (Int64(bytes_per_buffer) // Int64(2))
+
+            # Phase 1: blast all owned tokens out over NVLS multicast.
+            token = token_cta
+            while token < m:
+                element_offset = (
+                    Int64(token) * self.latent_dim + Int64(tidx) * VEC_BF16
+                )
+                local_ptr = cute.make_ptr(
+                    BFloat16,
+                    (latent_source.iterator + element_offset).llvm_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                local_packed = sanitize_negative_zero_u32x4(
+                    load_global_u32x4(local_ptr, volatile=False)
+                )
+                multicast_offset = (
+                    Int64(current_index) * Int64(bytes_per_buffer)
+                    + (
+                        (Int64(token) * self.tp_size + self.rank) * self.latent_dim
+                        + Int64(tidx) * VEC_BF16
+                    )
+                    * 2
+                )
+                stmc_bf16x8(
+                    latent_multicast_ptr + multicast_offset,
+                    local_packed,
+                )
+                token = token + grid_x
+
+            cute.arch.barrier()
+            if tidx == Int32(0):
+                red_async_release_gpu_add_u32(latent_flags.iterator + 8, Uint32(1))
+            cute.arch.griddepcontrol_launch_dependents()
+
+            # Phase 2: clear previous dirty generation while NVLink data flies.
+            if dirty_num_stages > Uint32(0):
+                clear_fragments = (
+                    Int64(bytes_to_clear) + PACKED_BYTES - 1
+                ) // PACKED_BYTES
+                global_tid = Int64(token_cta) * self.threads + Int64(tidx)
+                total_threads = Int64(grid_x) * self.threads
+                clear_idx = global_tid
+                while clear_idx < clear_fragments:
+                    clear_ptr = cute.make_ptr(
+                        BFloat16,
+                        (
+                            routed_workspace.iterator
+                            + dirty_elements
+                            + clear_idx * VEC_BF16
+                        ).llvm_ptr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    store_lamport_sentinel_128(clear_ptr)
+                    clear_idx = clear_idx + total_threads
+
+            # Phase 3: poll peers, deterministic FP32 sum, single-CTA RMSNorm.
+            gamma_ptr = cute.make_ptr(
+                BFloat16,
+                (gamma.iterator + Int64(tidx) * VEC_BF16).llvm_ptr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            gamma_packed = load_global_u32x4(gamma_ptr, volatile=False)
+            lane = cute.arch.lane_idx()
+            warp_idx = cute.arch.warp_idx()
+            rank_words = cute.make_rmem_tensor(
+                cute.make_layout((self.tp_size, 4), stride=(4, 1)), Uint32
+            )
+            accum = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+
+            token = token_cta
+            parity = Int32(0)
+            while token < m:
+                element_offset = (
+                    Int64(token) * self.latent_dim + Int64(tidx) * VEC_BF16
+                )
+                local_ptr = cute.make_ptr(
+                    BFloat16,
+                    (latent_source.iterator + element_offset).llvm_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                self_packed = load_global_u32x4(local_ptr, volatile=False)
+                for word in cutlass.range_constexpr(4):
+                    rank_words[self.rank, word] = self_packed[word]
+
+                valid = False
+                while not valid:
+                    valid = True
+                    for source_rank in cutlass.range_constexpr(self.tp_size):
+                        if cutlass.const_expr(source_rank != self.rank):
+                            remote_element = current_elements + (
+                                (Int64(token) * self.tp_size + source_rank)
+                                * self.latent_dim
+                                + Int64(tidx) * VEC_BF16
+                            )
+                            remote_ptr = cute.make_ptr(
+                                BFloat16,
+                                (routed_workspace.iterator + remote_element).llvm_ptr,
+                                cute.AddressSpace.gmem,
+                                assumed_align=16,
+                            )
+                            remote = load_global_u32x4(remote_ptr, volatile=True)
+                            for word in cutlass.range_constexpr(4):
+                                rank_words[source_rank, word] = remote[word]
+                            valid = valid & (not fragment_is_dirty(remote))
+
+                for element in cutlass.range_constexpr(VEC_BF16):
+                    accum[element] = Float32(0.0)
+                for source_rank in cutlass.range_constexpr(self.tp_size):
+                    values = packed_u32x4_to_bf16x8(
+                        rank_words[source_rank, None].load()
+                    ).to(Float32)
+                    for element in cutlass.range_constexpr(VEC_BF16):
+                        accum[element] = accum[element] + values[element]
+
+                if cutlass.const_expr(self.fp32_internal):
+                    norm_input = accum.load()
+                    norm_square = norm_input * norm_input
+                else:
+                    norm_input_bf16 = accum.load().to(BFloat16)
+                    norm_input = norm_input_bf16.to(Float32)
+                    norm_square = (norm_input_bf16 * norm_input_bf16).to(Float32)
+
+                thread_sum = norm_square.reduce(
+                    cute.ReductionOp.ADD,
+                    init_val=Float32(0.0),
+                    reduction_profile=0,
+                )
+                warp_sum = thread_sum
+                for offset in cutlass.range_constexpr(16, 0, -1):
+                    if cutlass.const_expr(offset in (16, 8, 4, 2, 1)):
+                        warp_sum = warp_sum + cute.arch.shuffle_sync_bfly(
+                            warp_sum,
+                            offset=offset,
+                            mask=-1,
+                            mask_and_clamp=31,
+                        )
+                warp_base = parity * Int32(self.warps)
+                if lane == Int32(0):
+                    smem_buf[warp_base + warp_idx] = warp_sum
+                cute.arch.barrier()
+
+                full_sum = Float32(0.0)
+                for w in cutlass.range_constexpr(_WIDE_FLAT_WARPS):
+                    full_sum = full_sum + smem_buf[warp_base + Int32(w)]
+
+                inv_rms = cute.math.rsqrt(
+                    full_sum / Float32(self.latent_dim) + epsilon, fastmath=True
+                )
+                gamma_values = packed_u32x4_to_bf16x8(gamma_packed).to(Float32)
+                result = (norm_input * inv_rms * gamma_values).to(BFloat16)
+                store_global_u32x4(
+                    Int64((latent_output.iterator + element_offset).toint()),
+                    bf16x8_to_packed_u32x4(result),
+                    volatile=False,
+                )
+                token = token + grid_x
+                parity = parity ^ Int32(1)
+
+            if token_cta == Int32(0) and tidx == Int32(0):
+                access_counter = latent_flags.iterator + 8
+                arrived = load_acquire_gpu_u32(access_counter)
+                while arrived < Uint32(grid_x):
+                    arrived = load_acquire_gpu_u32(access_counter)
+                next_index = (current_index + Uint32(1)) % Uint32(LAMPORT_GENERATIONS)
+                actual_bytes = Uint32(m) * Uint32(self.tp_size * self.latent_dim * 2)
+                cute.arch.store((latent_flags.iterator + 0).llvm_ptr, next_index)
+                cute.arch.store((latent_flags.iterator + 1).llvm_ptr, current_index)
+                cute.arch.store(
+                    (latent_flags.iterator + 2).llvm_ptr,
+                    bytes_per_buffer,
+                )
+                cute.arch.store((latent_flags.iterator + 3).llvm_ptr, Uint32(1))
+                cute.arch.store((latent_flags.iterator + 4).llvm_ptr, actual_bytes)
+                for index in cutlass.range_constexpr(5, 8):
+                    cute.arch.store(
+                        (latent_flags.iterator + index).llvm_ptr,
+                        Uint32(0),
+                    )
+                cute.arch.store(access_counter.llvm_ptr, Uint32(0))
+        else:
+            # ---------------- shared ReduceScatter ----------------
+            sub = tidx // Int32(_WIDE_FLAT_SHARD_VECTORS)
+            vec = tidx - sub * Int32(_WIDE_FLAT_SHARD_VECTORS)
+
+            current_index = cute.arch.load((shared_flags.iterator + 0).llvm_ptr, Uint32)
+            dirty_index = cute.arch.load((shared_flags.iterator + 1).llvm_ptr, Uint32)
+            bytes_per_buffer = cute.arch.load(
+                (shared_flags.iterator + 2).llvm_ptr, Uint32
+            )
+            dirty_num_stages = cute.arch.load(
+                (shared_flags.iterator + 3).llvm_ptr, Uint32
+            )
+            bytes_to_clear = cute.arch.load(
+                (shared_flags.iterator + 4).llvm_ptr, Uint32
+            )
+            current_elements = Int64(current_index) * (
+                Int64(bytes_per_buffer) // Int64(2)
+            )
+            dirty_elements = Int64(dirty_index) * (Int64(bytes_per_buffer) // Int64(2))
+
+            dest0 = sub
+            dest1 = sub + Int32(_WIDE_FLAT_SUBGROUPS)
+            peer_base_0 = cute.arch.load(
+                (shared_peer_ptrs.iterator + dest0).llvm_ptr, Int64
+            )
+            peer_base_1 = cute.arch.load(
+                (shared_peer_ptrs.iterator + dest1).llvm_ptr, Int64
+            )
+
+            # Phase 1: blast all 8 shards for every owned token to peers.
+            token = token_cta
+            while token < m:
+                dst_element = current_elements + (
+                    (Int64(token) * self.tp_size + self.rank) * self.shard_dim
+                    + Int64(vec) * VEC_BF16
+                )
+                src_element_0 = (
+                    Int64(token) * self.hidden_dim
+                    + Int64(dest0) * self.shard_dim
+                    + Int64(vec) * VEC_BF16
+                )
+                src_ptr_0 = cute.make_ptr(
+                    BFloat16,
+                    (shared_source.iterator + src_element_0).llvm_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                packed_0 = sanitize_negative_zero_u32x4(
+                    load_global_u32x4(src_ptr_0, volatile=False)
+                )
+                store_global_u32x4(
+                    peer_base_0 + dst_element * 2,
+                    packed_0,
+                    volatile=False,
+                )
+
+                src_element_1 = (
+                    Int64(token) * self.hidden_dim
+                    + Int64(dest1) * self.shard_dim
+                    + Int64(vec) * VEC_BF16
+                )
+                src_ptr_1 = cute.make_ptr(
+                    BFloat16,
+                    (shared_source.iterator + src_element_1).llvm_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                packed_1 = sanitize_negative_zero_u32x4(
+                    load_global_u32x4(src_ptr_1, volatile=False)
+                )
+                store_global_u32x4(
+                    peer_base_1 + dst_element * 2,
+                    packed_1,
+                    volatile=False,
+                )
+                token = token + grid_x
+
+            cute.arch.barrier()
+            if tidx == Int32(0):
+                red_async_release_gpu_add_u32(shared_flags.iterator + 8, Uint32(1))
+            cute.arch.griddepcontrol_launch_dependents()
+
+            # Phase 2: clear previous dirty generation while NVLink data flies.
+            if dirty_num_stages > Uint32(0):
+                clear_fragments = (
+                    Int64(bytes_to_clear) + PACKED_BYTES - 1
+                ) // PACKED_BYTES
+                global_tid = Int64(token_cta) * self.threads + Int64(tidx)
+                total_threads = Int64(grid_x) * self.threads
+                clear_idx = global_tid
+                while clear_idx < clear_fragments:
+                    clear_ptr = cute.make_ptr(
+                        BFloat16,
+                        (
+                            shared_workspace.iterator
+                            + dirty_elements
+                            + clear_idx * VEC_BF16
+                        ).llvm_ptr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    store_lamport_sentinel_128(clear_ptr)
+                    clear_idx = clear_idx + total_threads
+
+            # Phase 3: all 4 subgroups cooperatively poll & reduce 2 ranks each
+            # into bank-conflict-free SoA SMEM (2, 4, 8, 112), then sub==0
+            # finishes the deterministic 4-way FP32 sum and stores shared_output.
+            r0 = sub * Int32(2)
+            pair_words = cute.make_rmem_tensor(
+                cute.make_layout((2, 4), stride=(4, 1)), Uint32
+            )
+            accum = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+
+            token = token_cta
+            parity = Int32(0)
+            while token < m:
+                valid = False
+                while not valid:
+                    valid = True
+                    for pair_slot in cutlass.range_constexpr(2):
+                        src_rank = r0 + Int32(pair_slot)
+                        remote_element = current_elements + (
+                            (Int64(token) * self.tp_size + Int64(src_rank))
+                            * self.shard_dim
+                            + Int64(vec) * VEC_BF16
+                        )
+                        remote_ptr = cute.make_ptr(
+                            BFloat16,
+                            (shared_workspace.iterator + remote_element).llvm_ptr,
+                            cute.AddressSpace.gmem,
+                            assumed_align=16,
+                        )
+                        remote = load_global_u32x4(remote_ptr, volatile=True)
+                        for word in cutlass.range_constexpr(4):
+                            pair_words[pair_slot, word] = remote[word]
+                        valid = valid & (not fragment_is_dirty(remote))
+
+                v0 = packed_u32x4_to_bf16x8(pair_words[0, None].load()).to(Float32)
+                v1 = packed_u32x4_to_bf16x8(pair_words[1, None].load()).to(Float32)
+                pbase = parity * Int32(
+                    _WIDE_FLAT_SUBGROUPS * VEC_BF16 * _WIDE_FLAT_SHARD_VECTORS
+                )
+                sub_base = pbase + sub * Int32(VEC_BF16 * _WIDE_FLAT_SHARD_VECTORS)
+                for element in cutlass.range_constexpr(VEC_BF16):
+                    smem_buf[
+                        sub_base + Int32(element * _WIDE_FLAT_SHARD_VECTORS) + vec
+                    ] = v0[element] + v1[element]
+                cute.arch.barrier()
+
+                if sub == Int32(0):
+                    for element in cutlass.range_constexpr(VEC_BF16):
+                        s0 = smem_buf[
+                            pbase + Int32(element * _WIDE_FLAT_SHARD_VECTORS) + vec
+                        ]
+                        s1 = smem_buf[
+                            pbase
+                            + Int32((VEC_BF16 + element) * _WIDE_FLAT_SHARD_VECTORS)
+                            + vec
+                        ]
+                        s2 = smem_buf[
+                            pbase
+                            + Int32((2 * VEC_BF16 + element) * _WIDE_FLAT_SHARD_VECTORS)
+                            + vec
+                        ]
+                        s3 = smem_buf[
+                            pbase
+                            + Int32((3 * VEC_BF16 + element) * _WIDE_FLAT_SHARD_VECTORS)
+                            + vec
+                        ]
+                        accum[element] = (s0 + s1) + (s2 + s3)
+                    result = accum.load().to(BFloat16)
+                    output_element = (
+                        Int64(token) * self.hidden_dim
+                        + self.rank * self.shard_dim
+                        + Int64(vec) * VEC_BF16
+                    )
+                    store_global_u32x4(
+                        Int64((shared_output.iterator + output_element).toint()),
+                        bf16x8_to_packed_u32x4(result),
+                        volatile=False,
+                    )
+                token = token + grid_x
+                parity = parity ^ Int32(1)
+
+            if token_cta == Int32(0) and tidx == Int32(0):
+                access_counter = shared_flags.iterator + 8
+                arrived = load_acquire_gpu_u32(access_counter)
+                while arrived < Uint32(grid_x):
+                    arrived = load_acquire_gpu_u32(access_counter)
+                next_index = (current_index + Uint32(1)) % Uint32(LAMPORT_GENERATIONS)
+                actual_bytes = Uint32(m) * Uint32(self.tp_size * self.shard_dim * 2)
+                cute.arch.store((shared_flags.iterator + 0).llvm_ptr, next_index)
+                cute.arch.store((shared_flags.iterator + 1).llvm_ptr, current_index)
+                cute.arch.store(
+                    (shared_flags.iterator + 2).llvm_ptr,
+                    bytes_per_buffer,
+                )
+                cute.arch.store((shared_flags.iterator + 3).llvm_ptr, Uint32(1))
+                cute.arch.store((shared_flags.iterator + 4).llvm_ptr, actual_bytes)
+                for index in cutlass.range_constexpr(5, 8):
+                    cute.arch.store(
+                        (shared_flags.iterator + index).llvm_ptr,
+                        Uint32(0),
+                    )
+                cute.arch.store(access_counter.llvm_ptr, Uint32(0))
+
+
+def _wide_flat_compile_key(
+    rank: int,
+    tp_size: int,
+    latent_dim: int,
+    hidden_dim: int,
+    max_m: int,
+    max_token_ctas: int,
+    fp32_internal: bool,
+):
+    return (
+        torch.accelerator.current_device_index(),
+        rank,
+        tp_size,
+        latent_dim,
+        hidden_dim,
+        max_m,
+        max_token_ctas,
+        fp32_internal,
+    )
+
+
+def _wide_flat_runtime_args(
+    latent_source: torch.Tensor,
+    gamma: torch.Tensor,
+    latent_output: torch.Tensor,
+    routed_workspace: torch.Tensor,
+    routed_flags: torch.Tensor,
+    routed_multicast_ptr: int,
+    shared_source: torch.Tensor,
+    shared_output: torch.Tensor,
+    shared_workspace: torch.Tensor,
+    shared_flags: torch.Tensor,
+    shared_peer_ptrs: torch.Tensor,
+    rms_eps: float,
+):
+    return (
+        to_cute_dynamic_m(latent_source, mode=0, assumed_align=16),
+        to_cute(gamma, 16),
+        to_cute(latent_output, 16),
+        _routed_workspace_cute(routed_workspace),
+        to_cute(routed_flags, 16),
+        Int64(routed_multicast_ptr),
+        to_cute_dynamic_m(shared_source, mode=0, assumed_align=16),
+        to_cute(shared_output, 16),
+        to_cute(shared_workspace, 16),
+        to_cute(shared_flags, 16),
+        to_cute(shared_peer_ptrs, 16),
+        Int32(shared_source.shape[0]),
+        Float32(rms_eps),
+        cuda.CUstream(torch.cuda.current_stream(latent_source.device).cuda_stream),
+    )
+
+
+def compile_wide_flat_kernel(
+    *,
+    rank: int,
+    tp_size: int,
+    latent_dim: int,
+    hidden_dim: int,
+    max_m: int,
+    max_token_ctas: int,
+    latent_output: torch.Tensor,
+    routed_workspace: torch.Tensor,
+    routed_flags: torch.Tensor,
+    routed_multicast_ptr: int,
+    shared_output: torch.Tensor,
+    shared_workspace: torch.Tensor,
+    shared_flags: torch.Tensor,
+    shared_peer_ptrs: torch.Tensor,
+    rms_eps: float,
+    fp32_internal: bool,
+) -> None:
+    key = _wide_flat_compile_key(
+        rank,
+        tp_size,
+        latent_dim,
+        hidden_dim,
+        max_m,
+        max_token_ctas,
+        fp32_internal,
+    )
+    if key in _WIDE_FLAT_COMPILED:
+        return
+    device = latent_output.device
+    latent = torch.empty((max_m, latent_dim), dtype=torch.bfloat16, device=device)
+    gamma = torch.empty((latent_dim,), dtype=torch.bfloat16, device=device)
+    shared = torch.empty((max_m, hidden_dim), dtype=torch.bfloat16, device=device)
+    kernel = WideFlatAllReduceRMSNormWithReduceScatter(
+        rank=rank,
+        tp_size=tp_size,
+        latent_dim=latent_dim,
+        hidden_dim=hidden_dim,
+        max_m=max_m,
+        max_token_ctas=max_token_ctas,
+        fp32_internal=fp32_internal,
+    )
+    _WIDE_FLAT_COMPILED[key] = cute.compile(
+        kernel,
+        *_wide_flat_runtime_args(
+            latent,
+            gamma,
+            latent_output,
+            routed_workspace,
+            routed_flags,
+            routed_multicast_ptr,
+            shared,
+            shared_output,
+            shared_workspace,
+            shared_flags,
+            shared_peer_ptrs,
+            rms_eps,
+        ),
+    )
+
+
+def launch_wide_flat(
+    latent_source: torch.Tensor,
+    gamma: torch.Tensor,
+    latent_output: torch.Tensor,
+    routed_workspace: torch.Tensor,
+    routed_flags: torch.Tensor,
+    routed_multicast_ptr: int,
+    shared_source: torch.Tensor,
+    shared_output: torch.Tensor,
+    shared_workspace: torch.Tensor,
+    shared_flags: torch.Tensor,
+    shared_peer_ptrs: torch.Tensor,
+    rms_eps: float,
+    *,
+    rank: int,
+    tp_size: int,
+    latent_dim: int,
+    hidden_dim: int,
+    max_m: int,
+    max_token_ctas: int,
+    fp32_internal: bool,
+) -> None:
+    compile_wide_flat_kernel(
+        rank=rank,
+        tp_size=tp_size,
+        latent_dim=latent_dim,
+        hidden_dim=hidden_dim,
+        max_m=max_m,
+        max_token_ctas=max_token_ctas,
+        latent_output=latent_output,
+        routed_workspace=routed_workspace,
+        routed_flags=routed_flags,
+        routed_multicast_ptr=routed_multicast_ptr,
+        shared_output=shared_output,
+        shared_workspace=shared_workspace,
+        shared_flags=shared_flags,
+        shared_peer_ptrs=shared_peer_ptrs,
+        rms_eps=rms_eps,
+        fp32_internal=fp32_internal,
+    )
+    _WIDE_FLAT_COMPILED[
+        _wide_flat_compile_key(
+            rank,
+            tp_size,
+            latent_dim,
+            hidden_dim,
+            max_m,
+            max_token_ctas,
+            fp32_internal,
+        )
+    ](
+        *_wide_flat_runtime_args(
+            latent_source,
+            gamma,
+            latent_output,
+            routed_workspace,
+            routed_flags,
+            routed_multicast_ptr,
+            shared_source,
+            shared_output,
+            shared_workspace,
+            shared_flags,
+            shared_peer_ptrs,
+            rms_eps,
+        )
+    )
 
 
 def _routed_workspace_cute(workspace: torch.Tensor):
@@ -1146,6 +1869,7 @@ class CollectiveKernel:
         rms_eps: float,
         fp32_internal: bool,
         top_k: int = 0,
+        wide_flat_min_m: int = 0,
     ) -> None:
         validate_shape(
             tp_size=tp_size,
@@ -1178,6 +1902,20 @@ class CollectiveKernel:
             and torch.cuda.get_device_capability(device)[0] == 10
             else 0
         )
+        wide_flat_eligible = (
+            wide_flat_min_m > 0
+            and max_m >= wide_flat_min_m
+            and (tp_size, latent_dim, hidden_dim) == (8, 3584, 7168)
+            and top_k == 0
+        )
+        self._wide_flat_min_m = wide_flat_min_m if wide_flat_eligible else 0
+        if self._wide_flat_min_m:
+            sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+            # Cap grid_x <= sm_count // 2 so total CTAs (2 * grid_x <= sm_count)
+            # are guaranteed simultaneously resident on all ranks (zero deadlock).
+            self._wide_flat_token_ctas = min(max_m, max(1, sm_count // 2))
+        else:
+            self._wide_flat_token_ctas = 0
 
         bytes_per_routed_buffer = max_m * tp_size * latent_dim * 2
         routed_bytes = LAMPORT_GENERATIONS * bytes_per_routed_buffer
@@ -1293,6 +2031,25 @@ class CollectiveKernel:
                     fp32_internal=fp32_internal,
                     top_k=top_k,
                 )
+                if self._wide_flat_min_m:
+                    compile_wide_flat_kernel(
+                        rank=rank,
+                        tp_size=tp_size,
+                        latent_dim=latent_dim,
+                        hidden_dim=hidden_dim,
+                        max_m=max_m,
+                        max_token_ctas=self._wide_flat_token_ctas,
+                        latent_output=self._latent_output,
+                        routed_workspace=self._routed_workspace,
+                        routed_flags=self._routed_flags,
+                        routed_multicast_ptr=self._routed_multicast_ptr,
+                        shared_output=self._shared_output,
+                        shared_workspace=self._shared_workspace,
+                        shared_flags=self._shared_flags,
+                        shared_peer_ptrs=self._shared_peer_ptrs,
+                        rms_eps=self.rms_eps,
+                        fp32_internal=fp32_internal,
+                    )
             dist.barrier(group=group, device_ids=[device.index])
 
     def __call__(
@@ -1372,6 +2129,34 @@ class CollectiveKernel:
                 )
         if not 1 <= m <= self.max_m:
             raise ValueError(f"runtime M={m} must be in [1, {self.max_m}]")
+
+        if self._wide_flat_min_m and m >= self._wide_flat_min_m:
+            with torch.accelerator.device_index(device.index):
+                launch_wide_flat(
+                    gemm2_permuted,
+                    gamma,
+                    self._latent_output,
+                    self._routed_workspace,
+                    self._routed_flags,
+                    self._routed_multicast_ptr,
+                    shared_source,
+                    self._shared_output,
+                    self._shared_workspace,
+                    self._shared_flags,
+                    self._shared_peer_ptrs,
+                    self.rms_eps,
+                    rank=self.rank,
+                    tp_size=self.tp_size,
+                    latent_dim=self.latent_dim,
+                    hidden_dim=self.hidden_dim,
+                    max_m=self.max_m,
+                    max_token_ctas=self._wide_flat_token_ctas,
+                    fp32_internal=self.fp32_internal,
+                )
+            return (
+                self._latent_output[:m],
+                self._shared_shard,
+            )
 
         launch_max_m = self.max_m
         launch_token_ctas = self.max_token_ctas

@@ -7,9 +7,13 @@ def batch_table(spec):
     """Per-batch table of integers ("1-2:96,3-8:120"), tuples ("16:64.16.4.8") or names
     ("16-64:trtllm"); later entries override earlier ones."""
     table = {}
-    for item in filter(None, spec.split(",")):
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
         span, value = item.split(":")
-        lo, _, hi = span.partition("-")
+        lo, _, hi = span.strip().partition("-")
+        value = value.strip()
         if "." in value:
             value = tuple(map(int, value.split(".")))
         elif value.lstrip("-").isdigit():

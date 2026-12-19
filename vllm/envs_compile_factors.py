@@ -386,8 +386,40 @@ COMPILE_FACTORS: dict[str, str] = {
     "F8_128x4 swizzled MXFP8 fusion in AttnRes.",
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "Opt-in Kimi-K3 SP latent-MoE deferred "
     "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2).",
+    "VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX": "Opt-in B300 Kimi-K3 DCP=1 wide "
+    "specialized attention token cap override (0 keeps default).",
+    "VLLM_KIMI_K3_B300_WIDE_MOE_MAX": "Opt-in B300 Kimi-K3 DCP=1 WideMoE "
+    "token cap override (0 keeps default).",
+    "VLLM_KIMI_K3_B300_SHARDED_MARKOV_MAX_REQS": "Opt-in B300 Kimi-K3 DSpark "
+    "ShardedMarkov max concurrent requests cap (default 64).",
+    "VLLM_KIMI_K3_B300_FP8_DS_MLA_FUSED_INDEXER": "Opt-in B300 Kimi-K3 "
+    "fp8_ds_mla DCP=1 2-kernel PDL FusedIndexer enablement.",
+    "VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY": "Opt-in B300 Kimi-K3 "
+    "fp8_ds_mla Split Query (QueryNorm + Q_B + MlaAbsorb) enablement.",
+    "VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK": "Opt-in B300 Kimi-K3 DCP>1 unlock "
+    "for WideAttention / DcpBox / WideMoE caps past ATTENTION_MAX=480.",
     "VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE": "Opt-in B300 Kimi-K3 DSA "
     "indexer logits dtype override (bfloat16/float32).",
+    "VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT": "Opt-in B300 Kimi-K3 WideMoE "
+    "trtllm sharded front + WidePublish NVLink multicast path.",
+    "VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2": "Opt-in B300 Kimi-K3 KDA fused "
+    "warp-specialized kernel for q=2/3 wide batches.",
+    "VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE": "Opt-in B300 Kimi-K3 DCP=8 "
+    "fp8_ds_mla single-round NVLink LL64 TopkExchange.",
+    "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX": "Opt-in B300 Kimi-K3 "
+    "WideMoE.tail() KimiK3LatentMoETailOp fused max token cap override.",
+    "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": "Opt-in B300 Kimi-K3 WideMoE "
+    "routed-expert spec/trtllm batch-range crossover table override.",
+    "VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER": "Opt-in B300 Kimi-K3 "
+    "ShardedMarkov fused sharded logits scatter & wide Lamport exchange.",
+    "VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD": "Opt-in scheduler guard "
+    "deferring pad_spec_decode admissions that cross dynamic_sd_lookup rungs.",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS": "Opt-in B300 Kimi-K3 "
+    "DCP=8 TopkExchange 2-warp/rank digits histogram max-row cap.",
+    "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES": "Opt-in B300 Kimi-K3 "
+    "WideMoE tail direct Lamport fusion into next-layer ClusterAttnRes.",
+    "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": "Optional B300 Kimi-K3 wide "
+    "KimiK3LatentMoETailOp collective/GEMM tiler schedule override.",
     "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
     "minimum-M cutoff override for E <= 32.",
     "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "

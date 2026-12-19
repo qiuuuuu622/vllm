@@ -36,13 +36,22 @@ import torch
 from cutlass import Float32
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.platforms import current_platform
 
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import poll, rearm
@@ -72,6 +81,115 @@ from .experts import (
 )
 from .experts_runtime import scratch as expert_scratch
 from .front import WIDTH, RouteSitu, compile_route
+
+logger = init_logger(__name__)
+
+_SHARDED_FRONT_EXPERTS = 896
+_SHARDED_FRONT_LATENT = 3584
+_SHARDED_FRONT_HIDDEN = 7168
+_VALID_WIDE_MOE_ENGINES = frozenset(("spec", "trtllm"))
+
+
+def _wide_moe_engines_spec() -> str:
+    override = envs.VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES
+    return override if override else ENGINES
+
+
+def _wide_moe_engine_table() -> dict[int, str]:
+    spec = _wide_moe_engines_spec()
+    table = batch_table(spec)
+    invalid = sorted(
+        {name for name in table.values() if name not in _VALID_WIDE_MOE_ENGINES}
+    )
+    if invalid:
+        raise ValueError(
+            "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES contains unsupported engines "
+            f"{invalid}; expected only {sorted(_VALID_WIDE_MOE_ENGINES)}."
+        )
+    return table
+
+
+def _wide_tail_fusion_cap(module, tp: int, batches) -> int:
+    """Fail-closed max batch eligible for KimiK3LatentMoETailOp in WideMoE.tail()."""
+    env_cap = envs.VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX
+    if env_cap <= 0:
+        return 0
+    eligible = [int(b) for b in batches if 0 < int(b) <= env_cap]
+    if not eligible:
+        return 0
+    if tp not in (8, 16):
+        return 0
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ):
+        return 0
+    vllm_config = get_current_vllm_config()
+    if vllm_config.parallel_config.use_ubatching:
+        return 0
+    if (
+        get_symmetric_memory_topology(get_tp_group().cpu_group)
+        is SymmetricMemoryTopology.UNSUPPORTED
+    ):
+        return 0
+    up_proj = getattr(module, "routed_expert_up_proj", None)
+    norm = getattr(module, "routed_expert_norm", None)
+    if up_proj is None or norm is None:
+        return 0
+    if not isinstance(getattr(up_proj, "quant_method", None), UnquantizedLinearMethod):
+        return 0
+    if getattr(up_proj, "bias", None) is not None:
+        return 0
+    up_w = getattr(up_proj, "weight", None)
+    norm_w = getattr(norm, "weight", None)
+    if up_w is None or norm_w is None:
+        return 0
+    if (
+        tuple(up_w.shape) != (_SHARDED_FRONT_HIDDEN, _SHARDED_FRONT_LATENT)
+        or up_w.dtype != torch.bfloat16
+        or not up_w.is_contiguous()
+    ):
+        return 0
+    if (
+        tuple(norm_w.shape) != (_SHARDED_FRONT_LATENT,)
+        or norm_w.dtype != torch.bfloat16
+        or not norm_w.is_contiguous()
+    ):
+        return 0
+    return max(eligible)
+
+
+def _can_use_trtllm_sharded_front(module, tp: int) -> bool:
+    """Fail-closed eligibility check for B300 WideMoE `trtllm` sharded front."""
+    if not envs.VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT:
+        return False
+    if tp not in (8, 16) or _SHARDED_FRONT_EXPERTS % tp or _SHARDED_FRONT_LATENT % tp:
+        return False
+    gate = getattr(module, "gate", None)
+    down = getattr(module, "routed_expert_down_proj", None)
+    if gate is None or down is None:
+        return False
+    if not (
+        isinstance(getattr(gate, "quant_method", None), UnquantizedLinearMethod)
+        and isinstance(getattr(down, "quant_method", None), UnquantizedLinearMethod)
+    ):
+        return False
+    if (
+        getattr(gate, "bias", None) is not None
+        or getattr(down, "bias", None) is not None
+    ):
+        return False
+    if getattr(gate, "out_dtype", None) not in (None, torch.float32):
+        return False
+    gw, dw = getattr(gate, "weight", None), getattr(down, "weight", None)
+    if gw is None or dw is None:
+        return False
+    return (
+        tuple(gw.shape) == (_SHARDED_FRONT_EXPERTS, _SHARDED_FRONT_HIDDEN)
+        and tuple(dw.shape) == (_SHARDED_FRONT_LATENT, _SHARDED_FRONT_HIDDEN)
+        and gw.dtype == torch.bfloat16
+        and dw.dtype == torch.bfloat16
+    )
 
 
 def wide_batches(batches):
@@ -106,8 +224,17 @@ ROUTING = "65-1024:sharded"
 def engine(batch, defers):
     """'spec' or 'trtllm' for `batch` (`defers`: the stock experts would leave
     this batch unfinalized)."""
-    name = batch_table(ENGINES).get(batch, "spec")
-    return "spec" if defers else name
+    name = _wide_moe_engine_table().get(batch, "spec")
+    if defers:
+        if name == "trtllm" and envs.VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES:
+            logger.info_once(
+                "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES requested 'trtllm' at "
+                "batch=%d, but stock routed experts defer/cannot run "
+                "monolithically for this batch; falling back to 'spec'.",
+                batch,
+            )
+        return "spec"
+    return name
 
 
 @cute.jit
@@ -268,6 +395,78 @@ def compile_publish(batch, n, valid, shard, device):
         )
 
 
+class WideUnpackTrtllm:
+    """Poll and re-arm every 16-byte fragment of `WidePublish`'s sharded-front
+    mailbox row `[1, cap, 3584 + 2 * 896]`, unpacking contiguous BF16
+    `latent [batch, 3584]` and FP32 `logits [batch, 896]` (passed as int32 view)
+    for `routed.forward_monolithic`.
+
+    One 256-thread CTA per token covers all 448 latent fragments (0..3583 BF16)
+    and all 224 logit fragments (3584..5375 BF16) so every Lamport slot written
+    by `WidePublish` is polled and re-armed on every replay.
+    """
+
+    def __init__(self, batch: int):
+        self.batch = batch
+
+    @cute.jit
+    def __call__(self, mailbox, latent, logits, s):
+        launch(self.kernel, (mailbox, latent, logits, s), self.batch, 256)
+
+    @cute.kernel
+    def kernel(self, args):
+        mailbox, latent, logits = args
+        tid = cute.arch.thread_idx()[0]
+        token = cute.arch.block_idx()[0]
+        cute.arch.griddepcontrol_wait()
+        row_base = mailbox.iterator + cutlass.Int64(token) * mailbox.shape[2]
+        lat_base = row_base + tid * 8
+        if tid < 192:  # chunks tid and tid + 256 (448 chunks of 8 BF16)
+            got = poll(lat_base, 2048, 2)
+            for i in cutlass.range_constexpr(2):
+                rearm(lat_base + i * 2048)
+                words = tuple(got[i, k] for k in range(4))
+                store_words(
+                    latent.iterator
+                    + cutlass.Int64(token) * _SHARDED_FRONT_LATENT
+                    + (tid + 256 * i) * 8,
+                    words,
+                )
+        else:
+            got = poll(lat_base, 2048, 1)
+            rearm(lat_base)
+            words = tuple(got[0, k] for k in range(4))
+            store_words(
+                latent.iterator
+                + cutlass.Int64(token) * _SHARDED_FRONT_LATENT
+                + tid * 8,
+                words,
+            )
+        if tid < 224:  # 224 chunks of 4 FP32 = 896 router logits
+            log_base = row_base + _SHARDED_FRONT_LATENT + tid * 8
+            got = poll(log_base, 0, 1)
+            rearm(log_base)
+            words = tuple(got[0, k] for k in range(4))
+            store_words(
+                logits.iterator
+                + cutlass.Int64(token) * _SHARDED_FRONT_EXPERTS
+                + tid * 4,
+                words,
+            )
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@functools.cache
+def compile_trtllm_unpack(batch, device, rows):
+    args = (
+        fake((1, rows, _SHARDED_FRONT_LATENT + 2 * _SHARDED_FRONT_EXPERTS)),
+        fake((batch, _SHARDED_FRONT_LATENT)),
+        fake((batch, _SHARDED_FRONT_EXPERTS), None, cutlass.Int32),
+    )
+    with torch.accelerator.device_index(device):
+        return cute.compile(WideUnpackTrtllm(batch), *args, make_fake_stream())
+
+
 @functools.cache
 def compile_sharded_route(batch, renorm, tp, device, rows, padded=False):
     f32, i32, u8 = cutlass.Float32, cutlass.Int32, cutlass.Uint8
@@ -357,6 +556,9 @@ class WideScratch:
         self.expanded = empty((0, 3584))  # the spec engine's rows (``reserve``)
         self.bound = False
         self.latent = empty((cap, 3584))  # this rank's routed latent partial
+        self.trtllm_latent = empty((0, 3584))
+        self.trtllm_logits = empty((0, 896), torch.float32)
+        self.trtllm_bound = False
         self.experts = expert_scratch(tp, self.device, wide=True)
         h = 6144 // tp  # RouteSitu's (unused) SiTU-role arguments
         self.unused: tuple = (empty((1, 64, WIDTH)), empty((cap, 3584)))
@@ -380,6 +582,21 @@ class WideScratch:
         self.bound = True
         return self.expanded[: batch * 16]
 
+    def reserve_trtllm(self, batch):
+        """Lazily size static BF16 latent + FP32 logits scratch for sharded-front
+        `trtllm` wide MoE batches (zero overhead when the opt-in env is off)."""
+        if self.trtllm_latent.shape[0] < batch:
+            if self.trtllm_bound:
+                raise RuntimeError("wide MoE trtllm buffers grown after binding")
+            self.trtllm_latent = self.empty((batch, _SHARDED_FRONT_LATENT))
+            self.trtllm_logits = self.empty(
+                (batch, _SHARDED_FRONT_EXPERTS), torch.float32
+            )
+
+    def trtllm_buffers(self, batch):
+        self.trtllm_bound = True
+        return self.trtllm_latent[:batch], self.trtllm_logits[:batch]
+
 
 class WideMoE:
     """One MoE layer's wide provider over the stock module's weights and the layer's
@@ -398,7 +615,36 @@ class WideMoE:
         shard = up.shape[0] // tp
         self.columns, self.rank = (rank * shard, shard), rank
         self.up = up.narrow(0, rank * shard, shard)  # this rank's output columns
+        self.up_full = up
         self.norm = module.routed_expert_norm
+        self.tail_op = None
+        tail_cap = _wide_tail_fusion_cap(module, tp, state.batches)
+        if tail_cap > 0:
+            from vllm.models.kimi_k3.nvidia.ops.latent_moe_tail import (
+                KimiK3LatentMoETailOp,
+            )
+
+            self.tail_op = KimiK3LatentMoETailOp.initialize(
+                hidden_size=_SHARDED_FRONT_HIDDEN,
+                latent_size=_SHARDED_FRONT_LATENT,
+                dtype=self.norm.weight.dtype,
+                device=state.device,
+                rms_eps=self.norm.variance_epsilon,
+                experts_per_token=0,
+                max_num_tokens=tail_cap,
+                skinny_max_m=0,
+                tail_schedule=envs.VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE,
+            )
+            self.tail_op._up_projection.compile_dynamic()
+            logger.info_once(
+                "Kimi K3.1 WideMoE fused latent-MoE tail enabled "
+                "(tp=%d, max_num_tokens=%d, schedule=%s, copy=%dx%d)",
+                tp,
+                tail_cap,
+                self.tail_op.contract.tail_schedule or "legacy",
+                self.tail_op.contract.lamport_copy_ctas,
+                self.tail_op.contract.lamport_copy_threads,
+            )
         self.routed = routed = module.experts.routed_experts
         monolithic = getattr(routed.quant_method, "is_monolithic", False)
         bias = to_cute(module.gate.e_score_correction_bias)
@@ -414,11 +660,50 @@ class WideMoE:
             if names[b] == "spec" and self.shared.get(b) == "beside":
                 experts.grids[b] = BESIDE_GRID
         state.reserve(max((b for b, n in names.items() if n == "spec"), default=0))
+        trtllm_sharded = _can_use_trtllm_sharded_front(module, tp)
+        if trtllm_sharded:
+            max_trtllm = max((b for b, n in names.items() if n == "trtllm"), default=0)
+            if max_trtllm > 0:
+                state.reserve_trtllm(max_trtllm)
         for b in state.batches:
             name = names[b]
             ids, weights = state.ids[:b], state.weights[:b]
             if name == "trtllm":
-                self.plans[b] = (name,)
+                if trtllm_sharded and b <= state.mailbox.buffer.shape[1]:
+                    if packed is None:
+                        from ...runtime.providers import pack_front
+
+                        packed = pack_front(module, rank, tp)
+                    self.packed = packed
+                    n = packed.shape[0]
+                    valid = _SHARDED_FRONT_EXPERTS // tp
+                    shard = _SHARDED_FRONT_LATENT // tp
+                    publish = compile_publish(b, n, valid, shard, dev)
+                    rows = state.mailbox.buffer.shape[1]
+                    unpack = compile_trtllm_unpack(b, dev, rows)
+                    box = to_cute(state.mailbox.buffer), cutlass.Int64(state.mailbox.mc)
+                    latent_out, logits_out = state.trtllm_buffers(b)
+                    unpack_views = (
+                        to_cute(latent_out),
+                        to_cute(logits_out.view(torch.int32)),
+                    )
+                    self.plans[b] = (
+                        "trtllm_sharded",
+                        box,
+                        publish,
+                        unpack,
+                        unpack_views,
+                        latent_out,
+                        logits_out,
+                    )
+                    logger.info_once(
+                        "Kimi K3.1 WideMoE TRTLLM sharded front enabled "
+                        "(tp=%d, mailbox_cap=%d)",
+                        tp,
+                        rows,
+                    )
+                else:
+                    self.plans[b] = (name,)
                 continue
             expanded = state.rows(b)
             out = (to_cute(expanded), to_cute(weights), to_cute(state.latent[:b]))
@@ -472,8 +757,14 @@ class WideMoE:
         """Whether this layer's wide MoE is prepared for `batch` rows."""
         return batch in self.plans
 
-    def run(self, x):
-        """[b, 7168] BF16 MoE output of the hidden rows `x` (all-reduced)."""
+    def run(self, x, *, consume=None):
+        """[b, 7168] BF16 MoE output of the hidden rows `x` (all-reduced).
+
+        When `consume` is supplied and `self.tail_op` handles this batch, the
+        tail skips `LamportCopyKernel` and invokes `consume()` directly so the
+        next layer's (or final) `ClusterAttnRes` polls and re-arms the Lamport
+        mailbox in place.
+        """
         state, b, module = self.state, x.shape[0], self.module
         plan = self.plans[b]
         mask = get_moe_padding_mask(b)
@@ -483,7 +774,7 @@ class WideMoE:
         main = torch.cuda.current_stream(state.device)
         fork, down_done, shared_done, late = state.events
         where = self.shared.get(b, "front")
-        if where == "beside" and plan[0] == "trtllm":
+        if where == "beside" and plan[0] in ("trtllm", "trtllm_sharded"):
             where = "front"
 
         def shared_expert(event, after=main):
@@ -516,7 +807,21 @@ class WideMoE:
                 finalize[padded](*out, padding, device)
                 down_done.record(state.front)
             main.wait_event(down_done)
-            return self.tail(state.latent[:b], shared)
+            return self.tail(state.latent[:b], shared, consume=consume)
+        if plan[0] == "trtllm_sharded":
+            _, box, publish, unpack, unpack_views, latent_out, logits_out = plan
+            with torch.cuda.stream(state.front):
+                state.front.wait_event(fork)
+                device = stream(state.device)
+                front = torch.mm(x, self.packed.t(), out_dtype=torch.float32)
+                publish(to_cute(front), box[1], cutlass.Int32(self.rank), device)
+                unpack(box[0], *unpack_views, device)
+                down_done.record(state.front)
+            main.wait_event(down_done)
+            routed = self.routed.forward_monolithic(latent_out, logits_out)
+            if where == "tail":
+                shared = shared_expert(late)
+            return self.tail(routed, shared, consume=consume)
         with torch.cuda.stream(state.front):
             state.front.wait_event(fork)
             latent = module.routed_expert_down_proj(x)[0]
@@ -551,12 +856,30 @@ class WideMoE:
                 shared = shared_expert(late)
             finalize[padded](*out, padding, stream(state.device))
             routed = state.latent[:b]
-        return self.tail(routed, shared)
+        return self.tail(routed, shared, consume=consume)
 
-    def tail(self, routed, shared):
+    def tail(self, routed, shared, *, consume=None):
         """Latent all-reduce + RMSNorm, this rank's up-projection columns added into
         the shared expert's partial, then the all-reduce of the hidden rows."""
-        module, main = self.module, torch.cuda.current_stream(self.state.device)
+        main = torch.cuda.current_stream(self.state.device)
+        if (
+            self.tail_op is not None
+            and 1 <= routed.shape[0] <= self.tail_op.contract.max_num_tokens
+            and routed.dtype == torch.bfloat16
+            and shared.dtype == torch.bfloat16
+        ):
+            main.wait_event(self.state.events[2])  # the shared expert's rows
+            if not routed.is_contiguous():
+                routed = routed.contiguous()
+            if not shared.is_contiguous():
+                shared = shared.contiguous()
+            if consume is not None:
+                self.tail_op.run_to_mailbox(
+                    routed, shared, self.norm.weight, self.up_full
+                )
+                return consume()
+            return self.tail_op(routed, shared, self.norm.weight, self.up_full)
+        module = self.module
         normed = module.experts.allreduce_norm_latent_out(routed, self.norm)
         main.wait_event(self.state.events[2])  # the shared expert's rows
         start, width = self.columns

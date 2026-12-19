@@ -37,12 +37,20 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
+from vllm.logger import init_logger
+
 from ..common.host import fake, layout, stream, to_cute
 from ..mla.dcp import PROJECTED
 from ..mla.prepared import pad_requests
 from ..mla.query_wide import fi_heads
 from ..mla.value import MlaGate, MlaValue, value_bmm
-from .attn_ds import flashmla_core, flashmla_dcp_core
+from .attn_ds import (
+    flashmla_core,
+    flashmla_core_physical,
+    flashmla_dcp_core,
+    resolve_fp8_kv_pages,
+)
 from .attn_fi import FlashInferCore, dsa_on_flashinfer, fi_kernels, kernel_for
 from .attn_sparse import compile_sparse, run_sparse, sparse_for
 from .dcp_stage import (
@@ -90,9 +98,12 @@ __all__ = [
 ]
 
 
-# FlashInfer sparse MLA kernels that read their inputs (prims_ts: query and rows;
-# trtllm-gen: the counts) before their PDL wait: the kernel before them is held.
-HELD_KERNELS = ("prims_ts", "trtllm")
+logger = init_logger(__name__)
+
+# Sparse MLA kernels that read their inputs (prims_ts: query and rows;
+# trtllm-gen: counts; flashmla: physical indices) without a PDL wait: the
+# kernel before them (e.g. IndexerSelect) must complete first (release=False).
+HELD_KERNELS = ("prims_ts", "trtllm", "flashmla")
 # On FlashInfer with a per-tensor FP8 query the fused decode indexer always runs
 # (where fused_indexer_unsupported allows): at TP instead of the stock op and the
 # conversion; under DCP feeding the #63 merge its scores, plus (up to one row per
@@ -140,6 +151,7 @@ def compile_core(
     release=True,
     pushed=False,
     query_pdl=True,
+    split=None,
 ):
     """CuTe kernels (query, index, value) of one batch of rows (`q` per request).
     `specs`: the layouts of the weights, the MLA cache and the indexer cache.
@@ -174,6 +186,7 @@ def compile_core(
             cap=cap,
             release=release,
             pdl=query_pdl,
+            split=split,
         )
         index_kernel = compile_index(batch, heads, pitch, index_kv)
         if dcp:
@@ -222,6 +235,35 @@ def kv_cache_blocks():
     return -(-blocks * cache.block_size // INDEX_PAGE)
 
 
+FP8_DS_MLA_ROW_BYTES = 656
+
+
+def _fp8_ds_mla_cache_layout_supported(kv: torch.Tensor) -> bool:
+    """Verify `kv` (viewed as uint8 bytes) satisfies `_fp8_kv_pages` and
+    `flat_kv_row_view` invariants for `fp8_ds_mla` physical row addressing."""
+    if kv.dim() != 3:
+        return False
+    num_blocks, block_size, row_bytes = kv.shape
+    if (
+        num_blocks <= 0
+        or block_size <= 0
+        or block_size % 64 != 0
+        or row_bytes != FP8_DS_MLA_ROW_BYTES
+    ):
+        return False
+    if kv.stride(-1) != 1 or kv.stride(1) != row_bytes:
+        return False
+    if kv.stride(0) % row_bytes != 0:
+        return False
+    stride_rows = kv.stride(0) // row_bytes
+    if stride_rows < block_size:
+        return False
+    total_rows = (num_blocks - 1) * stride_rows + block_size
+    if total_rows > (1 << 31) - 1:
+        return False
+    return not (block_size > 64 and total_rows % 64 != 0)
+
+
 class PreparedDsa:
     """One K3.1 DSA layer. `attention`: the KimiK3DSAAttention; `pitches`: the
     packed projection pitch per batch; `queries`: the query lengths q (1 + the
@@ -239,6 +281,7 @@ class PreparedDsa:
         scratch,
         *,
         queries=(1,),
+        shapes=None,
         dcp=None,
         parity=0,
         kernels=None,
@@ -246,7 +289,11 @@ class PreparedDsa:
         prims_ts_rows=None,
     ):
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-        from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
+        from vllm.v1.attention.backends.mla.flashmla_sparse import (
+            FlashMLASparseImpl,
+            use_fp8_mixed_batch,
+        )
+        from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
         wrapper = attention.mla_attn
         self.layer = layer = wrapper.mla_attn
@@ -282,8 +329,44 @@ class PreparedDsa:
         self.query_stage = QueryStage(
             attention, pitches, shared, self.fp8, self.nvfp4, dcp_size
         )
-        # Under DCP on FlashInfer: the #63 merge's owned-row outputs (indexer_stage).
-        merge_rows = max(pitches) if self.dcp > 1 and self.fp8 else 0
+        index_group = getattr(self.impl, "index_group", None)
+        use_hisparse = isinstance(index_group, HiSparseMLAIndexGroup)
+        use_pcp = bool(getattr(layer, "use_pcp", False))
+        kv_cache_dtype = getattr(self.impl, "kv_cache_dtype", layer.kv_cache_dtype)
+        # FP8 IndexerScore applies one per-token UE8M0 scale byte in the
+        # epilogue (matching `insert_fp8_key` / `indexer_k_quant_and_cache`
+        # `exp * 0x01010101`); fail closed if an FP8 indexer ever uses
+        # sub-token group scales (MXFP4 applies 4 group-32 scales in MMA).
+        fp8_scale_compatible = (
+            getattr(self.indexer, "use_fp4_cache", False)
+            or getattr(self.indexer, "quant_block_size", 128)
+            == getattr(self.indexer, "index_head_dim", 128)
+        )
+        # Opt-in B300 (SM100/103) fp8_ds_mla DCP>1 #63 one-round merge +
+        # NVLink LL64 TopkExchange: requires FlashMLASparseImpl with
+        # `topk_length` support, interleave=1, non-HiSparse, non-PCP, and a
+        # live #63 rescue workspace (`dcp_local_topk > 0`).
+        self.fp8_ds_mla_dcp_merge = (
+            envs.VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE
+            and not self.fp8
+            and isinstance(self.impl, FlashMLASparseImpl)
+            and kv_cache_dtype in ("fp8_ds_mla", "fp8")
+            and bool(getattr(self.impl, "fp8_supports_topk_length", False))
+            and self.dcp > 1
+            and self.box is not None
+            and not use_pcp
+            and not use_hisparse
+            and getattr(self.indexer, "cp_kv_cache_interleave_size", 1) == 1
+            and fp8_scale_compatible
+            and getattr(self.indexer, "dcp_local_topk", 0) > 0
+        )
+        # Under DCP on FlashInfer (or opt-in fp8_ds_mla): the #63 merge's
+        # owned-row outputs (indexer_stage).
+        merge_rows = (
+            max(pitches)
+            if self.dcp > 1 and (self.fp8 or self.fp8_ds_mla_dcp_merge)
+            else 0
+        )
         self.indexer_stage = IndexerStage(self.indexer, merge_rows)
         # ... and the NVLink candidate exchange that replaces its all-gather
         # (topk_exchange; symmetric over the DCP group: collective, every rank
@@ -292,7 +375,12 @@ class PreparedDsa:
         if self.indexer_stage.local_topk:
             args = dcp.group, self.device, dcp.size, dcp.rank, dcp.cap
             self.exchange = reserve_exchange(*args, self.indexer_stage.local_topk)
-        self.shapes = [(b, q) for b in pitches for q in queries if b % q == 0]
+        if shapes is not None:
+            resolved = [(b, q) for b, q in shapes if b in pitches and b % q == 0]
+            assert resolved, (shapes, tuple(pitches))
+            self.shapes = resolved
+        else:
+            self.shapes = [(b, q) for b in pitches for q in queries if b % q == 0]
         self.fi = None
         # The split query (mla.query_wide): TP1 (many heads) at every batch, TP8
         # and DCP8 from SPLIT_FROM rows.
@@ -320,6 +408,18 @@ class PreparedDsa:
             and not self.split[b, q]
             and query_after_front(b, self.dcp)
         }
+        if not self.fp8 and any(self.split.values()):
+            split_shapes = [s for s, on in self.split.items() if on]
+            split_modes = sorted({self.overlaps[s] for s in split_shapes})
+            logger.info_once(
+                "Kimi K3.1 fp8_ds_mla Split Query enabled "
+                "(dcp=%d, heads=%d, split_shapes=%d/%d, modes=%s)",
+                self.dcp,
+                self.heads,
+                len(split_shapes),
+                len(self.shapes),
+                split_modes,
+            )
         if self.fp8:
             if kernels is None:
                 kernels = fi_kernels(layer.kv_cache_dtype)
@@ -374,8 +474,31 @@ class PreparedDsa:
             and getattr(self.indexer, "use_fp4_cache", False)
             and max(queries) > FUSED_TP_MAX_Q
         )
+        # Opt-in B300 (SM100/103) fp8_ds_mla DCP=1 FusedIndexer enablement:
+        # requires FlashMLASparseImpl on fp8_ds_mla mixed-batch decode
+        # (`use_fp8_mixed_batch`), independent indexer layer, non-HiSparse, and
+        # no PCP+DCP KV gather. Note: FusedIndexer accumulates head sums in BF16
+        # (matching FlashInfer fp8/nvfp4 production), unlike stock
+        # sparse_attn_indexer's default FP32 logits.
+        self.fp8_ds_mla_fused = (
+            envs.VLLM_KIMI_K3_B300_FP8_DS_MLA_FUSED_INDEXER
+            and not self.fp8
+            and isinstance(self.impl, FlashMLASparseImpl)
+            and kv_cache_dtype in ("fp8_ds_mla", "fp8")
+            and self.dcp == 1
+            and not use_pcp
+            and self.box is None
+            and use_fp8_mixed_batch(self.impl.num_heads, use_hisparse, False)
+            and index_group is not None
+            and getattr(index_group, "num_layers", 2) <= 1
+            and fp8_scale_compatible
+        )
         fused_tp = self.dcp == 1 and not self.stock_indexer
-        if self.fp8 and (fused_tp or local_topk) and not any(static):
+        if (
+            (self.fp8 and (fused_tp or local_topk))
+            or (self.fp8_ds_mla_fused and fused_tp)
+            or (self.fp8_ds_mla_dcp_merge and local_topk)
+        ) and not any(static):
             # The fused indexer's buffers (prepare_cache), shared by every layer,
             # sized for the longest context the KV cache can hold: reserved now, as
             # the specialized decode is built before vLLM profiles its memory for
@@ -412,11 +535,22 @@ class PreparedDsa:
         specs = tuple(layout(w) for w in (*weights, *caches))
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         unsupported = [fused_indexer_unsupported(self.indexer, *s) for s in self.shapes]
-        fused = self.box is None and self.fp8 and not self.stock_indexer
-        fused = fused and not any(unsupported)
-        if not fused:  # the late query follows the fused indexer's select
-            # Without it (fp8_ds_mla, unsupported shapes) the TP default is the
-            # stack's table from before the late modes (QUERY_OVERLAP_UNFUSED).
+        fused = (
+            self.box is None
+            and (self.fp8 or self.fp8_ds_mla_fused)
+            and not self.stock_indexer
+            and not any(unsupported)
+        )
+        # FlashMLA fp8_ds_mla expects [num_blocks, block_size, 656] satisfying
+        # `_fp8_kv_pages` / `flat_kv_row_view` invariants.
+        if not self.fp8 and not _fp8_ds_mla_cache_layout_supported(caches[0]):
+            if fused:
+                fused = False
+            if self.fp8_ds_mla_dcp_merge:
+                self.fp8_ds_mla_dcp_merge = False
+        if not (fused and self.fp8):  # late query modes remain FlashInfer-only
+            # Without FlashInfer fused path, keep QUERY_OVERLAP_UNFUSED
+            # (fork/front/serial) so BF16 MlaQuery stays on its proven schedule.
             for (batch, q), mode in self.overlaps.items():
                 if mode in LATE:
                     mode = overlap_for(batch, QUERY_OVERLAP_UNFUSED)
@@ -443,6 +577,7 @@ class PreparedDsa:
                 release=(batch, q) not in self.held(LATE),
                 pushed=pushed,
                 query_pdl=(batch, q) not in self.after_front,
+                split=self.split[batch, q],
             )
             if overlap != "serial" or batch <= FUSED_INDEX:
                 self.overlap_kernels[batch, q] = self.compile_overlap(
@@ -462,11 +597,24 @@ class PreparedDsa:
             # (wait too: QueryWait runs only under DCP).
             hold = self.held(tuple(m for m in MODES if m not in LATE))
             # The select maps keys to rows of the MLA cache's pages (kv.shape[1]
-            # tokens: 64, or the hybrid model's attention page, e.g. 9216).
+            # tokens: 64, or the hybrid model's attention page, e.g. 1152/2304).
             args = self.indexer, self.shapes, self.device, rows
             self.fused = FusedIndexer(*args, hold=hold, page=kv.shape[1])
+            if not self.fp8:
+                logger.info_once(
+                    "Kimi K3.1 fp8_ds_mla DCP=1 FusedIndexer enabled "
+                    "(page=%d, max_rows=%d, shapes=%d, held=%d)",
+                    kv.shape[1],
+                    rows,
+                    len(self.shapes),
+                    len(hold),
+                )
         stage = self.indexer_stage
-        if stage.local_topk and not any(unsupported):
+        if (
+            stage.local_topk
+            and (self.fp8 or self.fp8_ds_mla_dcp_merge)
+            and not any(unsupported)
+        ):
             stage.fused = FusedIndexer(
                 self.indexer,
                 self.shapes,
@@ -477,6 +625,16 @@ class PreparedDsa:
                 page=kv.shape[1],
                 exchange=self.exchange,
             )
+            if self.fp8_ds_mla_dcp_merge:
+                logger.info_once(
+                    "Kimi K3.1 fp8_ds_mla DCP=%d #63 TopkExchange enabled "
+                    "(local_topk=%d, page=%d, max_rows=%d, exchange_shapes=%d)",
+                    self.dcp,
+                    stage.local_topk,
+                    kv.shape[1],
+                    rows,
+                    len(stage.fused.exchange_kernels),
+                )
         return self
 
     def pushes(self, batch, q):
@@ -507,9 +665,9 @@ class PreparedDsa:
         return self.indexer_stage.run(projected, stage.q_fp8, stage.head_w)
 
     def fused_core(self, cache, metadata, batch, q, join=None):
-        """TP on FlashInfer: the fused decode indexer's physical rows, then the
-        sparse decode -> the [B, H, 512] latent. `join`: what makes the sparse
-        decode wait for the query (run_query)."""
+        """TP (FlashInfer or opt-in fp8_ds_mla FlashMLA): the fused decode
+        indexer's physical rows, then the sparse decode -> the latent.
+        `join`: what makes the sparse decode wait for the query (run_query)."""
         from vllm.forward_context import get_forward_context
         from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 
@@ -519,15 +677,21 @@ class PreparedDsa:
             self.fused.page,
         )
         decode: Any = get_forward_context().attn_metadata[self.indexer.k_cache.prefix]
-        _, block_rows = flat_kv_row_view(cache, metadata.block_size)
+        assert decode is not None and decode.decode is not None
+        if self.fi is not None:
+            _, block_rows = flat_kv_row_view(cache, metadata.block_size)
+            pages = None
+        else:
+            pages, block_rows = resolve_fp8_kv_pages(cache, metadata.block_size)
         stage = self.query_stage
         args = stage.q_fp8, stage.head_w, decode.decode, metadata.block_table
         rows, valid = self.fused.run(*args, block_rows, batch, q)
-        assert self.fi is not None
         if join is not None:
             join()
         query = self.query[:batch]
-        return self.fi.decode(query, cache, rows, valid, metadata.block_size)[0]
+        if self.fi is not None:
+            return self.fi.decode(query, cache, rows, valid, metadata.block_size)[0]
+        return flashmla_core_physical(self.impl, query, pages, rows, metadata)
 
     def sparse_core(self, cache, topk, metadata, batch, q):
         """Sparse decode of the query rows -> the latent ([B, 64, 512]-strided on
@@ -613,11 +777,10 @@ class PreparedDsa:
         local shard into the DcpValue rows, LSE and per-row valid counts: on a
         per-tensor FP8 cache FlashInfer over this rank's flat rows, on fp8_ds_mla
         FlashMLA as the stock decode. `topk`: the global ids, or None with
-        `projected`: on FlashInfer the indexer stage's DCP merge (#63) gives this
-        rank's rows directly, else the stock op's global ids are filtered to them.
+        `projected`: on FlashInfer (or opt-in fp8_ds_mla) the indexer stage's
+        DCP merge (#63 + TopkExchange) gives this rank's rows directly, else the
+        stock op's global ids are filtered to them.
         `join`: what makes the sparse decode wait for the query (run_query)."""
-        from vllm.v1.attention.backends.mla.flashmla_sparse import _fp8_kv_pages
-
         indexer, md = self.indexer, metadata
         query = self.box.q[self.parity, :batch]
         if self.fi is not None:
@@ -641,17 +804,25 @@ class PreparedDsa:
                 return latent, lse, merged[1]
             latent, lse = self.fi.decode(query, cache, *merged, md.block_size)
             return latent, lse, merged[1]
-        if topk is None:
-            topk = self.indexer_core(projected, batch)
-        pages, stride_rows = _fp8_kv_pages(cache, md.block_size)
-        slots, valid = local_slots(
-            md,
-            topk[:batch],
-            self.dcp,
-            indexer.dcp_rank,
-            indexer.cp_kv_cache_interleave_size,
-            stride_rows,
-        )
+        pages, stride_rows = resolve_fp8_kv_pages(cache, md.block_size)
+        merged_ds: tuple[Any, Any] | None = None
+        if self.fp8_ds_mla_dcp_merge and topk is None and self.indexer_stage.local_topk:
+            stage = self.query_stage
+            args = stage.q_fp8, stage.head_w, md, stride_rows, batch
+            merged_ds = self.indexer_stage.merge_rows(*args, q)
+        if merged_ds is not None:
+            slots, valid = merged_ds
+        else:
+            if topk is None:
+                topk = self.indexer_core(projected, batch)
+            slots, valid = local_slots(
+                md,
+                topk[:batch],
+                self.dcp,
+                indexer.dcp_rank,
+                indexer.cp_kv_cache_interleave_size,
+                stride_rows,
+            )
         if join is not None:
             join()
         out, table, lens = (

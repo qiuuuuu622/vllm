@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     trtllm_gen_query_heads,
@@ -20,6 +21,7 @@ from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.mla.balanced import BalancedMla
 from ..cutedsl.mla.dcp import DcpBox, resolve_partials
 from ..cutedsl.mla.prepared import PreparedMla
+from ..cutedsl.moe.experts import WIDE_ROWS as MOE_WIDE_ROWS
 from ..cutedsl.oproj.prepared import PreparedOproj
 
 # Decode batches (tokens) prepared when the CUDA-graph capture sizes are unknown;
@@ -94,13 +96,57 @@ def step_cap(dsa: bool, dcp: bool) -> int:
     return min(PREPARED_MAX, *(SPECIALIZED_ROWS[kind, dcp] for kind in kinds))
 
 
-def wide_caps(dcp: bool, recoverssm: bool = False) -> dict[str, int]:
+def wide_attention_max(dcp: int = 1) -> int:
+    """Maximum decode/verify token count for wide attention providers.
+
+    Defaults to `ATTENTION_MAX` (480). Opt-in via
+    `VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX` (clamped to `[ATTENTION_MAX,
+    MOE_WIDE_ROWS]`). Under `dcp > 1`, also requires
+    `VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK=1` so symmetric DCP mailboxes never grow
+    unexpectedly.
+    """
+    override = envs.VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX
+    dcp_unlock = bool(getattr(envs, "VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK", False))
+    if override <= 0 or (dcp > 1 and not dcp_unlock):
+        return ATTENTION_MAX
+    return max(ATTENTION_MAX, min(override, MOE_WIDE_ROWS))
+
+
+def wide_moe_max(dcp: int = 1, default_cap: int = ATTENTION_MAX) -> int:
+    """Maximum decode/verify token count for `WideMoE`, independent of
+    `wide_attention_max`.
+
+    Defaults to `min(default_cap, ATTENTION_MAX)` so default-off dispatch stays
+    100% identical to stock (including `0` when no wide attention provider is
+    active, and `480` when `wide_attention_max` is raised to 768 while
+    `VLLM_KIMI_K3_B300_WIDE_MOE_MAX` stays 0). Opt-in via
+    `VLLM_KIMI_K3_B300_WIDE_MOE_MAX` (clamped to `[ATTENTION_MAX, MOE_WIDE_ROWS]`).
+    Under `dcp > 1`, also requires `VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK=1`.
+    """
+    stock_cap = min(default_cap, ATTENTION_MAX)
+    override = envs.VLLM_KIMI_K3_B300_WIDE_MOE_MAX
+    dcp_unlock = bool(getattr(envs, "VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK", False))
+    if override <= 0 or (dcp > 1 and not dcp_unlock):
+        return stock_cap
+    return max(ATTENTION_MAX, min(override, MOE_WIDE_ROWS))
+
+
+def wide_caps(
+    dcp: bool,
+    recoverssm: bool = False,
+    *,
+    attn_max: int = ATTENTION_MAX,
+) -> dict[str, int]:
     """Per attention layer kind, the most rows of a wide step its specialized input
-    projection and core take (0: the stock attention module), at most ATTENTION_MAX.
+    projection and core take (0: the stock attention module), at most `attn_max`.
     `recoverssm`: the KDA layers verify with RecoverSSM records."""
-    caps = {kind: WIDE_ROWS[kind, dcp] for kind in ("mla", "dsa")}
-    caps["kda"] = KDA_WIDE_ROWS[recoverssm]
-    assert all(0 <= rows <= ATTENTION_MAX for rows in caps.values()), caps
+    assert ATTENTION_MAX <= attn_max <= MOE_WIDE_ROWS, attn_max
+    caps = {
+        "mla": WIDE_ROWS["mla", dcp],
+        "dsa": attn_max if WIDE_ROWS["dsa", dcp] > 0 else 0,
+        "kda": attn_max if (recoverssm and KDA_WIDE_ROWS[True] > 0) else 0,
+    }
+    assert all(0 <= rows <= attn_max for rows in caps.values()), caps
     return caps
 
 
@@ -173,7 +219,10 @@ class Attention:
         if kind == "dsa":
             pitches = {b: pitch for b in batches}
             rows = dsa_scratch(runtime, max(batches))
-            policy = dict(queries=runtime.queries)
+            policy = dict(
+                queries=runtime.queries,
+                shapes=runtime.attention_shapes(batches),
+            )
             policy.update(kernels=runtime.fi_kernels or None)
             policy.update(prims_ts_rows=runtime.prims_ts_rows or None)
             if runtime.dcp > 1:
@@ -383,8 +432,9 @@ def dcp_box(runtime, heads, dsa=False, flashinfer=False, partials="default"):
         kind = "dsa" if dsa else "mla"
         wide = runtime.wide_batches(kind)
         cap = max(PREPARED_MAX, *runtime.batches, *wide)
-        if cap > ATTENTION_MAX:
-            raise ValueError(f"DCP mailboxes of {cap} rows: at most {ATTENTION_MAX}")
+        max_cap = wide_attention_max(runtime.dcp)
+        if cap > max_cap:
+            raise ValueError(f"DCP mailboxes of {cap} rows: at most {max_cap}")
         box = DcpBox(
             *args,
             heads,

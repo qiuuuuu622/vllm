@@ -83,7 +83,10 @@ class HybridAttention(Attention):
         if kind == "dsa":
             pitches = {b: pitch for b in batches}
             rows = dsa_scratch(runtime, max(batches))
-            policy: dict[str, Any] = dict(queries=runtime.queries)
+            policy: dict[str, Any] = dict(
+                queries=runtime.queries,
+                shapes=runtime.attention_shapes(batches),
+            )
             policy.update(kernels=runtime.fi_kernels or None)
             policy.update(prims_ts_rows=runtime.prims_ts_rows or None)
             if runtime.dcp > 1:

@@ -8,6 +8,7 @@ from typing import Any, NamedTuple
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
@@ -39,7 +40,6 @@ from . import verify_keys as captured_verify_keys
 from .logits_gather import install_logits_gather
 from .prefetch import PrefetchController
 from .providers import (
-    ATTENTION_MAX,
     BATCHES,
     PREPARED_MAX,
     WIDE_ROWS,
@@ -48,7 +48,9 @@ from .providers import (
     pack_dsa_projection,
     pack_front,
     step_cap,
+    wide_attention_max,
     wide_caps,
+    wide_moe_max,
 )
 
 logger = init_logger(__name__)
@@ -172,17 +174,26 @@ class SpecializedDecode:
             getattr(d.self_attn, "recoverssm_records", None) is not None
             for d in decoders
         )
-        self.wide_cap = wide_caps(config.dcp > 1, recoverssm)
+        attn_max = wide_attention_max(config.dcp)
+        self.wide_cap = wide_caps(config.dcp > 1, recoverssm, attn_max=attn_max)
         kinds = ("kda", "mla", "dsa") if config.dsa else ("kda", "mla")
-        widest = max(self.wide_cap[kind] for kind in kinds)
-        wide = {m for m in wide_candidates if cap < m <= min(widest, ATTENTION_MAX)}
+        widest_attn = min(max(self.wide_cap[kind] for kind in kinds), attn_max)
+        # WideAttention and WideMoE caps are independently configurable under
+        # DCP=1 (`W_step = W_attn | W_moe`); default-off preserves stock
+        # `min(widest_attn, ATTENTION_MAX)` (0 when no wide attention exists).
+        self.wide_moe_cap = wide_moe_max(config.dcp, default_cap=widest_attn)
+        wide_limit = max(widest_attn, self.wide_moe_cap)
+        wide = {m for m in wide_candidates if cap < m <= wide_limit}
         self.wide = tuple(sorted(wide))
-        self.attention_rows = max((*self.batches, *self.wide))
+        attn_wide = tuple(m for m in self.wide if m <= widest_attn)
+        self.attention_rows = max((*self.batches, *attn_wide))
         logger.info_once(
-            "Specialized decode steps: batches %s, wide %s (ATTENTION_MAX %d)",
+            "Specialized decode steps: batches %s, wide %s "
+            "(attention_max %d, moe_max %d)",
             self.batches,
             self.wide,
-            ATTENTION_MAX,
+            attn_max,
+            self.wide_moe_cap,
         )
         # The longest sequence the deployment serves bounds the MLA split count.
         self.max_context, self.fi_kernels = config.max_context, config.fi_kernels
@@ -221,12 +232,32 @@ class SpecializedDecode:
         # The next (or final) AttnRes consumes each MoE output from its MoE tail output
         # row.
         self.fused_before = {}
+        self.wide_fused_before: dict[int, Any] = {}
         followers = [self.before[f.layer_idx] for f in layers[1:]] + [self.final]
         for layer, consumer in zip(layers, followers):
             moe = self.feed_forward[layer.layer_idx]
             if isinstance(moe, PreparedMoE):
                 consumer.bind_ring(moe.tail.tail_box.out.buffer)
                 self.fused_before[layer.layer_idx] = consumer
+        # Opt-in WideMoE tail fusion directly into the next (or final) ClusterAttnRes:
+        # eliminates all 92 LamportCopyKernel launches and intermediate hidden copies
+        # by having ClusterAttnRes poll & re-arm KimiK3LatentMoETailOp's mailbox.
+        if (
+            envs.VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES
+            and not getattr(backbone, "_aux_attn_res_stream", False)
+            and all(getattr(layer, "use_attn_res", False) for layer in layers)
+        ):
+            for layer, consumer in zip(layers, followers):
+                wmoe = self.wide_moe.get(layer.layer_idx)
+                if wmoe is not None and wmoe.tail_op is not None:
+                    consumer.bind_wide_ring(wmoe.tail_op._up_projection._mailbox)
+                    self.wide_fused_before[layer.layer_idx] = consumer
+            if self.wide_fused_before:
+                logger.info_once(
+                    "Kimi K3.1 WideMoE tail direct ClusterAttnRes fusion enabled "
+                    "(%d layers; LamportCopyKernel eliminated)",
+                    len(self.wide_fused_before),
+                )
         # The AttnRes entering each aux layer (or the final one) also stores the
         # updated prefix: the stock aux stream (prefix sum plus the last MLP output).
         self.aux_layers = tuple(backbone.aux_hidden_state_layers)
@@ -238,6 +269,16 @@ class SpecializedDecode:
         self.hidden = (empty((64, 7168)), empty((64, 7168)))
         self.prefix = empty((64, 7168))
         self.blocks = empty((64, backbone.num_attn_res_blocks, 7168))
+        wide_cap = max(
+            (
+                wmoe.tail_op.contract.max_num_tokens
+                for idx in self.wide_fused_before
+                if (wmoe := self.wide_moe.get(idx)) is not None
+                and wmoe.tail_op is not None
+            ),
+            default=0,
+        )
+        self.wide_hidden = empty((wide_cap, 7168)) if wide_cap > 0 else None
 
     def bind_statistics_ahead(self, layers):
         """For the `statistics_rows` of this (TP, DCP), each KDA layer that follows
@@ -299,6 +340,8 @@ class SpecializedDecode:
         self.attention = {}
         self.feed_forward = {}
         self.wide_moe = {}
+        self.wide_fused_before = {}
+        self.wide_hidden = None
         if not self.wide:
             return
         providers = {"dsa": DepAttention, "kda": DepKda}
@@ -316,6 +359,26 @@ class SpecializedDecode:
         """The (requests, q) keys of the captured uniform verify steps among the
         `rows`-token batches (`runtime.verify_keys`)."""
         return captured_verify_keys(rows, self.queries, self.verify_shapes)
+
+    def attention_shapes(self, rows) -> list[tuple[int, int]]:
+        """The reachable `(batch, q)` step shapes among `rows`, matching `plan()`.
+
+        Reuses `verify_keys(rows)` for `q > 1` so verify reachability stays in
+        one place; `q = 1` is added only for narrow batches (`b in self.batches`)
+        or DEP (`self.dep`), preventing unreachable wide `(b, 1)` shapes past
+        512 tokens from disabling `FusedIndexer` or wasting CuTe compiles.
+        """
+        narrow = set(self.batches)
+        shapes: list[tuple[int, int]] = []
+        if 1 in self.queries:
+            for b in rows:
+                if b in narrow or self.dep:
+                    shapes.append((b, 1))
+        for reqs, q in self.verify_keys(rows):
+            shapes.append((reqs * q, q))
+        order = {b: i for i, b in enumerate(rows)}
+        shapes.sort(key=lambda s: (order[s[0]], s[1]))
+        return shapes
 
     def wide_batches(self, kind):
         """The wide step rows whose `kind` attention layers run the specialized
@@ -350,9 +413,12 @@ class SpecializedDecode:
         small_batch = small_batch_chain.SmallBatchBox(*owner)
         self.attention = {}
         self.feed_forward = {}
-        # Wide steps' MoE layers (moe.wide), sharing one scratch.
+        # Wide steps' MoE layers (moe.wide), bounded independently by wide_moe_cap.
         self.wide_moe = {}
-        wide = wide_batches(self.wide)
+        self.wide_fused_before = {}
+        self.wide_hidden = None
+        moe_rows = tuple(b for b in self.wide if b <= self.wide_moe_cap)
+        wide = wide_batches(moe_rows)
         wide_state = WideScratch(tp, device, wide) if wide else None
         for layer in layers:
             index, module = layer.layer_idx, layer.mlp
@@ -545,11 +611,20 @@ class SpecializedDecode:
         b, q, slots, positions = x.shape[0], step.q, step.slot_mapping, step.positions
         aux = [x] if backbone.start_layer in self.aux_layers else []
         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
-        prefix_sum, hidden = x, None
-        for layer, md in zip(self.layers, step.metadata):
-            hidden, prefix_sum, residual = layer._pre_attn_norm(
-                hidden, residual, prefix_sum
+        prefix_sum = (
+            x.clone()
+            if (
+                (inputs_embeds is not None or backbone.start_layer in self.aux_layers)
+                and self.wide_fused_before
             )
+            else x
+        )
+        hidden, pre_ready = None, False
+        for layer, md in zip(self.layers, step.metadata):
+            if not pre_ready:
+                hidden, prefix_sum, residual = layer._pre_attn_norm(
+                    hidden, residual, prefix_sum
+                )
             attention = self.attention.get(layer.layer_idx)
             if attention is not None and b in attention.wide:
                 caches = caches_of(layer.self_attn)
@@ -562,16 +637,66 @@ class SpecializedDecode:
             # moe.wide for the rows it prepared (65-WIDE_ROWS); dense MLP and any
             # other wide rows (a step cap below 64): stock.
             moe = self.wide_moe.get(layer.layer_idx)
+            consumer = self.wide_fused_before.get(layer.layer_idx)
+            pre_ready = False
+            want_aux = layer.layer_idx + 1 in self.aux_layers
             if moe is not None and moe.serves(b):
-                hidden = moe.run(hidden)
+                if (
+                    consumer is not None
+                    and prefix_sum is not None
+                    and prefix_sum.is_contiguous()
+                    and residual.is_contiguous()
+                    and prefix_sum.dtype == torch.bfloat16
+                    and x.shape[1] == 7168
+                ):
+                    aux_out = (
+                        torch.empty((b, x.shape[1]), dtype=x.dtype, device=x.device)
+                        if want_aux
+                        else None
+                    )
+                    # Pre-allocate (or slice static scratch) BEFORE moe.run() so
+                    # nothing can raise/OOM between run_to_mailbox() and re-arm.
+                    wide_hidden = getattr(self, "wide_hidden", None)
+                    is_final = consumer is getattr(self, "final", None)
+                    if (
+                        wide_hidden is not None
+                        and not is_final
+                        and b <= wide_hidden.shape[0]
+                    ):
+                        target = wide_hidden[:b]
+                    else:
+                        target = torch.empty(
+                            (b, x.shape[1]), dtype=x.dtype, device=x.device
+                        )
+                    consumed = [False]
+
+                    def _consume(
+                        _c=consumer,
+                        _p=prefix_sum,
+                        _r=residual,
+                        _t=target,
+                        _a=aux_out,
+                        _flag=consumed,
+                    ):
+                        _flag[0] = True
+                        return _c.run_wide_ring(_p, _r, _t, aux=_a)
+
+                    hidden = moe.run(hidden, consume=_consume)
+                    pre_ready = consumed[0]
+                    if pre_ready and aux_out is not None:
+                        aux.append(aux_out)
+                else:
+                    hidden = moe.run(hidden)
             else:
                 hidden = layer.mlp(hidden)
-            if layer.layer_idx + 1 in self.aux_layers:
+            if want_aux and not pre_ready:
                 aux.append(
                     backbone._capture_aux_hidden_stream(
                         layer.layer_idx, prefix_sum, hidden, residual
                     )
                 )
+        if pre_ready:
+            return (hidden, aux) if aux else hidden
         final = backbone.output_attn_res_norm
         hidden = attn_res(
             prefix_sum,

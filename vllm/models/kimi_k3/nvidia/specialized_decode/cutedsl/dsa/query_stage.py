@@ -79,11 +79,18 @@ def q_b_wide_policies(batches):
     return {b: tactics[next((n for n in tactics if b <= n), 160)] for b in batches}
 
 
-def runs_split(heads, batch, dcp, fp8):
+def runs_split(heads, batch, dcp, fp8, *, allow_fp8_ds_mla=None):
     """Whether the MLA query of `batch` rows runs split (mla.query_wide): at many
-    heads always (FlashInfer only), at few heads (TP8 / DCP8) on FlashInfer's
-    per-tensor FP8 query from SPLIT_FROM rows."""
-    return split_query(heads, batch, dcp) and (fp8 or heads >= 64)
+    heads always, at few heads (TP8 / DCP8) on FlashInfer's per-tensor FP8 query
+    (or opt-in fp8_ds_mla BF16 query via VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY)
+    from SPLIT_FROM rows."""
+    if allow_fp8_ds_mla is None:
+        allow_fp8_ds_mla = bool(
+            getattr(envs, "VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY", False)
+        )
+    return split_query(heads, batch, dcp) and (
+        fp8 or heads >= 64 or (allow_fp8_ds_mla and heads <= QUERY_HEADS)
+    )
 
 
 class WideQuery:
@@ -110,6 +117,7 @@ def compile_query(
     cap=64,
     release=True,
     pdl=True,
+    split=None,
 ):
     """MlaQuery (dsa) of one batch of rows. `fakes`: the fake weight and cache
     tensors (q_a norm, kv_a norm, Q_B, W_UK, the MLA cache). Under DCP the query
@@ -122,18 +130,21 @@ def compile_query(
     launches with PDL (else it starts once the kernel it follows completes)."""
     qnorm, kvnorm, qb, uk, kv = fakes
     scalar = fake((1,), (1,), torch.float32, 4)
-    if runs_split(heads, batch, dcp, fp8):
+    use_split = runs_split(heads, batch, dcp, fp8) if split is None else bool(split)
+    if use_split:
         # Under DCP QueryWait polls the q mailbox (MlaAbsorb only publishes).
         assert not dcp or overlap != "serial", "the split query does not poll"
         assert pdl, "the split query launches with PDL"
         # FlashMLA sparse's BF16 query rows hold QUERY_HEADS (64) heads.
-        assert fp8, "the split query writes the FlashInfer (per-tensor FP8) query"
+        assert fp8 or heads <= QUERY_HEADS, (
+            f"fp8_ds_mla split query requires heads <= {QUERY_HEADS}, got {heads}"
+        )
         norm = (
             None if overlap in ("fork", "late") else compile_norm(batch, heads, pitch)
         )
         box = (dcp, q_heads, cap) if dcp else None
         absorb = compile_absorb(batch, heads, pitch, fakes, fp8, nvfp4, release, box)
-        return WideQuery(norm, absorb, absorb_bmm(heads, batch))
+        return WideQuery(norm, absorb, fp8 and absorb_bmm(heads, batch))
     if fp8:
         query = fake((batch, heads, 576), (heads * 576, 576, 1), torch.uint8)
     else:
@@ -177,8 +188,9 @@ def compile_absorb(batch, heads, pitch, fakes, fp8, nvfp4, release, box=None):
     if fp8:  # the first ``heads`` of the head-padded FlashInfer query rows
         padded = fi_heads(heads) * 576
         query = fake((batch, heads, 576), (padded, 576, 1), torch.uint8)
-    else:
-        query = fake((batch, QUERY_HEADS, 576), (QUERY_HEADS * 576, 576, 1))
+    else:  # the first ``heads`` of FlashMLA sparse's QUERY_HEADS BF16 rows
+        assert heads <= QUERY_HEADS, (heads, QUERY_HEADS)
+        query = fake((batch, heads, 576), (QUERY_HEADS * 576, 576, 1))
     projected = fake((batch, pitch), (pitch, 1))
     q_rows = fake((batch, heads * 192), (heads * 192, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
@@ -372,7 +384,7 @@ class QueryStage:
             policies = q_b_policies(sorted(split), self.heads)
             self.q_projection = PreparedProjection(q_b, policies).prepare()
             self.q_rows = q_rows_buffer(device, max(pitches), q_b.shape[0])
-            if any(absorb_bmm(self.heads, b) for b in split):
+            if fp8 and any(absorb_bmm(self.heads, b) for b in split):
                 absorb_rows(device, max(pitches), self.heads)
 
     def run_query(self, kernel, projected, cache, slots, publish=()):

@@ -279,7 +279,23 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
     VLLM_KIMI_K3_DEFER_LAST_COMBINE: int = 0
+    VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX: int = 0
+    VLLM_KIMI_K3_B300_WIDE_MOE_MAX: int = 0
+    VLLM_KIMI_K3_B300_SHARDED_MARKOV_MAX_REQS: int = 64
+    VLLM_KIMI_K3_B300_FP8_DS_MLA_FUSED_INDEXER: bool = False
     VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE: str = ""
+    VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT: bool = False
+    VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2: bool = False
+    VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE: bool = False
+    VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY: bool = False
+    VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK: bool = False
+    VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX: int = 0
+    VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES: str = ""
+    VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER: bool = False
+    VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD: bool = False
+    VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS: int = 0
+    VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES: bool = False
+    VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE: str = ""
     VLLM_HUMMING_PREFILL_2CTA_MIN_M: int = 4097
     VLLM_SM120_DCP_COALESCED_QGATHER: bool = False
     VLLM_SM120_DCP_V_FIRST_AGRS: bool = False
@@ -2428,11 +2444,131 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": lambda: int(
         os.getenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "0").strip() or "0"
     ),
+    # Opt-in B300 (SM100/103) K3.1 DCP=1 wide specialized attention token cap
+    # (0 keeps default ATTENTION_MAX=480; e.g. 768 lifts wide attention to 768).
+    "VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX": lambda: max(
+        0, int(os.getenv("VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX", "0"))
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP=1 WideMoE token cap independent of wide
+    # attention (0 keeps default ATTENTION_MAX=480; e.g. 1024 lifts WideMoE up
+    # to moe.experts.WIDE_ROWS=1024 independently of WIDE_ATTENTION_MAX).
+    "VLLM_KIMI_K3_B300_WIDE_MOE_MAX": lambda: max(
+        0, int(os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_MAX", "0"))
+    ),
+    # Opt-in B300 K3.1 DSpark ShardedMarkov max concurrent requests cap
+    # (default 64 keeps Lamport Gather only; >64 up to 256 uses deadlock-free
+    # TP all_gather_into_tensor for the 4-word top-1 exchange while keeping
+    # Lamport mailboxes strictly at ROWS_CAP=64).
+    "VLLM_KIMI_K3_B300_SHARDED_MARKOV_MAX_REQS": lambda: max(
+        64, int(os.getenv("VLLM_KIMI_K3_B300_SHARDED_MARKOV_MAX_REQS", "64"))
+    ),
+    # Opt-in B300 (SM100/103) K3.1 fp8_ds_mla DCP=1 FusedIndexer enablement
+    # (replaces stock sparse_attn_indexer + logical->physical conversion with
+    # 2-kernel PDL FusedIndexer directly emitting FlashMLA physical KV rows).
+    "VLLM_KIMI_K3_B300_FP8_DS_MLA_FUSED_INDEXER": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_FP8_DS_MLA_FUSED_INDEXER", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Opt-in B300 (SM100/103) K3.1 stock DSA indexer logits dtype override
     # ("" keeps attention_config.indexer_logits_dtype; "bfloat16"/"bf16" or
     # "float32"/"fp32" overrides on SM100/SM103 without editing attention-config).
     "VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE": lambda: (
         os.getenv("VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE", "").strip().lower()
+    ),
+    # Opt-in B300 (SM100/103) K3.1 WideMoE sharded front on the B=321..1024
+    # TRTLLM-Gen routed-expert path (replaces replicated down_proj + gate BF16
+    # GEMMs with 1/TP column-sharded GEMM + WidePublish NVLink multicast +
+    # WideUnpackTrtllm Lamport unpack).
+    "VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 KdaFusedWS unlock for q=2 (K=1 speculative
+    # verify steps) with 1-CTA/SM SMEM occupancy floor preventing setmaxnreg
+    # register-pool deadlock on small-window q=2 shapes.
+    "VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 fp8_ds_mla DCP>1 #63 one-round top-k merge
+    # + NVLink LL64 TopkExchange (replaces stock DcpTopkAggregator NCCL AG +
+    # local_slots filter on FlashMLASparseImpl DCP decode).
+    "VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 fp8_ds_mla Split Query (QueryNorm + Q_B
+    # split-K GEMM + MlaAbsorb from SPLIT_FROM=21 rows, both DCP=1 and DCP>1),
+    # replacing MlaQuery's multi-wave per-head RMSNorm/DSMEM grid.
+    "VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP>1 unlock for VLLM_KIMI_K3_B300_WIDE_*
+    # token caps (WideAttention + DcpBox mailboxes up to 1024, WideMoE up to
+    # 1024), preventing R>160 verify steps from falling back to stock Triton KDA
+    # / stock MoE / stock MLA past ATTENTION_MAX=480.
+    "VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 WideMoE.tail() fusion cap via
+    # KimiK3LatentMoETailOp (0 keeps stock AR+RMSNorm + addmm + AR#2; e.g.
+    # 512/768 fuses routed AR+RMSNorm with shared RS and NVLS-multicast up_proj).
+    "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX": lambda: max(
+        0, int(os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX", "0"))
+    ),
+    # Opt-in B300 (SM100/103) K3.1 WideMoE routed-expert engine crossover table
+    # ("" keeps default "65-320:spec,321-1024:trtllm"; e.g.
+    # "65-160:spec,161-1024:trtllm" for skewed AgentX routing).
+    "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES", "").strip()
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DSpark ShardedMarkov fast wide path:
+    # (1) fused all_gather_into_tensor + sharded cache scatter eliminating the
+    # [TP, M, V/TP] -> [M, V] transpose copy past ROWS_CAP=64; (2) wide
+    # Lamport top-1 Gather mailboxes up to max_rows (<=256, 64 KiB symm mem).
+    "VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 K3.1 dynamic spec ladder guard for pad_spec_decode: defer
+    # 1-token waiting admissions by 1 step when admitting at current pad_k
+    # would exceed dynamic_sd_lookup's FULL CUDA graph request cap for pad_k,
+    # and include deferred waiting reqs in next-step dynamic_sd_lookup so
+    # the next step drops cleanly to the lower K without starvation.
+    "VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP=8 #63 TopkExchange streaming 2-warp/rank
+    # histogram (`exchange_merge_digits`) max-row cap (0 keeps stock 48 under
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE; e.g. 576/768 unlocks high-batch decode).
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS": lambda: max(
+        0,
+        int(os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS", "0")),
+    ),
+    # Opt-in B300 (SM100/103) K3.1 WideMoE tail fusion directly into the next
+    # layer's (or final) ClusterAttnRes (`PreparedAttnRes.run_wide_ring`),
+    # eliminating all 92 LamportCopyKernel launches and 1.27 GB/step intermediate
+    # hidden copies when VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX > 0.
+    "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Optional schedule override for wide KimiK3LatentMoETailOp (max_m > 128):
+    # "" / "legacy" (default, strict opt-in) = stock 32-CTA cluster collective +
+    #   64x32@1x8 GEMM + 128-thread LamportCopy;
+    # "auto" = WideFlat 2-phase collective + adaptive wide MMA tiler
+    #   (<=128: 64x32@1x8, 129-256: 64x64@2x2, >256: 128x64@2x2) + 256T Copy;
+    # "flat-legacy" = WideFlat collective + 64x32@1x8 GEMM + 128T Copy;
+    # "<BM>x<BN>@<CM>x<CN>" = WideFlat collective + explicit wide GEMM tiler.
+    "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE", "").strip().lower()
     ),
     # Opt-in minimum M cutoff for SM120 Humming 2-CTA/SM prefill kernel
     # (48x256x128 c=2) when VLLM_HUMMING_MASKED_PREFILL_2CTA=1 and E <= 32.

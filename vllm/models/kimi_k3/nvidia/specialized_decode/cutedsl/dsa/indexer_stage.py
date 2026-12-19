@@ -90,6 +90,7 @@ class IndexerStage:
             indexer.dcp_world_size,
             indexer.cp_kv_cache_interleave_size,
             topk_backend=indexer.topk_backend,
+            logits_dtype=getattr(indexer, "logits_dtype", torch.float32),
         )
 
     # --- DCP top-k merge (#63) ---------------------------------------------------

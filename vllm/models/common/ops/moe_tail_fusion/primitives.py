@@ -161,6 +161,23 @@ def load_volatile_u32(pointer: cute.Pointer, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def load_acquire_gpu_u32(pointer: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    """GPU-scope acquire load pairing with `red.async.release.global.gpu.add`."""
+    address = pointer.toint(loc=loc, ip=ip)
+    return Uint32(
+        _asm(
+            T.i32(),
+            [address.ir_value(loc=loc, ip=ip)],
+            "ld.acquire.gpu.global.u32 $0, [$1];",
+            "=r,l",
+            side_effects=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def store_global_u32x4(
     address: Int64,
     packed,

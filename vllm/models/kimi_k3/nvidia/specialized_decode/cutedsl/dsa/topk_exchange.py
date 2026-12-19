@@ -106,10 +106,28 @@ DIGITS_HALF = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 DIGITS_HALF_ROWS = 48
 
 
+def _digits_half_max_rows() -> int:
+    """Row cap for the 2-warp/rank DCP=8 `digits` merge kernel.
+
+    Default (`VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS == 0`) keeps stock
+    `DIGITS_HALF_ROWS` (48) gated by `VLLM_KIMI_K3_LOW_LATENCY_DECODE`.
+    A positive override unlocks `exchange_merge_digits` up to that row count.
+    """
+    override = int(
+        getattr(envs, "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS", 0)
+    )
+    return override if override > 0 else DIGITS_HALF_ROWS
+
+
 def digits_half(world) -> bool:
     """Whether the "digits" form serves `world` ranks on half the warps
-    (VLLM_KIMI_K3_LOW_LATENCY_DECODE)."""
-    return DIGITS_HALF and 2 * world == TB // _WARP
+    (VLLM_KIMI_K3_LOW_LATENCY_DECODE or
+    VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS > 0)."""
+    override = int(
+        getattr(envs, "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS", 0)
+    )
+    enabled = bool(DIGITS_HALF or override > 0)
+    return enabled and 2 * world == TB // _WARP
 
 
 def digits_warps_per_rank(world: int, local_topk: int, digits: bool) -> int:
@@ -126,7 +144,7 @@ def merge_settle_all(rows, world, digits) -> bool:
     pairs together (MERGE_SETTLE_ALL)."""
     if not digits:
         return False
-    if digits_half(world) and rows <= DIGITS_HALF_ROWS:
+    if digits_half(world) and rows <= _digits_half_max_rows():
         return True
     return batch_table(MERGE_SETTLE_ALL.get(world, "")).get(rows, 0) == 1
 
@@ -138,7 +156,7 @@ def merge_select(rows, topk, local_topk, world, emit_ids) -> str:
     stride, the rows only), else "radix"."""
     kind = batch_table(MERGE_SELECT.get(world, "")).get(rows, "radix")
     half = digits_half(world)
-    if half and rows <= DIGITS_HALF_ROWS:
+    if half and rows <= _digits_half_max_rows():
         kind = "digits"
     fits = (
         (world == TB // _WARP or half)
@@ -874,14 +892,19 @@ def build_merge(
         plane_address = base + Int64(plane_pair) * 16
         praw = ll_load_pair(plane_address, ll64)
         # The request's block-table row, in registers until the keys are in.
-        rq = req_id[row]
+        # Guard padded rows (`row >= req_id.shape[0]` or stale out-of-range rq)
+        # so eager padded calls never read past `req_id` or `block_table`.
+        rq = Int32(0)
+        if row < Int32(req_id.shape[0]):
+            rq = req_id[row]
         cols = Int32(block_table.shape[1])
         staged = cols <= Int32(TABLE_CAP)
+        valid_rq = rq >= Int32(0) and rq < Int32(block_table.shape[0])
         tv = []
         for c in cutlass.range_constexpr(TABLE_CAP // tb):
             e = Int32(c * tb) + tid
             value = Int32(0)
-            if staged and e < cols:
+            if staged and valid_rq and e < cols:
                 value = block_table[rq, e]
             tv.append(value)
         for b in cutlass.range(tid, DIGIT_BINS, tb, unroll=1):
