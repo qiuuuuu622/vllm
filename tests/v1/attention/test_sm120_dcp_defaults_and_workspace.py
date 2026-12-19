@@ -54,7 +54,22 @@ def _make_gather_rows_config(
     )
 
 
-def test_dcp_prefill_gather_shard_rows_accounts_for_auto_interleave() -> None:
+def test_dcp_prefill_gather_shard_rows_accounts_for_auto_interleave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default VLLM_DCP_GATHER_MAX_TOKENS=262144 caps initial pre-allocation.
+    monkeypatch.delenv("VLLM_DCP_GATHER_MAX_TOKENS", raising=False)
+    capped_rows_1 = dcp_prefill_gather_shard_rows(
+        _make_gather_rows_config(cp_interleave=1, nixl_pd=False)  # type: ignore[arg-type]
+    )
+    capped_rows_256 = dcp_prefill_gather_shard_rows(
+        _make_gather_rows_config(cp_interleave=256, nixl_pd=False)  # type: ignore[arg-type]
+    )
+    assert capped_rows_1 == 32_832
+    assert capped_rows_256 == 36_864
+
+    # VLLM_DCP_GATHER_MAX_TOKENS=0 restores full max_model_len pre-allocation.
+    monkeypatch.setenv("VLLM_DCP_GATHER_MAX_TOKENS", "0")
     rows_1 = dcp_prefill_gather_shard_rows(
         _make_gather_rows_config(cp_interleave=1, nixl_pd=False)  # type: ignore[arg-type]
     )
@@ -186,9 +201,12 @@ def test_forward_mqa_dcp_gathered_grows_workspace_and_isolates_dbo_slots(
         topk_indices_physical: torch.Tensor,
         valid_counts: torch.Tensor | None = None,
         return_lse: bool = True,
+        *,
+        is_decode: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         recorded["kernel_kv_shape"] = tuple(kv_cache.shape)
         recorded["return_lse"] = return_lse
+        recorded["is_decode"] = is_decode
         return torch.zeros(
             (q.shape[0], q.shape[1], 8), dtype=q.dtype, device=device
         ), None

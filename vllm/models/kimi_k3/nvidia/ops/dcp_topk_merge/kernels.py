@@ -10,7 +10,7 @@ is merged from per-rank candidates:
    from the bf16 logits and packs every candidate into one 32-bit word,
    `(ord16(score) << 16) | (0xFFFF - local[15:0])`, plus a bit plane
    holding `local[16]` (one word per 32 candidates). Zero is padding.
-2. The `[N + N/32]` int32 rows are all-gathered over the DCP group
+2. The `[N + 2*(N/32)]` int32 rows are all-gathered over the DCP group
    (`K / N` times fewer bytes than the 8-byte `(score, id)` pairs of the
    generic merge).
 3. Every rank radix-selects the top-`K` of the `W * N` candidates under
@@ -67,6 +67,7 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
 )
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
     LOCAL_INDEX_BITS,
+    max_local_tokens,
     packed_row_words,
     rescue_slots,
 )
@@ -104,7 +105,7 @@ def _block_scan_inclusive(
 class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
     """Local top-N indices (-1 padded) + bf16 logits -> packed candidate rows.
 
-    An index outside `[0, min(row_end, S, 2**17))` (`row_end` from
+    An index outside `[0, min(row_end, S, 2**18))` (`row_end` from
     `row_ends` when given) or a NaN score packs as an empty slot."""
 
     max_tb_size = 512
@@ -145,7 +146,8 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
                 if j < Int32(local_topk):
                     local = local_idx[row, j]
                     word = Uint32(0)
-                    high = False
+                    high16 = False
+                    high17 = False
                     if local >= Int32(0) and local < end:
                         bits = Uint32(recast_val(logits[row, local], Uint16))
                         # NaN scores are dropped (no order).
@@ -159,11 +161,15 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
                             word = (ordered << Uint32(16)) | (
                                 Uint32(0xFFFF) - (local_u & Uint32(0xFFFF))
                             )
-                            high = (local_u >> Uint32(16)) != Uint32(0)
+                            high16 = ((local_u >> Uint32(16)) & Uint32(1)) != Uint32(0)
+                            high17 = ((local_u >> Uint32(17)) & Uint32(1)) != Uint32(0)
                     packed[row, j] = recast_val(word, Int32)
-                    high_bits = cute.arch.vote_ballot_sync(high)
+                    high16_bits = cute.arch.vote_ballot_sync(high16)
+                    high17_bits = cute.arch.vote_ballot_sync(high17)
                     if j % Int32(_WARP) == Int32(0):
-                        packed[row, Int32(local_topk) + j // Int32(_WARP)] = high_bits
+                        pbase = Int32(local_topk) + (j // Int32(_WARP)) * Int32(2)
+                        packed[row, pbase] = high16_bits
+                        packed[row, pbase + Int32(1)] = high17_bits
 
         @cute.jit
         def host_entrypoint(
@@ -331,8 +337,60 @@ _NUM_BINS = 1 << _RADIX_BITS
 _SPIN_TIMEOUT_NS = 600 * 10**9
 
 
-def _gid_bits(world_size: int) -> int:
-    return (world_size * (1 << LOCAL_INDEX_BITS) - 1).bit_length()
+def _gid_bits(world_size: int, interleave: int = 1) -> int:
+    max_local = max_local_tokens(world_size, interleave)
+    assert max_local > 0, (world_size, interleave)
+    last_loc = max_local - 1
+    blk = last_loc // interleave
+    off = last_loc - blk * interleave
+    max_gid = (blk * world_size + (world_size - 1)) * interleave + off
+    return max_gid.bit_length()
+
+
+@cute.jit
+def _local_to_gid(
+    local: Uint32, owner: Uint32, world_size: int, interleave: int
+) -> Uint32:
+    """Map rank-local token index to global token id under `interleave`."""
+    gid = Uint32(0)
+    if cutlass.const_expr(interleave == 1):
+        gid = local * Uint32(world_size) + owner
+    else:
+        blk = local // Uint32(interleave)
+        off = local - blk * Uint32(interleave)
+        gid = (blk * Uint32(world_size) + owner) * Uint32(interleave) + off
+    return gid
+
+
+@cute.jit
+def _gid_to_owner_block_off(
+    gid: Uint32, world_size: int, block_size: int, interleave: int
+) -> tuple[Uint32, Int32, Int32]:
+    """Invert global token id to `(owner, local_block, in_block_offset)`."""
+    owner = Uint32(0)
+    block = Int32(0)
+    off = Int32(0)
+    if cutlass.const_expr(interleave == 1):
+        owner = gid % Uint32(world_size)
+        local = recast_val(gid // Uint32(world_size), Int32)
+        block = local // Int32(block_size)
+        off = local - block * Int32(block_size)
+    elif cutlass.const_expr(interleave == block_size):
+        gblk = gid // Uint32(interleave)
+        owner = gblk % Uint32(world_size)
+        block = recast_val(gblk // Uint32(world_size), Int32)
+        off = recast_val(gid - gblk * Uint32(interleave), Int32)
+    else:
+        gblk = gid // Uint32(interleave)
+        owner = gblk % Uint32(world_size)
+        local = recast_val(
+            (gblk // Uint32(world_size)) * Uint32(interleave)
+            + (gid - gblk * Uint32(interleave)),
+            Int32,
+        )
+        block = local // Int32(block_size)
+        off = local - block * Int32(block_size)
+    return owner, block, off
 
 
 @cute.jit
@@ -361,6 +419,7 @@ def _make_radix_select(
     keys_per_thread: int,
     emit_ids: bool,
     block_size: int,
+    interleave: int = 1,
 ) -> Any:
     """Top-`topk` of the CTA's register keys `(ord16 << gid_bits) | ~gid`
     (0 = empty) under (score desc, global id asc): writes the ids and/or this
@@ -368,13 +427,16 @@ def _make_radix_select(
     selected ord16 (0x10000 when none). The select and the rescue share it, so
     both emit bit-identical rows for the same candidate set."""
     emit_rows = block_size > 0
+    assert interleave >= 1 and (
+        not emit_rows or interleave == 1 or block_size % interleave == 0
+    ), (interleave, block_size)
     # One selected-key bit per register key, in 64-bit words.
     num_sel_words = -(-keys_per_thread // 64)
     tb_size = _TB_SIZE
     radix_bits = _RADIX_BITS
     num_bins = _NUM_BINS
     num_warps = tb_size // _WARP
-    gid_bits = _gid_bits(world_size)
+    gid_bits = _gid_bits(world_size, interleave)
     gid_mask = (1 << gid_bits) - 1
     num_passes = -(-(16 + gid_bits) // radix_bits)
 
@@ -497,11 +559,12 @@ def _make_radix_select(
             for i in cutlass.range_constexpr(keys_per_thread):
                 if ((sel_bits[i // 64] >> Uint64(i % 64)) & Uint64(1)) != Uint64(0):
                     gid = Uint32(gid_mask) - Uint32(keys[i] & Uint64(gid_mask))
-                    local = recast_val(gid // Uint32(world_size), Int32)
-                    block = local // Int32(block_size)
-                    if gid % Uint32(world_size) == recast_val(
-                        dcp_rank, Uint32
-                    ) and block < Int32(block_table.shape[1]):
+                    owner, block, _ = _gid_to_owner_block_off(
+                        gid, world_size, block_size, interleave
+                    )
+                    if owner == recast_val(dcp_rank, Uint32) and block < Int32(
+                        block_table.shape[1]
+                    ):
                         owned_bits[i // 64] = owned_bits[i // 64] | Uint64(
                             1 << (i % 64)
                         )
@@ -515,11 +578,12 @@ def _make_radix_select(
             for i in cutlass.range_constexpr(keys_per_thread):
                 if ((owned_bits[i // 64] >> Uint64(i % 64)) & Uint64(1)) != Uint64(0):
                     gid = Uint32(gid_mask) - Uint32(keys[i] & Uint64(gid_mask))
-                    local = recast_val(gid // Uint32(world_size), Int32)
-                    block = local // Int32(block_size)
+                    _, block, off = _gid_to_owner_block_off(
+                        gid, world_size, block_size, interleave
+                    )
                     rows_out[row, pos] = block_table[
                         req_id[row], block
-                    ] * stride_rows + (local - block * Int32(block_size))
+                    ] * stride_rows + off
                     pos += Int32(1)
             cute.arch.sync_threads()
             num_owned = scalars[1]
@@ -536,23 +600,35 @@ def _make_radix_select(
 
 @cute.jit
 def _decode_key(
-    word: Uint32, high: Uint32, j: Int32, owner: Uint32, world_size: int, gid_bits: int
+    word: Uint32,
+    high16: Uint32,
+    high17: Uint32,
+    j: Int32,
+    owner: Uint32,
+    world_size: int,
+    gid_bits: int,
+    interleave: int = 1,
 ) -> Uint64:
-    """B' word (+ its bit-plane word) of candidate slot `j` -> select key."""
+    """B' word (+ its two bit-plane words) of candidate slot `j` -> select key."""
     key = Uint64(0)
     if word != Uint32(0):
-        local = (Uint32(0xFFFF) - (word & Uint32(0xFFFF))) | (
-            ((high >> recast_val(j & Int32(31), Uint32)) & Uint32(1)) << Uint32(16)
+        bit = recast_val(j & Int32(31), Uint32)
+        local = (
+            (Uint32(0xFFFF) - (word & Uint32(0xFFFF)))
+            | (((high16 >> bit) & Uint32(1)) << Uint32(16))
+            | (((high17 >> bit) & Uint32(1)) << Uint32(17))
         )
-        gid = local * Uint32(world_size) + owner
-        key = (Uint64(word >> Uint32(16)) << Uint64(gid_bits)) | Uint64(
-            Uint32((1 << gid_bits) - 1) - gid
-        )
+        gid = _local_to_gid(local, owner, world_size, interleave)
+        gid_mask = Uint32((1 << gid_bits) - 1)
+        if gid <= gid_mask:
+            key = (Uint64(word >> Uint32(16)) << Uint64(gid_bits)) | Uint64(
+                gid_mask - gid
+            )
     return key
 
 
 class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]):
-    """Gathered packed rows `[W, T, N + N/32]` -> the global top-K of each
+    """Gathered packed rows `[W, T, N + 2*(N/32)]` -> the global top-K of each
     row as global ids `[T, K]` and/or this rank's owned physical KV rows.
 
     One CTA per row. Candidates become `(ord16 << gid_bits) | ~gid` keys
@@ -588,12 +664,14 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         # Physical-row output; block_size 0 disables it.
         block_size: int = 0
         exact: bool = False
+        interleave: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         emit_ids = compile_key.emit_ids
         block_size = compile_key.block_size
         exact = compile_key.exact
+        interleave = compile_key.interleave
         assert emit_ids or block_size > 0
         tb_size = _TB_SIZE
         num_bins = _NUM_BINS
@@ -604,7 +682,8 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         assert world_size <= 16
         num_keys = world_size * local_topk
         keys_per_thread = -(-num_keys // tb_size)
-        gid_bits = _gid_bits(world_size)
+        gid_bits = _gid_bits(world_size, interleave)
+        max_loc = max_local_tokens(world_size, interleave)
         num_slots = rescue_slots(topk, local_topk)
         recv_words = packed_row_words(topk)
         radix_select = _make_radix_select(
@@ -613,6 +692,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             keys_per_thread=keys_per_thread,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=interleave,
         )
 
         @cute.struct
@@ -648,8 +728,8 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             """This rank's local top-min(K, valid) of `logits[row]` in the B'
             layout -> every rank's `recv[row, slot]`; then the flag."""
             end = Int32(logits.shape[1])
-            if end > Int32(1 << LOCAL_INDEX_BITS):
-                end = Int32(1 << LOCAL_INDEX_BITS)
+            if end > Int32(max_loc):
+                end = Int32(max_loc)
             if row_ends[row] < end:
                 end = row_ends[row]
             # scalars[4..7]: threshold bin, count above it, take-all, eq total
@@ -746,10 +826,19 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                         (o << Uint32(16)) | (Uint32(0xFFFF) - (l_u & Uint32(0xFFFF))),
                         Int32,
                     )
-                    if (l_u >> Uint32(16)) != Uint32(0):
+                    plane_base = Int32(topk) + ((pos >> Int32(5)) << Int32(1))
+                    plane_bit = Int32(1) << (pos & Int32(31))
+                    if ((l_u >> Uint32(16)) & Uint32(1)) != Uint32(0):
                         cute.arch.atomic_or(
-                            buf.iterator + (Int32(topk) + (pos >> Int32(5))),
-                            Int32(1) << (pos & Int32(31)),
+                            buf.iterator + plane_base,
+                            plane_bit,
+                            sem="relaxed",
+                            scope="cta",
+                        )
+                    if ((l_u >> Uint32(17)) & Uint32(1)) != Uint32(0):
+                        cute.arch.atomic_or(
+                            buf.iterator + (plane_base + Int32(1)),
+                            plane_bit,
                             sem="relaxed",
                             scope="cta",
                         )
@@ -819,16 +908,16 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                 if flat < Int32(num_keys):
                     rank = flat // Int32(local_topk)
                     j = flat - rank * Int32(local_topk)
+                    pbase = Int32(local_topk) + ((j >> Int32(5)) << Int32(1))
                     key = _decode_key(
                         recast_val(gathered[rank, row, j], Uint32),
-                        recast_val(
-                            gathered[rank, row, Int32(local_topk) + (j >> Int32(5))],
-                            Uint32,
-                        ),
+                        recast_val(gathered[rank, row, pbase], Uint32),
+                        recast_val(gathered[rank, row, pbase + Int32(1)], Uint32),
                         j,
                         recast_val(rank, Uint32),
                         world_size,
                         gid_bits,
+                        interleave,
                     )
                 keys[i] = key
             if cutlass.const_expr(exact):  # noqa: SIM102
@@ -976,6 +1065,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         emit_ids: bool = True,
         block_size: int = 0,
         exact: bool = False,
+        interleave: int = 1,
     ) -> CompileKey:
         return self.CompileKey(
             topk=topk,
@@ -984,6 +1074,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             emit_ids=emit_ids,
             block_size=block_size,
             exact=exact,
+            interleave=interleave,
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -1007,6 +1098,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         topk: int,
         rows: "_RowsOutput | None" = None,
         exact: "_ExactArgs | None" = None,
+        interleave: int = 1,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         compile_key = self.dispatch(
             topk=topk,
@@ -1015,6 +1107,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             emit_ids=out is not None,
             block_size=0 if rows is None else rows.block_size,
             exact=exact is not None,
+            interleave=interleave,
         )
         return compile_key, (
             *_select_args(gathered, out, rows, 0 if exact is None else exact.rank),
@@ -1131,7 +1224,7 @@ class _ExactArgs:
     seq2: torch.Tensor
     logits: torch.Tensor
     row_ends: torch.Tensor
-    recv: torch.Tensor  # local [T_max, S, K + K/32]
+    recv: torch.Tensor  # local [T_max, S, K + 2*(K/32)]
     flags: torch.Tensor  # local [W, T_max]
     peer_recv: torch.Tensor  # int64 [W]
     peer_flags: torch.Tensor  # int64 [W]
@@ -1176,11 +1269,13 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         world_size: int
         emit_ids: bool = True
         block_size: int = 0
+        interleave: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         emit_ids = compile_key.emit_ids
         block_size = compile_key.block_size
+        interleave = compile_key.interleave
         tb_size = _TB_SIZE
         num_bins = _NUM_BINS
         num_warps = tb_size // _WARP
@@ -1192,13 +1287,14 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         num_r1 = world_size * local_topk
         num_keys = num_r1 + num_slots * topk
         keys_per_thread = -(-num_keys // tb_size)
-        gid_bits = _gid_bits(world_size)
+        gid_bits = _gid_bits(world_size, interleave)
         radix_select = _make_radix_select(
             topk=topk,
             world_size=world_size,
             keys_per_thread=keys_per_thread,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=interleave,
         )
 
         @cute.struct
@@ -1286,20 +1382,20 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
                             rank = flat // Int32(local_topk)
                             if ((mask >> rank) & Int32(1)) == Int32(0):
                                 j = flat - rank * Int32(local_topk)
+                                pbase = Int32(local_topk) + (
+                                    (j >> Int32(5)) << Int32(1)
+                                )
                                 key = _decode_key(
                                     recast_val(gathered[rank, row, j], Uint32),
+                                    recast_val(gathered[rank, row, pbase], Uint32),
                                     recast_val(
-                                        gathered[
-                                            rank,
-                                            row,
-                                            Int32(local_topk) + (j >> Int32(5)),
-                                        ],
-                                        Uint32,
+                                        gathered[rank, row, pbase + Int32(1)], Uint32
                                     ),
                                     j,
                                     recast_val(rank, Uint32),
                                     world_size,
                                     gid_bits,
+                                    interleave,
                                 )
                                 if Int32(key >> Uint64(gid_bits)) < tau:
                                     key = Uint64(0)
@@ -1308,17 +1404,16 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
                             if s < num_sat:
                                 j = flat - Int32(num_r1) - s * Int32(topk)
                                 base = row_base + Int64(s) * Int64(recv_words * 4)
+                                pbase = Int32(topk) + ((j >> Int32(5)) << Int32(1))
                                 key = _decode_key(
                                     _ld_u32(base + Int64(j) * Int64(4)),
-                                    _ld_u32(
-                                        base
-                                        + Int64(Int32(topk) + (j >> Int32(5)))
-                                        * Int64(4)
-                                    ),
+                                    _ld_u32(base + Int64(pbase) * Int64(4)),
+                                    _ld_u32(base + Int64(pbase + Int32(1)) * Int64(4)),
                                     j,
                                     recast_val(owner[s], Uint32),
                                     world_size,
                                     gid_bits,
+                                    interleave,
                                 )
                         keys[i] = key
 
@@ -1392,6 +1487,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         world_size: int,
         emit_ids: bool = True,
         block_size: int = 0,
+        interleave: int = 1,
     ) -> CompileKey:
         return self.CompileKey(
             topk=topk,
@@ -1399,6 +1495,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             world_size=world_size,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=interleave,
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -1423,6 +1520,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         topk: int,
         exact: _ExactArgs,
         rows: "_RowsOutput | None" = None,
+        interleave: int = 1,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         compile_key = self.dispatch(
             topk=topk,
@@ -1430,6 +1528,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             world_size=gathered.shape[0],
             emit_ids=out is not None,
             block_size=0 if rows is None else rows.block_size,
+            interleave=interleave,
         )
         num_rows = gathered.shape[1]
         num_ctas = max(1, min(num_rows, _num_sms(gathered.device)))
@@ -1467,7 +1566,7 @@ _DCP_TOPK_RESCUE_KERNEL = DCPTopkRescueKernel()
 
 class DCPTopkRescueWorkspace:
     """Rescue state of the exact merge: per ubatch a symmetric receive buffer
-    `[T_max, S, K + K/32]` int32 (S = `rescue_slots(K, N)` pushed local
+    `[T_max, S, K + 2*(K/32)]` int32 (S = `rescue_slots(K, N)` pushed local
     top-K lists per row), symmetric flags `[W, T_max]`, and local
     `seq2` / `sat_word` `[T_max]`.
 
@@ -1574,6 +1673,7 @@ def register_dcp_topk_merge_warmup(
     emit_ids: bool = True,
     block_size: int = 0,
     exact: bool = True,
+    interleave: int = 1,
 ) -> None:
     """Compile the pack kernel and one select (+ rescue) variant at JIT
     warmup.
@@ -1589,6 +1689,7 @@ def register_dcp_topk_merge_warmup(
         emit_ids=emit_ids,
         block_size=block_size,
         exact=exact,
+        interleave=interleave,
     )
     if exact:
         _DCP_TOPK_RESCUE_KERNEL.register_warmup(
@@ -1597,6 +1698,7 @@ def register_dcp_topk_merge_warmup(
             world_size=world_size,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=interleave,
         )
 
 
@@ -1608,7 +1710,7 @@ def dcp_topk_pack_indices(
 ) -> torch.Tensor:
     """Pack a local top-N (`local_idx` `[T, N]` int32, -1 padded, N a
     multiple of 32) of the bf16 `logits` `[T, S]` into `out`
-    `[T, N + N/32]` int32 (the B' layout, see `__init__`). Indices at or
+    `[T, N + 2*(N/32)]` int32 (the B' layout, see `__init__`). Indices at or
     past `row_ends` (`[T]` int32, optional) or `S` and NaN scores
     become empty slots."""
     _DCP_TOPK_PACK_KERNEL(logits, local_idx, out, row_ends)
@@ -1629,7 +1731,7 @@ def dcp_topk_pack(
     max_local_len: int | None = None,
 ) -> torch.Tensor:
     """Local top-N (DeepSelect) of the bf16 `logits` as packed
-    `[T, N + N/32]` rows (into `out` when given).
+    `[T, N + 2*(N/32)]` rows (into `out` when given).
 
     `max_local_len` bounds every `row_ends` entry. DeepGEMM sizes the
     logits by the global `max_model_len`; DeepSelect picks its cluster
@@ -1668,8 +1770,12 @@ def assert_packed_merge_contract(
     words = packed[:, :local_topk].long() & 0xFFFFFFFF
     plane = packed[:, local_topk:].long() & 0xFFFFFFFF
     j = torch.arange(local_topk, device=packed.device)
-    local = (0xFFFF - (words & 0xFFFF)) | (
-        ((plane[:, j // _WARP] >> (j % _WARP)) & 1) << 16
+    pbase = (j // _WARP) * 2
+    shift = j % _WARP
+    local = (
+        (0xFFFF - (words & 0xFFFF))
+        | (((plane[:, pbase] >> shift) & 1) << 16)
+        | (((plane[:, pbase + 1] >> shift) & 1) << 17)
     )
     bits = logits[:num_rows].contiguous().view(torch.int16).long() & 0xFFFF
     ordered = torch.where(bits >= 0x8000, ~bits & 0xFFFF, bits | 0x8000)
@@ -1708,9 +1814,10 @@ def dcp_topk_select(
     topk: int | None = None,
     rows: _RowsOutput | None = None,
     exact: _ExactArgs | None = None,
+    interleave: int = 1,
 ) -> None:
-    """Exact global top-K of the gathered `[W, T, N + N/32]` rows: the
-    select, then the rescue (second round) of saturated rows."""
+    """Exact global top-K of the gathered `[W, T, packed_row_words(N)]` rows:
+    the select, then the rescue (second round) of saturated rows."""
     if topk is None:
         assert topk_indices is not None
         topk = topk_indices.shape[1]
@@ -1725,6 +1832,7 @@ def dcp_topk_select(
         topk=topk,
         rows=rows,
         exact=exact,
+        interleave=interleave,
     )
     if exact is not None:
         _DCP_TOPK_RESCUE_KERNEL(
@@ -1734,6 +1842,7 @@ def dcp_topk_select(
             topk=topk,
             exact=exact,
             rows=rows,
+            interleave=interleave,
         )
 
 
@@ -1766,7 +1875,8 @@ def _check_exact(
         or gathered.stride(1) != gathered.shape[2]
     ):
         raise ValueError(
-            "gathered must be int32 [W, T, N + N/32] with contiguous rows, got "
+            "gathered must be int32 [W, T, packed_row_words(N)] with contiguous "
+            "rows, got "
             f"{gathered.dtype} {tuple(gathered.shape)} {gathered.stride()}"
         )
     if num_rows > exact.max_rows:
@@ -1847,6 +1957,7 @@ def dcp_topk_merge(
     topk_indices: torch.Tensor,
     local_topk: int,
     max_local_len: int | None = None,
+    interleave: int = 1,
 ) -> None:
     """Exact global top-K ids over the DCP group from this rank's bf16
     `logits` (the stock indexer hook). Collective over the DCP group.
@@ -1864,6 +1975,7 @@ def dcp_topk_merge(
         local_topk,
         topk_indices,
         exact=_exact_args_for(topk, local_topk, logits, row_ends),
+        interleave=interleave,
     )
 
 
@@ -1884,12 +1996,13 @@ def dcp_topk_merge_rows(
     ids_out: torch.Tensor | None = None,
     group: Any = None,
     max_local_len: int | None = None,
+    interleave: int = 1,
 ) -> None:
     """Exact DCP top-K merge straight to this rank's physical KV rows.
 
     Input: `logits` `[T, S]` bf16 (row stride 1024-byte aligned, as
     DeepGEMM emits it) and `row_ends` `[T]` int32 local lengths, plus
-    optionally `packed` `[T, N + N/32]` int32 (this rank's local top-N
+    optionally `packed` `[T, N + 2*(N/32)]` int32 (this rank's local top-N
     already in the B' layout); without `packed` the merge takes the local
     top-N itself (DeepSelect).
 
@@ -1954,4 +2067,5 @@ def dcp_topk_merge_rows(
         topk=topk,
         rows=rows,
         exact=exact,
+        interleave=interleave,
     )

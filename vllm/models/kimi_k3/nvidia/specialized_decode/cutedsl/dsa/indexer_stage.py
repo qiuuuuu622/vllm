@@ -18,9 +18,12 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.utils.torch_utils import _encode_layer_name
 
 from .index import DIM, fp4_query_views, is_fp4_cache
+
+logger = init_logger(__name__)
 
 
 class IndexerStage:
@@ -113,7 +116,11 @@ class IndexerStage:
             SparseIndexerTopk,
             is_deep_select_supported,
         )
-        from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_topk_merge_fits
+        from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+            dcp_topk_merge_fits,
+            dcp_topk_merge_interleave_supported,
+            max_local_tokens,
+        )
         from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
             dcp_topk_merge_rows,
         )
@@ -125,6 +132,7 @@ class IndexerStage:
         indexer, n = self.indexer, self.local_topk
         index_md: Any = get_forward_context().attn_metadata[indexer.k_cache.prefix]
         decode, rows = index_md.decode, index_md.num_decode_tokens
+        interleave = indexer.cp_kv_cache_interleave_size
         if (
             decode is None
             or decode.global_seq_lens is None
@@ -132,16 +140,34 @@ class IndexerStage:
             or not 0 < rows <= batch
             or decode.requires_padding
             or rows % decode.decode_lens.shape[0]
-            or indexer.cp_kv_cache_interleave_size != 1
             or not dcp_topk_merge_fits(rows, self.topk, n)
         ):
             return None
+        if not dcp_topk_merge_interleave_supported(interleave, metadata.block_size):
+            logger.warning_once(
+                "DSA DCP #63 merge fallback: unsupported "
+                "cp_kv_cache_interleave_size=%d (expected 1 or block_size=%d).",
+                interleave,
+                metadata.block_size,
+            )
+            return None
+        max_local_len = dcp_decode_logits_width(
+            self.max_model_len, indexer.dcp_world_size, interleave
+        )
+        local_cap = max_local_tokens(indexer.dcp_world_size, interleave)
+        if max_local_len > local_cap:
+            logger.warning_once(
+                "DSA DCP #63 merge fallback: max_local_len=%d exceeds "
+                "capacity=%d for dcp=%d, interleave=%d (max_model_len=%d).",
+                max_local_len,
+                local_cap,
+                indexer.dcp_world_size,
+                interleave,
+                self.max_model_len,
+            )
+            return None
         slots, valid = self.dcp_rows[:batch], self.dcp_valid[:batch]
         ids = None if self.dcp_ids is None else self.dcp_ids[:rows, : self.topk]
-        # As the stock hook: interleave 1 bounds the local lengths.
-        max_local_len = dcp_decode_logits_width(
-            self.max_model_len, indexer.dcp_world_size, 1
-        )
         merge = dict(
             local_topk=n,
             topk=self.topk,
@@ -153,12 +179,14 @@ class IndexerStage:
             rows_out=slots[:rows],
             valid_out=valid[:rows],
             ids_out=ids,
+            interleave=interleave,
         )
         fused = self.fused
         if (
             fused is not None
             and decode.seq_lens.numel() == rows
             and (batch, q) in fused.exchange_kernels
+            and getattr(fused, "interleave", interleave) == interleave
         ):
             # NVLink candidate exchange + exact merge (topk_exchange): every
             # row of the batch (rows past the requests have no keys, so they

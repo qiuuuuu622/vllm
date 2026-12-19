@@ -50,6 +50,10 @@ from cutlass.cute.runtime import make_fake_stream
 
 import vllm.envs as envs
 from vllm.cute_utils import recast_val
+from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+    LOCAL_INDEX_BIT_PLANES,
+    packed_row_words,
+)
 
 from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
 from ..common.policy import batch_table
@@ -2048,7 +2052,7 @@ def or_cluster_u32(pointer, rank, value):
 class IndexerLocalTopk:
     """DCP: the local top-`n` keys of every row (one CTA per row) of the
     DeepGEMM-layout logits (`IndexerScore` with `pitch`) as the DCP top-k
-    merge's B' rows (`dcp_topk_merge`): `out` [rows, n + n / 32] int32,
+    merge's B' rows (`dcp_topk_merge`): `out` [rows, n + 2*(n / 32)] int32,
     word j < n `(ord16 << 16) | (0xFFFF - (l & 0xFFFF))` of a selected key l
     (0: empty), bit j % 32 of word n + j // 32 bit 16 of l; `valid`: the
     counts. The selected keys are in key order: those above the threshold, then
@@ -2136,7 +2140,7 @@ class IndexerLocalTopk:
         """The row's B' words (staged in shared memory by this CTA: `staged`
         the n key words, `plane` the bit-plane words) -> every rank's exchange
         slot [epoch parity, rank, row] as LL pairs (topk_exchange.ll_push)."""
-        words = self.n + self.n // 32
+        words = packed_row_words(self.n)
         pairs = (words + 1) // 2
         cute.arch.sync_threads()
         ep = epoch[row] + Int32(1)
@@ -2173,12 +2177,20 @@ class IndexerLocalTopk:
                 st_cluster_u32(staged.iterator + slot, 0, value)
             else:
                 staged[slot] = value
-        if (index >> 16) != 0:
+        high = Uint32(index) >> Uint32(16)
+        if high != Uint32(0):
             bit = Uint32(1) << Uint32(slot % 32)
-            if cutlass.const_expr(remote):
-                or_cluster_u32(bit_plane.iterator + slot // 32, 0, bit)
-            else:
-                shared_or(bit_plane.iterator + slot // 32, bit)
+            pbase = (slot // 32) * LOCAL_INDEX_BIT_PLANES
+            if (high & Uint32(1)) != Uint32(0):
+                if cutlass.const_expr(remote):
+                    or_cluster_u32(bit_plane.iterator + pbase, 0, bit)
+                else:
+                    shared_or(bit_plane.iterator + pbase, bit)
+            if (high & Uint32(2)) != Uint32(0):
+                if cutlass.const_expr(remote):
+                    or_cluster_u32(bit_plane.iterator + pbase + 1, 0, bit)
+                else:
+                    shared_or(bit_plane.iterator + pbase + 1, bit)
 
     @cute.jit
     def candidate(self, step: cutlass.Constexpr[int], key, index, state, smem, args):
@@ -2249,11 +2261,12 @@ class IndexerLocalTopk:
         """This CTA's shared memory (the same order in every CTA of a cluster:
         DSMEM peers), the accumulated parts zeroed (synchronized)."""
         N = self.n
+        plane_words = LOCAL_INDEX_BIT_PLANES * (N // 32)
         smem = cutlass.memory.SmemAllocator()
         tops = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         low_hist = smem.allocate_tensor(Uint32, cute.make_layout(LOW), 16)
-        plane = smem.allocate_tensor(Uint32, cute.make_layout(N // 32), 16)
+        plane = smem.allocate_tensor(Uint32, cute.make_layout(plane_words), 16)
         staged = plane  # (unused without exchange)
         if cutlass.const_expr(self.exchange > 0):
             # The row's key words for the push (zero when unwritten).
@@ -2272,7 +2285,7 @@ class IndexerLocalTopk:
             hist[b] = Uint32(0)
         if tid < LOW:
             low_hist[tid] = Uint32(0)
-        if tid < N // 32:
+        if tid < plane_words:
             plane[tid] = Uint32(0)
         if cutlass.const_expr(self.exchange > 0):  # noqa: SIM102
             if tid < N:
@@ -2328,19 +2341,25 @@ class IndexerLocalTopk:
             # Every key, in key order (zero words past the count).
             for j in cutlass.range(tid, N, SELECT_THREADS, unroll=1):
                 word = Uint32(0)
-                high = False
+                high16 = False
+                high17 = False
                 if j < length:
                     key = order16(load_u16(address + Int64(j) * 2))
                     word = (key << Uint32(16)) | (Uint32(0xFFFF) - Uint32(j & 0xFFFF))
-                    high = (j >> 16) != 0
+                    high16 = ((j >> 16) & 1) != 0
+                    high17 = ((j >> 17) & 1) != 0
                 out[row, j] = Int32(word)
-                bits = cute.arch.vote_ballot_sync(high)
+                bits16 = cute.arch.vote_ballot_sync(high16)
+                bits17 = cute.arch.vote_ballot_sync(high17)
+                pbase = (j // 32) * LOCAL_INDEX_BIT_PLANES
                 if lane == 0:
-                    out[row, N + j // 32] = Int32(bits)
+                    out[row, N + pbase] = Int32(bits16)
+                    out[row, N + pbase + 1] = Int32(bits17)
                 if cutlass.const_expr(self.exchange > 0):
                     staged[j] = word
                     if lane == 0:
-                        plane[j // 32] = recast_val(bits, Uint32)
+                        plane[pbase] = recast_val(bits16, Uint32)
+                        plane[pbase + 1] = recast_val(bits17, Uint32)
             if tid == 0:
                 valid[row] = cutlass.max(length, Int32(0))
         else:
@@ -2510,7 +2529,7 @@ class IndexerLocalTopk:
                 cand_index,
             )
         cute.arch.sync_threads()
-        if tid < N // 32:
+        if tid < LOCAL_INDEX_BIT_PLANES * (N // 32):
             out[row, N + tid] = Int32(plane[tid])
         if tid == 0:
             valid[row] = Int32(N)
@@ -2691,7 +2710,7 @@ class IndexerLocalTopk:
             cute.arch.cluster_arrive()  # release: the words staged in CTA 0
             cute.arch.cluster_wait()  # acquire; no CTA reads a peer after this
             if crank == 0:
-                if tid < N // 32:
+                if tid < LOCAL_INDEX_BIT_PLANES * (N // 32):
                     out[row, N + tid] = Int32(plane[tid])
                 if tid == 0:
                     valid[row] = Int32(N)
@@ -2737,6 +2756,9 @@ def logits_scratch(device, elements: int, name: str = "logits") -> torch.Tensor:
     any graph capture, so the last, largest allocation serves them all)."""
     t = _SCRATCH.get((device, name))
     if t is None or t.numel() < elements:
+        if t is not None:
+            del t
+            _SCRATCH.pop((device, name), None)
         t = torch.empty(elements, dtype=torch.int16, device=device)
         _SCRATCH[device, name] = t
     return t
@@ -2771,13 +2793,14 @@ def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
             dcp_decode_logits_width,
         )
 
-        # A rank's keys of a context (interleave 1), in 1 KiB rows.
+        # A rank's keys of a context under the active interleave, in 1 KiB rows.
+        interleave = getattr(indexer, "cp_kv_cache_interleave_size", 1)
         max_local_len = dcp_decode_logits_width(
-            indexer.max_model_len, indexer.dcp_world_size, 1
+            indexer.max_model_len, indexer.dcp_world_size, interleave
         )
         pitch = -(-max_local_len // 512) * 512
         capacity = max_rows * pitch
-        width, fill = local_topk + local_topk // 32, 0
+        width, fill = packed_row_words(local_topk), 0
     else:
         # Request-compact rows: at most every row a whole context (requests
         # may share their prefix blocks, so the cache size does not bound
@@ -2873,7 +2896,7 @@ def compile_indexer(
         if pitch:
             if not packed:
                 return score_kernel, None
-            width = topk + topk // 32
+            width = packed_row_words(topk)
             out = fake((rows, width), (width, 1), torch.int32, 4)
             valid = fake((rows,), (1,), torch.int32, 4)
             clusters = local_cluster(exchange, rows) if exchange else 1
@@ -2941,13 +2964,14 @@ class FusedIndexer:
             (unit // 4, 1),
             storage_offset=words.storage_offset() + PAGE * row // 4,
         )
-        if local_topk:  # a rank's keys of a context (interleave 1)
+        self.interleave = getattr(indexer, "cp_kv_cache_interleave_size", 1)
+        if local_topk:  # a rank's keys of a context under the active interleave
             from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
                 dcp_decode_logits_width,
             )
 
             self.max_local_len = dcp_decode_logits_width(
-                indexer.max_model_len, indexer.dcp_world_size, 1
+                indexer.max_model_len, indexer.dcp_world_size, self.interleave
             )
         buffers = reserve(indexer, device, max_rows, local_topk, blocks)
         self.logits, self.tops, self.out, self.valid, self.ends, self.pitch = buffers
@@ -3009,7 +3033,13 @@ class FusedIndexer:
         _, local = compile_indexer(*args, page=self.page, fp4=self.fp4, exchange=world)
         topk = self.indexer.topk_tokens
         merge = ExchangeMerge(
-            self.exchange, self.workspace, rows, topk, self.page, emit_ids
+            self.exchange,
+            self.workspace,
+            rows,
+            topk,
+            self.page,
+            emit_ids,
+            interleave=self.interleave,
         )
         return local, merge
 
@@ -3137,6 +3167,11 @@ class FusedIndexer:
         `rows` rows; `ids`: also the global ids [rows, K] (tests).
         Collective over the DCP group (every rank the same rows)."""
         assert self.pitch and (rows, q) in self.exchange_kernels
+        cur_interleave = getattr(self.indexer, "cp_kv_cache_interleave_size", 1)
+        assert self.interleave == cur_interleave, (
+            self.interleave,
+            cur_interleave,
+        )
         req_id, block_table, stride_rows, rows_out, valid_out, max_local_len = merge
         ends = self.score(q_fp8, head_w, index_decode, rows, q)
         logits = self.logits[: rows * self.pitch].view(torch.bfloat16)

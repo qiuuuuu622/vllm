@@ -635,6 +635,7 @@ def _local_select(rows, n, pitch, world, clusters=1):
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream
 
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import packed_row_words
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         dynamic_fake,
         fake,
@@ -643,7 +644,7 @@ def _local_select(rows, n, pitch, world, clusters=1):
         IndexerLocalTopk,
     )
 
-    width = n + n // 32
+    width = packed_row_words(n)
     args = (
         fake((rows * pitch,), (1,), cutlass.Int16),
         fake((rows,), (1,), torch.int32, 4),
@@ -707,7 +708,10 @@ def test_dcp_topk_exchange_merge(case):
     threshold score (the merge's tie ranking and its radix fallback)."""
     from types import SimpleNamespace as NS
 
-    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_merge_local_topk
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        dcp_merge_local_topk,
+        packed_row_words,
+    )
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
         _RowsOutput,
         dcp_topk_select,
@@ -731,7 +735,7 @@ def test_dcp_topk_exchange_merge(case):
     ).cuda()
     max_local = -(-int(ends.max()) // world)
     pitch = -(-max_local // 512) * 512
-    width = n + n // 32
+    width = packed_row_words(n)
     local = _local_select(rows, n, pitch, world)
     pairs = ll_pairs(n)
     recv = torch.zeros(2, world, rows, 4 * pairs, dtype=torch.int32, device="cuda")
@@ -878,7 +882,10 @@ def _check_exchange_merge_digits(contexts, q, kind, rank0, world, case, monkeypa
     test_dcp16_topk_exchange_merge_digits)."""
     from types import SimpleNamespace as NS
 
-    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_merge_local_topk
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        dcp_merge_local_topk,
+        packed_row_words,
+    )
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
         _RowsOutput,
         dcp_topk_select,
@@ -900,7 +907,7 @@ def _check_exchange_merge_digits(contexts, q, kind, rank0, world, case, monkeypa
     ).cuda()
     max_local = -(-int(ends.max()) // world)
     pitch = -(-max_local // 512) * 512
-    width = n + n // 32
+    width = packed_row_words(n)
     local = _local_select(rows, n, pitch, world)
     pairs = tx.ll_pairs(n)
 
@@ -1085,7 +1092,10 @@ def test_local_topk_cluster_bitwise_dcp8(case):
 def _check_local_cluster(world, lengths, kind, case):
     """The DCP local top-N of `len(lengths)` rows at DCP `world`: 4 CTAs per row
     against one, bit for bit (see test_local_topk_cluster_bitwise)."""
-    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_merge_local_topk
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        dcp_merge_local_topk,
+        packed_row_words,
+    )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         dynamic_view,
         stream,
@@ -1118,7 +1128,7 @@ def _check_local_cluster(world, lengths, kind, case):
             g[r, at] = 8.0
     logits = g.bfloat16().view(torch.int16).view(-1)
     ends = torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    width = n + n // 32
+    width = packed_row_words(n)
     pairs = tx.ll_pairs(n)
     for xrank, parity in ((3, 0), (world - 4, 1)):
         got = {}

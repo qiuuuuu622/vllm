@@ -411,6 +411,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "warp-specialized kernel for q=2/3 wide batches.",
     "VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE": "Opt-in B300 Kimi-K3 DCP=8 "
     "fp8_ds_mla single-round NVLink LL64 TopkExchange.",
+    "VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA": "Opt-in B300 Kimi-K3 DCP>1 "
+    "native 96-head fp8_ds_mla (656 B KV) CuTeDSL tcgen05 sparse decode.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX": "Opt-in B300 Kimi-K3 "
     "WideMoE.tail() KimiK3LatentMoETailOp fused max token cap override.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": "Opt-in B300 Kimi-K3 WideMoE "
@@ -785,4 +787,10 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_ASYNC_OUTPUT_POLL_SLEEP_US": "Host-side poll sleep interval in "
     "microseconds for AsyncOutput CUDA event polling; does not alter compiled "
     "graphs, kernels, or processed weights.",
+    "VLLM_DCP_GATHER_MAX_TOKENS": "Initial pre-allocation token cap for "
+    "shared DCP prefill KV and Indexer KV gather workspaces (grows on demand "
+    "via ensure_capacity); does not alter compiled graphs, kernels, or weights.",
+    "VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY": "Controls whether PcieDmaRing "
+    "pre-captures retargeted eager sharded replay graphs and full-size eager "
+    "replay staging buffers; does not alter compiled graphs, kernels, or weights.",
 }

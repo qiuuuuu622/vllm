@@ -123,6 +123,7 @@ def _store_chunk_7168(
     output_ptr,
     codes_ptr,
     scales_ptr,
+    linear_scales_ptr,
     row_idx,
     stride_output_m: tl.constexpr,
     m_tile,
@@ -134,6 +135,7 @@ def _store_chunk_7168(
     CHUNK_IDX: tl.constexpr,
     APPLY_OUTPUT_NORM: tl.constexpr,
     FUSE_MXFP8: tl.constexpr,
+    FUSE_HUMMING_SCALES: tl.constexpr = False,
 ):
     off = CHUNK_IDX * 1024 + d
     if APPLY_OUTPUT_NORM:
@@ -152,11 +154,22 @@ def _store_chunk_7168(
             tl.reshape(codes, [1024]),
             eviction_policy="evict_first",
         )
+        sf_u8 = sf.to(tl.uint8)
         scale_base = (m_tile * 56 + CHUNK_IDX * 8) * 512 + r32 * 16 + r4 * 4
         tl.store(
             scales_ptr + scale_base + kt_local[:, None] * 512 + k4[None, :],
-            sf.to(tl.uint8),
+            sf_u8,
         )
+        if FUSE_HUMMING_SCALES:
+            # Humming dense W4A8 consumes row-major [num_tokens, K // 128] int32
+            # packed UE8M0 scales, whose uint8 view is contiguous [num_tokens, 224].
+            tl.store(
+                linear_scales_ptr
+                + row_idx * 224
+                + (CHUNK_IDX * 8 + kt_local[:, None]) * 4
+                + k4[None, :],
+                sf_u8,
+            )
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad"])
@@ -170,6 +183,7 @@ def _attn_res_7168_kernel(
     output_ptr,
     codes_ptr,
     scales_ptr,
+    linear_scales_ptr,
     num_tokens,
     m_pad,
     stride_prefix_m: tl.constexpr,
@@ -185,6 +199,7 @@ def _attn_res_7168_kernel(
     WRITE_BLOCK: tl.constexpr,
     APPLY_OUTPUT_NORM: tl.constexpr,
     FUSE_MXFP8: tl.constexpr,
+    FUSE_HUMMING_SCALES: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     """Opt-in SM120 H=7168 (7 x 1024, 256 threads) prefix-first AttnRes kernel.
@@ -373,13 +388,13 @@ def _attn_res_7168_kernel(
     else:
         out_rstd = tl.full((), 1.0, tl.float32)
 
-    _store_chunk_7168(m0, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 0, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
-    _store_chunk_7168(m1, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 1, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
-    _store_chunk_7168(m2, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 2, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
-    _store_chunk_7168(m3, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 3, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
-    _store_chunk_7168(m4, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 4, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
-    _store_chunk_7168(m5, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 5, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
-    _store_chunk_7168(m6, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 6, APPLY_OUTPUT_NORM, FUSE_MXFP8)  # noqa: E501
+    _store_chunk_7168(m0, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 0, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m1, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 1, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m2, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 2, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m3, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 3, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m4, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 4, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m5, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 5, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m6, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 6, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad"])
@@ -393,6 +408,7 @@ def _attn_res_kernel(
     output_ptr,
     codes_ptr,
     scales_ptr,
+    linear_scales_ptr,
     num_tokens,
     m_pad,
     stride_prefix_m: tl.constexpr,
@@ -409,6 +425,7 @@ def _attn_res_kernel(
     WRITE_BLOCK: tl.constexpr,
     APPLY_OUTPUT_NORM: tl.constexpr,
     FUSE_MXFP8: tl.constexpr,
+    FUSE_HUMMING_SCALES: tl.constexpr,
     K_TILES: tl.constexpr,
     BLOCK_L: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -563,11 +580,21 @@ def _attn_res_kernel(
             mask=d_mask,
             eviction_policy="evict_first",
         )
+        sf_u8 = sf.to(tl.uint8)
         tl.store(
             scales_ptr + scale_offs,
-            sf.to(tl.uint8),
+            sf_u8,
             mask=kt_mask,
         )
+        if FUSE_HUMMING_SCALES:
+            tl.store(
+                linear_scales_ptr
+                + row_idx * (K_TILES * 4)
+                + kt[:, None] * 4
+                + k4[None, :],
+                sf_u8,
+                mask=kt_mask,
+            )
 
 
 def uses_native_sm100_attn_res(
@@ -662,6 +689,7 @@ def attn_res(
             output,
             None,
             None,
+            None,
             num_tokens,
             num_tokens,
             prefix.stride(0),
@@ -677,6 +705,7 @@ def attn_res(
             WRITE_BLOCK=block_write_idx >= 0,
             APPLY_OUTPUT_NORM=output_norm_weight is not None,
             FUSE_MXFP8=False,
+            FUSE_HUMMING_SCALES=False,
             launch_pdl=current_platform.is_arch_support_pdl(),
             num_warps=8,
             num_stages=1,
@@ -699,6 +728,7 @@ def attn_res(
         output,
         None,
         None,
+        None,
         num_tokens,
         num_tokens,
         prefix.stride(0),
@@ -715,6 +745,7 @@ def attn_res(
         WRITE_BLOCK=block_write_idx >= 0,
         APPLY_OUTPUT_NORM=output_norm_weight is not None,
         FUSE_MXFP8=False,
+        FUSE_HUMMING_SCALES=False,
         K_TILES=0,
         BLOCK_L=block_l,
         BLOCK_D=triton.next_power_of_2(hidden_size),
@@ -736,9 +767,18 @@ def attn_res_with_mxfp8(
     block_write_idx: int,
     eps: float,
     output_norm_eps: float,
+    *,
+    emit_humming_scales: bool = False,
 ):
     """Run AttnRes and emit both the BF16 output and its `F8_128x4` swizzled
     MXFP8 `QuantizedActivation` in one kernel pass on SM120.
+
+    When `emit_humming_scales=True`, also emits a companion row-major packed
+    `int32` UE8M0 scale tensor `[num_tokens, hidden_size // 128]` sharing the
+    exact same FP8 E4M3 `codes` tensor so a Humming W4A8 linear (e.g.
+    `shared_experts.gate_up_proj`) can consume the same fused quantization pass
+    as a `b12x` MXFP8 consumer (e.g. `routed_expert_down_proj`), returning
+    `(output, b12x_quant_act, humming_quant_act | None)`.
 
     Supports both:
       - Mode C (default when `VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE=1`): fuses MXFP8
@@ -777,7 +817,10 @@ def attn_res_with_mxfp8(
             eps,
             output_norm_eps,
         )
-        return output, quantize_mxfp8_activation_swizzled(output)
+        quant_act = quantize_mxfp8_activation_swizzled(output)
+        if emit_humming_scales:
+            return output, quant_act, None
+        return output, quant_act
 
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
@@ -797,6 +840,18 @@ def attn_res_with_mxfp8(
         dtype=torch.uint8,
         device=prefix.device,
     )
+    linear_scales_i32 = (
+        torch.empty(
+            (num_tokens, k_tiles),
+            dtype=torch.int32,
+            device=prefix.device,
+        )
+        if emit_humming_scales
+        else None
+    )
+    linear_scales_u8 = (
+        linear_scales_i32.view(torch.uint8) if linear_scales_i32 is not None else None
+    )
     if m_tiles > 0:
         if envs.VLLM_KIMI_K3_ATTN_RES_7168 and hidden_size == _ATTN_RES_7168_HIDDEN:
             _attn_res_7168_kernel[(m_tiles * 128,)](
@@ -809,6 +864,7 @@ def attn_res_with_mxfp8(
                 output,
                 codes_full.view(torch.uint8),
                 scales_u8,
+                linear_scales_u8,
                 num_tokens,
                 m_pad,
                 prefix.stride(0),
@@ -824,6 +880,7 @@ def attn_res_with_mxfp8(
                 WRITE_BLOCK=block_write_idx >= 0,
                 APPLY_OUTPUT_NORM=output_norm_weight is not None,
                 FUSE_MXFP8=True,
+                FUSE_HUMMING_SCALES=emit_humming_scales,
                 launch_pdl=current_platform.is_arch_support_pdl(),
                 num_warps=8,
                 num_stages=1,
@@ -839,6 +896,7 @@ def attn_res_with_mxfp8(
                 output,
                 codes_full.view(torch.uint8),
                 scales_u8,
+                linear_scales_u8,
                 num_tokens,
                 m_pad,
                 prefix.stride(0),
@@ -855,6 +913,7 @@ def attn_res_with_mxfp8(
                 WRITE_BLOCK=block_write_idx >= 0,
                 APPLY_OUTPUT_NORM=output_norm_weight is not None,
                 FUSE_MXFP8=True,
+                FUSE_HUMMING_SCALES=emit_humming_scales,
                 K_TILES=k_tiles,
                 BLOCK_L=1,
                 BLOCK_D=triton.next_power_of_2(hidden_size),
@@ -879,4 +938,14 @@ def attn_res_with_mxfp8(
         orig_shape=torch.Size((num_tokens, hidden_size)),
         quant_key=kMxfp8Dynamic,
     )
+    if emit_humming_scales:
+        assert linear_scales_i32 is not None
+        humming_quant_act = QuantizedActivation(
+            data=codes,
+            scale=linear_scales_i32,
+            orig_dtype=output.dtype,
+            orig_shape=torch.Size((num_tokens, hidden_size)),
+            quant_key=kMxfp8Dynamic,
+        )
+        return output, quant_act, humming_quant_act
     return output, quant_act

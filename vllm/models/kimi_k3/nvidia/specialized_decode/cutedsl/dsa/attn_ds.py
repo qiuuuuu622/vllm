@@ -25,6 +25,16 @@ def resolve_fp8_kv_pages(cache, block_size):
     return pages, (block_size if stride_rows is None else stride_rows)
 
 
+def flat_fp8_ds_mla_rows(pages: torch.Tensor) -> torch.Tensor | None:
+    """View contiguous 64-row `fp8_ds_mla` KV `pages` as `[total_rows, 656]`
+    uint8 for direct flat physical row addressing, or `None` if non-contiguous
+    or not 656 B/row."""
+    raw = pages.view(torch.uint8)
+    if raw.ndim != 3 or raw.shape[-1] != 656 or not raw.is_contiguous():
+        return None
+    return raw.view(-1, 656)
+
+
 def _launch_flashmla(impl, query, pages, physical, kernel_metadata):
     """Shared mixed-batch (batch=1) FlashMLA sparse decode invocation."""
     from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache

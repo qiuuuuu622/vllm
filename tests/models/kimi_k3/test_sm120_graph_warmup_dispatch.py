@@ -27,6 +27,7 @@ from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.nvidia import kda as nvidia_kda
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
+from vllm.models.kimi_k3.nvidia.model import KimiRoutedOutputTransform
 
 _ACTIVATION = "vllm.model_executor.layers.quantization.utils.mxfp8_activation"
 # The largest decode graph: 32 requests x (1 + 4 DSpark tokens); and a step
@@ -222,6 +223,47 @@ def test_kda_o_norm_mxfp8_warmup_matches_capture(monkeypatch, rows):
             kda.forward,
             _cuda_zeros(rows, kda.hidden_size),
             torch.arange(rows),
+        )
+        kinds[mode] = seen
+
+    assert kinds["eager"] == ["mxfp8" if rows > SM12X_DECODE_GEMV.max_rows else "bf16"]
+    assert kinds["capture"] == ["bf16"]
+    assert kinds["warmup"] == kinds["capture"]
+
+
+def _routed_output_transform(seen: list[str]) -> KimiRoutedOutputTransform:
+    xform = KimiRoutedOutputTransform.__new__(KimiRoutedOutputTransform)
+    torch.nn.Module.__init__(xform)
+    xform._can_fuse_norm_mxfp8 = True
+    xform._fused_norm_in_features = 256
+    xform.norm = _FnModule(lambda x: x)
+    xform.norm.weight = torch.ones(256, dtype=torch.bfloat16)
+    xform.norm.variance_epsilon = 1e-6
+
+    def _up_proj(x):
+        seen.append(_kind(x))
+        return _cuda_zeros(_rows(x), 512), None
+
+    xform.up_proj = _FnModule(_up_proj)
+    xform.up_proj.quant_method = object()
+    return xform
+
+
+@pytest.mark.parametrize("rows", _ROWS)
+def test_routed_output_transform_norm_mxfp8_warmup_matches_capture(monkeypatch, rows):
+    monkeypatch.setattr(
+        f"{_ACTIVATION}.rms_norm_mxfp8_swizzled",
+        lambda hidden_states, *args, **kwargs: _Prequantized(hidden_states.shape[0]),
+    )
+    kinds = {}
+    for mode in _MODES:
+        seen: list[str] = []
+        xform = _routed_output_transform(seen)
+        _in_mode(
+            monkeypatch,
+            mode,
+            xform.forward,
+            _cuda_zeros(rows, 256),
         )
         kinds[mode] = seen
 

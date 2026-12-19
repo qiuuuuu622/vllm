@@ -75,7 +75,7 @@ def test_merge_settle_all_matches_pairwise(rank0, monkeypatch):
     i32 = dict(dtype=torch.int32, device=dev)
     max_local = -(-MAX_MODEL_LEN // WORLD)
     pitch = -(-max_local // 512) * 512
-    width = N + N // 32
+    width = packed_row_words(N)
     logits16 = torch.zeros(ROWS * pitch, dtype=torch.int16, device=dev)
     logits = logits16.view(torch.bfloat16).view(ROWS, pitch)
     ends, valid = torch.zeros(ROWS, **i32), torch.zeros(ROWS, **i32)

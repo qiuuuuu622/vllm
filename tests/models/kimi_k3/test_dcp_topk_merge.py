@@ -68,7 +68,8 @@ def test_local_topk_sizing():
     assert dcp_merge_local_topk(2048, 16) == 192
     assert dcp_merge_local_topk(2048, 2) == 1536
     assert dcp_merge_local_topk(2048, 1) == 0
-    assert packed_row_words(384) == 396
+    assert packed_row_words(384) == 408
+    assert packed_row_words(2048) == 2176
 
 
 @pytest.mark.parametrize(
@@ -79,8 +80,10 @@ def test_local_topk_sizing():
         (1, 1, "auto", 262_144, 0),  # no DCP
         (8, 2, "auto", 262_144, 0),  # PCP keeps the generic merge
         (8, 1, "persistent", 262_144, 0),  # explicit top-k backend
-        (8, 1, "auto", (1 << 20) + 8, 0),  # local index past 17 bits
+        (8, 1, "auto", (1 << 20) + 8, 384),  # fits 18-bit local / 21-bit global
+        (8, 1, "auto", (2 << 20) + 8, 0),  # local index past 18 bits / 21-bit gid
         (16, 1, "auto", 1 << 20, 192),
+        (16, 1, "auto", (2 << 20) + 16, 0),  # global id past 21 bits
         (32, 1, "auto", 1 << 20, 0),  # the saturation mask holds 16 ranks
     ],
 )
@@ -169,24 +172,27 @@ def test_init_fails_closed(monkeypatch):
 
 
 def test_pack_layout_bit_exact():
-    """The B' word layout, bit for bit, from a hand-computed reference."""
+    """The B' word layout (18-bit interleaved 2-plane), bit for bit, from a
+    hand-computed reference."""
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import packed_row_words
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
         dcp_topk_pack_indices,
     )
 
     n = 64
-    width = 140_000
+    width = 270_000
     scores = torch.tensor(
-        [1.5, -1.5, 0.0, -0.0, float("inf"), float("-inf"), 3.0e-39, -2.0],
+        [1.5, -1.5, 0.0, -0.0, float("inf"), float("-inf"), 3.0e-39, -2.0, 2.25],
         dtype=torch.bfloat16,
     )
-    local = torch.tensor([0, 1, 65535, 65536, 70000, 131071, 5, 98304])
+    local = torch.tensor([0, 1, 65535, 65536, 70000, 131071, 131072, 131327, 261503])
     logits = torch.zeros((1, width), dtype=torch.bfloat16)
     logits[0, local] = scores
     idx = torch.full((1, n), -1, dtype=torch.int32)
     idx[0, : len(local)] = local.int()
-    idx[0, 40] = 7  # a candidate after a gap; logits[7] = 0
-    out = torch.full((1, n + n // 32), 123, dtype=torch.int32, device="cuda")
+    idx[0, 40] = 196609  # bit16=1, bit17=1 in second 32-candidate chunk
+    row_words = packed_row_words(n)
+    out = torch.full((1, row_words), 123, dtype=torch.int32, device="cuda")
     dcp_topk_pack_indices(logits.cuda(), idx.cuda(), out)
 
     def word(score_bits: int, loc: int) -> int:
@@ -196,25 +202,29 @@ def test_pack_layout_bit_exact():
         return ((ordered << 16) | (0xFFFF - (loc & 0xFFFF))) & 0xFFFFFFFF
 
     bits = logits.view(torch.int16).int() & 0xFFFF
-    expected = [0] * (n + n // 32)
+    expected = [0] * row_words
     for j, loc in enumerate(idx[0].tolist()):
         if loc >= 0:
             expected[j] = word(int(bits[0, loc]), loc)
-            if loc >> 16:
-                expected[n + j // 32] |= 1 << (j % 32)
+            pbase = n + (j // 32) * 2
+            if (loc >> 16) & 1:
+                expected[pbase] |= 1 << (j % 32)
+            if (loc >> 17) & 1:
+                expected[pbase + 1] |= 1 << (j % 32)
     got = [v & 0xFFFFFFFF for v in out[0].tolist()]
     assert got == expected
 
 
 @pytest.mark.parametrize("with_row_ends", [False, True])
 def test_pack_drops_invalid_ids_and_nan(with_row_ends):
-    """Ids outside `[0, min(row_end, S, 2**17))` and NaN scores pack as
+    """Ids outside `[0, min(row_end, S, 2**18))` and NaN scores pack as
     empty slots; +-inf scores pack as ordinary candidates."""
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import packed_row_words
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
         dcp_topk_pack_indices,
     )
 
-    n, width, row_end = 64, 140_000, 100_000
+    n, width, row_end = 64, 270_000, 131_328
     logits = torch.zeros((1, width), dtype=torch.bfloat16)
     bits = logits.view(torch.int16)
     bits[0, 1] = 0x7FC0  # +NaN
@@ -223,32 +233,36 @@ def test_pack_drops_invalid_ids_and_nan(with_row_ends):
     bits[0, 3] = 0x7F81  # signaling NaN
     logits[0, 4] = float("inf")
     logits[0, 5] = float("-inf")
-    logits[0, 99_999] = 2.0
-    logits[0, 120_000] = 3.0
-    local = [0, 1, 2, 65535, 3, 4, 5, 99_999, 120_000, 131_072, 139_999]
+    logits[0, 131_327] = 2.0
+    logits[0, 200_000] = 3.0
+    local = [0, 1, 2, 65535, 3, 4, 5, 131_327, 200_000, 262_144, 269_999]
     local += [width, 1 << 30, 2**31 - 1, -5, -(2**31)]
     idx = torch.full((1, n), -1, dtype=torch.int32)
     idx[0, : len(local)] = torch.tensor(local, dtype=torch.int32)
-    out = torch.full((1, n + n // 32), 123, dtype=torch.int32, device="cuda")
+    row_words = packed_row_words(n)
+    out = torch.full((1, row_words), 123, dtype=torch.int32, device="cuda")
     ends = torch.tensor([row_end], dtype=torch.int32, device="cuda")
     dcp_topk_pack_indices(
         logits.cuda(), idx.cuda(), out, ends if with_row_ends else None
     )
 
-    bound = row_end if with_row_ends else 1 << 17
+    bound = row_end if with_row_ends else 1 << 18
     u16 = bits.int() & 0xFFFF
-    expected = [0] * (n + n // 32)
+    expected = [0] * row_words
     for j, loc in enumerate(local):
         if not 0 <= loc < bound or (int(u16[0, loc]) & 0x7FFF) > 0x7F80:
             continue
         b = int(u16[0, loc])
         ordered = (b | 0x8000) if b < 0x8000 else (~b & 0xFFFF)
         expected[j] = ((ordered << 16) | (0xFFFF - (loc & 0xFFFF))) & 0xFFFFFFFF
-        if loc >> 16:
-            expected[n + j // 32] |= 1 << (j % 32)
+        pbase = n + (j // 32) * 2
+        if (loc >> 16) & 1:
+            expected[pbase] |= 1 << (j % 32)
+        if (loc >> 17) & 1:
+            expected[pbase + 1] |= 1 << (j % 32)
     got = [v & 0xFFFFFFFF for v in out[0].tolist()]
     assert got == expected
-    # 0, inf, -inf, 99_999; 120_000 only without row_ends.
+    # 0, inf, -inf, 131_327; 200_000 only without row_ends.
     assert sum(1 for w in got[:n] if w) == (4 if with_row_ends else 5)
 
 
@@ -268,11 +282,19 @@ def test_pack_max_local_len_matches_narrow_logits():
     logits = torch.randn(ends.shape[0], width, device="cuda").to(torch.bfloat16)
 
     def candidates(packed: torch.Tensor) -> list[set[tuple[int, int]]]:
-        # (packed word, local-index bit 16) per filled slot.
+        # (packed word, local-index bits [17:16]) per filled slot.
         words = packed[:, :local_topk].tolist()
         planes = packed[:, local_topk:].tolist()
         return [
-            {(w, (p[j // 32] >> (j % 32)) & 1) for j, w in enumerate(ws) if w}
+            {
+                (
+                    w,
+                    ((p[(j // 32) * 2] >> (j % 32)) & 1)
+                    | (((p[(j // 32) * 2 + 1] >> (j % 32)) & 1) << 1),
+                )
+                for j, w in enumerate(ws)
+                if w
+            }
             for ws, p in zip(words, planes)
         ]
 

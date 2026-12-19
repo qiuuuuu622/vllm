@@ -87,11 +87,17 @@ def _load_prepared_dsa_module(monkeypatch: pytest.MonkeyPatch):
         },
         f"{base}.mla.dcp": {"PROJECTED": "proj"},
         f"{base}.mla.prepared": {"pad_requests": lambda r, bt, sl: (bt, sl, None)},
+        f"{base}.mla.query": {"resolve_mla_query_wide_tokens": lambda: 64},
         f"{base}.mla.query_wide": {"fi_heads": lambda h: h},
         f"{base}.mla.value": {
             "MlaGate": object,
             "MlaValue": object,
             "value_bmm": lambda h, b: False,
+        },
+        f"{base}.dsa.attn_ds_96h": {
+            "DS_HEADS": 96,
+            "compile_ds_mla_96h": lambda *a, **k: None,
+            "run_ds_mla_96h": lambda *a, **k: None,
         },
         f"{base}.dsa.attn_fi": {
             "FlashInferCore": object,
@@ -105,10 +111,14 @@ def _load_prepared_dsa_module(monkeypatch: pytest.MonkeyPatch):
             "sparse_for": lambda *a: False,
         },
         f"{base}.dsa.dcp_stage": {
+            "PreparedWuvFp8": object,
+            "compact_fp8_scratch": lambda *a, **k: None,
+            "compact_latent_rows": lambda *a, **k: None,
             "compile_dcp_value": lambda *a, **k: None,
             "local_slots": lambda *a, **k: (None, None),
             "projected_rows": lambda *a, **k: None,
             "publish_args": lambda *a, **k: (),
+            "resolve_dsa_wuv_mode": lambda: ("bmm", "cublas"),
             "run_value": lambda *a, **k: None,
         },
         f"{base}.dsa.index": {
@@ -363,6 +373,23 @@ def test_b300_fp8_ds_mla_dcp8_topk_exchange_guards_fail_closed(
         ),
     )
 
+    import vllm.config as vllm_cfg
+
+    monkeypatch.setattr(
+        vllm_cfg,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=8),
+            cache_config=SimpleNamespace(
+                block_size=1152,
+                user_specified_block_size=True,
+                effective_attention_block_size=1152,
+                num_gpu_blocks=None,
+                num_gpu_blocks_override=None,
+            ),
+        ),
+    )
+
     attn = _make_fake_dsa_attention(**bad_kwargs)
     dsa = prepared.PreparedDsa(attn, {16: 4096}, (None, None), dcp=_make_fake_dcp_box())
     assert dsa.fp8_ds_mla_dcp_merge is False
@@ -391,7 +418,9 @@ def test_b300_fp8_ds_mla_dcp_core_routes_merge_rows_and_falls_back(
     monkeypatch.setattr(prepared, "reserve_fused_indexer", lambda *a, **k: None)
 
     attn = _make_fake_dsa_attention()
-    dsa = prepared.PreparedDsa(attn, {16: 4096}, (None, None), dcp=_make_fake_dcp_box())
+    dsa = prepared.PreparedDsa(
+        attn, {16: 4096}, (None, None), queries=(1, 2), dcp=_make_fake_dcp_box()
+    )
 
     events: list[tuple] = []
     fake_slots = torch.full((16, 2048), -1, dtype=torch.int32)
