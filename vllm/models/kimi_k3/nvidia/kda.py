@@ -16,6 +16,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context, in_cudagraph_capture_or_warmup
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -1115,8 +1116,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self._can_fuse_o_norm_o_proj_mxfp8 = False
         self._can_fuse_in_proj_mxfp8 = False
         if (
-            not envs.VLLM_PREFILL_QUANT_FUSION
-            or self.gemm_rs_ar is not None
+            not (
+                envs.VLLM_PREFILL_QUANT_FUSION
+                or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            )
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
         ):
@@ -1126,8 +1129,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
 
         # Detect whether in_proj_qkvgfab can consume prequantized MXFP8 rows
-        # directly (used only when VLLM_KIMI_K3_RING_HOP_OVERLAP=1).
-        if getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False):
+        # directly (used when VLLM_KIMI_K3_RING_HOP_OVERLAP=1 or
+        # VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE=1).
+        if (
+            getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False)
+            or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+        ):
             in_proj = getattr(self, "in_proj_qkvgfab", None)
             in_packed = getattr(in_proj, "b12x_mxfp8_packed_weight", None)
             in_kernel = getattr(getattr(in_proj, "quant_method", None), "kernel", None)
@@ -1147,6 +1154,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             ):
                 in_proj.prequantized_input = True
                 self._can_fuse_in_proj_mxfp8 = True
+
+        if not envs.VLLM_PREFILL_QUANT_FUSION or self.gemm_rs_ar is not None:
+            return
 
         if (
             self.head_dim != 128
@@ -1176,16 +1186,51 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
+    def can_consume_prequantized_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether `_pre_attn_norm` may fuse swizzled MXFP8 quantization into
+        AttnRes and hand the resulting `QuantizedActivation` straight into
+        `in_proj_qkvgfab` (CUDA-Graph safe on SM120 decode)."""
+        if not (
+            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            and getattr(self, "_can_fuse_in_proj_mxfp8", False)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 256
+            and hidden_states.shape[1] == 7168
+            and hidden_states.is_contiguous()
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        num_tokens = hidden_states.shape[0]
+        if (
+            self._projection_events is not None
+            and self._projection_aux_stream is not None
+            and num_tokens <= self._projection_overlap_max_tokens
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        return not linear_uses_decode_gemv(self.in_proj_qkvgfab, num_tokens)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        prequantized_mxfp8: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.size(0)
         projection_events = self._projection_events
         projection_aux_stream = self._projection_aux_stream
         if (
-            0 < num_tokens <= self._projection_overlap_max_tokens
+            prequantized_mxfp8 is None
+            and 0 < num_tokens <= self._projection_overlap_max_tokens
             and hidden_states.stride() == (self.hidden_size, 1)
             and projection_events is not None
             and projection_aux_stream is not None
@@ -1207,7 +1252,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 dim=-1,
             )
         else:
-            projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
+            in_proj_in: torch.Tensor | QuantizedActivation = (
+                prequantized_mxfp8 if prequantized_mxfp8 is not None else hidden_states
+            )
+            projected_qkvgfab = self.in_proj_qkvgfab(in_proj_in)[0]
             split_sizes = [
                 3 * self.local_projection_size,
                 self.local_projection_size,

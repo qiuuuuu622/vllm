@@ -23,6 +23,7 @@ from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -902,13 +903,24 @@ class KimiK3DSAAttention(nn.Module):
             self._gate_events = (torch.cuda.Event(), torch.cuda.Event())
         logger.info_once("Kimi K3.1 DSA layers use the fused forward.")
 
+    def can_consume_prequantized_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether `_pre_attn_norm` may fuse swizzled MXFP8 quantization into
+        AttnRes for this DSA layer on SM120 decode (CUDA-Graph safe)."""
+        if self._packed is not None:
+            return False
+        return self.mla_attn.can_consume_prequantized_mxfp8(hidden_states)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        prequantized_mxfp8: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         if self._packed is None:
-            return self.mla_attn(positions, hidden_states)
+            return self.mla_attn(
+                positions, hidden_states, prequantized_mxfp8=prequantized_mxfp8
+            )
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.
         if (

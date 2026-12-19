@@ -10,6 +10,7 @@ from vllm.config import CacheConfig
 from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.common.ops import (
     fused_q_kv_rmsnorm,
@@ -179,13 +180,18 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         self._can_fuse_gate_o_proj_mxfp8 = False
         self._can_share_qkv_g_mxfp8_input = False
         self._can_fuse_wkv_index_mxfp8_input = False
+        self._can_fuse_qkv_a_mxfp8_input = False
 
     def process_weights_after_loading(self) -> None:
         self._can_fuse_gate_o_proj_mxfp8 = False
         self._can_share_qkv_g_mxfp8_input = False
         self._can_fuse_wkv_index_mxfp8_input = False
+        self._can_fuse_qkv_a_mxfp8_input = False
         if (
-            not envs.VLLM_PREFILL_QUANT_FUSION
+            not (
+                envs.VLLM_PREFILL_QUANT_FUSION
+                or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            )
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
         ):
@@ -228,6 +234,10 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         if self.q_lora_rank is not None:
             qkv_in = _b12x_mxfp8_unpadded_in_features(self.fused_qkv_a_proj)
             if qkv_in is not None:
+                if envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE:
+                    assert self.fused_qkv_a_proj is not None
+                    self.fused_qkv_a_proj.prequantized_input = True
+                    self._can_fuse_qkv_a_mxfp8_input = True
                 if (
                     self.g_proj is not None
                     and _b12x_mxfp8_unpadded_in_features(self.g_proj) == qkv_in
@@ -255,6 +265,44 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                         self.fused_qkv_a_proj.prequantized_input = True
                         self._can_fuse_wkv_index_mxfp8_input = True
 
+    def can_consume_prequantized_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether `_pre_attn_norm` may fuse swizzled MXFP8 quantization into
+        AttnRes and hand the resulting `QuantizedActivation` straight into
+        `fused_qkv_a_proj` (and shared `g_proj`) on SM120 decode (CUDA-Graph safe)."""
+        can_qkv = getattr(self, "_can_fuse_qkv_a_mxfp8_input", False)
+        can_share_g = getattr(self, "_can_share_qkv_g_mxfp8_input", False)
+        if not (
+            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            and self.q_lora_rank is not None
+            and self.fused_qkv_a_proj is not None
+            and (can_qkv or can_share_g)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 256
+            and hidden_states.shape[1] == 7168
+            and hidden_states.is_contiguous()
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        num_tokens = hidden_states.shape[0]
+        qkv_wants_mxfp8 = (can_qkv or can_share_g) and not linear_uses_decode_gemv(
+            self.fused_qkv_a_proj, num_tokens
+        )
+        g_wants_mxfp8 = (
+            can_share_g
+            and self.g_proj is not None
+            and not linear_uses_decode_gemv(self.g_proj, num_tokens)
+        )
+        return qkv_wants_mxfp8 or g_wants_mxfp8
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -265,6 +313,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         precomputed_qkv_lora: torch.Tensor | None = None,
         precomputed_gate: torch.Tensor | None = None,
         precomputed_wkv: torch.Tensor | None = None,
+        prequantized_mxfp8: QuantizedActivation | None = None,
         return_gate_with_skip_o_proj: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         q_c = None
@@ -283,6 +332,25 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
 
             if precomputed_qkv_lora is not None:
                 qkv_lora = precomputed_qkv_lora
+            elif prequantized_mxfp8 is not None:
+                from vllm.model_executor.kernels.linear.decode_gemv import (
+                    linear_uses_decode_gemv,
+                )
+
+                num_tokens = hidden_states.shape[0]
+                qkv_in: torch.Tensor | QuantizedActivation = (
+                    hidden_states
+                    if linear_uses_decode_gemv(self.fused_qkv_a_proj, num_tokens)
+                    else prequantized_mxfp8
+                )
+                qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
+                if (
+                    precomputed_gate is None
+                    and self._can_share_qkv_g_mxfp8_input
+                    and self.g_proj is not None
+                    and not linear_uses_decode_gemv(self.g_proj, num_tokens)
+                ):
+                    precomputed_gate = self.g_proj(prequantized_mxfp8)[0]
             else:
                 use_shared_input_mxfp8 = (
                     (
