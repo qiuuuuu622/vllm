@@ -946,9 +946,7 @@ def test_run_prefill_global_to_local_fallback_re_gathers_local_k(
     monkeypatch.setattr(
         prefill_mod, "current_workspace_manager", lambda: _FakeWorkspaceManager()
     )
-    monkeypatch.setattr(
-        prefill_mod.current_platform, "fp8_dtype", lambda: torch.uint8
-    )
+    monkeypatch.setattr(prefill_mod.current_platform, "fp8_dtype", lambda: torch.uint8)
     monkeypatch.setattr(prefill_mod.current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(prefill_mod, "use_sm120_dsa_indexer", lambda *a, **k: False)
     monkeypatch.setattr(prefill_mod, "mqa_logits_use_mx_scales", lambda: False)
@@ -1067,3 +1065,623 @@ def test_run_prefill_global_to_local_fallback_re_gathers_local_k(
         fused_mqa_topk=False,
     )
     assert events == ["global_gather:in=None", "local_gather", "local_merge"]
+
+
+@pytest.mark.parametrize("is_xpu", [False, True])
+@pytest.mark.parametrize(
+    ("token_start", "num_rows", "max_seqlen_k", "max_global_seqlen_k", "logits_mb"),
+    [
+        # Fast scaled multi-window case with non-zero token_start offset:
+        # dense_rows = 1 MiB // (4 * 8192) = 32 -> [32, 32, 32, 4]
+        (17, 100, 8_192, 65_536, 1),
+        # Exact 433,069-token prompt on DCP=8 (interleave=1152 -> local 54,144):
+        # dense_rows = 512 MiB // (4 * 54144) = 2478 -> [2478, 2478, 2478, 758]
+        (0, 8_192, 54_144, 433_069, 512),
+    ],
+)
+def test_run_prefill_dcp8_subwindow_merge_matches_rows_and_writes_all_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    is_xpu: bool,
+    token_start: int,
+    num_rows: int,
+    max_seqlen_k: int,
+    max_global_seqlen_k: int,
+    logits_mb: int,
+) -> None:
+    """Xid 31 regression: when `chunk.dcp_kv_gather is None` and
+    `dense_rows < q_slice.shape[0]` under `dcp_world_size == 8`, `run_prefill`
+    must merge inside every dense sub-window with matching
+    `logits.shape[0] == topk_indices.shape[0]` and exact `row_starts[rows]`."""
+    from vllm.model_executor.layers.sparse_indexer import prefill as prefill_mod
+
+    monkeypatch.setattr(
+        mla_indexer.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", logits_mb
+    )
+    expected_dense_rows = mla_indexer.dense_logits_rows(max_seqlen_k)
+    assert expected_dense_rows < num_rows
+
+    total_tokens = token_start + num_rows + 5
+    topk = 8
+    k_quant_full = torch.zeros((max_seqlen_k, 128), dtype=torch.uint8)
+    k_scale_full = torch.zeros((max_seqlen_k, 4), dtype=torch.uint8)
+
+    class _FakeWorkspaceManager:
+        def get_simultaneous(self, *_specs):
+            return (k_quant_full, k_scale_full)
+
+    monkeypatch.setattr(
+        prefill_mod, "current_workspace_manager", lambda: _FakeWorkspaceManager()
+    )
+    monkeypatch.setattr(prefill_mod.current_platform, "fp8_dtype", lambda: torch.uint8)
+    monkeypatch.setattr(prefill_mod.current_platform, "is_xpu", lambda: is_xpu)
+    monkeypatch.setattr(prefill_mod, "use_sm120_dsa_indexer", lambda *a, **k: False)
+    monkeypatch.setattr(prefill_mod, "mqa_logits_use_mx_scales", lambda: False)
+    monkeypatch.setattr(prefill_mod, "dbo_yield_count", lambda: 0)
+    monkeypatch.setattr(prefill_mod, "dcp_shardq_context", lambda *_a: None)
+    monkeypatch.setattr(prefill_mod, "in_cudagraph_capture_or_warmup", lambda: False)
+    monkeypatch.setattr(
+        prefill_mod, "mqa_logits_mx_inputs", lambda _q, qs, w, _d: (qs, w)
+    )
+    monkeypatch.setattr(
+        prefill_mod.ops, "cp_gather_indexer_k_quant_cache", lambda *a, **k: None
+    )
+
+    def _make_tagged_logits(q_rows: torch.Tensor, ks: torch.Tensor) -> torch.Tensor:
+        # Tag each row's column 0 with its sub-window-local first query byte
+        # (and ks) so merge can verify exact logits<->topk_indices alignment.
+        out = torch.zeros((q_rows.shape[0], 16), dtype=torch.float32)
+        out[:, 0] = ks.to(torch.float32)
+        return out
+
+    if is_xpu:
+        monkeypatch.setattr(
+            torch.ops.vllm,
+            "xpu_fp8_mqa_logits",
+            lambda q_r, _k, _ks, _w, ks_r, _ke_r: _make_tagged_logits(q_r, ks_r),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            prefill_mod,
+            "fp8_fp4_mqa_logits",
+            lambda q_in, _kv_in, _w, ks_r, _ke_r, _max_k, **_kw: _make_tagged_logits(
+                q_in[0], ks_r
+            ),
+        )
+        monkeypatch.setattr(prefill_mod, "as_fp32_logits", lambda logits, _re: logits)
+
+    class _FakeTopk:
+        def prefill_takes_bf16_logits(self, *_a, **_k) -> bool:
+            return False
+
+        def uses_deterministic_topk(self, *_a, **_k) -> bool:
+            return False
+
+        def forward_prefill(self, logits, _rs, _re, out, _k) -> None:
+            assert logits.shape[0] == out.shape[0]
+            out[:, 0] = logits[:, 0].to(torch.int32)
+
+    merge_calls: list[tuple[int, int, torch.Tensor | None, int | None]] = []
+
+    class _FakeAgg:
+        def __init__(self, rank, world_size, interleave, **_kw):
+            assert world_size == 8
+
+        def merge(
+            self,
+            logits: torch.Tensor,
+            topk_indices: torch.Tensor,
+            topk_tokens: int,
+            *,
+            row_starts: torch.Tensor | None = None,
+            wire_num_positions: int | None = None,
+            **_kw,
+        ) -> None:
+            assert logits.shape[0] == topk_indices.shape[0]
+            if row_starts is not None:
+                assert row_starts.shape[0] == topk_indices.shape[0]
+            merge_calls.append(
+                (
+                    logits.shape[0],
+                    topk_indices.shape[0],
+                    None if row_starts is None else row_starts.clone(),
+                    wire_num_positions,
+                )
+            )
+            # Mark merged rows so we can verify every row in the chunk was merged.
+            topk_indices[:, 0] = logits[:, 0].to(torch.int32) + 10_000
+
+    monkeypatch.setattr(prefill_mod, "get_indexer_topk", lambda _b: _FakeTopk())
+    monkeypatch.setattr(prefill_mod, "DcpTopkAggregator", _FakeAgg)
+
+    ks = torch.arange(num_rows, dtype=torch.int32) * 3
+    ke = ks + 16
+    chunk = SimpleNamespace(
+        token_start=token_start,
+        token_end=token_start + num_rows,
+        total_seq_lens=max_global_seqlen_k,
+        max_local_total_seq_lens=max_seqlen_k,
+        local_total_seq_lens=max_seqlen_k,
+        max_seqlen_k=max_seqlen_k,
+        max_global_seqlen_k=max_global_seqlen_k,
+        dcp_kv_gather=None,
+        pcp_deinterleave_idx=None,
+        skip_kv_gather=False,
+        cu_seqlen_ks=ks,
+        cu_seqlen_ke=ke,
+        local_cu_seq_lens=torch.tensor([0, max_seqlen_k], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    meta = SimpleNamespace(
+        num_decode_tokens=0,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        prefill=SimpleNamespace(chunks=[chunk], shardq_gather_indices=None),
+    )
+    topk_buf = torch.full((total_tokens, topk), -1, dtype=torch.int32)
+    prefill_mod.run_prefill(
+        meta,
+        SimpleNamespace(attn_metadata={}),
+        "layer0.k_cache",
+        torch.zeros((1, 64, 132), dtype=torch.uint8),
+        torch.zeros((total_tokens, 32, 128), dtype=torch.uint8),
+        None,
+        torch.ones((total_tokens, 32), dtype=torch.float32),
+        topk_buf,
+        head_dim=128,
+        quant_block_size=128,
+        topk_tokens=topk,
+        max_model_len=1_048_576,
+        use_fp4_cache=False,
+        dcp_rank=3,
+        dcp_world_size=8,
+        cp_kv_cache_interleave_size=1152,
+        dcp_direct_topk_max_rows=0,
+        candidate_blocks=None,
+        candidate_block_size=0,
+        candidate_write=False,
+        topk_backend="per_row",
+        logits_dtype=torch.float32,
+        fused_mqa_topk=False,
+    )
+
+    expected_windows = [
+        min(expected_dense_rows, num_rows - sub)
+        for sub in range(0, num_rows, expected_dense_rows)
+    ]
+    assert len(expected_windows) >= 2
+    assert [c[0] for c in merge_calls] == expected_windows
+    assert [c[1] for c in merge_calls] == expected_windows
+    assert all(c[3] == max_global_seqlen_k for c in merge_calls)
+
+    offset = 0
+    for win_rows, _, seen_rs, _ in merge_calls:
+        if is_xpu:
+            assert seen_rs is not None
+            assert torch.equal(seen_rs, ks[offset : offset + win_rows])
+        else:
+            assert seen_rs is None
+        offset += win_rows
+    assert offset == num_rows
+
+    # Every row in [token_start:token_end] was merged in place; guard rows untouched.
+    assert torch.equal(topk_buf[token_start : token_start + num_rows, 0], ks + 10_000)
+    if token_start > 0:
+        assert torch.all(topk_buf[:token_start] == -1)
+    assert torch.all(topk_buf[token_start + num_rows :] == -1)
+
+
+@pytest.mark.parametrize("num_rows", [0, 16, 100])
+def test_run_prefill_dcp8_local_zero_seq_lens_matches_subwindow_merge_schedule(
+    monkeypatch: pytest.MonkeyPatch,
+    num_rows: int,
+) -> None:
+    """A DCP rank with `local_total_seq_lens == 0` must mirror the exact
+    rank-invariant `dense_rows` sub-window merge schedule of peers scoring
+    non-empty local KV (and skip merges cleanly when `num_rows == 0`)."""
+    from vllm.model_executor.layers.sparse_indexer import prefill as prefill_mod
+
+    monkeypatch.setattr(mla_indexer.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
+    max_seqlen_k = 8_192  # dense_rows = 32
+    expected_dense_rows = mla_indexer.dense_logits_rows(max_seqlen_k)
+    assert expected_dense_rows == 32
+
+    class _FakeWorkspaceManager:
+        def get_simultaneous(self, *_specs):
+            return (
+                torch.zeros((max_seqlen_k, 128), dtype=torch.uint8),
+                torch.zeros((max_seqlen_k, 4), dtype=torch.uint8),
+            )
+
+    monkeypatch.setattr(
+        prefill_mod, "current_workspace_manager", lambda: _FakeWorkspaceManager()
+    )
+    monkeypatch.setattr(prefill_mod.current_platform, "fp8_dtype", lambda: torch.uint8)
+    monkeypatch.setattr(prefill_mod.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(prefill_mod, "use_sm120_dsa_indexer", lambda *a, **k: False)
+    monkeypatch.setattr(prefill_mod, "mqa_logits_use_mx_scales", lambda: False)
+    monkeypatch.setattr(prefill_mod, "dbo_yield_count", lambda: 0)
+    monkeypatch.setattr(prefill_mod, "dcp_shardq_context", lambda *_a: None)
+    monkeypatch.setattr(prefill_mod, "in_cudagraph_capture_or_warmup", lambda: False)
+
+    class _FakeTopk:
+        def uses_deterministic_topk(self, *_a, **_k) -> bool:
+            return False
+
+    merge_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    class _FakeAgg:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def merge(
+            self,
+            logits: torch.Tensor,
+            topk_indices: torch.Tensor,
+            _topk_tokens: int,
+            *,
+            row_starts: torch.Tensor | None = None,
+            **_kw,
+        ) -> None:
+            assert logits.dtype == torch.float32
+            assert logits.shape[1] == 0
+            assert logits.shape[0] == topk_indices.shape[0]
+            assert row_starts is None
+            assert torch.all(topk_indices == -1)
+            merge_shapes.append((tuple(logits.shape), tuple(topk_indices.shape)))
+
+    monkeypatch.setattr(prefill_mod, "get_indexer_topk", lambda _b: _FakeTopk())
+    monkeypatch.setattr(prefill_mod, "DcpTopkAggregator", _FakeAgg)
+
+    topk = 8
+    chunk = SimpleNamespace(
+        token_start=0,
+        token_end=num_rows,
+        total_seq_lens=max_seqlen_k,
+        max_local_total_seq_lens=max_seqlen_k,
+        local_total_seq_lens=0,
+        max_seqlen_k=max_seqlen_k,
+        max_global_seqlen_k=max_seqlen_k * 8,
+        dcp_kv_gather=None,
+        pcp_deinterleave_idx=None,
+        skip_kv_gather=False,
+        cu_seqlen_ks=torch.zeros(num_rows, dtype=torch.int32),
+        cu_seqlen_ke=torch.zeros(num_rows, dtype=torch.int32),
+        local_cu_seq_lens=torch.tensor([0, 0], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    meta = SimpleNamespace(
+        num_decode_tokens=0,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        prefill=SimpleNamespace(chunks=[chunk], shardq_gather_indices=None),
+    )
+    topk_buf = torch.full((max(1, num_rows), topk), 7, dtype=torch.int32)
+    prefill_mod.run_prefill(
+        meta,
+        SimpleNamespace(attn_metadata={}),
+        "layer0.k_cache",
+        torch.zeros((1, 64, 132), dtype=torch.uint8),
+        torch.zeros((max(1, num_rows), 32, 128), dtype=torch.uint8),
+        None,
+        torch.ones((max(1, num_rows), 32), dtype=torch.float32),
+        topk_buf,
+        head_dim=128,
+        quant_block_size=128,
+        topk_tokens=topk,
+        max_model_len=1_048_576,
+        use_fp4_cache=False,
+        dcp_rank=7,
+        dcp_world_size=8,
+        cp_kv_cache_interleave_size=64,
+        dcp_direct_topk_max_rows=0,
+        candidate_blocks=None,
+        candidate_block_size=0,
+        candidate_write=False,
+        topk_backend="per_row",
+        logits_dtype=torch.float32,
+        fused_mqa_topk=False,
+    )
+
+    expected_windows = [
+        min(expected_dense_rows, num_rows - sub)
+        for sub in range(0, num_rows, expected_dense_rows)
+    ]
+    assert merge_shapes == [((w, 0), (w, topk)) for w in expected_windows]
+
+
+def test_run_prefill_dcp8_subwindow_dbo_yield_regathers_local_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a DBO comm hand-off inside sub-window 0's DCP merge yields to the
+    other microbatch, `run_prefill` must re-gather rank-local K before scoring
+    sub-window 1, while skipping re-gather when `dbo_yield_count` is unchanged."""
+    from vllm.model_executor.layers.sparse_indexer import prefill as prefill_mod
+
+    monkeypatch.setattr(mla_indexer.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
+    max_seqlen_k = 8_192  # dense_rows = 32; 80 rows -> 3 sub-windows [32, 32, 16]
+    num_rows = 80
+    topk = 8
+
+    class _FakeWorkspaceManager:
+        def get_simultaneous(self, *_specs):
+            return (
+                torch.zeros((max_seqlen_k, 128), dtype=torch.uint8),
+                torch.zeros((max_seqlen_k, 4), dtype=torch.uint8),
+            )
+
+    yield_counter = [0]
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        prefill_mod, "current_workspace_manager", lambda: _FakeWorkspaceManager()
+    )
+    monkeypatch.setattr(prefill_mod.current_platform, "fp8_dtype", lambda: torch.uint8)
+    monkeypatch.setattr(prefill_mod.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(prefill_mod, "use_sm120_dsa_indexer", lambda *a, **k: False)
+    monkeypatch.setattr(prefill_mod, "mqa_logits_use_mx_scales", lambda: False)
+    monkeypatch.setattr(prefill_mod, "dbo_yield_count", lambda: yield_counter[0])
+    monkeypatch.setattr(prefill_mod, "dcp_shardq_context", lambda *_a: None)
+    monkeypatch.setattr(prefill_mod, "in_cudagraph_capture_or_warmup", lambda: False)
+    monkeypatch.setattr(
+        prefill_mod, "mqa_logits_mx_inputs", lambda _q, qs, w, _d: (qs, w)
+    )
+    monkeypatch.setattr(
+        prefill_mod.ops,
+        "cp_gather_indexer_k_quant_cache",
+        lambda *a, **k: events.append(f"gather@{yield_counter[0]}"),
+    )
+    monkeypatch.setattr(
+        prefill_mod,
+        "fp8_fp4_mqa_logits",
+        lambda q_in, *_a, **_k: torch.zeros(
+            (q_in[0].shape[0], 16), dtype=torch.float32
+        ),
+    )
+    monkeypatch.setattr(prefill_mod, "as_fp32_logits", lambda logits, _re: logits)
+
+    class _FakeTopk:
+        def prefill_takes_bf16_logits(self, *_a, **_k) -> bool:
+            return False
+
+        def uses_deterministic_topk(self, *_a, **_k) -> bool:
+            return False
+
+        def forward_prefill(self, _logits, _rs, _re, out, _k) -> None:
+            out.fill_(0)
+
+    class _FakeAgg:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def merge(self, logits, topk_indices, *_a, **_k) -> None:
+            events.append(f"merge:{logits.shape[0]}")
+            if len([e for e in events if e.startswith("merge:")]) == 1:
+                # Simulate DBO hand-off yielding during sub-window 0's merge.
+                yield_counter[0] += 1
+
+    monkeypatch.setattr(prefill_mod, "get_indexer_topk", lambda _b: _FakeTopk())
+    monkeypatch.setattr(prefill_mod, "DcpTopkAggregator", _FakeAgg)
+
+    chunk = SimpleNamespace(
+        token_start=0,
+        token_end=num_rows,
+        total_seq_lens=max_seqlen_k * 8,
+        max_local_total_seq_lens=max_seqlen_k,
+        local_total_seq_lens=max_seqlen_k,
+        max_seqlen_k=max_seqlen_k,
+        max_global_seqlen_k=max_seqlen_k * 8,
+        dcp_kv_gather=None,
+        pcp_deinterleave_idx=None,
+        skip_kv_gather=False,
+        cu_seqlen_ks=torch.zeros(num_rows, dtype=torch.int32),
+        cu_seqlen_ke=torch.full((num_rows,), 16, dtype=torch.int32),
+        local_cu_seq_lens=torch.tensor([0, max_seqlen_k], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    meta = SimpleNamespace(
+        num_decode_tokens=0,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        prefill=SimpleNamespace(chunks=[chunk], shardq_gather_indices=None),
+    )
+    prefill_mod.run_prefill(
+        meta,
+        SimpleNamespace(attn_metadata={}),
+        "layer0.k_cache",
+        torch.zeros((1, 64, 132), dtype=torch.uint8),
+        torch.zeros((num_rows, 32, 128), dtype=torch.uint8),
+        None,
+        torch.ones((num_rows, 32), dtype=torch.float32),
+        torch.full((num_rows, topk), -1, dtype=torch.int32),
+        head_dim=128,
+        quant_block_size=128,
+        topk_tokens=topk,
+        max_model_len=1_048_576,
+        use_fp4_cache=False,
+        dcp_rank=0,
+        dcp_world_size=8,
+        cp_kv_cache_interleave_size=64,
+        dcp_direct_topk_max_rows=0,
+        candidate_blocks=None,
+        candidate_block_size=0,
+        candidate_write=False,
+        topk_backend="per_row",
+        logits_dtype=torch.float32,
+        fused_mqa_topk=False,
+    )
+    assert events == ["gather@0", "merge:32", "gather@1", "merge:32", "merge:16"]
+
+
+def test_dcp_topk_aggregator_merge_guards_row_mismatch_and_cudagraph_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`DcpTopkAggregator.merge` must fail fast on logits/topk/row_starts row
+    mismatches and bypass sharded all-to-all during CUDA graph warmup (#67)."""
+    import vllm.model_executor.layers.sparse_indexer.dcp_aggregate as dcp_agg
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import cudagraph_capture_warmup
+
+    agg = dcp_agg.DcpTopkAggregator(rank=0, world_size=8, interleave=64)
+    with pytest.raises(ValueError, match="matching row counts"):
+        agg.merge(
+            torch.zeros((4, 16), dtype=torch.float32),
+            torch.full((8, 512), -1, dtype=torch.int32),
+            512,
+        )
+    with pytest.raises(ValueError, match="row_starts length"):
+        agg.merge(
+            torch.zeros((8, 16), dtype=torch.float32),
+            torch.full((8, 512), -1, dtype=torch.int32),
+            512,
+            row_starts=torch.zeros(4, dtype=torch.int32),
+        )
+
+    # Inside CUDA graph warmup with rows >= _SHARDED_DCP_TOPK_MIN_ROWS (256),
+    # merge must stay on the non-sharded all_gather(dim=0) path just like capture.
+    monkeypatch.setattr(dcp_agg.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(dcp_agg, "_assert_cutedsl_dcp_merge_supported", lambda *a: None)
+    monkeypatch.setattr(dcp_agg, "dbo_comm_handoff", lambda fn, *a, **k: fn(*a, **k))
+
+    path_taken: list[str] = []
+    monkeypatch.setattr(
+        dcp_agg,
+        "_merge_dcp_topk_sharded",
+        lambda *a, **k: path_taken.append("sharded"),
+    )
+    fake_cutedsl = SimpleNamespace(
+        pack_dcp_topk_candidates_cutedsl=lambda *a, **k: path_taken.append("pack"),
+        stable_topk_from_gathered_candidates_cutedsl=lambda *a, **k: path_taken.append(
+            "select"
+        ),
+    )
+    monkeypatch.setattr(dcp_agg, "_load_dcp_cutedsl", lambda: fake_cutedsl)
+    monkeypatch.setattr(
+        dcp_agg,
+        "get_dcp_group",
+        lambda: SimpleNamespace(
+            all_gather=lambda inp, dim=0: (
+                path_taken.append(f"ag_dim{dim}"),
+                inp.repeat(8, 1, 1),
+            )[1]
+        ),
+    )
+
+    logits = torch.zeros((256, 16), dtype=torch.float32)
+    topk = torch.full((256, 512), -1, dtype=torch.int32)
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        agg.merge(logits, topk, 512)
+    assert path_taken == ["pack", "ag_dim0", "select"]
+
+
+@pytest.mark.parametrize("cp_interleave", [64, 1152])
+def test_dcp_kv_gather_433k_prompt_uses_on_demand_growth_under_default_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    cp_interleave: int,
+) -> None:
+    """With default `VLLM_DCP_GATHER_MAX_TOKENS=262144`, initial workspace
+    pre-allocation and multi-request packing stay capped at 262K, while a
+    single 433,069-token prompt (within `max_model_len=1M`) still builds
+    `chunk.dcp_kv_gather` for on-demand workspace growth instead of silently
+    falling back to unsplit local dense scoring."""
+    from vllm.config import CacheConfig, ParallelConfig
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+        dcp_indexer_gather_shard_rows,
+    )
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    monkeypatch.delenv("VLLM_DCP_GATHER_MAX_TOKENS", raising=False)
+    monkeypatch.setattr(
+        mla_indexer, "_BUILD_PREFILL_CHUNK_METADATA_KERNEL", _cpu_build_chunk_kernel
+    )
+    monkeypatch.setattr(mla_indexer, "PIN_MEMORY", False)
+    monkeypatch.setattr(mla_indexer, "async_tensor_h2d", lambda t, device: t.to(device))
+    monkeypatch.setattr(mla_indexer.current_platform, "is_cuda", lambda: True)
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=1_048_576),
+        cache_config=CacheConfig(block_size=64),
+        kv_transfer_config=None,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=cp_interleave,
+            _allow_auto_resolve_cp_interleave_size=False,
+            distributed_executor_backend="external_launcher",
+        ),
+    )
+    pack_cap = dcp_indexer_gather_shard_rows(cfg)  # type: ignore[arg-type]
+    max_cap = dcp_indexer_gather_shard_rows(
+        cfg,
+        apply_token_cap=False,  # type: ignore[arg-type]
+    )
+    assert pack_cap < 54_144 < max_cap
+
+    builder = mla_indexer.DeepseekV32IndexerMetadataBuilder.__new__(
+        mla_indexer.DeepseekV32IndexerMetadataBuilder
+    )
+    builder.device = torch.device("cpu")
+    builder.dcp_world_size = 8
+    builder.dcp_rank = 0
+    builder.pcp_world_size = 1
+    builder.use_pcp = False
+    builder.cp_group = None
+    builder.pcp_rank = 0
+    builder.cp_kv_cache_interleave_size = cp_interleave
+    builder.compress_ratio = 1
+    builder.compressed_cp_interleave_size = cp_interleave
+    builder.use_shardq = False
+    builder.decode_threshold = 1
+    builder.use_flattening = True
+    builder.supports_varlen = True
+    builder.max_prefill_buffer_size = 16 * 1_048_576
+    builder.fused_mqa_topk_eligible = False
+    builder.sm120_dsa_indexer_eligible = False
+    builder.dcp_kv_gather_eligible = True
+    builder.dcp_kv_gather_pack_shard_rows = pack_cap
+    builder.dcp_kv_gather_max_shard_rows = max_cap
+    builder.dcp_kv_gather_sm120_eligible = True
+    builder._needs_global_row_bounds = False
+    builder.vllm_config = cfg  # type: ignore[assignment]
+
+    # 1. Single 433,069-token prompt builds dcp_kv_gather despite 262K pack cap.
+    qsl = torch.tensor([0, 4096], dtype=torch.int32)
+    seq_t = torch.tensor([433_069], dtype=torch.int32)
+    common_433k = CommonAttentionMetadata(
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        seq_lens=seq_t,
+        seq_lens_cpu_upper_bound=seq_t,
+        num_reqs=1,
+        num_actual_tokens=4096,
+        max_query_len=4096,
+        max_seq_len=433_069,
+        block_table_tensor=torch.zeros((1, 1), dtype=torch.int32),
+        slot_mapping=torch.arange(4096, dtype=torch.int64),
+    )
+    meta_433k = builder.build(0, common_433k)
+    assert meta_433k.prefill is not None
+    assert len(meta_433k.prefill.chunks) == 1
+    chunk_433k = meta_433k.prefill.chunks[0]
+    assert chunk_433k.dcp_kv_gather is not None
+    assert chunk_433k.dcp_kv_gather.shard_rows >= 54_144
+
+    # 2. Multi-request batch stays split at the 262K pack cap (no unnecessary growth).
+    qsl_2 = torch.tensor([0, 2048, 4096], dtype=torch.int32)
+    seq_2 = torch.tensor([250_000, 250_000], dtype=torch.int32)
+    common_2 = CommonAttentionMetadata(
+        query_start_loc=qsl_2,
+        query_start_loc_cpu=qsl_2,
+        seq_lens=seq_2,
+        seq_lens_cpu_upper_bound=seq_2,
+        num_reqs=2,
+        num_actual_tokens=4096,
+        max_query_len=2048,
+        max_seq_len=250_000,
+        block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+        slot_mapping=torch.arange(4096, dtype=torch.int64),
+    )
+    meta_2 = builder.build(0, common_2)
+    assert meta_2.prefill is not None
+    assert len(meta_2.prefill.chunks) == 2
+    assert all(
+        c.dcp_kv_gather is not None and c.dcp_kv_gather.shard_rows <= pack_cap
+        for c in meta_2.prefill.chunks
+    )

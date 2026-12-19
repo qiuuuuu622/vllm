@@ -532,7 +532,7 @@ def test_sparse_attn_indexer_uses_local_logits_and_global_wire_bound(
     )
 
     assert seen_mqa_max_seqlen_k == [expected_local_max]
-    assert seen_ag_dtypes == [torch.bfloat16 if expected_u16_wire else torch.int32]
+    assert seen_ag_dtypes == [torch.uint8 if expected_u16_wire else torch.int32]
 
 
 def test_kimi_stage_keys_uses_max_global_seqlen_k(

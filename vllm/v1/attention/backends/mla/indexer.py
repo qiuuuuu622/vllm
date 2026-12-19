@@ -1272,8 +1272,20 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and not is_kpool
             and self._supports_dcp_kv_gather()
         )
-        self.dcp_kv_gather_max_shard_rows = (
+        # Pre-allocation and multi-request chunk packing respect
+        # `VLLM_DCP_GATHER_MAX_TOKENS` to save startup VRAM, while the
+        # eligibility ceiling (`dcp_kv_gather_max_shard_rows`) covers the full
+        # `max_model_len` so single long prompts (> cap) stay on `dcp_kv_gather`
+        # via `IndexerDCPGatherWorkspace.get_slot()` on-demand growth.
+        self.dcp_kv_gather_pack_shard_rows = (
             dcp_indexer_gather_shard_rows(self.vllm_config, self.compress_ratio)
+            if self.dcp_kv_gather_eligible
+            else 0
+        )
+        self.dcp_kv_gather_max_shard_rows = (
+            dcp_indexer_gather_shard_rows(
+                self.vllm_config, self.compress_ratio, apply_token_cap=False
+            )
             if self.dcp_kv_gather_eligible
             else 0
         )
@@ -1296,7 +1308,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
                 get_indexer_dcp_gather_workspace(
                     get_dcp_group(),
-                    self.dcp_kv_gather_max_shard_rows,
+                    self.dcp_kv_gather_pack_shard_rows,
                     row_bytes,
                     2 if parallel_config.use_ubatching else 1,
                     self.device,
@@ -1929,6 +1941,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             shard_rows = None
             dcp_kv_gather_active = False
             dcp_kv_gather_max_shard = getattr(self, "dcp_kv_gather_max_shard_rows", 0)
+            dcp_kv_gather_pack_shard = getattr(
+                self, "dcp_kv_gather_pack_shard_rows", dcp_kv_gather_max_shard
+            )
             if self.use_pcp and self.dcp_world_size > 1:
                 # The gathered KV must be packed identically on every PCP rank:
                 # chunk by request from its DCP shard rows, which every rank
@@ -1984,7 +1999,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     or getattr(self, "dcp_kv_gather_sm120_eligible", False)
                 ):
                     chunk_shard_limit = min(
-                        dcp_kv_gather_max_shard,
+                        dcp_kv_gather_pack_shard,
                         self.max_prefill_buffer_size // self.dcp_world_size,
                     )
                     chunk_specs = self._split_dcp_kv_gather_chunks(
@@ -1997,7 +2012,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     ws_size = (
                         min(
                             self.max_prefill_buffer_size // self.dcp_world_size,
-                            dcp_kv_gather_max_shard,
+                            dcp_kv_gather_pack_shard,
                         )
                         if dcp_kv_gather_active
                         else self.max_prefill_buffer_size
@@ -2047,7 +2062,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     enable_dcp_kv_gather=dcp_kv_gather_active,
                     dcp_kv_gather_max_shard_rows=dcp_kv_gather_max_shard,
                     dcp_kv_gather_max_total_keys=self.max_prefill_buffer_size,
-                    global_row_bounds=self._needs_global_row_bounds,
+                    global_row_bounds=getattr(self, "_needs_global_row_bounds", False),
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -2426,8 +2441,8 @@ def _prefill_chunk_prep_kernel(
             u_seq = tl.load(uncompressed_seq_lens_ptr + offs, mask=mask, other=0).to(
                 tl.int64
             )
-            causal_off = u_seq - req_q_len.to(tl.int64) + (slice_start - q_s).to(
-                tl.int64
+            causal_off = (
+                u_seq - req_q_len.to(tl.int64) + (slice_start - q_s).to(tl.int64)
             )
             tl.store(q_causal_offsets_ptr + offs, causal_off, mask=mask)
 
