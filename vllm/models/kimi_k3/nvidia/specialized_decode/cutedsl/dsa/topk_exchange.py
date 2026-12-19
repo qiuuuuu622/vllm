@@ -60,7 +60,7 @@ from cutlass.cute.runtime import make_fake_stream
 import vllm.envs as envs
 from vllm.cute_utils import recast_val
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
-    LOCAL_INDEX_BITS,
+    max_local_tokens,
     packed_row_words,
     rescue_slots,
 )
@@ -335,6 +335,7 @@ def build_merge(
     digits=False,
     settle_all=False,
     use_pdl: bool | None = None,
+    interleave: int = 1,
 ):
     """`ExchangeMerge` of `rows` rows (see the module docstring); `digits`:
     its "digits" first round (`merge_select`); `settle_all`: that round re-polls a
@@ -349,6 +350,10 @@ def build_merge(
     use_pdl = bool(use_pdl)
 
     assert world <= 16 and local_topk < topk and block_size > 0
+    assert interleave >= 1 and (interleave == 1 or block_size % interleave == 0), (
+        interleave,
+        block_size,
+    )
     assert stock._TB_SIZE == TB
     assert not digits or (
         (world == TB // _WARP or 2 * world == TB // _WARP)
@@ -369,9 +374,15 @@ def build_merge(
     recv_words = packed_row_words(topk)
     num_keys2 = num_r1 + num_slots * topk
     kpt2 = -(-num_keys2 // tb)
-    gid_bits = stock._gid_bits(world)
-    select_args = dict(topk=topk, world_size=world, emit_ids=emit_ids)
-    select_args["block_size"] = block_size
+    gid_bits = stock._gid_bits(world, interleave)
+    max_loc = max_local_tokens(world, interleave)
+    select_args = dict(
+        topk=topk,
+        world_size=world,
+        emit_ids=emit_ids,
+        block_size=block_size,
+        interleave=interleave,
+    )
     select = stock._make_radix_select(keys_per_thread=kpt, **select_args)
     rescue = stock._make_radix_select(keys_per_thread=kpt2, **select_args)
 
@@ -506,8 +517,8 @@ def build_merge(
         of `logits[row]` in the B' layout -> every rank's
         `recv[row, slot]`; then the flag."""
         end = Int32(logits.shape[1])
-        if end > Int32(1 << LOCAL_INDEX_BITS):
-            end = Int32(1 << LOCAL_INDEX_BITS)
+        if end > Int32(max_loc):
+            end = Int32(max_loc)
         if row_ends[row] < end:
             end = row_ends[row]
         hist[tid] = Int32(0)
@@ -597,10 +608,19 @@ def build_merge(
                     (o << Uint32(16)) | (Uint32(0xFFFF) - (l_u & Uint32(0xFFFF))),
                     Int32,
                 )
-                if (l_u >> Uint32(16)) != Uint32(0):
+                plane_base = Int32(topk) + ((pos >> Int32(5)) << Int32(1))
+                plane_bit = Int32(1) << (pos & Int32(31))
+                if ((l_u >> Uint32(16)) & Uint32(1)) != Uint32(0):
                     cute.arch.atomic_or(
-                        buf.iterator + (Int32(topk) + (pos >> Int32(5))),
-                        Int32(1) << (pos & Int32(31)),
+                        buf.iterator + plane_base,
+                        plane_bit,
+                        sem="relaxed",
+                        scope="cta",
+                    )
+                if ((l_u >> Uint32(17)) & Uint32(1)) != Uint32(0):
+                    cute.arch.atomic_or(
+                        buf.iterator + (plane_base + Int32(1)),
+                        plane_bit,
                         sem="relaxed",
                         scope="cta",
                     )
@@ -703,15 +723,16 @@ def build_merge(
                     if s < num_sat:
                         j = flat - Int32(num_r1) - s * Int32(topk)
                         base = row_base + Int64(s) * Int64(recv_words * 4)
+                        pbase = Int32(topk) + ((j >> Int32(5)) << Int32(1))
                         key = stock._decode_key(
                             stock._ld_u32(base + Int64(j) * Int64(4)),
-                            stock._ld_u32(
-                                base + Int64(Int32(topk) + (j >> Int32(5))) * Int64(4)
-                            ),
+                            stock._ld_u32(base + Int64(pbase) * Int64(4)),
+                            stock._ld_u32(base + Int64(pbase + Int32(1)) * Int64(4)),
                             j,
                             recast_val(owner[s], Uint32),
                             world,
                             gid_bits,
+                            interleave,
                         )
                 keys2[i] = key
             rescue(
@@ -771,9 +792,18 @@ def build_merge(
                 slot = (part * Int64(world) + Int64(rank)) * Int64(xrows) + Int64(row)
                 base = recv + slot * Int64(pairs * 16)
                 word = ll_word(base + ll_offset(j), tag)
-                high = ll_word(base + ll_offset(Int32(n) + (j >> Int32(5))), tag)
+                plane_addr = base + Int64(Int32(n // 2) + (j >> Int32(5))) * 16
+                p0, pe0, p1, pe1 = ll_load_pair(plane_addr, ll64)
+                high16, high17 = settle(plane_addr, p0, pe0, p1, pe1, tag)
                 key = stock._decode_key(
-                    word, high, j, recast_val(rank, Uint32), world, gid_bits
+                    word,
+                    high16,
+                    high17,
+                    j,
+                    recast_val(rank, Uint32),
+                    world,
+                    gid_bits,
+                    interleave,
                 )
             keys[i] = key
         if tid < Int32(16):
@@ -846,7 +876,9 @@ def build_merge(
     tie_bins = 1 << TIE_LOW_BITS
     if digits:
         # Four score bins and two tie bins per thread; an 11-bit tie digit.
+        # Two bit-plane LL pairs per 64-candidate group fit within one warp.
         assert 4 * tb == DIGIT_BINS and 2 * tb == tie_bins
+        assert 2 * groups_w <= _WARP
         assert gid_bits - TIE_LOW_BITS <= 11
 
     @cute.kernel
@@ -918,9 +950,13 @@ def build_merge(
         for m in cutlass.range_constexpr(groups_w):
             pair_idx = group_base * Int32(32) + lane + Int32(32 * m)
             raw.append(ll_load_pair(base + Int64(pair_idx) * 16, ll64))
-        # The bit-plane pairs for this warp's groups (lane m < groups_w holds
-        # pair group_base + m; the others reload the last one).
-        plane_pair = Int32(n // 2) + group_base + cutlass.min(lane, Int32(groups_w - 1))
+        # Two interleaved bit-plane LL pairs per 64-candidate group (chunk 2*g
+        # holds bit16/bit17 for lanes 0..15, chunk 2*g+1 for lanes 16..31).
+        plane_pair = (
+            Int32(n // 2)
+            + Int32(2) * group_base
+            + cutlass.min(lane, Int32(2 * groups_w - 1))
+        )
         plane_address = base + Int64(plane_pair) * 16
         praw = ll_load_pair(plane_address, ll64)
         # The request's block-table row, in registers until the keys are in.
@@ -975,15 +1011,15 @@ def build_merge(
                     base + Int64(pair_idx) * 16, raw[m][0], raw[m][1],
                     raw[m][2], raw[m][3], tag,
                 )  # fmt: skip
-            p0 = cute.arch.shuffle_sync(pw0, m)
-            p1 = cute.arch.shuffle_sync(pw1, m)
-            high = p0
-            if lane >= Int32(16):
-                high = p1
+            src_lane = Int32(2 * m) + (lane >> Int32(4))
+            high16 = cute.arch.shuffle_sync(pw0, src_lane)
+            high17 = cute.arch.shuffle_sync(pw1, src_lane)
             j = Int32(64) * (group_base + Int32(m)) + Int32(2) * lane
-            keys[2 * m] = stock._decode_key(w0, high, j, source, world, gid_bits)
+            keys[2 * m] = stock._decode_key(
+                w0, high16, high17, j, source, world, gid_bits, interleave
+            )
             keys[2 * m + 1] = stock._decode_key(
-                w1, high, j + Int32(1), source, world, gid_bits
+                w1, high16, high17, j + Int32(1), source, world, gid_bits, interleave
             )
         if cutlass.const_expr(world < num_warps and not split_warps):  # noqa: SIM102
             if warp >= Int32(world):  # spare warps hold no candidate
@@ -1156,7 +1192,8 @@ def build_merge(
                                         taken[k] = Uint32(1)
                                 pending = pending & (pending - Uint32(1))
                 bits = cute.make_rmem_tensor((kpl,), Uint32)
-                locs = cute.make_rmem_tensor((kpl,), Int32)
+                blocks = cute.make_rmem_tensor((kpl,), Int32)
+                offs = cute.make_rmem_tensor((kpl,), Int32)
                 for k in cutlass.range_constexpr(kpl):
                     key = keys[k]
                     chosen = key != Uint64(0)
@@ -1167,9 +1204,12 @@ def build_merge(
                             and taken[k] != Uint32(0)
                         )
                     gid = Uint32(gid_mask) - Uint32(key & Uint64(gid_mask))
-                    local = recast_val(gid // Uint32(world), Int32)
-                    locs[k] = local
-                    bits[k] = ballot(chosen and local // Int32(block_size) < cols)
+                    _, block, off = stock._gid_to_owner_block_off(
+                        gid, world, block_size, interleave
+                    )
+                    blocks[k] = block
+                    offs[k] = off
+                    bits[k] = ballot(chosen and block < cols)
                 local_own = Uint32(0)
                 for k in cutlass.range_constexpr(kpl):
                     local_own += popc(bits[k])
@@ -1215,16 +1255,13 @@ def build_merge(
                                     pos = rank - before_jw
                                 else:
                                     pos = rank + total_own - before_jw
-                            local = locs[k]
-                            block = local // Int32(block_size)
+                            block = blocks[k]
                             page = Int32(0)
                             if staged:  # noqa: SIM108 (a conditional global load)
                                 page = table[block]
                             else:
                                 page = block_table[rq, block]
-                            rows_out[row, Int32(pos)] = page * stride_rows + (
-                                local - block * Int32(block_size)
-                            )
+                            rows_out[row, Int32(pos)] = page * stride_rows + offs[k]
                     for e in cutlass.range_constexpr(2):
                         run += popc(bits[2 * m + e])
                 for i in cutlass.range(
@@ -1322,13 +1359,15 @@ def build_merge(
 @functools.cache
 def compile_merge(
     rows, topk, local_topk, world, block_size, emit_ids, device, digits=False,
-    settle_all=False, use_pdl: bool | None = None,
+    settle_all=False, use_pdl: bool | None = None, interleave: int = 1,
 ):  # fmt: skip
     """The compiled `ExchangeMerge` of `rows` rows (shared by every layer)."""
     args = rows, topk, local_topk, world, block_size, emit_ids
     if use_pdl is None:
         use_pdl = merge_use_pdl(rows)
-    entry = build_merge(*args, digits, settle_all, use_pdl=use_pdl)
+    entry = build_merge(
+        *args, digits, settle_all, use_pdl=use_pdl, interleave=interleave
+    )
     i32 = torch.int32
     vec, mat = dynamic_fake(1, i32), dynamic_fake(2, i32)
     with torch.accelerator.device_index(device):
@@ -1358,13 +1397,23 @@ def compile_merge(
 
 
 class ExchangeMerge:
-    """Host side of the exchange merge of one (rows, block size)."""
+    """Host side of the exchange merge of one (rows, block size, interleave)."""
 
-    def __init__(self, exchange, workspace, rows, topk, block_size, emit_ids=False):
+    def __init__(
+        self,
+        exchange,
+        workspace,
+        rows,
+        topk,
+        block_size,
+        emit_ids=False,
+        interleave: int = 1,
+    ):
         assert rows <= exchange.rows and rows <= workspace.max_rows
         assert (workspace.topk, workspace.local_topk) == (topk, exchange.local_topk)
         assert (workspace.world_size, workspace.rank) == (exchange.world, exchange.rank)
         self.exchange, self.ws, self.rows = exchange, workspace, rows
+        self.interleave = interleave
         args = rows, topk, exchange.local_topk, exchange.world, block_size, emit_ids
         self.select = merge_select(*args[:4], emit_ids)
         digits = self.select == "digits"
@@ -1373,7 +1422,12 @@ class ExchangeMerge:
         self.settle_all = settle_all
         self.use_pdl = use_pdl
         self.kernel = compile_merge(
-            *args, exchange.recv.device.index, digits, settle_all, use_pdl
+            *args,
+            exchange.recv.device.index,
+            digits,
+            settle_all,
+            use_pdl,
+            interleave,
         )
         self.emit_ids = emit_ids
 

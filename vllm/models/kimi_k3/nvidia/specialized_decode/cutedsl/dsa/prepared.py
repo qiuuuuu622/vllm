@@ -239,6 +239,92 @@ def kv_cache_blocks():
     return -(-blocks * cache.block_size // INDEX_PAGE)
 
 
+def _known_cache_block_size(layer: Any, impl: Any) -> int | None:
+    """Return the known MLA KV cache block size before KV allocation, if any."""
+    for obj in (impl, layer):
+        bs = getattr(obj, "block_size", None)
+        if isinstance(bs, int) and bs > 0:
+            return bs
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return None
+    cache = getattr(config, "cache_config", None)
+    if cache is None:
+        return None
+    eff = getattr(cache, "effective_attention_block_size", None)
+    if isinstance(eff, int) and eff > 0:
+        return eff
+    bs = getattr(cache, "block_size", None)
+    if (
+        isinstance(bs, int)
+        and bs > 0
+        and getattr(cache, "user_specified_block_size", True)
+    ):
+        return bs
+    return None
+
+
+def _dcp_merge_interleave_and_range_ok(
+    indexer: Any,
+    dcp_size: int,
+    block_size: int | None,
+    *,
+    allow_unknown_block_size: bool = False,
+) -> bool:
+    """Validate `cp_kv_cache_interleave_size` in `(1, block_size)` and that
+    `dcp_decode_logits_width` fits the 18-bit local / 21-bit global-id range.
+
+    When `allow_unknown_block_size=True` (used in `PreparedDsa.__init__` before
+    the KV cache block size is finalized), an unknown `block_size=None` defers
+    the exact `interleave == block_size` equality check to `prepare_cache(kv)`,
+    while still enforcing `interleave >= 1` and the local-index capacity bound.
+    """
+    from vllm.model_executor.kernels.attention.dsa.indexer_layout import (
+        dcp_decode_logits_width,
+    )
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        dcp_topk_merge_interleave_supported,
+        max_local_tokens,
+    )
+
+    interleave = getattr(indexer, "cp_kv_cache_interleave_size", 1)
+    if interleave < 1:
+        logger.warning_once(
+            "Kimi K3.1 DCP #63 TopkExchange disabled: invalid "
+            "cp_kv_cache_interleave_size=%d.",
+            interleave,
+        )
+        return False
+    if not (
+        allow_unknown_block_size and block_size is None
+    ) and not dcp_topk_merge_interleave_supported(interleave, block_size):
+        logger.warning_once(
+            "Kimi K3.1 DCP #63 TopkExchange disabled: unsupported "
+            "cp_kv_cache_interleave_size=%d (expected 1 or block_size=%s).",
+            interleave,
+            block_size,
+        )
+        return False
+    max_local_len = dcp_decode_logits_width(
+        indexer.max_model_len, dcp_size, interleave
+    )
+    local_cap = max_local_tokens(dcp_size, interleave)
+    if max_local_len > local_cap:
+        logger.warning_once(
+            "Kimi K3.1 DCP #63 TopkExchange disabled: max_local_len=%d exceeds "
+            "capacity=%d for dcp=%d, interleave=%d (max_model_len=%d).",
+            max_local_len,
+            local_cap,
+            dcp_size,
+            interleave,
+            indexer.max_model_len,
+        )
+        return False
+    return True
+
+
 FP8_DS_MLA_ROW_BYTES = 656
 
 
@@ -348,8 +434,10 @@ class PreparedDsa:
         )
         # Opt-in B300 (SM100/103) fp8_ds_mla DCP>1 #63 one-round merge +
         # NVLink LL64 TopkExchange: requires FlashMLASparseImpl with
-        # `topk_length` support, interleave=1, non-HiSparse, non-PCP, and a
-        # live #63 rescue workspace (`dcp_local_topk > 0`).
+        # `topk_length` support, interleave in (1, block_size) within local
+        # index capacity, non-HiSparse, non-PCP, and a live #63 rescue
+        # workspace (`dcp_local_topk > 0`).
+        known_block_size = _known_cache_block_size(layer, self.impl)
         self.fp8_ds_mla_dcp_merge = (
             envs.VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE
             and not self.fp8
@@ -360,9 +448,14 @@ class PreparedDsa:
             and self.box is not None
             and not use_pcp
             and not use_hisparse
-            and getattr(self.indexer, "cp_kv_cache_interleave_size", 1) == 1
             and fp8_scale_compatible
             and getattr(self.indexer, "dcp_local_topk", 0) > 0
+            and _dcp_merge_interleave_and_range_ok(
+                self.indexer,
+                self.dcp,
+                known_block_size,
+                allow_unknown_block_size=True,
+            )
         )
         # Under DCP on FlashInfer (or opt-in fp8_ds_mla): the #63 merge's
         # owned-row outputs (indexer_stage).
@@ -666,8 +759,19 @@ class PreparedDsa:
                     len(hold),
                 )
         stage = self.indexer_stage
+        # Re-validate interleave & local-index range against the bound KV block
+        # size (PD+DCP auto-adjusts `cp_kv_cache_interleave_size` from 1 to
+        # `kv.shape[1]` after `PreparedDsa.__init__` and before `prepare_cache`).
+        dcp_merge_ok = True
+        if stage.local_topk and self.dcp > 1:
+            dcp_merge_ok = _dcp_merge_interleave_and_range_ok(
+                self.indexer, self.dcp, int(kv.shape[1])
+            )
+            if not dcp_merge_ok and self.fp8_ds_mla_dcp_merge:
+                self.fp8_ds_mla_dcp_merge = False
         if (
-            stage.local_topk
+            dcp_merge_ok
+            and stage.local_topk
             and (self.fp8 or self.fp8_ds_mla_dcp_merge)
             and not any(unsupported)
         ):
@@ -684,10 +788,12 @@ class PreparedDsa:
             if self.fp8_ds_mla_dcp_merge:
                 logger.info_once(
                     "Kimi K3.1 fp8_ds_mla DCP=%d #63 TopkExchange enabled "
-                    "(local_topk=%d, page=%d, max_rows=%d, exchange_shapes=%d)",
+                    "(local_topk=%d, page=%d, interleave=%d, max_rows=%d, "
+                    "exchange_shapes=%d)",
                     self.dcp,
                     stage.local_topk,
                     kv.shape[1],
+                    getattr(self.indexer, "cp_kv_cache_interleave_size", 1),
                     rows,
                     len(stage.fused.exchange_kernels),
                 )
