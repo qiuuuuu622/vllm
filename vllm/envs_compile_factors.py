@@ -384,6 +384,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "AttnRes Triton kernel.",
     "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": "Opt-in SM120 dual-output BF16 + "
     "F8_128x4 swizzled MXFP8 fusion in AttnRes.",
+    "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": "Opt-in SM120 CUDA-Graph-safe "
+    "small-batch decode Split-D AttnRes + fused F8_128x4 MXFP8 quantization.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D": "Opt-in FlashKDA K1 inline width-4 "
     "causal conv1d + SiLU fusion for Kimi-K3 prefill.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS": "Minimum non-spec prefill "

@@ -278,6 +278,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
+    VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS: int = 8192
     VLLM_KIMI_K3_DEFER_LAST_COMBINE: int = 0
@@ -2443,6 +2444,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in SM120 dual-output BF16 + F8_128x4 swizzled MXFP8 fusion in AttnRes.
     "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": lambda: (
         os.getenv("VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in SM120 CUDA-Graph-safe small-batch decode AttnRes (H=7168,
+    # num_tokens <= 256) with Split-D Gram-matrix parallelism and fused
+    # F8_128x4 swizzled MXFP8 quantization (plus optional Humming scales).
+    "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": lambda: (
+        os.getenv("VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", "0")
+        .strip()
+        .lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in FlashKDA K1 inline width-4 causal conv1d + SiLU (eliminates

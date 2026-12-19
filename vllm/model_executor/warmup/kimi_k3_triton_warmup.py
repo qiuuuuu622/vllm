@@ -189,6 +189,115 @@ def _warm_attn_res(worker: Worker) -> None:
                     output_norm_eps=eps if apply_output_norm else 0.0,
                 )
 
+    if (
+        envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+        and dtype == torch.bfloat16
+        and hidden_size == 7168
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    ):
+        from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+            _ATTN_RES_SM120_DECODE_MAX_BLOCKS,
+            attn_res_with_mxfp8,
+        )
+
+        # Warm the SM120 CUDA-Graph-safe decode regimes:
+        #   - Split-D S in {28, 14, 7} (M in {1, 16, 48}): `num_blocks` and
+        #     `block_write_idx` are runtime ints, so 5 profiles cover every
+        #     Split-D specialization.
+        #   - 1-pass S=1 (M=128): `_attn_res_7168_kernel` across nb=0..max_blocks.
+        decode_max_blocks = min(max_blocks, _ATTN_RES_SM120_DECODE_MAX_BLOCKS)
+        max_warm_m = 128
+        p_dec = torch.zeros((max_warm_m, hidden_size), dtype=dtype, device=device)
+        d_dec = torch.zeros_like(p_dec)
+        b_dec = torch.zeros(
+            (max_warm_m, max_blocks, hidden_size),
+            dtype=dtype,
+            device=device,
+        )
+        # (m, num_blocks, has_delta, block_write_idx,
+        #  apply_output_norm, fuse_mxfp8, humming)
+        dec_profiles: list[tuple[int, int, bool, int, bool, bool, bool]] = []
+        split_core = (
+            (0, False, 0, True),
+            (1, True, -1, True),
+            (1, False, -1, True),
+            (1, True, 1, True) if decode_max_blocks >= 2 else (1, True, -1, True),
+            (1, True, -1, False),
+        )
+        for m_rep in (1, 16, 48):
+            for nb, has_delta, write_idx, apply_norm in dict.fromkeys(split_core):
+                if nb > decode_max_blocks:
+                    continue
+                dec_profiles.append(
+                    (m_rep, nb, has_delta, write_idx, apply_norm, False, False)
+                )
+                if apply_norm:
+                    dec_profiles.append(
+                        (m_rep, nb, has_delta, write_idx, True, True, False)
+                    )
+                    if nb > 0 and write_idx == -1:
+                        dec_profiles.append(
+                            (m_rep, nb, has_delta, write_idx, True, True, True)
+                        )
+        # 1-pass S=1 (M=128) specializations for _attn_res_7168_kernel.
+        dec_profiles.append((128, 0, False, 0, True, False, False))
+        dec_profiles.append((128, 0, False, 0, True, True, False))
+        for nb in range(1, decode_max_blocks + 1):
+            dec_profiles.append((128, nb, True, -1, True, False, False))
+            dec_profiles.append((128, nb, False, -1, True, False, False))
+            dec_profiles.append((128, nb, True, -1, True, True, False))
+            dec_profiles.append((128, nb, False, -1, True, True, False))
+            dec_profiles.append((128, nb, True, -1, True, True, True))
+            dec_profiles.append((128, nb, False, -1, True, True, True))
+            if nb < decode_max_blocks:
+                dec_profiles.append((128, nb, True, nb, True, False, False))
+                dec_profiles.append((128, nb, True, nb, True, True, False))
+        dec_profiles.append((128, decode_max_blocks, True, -1, False, False, False))
+
+        for (
+            m_rep,
+            num_blocks,
+            has_delta,
+            block_write_idx,
+            apply_output_norm,
+            fuse_mxfp8,
+            humming,
+        ) in schedule_warmup_items_for_rank(
+            tuple(dict.fromkeys(dec_profiles)),
+            weight_fn=estimate_shape_compile_weight,
+        ):
+            p_slice = p_dec[:m_rep]
+            d_slice = d_dec[:m_rep] if has_delta else None
+            b_slice = b_dec[:m_rep]
+            if fuse_mxfp8:
+                attn_res_with_mxfp8(
+                    p_slice,
+                    d_slice,
+                    b_slice,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                    emit_humming_scales=humming,
+                )
+            else:
+                attn_res(
+                    p_slice,
+                    d_slice,
+                    b_slice,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                )
+
 
 def _warm_routed_norm_mxfp8(worker: Worker) -> None:
     """Warm `_rms_norm_mxfp8_swizzled_kernel` for SM120 latent MoE
