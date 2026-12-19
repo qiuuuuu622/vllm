@@ -2345,6 +2345,47 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return buf.dispatch(x, topk_ids, **kwargs)
 
     @staticmethod
+    def _slice_compact_handle_for_combine(handle: Any, rows: int) -> Any:
+        """Return a zero-copy compact DispatchHandle view truncated to `rows`
+        when Humming compact workspaces are capped below dispatch's worst-case
+        `compact_rows`."""
+        offsets = getattr(handle, "expert_offsets", None)
+        compact_rows = getattr(handle, "compact_rows", None)
+        if (
+            offsets is None
+            or not isinstance(compact_rows, int)
+            or isinstance(compact_rows, bool)
+            or rows >= compact_rows
+            or not isinstance(handle, tuple)
+            or len(handle) != 5
+        ):
+            return handle
+        src_info = handle[0]
+        if not isinstance(src_info, torch.Tensor) or src_info.dim() != 1:
+            return handle
+        if src_info.size(0) < rows:
+            raise ValueError(
+                f"Compact combine requested {rows} rows, exceeding dispatch "
+                f"src_info rows ({src_info.size(0)})."
+            )
+        sliced_values = (src_info[:rows], *handle[1:])
+        handle_cls = type(handle)
+        if hasattr(handle, "_owner") and hasattr(handle, "precision"):
+            return handle_cls(
+                sliced_values,
+                owner=handle._owner,
+                precision=handle.precision,
+                combine_plan=getattr(handle, "_combine_plan", None),
+                expert_offsets=offsets,
+                compact_rows=int(rows),
+            )
+        sliced = tuple.__new__(handle_cls, sliced_values)
+        for k, v in getattr(handle, "__dict__", {}).items():
+            setattr(sliced, k, v)
+        sliced.compact_rows = int(rows)
+        return sliced
+
+    @staticmethod
     def _combine(
         buf: Any,
         expert_out: torch.Tensor,
@@ -2357,6 +2398,19 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         """Reduce the expert rows into token order in `out` (added to it when
         `accumulate`). A planned combine reuses the weights it dispatched;
         the others take the `routing` (ids, weights, global scale)."""
+        expert_out_contig = expert_out.contiguous()
+        if expert_out_contig.dim() == 2:
+            x_rows = int(expert_out_contig.size(0))
+            handle = FlashInferRdmaPrepareAndFinalize._slice_compact_handle_for_combine(
+                handle, x_rows
+            )
+            if (
+                len(routing) == 3
+                and isinstance(routing[2], torch.Tensor)
+                and routing[2].dim() == 2
+                and routing[2].size(0) > x_rows
+            ):
+                routing = (routing[0], routing[1], routing[2][:x_rows])
         kwargs: dict[str, Any] = (
             {}
             if getattr(buf, "combine_reduction", None) in _PLANNED_REDUCTIONS
@@ -2365,7 +2419,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         kwargs.update(out=out, return_recv_hook=recv_hook)
         if accumulate:
             kwargs["accumulate"] = True
-        return buf.combine(expert_out.contiguous(), handle, **kwargs)
+        return buf.combine(expert_out_contig, handle, **kwargs)
 
     def num_dispatchers(self) -> int:
         return self.num_dispatchers_
@@ -5926,6 +5980,64 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         chunk_tokens_override = getattr(
             fused_experts, "_chunk_global_tokens_override", None
         )
+        compact_cap_active_fn = getattr(
+            fused_experts, "compact_row_cap_is_active", None
+        )
+        resolve_compact_rows_fn = getattr(
+            fused_experts, "resolve_compact_exec_rows", None
+        )
+        alloc_compact_fallback_fn = getattr(
+            fused_experts, "allocate_compact_fallback_buffers", None
+        )
+        compact_rows_override_fn = getattr(
+            fused_experts, "_compact_exec_rows_override", None
+        )
+        has_compact_row_cap = bool(
+            self._compact_dispatch
+            and callable(compact_cap_active_fn)
+            and callable(resolve_compact_rows_fn)
+            and callable(alloc_compact_fallback_fn)
+            and compact_cap_active_fn()
+        )
+
+        def _maybe_alloc_compact_fallback(
+            expert_offsets_cur: torch.Tensor | None,
+            topk_ids_cur: torch.Tensor,
+            a1q_cur: torch.Tensor,
+            ws13_cur: torch.Tensor,
+            ws2_cur: torch.Tensor,
+            expert_out_cur: torch.Tensor,
+            record_stream_cur: torch.cuda.Stream | None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any]:
+            if not has_compact_row_cap or expert_offsets_cur is None:
+                return ws13_cur, ws2_cur, expert_out_cur, None
+            assert callable(resolve_compact_rows_fn)
+            assert callable(alloc_compact_fallback_fn)
+            active_rows = resolve_compact_rows_fn(
+                expert_offsets=expert_offsets_cur,
+                topk_ids=topk_ids_cur,
+                full_input_rows=a1q_cur.size(0),
+            )
+            if active_rows > expert_out_cur.size(0):
+                ws13_cur, ws2_cur, expert_out_cur = alloc_compact_fallback_fn(
+                    compact_rows=active_rows,
+                    in_dtype=act_dtype,
+                    device=a1q_cur.device,
+                    M=topk_ids_cur.size(0),
+                    topk=topk_ids_cur.size(1),
+                    activation=activation,
+                )
+                combine_fallback_tmps.append(expert_out_cur)
+                if record_stream_cur is not None:
+                    self._record_stream(ws13_cur, record_stream_cur)
+                    self._record_stream(ws2_cur, record_stream_cur)
+                    self._record_stream(expert_out_cur, record_stream_cur)
+            cm = (
+                compact_rows_override_fn(active_rows)
+                if callable(compact_rows_override_fn)
+                else None
+            )
+            return ws13_cur, ws2_cur, expert_out_cur, cm
 
         def _launch_prefetch_dispatch(d_next_idx: int) -> None:
             nonlocal rest_quant_waited
@@ -6027,7 +6139,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             expert_tokens_meta=expert_tokens_meta_c,
                         )
                     )
-                assert workspace2 is not None and expert_out_slots is not None
+                assert (
+                    ws13_slots is not None
+                    and workspace2 is not None
+                    and expert_out_slots is not None
+                )
+                ws13_c = ws13_slots[ws_slot]
+                ws2_c = workspace2
                 expert_out_c_local = expert_out_slots[ws_slot]
                 if use_moe_green_stream and eff_moe_green_sms is not None:
                     chunk_w13_sms: int | None = eff_moe_green_sms
@@ -6063,7 +6181,21 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
                 if override_cm is not None:
                     override_cm.__enter__()
+                compact_rows_cm = None
                 try:
+                    ws13_c, ws2_c, expert_out_c_local, compact_rows_cm = (
+                        _maybe_alloc_compact_fallback(
+                            expert_offsets_c,
+                            topk_ids_c,
+                            a1q_c,
+                            ws13_c,
+                            ws2_c,
+                            expert_out_c_local,
+                            moe_stream if use_cuda_streams else None,
+                        )
+                    )
+                    if compact_rows_cm is not None:
+                        compact_rows_cm.__enter__()
                     if (
                         chunk_w13_sms is not None or chunk_w2_sms is not None
                     ) and callable(apply_with_num_sms_fn):
@@ -6082,8 +6214,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             expert_map=expert_map,
                             a1q_scale=a1q_scale_c,
                             a2_scale=fused_experts.a2_scale,
-                            workspace13=ws13_slots[ws_slot],
-                            workspace2=workspace2,
+                            workspace13=ws13_c,
+                            workspace2=ws2_c,
                             expert_tokens_meta=expert_tokens_meta_c,
                             apply_router_weight_on_input=False,
                             **sms_kwargs,
@@ -6101,12 +6233,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             expert_map=expert_map,
                             a1q_scale=a1q_scale_c,
                             a2_scale=fused_experts.a2_scale,
-                            workspace13=ws13_slots[ws_slot],
-                            workspace2=workspace2,
+                            workspace13=ws13_c,
+                            workspace2=ws2_c,
                             expert_tokens_meta=expert_tokens_meta_c,
                             apply_router_weight_on_input=False,
                         )
                 finally:
+                    if compact_rows_cm is not None:
+                        compact_rows_cm.__exit__(None, None, None)
                     if override_cm is not None:
                         override_cm.__exit__(None, None, None)
                 if isinstance(unfinalized, mk.UnfinalizedMoEOutput):
@@ -6198,6 +6332,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             and workspace2 is not None
                             and expert_out_slots is not None
                         )
+                        ws13_split = ws13_slots[ws_slot]
+                        ws2_split = workspace2
                         expert_out_c = expert_out_slots[ws_slot]
                         split_override_cm = (
                             chunk_tokens_override(chunk_global_tokens[chunk_c])
@@ -6209,7 +6345,21 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         )
                         if split_override_cm is not None:
                             split_override_cm.__enter__()
+                        split_compact_cm = None
                         try:
+                            ws13_split, ws2_split, expert_out_c, split_compact_cm = (
+                                _maybe_alloc_compact_fallback(
+                                    expert_offsets_c,
+                                    topk_ids_c,
+                                    a1q_c,
+                                    ws13_split,
+                                    ws2_split,
+                                    expert_out_c,
+                                    moe_stream,
+                                )
+                            )
+                            if split_compact_cm is not None:
+                                split_compact_cm.__enter__()
                             w2_in, w2_s, w2_s2, valid_m_split, hdim_split = (
                                 apply_w13_fn(
                                     hidden_states=a1q_c,
@@ -6217,14 +6367,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                                     topk_ids=topk_ids_c,
                                     activation=activation,
                                     a1q_scale=a1q_scale_c,
-                                    workspace13=ws13_slots[ws_slot],
-                                    workspace2=workspace2,
+                                    workspace13=ws13_split,
+                                    workspace2=ws2_split,
                                     expert_tokens_meta=expert_tokens_meta_c,
                                     apply_router_weight_on_input=False,
                                     num_sms=eff_moe_green_sms,
                                 )
                             )
                         finally:
+                            if split_compact_cm is not None:
+                                split_compact_cm.__exit__(None, None, None)
                             if split_override_cm is not None:
                                 split_override_cm.__exit__(None, None, None)
                         self._record_stream(topk_ids_c, moe_stream)
@@ -6242,8 +6394,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         self._record_stream(w2_s, compute_stream)
                     if w2_s2 is not None:
                         self._record_stream(w2_s2, compute_stream)
-                    self._record_stream(ws13_slots[ws_slot], compute_stream)
-                    self._record_stream(workspace2, compute_stream)
+                    self._record_stream(ws13_split, compute_stream)
+                    self._record_stream(ws2_split, compute_stream)
                     self._record_stream(expert_out_c, compute_stream)
                     if dispatch_outs[buf_slot] is None:
                         self._record_stream(d_c.counts, compute_stream)
@@ -6287,7 +6439,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         combine_accumulate,
                     )
                     self._ev_chunk_c[c].record(c_stream)
-                if use_moe_green_stream:
+                if use_moe_green_stream or (
+                    expert_out_slots is not None
+                    and expert_out_c is not expert_out_slots[ws_slot]
+                ):
                     self._record_stream(expert_out_c, c_stream)
                 plan_obj = getattr(d_c.handle, "_combine_plan", None)
                 if plan_obj is not None:

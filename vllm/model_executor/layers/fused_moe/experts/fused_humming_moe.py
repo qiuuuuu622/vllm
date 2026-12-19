@@ -16,7 +16,11 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.utils.humming as _hm
 from vllm import envs
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    in_cudagraph_capture_or_warmup,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
@@ -1808,6 +1812,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     use_pdl: bool | None = None
     _compact_grouped_contiguous: bool = False
     _compact_max_rows: int | None = None
+    _compact_full_max_rows: int | None = None
+    _active_compact_exec_rows: int | None = None
     skip_w13_input_quant_workspace: bool = False
     _active_chunk_global_num_tokens: int | None = None
 
@@ -1877,6 +1883,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self._w13_fused_compute_config_str: str = "{}"
         self._compact_grouped_contiguous: bool = False
         self._compact_max_rows: int | None = None
+        self._compact_full_max_rows: int | None = None
+        self._active_compact_exec_rows: int | None = None
         self.skip_w13_input_quant_workspace: bool = False
         self._init_w13_fused_silu_mxfp8(moe_config, humming_quant_config)
         self.init_humming_moe()
@@ -2742,6 +2750,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         *,
         num_experts: int | None = None,
         max_tokens_per_expert: int | None = None,
+        compact_rows: int | None = None,
     ):
         num_experts = self.num_experts if num_experts is None else num_experts
         gate_up_dim = self._gate_up_dim
@@ -2764,7 +2773,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         is_batched = self.is_batched()
         if is_batched and self._compact_grouped_contiguous:
             assert self._compact_max_rows is not None
-            real_shape_m = self._compact_max_rows
+            real_shape_m = (
+                self._compact_max_rows if compact_rows is None else int(compact_rows)
+            )
             input_shape_m = real_shape_m
             output_shape = (real_shape_m, K)
             down_output_shape = output_shape
@@ -2849,6 +2860,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         *,
         num_experts: int | None = None,
         max_tokens_per_expert: int | None = None,
+        compact_rows: int | None = None,
     ):
         buffer_metas, required_buffers = self.get_buffer_metas(
             M,
@@ -2856,6 +2868,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             activation,
             num_experts=num_experts,
             max_tokens_per_expert=max_tokens_per_expert,
+            compact_rows=compact_rows,
         )
 
         workspace1_nbytes = 0
@@ -2927,6 +2940,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         *,
         num_experts: int | None = None,
         max_tokens_per_expert: int | None = None,
+        compact_rows: int | None = None,
     ) -> dict[str, torch.Tensor]:
         """Views of the intermediate buffers in the workspaces. The final
         output (`output`, or `down_output` when batched) is supplied by the
@@ -2937,6 +2951,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             activation,
             num_experts=num_experts,
             max_tokens_per_expert=max_tokens_per_expert,
+            compact_rows=compact_rows,
         )
         co_live_fused_io = (
             self._w13_fused_silu_mxfp8
@@ -4022,25 +4037,200 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
     def enable_compact_grouped_contiguous(self, compact_max_rows: int) -> None:
         """Switch batched grouped experts from 3D `GROUPED_MASKED` to compact 2D
         `GROUPED_CONTIGUOUS` consuming `[compact_max_rows, K]` and int32
-        `expert_offsets[num_local_experts + 1]`."""
+        `expert_offsets[num_local_experts + 1]`.
+
+        When opt-in `VLLM_HUMMING_COMPACT_ROW_CAP > 0`, persistent Humming
+        workspaces and `down_output` are capped at
+        `min(compact_max_rows, VLLM_HUMMING_COMPACT_ROW_CAP)` while runtime
+        batches exceeding the cap dynamically allocate standalone fallback
+        buffers without violating `WorkspaceManager.lock()`.
+        """
         if compact_max_rows <= 0:
             raise ValueError(
                 f"compact_max_rows must be positive, got {compact_max_rows}."
             )
+        row_cap = int(envs.VLLM_HUMMING_COMPACT_ROW_CAP)
+        if row_cap < 0:
+            raise ValueError(
+                f"VLLM_HUMMING_COMPACT_ROW_CAP must be >= 0, got {row_cap}."
+            )
+        full_rows = int(compact_max_rows)
+        effective_rows = min(full_rows, row_cap) if row_cap > 0 else full_rows
         if (
             self._compact_grouped_contiguous
-            and self._compact_max_rows == compact_max_rows
+            and getattr(self, "_compact_full_max_rows", None) == full_rows
+            and self._compact_max_rows == effective_rows
         ):
             return
         self._compact_grouped_contiguous = True
-        self._compact_max_rows = int(compact_max_rows)
+        self._compact_full_max_rows = full_rows
+        self._compact_max_rows = effective_rows
         self.init_humming_moe()
-        logger.info_once(
-            "Enabled D28 compact GROUPED_CONTIGUOUS mode on "
-            "BatchedHummingGroupedExperts (compact_max_rows=%d, local_experts=%d).",
-            self._compact_max_rows,
-            self.num_experts,
+        if effective_rows < full_rows:
+            logger.info_once(
+                "Enabled D28 compact GROUPED_CONTIGUOUS mode on "
+                "BatchedHummingGroupedExperts (compact_max_rows=%d, capped from "
+                "full_compact_max_rows=%d via VLLM_HUMMING_COMPACT_ROW_CAP=%d, "
+                "local_experts=%d).",
+                self._compact_max_rows,
+                full_rows,
+                row_cap,
+                self.num_experts,
+            )
+        else:
+            logger.info_once(
+                "Enabled D28 compact GROUPED_CONTIGUOUS mode on "
+                "BatchedHummingGroupedExperts (compact_max_rows=%d, local_experts=%d).",
+                self._compact_max_rows,
+                self.num_experts,
+            )
+
+    def compact_row_cap_is_active(self) -> bool:
+        """Whether compact GROUPED_CONTIGUOUS workspaces are capped below the
+        RDMA buffer's worst-case compact row capacity."""
+        full_rows = getattr(self, "_compact_full_max_rows", None)
+        return bool(
+            self._compact_grouped_contiguous
+            and self._compact_max_rows is not None
+            and full_rows is not None
+            and self._compact_max_rows < full_rows
         )
+
+    @contextlib.contextmanager
+    def _compact_exec_rows_override(self, compact_rows: int | None):
+        """Scope a caller-resolved compact row capacity across apply calls to
+        avoid duplicate overflow checks within the same chunk."""
+        prev = getattr(self, "_active_compact_exec_rows", None)
+        self._active_compact_exec_rows = compact_rows
+        try:
+            yield
+        finally:
+            self._active_compact_exec_rows = prev
+
+    def _compact_rows_upper_bound(self, topk_ids: torch.Tensor) -> int | None:
+        """Strict CPU upper bound on received compact rows (`expert_offsets[-1]`)
+        requiring zero GPU synchronization, or None when peer rank token counts
+        are unavailable."""
+        top_k = int(topk_ids.size(1))
+        global_tokens: int | None = None
+        if self._active_chunk_global_num_tokens is not None:
+            global_tokens = int(self._active_chunk_global_num_tokens)
+        else:
+            if is_forward_context_available():
+                dp_meta = get_forward_context().dp_metadata
+                if dp_meta is not None:
+                    if dp_meta.local_sizes is not None:
+                        global_tokens = int(sum(dp_meta.local_sizes))
+                    elif dp_meta.num_tokens_across_dp_cpu is not None:
+                        global_tokens = int(
+                            dp_meta.num_tokens_across_dp_cpu.sum().item()
+                        )
+            if (
+                global_tokens is None
+                and (getattr(self, "num_dispatchers", 1) or 1) <= 1
+            ):
+                global_tokens = int(topk_ids.size(0))
+        if global_tokens is None:
+            return None
+        bound = global_tokens * top_k
+        full_rows = getattr(self, "_compact_full_max_rows", None)
+        if full_rows is not None:
+            bound = min(bound, full_rows)
+        return bound
+
+    def resolve_compact_exec_rows(
+        self,
+        *,
+        expert_offsets: torch.Tensor,
+        topk_ids: torch.Tensor,
+        full_input_rows: int,
+    ) -> int:
+        """Resolve the safe compact row capacity for the current chunk/batch.
+
+        - Returns `self._compact_max_rows` with zero D2H sync whenever the cap
+          is inactive or the strict CPU token upper bound fits within the cap.
+        - Skips host sync and dynamic reallocation during CUDA Graph capture or
+          warmup (`in_cudagraph_capture_or_warmup()`).
+        - Otherwise inspects `expert_offsets[-1]` in eager mode and returns a
+          rounded fallback row count `<= full_input_rows` when actual rows
+          exceed `self._compact_max_rows`.
+        """
+        assert self._compact_max_rows is not None
+        cap = int(self._compact_max_rows)
+        full_rows = getattr(self, "_compact_full_max_rows", None)
+        if full_rows is None:
+            full_rows = int(full_input_rows)
+        else:
+            full_rows = min(int(full_rows), int(full_input_rows))
+        if cap >= full_rows:
+            return cap
+
+        upper = self._compact_rows_upper_bound(topk_ids)
+        if upper is not None and upper <= cap:
+            return cap
+
+        if in_cudagraph_capture_or_warmup():
+            logger.warning_once(
+                "Skipping dynamic compact row cap check during CUDA Graph "
+                "capture/warmup (compact_max_rows=%d, full_compact_max_rows=%d).",
+                cap,
+                full_rows,
+            )
+            return cap
+
+        actual_rows = int(expert_offsets[-1].item())
+        if actual_rows > full_rows:
+            raise RuntimeError(
+                f"Compact GROUPED_CONTIGUOUS received {actual_rows} rows, "
+                f"exceeding dispatch compact capacity ({full_rows})."
+            )
+        if actual_rows <= cap:
+            return cap
+
+        granularity = min(4096, max(1, cap))
+        fallback_rows = min(
+            full_rows,
+            ((actual_rows + granularity - 1) // granularity) * granularity,
+        )
+        logger.warning_once(
+            "Compact GROUPED_CONTIGUOUS batch received %d rows (> "
+            "VLLM_HUMMING_COMPACT_ROW_CAP=%d); using dynamic fallback buffers "
+            "for %d rows (full_compact_max_rows=%d).",
+            actual_rows,
+            cap,
+            fallback_rows,
+            full_rows,
+        )
+        return fallback_rows
+
+    def allocate_compact_fallback_buffers(
+        self,
+        *,
+        compact_rows: int,
+        in_dtype: torch.dtype,
+        device: torch.device,
+        M: int,
+        topk: int,
+        activation: MoEActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Allocate standalone `(workspace13, workspace2, expert_out)` for an
+        overflow compact chunk without growing or violating a locked
+        `WorkspaceManager`."""
+        ws13_shape, ws2_shape, expert_out_shape = self._workspace_shapes(
+            M,
+            topk,
+            activation,
+            compact_rows=compact_rows,
+        )
+        ws_dtype = self.workspace_dtype(in_dtype)
+        ws13_numel = math.prod(ws13_shape)
+        out_numel = math.prod(expert_out_shape)
+        common_size = max(1, ws13_numel, out_numel)
+        common = torch.empty((common_size,), dtype=ws_dtype, device=device)
+        workspace2 = torch.empty(ws2_shape, dtype=ws_dtype, device=device)
+        workspace13 = common[:ws13_numel].view(ws13_shape)
+        expert_out = common[:out_numel].view(expert_out_shape)
+        return workspace13, workspace2, expert_out
 
     def supports_expert_slice(self) -> bool:
         return True
@@ -4116,6 +4306,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         valid_shape_m = self.estimate_local_valid_shape_m(
             topk_ids, num_experts=slice_experts
         )
+        compact_exec_rows: int | None = None
         if self._compact_grouped_contiguous:
             if expert_slice is not None:
                 raise ValueError(
@@ -4128,6 +4319,44 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             )
             proc_expert_tokens = None
             proc_num_valid_tokens = expert_layout[-1:]
+            override_rows = getattr(self, "_active_compact_exec_rows", None)
+            if override_rows is not None:
+                required_rows: int | None = int(override_rows)
+            elif self.compact_row_cap_is_active():
+                required_rows = self.resolve_compact_exec_rows(
+                    expert_offsets=expert_layout,
+                    topk_ids=topk_ids,
+                    full_input_rows=hidden_states.size(0),
+                )
+            else:
+                required_rows = None
+            if required_rows is not None:
+                out_rows = int(output.size(0))
+                if out_rows < required_rows:
+                    raise RuntimeError(
+                        f"Compact GROUPED_CONTIGUOUS output tensor has {out_rows} "
+                        f"rows, fewer than required {required_rows} rows; allocate "
+                        "dynamic fallback buffers before invoking experts."
+                    )
+                compact_exec_rows = out_rows
+                if hidden_states.size(0) > compact_exec_rows:
+                    hidden_states = hidden_states[:compact_exec_rows]
+                if a1q_scale is not None and a1q_scale.size(0) > compact_exec_rows:
+                    a1q_scale = a1q_scale[:compact_exec_rows]
+                ws13_req, ws2_req, _ = self._workspace_shapes(
+                    topk_ids.size(0),
+                    topk_ids.size(1),
+                    activation,
+                    compact_rows=compact_exec_rows,
+                )
+                if workspace13.numel() < math.prod(ws13_req):
+                    workspace13 = torch.empty(
+                        ws13_req, dtype=workspace13.dtype, device=workspace13.device
+                    )
+                if workspace2.numel() < math.prod(ws2_req):
+                    workspace2 = torch.empty(
+                        ws2_req, dtype=workspace2.dtype, device=workspace2.device
+                    )
         else:
             expert_layout = expert_tokens_meta.expert_num_tokens
             proc_expert_tokens = expert_layout
@@ -4141,6 +4370,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             activation,
             num_experts=slice_experts,
             max_tokens_per_expert=stride_m,
+            compact_rows=compact_exec_rows,
         )
 
         inputs, input_scale, input_scale_2 = self.process_input(
@@ -4311,6 +4541,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         if a1q_scale is not None and a1q_scale.element_size() == 1:
             a1q_scale = a1q_scale.contiguous().view(torch.uint8).view(torch.int32)
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+        compact_exec_rows: int | None = None
         if self._compact_grouped_contiguous:
             expert_layout = expert_tokens_meta.expert_offsets
             assert expert_layout is not None, (
@@ -4319,6 +4550,34 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             )
             proc_expert_tokens = None
             proc_num_valid_tokens = expert_layout[-1:]
+            override_rows = getattr(self, "_active_compact_exec_rows", None)
+            if override_rows is not None:
+                compact_exec_rows = int(override_rows)
+            elif self.compact_row_cap_is_active():
+                compact_exec_rows = self.resolve_compact_exec_rows(
+                    expert_offsets=expert_layout,
+                    topk_ids=topk_ids,
+                    full_input_rows=hidden_2d.size(0),
+                )
+            if compact_exec_rows is not None:
+                if hidden_2d.size(0) > compact_exec_rows:
+                    hidden_2d = hidden_2d[:compact_exec_rows]
+                if a1q_scale is not None and a1q_scale.size(0) > compact_exec_rows:
+                    a1q_scale = a1q_scale[:compact_exec_rows]
+                ws13_req, ws2_req, _ = self._workspace_shapes(
+                    topk_ids.size(0),
+                    topk_ids.size(1),
+                    activation,
+                    compact_rows=compact_exec_rows,
+                )
+                if workspace13.numel() < math.prod(ws13_req):
+                    workspace13 = torch.empty(
+                        ws13_req, dtype=workspace13.dtype, device=workspace13.device
+                    )
+                if workspace2.numel() < math.prod(ws2_req):
+                    workspace2 = torch.empty(
+                        ws2_req, dtype=workspace2.dtype, device=workspace2.device
+                    )
         else:
             expert_layout = expert_tokens_meta.expert_num_tokens
             proc_expert_tokens = expert_layout
@@ -4329,6 +4588,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             topk_ids.size(0),
             topk_ids.size(1),
             activation,
+            compact_rows=compact_exec_rows,
         )
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
