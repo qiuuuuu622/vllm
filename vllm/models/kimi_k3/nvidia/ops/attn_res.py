@@ -39,6 +39,52 @@ def get_attn_res_triton_warmup_profiles(
     return tuple(profiles)
 
 
+def _validate_attn_res_shapes(
+    prefix: torch.Tensor,
+    delta: torch.Tensor | None,
+    blocks: torch.Tensor,
+    num_blocks: int,
+    block_write_idx: int,
+) -> None:
+    """Validate AttnRes tensor layouts before any Triton/CUDA kernel launch.
+
+    Prevents out-of-bounds memory accesses (e.g. Xid 31) if a caller passes a
+    transposed ``(num_blocks, num_tokens, hidden_size)`` residual bank instead
+    of ``(num_tokens, max_blocks, hidden_size)``.
+    """
+    assert prefix.ndim == 2 and prefix.stride(-1) == 1, (
+        "attn_res expects 2D contiguous-last-dim prefix, "
+        f"got shape={tuple(prefix.shape)} strides={tuple(prefix.stride())}"
+    )
+    num_tokens, hidden_size = prefix.shape
+    assert delta is None or (delta.shape == prefix.shape and delta.stride(-1) == 1), (
+        f"attn_res delta shape/stride mismatch: prefix={tuple(prefix.shape)}, "
+        "delta="
+        f"{None if delta is None else (tuple(delta.shape), tuple(delta.stride()))}"
+    )
+    assert blocks.ndim == 3 and blocks.stride(-1) == 1, (
+        "attn_res expects 3D contiguous-last-dim blocks, "
+        f"got shape={tuple(blocks.shape)} strides={tuple(blocks.stride())}"
+    )
+    assert blocks.shape[2] == hidden_size, (
+        f"attn_res blocks hidden_size mismatch: expected {hidden_size}, "
+        f"got blocks.shape={tuple(blocks.shape)}"
+    )
+    assert 0 <= num_blocks <= blocks.shape[1], (
+        f"attn_res num_blocks={num_blocks} out of range for "
+        f"blocks.shape={tuple(blocks.shape)}"
+    )
+    assert block_write_idx == -1 or 0 <= block_write_idx < blocks.shape[1], (
+        f"attn_res block_write_idx={block_write_idx} out of range for "
+        f"blocks.shape={tuple(blocks.shape)}"
+    )
+    if num_blocks > 0 or block_write_idx >= 0:
+        assert blocks.shape[0] >= num_tokens, (
+            f"attn_res expects blocks layout (num_tokens>={num_tokens}, "
+            f"max_blocks, hidden_size={hidden_size}), got {tuple(blocks.shape)}"
+        )
+
+
 def _sm120_eager_eligible(
     prefix: torch.Tensor,
     delta: torch.Tensor | None,
@@ -57,6 +103,9 @@ def _sm120_eager_eligible(
         and prefix.dtype == torch.bfloat16
         and (delta is None or delta.dtype == torch.bfloat16)
         and blocks.dtype == torch.bfloat16
+        and blocks.ndim == 3
+        and blocks.shape[2] == hidden_size
+        and ((num_blocks == 0 and block_write_idx < 0) or blocks.shape[0] >= num_tokens)
         and 0 <= num_blocks <= blocks.shape[1]
         and not (0 <= block_write_idx < num_blocks)
         and (block_write_idx == -1 or 0 <= block_write_idx < blocks.shape[1])
@@ -530,11 +579,14 @@ def uses_native_sm100_attn_res(
     block_write_idx: int,
 ) -> bool:
     """Whether ``attn_res`` dispatches to the native SM100/SM103 CUDA kernel."""
-    hidden_size = prefix.shape[-1]
+    num_tokens, hidden_size = prefix.shape
     return (
         hidden_size == 7168
         and prefix.stride(0) == hidden_size
         and (delta is None or delta.stride(0) == hidden_size)
+        and blocks.ndim == 3
+        and blocks.shape[2] == hidden_size
+        and ((num_blocks == 0 and block_write_idx < 0) or blocks.shape[0] >= num_tokens)
         and 0 <= num_blocks <= 8
         and num_blocks <= blocks.shape[1]
         and -1 <= block_write_idx < blocks.shape[1]
@@ -556,10 +608,8 @@ def attn_res(
     output_norm_eps: float,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    _validate_attn_res_shapes(prefix, delta, blocks, num_blocks, block_write_idx)
     num_tokens, hidden_size = prefix.shape
-    assert prefix.stride(-1) == 1
-    assert delta is None or delta.stride(-1) == 1
-    assert blocks.stride(-1) == 1
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
@@ -709,6 +759,7 @@ def attn_res_with_mxfp8(
         kMxfp8Dynamic,
     )
 
+    _validate_attn_res_shapes(prefix, delta, blocks, num_blocks, block_write_idx)
     num_tokens, hidden_size = prefix.shape
     if not (
         envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
@@ -728,9 +779,6 @@ def attn_res_with_mxfp8(
         )
         return output, quantize_mxfp8_activation_swizzled(output)
 
-    assert prefix.stride(-1) == 1
-    assert delta is None or delta.stride(-1) == 1
-    assert blocks.stride(-1) == 1
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1

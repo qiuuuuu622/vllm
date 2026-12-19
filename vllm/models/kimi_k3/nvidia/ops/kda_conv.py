@@ -338,6 +338,7 @@ def packed_causal_conv1d_fn(
     part_dim: int,
     activation: str | None = "silu",
     null_block_id: int | None = NULL_BLOCK_ID,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Varlen causal depthwise conv of `x` (tokens, dim), dim = parts x part_dim.
 
@@ -348,9 +349,20 @@ def packed_causal_conv1d_fn(
     """
     num_tokens, dim = x.shape
     num_seqs = query_start_loc.size(0) - 1
-    out = torch.empty(
-        (dim // part_dim, num_tokens, part_dim), dtype=x.dtype, device=x.device
-    )
+    expected_shape = (dim // part_dim, num_tokens, part_dim)
+    if out is None:
+        out = torch.empty(expected_shape, dtype=x.dtype, device=x.device)
+    else:
+        assert out.shape == expected_shape, (
+            f"packed_causal_conv1d_fn out shape mismatch: expected "
+            f"{expected_shape}, got {tuple(out.shape)}"
+        )
+        assert out.dtype == x.dtype and out.device == x.device
+        assert (
+            out.stride(2) == 1
+            and out.stride(1) == part_dim
+            and out.stride(0) >= num_tokens * part_dim
+        )
     if num_tokens == 0 or num_seqs == 0:
         return out
     block_m, num_blocks, block_n, num_warps = _config(part_dim)

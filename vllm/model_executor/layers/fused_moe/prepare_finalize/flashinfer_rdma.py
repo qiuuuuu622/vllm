@@ -5,7 +5,7 @@ import math
 import os
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -223,6 +223,30 @@ def plan_rdma_chunk_sizes(
         sizes.append(take)
         rem_tokens -= take
     return tuple(sizes)
+
+
+def _compute_chunk_global_tokens(
+    rank_sizes: Sequence[int],
+    num_chunks: int,
+    chunk_cap: int,
+    chunk_sizes: tuple[int, ...] | None = None,
+) -> list[int]:
+    """Compute exact global token counts across all EP/DP ranks for each chunk.
+
+    Each rank `r` with `rank_sizes[r]` local tokens dispatches slice
+    `[cap_off, cap_off + sz)` clamped to `rank_sizes[r]`, so chunk `c` carries
+    `sum_r max(0, min(rank_sizes[r], cap_off + sz) - cap_off)` global tokens.
+    """
+    cap_sizes = chunk_sizes if chunk_sizes is not None else (chunk_cap,) * num_chunks
+    totals: list[int] = []
+    cap_off = 0
+    for sz in cap_sizes:
+        cap_end = cap_off + sz
+        totals.append(
+            sum(max(0, min(int(tok), cap_end) - cap_off) for tok in rank_sizes)
+        )
+        cap_off = cap_end
+    return totals
 
 
 def _resolve_chunk_pipeline_ranges(
@@ -5777,6 +5801,30 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         split_w2_first = allow_split_w2
 
+        chunk_global_tokens: list[int] | None = None
+        _is_fwd_ctx = globals().get("is_forward_context_available")
+        _get_fwd_ctx = globals().get("get_forward_context")
+        _compute_chunks_fn = globals().get("_compute_chunk_global_tokens")
+        if (
+            callable(_is_fwd_ctx)
+            and callable(_get_fwd_ctx)
+            and callable(_compute_chunks_fn)
+            and _is_fwd_ctx()
+        ):
+            dp_meta = _get_fwd_ctx().dp_metadata
+            if dp_meta is not None:
+                rank_sizes = (
+                    dp_meta.local_sizes
+                    if dp_meta.local_sizes is not None
+                    else dp_meta.num_tokens_across_dp_cpu.tolist()
+                )
+                chunk_global_tokens = _compute_chunks_fn(
+                    rank_sizes, num_chunks, chunk_cap, chunk_sizes
+                )
+        chunk_tokens_override = getattr(
+            fused_experts, "_chunk_global_tokens_override", None
+        )
+
         # 2. Multi-buffered pipeline loop across steps 0 .. num_steps - 1.
         for c in range(num_steps):
             buf_slot = c % num_buf_slots
@@ -5895,48 +5943,62 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                                 max(1, chunk_w2_sms // 2),
                                 chunk_w2_sms - engram_sms_reserve,
                             )
-                if (chunk_w13_sms is not None or chunk_w2_sms is not None) and callable(
-                    apply_with_num_sms_fn
-                ):
-                    sms_kwargs: dict[str, int | None] = {"num_sms": chunk_w13_sms}
-                    if chunk_w2_sms != chunk_w13_sms:
-                        sms_kwargs["w2_num_sms"] = chunk_w2_sms
-                    unfinalized = apply_with_num_sms_fn(
-                        output=expert_out_c_local,
-                        hidden_states=a1q_c,
-                        w1=w1,
-                        w2=w2,
-                        topk_weights=topk_weights_c,
-                        topk_ids=topk_ids_c,
-                        activation=activation,
-                        global_num_experts=global_num_experts,
-                        expert_map=expert_map,
-                        a1q_scale=a1q_scale_c,
-                        a2_scale=fused_experts.a2_scale,
-                        workspace13=ws13_slots[ws_slot],
-                        workspace2=workspace2,
-                        expert_tokens_meta=expert_tokens_meta_c,
-                        apply_router_weight_on_input=False,
-                        **sms_kwargs,
+                override_cm = (
+                    chunk_tokens_override(chunk_global_tokens[chunk_c])
+                    if (
+                        callable(chunk_tokens_override)
+                        and chunk_global_tokens is not None
                     )
-                else:
-                    unfinalized = fused_experts.apply(
-                        output=expert_out_c_local,
-                        hidden_states=a1q_c,
-                        w1=w1,
-                        w2=w2,
-                        topk_weights=topk_weights_c,
-                        topk_ids=topk_ids_c,
-                        activation=activation,
-                        global_num_experts=global_num_experts,
-                        expert_map=expert_map,
-                        a1q_scale=a1q_scale_c,
-                        a2_scale=fused_experts.a2_scale,
-                        workspace13=ws13_slots[ws_slot],
-                        workspace2=workspace2,
-                        expert_tokens_meta=expert_tokens_meta_c,
-                        apply_router_weight_on_input=False,
-                    )
+                    else None
+                )
+                if override_cm is not None:
+                    override_cm.__enter__()
+                try:
+                    if (
+                        chunk_w13_sms is not None or chunk_w2_sms is not None
+                    ) and callable(apply_with_num_sms_fn):
+                        sms_kwargs: dict[str, int | None] = {"num_sms": chunk_w13_sms}
+                        if chunk_w2_sms != chunk_w13_sms:
+                            sms_kwargs["w2_num_sms"] = chunk_w2_sms
+                        unfinalized = apply_with_num_sms_fn(
+                            output=expert_out_c_local,
+                            hidden_states=a1q_c,
+                            w1=w1,
+                            w2=w2,
+                            topk_weights=topk_weights_c,
+                            topk_ids=topk_ids_c,
+                            activation=activation,
+                            global_num_experts=global_num_experts,
+                            expert_map=expert_map,
+                            a1q_scale=a1q_scale_c,
+                            a2_scale=fused_experts.a2_scale,
+                            workspace13=ws13_slots[ws_slot],
+                            workspace2=workspace2,
+                            expert_tokens_meta=expert_tokens_meta_c,
+                            apply_router_weight_on_input=False,
+                            **sms_kwargs,
+                        )
+                    else:
+                        unfinalized = fused_experts.apply(
+                            output=expert_out_c_local,
+                            hidden_states=a1q_c,
+                            w1=w1,
+                            w2=w2,
+                            topk_weights=topk_weights_c,
+                            topk_ids=topk_ids_c,
+                            activation=activation,
+                            global_num_experts=global_num_experts,
+                            expert_map=expert_map,
+                            a1q_scale=a1q_scale_c,
+                            a2_scale=fused_experts.a2_scale,
+                            workspace13=ws13_slots[ws_slot],
+                            workspace2=workspace2,
+                            expert_tokens_meta=expert_tokens_meta_c,
+                            apply_router_weight_on_input=False,
+                        )
+                finally:
+                    if override_cm is not None:
+                        override_cm.__exit__(None, None, None)
                 if isinstance(unfinalized, mk.UnfinalizedMoEOutput):
                     raise RuntimeError(
                         "Cross-chunk RDMA pipeline cannot return UnfinalizedMoEOutput."
@@ -6027,18 +6089,34 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             and expert_out_slots is not None
                         )
                         expert_out_c = expert_out_slots[ws_slot]
-                        w2_in, w2_s, w2_s2, valid_m_split, hdim_split = apply_w13_fn(
-                            hidden_states=a1q_c,
-                            w1=w1,
-                            topk_ids=topk_ids_c,
-                            activation=activation,
-                            a1q_scale=a1q_scale_c,
-                            workspace13=ws13_slots[ws_slot],
-                            workspace2=workspace2,
-                            expert_tokens_meta=expert_tokens_meta_c,
-                            apply_router_weight_on_input=False,
-                            num_sms=eff_moe_green_sms,
+                        split_override_cm = (
+                            chunk_tokens_override(chunk_global_tokens[chunk_c])
+                            if (
+                                callable(chunk_tokens_override)
+                                and chunk_global_tokens is not None
+                            )
+                            else None
                         )
+                        if split_override_cm is not None:
+                            split_override_cm.__enter__()
+                        try:
+                            w2_in, w2_s, w2_s2, valid_m_split, hdim_split = (
+                                apply_w13_fn(
+                                    hidden_states=a1q_c,
+                                    w1=w1,
+                                    topk_ids=topk_ids_c,
+                                    activation=activation,
+                                    a1q_scale=a1q_scale_c,
+                                    workspace13=ws13_slots[ws_slot],
+                                    workspace2=workspace2,
+                                    expert_tokens_meta=expert_tokens_meta_c,
+                                    apply_router_weight_on_input=False,
+                                    num_sms=eff_moe_green_sms,
+                                )
+                            )
+                        finally:
+                            if split_override_cm is not None:
+                                split_override_cm.__exit__(None, None, None)
                         self._record_stream(topk_ids_c, moe_stream)
                         self._record_stream(topk_weights_c, moe_stream)
                         ev_w13.record(moe_stream)

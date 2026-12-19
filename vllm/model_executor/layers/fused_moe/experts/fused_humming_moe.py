@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused MoE utilities for Humming."""
 
+import contextlib
 import copy
 import dataclasses
 import json
@@ -1808,6 +1809,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     _compact_grouped_contiguous: bool = False
     _compact_max_rows: int | None = None
     skip_w13_input_quant_workspace: bool = False
+    _active_chunk_global_num_tokens: int | None = None
 
     @staticmethod
     def prepare_fp8_weights(
@@ -2498,10 +2500,34 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             device=torch.device(self.moe_config.device),
         )
 
+    @contextlib.contextmanager
+    def _chunk_global_tokens_override(self, global_num_tokens: int | None):
+        """Scope an exact per-chunk global token count across EP/DP ranks for
+        `get_global_valid_shape_m` during RDMA chunk-pipeline execution."""
+        prev = self._active_chunk_global_num_tokens
+        self._active_chunk_global_num_tokens = global_num_tokens
+        try:
+            yield
+        finally:
+            self._active_chunk_global_num_tokens = prev
+
     def get_global_valid_shape_m(self, topk_ids: torch.Tensor):
+        if self._active_chunk_global_num_tokens is not None:
+            num_tokens = self._active_chunk_global_num_tokens
+            if (
+                self.is_batched()
+                and self.max_num_tokens is not None
+                and self.num_dispatchers is not None
+            ):
+                num_tokens = min(num_tokens, self.max_num_tokens * self.num_dispatchers)
+            return num_tokens * int(topk_ids.size(1))
+
         ctx = get_forward_context()
         if ctx.dp_metadata is not None:
-            num_tokens = ctx.dp_metadata.num_tokens_across_dp_cpu.sum().item()
+            if ctx.dp_metadata.local_sizes is not None:
+                num_tokens = sum(ctx.dp_metadata.local_sizes)
+            else:
+                num_tokens = ctx.dp_metadata.num_tokens_across_dp_cpu.sum().item()
             if (
                 self.is_batched()
                 and self.max_num_tokens is not None

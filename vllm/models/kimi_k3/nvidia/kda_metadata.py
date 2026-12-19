@@ -180,6 +180,10 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     recoverssm_context: "KDARecoverSSMCommitContext | None" = field(
         default=None, repr=False, compare=False
     )
+    # Conservative 0-sync CPU summary of `has_initial_state.any()` for the
+    # non-spec prefill batch. Defaults to True so synthetic/partial metadata
+    # never skips initial-state gather.
+    any_has_initial_state: bool = True
 
     def commit_recoverssm_state(
         self, num_accepted_tokens: torch.Tensor
@@ -528,6 +532,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         # Unlike the shared GDN layer, Kimi-K3's prefill KDA wrapper prepares
         # its own chunk indices. Only causal-convolution metadata is needed here.
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
+        any_has_initial_state = True
         if num_prefills > 0:
             has_initial_state = m.compute_num_computed_tokens() > 0
             if num_spec_decodes > 0:
@@ -536,6 +541,16 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                     0, non_spec_req_indices_gpu
                 )
                 assert non_spec_query_start_loc_cpu is not None
+            if m.seq_lens_cpu_upper_bound is not None:
+                if num_spec_decodes > 0:
+                    non_spec_seq_ub = m.seq_lens_cpu_upper_bound[
+                        active_non_spec_mask_cpu
+                    ]
+                    non_spec_qlen = non_spec_query_lens_cpu
+                else:
+                    non_spec_seq_ub = m.seq_lens_cpu_upper_bound
+                    non_spec_qlen = query_lens_cpu
+                any_has_initial_state = bool((non_spec_seq_ub > non_spec_qlen).any())
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(
                     non_spec_query_start_loc_cpu,
@@ -544,6 +559,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             )
         else:
             has_initial_state = None
+            any_has_initial_state = False
 
         # Prepare per-request tensors for cudagraph replay. num_actual_tokens
         # may be token-padded, while state/query/acceptance metadata is indexed
@@ -658,6 +674,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             flashinfer_prefill_query_start_loc=flashinfer_prefill_query_start_loc,
             flashinfer_prefill_seq_order=flashinfer_prefill_seq_order,
             recoverssm_commit=recoverssm_commit,
+            any_has_initial_state=any_has_initial_state,
             recoverssm_context=(
                 self._get_recoverssm_context()
                 if recoverssm_commit is not None

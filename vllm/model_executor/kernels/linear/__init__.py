@@ -302,6 +302,16 @@ def _get_linear_backend(*, quantization: str) -> str:
     return config.kernel_config.linear_backend
 
 
+def _has_explicit_per_quant_backend(quantization: str) -> bool:
+    """Return True if linear_backend_per_quant explicitly pins `quantization`."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    if (config := get_current_vllm_config_or_none()) is None:
+        return False
+    overrides = config.kernel_config.linear_backend_per_quant
+    return bool(overrides and overrides.get(quantization))
+
+
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     can_implement, reason = is_supported_and_can_implement_kernel(kernel, config, None)
     if not can_implement:
@@ -1238,6 +1248,8 @@ def init_mxfp4_linear_kernel(
     ):
         possible = [k for k in possible if k.supports_batch_invariance()]
 
+    unfiltered = prioritize_humming(list(possible))
+
     # Apply --linear-backend filtering when set.
     possible = _resolve_backend_kernels(
         possible,
@@ -1251,6 +1263,27 @@ def init_mxfp4_linear_kernel(
         activation_quant_key,
         _quant_scheme_check(kMxfp4Static, activation_quant_key),
     )
+    if (
+        kernel_cls is None
+        and activation_quant_key == kMxfp8Dynamic
+        and not _has_explicit_per_quant_backend("mxfp4")
+    ):
+        fallback_cls, fallback_reasons = _first_usable_kernel(
+            unfiltered,
+            config,
+            activation_quant_key,
+            _quant_scheme_check(kMxfp4Static, activation_quant_key),
+        )
+        if fallback_cls is not None:
+            logger.warning_once(
+                "No MXFP4 kernel matching global linear_backend supports "
+                "activation=%s; falling back to %s.",
+                activation_quant_key,
+                fallback_cls.__name__,
+            )
+            kernel_cls = fallback_cls
+        else:
+            failure_reasons.extend(fallback_reasons)
     if kernel_cls is not None:
         logger.debug_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
