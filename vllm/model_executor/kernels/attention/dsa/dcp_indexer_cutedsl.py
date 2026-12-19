@@ -177,7 +177,7 @@ class PackDCPTopkCandidatesKernel(
             mask=mask,
             other=-1,
         )
-        valid = local_idx >= 0
+        valid = (local_idx >= 0) & (num_cols > 0)
         safe_local_idx = tl.maximum(local_idx, 0)
 
         row_start = 0

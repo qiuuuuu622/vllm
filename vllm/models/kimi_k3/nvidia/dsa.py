@@ -21,7 +21,10 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    in_cudagraph_capture_or_warmup,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -325,7 +328,7 @@ class KimiK3DSAIndexer(nn.Module):
         forward_context = get_forward_context()
         if (
             forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or torch.cuda.is_current_stream_capturing()
+            or in_cudagraph_capture_or_warmup()
         ):
             return None
         attn_metadata = forward_context.attn_metadata
@@ -366,7 +369,7 @@ class KimiK3DSAIndexer(nn.Module):
         forward_context = get_forward_context()
         if (
             forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or torch.cuda.is_current_stream_capturing()
+            or in_cudagraph_capture_or_warmup()
         ):
             return None, False
         attn_metadata = forward_context.attn_metadata

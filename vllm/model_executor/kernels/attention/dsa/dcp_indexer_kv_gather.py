@@ -67,17 +67,26 @@ class DCPIndexerKVGatherMetadata:
 def dcp_indexer_gather_shard_rows(
     vllm_config: VllmConfig,
     compress_ratio: int = 1,
+    *,
+    apply_token_cap: bool = True,
 ) -> int:
-    """Max rank-local KV rows sized for the shared Indexer DCP gather workspace."""
+    """Max rank-local KV rows sized for the shared Indexer DCP gather workspace.
+
+    When `apply_token_cap=True` (default), caps initial pre-allocation by
+    `VLLM_DCP_GATHER_MAX_TOKENS` (when > 0). Pass `apply_token_cap=False` for
+    the uncapped `max_model_len` eligibility ceiling used with on-demand
+    workspace growth.
+    """
     parallel_config = vllm_config.parallel_config
     interleave = VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config)
     dcp_size = parallel_config.decode_context_parallel_size
     if compress_ratio > 1 and interleave % compress_ratio == 0:
         interleave //= compress_ratio
     raw_max_len = vllm_config.model_config.max_model_len
-    cap = envs.VLLM_DCP_GATHER_MAX_TOKENS
-    if cap > 0:
-        raw_max_len = min(raw_max_len, cap)
+    if apply_token_cap:
+        cap = envs.VLLM_DCP_GATHER_MAX_TOKENS
+        if cap > 0:
+            raw_max_len = min(raw_max_len, cap)
     max_len = raw_max_len // max(1, compress_ratio)
     group = interleave * max(1, dcp_size)
     rows = math.ceil(max_len / group) * interleave + 16 * interleave

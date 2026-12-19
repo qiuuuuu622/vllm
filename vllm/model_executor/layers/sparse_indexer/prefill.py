@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.forward_context import ForwardContext
+from vllm.forward_context import ForwardContext, in_cudagraph_capture_or_warmup
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
 )
@@ -196,7 +196,7 @@ def run_prefill(
         indices is None
         and prefill_dcp_world_size > 1
         and candidate_blocks is None
-        and not torch.cuda.is_current_stream_capturing()
+        and not in_cudagraph_capture_or_warmup()
         and prefill_chunks
         and all(
             c.dcp_kv_gather is not None and c.pcp_deinterleave_idx is None
@@ -224,6 +224,28 @@ def run_prefill(
     k_gathered_global_at: int | None = None
     k_gathered_local_at: int | None = None
     compact_q_offset = 0
+
+    def _ensure_local_k_gathered(
+        chunk,
+        k_quant_buf: torch.Tensor,
+        k_scale_buf: torch.Tensor,
+        *,
+        force: bool,
+    ) -> None:
+        nonlocal k_gathered_local_at, k_gathered_global_at
+        if chunk.local_total_seq_lens > 0 and (
+            force or k_gathered_local_at != dbo_yield_count()
+        ):
+            ops.cp_gather_indexer_k_quant_cache(
+                prefill_kv_cache,
+                k_quant_buf,
+                k_scale_buf,
+                chunk.block_table,
+                chunk.local_cu_seq_lens,
+            )
+            k_gathered_local_at = dbo_yield_count()
+            k_gathered_global_at = None
+
     for chunk in prefill_chunks:
         row_start, row_end = chunk.token_start, chunk.token_end
         if (
@@ -231,7 +253,7 @@ def run_prefill(
             and prefill_dcp_world_size > 1
             and chunk.pcp_deinterleave_idx is None
             and candidate_blocks is None
-            and not torch.cuda.is_current_stream_capturing()
+            and not in_cudagraph_capture_or_warmup()
         ):
             if compact_dcp_kv_gather:
                 local_m = (
@@ -284,18 +306,9 @@ def run_prefill(
         assert chunk.local_cu_seq_lens is not None
         k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
         k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
-        if chunk.local_total_seq_lens > 0 and (
-            not chunk.skip_kv_gather or k_gathered_local_at != dbo_yield_count()
-        ):
-            ops.cp_gather_indexer_k_quant_cache(
-                prefill_kv_cache,
-                k_quant,
-                k_scale,
-                chunk.block_table,
-                chunk.local_cu_seq_lens,
-            )
-            k_gathered_local_at = dbo_yield_count()
-            k_gathered_global_at = None
+        _ensure_local_k_gathered(
+            chunk, k_quant, k_scale, force=not chunk.skip_kv_gather
+        )
 
         # PCP + DCP KV all-gather.
         deinterleave_idx = chunk.pcp_deinterleave_idx
@@ -320,23 +333,64 @@ def run_prefill(
         )
         topk_indices = topk_indices_buffer[row_start:row_end, :topk_tokens]
 
-        # DeepGEMM returns compressed logits: row i starts at K position
-        # cu_seqlen_ks[i]. None means every row starts at column zero.
-        row_starts: torch.Tensor | None = None
-        # Rows per dense logits call under the logits budget.
+        # Rows per dense logits call under the logits budget (rank-invariant
+        # under pure DCP because `chunk.max_seqlen_k` is the global max over
+        # per-rank local lengths).
         dense_rows = dense_logits_rows(chunk.max_seqlen_k)
-        use_deep_select = False
+        # Under the PCP path the top-k already ran over the whole context.
+        # chunk.max_global_seqlen_k is the rank-invariant global max compressed
+        # seqlen for this chunk (falling back to chunk.max_seqlen_k for
+        # synthetic chunks), so pass it for u16/u20 wire selection while
+        # keeping num_positions=max_model_len static for the selector
+        # CompileKey.
+        needs_dcp_merge = deinterleave_idx is None and prefill_dcp_world_size > 1
+        dcp_aggregator = (
+            DcpTopkAggregator(
+                dcp_rank,
+                prefill_dcp_world_size,
+                cp_kv_cache_interleave_size,
+                direct_max_rows=dcp_direct_topk_max_rows,
+            )
+            if needs_dcp_merge
+            else None
+        )
+        wire_max_seqlen = chunk.max_global_seqlen_k or chunk.max_seqlen_k
+        wire_num_positions = max(1, min(max_model_len, wire_max_seqlen))
+        ordered_dcp = (
+            get_indexer_topk(topk_backend).uses_deterministic_topk(topk_tokens)
+            if needs_dcp_merge
+            else False
+        )
         if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
-            logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             topk_indices.fill_(-1)
             if candidate_blocks is not None and candidate_write:
                 candidate_blocks[row_start:row_end].fill_(-1)
+            if dcp_aggregator is not None and q_slice.shape[0] > 0:
+                # Mirror the dense_rows sub-window schedule so a rank with 0
+                # local keys executes the exact same merge collectives as peers
+                # scoring the dense logits loop.
+                for sub in range(0, q_slice.shape[0], dense_rows):
+                    rows = slice(sub, min(sub + dense_rows, q_slice.shape[0]))
+                    empty_logits = q_slice.new_empty(
+                        (rows.stop - rows.start, 0), dtype=torch.float32
+                    )
+                    dcp_aggregator.merge(
+                        empty_logits,
+                        topk_indices[rows],
+                        topk_tokens,
+                        row_starts=None,
+                        logits_dtype=logits_dtype,
+                        num_positions=max_model_len,
+                        ordered=ordered_dcp,
+                        wire_num_positions=wire_num_positions,
+                    )
         elif (
             sm120_dsa_indexer
             and chunk.cu_seqlens_q is not None
             and chunk.q_causal_offsets is not None
             and deinterleave_idx is None
         ):
+            assert dcp_aggregator is None
             if dbo_enabled():
                 # Cooperative SM120 indexer kernels need all SMs; drain DMA's
                 # communication work before launching.
@@ -403,13 +457,16 @@ def run_prefill(
                 and cand_out is not chunk_candidates
             ):
                 chunk_candidates.copy_(cand_out)
-            logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
-        elif fused_mqa_topk and fused_mqa_topk_chunk(
-            chunk.max_seqlen_k,
-            k_quant.shape[0],
-            topk_tokens,
-            q_slice.shape[0],
-            dense_rows,
+        elif (
+            fused_mqa_topk
+            and dcp_aggregator is None
+            and fused_mqa_topk_chunk(
+                chunk.max_seqlen_k,
+                k_quant.shape[0],
+                topk_tokens,
+                q_slice.shape[0],
+                dense_rows,
+            )
         ):
             fused_mqa_topk_prefill(
                 q_slice,
@@ -420,7 +477,6 @@ def run_prefill(
                 cu_seqlen_ke,
                 topk_indices,
             )
-            logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
         else:
             # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
             # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
@@ -434,16 +490,22 @@ def run_prefill(
                 k_scale_cast = k_scale.view(
                     torch.int32 if mqa_logits_use_mx_scales() else torch.float32
                 ).squeeze(-1)
-            # Chunks planned for fused_mqa_topk are not bounded by the logits
-            # budget: split their rows (budget-planned chunks, the only ones
-            # under pure DCP, are one window, so the merge below sees all
-            # the rows).
+            # Chunks not bounded by the logits budget (e.g. fused_mqa_topk or
+            # dcp_kv_gather fallbacks) split their rows into dense_rows
+            # sub-windows. Under pure DCP, merge each sub-window in place before
+            # freeing its logits so `logits.shape[0] == topk_indices[rows].shape[0]`
+            # always holds; if a DBO hand-off yields during a merge, re-gather
+            # rank-local K into the shared workspace before the next window.
             for sub in range(0, q_slice.shape[0], dense_rows):
-                if sub:
-                    # Startup reserves logits for one window at a time.
-                    del logits
+                if sub and deinterleave_idx is None:
+                    _ensure_local_k_gathered(chunk, k_quant, k_scale, force=False)
                 rows = slice(sub, min(sub + dense_rows, q_slice.shape[0]))
                 tokens = slice(row_start + rows.start, row_start + rows.stop)
+                # DeepGEMM returns compressed logits: row i starts at column 0
+                # (`sub_row_starts is None`). XPU returns uncompressed logits
+                # starting at `cu_seqlen_ks[rows]`.
+                sub_row_starts: torch.Tensor | None = None
+                use_deep_select = False
                 if current_platform.is_xpu():
                     if q_scale_slice is not None:
                         raise RuntimeError("XPU fp8_mqa_logits does not support FP4 Q")
@@ -455,7 +517,7 @@ def run_prefill(
                         cu_seqlen_ks[rows],
                         cu_seqlen_ke[rows],
                     )
-                    row_starts = cu_seqlen_ks[rows]
+                    sub_row_starts = cu_seqlen_ks[rows]
                     row_ends = cu_seqlen_ke[rows]
                 else:
                     q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
@@ -491,7 +553,7 @@ def run_prefill(
                     if candidate_write:
                         _select_candidate_blocks(
                             logits,
-                            row_starts,
+                            sub_row_starts,
                             row_ends,
                             chunk_candidates.shape[1],
                             candidate_block_size,
@@ -500,7 +562,7 @@ def run_prefill(
                     else:
                         _apply_candidate_mask(
                             logits,
-                            row_starts,
+                            sub_row_starts,
                             row_ends,
                             chunk_candidates,
                             candidate_block_size,
@@ -516,36 +578,21 @@ def run_prefill(
                 else:
                     get_indexer_topk(topk_backend).forward_prefill(
                         logits,
-                        row_starts,
+                        sub_row_starts,
                         row_ends,
                         topk_indices[rows],
                         topk_tokens,
                     )
-
-        if deinterleave_idx is None:
-            # Under the PCP path the top-k already ran over the whole
-            # context. chunk.max_global_seqlen_k is the rank-invariant
-            # global max compressed seqlen for this chunk (falling back to
-            # chunk.max_seqlen_k for synthetic chunks), so pass it for u16
-            # wire selection while keeping num_positions=max_model_len
-            # static for the warmed-up selector CompileKey.
-            wire_max_seqlen = chunk.max_global_seqlen_k or chunk.max_seqlen_k
-            DcpTopkAggregator(
-                dcp_rank,
-                prefill_dcp_world_size,
-                cp_kv_cache_interleave_size,
-                direct_max_rows=dcp_direct_topk_max_rows,
-            ).merge(
-                logits,
-                topk_indices,
-                topk_tokens,
-                row_starts=row_starts,
-                logits_dtype=logits_dtype,
-                num_positions=max_model_len,
-                ordered=get_indexer_topk(topk_backend).uses_deterministic_topk(
-                    topk_tokens
-                ),
-                wire_num_positions=max(1, min(max_model_len, wire_max_seqlen)),
-            )
-        # Free this chunk's logits before the next chunk allocates its own.
-        del logits
+                if dcp_aggregator is not None:
+                    dcp_aggregator.merge(
+                        logits,
+                        topk_indices[rows],
+                        topk_tokens,
+                        row_starts=sub_row_starts,
+                        logits_dtype=logits_dtype,
+                        num_positions=max_model_len,
+                        ordered=ordered_dcp,
+                        wire_num_positions=wire_num_positions,
+                    )
+                # Startup reserves logits for one window at a time.
+                del logits
