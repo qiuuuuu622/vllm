@@ -14,6 +14,7 @@ from typing import Any
 import torch
 
 import vllm.envs as envs
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
@@ -862,18 +863,33 @@ def run_b12x_mxfp8_prequantized_out(
     a_val = x.data
     if (
         not a_val.is_cuda
+        or a_val.ndim != 2
         or a_val.dtype != MXFP8_VALUE_DTYPE
         or not a_val.is_contiguous()
         or (a_val.data_ptr() % 16) != 0
         or not out.is_cuda
+        or out.ndim != 2
         or out.dtype != x.orig_dtype
         or not out.is_contiguous()
         or (out.data_ptr() % 16) != 0
     ):
         return False
     m, k = int(a_val.shape[0]), int(a_val.shape[1])
-    if m <= 0 or (m % 16) != 0 or (k % 128) != 0:
+    if m <= 0 or (k % 128) != 0:
         return False
+    a_exec = a_val
+    out_exec = out
+    m_pad = m
+    if (m % 16) != 0:
+        if in_cudagraph_capture_or_warmup() or not _m16_zeropad_enabled():
+            return False
+        m_pad = (m + 15) & ~15
+        a_pad = _get_m16_padded_2d(a_val, m_pad, k)
+        out_pad = _get_m16_padded_out(out, m_pad, int(out.shape[1]))
+        if a_pad is None or out_pad is None:
+            return False
+        a_exec = a_pad
+        out_exec = out_pad
     packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
     if packed_weight is None:
         return False
@@ -908,6 +924,10 @@ def run_b12x_mxfp8_prequantized_out(
         and scale.element_size() == 1
         and scale.is_contiguous()
     ):
+        if m_pad > m and not getattr(a_val, "_m16_scales_clean", False):
+            _fill_swizzled_scale_pad_rows(
+                scale.view(torch.uint8).view(m_tiles, k_tiles, 32, 4, 4), m, m_pad
+            )
         a_sf = scale.view(_E8M0_DTYPE)
     elif (
         scale.ndim == 5
@@ -915,6 +935,8 @@ def run_b12x_mxfp8_prequantized_out(
         and scale.element_size() == 1
         and scale.is_contiguous()
     ):
+        if m_pad > m and not getattr(a_val, "_m16_scales_clean", False):
+            _fill_swizzled_scale_pad_rows(scale.view(torch.uint8), m, m_pad)
         a_sf = scale.view(-1).view(_E8M0_DTYPE)
     elif scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE):
         a_sf = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(_E8M0_DTYPE)
@@ -922,7 +944,7 @@ def run_b12x_mxfp8_prequantized_out(
         return False
 
     _ATEN_SCALED_MM_V2_OUT(
-        a_val,
+        a_exec,
         w_val.t(),
         [a_sf],
         [_SCALING_TYPE.BlockWise1x32.value],
@@ -934,7 +956,7 @@ def run_b12x_mxfp8_prequantized_out(
         x.orig_dtype,
         [],
         False,
-        out=out,
+        out=out_exec,
     )
     if not torch.cuda.is_current_stream_capturing():
         _CUBLAS_MXFP8_WARMED_DEVICES.add(_cuda_device_index(a_val.device))

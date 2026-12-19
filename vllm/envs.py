@@ -275,6 +275,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_MLA_BMM_MXFP8: bool = False
     VLLM_KIMI_K3_DSPARK_TP_MXFP8: bool = False
     VLLM_KIMI_K3_RING_HOP_OVERLAP: bool = False
+    VLLM_KIMI_K3_EMBED_STREAMED_RS: bool = False
+    VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY: bool = False
     VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
@@ -2427,6 +2429,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # swizzled transcode on KDA) and (o_norm+o_proj)||RS.
     "VLLM_KIMI_K3_RING_HOP_OVERLAP": lambda: (
         os.getenv("VLLM_KIMI_K3_RING_HOP_OVERLAP", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in streamed lossless BF16 reduce-scatter for Kimi-K3.1 SP
+    # `embed_tokens` (overlaps vocab lookup into L2-hot cyclic WorkspaceManager
+    # slots with flat-ring CE-DMA and eliminates the full-batch F.pad copy).
+    "VLLM_KIMI_K3_EMBED_STREAMED_RS": lambda: (
+        os.getenv("VLLM_KIMI_K3_EMBED_STREAMED_RS", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in M16 zero-pad (M >= 1024) and direct-out zero-copy dispatch inside
+    # Kimi-K3.1 ring-hop overlap (eliminates unaligned-M 2-GEMM splits and
+    # D2D output copies on aligned BF16 / SP-padded tail chunks).
+    "VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY": lambda: (
+        os.getenv("VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in Wave 17B-2 single-pass dual FP4->(MXFP8+BF16) and 3-slot L2-hot

@@ -378,6 +378,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "DSpark context projection.",
     "VLLM_KIMI_K3_RING_HOP_OVERLAP": "Eager flat-ring PCIe DMA ring-hop CE<->SM "
     "overlap for Kimi-K3 sequence-parallel attention.",
+    "VLLM_KIMI_K3_EMBED_STREAMED_RS": "Opt-in streamed lossless BF16 "
+    "reduce-scatter for Kimi-K3 SP embed_tokens.",
+    "VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY": "Opt-in M16 zero-pad and direct-out "
+    "zero-copy dispatch inside Kimi-K3 ring-hop overlap.",
     "VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8": "Opt-in single-pass dual FP4->(MXFP8+BF16) "
     "and 3-slot cyclic streamed AG for Kimi-K3 DSA/KDA ring-hop overlap.",
     "VLLM_KIMI_K3_ATTN_RES_7168": "Opt-in SM120 H=7168 7x1024 prefix-first "
