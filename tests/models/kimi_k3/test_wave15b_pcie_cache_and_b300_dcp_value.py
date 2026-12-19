@@ -95,6 +95,41 @@ def test_pcie_dma_ring_bidir_transport_key_and_signature(
     assert r_rt.dispatch_signature().endswith(f":bd1:{12 << 20}")
 
 
+def test_pcie_dma_ring_memops_clear_and_sharded_replay_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "B12X_PCIE_DMA_STREAM_MEMOPS",
+        "B12X_PCIE_DMA_STREAM_MEMOPS_CLEAR",
+        "B12X_PCIE_DMA_BIDIR_RING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    r_base = _make_stub_ring(SimpleNamespace())
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS", "full")
+    tf_default = r_base._transport_key_fields()
+    assert tf_default["stream_memops_clear"] == ""
+    assert tf_default["sharded_eager_replay"] is True
+    sig_default = r_base.dispatch_signature()
+
+    monkeypatch.setenv("B12X_PCIE_DMA_STREAM_MEMOPS_CLEAR", "no_barrier")
+    tf_nb = r_base._transport_key_fields()
+    assert tf_nb["stream_memops_clear"] == "no_barrier"
+    sig_nb = r_base.dispatch_signature()
+    assert ":clr=no_barrier" in sig_nb
+    assert sig_nb != sig_default
+
+    # Disabling sharded eager replay must invalidate calibration cache entries.
+    r_no_replay = _make_stub_ring(SimpleNamespace())
+    r_no_replay._disable_sharded_eager_replay = True
+    monkeypatch.delenv("B12X_PCIE_DMA_STREAM_MEMOPS_CLEAR", raising=False)
+    tf_nr = r_no_replay._transport_key_fields()
+    assert tf_nr["sharded_eager_replay"] is False
+    sig_nr = r_no_replay.dispatch_signature()
+    assert ":ser0" in sig_nr
+    assert sig_nr != sig_default
+
+
 # ---------------------------------------------------------------------------
 # 15B-3: SM120 93L eager micro-overhead cleanups
 # ---------------------------------------------------------------------------

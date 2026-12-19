@@ -742,6 +742,14 @@ class PcieDmaRing:
         if memops_raw is None:
             memops_raw = os.getenv("B12X_PCIE_DMA_STREAM_MEMOPS", "0")
         memops = _normalize_b12x_stream_memops(str(memops_raw))
+        memops_clear = ""
+        if memops != "off":
+            clear_raw = getattr(rt, "stream_memops_clear", None)
+            if clear_raw is None:
+                clear_raw = getattr(rt, "_stream_memops_clear", None)
+            if clear_raw is None:
+                clear_raw = os.getenv("B12X_PCIE_DMA_STREAM_MEMOPS_CLEAR", "")
+            memops_clear = str(clear_raw or "").strip().lower()
         if memops == "full":
             flush = getattr(rt, "_stream_memops_flush", None)
             if flush is None:
@@ -782,13 +790,18 @@ class PcieDmaRing:
                 bidir_min_wire_bytes = int(mb * 1024 * 1024) if mb >= 0 else 4 << 20
             except ValueError:
                 bidir_min_wire_bytes = 4 << 20
+        sharded_eager_replay = not bool(
+            getattr(self, "_disable_sharded_eager_replay", False)
+        )
         return {
             "topology_mode": str(topo),
             "hier_auto_max_wire_bytes": int(hier_cap),
             "stream_memops_mode": memops,
+            "stream_memops_clear": memops_clear,
             "pieces": int(pieces),
             "eager_epoch": bool(eager_epoch),
             "eager_skip_piece_event": bool(eager_skip_piece_event),
+            "sharded_eager_replay": sharded_eager_replay,
             "bidir_ring": bool(bidir_ring),
             "bidir_min_wire_bytes": int(bidir_min_wire_bytes) if bidir_ring else 0,
         }
@@ -818,6 +831,10 @@ class PcieDmaRing:
             sig += ":ep1"
         if tf["eager_skip_piece_event"]:
             sig += ":spe1"
+        if tf["stream_memops_clear"]:
+            sig += f":clr={tf['stream_memops_clear']}"
+        if not tf["sharded_eager_replay"]:
+            sig += ":ser0"
         if tf["bidir_ring"]:
             sig += f":bd1:{tf['bidir_min_wire_bytes']}"
         return sig
