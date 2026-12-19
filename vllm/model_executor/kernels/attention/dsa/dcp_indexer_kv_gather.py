@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -73,7 +74,11 @@ def dcp_indexer_gather_shard_rows(
     dcp_size = parallel_config.decode_context_parallel_size
     if compress_ratio > 1 and interleave % compress_ratio == 0:
         interleave //= compress_ratio
-    max_len = vllm_config.model_config.max_model_len // max(1, compress_ratio)
+    raw_max_len = vllm_config.model_config.max_model_len
+    cap = envs.VLLM_DCP_GATHER_MAX_TOKENS
+    if cap > 0:
+        raw_max_len = min(raw_max_len, cap)
+    max_len = raw_max_len // max(1, compress_ratio)
     group = interleave * max(1, dcp_size)
     rows = math.ceil(max_len / group) * interleave + 16 * interleave
     return round_up(rows, _GATHER_WORKSPACE_ALIGN)

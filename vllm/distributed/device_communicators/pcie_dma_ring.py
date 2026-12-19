@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PCIe copy-engine ring: reduce-scatter / all-gather and BF16 / INT8 all-reduce."""
 
+import inspect
 import math
 import os
 import weakref
@@ -14,6 +15,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from vllm import envs
 from vllm.distributed.device_communicators.pcie_ipc_envelope import (
     StrategyCurve,
     TimerFn,
@@ -435,6 +437,7 @@ class PcieDmaRing:
         ag_codec: str = "",
         sharded_subfloor_bytes: int = 0,
         ar_codec: str = "i8",
+        allow_large_ar_eager_replay: bool = True,
     ):
         self.disabled = True
         # Op -> where it beats NCCL, by gathered bytes (`calibrate`).
@@ -533,15 +536,49 @@ class PcieDmaRing:
             and shard_min_bytes <= n * self.world_size * 2 <= max_bytes
             and n % shard_align == 0
         )
-        with self.session.capture():
-            self.runtime.prepare_eager_replay(
-                torch.bfloat16, plan=self.plan, extra_elements=exact_sizes
+        sharded_replay_env = envs.VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY
+        if sharded_replay_env is None:
+            use_sharded_replay = not bool(
+                getattr(self.runtime, "eager_epoch_enabled", False)
             )
-            if shard_sizes:
-                self.runtime.prepare_sharded_replay(
-                    torch.bfloat16, plan=self.plan, shard_elements=shard_sizes
-                )
-        torch.accelerator.synchronize(device)
+        else:
+            use_sharded_replay = bool(sharded_replay_env)
+        if not use_sharded_replay and shard_sizes:
+            shard_sizes = ()
+            self._disable_sharded_eager_replay = True
+
+        eager_replay_max_elements: int | None = None
+        eager_replay_extras = exact_sizes
+        need_eager_replay = True
+        if not shard_sizes:
+            if all_reduce_min_bytes <= 0:
+                need_eager_replay = False
+            elif not allow_large_ar_eager_replay:
+                if self._small_replay_numels:
+                    eager_replay_max_elements = max(self._small_replay_numels)
+                    eager_replay_extras = tuple(sorted(self._small_replay_numels))
+                else:
+                    need_eager_replay = False
+
+        if need_eager_replay:
+            with self.session.capture():
+                replay_kwargs: dict[str, Any] = {
+                    "plan": self.plan,
+                    "extra_elements": eager_replay_extras,
+                }
+                if eager_replay_max_elements is not None:
+                    try:
+                        sig = inspect.signature(self.runtime.prepare_eager_replay)
+                        if "max_elements" in sig.parameters:
+                            replay_kwargs["max_elements"] = eager_replay_max_elements
+                    except (TypeError, ValueError):
+                        pass
+                self.runtime.prepare_eager_replay(torch.bfloat16, **replay_kwargs)
+                if shard_sizes:
+                    self.runtime.prepare_sharded_replay(
+                        torch.bfloat16, plan=self.plan, shard_elements=shard_sizes
+                    )
+            torch.accelerator.synchronize(device)
         if shard_sizes:
             local_replay_failed = _probe_sharded_retarget_host_only(
                 self.runtime, torch.bfloat16, device, self.world_size

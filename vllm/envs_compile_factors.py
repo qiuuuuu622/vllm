@@ -787,4 +787,10 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_ASYNC_OUTPUT_POLL_SLEEP_US": "Host-side poll sleep interval in "
     "microseconds for AsyncOutput CUDA event polling; does not alter compiled "
     "graphs, kernels, or processed weights.",
+    "VLLM_DCP_GATHER_MAX_TOKENS": "Initial pre-allocation token cap for "
+    "shared DCP prefill KV and Indexer KV gather workspaces (grows on demand "
+    "via ensure_capacity); does not alter compiled graphs, kernels, or weights.",
+    "VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY": "Controls whether PcieDmaRing "
+    "pre-captures retargeted eager sharded replay graphs and full-size eager "
+    "replay staging buffers; does not alter compiled graphs, kernels, or weights.",
 }

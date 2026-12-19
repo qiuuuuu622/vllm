@@ -2194,6 +2194,28 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             device=device,
         )
 
+    def _uses_full_duplex_2slot_recv_payload(self) -> bool:
+        """Whether 3-slot full-duplex compact chunk pipeline reuses 2 shared
+        `(recv_x, recv_scales)` payload buffers across `c % 2` while keeping
+        3 per-slot metadata tuples `(counts, src_info, ranges, expert_offsets)`
+        across `c % 3`.
+
+        In 3-slot full-duplex (`D(c+2) || MoE(c+1) || C(c)`), `C(c)` reads only
+        `down_out[c % 2]` and `meta[c % 3]`, never `recv_x`/`recv_scales`.
+        """
+        return (
+            self._chunk_pipeline
+            and not self._hybrid_chunk_pipeline
+            and not self._expert_pipeline
+            and self._compact_dispatch
+            and len(self.buffers) >= 3
+            and len({id(b) for b in self.buffers}) >= 3
+            and (
+                self._pipeline_combine_stream is not None
+                or self._pipeline_comm_stream is None
+            )
+        )
+
     def _maybe_preallocate_dispatch_out(
         self, prealloc_output_dtype: str | None
     ) -> None:
@@ -2208,9 +2230,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         if len(prealloc_bufs) < 2 or prealloc_bufs[0] is prealloc_bufs[1]:
             return
+        share_recv_payload = self._uses_full_duplex_2slot_recv_payload()
         total_bytes = 0
+        seen_tensor_ids: set[int] = set()
         allocated_buffers = 0
-        for buf in prealloc_bufs:
+        for slot_idx, buf in enumerate(prealloc_bufs):
             buf_num_experts = getattr(buf, "num_experts", None)
             buf_num_ranks = getattr(buf, "num_ranks", self.num_dispatchers_)
             buf_hidden = getattr(buf, "hidden", None)
@@ -2243,10 +2267,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 output_dtype=output_dtype,
                 device=buf_device,
                 compact=False if self._hybrid_chunk_pipeline else None,
+                recv_payload_slot=(slot_idx % 2) if share_recv_payload else None,
             )
             if outputs is not None:
                 allocated_buffers += 1
-                total_bytes += sum(t.numel() * t.element_size() for t in outputs)
+                for t in outputs:
+                    tid = id(t)
+                    if tid not in seen_tensor_ids:
+                        seen_tensor_ids.add(tid)
+                        total_bytes += t.numel() * t.element_size()
         if allocated_buffers > 0:
             mode_label = (
                 "hybrid-chunk-pipeline"
@@ -2856,6 +2885,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         raw_scales: torch.Tensor | None = None,
         compact: bool | None = None,
         top_k: int | None = None,
+        recv_payload_slot: int | None = None,
     ) -> tuple[torch.Tensor, ...] | None:
         """Return persistent 5-tensor (padded) or 6-tensor (compact) dispatch
         output buffers for `buf`.
@@ -2968,6 +2998,42 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         buf_device = getattr(buf, "device", None)
         target_device = buf_device if isinstance(buf_device, torch.device) else device
         cache = self._resolve_dispatch_out_cache(buf)
+        capturing = target_device.type == "cuda" and _is_current_stream_capturing()
+        if recv_payload_slot is not None and use_compact:
+            payload_key = (
+                "__fd_recv_payload__",
+                int(recv_payload_slot),
+                shapes[:2],
+                dtypes[:2],
+                target_device,
+            )
+            meta_key = (
+                "__fd_recv_meta__",
+                id(buf),
+                shapes[2:],
+                dtypes[2:],
+                target_device,
+            )
+            payload_pair = cache.get(payload_key)
+            if payload_pair is None:
+                payload_pair = tuple(
+                    torch.empty(shape, dtype=dt, device=target_device)
+                    for shape, dt in zip(shapes[:2], dtypes[:2], strict=True)
+                )
+                if not capturing:
+                    cache[payload_key] = payload_pair
+                    self._compact_prealloc_entries.append((cache, payload_key))
+            meta_tuple = cache.get(meta_key)
+            if meta_tuple is None:
+                meta_tuple = tuple(
+                    torch.empty(shape, dtype=dt, device=target_device)
+                    for shape, dt in zip(shapes[2:], dtypes[2:], strict=True)
+                )
+                if not capturing:
+                    cache[meta_key] = meta_tuple
+                    self._compact_prealloc_entries.append((cache, meta_key))
+            return (*payload_pair, *meta_tuple)
+
         key = (id(buf), shapes, dtypes, target_device)
         cached = cache.get(key)
         if cached is not None:
@@ -3001,7 +3067,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 torch.empty(shape, dtype=dt, device=target_device)
                 for shape, dt in zip(shapes, dtypes, strict=True)
             )
-        if not (target_device.type == "cuda" and _is_current_stream_capturing()):
+        if not capturing:
             cache[key] = outputs
             if use_compact:
                 self._compact_prealloc_entries.append((cache, key))
@@ -5381,50 +5447,6 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
             rest_quant_pending = end0 < num_local_tokens
 
-        # Pre-resolve persistent dispatch output tuples and NVFP4 combine
-        # global scales on compute_stream before forking comm streams.
-        slice_top_k = min(run_top_k, max_k)
-        dispatch_outs = tuple(
-            self._get_wave_dispatch_out(
-                b,
-                local_experts=local_num_experts,
-                hidden_size=hidden_size,
-                output_dtype="wire",
-                device=a1.device,
-                raw_x=x_mxfp8 if wire_mxfp8[s] else None,
-                raw_scales=x_mxfp8_scales if wire_mxfp8[s] else None,
-                top_k=slice_top_k,
-                compact=False if self._hybrid_chunk_pipeline else None,
-            )
-            for s, b in enumerate(chunk_buffers)
-        )
-        global_scales = tuple(
-            self._get_combine_global_scale_for_shape(
-                (
-                    self.compact_output_rows(
-                        num_experts=local_num_experts * self.num_dispatchers_,
-                        world_size=self.num_dispatchers_,
-                        capacity=self._resolve_buf_capacity(b),
-                        top_k=min(
-                            max(self._experts_per_token or 0, slice_top_k),
-                            max_k,
-                        ),
-                    ),
-                    1,
-                )
-                if self._compact_dispatch
-                else (
-                    local_num_experts,
-                    self.num_dispatchers_ * self._resolve_buf_capacity(b),
-                    1,
-                ),
-                a1.device,
-            )
-            if not planned[s] and self._needs_combine_global_scale(b)
-            else None
-            for s, b in enumerate(chunk_buffers)
-        )
-
         use_cuda_streams = (
             self._use_chunk_pipeline_cuda_streams(a1)
             if self._hybrid_chunk_pipeline
@@ -5462,6 +5484,82 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         full_duplex = num_buf_slots >= 3 and (
             not use_cuda_streams or chunk_combine_stream is not None
+        )
+
+        # Pre-resolve persistent dispatch output tuples and NVFP4 combine
+        # global scales on compute_stream before forking comm streams.
+        slice_top_k = min(run_top_k, max_k)
+        want_2slot_recv_payload = (
+            full_duplex
+            and not self._hybrid_chunk_pipeline
+            and self._compact_dispatch
+            and len({id(b) for b in chunk_buffers}) >= 3
+        )
+        dispatch_outs_by_pair: dict[
+            tuple[int, int], tuple[torch.Tensor, ...] | None
+        ] = {}
+        if want_2slot_recv_payload:
+            for s, b in enumerate(chunk_buffers):
+                for r in (0, 1):
+                    dispatch_outs_by_pair[(s, r)] = self._get_wave_dispatch_out(
+                        b,
+                        local_experts=local_num_experts,
+                        hidden_size=hidden_size,
+                        output_dtype="wire",
+                        device=a1.device,
+                        raw_x=x_mxfp8 if wire_mxfp8[s] else None,
+                        raw_scales=x_mxfp8_scales if wire_mxfp8[s] else None,
+                        top_k=slice_top_k,
+                        compact=True,
+                        recv_payload_slot=r,
+                    )
+            use_2slot_recv_payload = all(
+                v is not None for v in dispatch_outs_by_pair.values()
+            )
+            dispatch_outs = tuple(
+                dispatch_outs_by_pair[(s, s % 2)] for s in range(num_buf_slots)
+            )
+        else:
+            use_2slot_recv_payload = False
+            dispatch_outs = tuple(
+                self._get_wave_dispatch_out(
+                    b,
+                    local_experts=local_num_experts,
+                    hidden_size=hidden_size,
+                    output_dtype="wire",
+                    device=a1.device,
+                    raw_x=x_mxfp8 if wire_mxfp8[s] else None,
+                    raw_scales=x_mxfp8_scales if wire_mxfp8[s] else None,
+                    top_k=slice_top_k,
+                    compact=False if self._hybrid_chunk_pipeline else None,
+                )
+                for s, b in enumerate(chunk_buffers)
+            )
+        global_scales = tuple(
+            self._get_combine_global_scale_for_shape(
+                (
+                    self.compact_output_rows(
+                        num_experts=local_num_experts * self.num_dispatchers_,
+                        world_size=self.num_dispatchers_,
+                        capacity=self._resolve_buf_capacity(b),
+                        top_k=min(
+                            max(self._experts_per_token or 0, slice_top_k),
+                            max_k,
+                        ),
+                    ),
+                    1,
+                )
+                if self._compact_dispatch
+                else (
+                    local_num_experts,
+                    self.num_dispatchers_ * self._resolve_buf_capacity(b),
+                    1,
+                ),
+                a1.device,
+            )
+            if not planned[s] and self._needs_combine_global_scale(b)
+            else None
+            for s, b in enumerate(chunk_buffers)
         )
         compute_stream = current_stream() if use_cuda_streams else None
         disp_stream = chunk_comm_stream if use_cuda_streams else None
@@ -5531,7 +5629,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             start, end = chunk_ranges[chunk_idx]
             buf = chunk_buffers[slot]
             ids_c = dispatch_topk_ids_slices[k_idx][start:end]
-            disp_out = dispatch_outs[slot]
+            disp_out = (
+                dispatch_outs_by_pair[(slot, step_idx % 2)]
+                if use_2slot_recv_payload
+                else dispatch_outs[slot]
+            )
             weights = weights_f32_slices[k_idx][start:end] if planned[slot] else None
             if wire_mxfp8[slot]:
                 assert x_mxfp8 is not None and x_mxfp8_scales is not None
@@ -5825,38 +5927,46 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             fused_experts, "_chunk_global_tokens_override", None
         )
 
+        def _launch_prefetch_dispatch(d_next_idx: int) -> None:
+            nonlocal rest_quant_waited
+            d_next_slot = d_next_idx % num_buf_slots
+            if use_cuda_streams:
+                assert disp_stream is not None
+                with torch.cuda.stream(disp_stream):
+                    if (
+                        rest_quant_pending
+                        and step_plan[d_next_idx][0] > 0
+                        and not rest_quant_waited
+                    ):
+                        assert self._ev_rest_quant_done is not None
+                        disp_stream.wait_event(self._ev_rest_quant_done)
+                        rest_quant_waited = True
+                    if d_next_idx >= num_buf_slots:
+                        # Wait for C(d_next_idx - num_buf_slots) before
+                        # reusing buf[d_next_slot] and meta[d_next_slot].
+                        disp_stream.wait_event(
+                            self._ev_chunk_c[d_next_idx - num_buf_slots]
+                        )
+                    if use_2slot_recv_payload and d_next_idx >= 2:
+                        # Wait for MoE(d_next_idx - 2) before overwriting
+                        # shared recv_x/recv_scales[d_next_idx % 2].
+                        disp_stream.wait_event(self._ev_chunk_moe[d_next_idx - 2])
+                    d_next = _dispatch_chunk(d_next_idx, d_next_slot)
+                    d_slots[d_next_slot] = d_next
+                    d_refs.append(d_next)
+                    self._ev_chunk_d[d_next_idx].record(disp_stream)
+            else:
+                d_next = _dispatch_chunk(d_next_idx, d_next_slot)
+                d_slots[d_next_slot] = d_next
+                d_refs.append(d_next)
+
         # 2. Multi-buffered pipeline loop across steps 0 .. num_steps - 1.
         for c in range(num_steps):
             buf_slot = c % num_buf_slots
             ws_slot = c % 2
             d_next_idx = c + prefetch_ahead
-            if d_next_idx < num_steps:
-                d_next_slot = d_next_idx % num_buf_slots
-                if use_cuda_streams:
-                    assert disp_stream is not None
-                    with torch.cuda.stream(disp_stream):
-                        if (
-                            rest_quant_pending
-                            and step_plan[d_next_idx][0] > 0
-                            and not rest_quant_waited
-                        ):
-                            assert self._ev_rest_quant_done is not None
-                            disp_stream.wait_event(self._ev_rest_quant_done)
-                            rest_quant_waited = True
-                        if d_next_idx >= num_buf_slots:
-                            # Wait for C(d_next_idx - num_buf_slots) before
-                            # reusing buf[d_next_slot] and dispatch_out[d_next_slot].
-                            disp_stream.wait_event(
-                                self._ev_chunk_c[d_next_idx - num_buf_slots]
-                            )
-                        d_next = _dispatch_chunk(d_next_idx, d_next_slot)
-                        d_slots[d_next_slot] = d_next
-                        d_refs.append(d_next)
-                        self._ev_chunk_d[d_next_idx].record(disp_stream)
-                else:
-                    d_next = _dispatch_chunk(d_next_idx, d_next_slot)
-                    d_slots[d_next_slot] = d_next
-                    d_refs.append(d_next)
+            if not use_2slot_recv_payload and d_next_idx < num_steps:
+                _launch_prefetch_dispatch(d_next_idx)
 
             d_c = d_slots[buf_slot]
             assert d_c is not None
@@ -6201,6 +6311,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     combine_out,
                     combine_accumulate,
                 )
+
+            if use_2slot_recv_payload and d_next_idx < num_steps:
+                # Launch D(c + 2) after MoE(c) records ev_chunk_moe[c] so
+                # disp_stream waits on MoE(c) before reusing recv_x[c % 2],
+                # preserving full 3-way D(c + 2) || MoE(c + 1) || C(c) overlap.
+                _launch_prefetch_dispatch(d_next_idx)
 
         # 3. Rejoin compute_stream after the final combine, or defer C(last)
         #    so the next boundary's leading chunks overlap with C(last).

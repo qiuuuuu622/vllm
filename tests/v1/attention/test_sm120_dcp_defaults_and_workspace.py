@@ -54,7 +54,22 @@ def _make_gather_rows_config(
     )
 
 
-def test_dcp_prefill_gather_shard_rows_accounts_for_auto_interleave() -> None:
+def test_dcp_prefill_gather_shard_rows_accounts_for_auto_interleave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default VLLM_DCP_GATHER_MAX_TOKENS=262144 caps initial pre-allocation.
+    monkeypatch.delenv("VLLM_DCP_GATHER_MAX_TOKENS", raising=False)
+    capped_rows_1 = dcp_prefill_gather_shard_rows(
+        _make_gather_rows_config(cp_interleave=1, nixl_pd=False)  # type: ignore[arg-type]
+    )
+    capped_rows_256 = dcp_prefill_gather_shard_rows(
+        _make_gather_rows_config(cp_interleave=256, nixl_pd=False)  # type: ignore[arg-type]
+    )
+    assert capped_rows_1 == 32_832
+    assert capped_rows_256 == 36_864
+
+    # VLLM_DCP_GATHER_MAX_TOKENS=0 restores full max_model_len pre-allocation.
+    monkeypatch.setenv("VLLM_DCP_GATHER_MAX_TOKENS", "0")
     rows_1 = dcp_prefill_gather_shard_rows(
         _make_gather_rows_config(cp_interleave=1, nixl_pd=False)  # type: ignore[arg-type]
     )

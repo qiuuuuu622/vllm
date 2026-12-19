@@ -320,11 +320,16 @@ class DCPPrefillGather:
 def dcp_prefill_gather_shard_rows(vllm_config: VllmConfig) -> int:
     """Rows of one rank's shard the DCP prefill gather workspace holds: a
     max-length request in whole interleave groups, plus slack for the rounding of
-    the other requests of a step. Steps beyond it keep the query all-gather."""
+    the other requests of a step. Steps beyond it grow on demand via
+    `ensure_capacity()` or keep the query all-gather."""
     parallel_config = vllm_config.parallel_config
     interleave = VllmConfig.estimated_cp_kv_cache_interleave_size(vllm_config)
     group = interleave * parallel_config.decode_context_parallel_size
-    rows = math.ceil(vllm_config.model_config.max_model_len / group) * interleave
+    max_len = vllm_config.model_config.max_model_len
+    cap = envs.VLLM_DCP_GATHER_MAX_TOKENS
+    if cap > 0:
+        max_len = min(max_len, cap)
+    rows = math.ceil(max_len / group) * interleave
     rows += 16 * interleave
     return math.ceil(rows / DCP_GATHER_PAGE_ROWS) * DCP_GATHER_PAGE_ROWS
 
