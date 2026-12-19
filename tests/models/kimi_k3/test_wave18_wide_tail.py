@@ -72,7 +72,8 @@ def test_resolve_tail_schedule_narrow_wide_and_overrides() -> None:
     assert wide_min_empty == 0
     assert scheds_empty == ((576, (64, 32), (1, 8)),)
 
-    # Explicit "auto" on wide TP=8 (max_m=576, experts_per_token=0): 3-tier.
+    # Explicit "auto" on wide TP=8 (max_m=576, experts_per_token=0): unified
+    # 64x64@2x2 for all m > 128 (won 7/7 B300 L0 batches 192..576 over 128x64).
     wide_min, scheds = lmt._resolve_tail_schedule(
         "auto",
         max_num_tokens=576,
@@ -84,8 +85,7 @@ def test_resolve_tail_schedule_narrow_wide_and_overrides() -> None:
     assert wide_min == 129
     assert scheds == (
         (128, (64, 32), (1, 8)),
-        (256, (64, 64), (2, 2)),
-        (576, (128, 64), (2, 2)),
+        (576, (64, 64), (2, 2)),
     )
 
     # Explicit "auto" capped at 240: 2-tier schedule.

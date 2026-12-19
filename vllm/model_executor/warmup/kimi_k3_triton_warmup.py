@@ -162,6 +162,19 @@ def _warm_attn_res(worker: Worker) -> None:
                     eps=eps,
                     output_norm_eps=eps if apply_output_norm else 0.0,
                 )
+                attn_res_with_mxfp8(
+                    p_pre,
+                    d_pre if has_delta else None,
+                    b_pre,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                    emit_humming_scales=True,
+                )
             else:
                 attn_res(
                     p_pre,
@@ -175,6 +188,41 @@ def _warm_attn_res(worker: Worker) -> None:
                     eps=eps,
                     output_norm_eps=eps if apply_output_norm else 0.0,
                 )
+
+
+def _warm_routed_norm_mxfp8(worker: Worker) -> None:
+    """Warm `_rms_norm_mxfp8_swizzled_kernel` for SM120 latent MoE
+    (`routed_expert_norm` + `routed_expert_up_proj`, e.g. K=3584) so the first
+    large prefill does not pay staggered Triton JIT across TP/EP ranks."""
+    if (
+        not envs.VLLM_PREFILL_QUANT_FUSION
+        or envs.VLLM_BATCH_INVARIANT
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability(120)
+    ):
+        return
+    dtype = worker.model_config.dtype
+    if dtype != torch.bfloat16:
+        return
+    config = worker.model_config.hf_text_config
+    if not getattr(config, "latent_moe_use_norm", False):
+        return
+    routed_hidden = getattr(config, "routed_expert_hidden_size", None)
+    if routed_hidden is None:
+        return
+    k = int(routed_hidden)
+    if k <= 0 or k % 128 != 0 or k > 16384:
+        return
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        rms_norm_mxfp8_swizzled,
+    )
+
+    device = torch.device("cuda")
+    eps = float(getattr(config, "rms_norm_eps", 1e-6))
+    x = torch.zeros((128, k), dtype=dtype, device=device)
+    w = torch.ones((k,), dtype=dtype, device=device)
+    rms_norm_mxfp8_swizzled(x, w, eps)
 
 
 def _warm_recurrent_kda(
@@ -443,4 +491,5 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
         return
 
     _warm_attn_res(worker)
+    _warm_routed_norm_mxfp8(worker)
     _warm_recurrent_kda(layer, worker.model_config.dtype)

@@ -2579,8 +2579,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional schedule override for wide KimiK3LatentMoETailOp (max_m > 128):
     # "" / "legacy" (default, strict opt-in) = stock 32-CTA cluster collective +
     #   64x32@1x8 GEMM + 128-thread LamportCopy;
-    # "auto" = WideFlat 2-phase collective + adaptive wide MMA tiler
-    #   (<=128: 64x32@1x8, 129-256: 64x64@2x2, >256: 128x64@2x2) + 256T Copy;
+    # "auto" = WideFlat 2-phase collective + wide MMA tiler
+    #   (<=128: 64x32@1x8, >128: 64x64@2x2) + 256T Copy;
     # "flat-legacy" = WideFlat collective + 64x32@1x8 GEMM + 128T Copy;
     # "<BM>x<BN>@<CM>x<CN>" = WideFlat collective + explicit wide GEMM tiler.
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": lambda: (

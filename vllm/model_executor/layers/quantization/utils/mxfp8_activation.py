@@ -779,6 +779,21 @@ def rms_norm_gated_mxfp8_swizzled_reference(
     return mxfp8_quantize_b12x_swizzled_reference(out_2d, m_pad=m_pad)
 
 
+def rms_norm_mxfp8_swizzled_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+    *,
+    m_pad: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PyTorch reference for `rms_norm_mxfp8_swizzled`."""
+    assert x.ndim == 2 and weight.ndim == 1 and weight.shape[0] == x.shape[1]
+    xf = x.float()
+    rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    out_2d = (xf * rstd * weight.float()).to(torch.bfloat16)
+    return mxfp8_quantize_b12x_swizzled_reference(out_2d, m_pad=m_pad)
+
+
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
 def _situ_and_mul_mxfp8_swizzled_kernel(
     x_ptr,
@@ -1269,6 +1284,151 @@ def rms_norm_gated_mxfp8_swizzled(
             STRIDE_X_ALIGN8=sx_align8,
             STRIDE_G_ALIGN8=sg_align8,
             num_warps=4,
+        )
+    if m_pad > num_tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:num_tokens]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((num_tokens, k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
+def _rms_norm_mxfp8_swizzled_kernel(
+    x_ptr,
+    w_ptr,
+    codes_ptr,
+    scales_ptr,
+    eps,
+    num_tokens,
+    m_pad,
+    stride_x,
+    K: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    STRIDE_X_ALIGN8: tl.constexpr = False,
+):
+    """Fused full-row `RMSNorm(x, w, eps)` + `b12x` MXFP8 quantization +
+    `F8_128x4` swizzled UE8M0 scales + OPT16 M16 zero-pad.
+
+    Eliminates the BF16 round-trip and separate swizzled quantize launch
+    between `routed_expert_norm` (K=3584) and `routed_expert_up_proj`.
+    """
+    row_idx = tl.program_id(0).to(tl.int64)
+    BLOCK_K_TILES: tl.constexpr = BLOCK_K // 128
+
+    k_offs = tl.max_contiguous(tl.arange(0, BLOCK_K), BLOCK_K)
+    k_mask = k_offs < K
+    m_tile = row_idx // 128
+    r4 = (row_idx % 128) // 32
+    r32 = row_idx % 32
+    kt = tl.arange(0, BLOCK_K_TILES).to(tl.int64)
+    k4 = tl.arange(0, 4).to(tl.int64)
+    scale_offs = (
+        (m_tile * K_TILES + kt[:, None]) * 512 + r32 * 16 + r4 * 4 + k4[None, :]
+    )
+    kt_mask = kt[:, None] < K_TILES
+
+    if row_idx >= num_tokens:
+        if row_idx < m_pad:
+            tl.store(
+                codes_ptr + row_idx * K + k_offs,
+                tl.zeros((BLOCK_K,), dtype=tl.uint8),
+                mask=k_mask,
+                eviction_policy="evict_first",
+            )
+        tl.store(
+            scales_ptr + scale_offs,
+            tl.full((BLOCK_K_TILES, 4), 127, dtype=tl.uint8),
+            mask=kt_mask,
+        )
+        return
+
+    row_offs = (row_idx * stride_x) * 8 if STRIDE_X_ALIGN8 else (row_idx * stride_x)
+    x_f32 = tl.load(
+        x_ptr + row_offs + k_offs,
+        mask=k_mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    w_f32 = tl.load(w_ptr + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+    mean_sq = tl.sum(x_f32 * x_f32, axis=0) * (1.0 / K)
+    rstd = tl.rsqrt(mean_sq + eps)
+    y_bf16 = (x_f32 * rstd * w_f32).to(tl.bfloat16)
+    y_q = tl.where(k_mask, y_bf16.to(tl.float32), 0.0)
+    codes, sf = _mxfp8_quantize_b12x_128(
+        tl.reshape(y_q, [BLOCK_K_TILES, 128]), BLOCK_K_TILES
+    )
+    tl.store(
+        codes_ptr + row_idx * K + k_offs,
+        tl.reshape(codes, [BLOCK_K]),
+        mask=k_mask,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        scales_ptr + scale_offs,
+        sf.to(tl.uint8),
+        mask=kt_mask,
+    )
+
+
+def rms_norm_mxfp8_swizzled(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+):
+    """Fused full-row `RMSNorm(x, weight, eps)` + `b12x` MXFP8 quantization
+    with 1D `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    assert x.ndim == 2 and x.is_cuda and weight.is_cuda
+    assert x.dtype == torch.bfloat16 and x.stride(1) == 1
+    num_tokens, k = int(x.shape[0]), int(x.shape[1])
+    assert k > 0 and k % 128 == 0
+    assert weight.ndim == 1 and int(weight.shape[0]) == k and weight.is_contiguous()
+    block_k = triton.next_power_of_2(k)
+    assert block_k <= 16384, f"rms_norm_mxfp8_swizzled expects K <= 16384, got {k}"
+
+    k_tiles = k // 128
+    m_pad = _resolve_m16_pad(num_tokens)
+    m_tiles = (m_pad + 127) // 128 if m_pad > 0 else 0
+    codes_full = torch.empty((m_pad, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
+    )
+    if m_tiles > 0:
+        sx = int(x.stride(0))
+        sx_align8 = sx >= 0 and (sx % 8) == 0 and (x.data_ptr() % 16) == 0
+        num_warps = 8 if block_k >= 8192 else 4
+        _rms_norm_mxfp8_swizzled_kernel[(m_tiles * 128,)](
+            x,
+            weight,
+            codes_full.view(torch.uint8),
+            scales_u8,
+            float(eps),
+            num_tokens,
+            m_pad,
+            sx // 8 if sx_align8 else sx,
+            K=k,
+            K_TILES=k_tiles,
+            BLOCK_K=block_k,
+            STRIDE_X_ALIGN8=sx_align8,
+            num_warps=num_warps,
         )
     if m_pad > num_tokens:
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (

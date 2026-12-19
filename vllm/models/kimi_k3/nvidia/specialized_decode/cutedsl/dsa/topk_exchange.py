@@ -104,6 +104,18 @@ MERGE_SETTLE_ALL = {16: "1-8:1"}
 # (bit for bit). Rows up to DIGITS_HALF_ROWS. Opt-in; default off.
 DIGITS_HALF = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 DIGITS_HALF_ROWS = 48
+# Maximum row count for launching `ExchangeMerge` with Programmatic Dependent
+# Launch (PDL). Both `exchange_merge_digits` and `device_kernel` spin-poll
+# NVLink LL slots produced by `IndexerLocalTopk` BEFORE `griddepcontrol_wait()`.
+# Above one full B300 SM wave (148 SMs), early PDL-launched `ExchangeMerge`
+# CTAs can occupy SMs ahead of wave-2 `IndexerLocalTopk` producer CTAs and spin
+# until those producers drain (+48.68 ms livelock observed at M=320 = R160x2).
+MERGE_PDL_MAX_ROWS = 148
+
+
+def merge_use_pdl(rows: int) -> bool:
+    """Whether `ExchangeMerge` may launch with PDL (`rows <= 148`)."""
+    return rows <= MERGE_PDL_MAX_ROWS
 
 
 def _digits_half_max_rows() -> int:
@@ -141,10 +153,15 @@ def digits_warps_per_rank(world: int, local_topk: int, digits: bool) -> int:
 
 def merge_settle_all(rows, world, digits) -> bool:
     """Whether the "digits" merge of `rows` rows over `world` ranks re-polls its
-    pairs together (MERGE_SETTLE_ALL)."""
+    pairs together (MERGE_SETTLE_ALL).
+
+    Only enabled for small low-latency batches (`rows <= DIGITS_HALF_ROWS`); at
+    larger batches (`M=192..576`) re-polling every pair together quadruples
+    NVLink `sys`-scope traffic per spin iteration.
+    """
     if not digits:
         return False
-    if digits_half(world) and rows <= _digits_half_max_rows():
+    if digits_half(world) and rows <= DIGITS_HALF_ROWS:
         return True
     return batch_table(MERGE_SETTLE_ALL.get(world, "")).get(rows, 0) == 1
 
@@ -309,14 +326,27 @@ def reserve(group, device, world, rank, rows, local_topk):
 
 @functools.cache
 def build_merge(
-    rows, topk, local_topk, world, block_size, emit_ids, digits=False, settle_all=False
+    rows,
+    topk,
+    local_topk,
+    world,
+    block_size,
+    emit_ids,
+    digits=False,
+    settle_all=False,
+    use_pdl: bool | None = None,
 ):
     """`ExchangeMerge` of `rows` rows (see the module docstring); `digits`:
     its "digits" first round (`merge_select`); `settle_all`: that round re-polls a
-    lane's pairs together (`merge_settle_all`)."""
+    lane's pairs together (`merge_settle_all`); `use_pdl`: launch with PDL
+    (`merge_use_pdl(rows)` when omitted)."""
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels as stock
 
     from .indexer import low_digit, shared_add, shared_or, warp_inclusive
+
+    if use_pdl is None:
+        use_pdl = merge_use_pdl(rows)
+    use_pdl = bool(use_pdl)
 
     assert world <= 16 and local_topk < topk and block_size > 0
     assert stock._TB_SIZE == TB
@@ -613,7 +643,8 @@ def build_merge(
         then the second round over the pushed lists (both merge forms)."""
         if ((mask >> dcp_rank) & Int32(1)) != Int32(0):
             # The logits (IndexerScore, before IndexerLocalTopk): wait for them.
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(use_pdl):
+                cute.arch.griddepcontrol_wait()
             slot = recast_val(
                 cute.arch.popc(
                     recast_val(mask & ((Int32(1) << dcp_rank) - Int32(1)), Uint32)
@@ -797,7 +828,8 @@ def build_merge(
         # words have all landed, and the kernels after this one wait for this
         # grid alone; without the wait, the next layer's local select could
         # rewrite those B' rows under the tail of this one's push.
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_wait()
         cute.arch.sync_threads()
         if tid == Int32(0):
             epoch[row] = ep
@@ -1207,7 +1239,8 @@ def build_merge(
 
         # The next call's epoch, as in the radix form (the rescue below reads no
         # exchange slot).
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_wait()
         cute.arch.sync_threads()
         if tid == Int32(0):
             epoch[row] = ep
@@ -1280,7 +1313,7 @@ def build_merge(
             dcp_rank, stride_rows, sat_word, seq2, logits, row_ends, peer_recv,
             peer_flags, max_rows, rescue_recv, flags,
         ).launch(
-            grid=(rows, 1, 1), block=(tb, 1, 1), stream=s, use_pdl=True
+            grid=(rows, 1, 1), block=(tb, 1, 1), stream=s, use_pdl=use_pdl
         )  # fmt: skip
 
     return host_entrypoint
@@ -1289,11 +1322,13 @@ def build_merge(
 @functools.cache
 def compile_merge(
     rows, topk, local_topk, world, block_size, emit_ids, device, digits=False,
-    settle_all=False,
+    settle_all=False, use_pdl: bool | None = None,
 ):  # fmt: skip
     """The compiled `ExchangeMerge` of `rows` rows (shared by every layer)."""
     args = rows, topk, local_topk, world, block_size, emit_ids
-    entry = build_merge(*args, digits, settle_all)
+    if use_pdl is None:
+        use_pdl = merge_use_pdl(rows)
+    entry = build_merge(*args, digits, settle_all, use_pdl=use_pdl)
     i32 = torch.int32
     vec, mat = dynamic_fake(1, i32), dynamic_fake(2, i32)
     with torch.accelerator.device_index(device):
@@ -1334,8 +1369,11 @@ class ExchangeMerge:
         self.select = merge_select(*args[:4], emit_ids)
         digits = self.select == "digits"
         settle_all = merge_settle_all(rows, exchange.world, digits)
+        use_pdl = merge_use_pdl(rows)
+        self.settle_all = settle_all
+        self.use_pdl = use_pdl
         self.kernel = compile_merge(
-            *args, exchange.recv.device.index, digits, settle_all
+            *args, exchange.recv.device.index, digits, settle_all, use_pdl
         )
         self.emit_ids = emit_ids
 

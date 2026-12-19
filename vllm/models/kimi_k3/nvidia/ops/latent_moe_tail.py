@@ -19,11 +19,8 @@ _MAX_NUM_TOKENS = 128
 _SKINNY_MAX_NUM_TOKENS = 5
 _MMA_TILER_MN = (64, 32)
 _GEMM_CLUSTER_MN = (1, 8)
-_WIDE_MID_MAX_M = 256
 _WIDE_MID_MMA_TILER_MN = (64, 64)
 _WIDE_MID_CLUSTER_MN = (2, 2)
-_WIDE_LARGE_MMA_TILER_MN = (128, 64)
-_WIDE_LARGE_CLUSTER_MN = (2, 2)
 _B_PRIME_STAGES = 2
 _COLLECTIVE_TOKEN_CTAS = 32
 _LAMPORT_COPY_CTAS = 32
@@ -80,9 +77,10 @@ def _resolve_tail_schedule(
     cluster collective + `(64, 32)@(1, 8)` GEMM for every `max_num_tokens`.
     Explicit `"auto"` on wide TP=8 contracts (`max_num_tokens > 128`,
     `experts_per_token == 0`) enables the non-cluster 2-phase WideFlat
-    collective (`m >= 129`) and multi-regime wide MMA tilers
-    (`129..256: 64x64@2x2`, `>256: 128x64@2x2`), aligned to `N_shard=896=14*64`
-    and running single-wave on B300 (148 SMs).
+    collective (`m >= 129`) and the 64x64@2x2 wide MMA tiler for all
+    `m > 128` (proven faster than `128x64@2x2` across all 7 B300 batches
+    `M=192..576`), aligned to `N_shard=896=14*64` and running single-wave on
+    B300 (148 SMs).
     """
     spec = tail_schedule.strip().lower()
     stock_schedules = ((max_num_tokens, _MMA_TILER_MN, _GEMM_CLUSTER_MN),)
@@ -95,19 +93,10 @@ def _resolve_tail_schedule(
     if spec == "auto":
         if max_num_tokens <= _MAX_NUM_TOKENS or not wide_tp8:
             return 0, stock_schedules
-        schedules: list[tuple[int, tuple[int, int], tuple[int, int]]] = [
+        return _MAX_NUM_TOKENS + 1, (
             (_MAX_NUM_TOKENS, _MMA_TILER_MN, _GEMM_CLUSTER_MN),
-            (
-                min(_WIDE_MID_MAX_M, max_num_tokens),
-                _WIDE_MID_MMA_TILER_MN,
-                _WIDE_MID_CLUSTER_MN,
-            ),
-        ]
-        if max_num_tokens > _WIDE_MID_MAX_M:
-            schedules.append(
-                (max_num_tokens, _WIDE_LARGE_MMA_TILER_MN, _WIDE_LARGE_CLUSTER_MN)
-            )
-        return _MAX_NUM_TOKENS + 1, tuple(schedules)
+            (max_num_tokens, _WIDE_MID_MMA_TILER_MN, _WIDE_MID_CLUSTER_MN),
+        )
     if spec == "flat-legacy":
         wide_min = (
             (_MAX_NUM_TOKENS + 1 if max_num_tokens > _MAX_NUM_TOKENS else 1)

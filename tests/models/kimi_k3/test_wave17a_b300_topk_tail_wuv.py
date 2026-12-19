@@ -53,7 +53,12 @@ def _install_fake_cutlass(monkeypatch) -> None:
         "BFloat16",
     ):
         setattr(fake_cutlass, attr, int)
-    fake_cutlass.Constexpr = object
+
+    class _Constexpr:
+        def __class_getitem__(cls, item):
+            return item
+
+    fake_cutlass.Constexpr = _Constexpr
     fake_cute_utils = types.ModuleType("vllm.cute_utils")
     fake_cute_utils.recast_val = lambda *a, **k: None
 
@@ -174,15 +179,23 @@ def test_wave17a1_topk_exchange_digits_unlock(monkeypatch):
     assert te.merge_select(49, 2048, 384, 8, False) == "radix"
     assert te.merge_select(48, 2048, 384, 8, True) == "radix"  # emit_ids disables
 
-    # Wave 17A-1 override=576 unlocks digits + settle_all even when DIGITS_HALF=False.
+    # Wave 17A-1 override=576 unlocks digits even when DIGITS_HALF=False, while
+    # Wave 20 keeps settle_all=True strictly for small rows <= DIGITS_HALF_ROWS
+    # (48) so large M (192..576) avoids the 4x NVLink sys-scope polling storm.
     monkeypatch.setattr(te, "DIGITS_HALF", False)
     monkeypatch.setenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS", "576")
     assert te._digits_half_max_rows() == 576
     assert te.digits_half(8) is True
     assert te.digits_half(16) is False
+    assert te.merge_select(48, 2048, 384, 8, False) == "digits"
+    assert te.merge_settle_all(48, 8, True) is True
+    assert te.merge_use_pdl(48) is True
+    assert te.merge_use_pdl(148) is True
+    assert te.merge_use_pdl(149) is False
     for rows in (192, 240, 288, 320, 384, 480, 576):
         assert te.merge_select(rows, 2048, 384, 8, False) == "digits"
-        assert te.merge_settle_all(rows, 8, True) is True
+        assert te.merge_settle_all(rows, 8, True) is False
+        assert te.merge_use_pdl(rows) is False
         assert te.merge_select(rows, 2048, 384, 8, True) == "radix"
     assert te.merge_select(577, 2048, 384, 8, False) == "radix"
     assert te.merge_settle_all(577, 8, True) is False
