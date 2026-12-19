@@ -1324,7 +1324,12 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
 
-            with capture_outside_cumem_pool():
+            # Capture under the runner's config, as the real capture_model() does:
+            # pre-capture planners (SM120 sparse MLA) look their layers up in it.
+            with (
+                capture_outside_cumem_pool(),
+                set_current_vllm_config(runner.vllm_config),
+            ):
                 measured = int(runner.capture_model(profile_only=True))
 
             # The measured delta covers PIECEWISE, encoder and speculator graphs
