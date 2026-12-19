@@ -201,9 +201,12 @@ def test_forward_mqa_dcp_gathered_grows_workspace_and_isolates_dbo_slots(
         topk_indices_physical: torch.Tensor,
         valid_counts: torch.Tensor | None = None,
         return_lse: bool = True,
+        *,
+        is_decode: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         recorded["kernel_kv_shape"] = tuple(kv_cache.shape)
         recorded["return_lse"] = return_lse
+        recorded["is_decode"] = is_decode
         return torch.zeros(
             (q.shape[0], q.shape[1], 8), dtype=q.dtype, device=device
         ), None

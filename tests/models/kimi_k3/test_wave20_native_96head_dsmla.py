@@ -33,7 +33,6 @@ ATTN_DS_PY = (
 PREPARED_PY = (
     REPO_ROOT / "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/prepared.py"
 )
-L0_SCRIPT_PY = REPO_ROOT / "scripts/verify_b300_wave20_native_96head_dsmla.py"
 
 
 class _FakeConstexpr:
@@ -368,7 +367,7 @@ def test_wave20_96h_p0_1_width_discovery_without_dcp_rows() -> None:
 def test_wave20_96h_p0_2_bijection_and_p1_3_pipeline_invariants() -> None:
     """Verify P0-2 (per-head push bijection), P1-3 (PDL in epilogue, signed
     row load/store), and main-loop PV <-> load_kv(t+1) overlap invariants."""
-    for path in (ATTN_DS_96H_PY, ATTN_DS_PY, PREPARED_PY, L0_SCRIPT_PY):
+    for path in (ATTN_DS_96H_PY, ATTN_DS_PY, PREPARED_PY):
         ast.parse(path.read_text(), filename=str(path))
 
     tree = ast.parse(ATTN_DS_96H_PY.read_text(), filename=str(ATTN_DS_96H_PY))

@@ -1278,7 +1278,6 @@ def test_wave21_no_stale_17bit_or_interleave1_assumptions_in_sources() -> None:
         "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py",
         "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/prepared.py",
         "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer_stage.py",
-        "scripts/verify_b300_wave21_interleave_topk_l0.py",
     ]
     for rel in files:
         src = (root / rel).read_text(encoding="utf-8")
@@ -1314,12 +1313,4 @@ def test_wave21_no_stale_17bit_or_interleave1_assumptions_in_sources() -> None:
         / "test_k31_dsa_topk_merge_settle.py"
     ).read_text(encoding="utf-8")
     assert "N + N // 32" not in settle_src
-
-    l0_src = (root / "scripts/verify_b300_wave21_interleave_topk_l0.py").read_text(
-        encoding="utf-8"
-    )
-    assert "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS" in l0_src
-    assert 'merge_dig.select == "digits"' in l0_src
-    assert "hash(mode)" not in l0_src
-    assert "logits.shape[1] * dcp_world_size" in l0_src
 

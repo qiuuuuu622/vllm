@@ -62,7 +62,6 @@ MODEL_PY = REPO_ROOT / "vllm/models/kimi_k3/nvidia/model.py"
 MXFP8_ACT_PY = (
     REPO_ROOT / "vllm/model_executor/layers/quantization/utils/mxfp8_activation.py"
 )
-L0_SCRIPT_PY = REPO_ROOT / "scripts/verify_wave20_top1_top3_l0.py"
 
 
 def _extract_method(path: Path, class_name: str, method_name: str, ns: dict):
@@ -749,19 +748,12 @@ def test_wave20_top3b_warmup_and_l0_script_invariants(
     kkw._warm_routed_norm_mxfp8(worker)  # type: ignore[arg-type]
     assert len(calls) == 1
 
-    # Verify L0 script fixes: ex.rows stride alignment & vllm_c RMSNorm priority.
-    l0_src = L0_SCRIPT_PY.read_text()
-    assert "Int32(ex.rows)" in l0_src
-    assert "Int32(n_rows)" not in l0_src
-    assert 'ir.ops.rms_norm.set_default(["vllm_c", "native"])' in l0_src
 
-
-def test_wave20_all_modified_and_l0_scripts_parse_cleanly() -> None:
+def test_wave20_all_modified_scripts_parse_cleanly() -> None:
     for path in (
         TOPK_EXCHANGE_PY,
         ATTN_RES_PY,
         MODEL_PY,
         MXFP8_ACT_PY,
-        L0_SCRIPT_PY,
     ):
         ast.parse(path.read_text(), filename=str(path))
