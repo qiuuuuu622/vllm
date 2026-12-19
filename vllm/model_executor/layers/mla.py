@@ -7,6 +7,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import CacheConfig
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -306,9 +307,12 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                         quantize_mxfp8_rows_swizzled_with_linear,
                     )
 
+                    # Eager steps only: a CUDA graph keeps the BF16 inputs in
+                    # its capture and in the warmup before it, which prepares
+                    # the b12x plans the capture launches.
                     if (
                         hidden_states.shape[0] > SM12X_DECODE_GEMV.max_rows
-                        and not torch.cuda.is_current_stream_capturing()
+                        and not in_cudagraph_capture_or_warmup()
                     ):
                         if (
                             self._can_fuse_wkv_index_mxfp8_input
@@ -482,9 +486,9 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                         attn_out.device, attn_out.shape[1]
                     )
                 ):
-                    return self.o_proj(
-                        gate_sigmoid_mul_mxfp8_swizzled(attn_out, gate)
-                    )[0]
+                    return self.o_proj(gate_sigmoid_mul_mxfp8_swizzled(attn_out, gate))[
+                        0
+                    ]
             attn_out = attn_out * gate.sigmoid()
 
         if skip_o_proj:

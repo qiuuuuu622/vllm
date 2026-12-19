@@ -181,9 +181,9 @@ def test_source_invariants_and_sm120_positive_guard():
     model_src = MODEL_PY.read_text()
     assert "def can_consume_prequantized_mxfp8(" in model_src
     assert "envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE" in model_src
-    can_consume_body = model_src.split(
-        "def can_consume_prequantized_mxfp8(", 1
-    )[1][:1100]
+    can_consume_body = model_src.split("def can_consume_prequantized_mxfp8(", 1)[1][
+        :1100
+    ]
     assert "is_device_capability(120)" in can_consume_body
     assert "is_device_capability_family(120)" not in can_consume_body
     assert "def _post_attn_norm_impl(" in model_src
@@ -242,10 +242,12 @@ def test_can_consume_prequantized_mxfp8_and_post_attn_norm_wiring():
         compiler=SimpleNamespace(is_compiling=lambda: False),
         cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),
     )
+    in_graph = SimpleNamespace(value=False)
     ns_moe = {
         "envs": envs_stub,
         "current_platform": platform_stub,
         "torch": torch_stub,
+        "in_cudagraph_capture_or_warmup": lambda: in_graph.value,
     }
     can_consume = _extract_method(
         MODEL_PY, "KimiMoE", "can_consume_prequantized_mxfp8", ns_moe
@@ -259,6 +261,11 @@ def test_can_consume_prequantized_mxfp8_and_post_attn_norm_wiring():
     assert can_consume(moe, _FakeCudaTensor((256, 7168))) is True
     assert can_consume(moe, _FakeCudaTensor((255, 7168))) is False  # below M=256 gate
     assert can_consume(moe, _FakeCudaTensor((256, 7100))) is False  # not % 128
+
+    # CUDA graph capture and its eager warmup keep the unfused AttnRes
+    in_graph.value = True
+    assert can_consume(moe, _FakeCudaTensor((256, 7168))) is False
+    in_graph.value = False
 
     # Must stay disabled when opt-in env is False
     envs_stub.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE = False

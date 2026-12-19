@@ -14,7 +14,7 @@ from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_rank
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_cudagraph_capture_or_warmup
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -1246,9 +1246,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 SM12X_DECODE_GEMV,
             )
 
+            # Eager steps only: a CUDA graph keeps the BF16 o_proj input in its
+            # capture and in the warmup before it, which prepares the b12x
+            # plans the capture launches.
             fuse_o_norm_mxfp8 = (
                 num_tokens > SM12X_DECODE_GEMV.max_rows
-                and not torch.cuda.is_current_stream_capturing()
+                and not in_cudagraph_capture_or_warmup()
             )
         skipped_o_norm_tokens = self._forward(
             mixed_qkv=mixed_qkv,
