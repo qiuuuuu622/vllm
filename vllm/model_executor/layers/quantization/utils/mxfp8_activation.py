@@ -20,10 +20,12 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_VALUE_DTYPE,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 _GROUPS_PER_TILE = 16
 _SWIZZLED_QUANT_WARMED_KEYS: set[tuple[int, int]] = set()
+_SITU_SWIZZLED_WARMED_KEYS: set[tuple[int, int, int, bool]] = set()
+_GATE_SIGMOID_SWIZZLED_WARMED_KEYS: set[tuple[int, int]] = set()
 
 
 def _cuda_device_index(device: torch.device) -> int:
@@ -36,6 +38,28 @@ def is_quantize_mxfp8_rows_swizzled_warmed(device: torch.device, k: int) -> bool
     """Whether `_quantize_mxfp8_rows_swizzled_kernel` has already compiled on
     `device` for width `k` outside CUDA Graph capture."""
     return (_cuda_device_index(device), int(k)) in _SWIZZLED_QUANT_WARMED_KEYS
+
+
+def is_situ_and_mul_mxfp8_swizzled_warmed(
+    device: torch.device,
+    n: int,
+    padded_n: int,
+    has_linear_beta: bool,
+) -> bool:
+    """Whether `_situ_and_mul_mxfp8_swizzled_kernel` has already compiled on
+    `device` for `(n, padded_n, has_linear_beta)` outside CUDA Graph capture."""
+    return (
+        _cuda_device_index(device),
+        int(n),
+        int(padded_n),
+        bool(has_linear_beta),
+    ) in _SITU_SWIZZLED_WARMED_KEYS
+
+
+def is_gate_sigmoid_mul_mxfp8_swizzled_warmed(device: torch.device, k: int) -> bool:
+    """Whether `_gate_sigmoid_mul_mxfp8_swizzled_kernel` has already compiled
+    on `device` for width `k` outside CUDA Graph capture."""
+    return (_cuda_device_index(device), int(k)) in _GATE_SIGMOID_SWIZZLED_WARMED_KEYS
 
 
 @triton.jit
@@ -229,13 +253,57 @@ def _quantize_mxfp8_rows_swizzled_kernel(
     tl.store(scales_ptr + scale_offs, scale_u8)
 
 
+def quantize_mxfp8_rows_swizzled_into(
+    x: torch.Tensor,
+    codes_out: torch.Tensor,
+    scales_out: torch.Tensor,
+    *,
+    m_pad: int | None = None,
+) -> None:
+    """Quantize `[m, k]` BF16 -> pre-allocated `codes_out [m_pad, k]` and
+    `scales_out [m_tiles * k_tiles * 512]` in one `BLOCK_M=8` pass."""
+    assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16 and x.stride(1) == 1
+    m, k = int(x.shape[0]), int(x.shape[1])
+    assert k > 0 and (k % 128) == 0
+    m_out = m if m_pad is None else int(m_pad)
+    assert m_out >= m
+    if m_out == 0:
+        return
+    m_tiles = (m_out + 127) // 128
+    k_tiles = k // 128
+    assert codes_out.shape == (m_out, k) and codes_out.is_contiguous()
+    assert scales_out.numel() == m_tiles * k_tiles * 512 and scales_out.is_contiguous()
+    block_m = 8
+    stride_x = int(x.stride(0))
+    stride_align8 = (
+        stride_x >= 0 and (stride_x % 8) == 0 and (x.data_ptr() % 16) == 0
+    )
+    stride_x_arg = stride_x // 8 if stride_align8 else stride_x
+    _quantize_mxfp8_rows_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
+        x,
+        codes_out.view(torch.uint8),
+        scales_out,
+        m,
+        m_out,
+        stride_x_arg,
+        K=k,
+        K_TILES=k_tiles,
+        BLOCK_M=block_m,
+        STRIDE_ALIGN8=stride_align8,
+        num_warps=4,
+    )
+    if stride_align8 and not torch.cuda.is_current_stream_capturing():
+        _SWIZZLED_QUANT_WARMED_KEYS.add((_cuda_device_index(x.device), k))
+
+
 def quantize_mxfp8_rows_swizzled(
     x: torch.Tensor,
     *,
     m_pad: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize `[m, k]` BF16 -> `([m_pad, k] float8_e4m3fn, [m_tiles*k_tiles*512] uint8)`
-    in one contiguous `BLOCK_M=8` pass with zero `scale_rows` and native M16 zero-pad."""
+    """Quantize `[m, k]` BF16 -> `([m_pad, k] float8_e4m3fn,
+    [m_tiles * k_tiles * 512] uint8)` in one `BLOCK_M=8` pass with zero
+    `scale_rows` and native M16 zero-pad."""
     assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16 and x.stride(1) == 1
     m, k = int(x.shape[0]), int(x.shape[1])
     assert k > 0 and (k % 128) == 0
@@ -248,28 +316,110 @@ def quantize_mxfp8_rows_swizzled(
         (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
     )
     if m_out > 0:
-        block_m = 8
-        stride_x = int(x.stride(0))
-        stride_align8 = (
-            stride_x >= 0 and (stride_x % 8) == 0 and (x.data_ptr() % 16) == 0
-        )
-        stride_x_arg = stride_x // 8 if stride_align8 else stride_x
-        _quantize_mxfp8_rows_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
-            x,
-            codes_full.view(torch.uint8),
-            scales_u8,
-            m,
-            m_out,
-            stride_x_arg,
-            K=k,
-            K_TILES=k_tiles,
-            BLOCK_M=block_m,
-            STRIDE_ALIGN8=stride_align8,
-            num_warps=4,
-        )
-        if stride_align8 and not torch.cuda.is_current_stream_capturing():
-            _SWIZZLED_QUANT_WARMED_KEYS.add((_cuda_device_index(x.device), k))
+        quantize_mxfp8_rows_swizzled_into(x, codes_full, scales_u8, m_pad=m_out)
     return codes_full, scales_u8
+
+
+def quantize_mxfp8_rows_swizzled_activation(x: torch.Tensor):
+    """Quantize `[m, k]` BF16 -> `QuantizedActivation` (`kMxfp8Dynamic`) with
+    1D `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    m, k = int(x.shape[0]), int(x.shape[1])
+    m_pad = _resolve_m16_pad(m)
+    codes_full, scales_u8 = quantize_mxfp8_rows_swizzled(x, m_pad=m_pad)
+    if m_pad > m:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:m]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((m, k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+def quantize_mxfp8_rows_swizzled_with_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    stripe_rows: int = 4096,
+):
+    """L2-striped BF16 `F.linear(x, weight)` + MXFP8 `F8_128x4` swizzled
+    quantization of `x` in 128-row-aligned stripes.
+
+    Each stripe (default 4096 rows = 58.7 MB at H=7168) fits inside SM120's
+    128 MB L2 cache: running the narrow BF16 GEMM (`wkv_index`) first pulls
+    the stripe into L2, and the immediately following `evict_first` MXFP8
+    quantizer reads it back at L2 bandwidth with zero extra HBM BF16 reads
+    and 0-ULP bit-exact output.
+    """
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16 and x.stride(1) == 1
+    assert weight.ndim == 2 and weight.shape[1] == x.shape[1]
+    assert stripe_rows > 0 and (stripe_rows % 128) == 0
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n_out = int(weight.shape[0])
+    assert k > 0 and (k % 128) == 0
+    m_pad = _resolve_m16_pad(m)
+    m_tiles = (m_pad + 127) // 128 if m_pad > 0 else 0
+    k_tiles = k // 128
+    codes_full = torch.empty((m_pad, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
+    )
+    linear_out = torch.empty((m, n_out), dtype=x.dtype, device=x.device)
+    if m > 0:
+        w_t = weight.t()
+        for m0 in range(0, m, stripe_rows):
+            m1 = min(m, m0 + stripe_rows)
+            sm = m1 - m0
+            sm_pad = m_pad - m0 if m1 == m else sm
+            t0 = m0 // 128
+            t1 = (m0 + sm_pad + 127) // 128
+            x_s = x[m0:m1]
+            torch.mm(x_s, w_t, out=linear_out[m0:m1])
+            quantize_mxfp8_rows_swizzled_into(
+                x_s,
+                codes_full[m0 : m0 + sm_pad],
+                scales_u8[t0 * k_tiles * 512 : t1 * k_tiles * 512],
+                m_pad=sm_pad,
+            )
+    if m_pad > m:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:m]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    q_act = QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((m, k)),
+        quant_key=kMxfp8Dynamic,
+    )
+    return q_act, linear_out
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
@@ -467,5 +617,672 @@ def silu_and_mul_mxfp8_swizzled(
         scale=scales_u8,
         orig_dtype=x.dtype,
         orig_shape=torch.Size((num_tokens, padded_n)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+def _resolve_m16_pad(num_tokens: int) -> int:
+    min_pad_tokens = 1024 if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096
+    if (
+        num_tokens >= min_pad_tokens
+        and (num_tokens % 16) != 0
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _m16_zeropad_enabled,
+        )
+
+        if _m16_zeropad_enabled():
+            return (num_tokens + 15) & ~15
+    return num_tokens
+
+
+def quantize_mxfp8_activation_swizzled(x: torch.Tensor):
+    """Quantize `[M, K]` BF16 once into a `QuantizedActivation(kMxfp8Dynamic)`
+    with 1D `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad, ready to
+    share across multiple `b12x` / cuBLASLt MXFP8 linear consumers."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    num_tokens, k = int(x.shape[0]), int(x.shape[1])
+    m_pad = _resolve_m16_pad(num_tokens)
+    codes_full, scales_u8 = quantize_mxfp8_rows_swizzled(x, m_pad=m_pad)
+    if m_pad > num_tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:num_tokens]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((num_tokens, k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+def mxfp8_quantize_b12x_swizzled_reference(
+    x: torch.Tensor,
+    *,
+    padded_width: int = 0,
+    m_pad: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CPU/PyTorch reference matching `_mxfp8_quantize_b12x_128` + `F8_128x4`
+    1D swizzled UE8M0 scale layout (`[m_tiles * k_tiles * 512] uint8`)."""
+    assert x.ndim == 2
+    num_tokens, width = int(x.shape[0]), int(x.shape[1])
+    padded_n = int(padded_width) if padded_width > 0 else width
+    assert width % MXFP8_BLOCK_SIZE == 0 and padded_n >= width and padded_n % 128 == 0
+    m_out = num_tokens if m_pad is None else int(m_pad)
+    assert m_out >= num_tokens
+    m_tiles = (m_out + 127) // 128 if m_out > 0 else 0
+    k_tiles = padded_n // 128
+
+    vals = torch.zeros((m_tiles * 128, padded_n), dtype=torch.float32, device=x.device)
+    if num_tokens > 0:
+        vals[:num_tokens, :width] = x.to(torch.float32)
+
+    vals_g = vals.view(m_tiles * 128, padded_n // 32, 32)
+    amax = vals_g.abs().amax(dim=-1)
+    scaled = amax * (1.0 / 448.0)
+    bits = scaled.view(torch.int32)
+    mant = bits & 0x7FFFFF
+    bits = torch.where(mant != 0, (bits + 0x800000) & 0x7F800000, bits)
+    sf = ((bits >> 23) & 0xFF).to(torch.int32)
+    sf = torch.where(amax == 0.0, torch.full_like(sf, 127), sf)
+    inv_bits = torch.where(
+        (sf == 0) | (sf >= 255), torch.zeros_like(sf), (254 - sf) << 23
+    ).to(torch.int32)
+    inv_scale = inv_bits.view(torch.float32)
+    codes_all = (vals_g * inv_scale[..., None]).to(MXFP8_VALUE_DTYPE).view(-1, padded_n)
+    codes = codes_all[:m_out].contiguous()
+
+    sf_u8 = sf.to(torch.uint8)
+    if m_tiles * 128 > m_out:
+        sf_u8[m_out:] = 127
+    # F8_128x4 swizzle: (m_tiles, 4 [r4], 32 [r32], k_tiles, 4 [k4])
+    # -> (m_tiles, k_tiles, 32 [r32], 4 [r4], 4 [k4]) flattened to 1D.
+    scales_swizzled = (
+        sf_u8.view(m_tiles, 4, 32, k_tiles, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(-1)
+    )
+    return codes, scales_swizzled
+
+
+def situ_and_mul_mxfp8_swizzled_reference(
+    x: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    linear_beta: float | None = None,
+    padded_width: int = 0,
+    m_pad: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PyTorch reference for `situ_and_mul_mxfp8_swizzled`."""
+    d = x.shape[-1] // 2
+    a = x[..., :d].float()
+    b = x[..., d:].float()
+    gate = float(beta) * torch.tanh(a / float(beta)) * torch.sigmoid(a)
+    up = (
+        float(linear_beta) * torch.tanh(b / float(linear_beta))
+        if linear_beta is not None
+        else b
+    )
+    out = (gate * up).to(torch.bfloat16)
+    return mxfp8_quantize_b12x_swizzled_reference(
+        out, padded_width=padded_width, m_pad=m_pad
+    )
+
+
+def gate_sigmoid_mul_mxfp8_swizzled_reference(
+    attn_out: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    m_pad: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PyTorch reference for `gate_sigmoid_mul_mxfp8_swizzled`."""
+    out = (attn_out.float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    return mxfp8_quantize_b12x_swizzled_reference(out, m_pad=m_pad)
+
+
+def rms_norm_gated_mxfp8_swizzled_reference(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+    *,
+    activation: str = "sigmoid",
+    m_pad: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PyTorch reference for `rms_norm_gated_mxfp8_swizzled`."""
+    xf = x.float()
+    rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    y = xf * rstd * weight.float()
+    gf = g.float()
+    if activation in ("silu", "swish"):
+        y = y * gf * torch.sigmoid(gf)
+    elif activation == "sigmoid":
+        y = y * torch.sigmoid(gf)
+    else:
+        raise ValueError(f"Unsupported activation: {activation!r}")
+    out_2d = y.to(torch.bfloat16).reshape(x.shape[0], -1)
+    return mxfp8_quantize_b12x_swizzled_reference(out_2d, m_pad=m_pad)
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_x"])
+def _situ_and_mul_mxfp8_swizzled_kernel(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    num_tokens,
+    m_pad,
+    stride_x,
+    N: tl.constexpr,
+    PADDED_N: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BETA: tl.constexpr,
+    HAS_LINEAR_BETA: tl.constexpr,
+    LINEAR_BETA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    STRIDE_ALIGN8: tl.constexpr = False,
+):
+    """Fused `SituAndMul` + `b12x` bit-exact MXFP8 quantization + `F8_128x4`
+    swizzled UE8M0 scales + native OPT16 M16 zero-pad.
+
+    Uses `tldevice.tanh` (`__nv_tanhf`) matching `humming/masked_activation.py`
+    so large magnitudes saturate cleanly to `+/-1` without FP32 overflow.
+    """
+    pid_m = tl.program_id(0)
+    pid_kt = tl.program_id(1)
+
+    subs_per_tile: tl.constexpr = 128 // BLOCK_M
+    subs_per_r4: tl.constexpr = 32 // BLOCK_M
+    m_tile = pid_m // subs_per_tile
+    sub = pid_m % subs_per_tile
+    r4 = sub // subs_per_r4
+    r32 = (sub % subs_per_r4) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = m_tile * 128 + r4 * 32 + r32
+    valid_row = rows < num_tokens
+    pad_row = rows < m_pad
+
+    cols = pid_kt * 128 + tl.arange(0, 128)
+    valid_col = cols < N
+    load_mask = valid_row[:, None] & valid_col[None, :]
+    rows_i64 = rows.to(tl.int64)
+    row_offs = (
+        (rows_i64[:, None] * stride_x) * 8
+        if STRIDE_ALIGN8
+        else rows_i64[:, None] * stride_x
+    )
+    a = tl.load(
+        x_ptr + (row_offs + cols[None, :]),
+        mask=load_mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    b = tl.load(
+        x_ptr + (row_offs + (N + cols)[None, :]),
+        mask=load_mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    gate = BETA * tldevice.tanh(tl.math.div_rn(a, BETA)) * tl.sigmoid(a)
+    if HAS_LINEAR_BETA:  # noqa: SIM108
+        up = LINEAR_BETA * tldevice.tanh(tl.math.div_rn(b, LINEAR_BETA))
+    else:
+        up = b
+    out_f32 = gate * up
+    val = tl.where(load_mask, out_f32.to(tl.bfloat16).to(tl.float32), 0.0)
+    codes, sf = _mxfp8_quantize_b12x_128(val, BLOCK_M)
+    tl.store(
+        codes_ptr + (rows_i64[:, None] * PADDED_N + cols[None, :]),
+        codes,
+        mask=pad_row[:, None],
+        eviction_policy="evict_first",
+    )
+    scale_u8 = tl.where(pad_row[:, None], sf.to(tl.uint8), 127)
+    k4 = tl.arange(0, 4)
+    scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
+    scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
+    tl.store(scales_ptr + scale_offs, scale_u8)
+
+
+def situ_and_mul_mxfp8_swizzled(
+    x: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    linear_beta: float | None = None,
+    padded_width: int = 0,
+):
+    """Fused `SituAndMul` + `b12x` MXFP8 quantization with 1D `F8_128x4`
+    swizzled UE8M0 scales and OPT16 M16 zero-pad."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    assert x.ndim == 2 and x.is_cuda and x.stride(1) == 1
+    assert x.dtype == torch.bfloat16
+    num_tokens, width2 = int(x.shape[0]), int(x.shape[1])
+    assert width2 % 64 == 0
+    n = width2 // 2
+    padded_n = int(padded_width) if padded_width > 0 else n
+    assert n % 32 == 0 and padded_n >= n and padded_n % 128 == 0
+    k_tiles = padded_n // 128
+    m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
+    m_pad = _resolve_m16_pad(num_tokens)
+    codes_full = torch.empty(
+        (m_pad, padded_n), dtype=MXFP8_VALUE_DTYPE, device=x.device
+    )
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
+    )
+    has_linear_beta = linear_beta is not None
+    if num_tokens > 0:
+        block_m = 8
+        stride_x = int(x.stride(0))
+        stride_align8 = (
+            stride_x >= 0 and (stride_x % 8) == 0 and (x.data_ptr() % 16) == 0
+        )
+        stride_x_arg = stride_x // 8 if stride_align8 else stride_x
+        _situ_and_mul_mxfp8_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
+            x,
+            codes_full.view(torch.uint8),
+            scales_u8,
+            num_tokens,
+            m_pad,
+            stride_x_arg,
+            N=n,
+            PADDED_N=padded_n,
+            K_TILES=k_tiles,
+            BETA=float(beta),
+            HAS_LINEAR_BETA=has_linear_beta,
+            LINEAR_BETA=float(linear_beta) if has_linear_beta else 1.0,
+            BLOCK_M=block_m,
+            STRIDE_ALIGN8=stride_align8,
+            num_warps=4,
+        )
+        if stride_align8 and not torch.cuda.is_current_stream_capturing():
+            _SITU_SWIZZLED_WARMED_KEYS.add(
+                (_cuda_device_index(x.device), n, padded_n, has_linear_beta)
+            )
+    if m_pad > num_tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:num_tokens]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((num_tokens, padded_n)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "m_pad", "stride_a", "stride_g"])
+def _gate_sigmoid_mul_mxfp8_swizzled_kernel(
+    attn_ptr,
+    gate_ptr,
+    codes_ptr,
+    scales_ptr,
+    num_tokens,
+    m_pad,
+    stride_a,
+    stride_g,
+    K: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    STRIDE_A_ALIGN8: tl.constexpr = False,
+    STRIDE_G_ALIGN8: tl.constexpr = False,
+):
+    """Fused `attn_out * sigmoid(gate)` + `b12x` MXFP8 quantization + `F8_128x4`
+    swizzled UE8M0 scales + native OPT16 M16 zero-pad for gated MLA `o_proj`."""
+    pid_m = tl.program_id(0)
+    pid_kt = tl.program_id(1)
+
+    subs_per_tile: tl.constexpr = 128 // BLOCK_M
+    subs_per_r4: tl.constexpr = 32 // BLOCK_M
+    m_tile = pid_m // subs_per_tile
+    sub = pid_m % subs_per_tile
+    r4 = sub // subs_per_r4
+    r32 = (sub % subs_per_r4) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = m_tile * 128 + r4 * 32 + r32
+    valid_row = rows < num_tokens
+    pad_row = rows < m_pad
+
+    cols = pid_kt * 128 + tl.arange(0, 128)
+    rows_i64 = rows.to(tl.int64)
+    a_row_offs = (
+        (rows_i64[:, None] * stride_a) * 8
+        if STRIDE_A_ALIGN8
+        else rows_i64[:, None] * stride_a
+    )
+    g_row_offs = (
+        (rows_i64[:, None] * stride_g) * 8
+        if STRIDE_G_ALIGN8
+        else rows_i64[:, None] * stride_g
+    )
+    a = tl.load(
+        attn_ptr + (a_row_offs + cols[None, :]),
+        mask=valid_row[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    g = tl.load(
+        gate_ptr + (g_row_offs + cols[None, :]),
+        mask=valid_row[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    out_f32 = a * tl.sigmoid(g)
+    val = tl.where(valid_row[:, None], out_f32.to(tl.bfloat16).to(tl.float32), 0.0)
+    codes, sf = _mxfp8_quantize_b12x_128(val, BLOCK_M)
+    tl.store(
+        codes_ptr + (rows_i64[:, None] * K + cols[None, :]),
+        codes,
+        mask=pad_row[:, None],
+        eviction_policy="evict_first",
+    )
+    scale_u8 = tl.where(pad_row[:, None], sf.to(tl.uint8), 127)
+    k4 = tl.arange(0, 4)
+    scale_base = (m_tile.to(tl.int64) * K_TILES + pid_kt) * 512 + r4 * 4
+    scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
+    tl.store(scales_ptr + scale_offs, scale_u8)
+
+
+def gate_sigmoid_mul_mxfp8_swizzled(
+    attn_out: torch.Tensor,
+    gate: torch.Tensor,
+):
+    """Fused `attn_out * sigmoid(gate)` + `b12x` MXFP8 quantization with 1D
+    `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    assert attn_out.ndim == 2 and gate.shape == attn_out.shape
+    assert attn_out.is_cuda and gate.is_cuda
+    assert attn_out.dtype == torch.bfloat16 and gate.dtype == torch.bfloat16
+    assert attn_out.stride(1) == 1 and gate.stride(1) == 1
+    num_tokens, k = int(attn_out.shape[0]), int(attn_out.shape[1])
+    assert k > 0 and (k % 128) == 0
+    k_tiles = k // 128
+    m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
+    m_pad = _resolve_m16_pad(num_tokens)
+    codes_full = torch.empty(
+        (m_pad, k), dtype=MXFP8_VALUE_DTYPE, device=attn_out.device
+    )
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=attn_out.device
+    )
+    if num_tokens > 0:
+        block_m = 8
+        stride_a = int(attn_out.stride(0))
+        stride_g = int(gate.stride(0))
+        stride_a_align8 = (
+            stride_a >= 0 and (stride_a % 8) == 0 and (attn_out.data_ptr() % 16) == 0
+        )
+        stride_g_align8 = (
+            stride_g >= 0 and (stride_g % 8) == 0 and (gate.data_ptr() % 16) == 0
+        )
+        _gate_sigmoid_mul_mxfp8_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
+            attn_out,
+            gate,
+            codes_full.view(torch.uint8),
+            scales_u8,
+            num_tokens,
+            m_pad,
+            stride_a // 8 if stride_a_align8 else stride_a,
+            stride_g // 8 if stride_g_align8 else stride_g,
+            K=k,
+            K_TILES=k_tiles,
+            BLOCK_M=block_m,
+            STRIDE_A_ALIGN8=stride_a_align8,
+            STRIDE_G_ALIGN8=stride_g_align8,
+            num_warps=4,
+        )
+        if (
+            stride_a_align8
+            and stride_g_align8
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _GATE_SIGMOID_SWIZZLED_WARMED_KEYS.add(
+                (_cuda_device_index(attn_out.device), k)
+            )
+    if m_pad > num_tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:num_tokens]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=attn_out.dtype,
+        orig_shape=torch.Size((num_tokens, k)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "m_pad",
+        "stride_x_n",
+        "stride_x_h",
+        "stride_g_n",
+        "stride_g_h",
+    ]
+)
+def _rms_norm_gated_mxfp8_swizzled_kernel(
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    codes_ptr,
+    scales_ptr,
+    eps,
+    num_tokens,
+    m_pad,
+    stride_x_n,
+    stride_x_h,
+    stride_g_n,
+    stride_g_h,
+    K: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    STRIDE_X_ALIGN8: tl.constexpr = False,
+    STRIDE_G_ALIGN8: tl.constexpr = False,
+):
+    """Fused per-head (`D=128`) `RMSNorm(x, w, eps) * act(g)` + `b12x` MXFP8
+    quantization + `F8_128x4` swizzled UE8M0 scales + OPT16 M16 zero-pad.
+
+    Each head (`D=128`) maps 1-to-1 to one MXFP8 `K_TILE=128` (4 groups of 32),
+    reading row-strided `g` (`[T, H, 128]`) directly in place with zero copy
+    and eliminating the BF16 round-trip between KDA `o_norm` and `o_proj`.
+    """
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+
+    subs_per_tile: tl.constexpr = 128 // BLOCK_M
+    subs_per_r4: tl.constexpr = 32 // BLOCK_M
+    m_tile = pid_m // subs_per_tile
+    sub = pid_m % subs_per_tile
+    r4 = sub // subs_per_r4
+    r32 = (sub % subs_per_r4) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = m_tile * 128 + r4 * 32 + r32
+    valid_row = rows < num_tokens
+    pad_row = rows < m_pad
+
+    d = tl.arange(0, 128)
+    rows_i64 = rows.to(tl.int64)
+    h_i64 = pid_h.to(tl.int64)
+    x_offs = (
+        (rows_i64[:, None] * stride_x_n + h_i64 * stride_x_h) * 8
+        if STRIDE_X_ALIGN8
+        else (rows_i64[:, None] * stride_x_n + h_i64 * stride_x_h)
+    )
+    g_offs = (
+        (rows_i64[:, None] * stride_g_n + h_i64 * stride_g_h) * 8
+        if STRIDE_G_ALIGN8
+        else (rows_i64[:, None] * stride_g_n + h_i64 * stride_g_h)
+    )
+    b_x = tl.load(
+        x_ptr + (x_offs + d[None, :]),
+        mask=valid_row[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    b_w = tl.load(w_ptr + d).to(tl.float32)
+    b_var = tl.sum(b_x * b_x, axis=1) / 128.0
+    b_rstd = 1.0 / tl.sqrt(b_var + eps)
+    b_y = (b_x * b_rstd[:, None]) * b_w[None, :]
+
+    b_g = tl.load(
+        g_ptr + (g_offs + d[None, :]),
+        mask=valid_row[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    if ACTIVATION == "swish" or ACTIVATION == "silu":
+        b_y = b_y * b_g * tl.sigmoid(b_g)
+    elif ACTIVATION == "sigmoid":
+        b_y = b_y * tl.sigmoid(b_g)
+
+    val = tl.where(valid_row[:, None], b_y.to(tl.bfloat16).to(tl.float32), 0.0)
+    codes, sf = _mxfp8_quantize_b12x_128(val, BLOCK_M)
+    out_cols = h_i64 * 128 + d
+    tl.store(
+        codes_ptr + (rows_i64[:, None] * K + out_cols[None, :]),
+        codes,
+        mask=pad_row[:, None],
+        eviction_policy="evict_first",
+    )
+    scale_u8 = tl.where(pad_row[:, None], sf.to(tl.uint8), 127)
+    k4 = tl.arange(0, 4)
+    scale_base = (m_tile.to(tl.int64) * K_TILES + h_i64) * 512 + r4 * 4
+    scale_offs = scale_base + r32.to(tl.int64)[:, None] * 16 + k4[None, :]
+    tl.store(scales_ptr + scale_offs, scale_u8)
+
+
+def rms_norm_gated_mxfp8_swizzled(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+    *,
+    activation: str = "sigmoid",
+    num_valid_tokens: int | None = None,
+):
+    """Fused per-head (`D=128`) `FusedRMSNormGated` + `b12x` MXFP8 quantization
+    with 1D `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad.
+
+    When `num_valid_tokens < x.shape[0]`, padded tail rows
+    `[num_valid_tokens : m_pad)` are zeroed with neutral UE8M0 scale `127`
+    without reading uninitialized `x` or `g` tail entries.
+    """
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    assert x.ndim == 3 and g.shape == x.shape
+    assert x.is_cuda and g.is_cuda and weight.is_cuda
+    assert x.dtype == torch.bfloat16 and g.dtype == torch.bfloat16
+    assert x.stride(2) == 1 and g.stride(2) == 1
+    assert activation in ("sigmoid", "silu", "swish")
+    num_tokens, num_heads, head_dim = map(int, x.shape)
+    valid_tokens = (
+        num_tokens
+        if num_valid_tokens is None
+        else min(num_tokens, max(0, int(num_valid_tokens)))
+    )
+    assert head_dim == 128 and weight.shape == (128,) and weight.is_contiguous()
+    k = num_heads * head_dim
+    k_tiles = num_heads
+    m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
+    m_pad = _resolve_m16_pad(num_tokens)
+    codes_full = torch.empty((m_pad, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
+    scales_u8 = torch.empty(
+        (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device
+    )
+    if num_tokens > 0:
+        block_m = 8
+        sx_n, sx_h = int(x.stride(0)), int(x.stride(1))
+        sg_n, sg_h = int(g.stride(0)), int(g.stride(1))
+        sx_align8 = (
+            sx_n >= 0
+            and sx_h >= 0
+            and (sx_n % 8) == 0
+            and (sx_h % 8) == 0
+            and (x.data_ptr() % 16) == 0
+        )
+        sg_align8 = (
+            sg_n >= 0
+            and sg_h >= 0
+            and (sg_n % 8) == 0
+            and (sg_h % 8) == 0
+            and (g.data_ptr() % 16) == 0
+        )
+        _rms_norm_gated_mxfp8_swizzled_kernel[(m_tiles * (128 // block_m), k_tiles)](
+            x,
+            g,
+            weight,
+            codes_full.view(torch.uint8),
+            scales_u8,
+            float(eps),
+            valid_tokens,
+            m_pad,
+            sx_n // 8 if sx_align8 else sx_n,
+            sx_h // 8 if sx_align8 else sx_h,
+            sg_n // 8 if sg_align8 else sg_n,
+            sg_h // 8 if sg_align8 else sg_h,
+            K=k,
+            K_TILES=k_tiles,
+            BLOCK_M=block_m,
+            ACTIVATION=activation,
+            STRIDE_X_ALIGN8=sx_align8,
+            STRIDE_G_ALIGN8=sg_align8,
+            num_warps=4,
+        )
+    if m_pad > num_tokens:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        codes = codes_full[:num_tokens]
+        _attach_m16_padded_2d(codes, codes_full, scales_clean=True)
+    else:
+        codes = codes_full
+    return QuantizedActivation(
+        data=codes,
+        scale=scales_u8,
+        orig_dtype=x.dtype,
+        orig_shape=torch.Size((num_tokens, k)),
         quant_key=kMxfp8Dynamic,
     )

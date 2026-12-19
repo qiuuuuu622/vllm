@@ -134,13 +134,17 @@ def indexer_k_norm_quant_insert(
     kv_cache: torch.Tensor,
     topk_indices_buffer: torch.Tensor,
     num_tokens: int,
+    *,
+    skip_topk_clear: bool = False,
 ) -> None:
-    """LayerNorm + FP8 quant + cache insert of the indexer key, and the -1
-    fill of the top-k rows `[:num_tokens]`.
+    """LayerNorm + FP8 quant + cache insert of the indexer key, and optionally
+    the -1 fill of the top-k rows `[:num_tokens]`.
 
     `kv_cache` is `[num_blocks, block_size, head_dim + 4]` uint8, possibly
     a strided page view of a packed cache. Rows past `slot_mapping` or with
-    a negative slot are not inserted.
+    a negative slot are not inserted. When `skip_topk_clear=True`, only the
+    key-insert programs (`pid1 == 0`) are launched because the subsequent
+    indexer scoring overwrites every element of `[:num_tokens, :topk]`.
     """
     if num_tokens == 0:
         return
@@ -151,7 +155,8 @@ def indexer_k_norm_quant_insert(
     mx_scale = mqa_logits_use_mx_scales()
     u8_cache = kv_cache.view(torch.uint8)
     topk = topk_indices_buffer.shape[-1]
-    _indexer_k_norm_quant_insert_kernel[(num_tokens, 2)](
+    grid = (num_tokens, 1 if skip_topk_clear else 2)
+    _indexer_k_norm_quant_insert_kernel[grid](
         k,
         k.stride(0),
         norm_weight,

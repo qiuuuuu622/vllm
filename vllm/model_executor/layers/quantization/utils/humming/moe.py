@@ -500,6 +500,7 @@ def _should_pair_interleave_humming_w13(
         masked_activation_params,
     )
     from vllm.utils.humming import (
+        ComputeConfig,
         InputQuantizationMode,
         WeightScale2Type,
         WeightScaleType,
@@ -523,9 +524,15 @@ def _should_pair_interleave_humming_w13(
         clamp_limit=clamp_limit,
         alpha=getattr(moe_config, "swiglu_alpha", None) or 1.0,
         beta=getattr(moe_config, "swiglu_beta", None) or 0.0,
+        activation_situ_beta=getattr(moe_config, "activation_situ_beta", None),
+        activation_situ_linear_beta=getattr(
+            moe_config, "activation_situ_linear_beta", None
+        ),
     )
     act_params = masked_activation_params(moe_config.activation, act_cfg)
-    if act_params is None or act_params.is_situ:
+    if act_params is None:
+        return False
+    if act_params.is_situ and not hasattr(ComputeConfig, "epilogue_silu_is_situ"):
         return False
 
     if (

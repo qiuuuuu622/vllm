@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -80,6 +81,39 @@ def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
     if scale <= 1:
         return 1.0
     return 0.1 * mscale * math.log(scale) + 1.0
+
+
+_B300_INDEXER_LOGITS_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+
+def _resolve_kimi_k3_indexer_logits_dtype(vllm_config: VllmConfig) -> torch.dtype:
+    """Resolve Kimi-K3.1 DSA indexer logits dtype.
+
+    Honors `VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE` on SM100/SM103 (Blackwell
+    DC) so both startup profiling and specialized decode agree on the logits
+    buffer dtype without altering SM120 prefill nodes.
+    """
+    override = envs.VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE
+    if (
+        override
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ):
+        dtype = _B300_INDEXER_LOGITS_DTYPES.get(override)
+        if dtype is None:
+            raise ValueError(
+                "VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE must be one of "
+                f"{sorted(_B300_INDEXER_LOGITS_DTYPES)}, got {override!r}"
+            )
+        return dtype
+    return STR_DTYPE_TO_TORCH_DTYPE[
+        vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
+    ]
 
 
 class KimiK3DSAIndexerKNorm(nn.Module):
@@ -218,9 +252,7 @@ class KimiK3DSAIndexer(nn.Module):
         # Set by KimiK3DSAAttention to skip scoring dense-MHA prefills.
         self.dense_mha_metadata_layer_name = ""
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
-        self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
-            vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
-        ]
+        self.logits_dtype = _resolve_kimi_k3_indexer_logits_dtype(vllm_config)
         # PCP gathers the unquantized key inside the op.
         self.use_fused_k_insert = (
             not self.use_pcp
@@ -242,6 +274,17 @@ class KimiK3DSAIndexer(nn.Module):
     @property
     def cp_kv_cache_interleave_size(self) -> int:
         return self._parallel_config.cp_kv_cache_interleave_size
+
+    @property
+    def supports_precomputed_wkv(self) -> bool:
+        """Whether `wkv_index` is an unquantized bias-free replicated linear
+        whose output can be computed ahead of `forward()` in an L2-striped
+        prologue shared with `fused_qkv_a_proj` MXFP8 quantization."""
+        return (
+            isinstance(self.wkv_index.quant_method, UnquantizedLinearMethod)
+            and self.wkv_index.bias is None
+            and not getattr(self.wkv_index, "gather_output", False)
+        )
 
     def _apply_index_rope(
         self,
@@ -296,7 +339,106 @@ class KimiK3DSAIndexer(nn.Module):
         dcp_shardq = dcp_shardq_context(forward_context, self.k_cache.prefix)
         return None if dcp_shardq is None else dcp_shardq[1].gather_indices
 
-    def _fused_k_insert(self, index_k: torch.Tensor, num_tokens: int) -> None:
+    def _dcp_kv_gather_plan(
+        self,
+        num_tokens: int,
+        device: torch.device,
+    ) -> tuple[slice | torch.Tensor | None, bool]:
+        """For pure-prefill `dcp_kv_gather` steps, return `(compact_q_rows,
+        can_skip_topk_clear)`.
+
+        Under DCP KV-gather each rank scores only its `[local_q_start:local_q_end]`
+        rows of each chunk (`M / dcp_world_size`) and `all_gather_topk_indices`
+        overwrites every `[0:num_tokens, 0:topk_tokens]` entry. Projecting and
+        quantizing only those local rows cuts `wq_index` and Q-quant work by
+        `dcp_world_size`x, and skipping the redundant `-1` topk fill saves
+        writing `num_tokens * topk_tokens * 4B` per DSA layer.
+        """
+        if (
+            not self.use_fused_k_insert
+            or self.dcp_world_size <= 1
+            or self.use_pcp
+            or getattr(self.k_cache, "use_shardq", False)
+            or num_tokens <= 0
+        ):
+            return None, False
+        forward_context = get_forward_context()
+        if (
+            forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None, False
+        attn_metadata = forward_context.attn_metadata
+        if not isinstance(attn_metadata, dict) or self.k_cache.kv_cache.numel() == 0:
+            return None, False
+        metadata = attn_metadata.get(self.k_cache.prefix)
+        if not isinstance(metadata, v32_indexer.DeepseekV32IndexerMetadata):
+            return None, False
+        if metadata.num_decodes > 0 or metadata.num_decode_tokens > 0:
+            return None, False
+        prefill = metadata.prefill
+        if (
+            prefill is None
+            or not prefill.chunks
+            or prefill.shardq_gather_indices is not None
+        ):
+            return None, False
+
+        covered = 0
+        local_spans: list[tuple[int, int]] = []
+        total_local_q = 0
+        for chunk in prefill.chunks:
+            if chunk.token_start != covered or chunk.token_end < covered:
+                return None, False
+            kv_gather = chunk.dcp_kv_gather
+            if kv_gather is None or chunk.pcp_deinterleave_idx is not None:
+                return None, False
+            chunk_rows = chunk.token_end - chunk.token_start
+            if not (
+                0 <= kv_gather.local_q_start <= kv_gather.local_q_end <= chunk_rows
+            ):
+                return None, False
+            g_start = chunk.token_start + kv_gather.local_q_start
+            g_end = chunk.token_start + kv_gather.local_q_end
+            local_spans.append((g_start, g_end))
+            total_local_q += g_end - g_start
+            covered = chunk.token_end
+        if covered != num_tokens:
+            return None, False
+
+        can_skip_topk_clear = (
+            envs.VLLM_SPARSE_INDEXER_SKIP_REDUNDANT_TOPK_FILL
+            and self.topk_indices_buffer is not None
+            and self.topk_indices_buffer.shape[1] == self.topk_tokens
+        )
+        if total_local_q <= 0 or total_local_q >= num_tokens:
+            return None, can_skip_topk_clear
+        if len(local_spans) == 1:
+            g_start, g_end = local_spans[0]
+            return slice(g_start, g_end), can_skip_topk_clear
+        # Cache multi-chunk compact row indices on the per-step `prefill`
+        # metadata so all 24 DSA layers share one GPU arange+cat launch.
+        cache_key = (self.dcp_rank, device, tuple(local_spans))
+        cached = prefill.dcp_compact_q_rows_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], can_skip_topk_clear
+        rows = torch.cat(
+            [
+                torch.arange(g_start, g_end, device=device, dtype=torch.long)
+                for g_start, g_end in local_spans
+                if g_end > g_start
+            ]
+        )
+        prefill.dcp_compact_q_rows_cache = (cache_key, rows)
+        return rows, can_skip_topk_clear
+
+    def _fused_k_insert(
+        self,
+        index_k: torch.Tensor,
+        num_tokens: int,
+        *,
+        skip_topk_clear: bool = False,
+    ) -> None:
         attn_metadata = get_forward_context().attn_metadata
         kv_cache = self.k_cache.kv_cache
         # Dummy / profiling run: the op leaves the cache and top-k buffer
@@ -319,6 +461,7 @@ class KimiK3DSAIndexer(nn.Module):
             kv_cache,
             self.topk_indices_buffer,
             num_tokens,
+            skip_topk_clear=skip_topk_clear,
         )
 
     def forward(
@@ -327,26 +470,44 @@ class KimiK3DSAIndexer(nn.Module):
         index_q_input: torch.Tensor | None,
         positions: torch.Tensor | None = None,
         rotary_emb: nn.Module | None = None,
+        precomputed_wkv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if index_q_input is None:
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
             # passes q_c=None, so the indexer query reads hidden_states.
             index_q_input = hidden_states
-        # A ShardQ step scores this rank's rows only: project and quantize the
-        # query of just those (the op detects the compact query).
-        rows = self._shardq_indexer_rows() if self.use_fused_k_insert else None
+        # A ShardQ or pure-prefill DCP KV-gather step scores only this rank's
+        # rows: project and quantize the query of just those (the op detects
+        # the compact query).
+        rows: slice | torch.Tensor | None = (
+            self._shardq_indexer_rows() if self.use_fused_k_insert else None
+        )
+        skip_topk_clear = False
+        if rows is None:
+            rows, skip_topk_clear = self._dcp_kv_gather_plan(
+                hidden_states.shape[0], hidden_states.device
+            )
         if rows is not None:
             index_q_input = index_q_input[rows]
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
-        index_k, index_weights = self.wkv_index(hidden_states)[0].split(
+        wkv_out = (
+            precomputed_wkv
+            if precomputed_wkv is not None
+            else self.wkv_index(hidden_states)[0]
+        )
+        index_k, index_weights = wkv_out.split(
             [self.index_head_dim, self.index_num_heads], dim=-1
         )
         if rows is not None:
             index_weights = index_weights[rows]
         if self.use_fused_k_insert:
-            self._fused_k_insert(index_k, hidden_states.shape[0])
+            self._fused_k_insert(
+                index_k,
+                hidden_states.shape[0],
+                skip_topk_clear=skip_topk_clear,
+            )
             index_k = None
         else:
             index_k = self.k_index_norm(index_k)

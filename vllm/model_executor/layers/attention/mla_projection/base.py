@@ -190,6 +190,16 @@ class MLAProjection:
         one kernel; False leaves the stock up-projection to run."""
         return False
 
+    def v_up_proj(
+        self,
+        layer: "MLAAttention",
+        x_bnl: torch.Tensor,
+        out: torch.Tensor,
+    ) -> bool:
+        """Token-major `out` (B, N, V) = `x_bnl` (B, N, L) @ W_UV; False leaves
+        the stock BMM up-projection to run."""
+        return False
+
     # DCP decode a model's kernels take over
 
     def kv_cache_written(self) -> bool:

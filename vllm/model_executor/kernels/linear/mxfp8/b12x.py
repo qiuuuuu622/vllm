@@ -578,7 +578,8 @@ def _try_cublas_mxfp8_packed(
         _E8M0_DTYPE is None
         or not input_2d.is_cuda
         or input_2d.dtype != torch.bfloat16
-        or not input_2d.is_contiguous()
+        or input_2d.ndim != 2
+        or input_2d.stride(1) != 1
         or (input_2d.data_ptr() % 16) != 0
     ):
         return None
@@ -597,8 +598,10 @@ def _try_cublas_mxfp8_packed(
             quantize_mxfp8_rows_swizzled,
         )
 
+        stride_ok_for_capture = (int(input_2d.stride(0)) % 8) == 0
         if not capturing or (
             _cublas_in_cudagraph_enabled()
+            and stride_ok_for_capture
             and is_quantize_mxfp8_rows_swizzled_warmed(input_2d.device, k)
         ):
             a_val, scales_u8 = quantize_mxfp8_rows_swizzled(input_2d, m_pad=m_pad)
@@ -620,6 +623,9 @@ def _try_cublas_mxfp8_packed(
             if not capturing:
                 _CUBLAS_MXFP8_WARMED_DEVICES.add(dev_idx)
             return out[:m] if m_pad != m else out
+
+    if not input_2d.is_contiguous():
+        input_2d = input_2d.contiguous()
 
     empty_rows_fn, quant_rows_fn = _get_b12x_row_quantizers()
     if empty_rows_fn is None or quant_rows_fn is None:
@@ -829,6 +835,112 @@ def _try_cublas_mxfp8_prequantized(
     return out
 
 
+def run_b12x_mxfp8_prequantized_out(
+    layer: torch.nn.Module,
+    x: QuantizedActivation,
+    out: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> bool:
+    """Execute prequantized cuBLASLt MXFP8 linear directly into ``out`` (zero copy).
+
+    Returns ``True`` if executed in place into ``out``, or ``False`` when the
+    shape/alignment/kernel prerequisites are not met so callers can fall back to
+    ``out.copy_(layer(x)[0])``.
+    """
+    if (
+        bias is not None
+        or getattr(layer, "bias", None) is not None
+        or getattr(layer, "reduce_results", False)
+        or getattr(layer, "gather_output", False)
+        or x.quant_key != kMxfp8Dynamic
+        or _ATEN_SCALED_MM_V2_OUT is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or _E8M0_DTYPE is None
+    ):
+        return False
+    a_val = x.data
+    if (
+        not a_val.is_cuda
+        or a_val.dtype != MXFP8_VALUE_DTYPE
+        or not a_val.is_contiguous()
+        or (a_val.data_ptr() % 16) != 0
+        or not out.is_cuda
+        or out.dtype != x.orig_dtype
+        or not out.is_contiguous()
+        or (out.data_ptr() % 16) != 0
+    ):
+        return False
+    m, k = int(a_val.shape[0]), int(a_val.shape[1])
+    if m <= 0 or (m % 16) != 0 or (k % 128) != 0:
+        return False
+    packed_weight = getattr(layer, "b12x_mxfp8_packed_weight", None)
+    if packed_weight is None:
+        return False
+    padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
+    if (
+        envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
+        and padded_k_weight is not None
+        and k == int(padded_k_weight.in_features)
+    ):
+        packed_weight = padded_k_weight
+    w_views = _get_cublas_mxfp8_weight_views(
+        layer, packed_weight, m, k, x.orig_dtype, None
+    )
+    if w_views is None:
+        return False
+    w_val, w_sf = w_views
+    if tuple(out.shape) != (m, int(w_val.shape[0])):
+        return False
+
+    scale = x.scale
+    if (
+        not isinstance(scale, torch.Tensor)
+        or not scale.is_cuda
+        or scale.device != a_val.device
+    ):
+        return False
+    m_tiles = (m + 127) // 128
+    k_tiles = k // 128
+    if (
+        scale.ndim == 1
+        and scale.numel() == m_tiles * k_tiles * 512
+        and scale.element_size() == 1
+        and scale.is_contiguous()
+    ):
+        a_sf = scale.view(_E8M0_DTYPE)
+    elif (
+        scale.ndim == 5
+        and scale.shape == (m_tiles, k_tiles, 32, 4, 4)
+        and scale.element_size() == 1
+        and scale.is_contiguous()
+    ):
+        a_sf = scale.view(-1).view(_E8M0_DTYPE)
+    elif scale.ndim == 2 and scale.shape == (m, k // MXFP8_BLOCK_SIZE):
+        a_sf = swizzle_mxfp8_scale(scale.view(torch.uint8), m, k).view(_E8M0_DTYPE)
+    else:
+        return False
+
+    _ATEN_SCALED_MM_V2_OUT(
+        a_val,
+        w_val.t(),
+        [a_sf],
+        [_SCALING_TYPE.BlockWise1x32.value],
+        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+        [w_sf],
+        [_SCALING_TYPE.BlockWise1x32.value],
+        [_SWIZZLE_TYPE.SWIZZLE_32_4_4.value],
+        None,
+        x.orig_dtype,
+        [],
+        False,
+        out=out,
+    )
+    if not torch.cuda.is_current_stream_capturing():
+        _CUBLAS_MXFP8_WARMED_DEVICES.add(_cuda_device_index(a_val.device))
+    return True
+
+
 _SHARED_STRIPE_MIN_M = 9216
 _SHARED_STRIPE_ROWS = 5888
 
@@ -841,6 +953,9 @@ def try_l2_striped_gate_up_silu_mxfp8(
     limit: float = 0.0,
     alpha: float = 1.0,
     beta: float = 0.0,
+    situ: bool = False,
+    situ_beta: float = 1.0,
+    situ_linear_beta: float | None = None,
     padded_width: int = 0,
     stripe_rows: int = _SHARED_STRIPE_ROWS,
 ) -> QuantizedActivation | None:
@@ -956,6 +1071,7 @@ def try_l2_striped_gate_up_silu_mxfp8(
 
     from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
         _silu_and_mul_mxfp8_swizzled_kernel,
+        _situ_and_mul_mxfp8_swizzled_kernel,
     )
 
     device = x_tensor.device
@@ -998,24 +1114,44 @@ def try_l2_striped_gate_up_silu_mxfp8(
         gu_align8 = (
             gu_stride >= 0 and (gu_stride % 8) == 0 and (gu_s.data_ptr() % 16) == 0
         )
-        _silu_and_mul_mxfp8_swizzled_kernel[(sm_tiles * 16, k_tiles_out)](
-            gu_s,
-            codes_full[s0 : s0 + sm_pad].view(torch.uint8),
-            scales_u8[st0 * k_tiles_out * 512 : st1 * k_tiles_out * 512],
-            sm,
-            sm_pad,
-            gu_stride // 8 if gu_align8 else gu_stride,
-            N=n,
-            PADDED_N=padded_n,
-            K_TILES=k_tiles_out,
-            CLAMPED=clamped,
-            LIMIT=float(limit),
-            ALPHA=float(alpha),
-            BETA=float(beta),
-            BLOCK_M=8,
-            STRIDE_ALIGN8=gu_align8,
-            num_warps=4,
-        )
+        if situ:
+            has_linear_beta = situ_linear_beta is not None
+            _situ_and_mul_mxfp8_swizzled_kernel[(sm_tiles * 16, k_tiles_out)](
+                gu_s,
+                codes_full[s0 : s0 + sm_pad].view(torch.uint8),
+                scales_u8[st0 * k_tiles_out * 512 : st1 * k_tiles_out * 512],
+                sm,
+                sm_pad,
+                gu_stride // 8 if gu_align8 else gu_stride,
+                N=n,
+                PADDED_N=padded_n,
+                K_TILES=k_tiles_out,
+                BETA=float(situ_beta),
+                HAS_LINEAR_BETA=has_linear_beta,
+                LINEAR_BETA=float(situ_linear_beta) if has_linear_beta else 1.0,
+                BLOCK_M=8,
+                STRIDE_ALIGN8=gu_align8,
+                num_warps=4,
+            )
+        else:
+            _silu_and_mul_mxfp8_swizzled_kernel[(sm_tiles * 16, k_tiles_out)](
+                gu_s,
+                codes_full[s0 : s0 + sm_pad].view(torch.uint8),
+                scales_u8[st0 * k_tiles_out * 512 : st1 * k_tiles_out * 512],
+                sm,
+                sm_pad,
+                gu_stride // 8 if gu_align8 else gu_stride,
+                N=n,
+                PADDED_N=padded_n,
+                K_TILES=k_tiles_out,
+                CLAMPED=clamped,
+                LIMIT=float(limit),
+                ALPHA=float(alpha),
+                BETA=float(beta),
+                BLOCK_M=8,
+                STRIDE_ALIGN8=gu_align8,
+                num_warps=4,
+            )
 
     _CUBLAS_MXFP8_WARMED_DEVICES.add(_cuda_device_index(device))
     if m_pad > m:
@@ -1940,7 +2076,13 @@ def _apply_b12x_mxfp8_packed_linear(
     packed_weight = layer.b12x_mxfp8_packed_weight
     padded_k_weight = getattr(layer, "b12x_mxfp8_padded_k_weight", None)
 
-    input_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    # Preserve row-strided 2D views (e.g. KDA `f_a` sliced from packed
+    # `in_proj_qkvgfab`) so `_try_cublas_mxfp8_packed`'s swizzled Triton
+    # quantizer reads strided rows in place without a `direct_copy` launch.
+    if x.ndim == 2 and x.stride(1) == 1 and (x.data_ptr() % 16) == 0:
+        input_2d = x
+    else:
+        input_2d = x.reshape(-1, x.shape[-1]).contiguous()
     if padded_k_weight is not None and input_2d.shape[-1] == int(
         padded_k_weight.in_features
     ):
@@ -1950,6 +2092,9 @@ def _apply_b12x_mxfp8_packed_linear(
     cublas_out = _try_cublas_mxfp8_packed(layer, input_2d, packed_weight, bias)
     if cublas_out is not None:
         return cublas_out.view(*output_shape)
+
+    if not input_2d.is_contiguous():
+        input_2d = input_2d.contiguous()
 
     mxfp8 = _import_b12x_mxfp8()
     assert mxfp8 is not None

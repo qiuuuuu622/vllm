@@ -763,6 +763,20 @@ class DFlashSpeculator(DraftModelSpeculator):
         ):
             positions = self.context_positions[:num_tokens]
             slots = self._context_slots(0, num_tokens, dummy_run)
+            tp_size = self.vllm_config.parallel_config.tensor_parallel_size
+            aux_rows = aux_hidden_states[0].shape[0]
+            expected_shard = (
+                (last_hidden_states.shape[0] + tp_size - 1) // tp_size
+                if tp_size > 1
+                else last_hidden_states.shape[0]
+            )
+            aux_is_sp_sharded = bool(
+                tp_size > 1
+                and aux_rows == expected_shard
+                and aux_rows < last_hidden_states.shape[0]
+                and aux_rows * tp_size >= num_tokens
+                and all(h.shape[0] == aux_rows for h in aux_hidden_states)
+            )
             tail_rows_np = (
                 _sliding_window_tail_rows(
                     input_batch.query_start_loc_np,
@@ -770,17 +784,20 @@ class DFlashSpeculator(DraftModelSpeculator):
                     self._context_kv_sliding_window,
                 )
                 if not dummy_run
+                and not aux_is_sp_sharded
+                and not self._context_kv_prefix_cacheable
                 and input_batch is not None
                 and self._context_kv_sliding_window is not None
                 else None
+            )
+            accepts_aux_list = bool(
+                getattr(self.model, "accepts_aux_list_in_store_context_kv", False)
             )
             if tail_rows_np is not None:
                 row_idx = torch.from_numpy(tail_rows_np).to(
                     device=aux_hidden_states[0].device, non_blocking=True
                 )
-                aux_cat = torch.cat(
-                    [h.index_select(0, row_idx) for h in aux_hidden_states], dim=-1
-                )
+                aux_slices = [h.index_select(0, row_idx) for h in aux_hidden_states]
                 positions = positions.index_select(0, row_idx)
                 if isinstance(slots, list):
                     slots = [
@@ -789,11 +806,30 @@ class DFlashSpeculator(DraftModelSpeculator):
                     ]
                 elif slots is not None:
                     slots = slots.index_select(0, row_idx)
+                if accepts_aux_list:
+                    self.model.store_context_kv(aux_slices, positions, slots)
+                else:
+                    self.model.store_context_kv(
+                        torch.cat(aux_slices, dim=-1), positions, slots
+                    )
+            elif aux_is_sp_sharded:
+                aux_arg: torch.Tensor | list[torch.Tensor] = (
+                    list(aux_hidden_states)
+                    if accepts_aux_list
+                    else torch.cat(list(aux_hidden_states), dim=-1)
+                )
+                self.model.store_context_kv(
+                    aux_arg, positions, slots, aux_is_sp_sharded=True
+                )
+            elif accepts_aux_list:
+                self.model.store_context_kv(
+                    [h[:num_tokens] for h in aux_hidden_states], positions, slots
+                )
             else:
                 aux_cat = torch.cat(
                     [h[:num_tokens] for h in aux_hidden_states], dim=-1
                 )
-            self.model.store_context_kv(aux_cat, positions, slots)
+                self.model.store_context_kv(aux_cat, positions, slots)
             return
         if self._can_trim_unified_context_kv(
             input_batch, dummy_run, is_profile=is_profile
@@ -914,6 +950,20 @@ class DFlashSpeculator(DraftModelSpeculator):
             # Memory profiling path: block_tables / kv_cache_config are not initialized.
             # Since DFlash needs to build its own attention metadata, we must skip the
             # preparation in this path and run a minimal forward pass.
+            if (
+                self.context_kv_only
+                and aux_hidden_states
+                and hasattr(self.model, "store_context_kv")
+            ):
+                self._store_context_kv(
+                    num_target_tokens,
+                    last_hidden_states,
+                    aux_hidden_states,
+                    dummy_run=True,
+                    input_batch=input_batch,
+                    is_profile=is_profile,
+                )
+                return self.draft_tokens[:num_reqs]
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )

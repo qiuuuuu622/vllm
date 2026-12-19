@@ -670,11 +670,21 @@ def _refine_sm120_grouped_masked_mxfp8_mxfp4_tuning_config(
     # Gate Prefill 80x256x128: D20 uses max(4096, 64 * E) + 1; D21-1 raises to
     # max(4096, 128 * E) + 1 so 5P/1P EP4 E=96/100 vm=4096..11151 keep
     # (48/64, 256, 64) stg=6 ws=1 while b11040 vm>=16896 still hit 80x256x128.
-    prefill_cut = (
+    default_prefill_cut = (
         max(4096, 128 * num_experts) + 1
         if masked_tune_on
         else max(4096, 64 * num_experts) + 1
     )
+    min_m_override = int(envs.VLLM_HUMMING_PREFILL_2CTA_MIN_M)
+    if (
+        prefill_2cta_on
+        and min_m_override != 4097
+        and min_m_override > 0
+        and num_experts <= 32
+    ):
+        prefill_cut = min_m_override
+    else:
+        prefill_cut = default_prefill_cut
     decode_upper = (
         max(_SM120_MXFP8_MXFP4_MIN_VALID_SHAPE_M, prefill_cut)
         if masked_tune_on
@@ -1899,7 +1909,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         params = masked_activation_params(moe_config.activation, act_cfg)
         if (
             params is None
-            or params.is_situ
+            or (
+                params.is_situ
+                and not hasattr(_hm.ComputeConfig, "epilogue_silu_is_situ")
+            )
             or envs.VLLM_HUMMING_USE_F16_ACCUM
             or gate_up_dim != 2 * intermediate_dim
             or not masked_mxfp8_supported(w2_cfg, intermediate_dim)
@@ -1941,16 +1954,21 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             "epilogue_silu_beta_bits": _float_to_u32_bits(beta),
             "epilogue_silu_round_bf16": bool(envs.VLLM_HUMMING_FUSED_W13_ROUND_BF16),
         }
+        if params.is_situ:
+            self._w13_fused_epilogue_fields["epilogue_silu_is_situ"] = True
         logger.info_once(
-            "Enabled D18 Humming W13 fused SiLU*Mul+MXFP8 epilogue "
+            "Enabled D18 Humming W13 fused %s*Mul+MXFP8 epilogue "
             "(gemm=%s, ep_size=%d, auto_gate=%s, single_wave_max_m=%d, "
-            "clamped=%s, limit=%s, round_bf16=%s).",
+            "is_situ=%s, clamped=%s, limit=%s, beta=%s, round_bf16=%s).",
+            "SiTU" if params.is_situ else "SiLU",
             self.humming_gemm_type().value,
             self._ep_size,
             self._w13_fused_auto_gate,
             self._w13_fused_single_wave_max_m,
+            params.is_situ,
             clamped,
             limit if clamped else None,
+            beta,
             self._w13_fused_epilogue_fields["epilogue_silu_round_bf16"],
         )
 

@@ -538,6 +538,24 @@ def flush_pending_chunk_combine() -> None:
     wait_pending_chunk_combine(pending)
 
 
+def abort_pending_chunk_combine() -> None:
+    """Exception-path cleanup: clear any pending combine on this thread and
+    order the stream after its underlying RDMA event without launching
+    deferred tail compute that could fail or mask the original exception."""
+    pending: PendingChunkCombine | None = getattr(
+        _PENDING_CHUNK_COMBINE, "pending", None
+    )
+    if pending is None:
+        return
+    _PENDING_CHUNK_COMBINE.pending = None
+    event = pending.done_event
+    abort_fn = getattr(event, "abort_wait", None)
+    if callable(abort_fn):
+        abort_fn()
+    else:
+        wait_pending_chunk_combine(pending)
+
+
 def register_pending_chunk_combine(pending: PendingChunkCombine) -> None:
     """Register a deferred final-chunk RDMA combine on this thread."""
     flush_pending_chunk_combine()
@@ -548,15 +566,22 @@ def pop_pending_chunk_combine(tensor: torch.Tensor) -> PendingChunkCombine | Non
     """Claim the pending final-chunk combine if it targets ``tensor``.
 
     If a different tensor is pending, flush it immediately so no stream work
-    can remain unobserved across unrelated ops.
+    can remain unobserved across unrelated ops. Pointer inspection runs before
+    clearing TLS so an exception during ``data_ptr()`` never orphans pending
+    RDMA ownership.
     """
     pending: PendingChunkCombine | None = getattr(
         _PENDING_CHUNK_COMBINE, "pending", None
     )
     if pending is None:
         return None
+    try:
+        matches = tensor.data_ptr() == pending.tensor_data_ptr
+    except BaseException:
+        abort_pending_chunk_combine()
+        raise
     _PENDING_CHUNK_COMBINE.pending = None
-    if tensor.data_ptr() == pending.tensor_data_ptr:
+    if matches:
         return pending
     wait_pending_chunk_combine(pending)
     return None
@@ -1165,7 +1190,10 @@ def apply_rdma_combine_micro_and_lsa_env(
     gin_val = int(envs.VLLM_FLASHINFER_RDMA_GIN) if rdma_gin is None else int(rdma_gin)
 
     desired: dict[str, str] = {}
-    if micro_val in ("1", "true", "on", "yes", "auto"):
+    if micro_val in ("off", "false", "no"):
+        desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "off"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "off"
+    elif micro_val in ("1", "true", "on", "yes", "auto"):
         desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "auto"
     elif micro_val in ("all", "w01"):
         desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "all"
@@ -1178,6 +1206,9 @@ def apply_rdma_combine_micro_and_lsa_env(
         desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "w01_chunk8"
     elif micro_val == "force_chunk8":
         desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "force_chunk8"
+    elif micro_val in ("chunk32", "32", "force_chunk32"):
+        desired["FLASHINFER_RDMA_COMBINE_MICRO"] = "chunk32"
+        desired["FLASHINFER_RDMA_COMBINE_MICRO_W01"] = "chunk32"
 
     if lsa_val in ("1", "true", "on", "yes", "intra", "intra_node"):
         desired["FLASHINFER_RDMA_LSA_P2P"] = "intra"
@@ -1912,6 +1943,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._expert_pipeline_pre_engram_layer = False
         self._chunk_pipeline_accumulate_shared_output = False
         self._chunk_pipeline_defer_last_combine = False
+        self._chunk_pipeline_defer_separate_shared = False
         self._expert_pipeline_defer_last_combine = False
         self._expert_pipeline_defer_wave_add = False
         self._device_sm_count: dict[int, int] = {}
@@ -2024,6 +2056,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         self._chunk_combine_stream = torch.cuda.Stream(priority=-1)
                 self._ev_rest_quant_done = torch.cuda.Event(enable_timing=False)
                 self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
+                if self._ev_shared_w2_done is None:
+                    self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
                 self._ensure_chunk_events(4)
         self._maybe_preallocate_combine_global_scale()
 
@@ -5578,15 +5612,32 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 d_slots[1] = d1
                 d_refs.append(d1)
 
-        run_shared_on_moe_stream = (
-            use_moe_green_stream
-            and shared_experts is not None
-            and _dispatch_before_shared_mode() == "always"
-        )
-        moe_entry_recorded = False
+        def _tensor_storage_ptr(t: Any) -> int | None:
+            if not isinstance(t, torch.Tensor):
+                return None
+            untyped = getattr(t, "untyped_storage", None)
+            if callable(untyped):
+                return int(untyped().data_ptr())
+            return int(t.data_ptr())
+
+        def _storage_disjoint(out_t: torch.Tensor, se_in: Any) -> bool:
+            out_ptr = _tensor_storage_ptr(out_t)
+            if out_ptr is None or out_ptr == 0:
+                return True
+            tensors = (
+                (se_in.data, se_in.scale, se_in.scale2)
+                if isinstance(se_in, QuantizedActivation)
+                else (se_in,)
+            )
+            return all(
+                (ptr := _tensor_storage_ptr(t)) is None or ptr != out_ptr
+                for t in tensors
+            )
+
+        se_input: SharedExpertsInput | None = None
         if shared_experts is not None:
             assert shared_experts_input is not None
-            se_input: SharedExpertsInput = shared_experts_input
+            se_input = shared_experts_input
             if (
                 x_mxfp8 is not None
                 and x_mxfp8_scales is not None
@@ -5610,7 +5661,28 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     a1.shape,
                     kMxfp8Dynamic,
                 )
-            if run_shared_on_moe_stream:
+
+        defer_shared_to_tail_combine = bool(
+            envs.VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE
+            and use_cuda_streams
+            and shared_experts is not None
+            and se_input is not None
+            and shared_experts.uses_mk_internal_overlap(shared_experts_input)
+            and _storage_disjoint(output, se_input)
+        )
+        run_shared_on_moe_stream = (
+            use_moe_green_stream
+            and shared_experts is not None
+            and not defer_shared_to_tail_combine
+            and _dispatch_before_shared_mode() == "always"
+        )
+        moe_entry_recorded = False
+        deferred_se_input: SharedExpertsInput | None = None
+        if shared_experts is not None:
+            assert se_input is not None
+            if defer_shared_to_tail_combine:
+                deferred_se_input = se_input
+            elif run_shared_on_moe_stream:
                 assert compute_stream is not None and moe_stream is not None
                 if self._ev_moe_entry is None:
                     self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
@@ -5628,6 +5700,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         se_input,
                         SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
                     )
+                se_out = shared_experts.pop_ready_output()
+                if se_out is not None:
+                    self._record_stream(se_out, compute_stream)
+                    shared_experts.restore_output(se_out)
             else:
                 shared_experts(
                     se_input,
@@ -6053,6 +6129,34 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if use_cuda_streams:
             assert compute_stream is not None
             last_idx = num_steps - 1
+            tail_shared_ev: torch.cuda.Event | None = None
+            if defer_shared_to_tail_combine and use_moe_green_stream:
+                assert (
+                    shared_experts is not None
+                    and deferred_se_input is not None
+                    and moe_stream is not None
+                )
+                if isinstance(deferred_se_input, QuantizedActivation):
+                    self._record_stream(deferred_se_input.data, moe_stream)
+                    self._record_stream(deferred_se_input.scale, moe_stream)
+                    self._record_stream(deferred_se_input.scale2, moe_stream)
+                else:
+                    self._record_stream(deferred_se_input, moe_stream)
+                if self._ev_shared_w2_done is None:
+                    self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
+                with torch.cuda.stream(moe_stream):
+                    if allow_split_w2:
+                        moe_stream.wait_event(self._ev_chunk_moe[last_idx])
+                    shared_experts(
+                        deferred_se_input,
+                        SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                    )
+                    self._ev_shared_w2_done.record(moe_stream)
+                se_out = shared_experts.pop_ready_output()
+                if se_out is not None:
+                    self._record_stream(se_out, compute_stream)
+                    shared_experts.restore_output(se_out)
+                tail_shared_ev = self._ev_shared_w2_done
             if use_moe_green_stream:
                 compute_stream.wait_event(self._ev_chunk_moe[last_idx])
             _pop_c_last_ovl = globals().get("pop_pending_post_moe1_overlap")
@@ -6061,11 +6165,30 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             if pending_c_last_overlap is not None:
                 pending_c_last_overlap()
+            if defer_shared_to_tail_combine:
+                if tail_shared_ev is not None:
+                    compute_stream.wait_event(tail_shared_ev)
+                else:
+                    assert (
+                        shared_experts is not None and deferred_se_input is not None
+                    )
+                    shared_experts(
+                        deferred_se_input,
+                        SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                    )
             last_chunk_idx, _ = step_plan[last_idx]
             last_start, _ = chunk_ranges[last_chunk_idx]
+            allow_separate_shared_defer = bool(
+                getattr(self, "_chunk_pipeline_defer_separate_shared", False)
+            )
             can_defer_last = (
                 want_defer_last
-                and (combine_accumulate or shared_experts is None)
+                and not defer_shared_to_tail_combine
+                and (
+                    combine_accumulate
+                    or shared_experts is None
+                    or allow_separate_shared_defer
+                )
                 and envs.VLLM_FLASHINFER_RDMA_DEFER_LAST_COMBINE
                 and last_start > 0
             )

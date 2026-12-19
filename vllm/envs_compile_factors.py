@@ -54,6 +54,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_HUMMING_MOE_PAD_N": "Pads Humming MoE weights and the MXFP4 hidden "
     "and intermediate sizes: changes tensor shapes and processed weights.",
     "VLLM_MOE_L2_PREFETCH": "L2 prefetch in the modular MoE kernel.",
+    "VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE": "Defers shared_experts in "
+    "run_chunk_pipeline to overlap with the final RDMA combine window.",
     "VLLM_DEEPEP_V2_DISPATCH_DTYPE": "Dtype of DeepEP v2 dispatch payloads.",
     "VLLM_FLASHINFER_RDMA_DISPATCH_DTYPE": "Dtype of RDMA MoE dispatch payloads: "
     "changes the prepare path and its tensors.",
@@ -371,6 +373,32 @@ COMPILE_FACTORS: dict[str, str] = {
     "prefill.",
     "VLLM_ROCM_DSA_MULTISTREAM": "Multi-stream DSA attention.",
     "VLLM_KIMI_K3_ROUTER_OVERLAP_STREAM": "Runs the router on an overlap stream.",
+    "VLLM_KIMI_K3_MLA_BMM_MXFP8": "SM120 grouped MXFP8 BMM for MLA W_UK_T / W_UV.",
+    "VLLM_KIMI_K3_DSPARK_TP_MXFP8": "TP row-split + online MXFP8 for Kimi-K3 "
+    "DSpark context projection.",
+    "VLLM_KIMI_K3_RING_HOP_OVERLAP": "Eager flat-ring PCIe DMA ring-hop CE<->SM "
+    "overlap for Kimi-K3 sequence-parallel attention.",
+    "VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8": "Opt-in single-pass dual FP4->(MXFP8+BF16) "
+    "and 3-slot cyclic streamed AG for Kimi-K3 DSA/KDA ring-hop overlap.",
+    "VLLM_KIMI_K3_ATTN_RES_7168": "Opt-in SM120 H=7168 7x1024 prefix-first "
+    "AttnRes Triton kernel.",
+    "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": "Opt-in SM120 dual-output BF16 + "
+    "F8_128x4 swizzled MXFP8 fusion in AttnRes.",
+    "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "Opt-in Kimi-K3 SP latent-MoE deferred "
+    "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2).",
+    "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
+    "minimum-M cutoff override for E <= 32.",
+    "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "
+    "transpose for MLA DCP query all-gather.",
+    "VLLM_SM120_DCP_V_FIRST_AGRS": "Opt-in SM120 V-first DCP query gather / "
+    "combine layout reducing scratch footprint.",
+    "B12X_PCIE_DMA_EAGER_EPOCH": "Opt-in PCIe DMA flat-ring eager epoch mode.",
+    "B12X_PCIE_DMA_EAGER_SKIP_PIECE_EVENT": "Opt-in PCIe DMA flat-ring skip "
+    "per-piece event synchronization.",
+    "B12X_PCIE_DMA_BIDIR_RING": "Opt-in PCIe DMA bidirectional 4+3 dual-stream "
+    "ring transport affecting calibration curves.",
+    "B12X_PCIE_DMA_BIDIR_MIN_WIRE_MB": "Wire-byte threshold for PCIe DMA "
+    "bidirectional ring activation affecting calibration curves.",
     "VLLM_ROCM_KDA_MIXED_PREFILL_AKR": "AKR kernels for mixed KDA prefill .",
     "VLLM_ROCM_KDA_MIXED_SPEC_FUSED": "Fused KDA path for mixed spec-decode batches.",
     "VLLM_KIMI_AKR": "AKR kernel routes (unregistered; also in "

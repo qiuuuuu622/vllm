@@ -33,6 +33,9 @@ from vllm.model_executor.layers.attention.mla_projection.rocm import (
     RocmBf16Projection,
     mla_bmm,
 )
+from vllm.model_executor.layers.attention.mla_projection.sm120_mxfp8 import (
+    Sm120Mxfp8Projection,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
@@ -41,7 +44,11 @@ if TYPE_CHECKING:
 MLAProjectionFactory = Callable[["MLAAttention"], MLAProjection]
 
 # The first projection that applies to a layer serves it.
-MLA_PROJECTIONS: tuple[type[MLAProjection], ...] = (RocmBf16Projection, MLAProjection)
+MLA_PROJECTIONS: tuple[type[MLAProjection], ...] = (
+    RocmBf16Projection,
+    Sm120Mxfp8Projection,
+    MLAProjection,
+)
 
 
 def select_mla_projection(layer: "MLAAttention") -> MLAProjection:
@@ -54,6 +61,7 @@ __all__ = [
     "MLAProjection",
     "MLAProjectionFactory",
     "RocmBf16Projection",
+    "Sm120Mxfp8Projection",
     "concat_query",
     "mla_bmm",
     "select_mla_projection",

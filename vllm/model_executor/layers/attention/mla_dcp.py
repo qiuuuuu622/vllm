@@ -131,6 +131,7 @@ def _forward_prefill_gather(
     attn_out = cast(Any, layer.impl).forward_mqa_dcp_gathered(
         mqa_q, kv_cache, attn_metadata, dcp_gather, layer
     )
+    del mqa_q
     _v_up_proj_gated(layer, attn_out, output, output_gate, 0, num_mqa_tokens)
 
 
@@ -162,6 +163,7 @@ def _forward_mixed_prefill_gather(
     # 1. Decode slice: gather only decode query tokens and combine via DCP.
     dec_q = dcp_manager.query_gather(mqa_q[:n_dec])
     dec_out, dec_lse = impl.forward_mqa(dec_q, kv_cache, attn_metadata, layer)
+    del dec_q
     assert dec_lse is not None
     dec_seq_lens = _decode_seq_lens(attn_metadata)
     dec_qsl = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]
@@ -183,11 +185,13 @@ def _forward_mixed_prefill_gather(
             dec_out, dec_lse, seq_lens=dec_seq_lens, query_start_loc=dec_qsl
         )
         _v_up_proj_gated(layer, dec_out, output, output_gate, 0, n_dec)
+    del dec_out, dec_lse
 
     # 2. Prefill slice: local heads over gathered prefill KV (no query gather).
     prefill_out = impl.forward_mqa_dcp_gathered(
         mqa_q[n_dec:], kv_cache, attn_metadata, dcp_gather, layer
     )
+    del mqa_q
     _v_up_proj_gated(layer, prefill_out, output, output_gate, n_dec, num_mqa_tokens)
 
 
@@ -206,6 +210,7 @@ def _forward_gathered_query(
     attn_out, lse = layer.impl.forward_mqa(  # type: ignore[attr-defined]
         mqa_q, kv_cache, attn_metadata, layer
     )
+    del mqa_q
     assert lse is not None
     seq_lens = _decode_seq_lens(attn_metadata)
     query_start_loc = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]

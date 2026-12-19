@@ -78,13 +78,15 @@ def dma_ring_wins(
     *,
     allow_subfloor: bool = False,
     subfloor_bytes: int = 256 << 10,
+    ignore_curve: bool = False,
 ) -> bool:
     """Apply the idle calibration or the compute-contended DMA floor."""
     floor = min(minimum_bytes, subfloor_bytes) if allow_subfloor else minimum_bytes
     if minimum_bytes <= 0 or full_bytes < floor:
         return False
     return (
-        context is TransportContext.SM_CONTENDED_DBO
+        ignore_curve
+        or context is TransportContext.SM_CONTENDED_DBO
         or curve is None
         or curve.lookup(max(full_bytes, minimum_bytes)) == "dma_ring"
     )
@@ -161,6 +163,7 @@ class PcieCollectiveRouter:
         *,
         allow_subfloor: bool = False,
         subfloor_bytes: int = 256 << 10,
+        ignore_curve: bool = False,
     ) -> bool:
         ring = self.dma_ring
         if ring is None:
@@ -175,6 +178,7 @@ class PcieCollectiveRouter:
             context,
             allow_subfloor=subfloor,
             subfloor_bytes=subfloor_bytes,
+            ignore_curve=ignore_curve,
         )
 
     def use_dma_all_reduce(self, inp: torch.Tensor, context: TransportContext) -> bool:
@@ -296,6 +300,16 @@ class PcieCollectiveRouter:
         eff_allow, eff_subfloor = self._effective_ag_subfloor(
             context, allow_subfloor, subfloor_bytes
         )
+        # When a lossy BF16 AG codec (e.g. mxfp8_ring / fp4_ring) is active,
+        # `curves["all_gather"]` was calibrated against that codec (including
+        # quantize/dequantize overhead), whereas non-BF16 tensors (e.g. uint8
+        # DCP indexer KV/topk gathers) run byte-exact uncompressed DMA via
+        # `compressed=False`. Bypass the lossy codec curve so lossless raw-byte
+        # gathers do not erroneously fall back to NCCL RING.
+        is_raw_uncompressed = (
+            bool(getattr(self.dma_ring, "ag_codec", ""))
+            and inp.dtype != torch.bfloat16
+        )
         words = inp.reshape(-1).view(torch.uint8).view(torch.bfloat16)
         return self.use_dma(
             words,
@@ -304,6 +318,7 @@ class PcieCollectiveRouter:
             context,
             allow_subfloor=eff_allow,
             subfloor_bytes=eff_subfloor,
+            ignore_curve=is_raw_uncompressed,
         )
 
     def _dma_gather_unchecked(
