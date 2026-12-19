@@ -229,9 +229,11 @@ def calibrate_dcp_combine_policy(
     if world_size <= 1 or manager.use_pcp or manager.direct_a2a is not None:
         return policy
 
-    # Only the All-to-All combine up-projects (v_first or latent_first).
+    # Only the All-to-All combine calibrates v_first vs latent_first via A2A probes;
+    # ag_rs v_up_proj_combine uses the analytical roofline policy directly.
     if not (
-        manager.v_up_proj_combine is not None
+        manager.use_a2a
+        and manager.v_up_proj_combine is not None
         and manager.v_head_dim is not None
         and 0 < manager.v_head_dim < manager.output_head_dim
     ):

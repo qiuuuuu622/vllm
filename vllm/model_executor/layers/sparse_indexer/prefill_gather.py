@@ -65,11 +65,26 @@ def _run_dcp_kv_gathered_prefill_chunk(
     topk_backend: str,
     logits_dtype: torch.dtype,
     k_gathered_at: int | None,
+    q_is_local: bool = False,
 ) -> int | None:
-    """Pure-prefill DCP 2a-shard: Indexer KV AG + M/W sharded compute + u20 AG."""
+    """Pure-prefill DCP 2a-shard: Indexer KV AG + M/W sharded compute + u20 AG.
+
+    When `q_is_local=True`, `q_slice`, `q_scale_slice`, and `weights_slice`
+    already hold only this rank's `[local_q_start:local_q_end]` rows; chunk
+    row count comes from `chunk.token_end - chunk.token_start` so a rank with
+    `local_m == 0` still participates in the DCP collectives.
+    """
     kv_gather = chunk.dcp_kv_gather
     assert kv_gather is not None
-    num_rows = q_slice.shape[0]
+    local_m = kv_gather.local_q_end - kv_gather.local_q_start
+    if q_is_local:
+        num_rows = chunk.token_end - chunk.token_start
+        assert q_slice.shape[0] == local_m
+        assert weights_slice.shape[0] == local_m
+        if q_scale_slice is not None:
+            assert q_scale_slice.shape[0] == local_m
+    else:
+        num_rows = q_slice.shape[0]
     if chunk.total_seq_lens == 0 or num_rows == 0:
         topk_indices.fill_(-1)
         return k_gathered_at
@@ -126,7 +141,6 @@ def _run_dcp_kv_gathered_prefill_chunk(
         dtype=torch.int32,
         device=q_slice.device,
     )
-    local_m = kv_gather.local_q_end - kv_gather.local_q_start
     if local_m < kv_gather.shard_q_rows:
         local_topk[local_m:].fill_(-1)
 
@@ -148,13 +162,20 @@ def _run_dcp_kv_gathered_prefill_chunk(
     )
 
     if local_m > 0:
-        q_local = q_slice[kv_gather.local_q_start : kv_gather.local_q_end]
-        q_scale_local = (
-            q_scale_slice[kv_gather.local_q_start : kv_gather.local_q_end]
-            if q_scale_slice is not None
-            else None
-        )
-        weights_local = weights_slice[kv_gather.local_q_start : kv_gather.local_q_end]
+        if q_is_local:
+            q_local = q_slice
+            q_scale_local = q_scale_slice
+            weights_local = weights_slice
+        else:
+            q_local = q_slice[kv_gather.local_q_start : kv_gather.local_q_end]
+            q_scale_local = (
+                q_scale_slice[kv_gather.local_q_start : kv_gather.local_q_end]
+                if q_scale_slice is not None
+                else None
+            )
+            weights_local = weights_slice[
+                kv_gather.local_q_start : kv_gather.local_q_end
+            ]
         local_topk_valid = local_topk[:local_m]
 
         if use_fp4_cache:

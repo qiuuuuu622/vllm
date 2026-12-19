@@ -817,6 +817,9 @@ class DeepseekV32IndexerPrefillMetadata:
     shardq_query_start_loc_cpu: torch.Tensor | None = None
     # The tokens' rows on the device, uploaded by the first layer to exchange.
     shardq_rows: torch.Tensor | None = None
+    # Cached multi-chunk DCP KV-gather compact query row indices shared across
+    # all DSA layers of a step: ((dcp_rank, device, local_spans), rows_tensor).
+    dcp_compact_q_rows_cache: tuple[tuple[object, ...], torch.Tensor] | None = None
 
 
 @dataclass(slots=True)

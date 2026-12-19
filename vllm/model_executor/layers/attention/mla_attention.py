@@ -1365,6 +1365,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
                 mqa_q, mqa_kv_cache, mqa_metadata, self, **mqa_kwargs
             )
+            # Release MQA query (up to ~1.7 GiB at 16K x 96 heads under DCP)
+            # before DCP combine / W_UV allocates its output buffers.
+            del mqa_q
             if shardq is not None:
                 with shardq_exchange_handoff(attn_out):
                     attn_out = unshard_out(attn_out, shardq, decode_out)
@@ -1421,6 +1424,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
                 if self.use_pcp:
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
+                del lse
 
             # v_up projection, unless the DCP merge already applied it
             mqa_gate_applied = False
@@ -1433,6 +1437,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_gate_applied = self._v_up_proj(
                     attn_out, out=mqa_output_slice, output_gate=mqa_gate
                 )
+            del attn_out
             if output_gate is not None and not mqa_gate_applied:
                 apply_output_sigmoid_gate_inplace(
                     mqa_output_slice, output_gate[:num_mqa_tokens]
@@ -1901,12 +1906,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         output_gate: torch.Tensor | None = None,
     ) -> bool:
         # Convert from (B, N, L) to (N, B, L)
-        x = x.view(-1, self.num_heads, self.kv_lora_rank).transpose(0, 1)
+        x_bnl = x.view(-1, self.num_heads, self.kv_lora_rank)
+        x = x_bnl.transpose(0, 1)
         lora_input = x
         out = out.view(-1, self.num_heads, self.v_head_dim)
         if self.projection.gated_v_up_proj(self, x, out, output_gate):
             self._apply_lora_projection(lora_input, out, is_query=False)
             return True
+        if self.projection.v_up_proj(self, x_bnl, out):
+            self._apply_lora_projection(lora_input, out, is_query=False)
+            return False
         if self.is_aiter_triton_fp4_bmm_enabled:
             out = rocm_aiter_ops.batched_gemm_a16wfp4(
                 x,

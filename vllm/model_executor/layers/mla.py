@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import CacheConfig
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
@@ -174,6 +175,84 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 self.mla_attn.layer_name if enable_short_prefill_scoring_skip else ""
             )
         self.prefix = prefix
+        self._can_fuse_gate_o_proj_mxfp8 = False
+        self._can_share_qkv_g_mxfp8_input = False
+        self._can_fuse_wkv_index_mxfp8_input = False
+
+    def process_weights_after_loading(self) -> None:
+        self._can_fuse_gate_o_proj_mxfp8 = False
+        self._can_share_qkv_g_mxfp8_input = False
+        self._can_fuse_wkv_index_mxfp8_input = False
+        if (
+            not envs.VLLM_PREFILL_QUANT_FUSION
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability_family(120)
+        ):
+            return
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            B12xMxfp8LinearKernel,
+        )
+
+        def _b12x_mxfp8_unpadded_in_features(
+            linear: torch.nn.Module | None,
+        ) -> int | None:
+            if (
+                linear is None
+                or getattr(linear, "bias", None) is not None
+                or getattr(linear, "requires_unquantized_input", False)
+            ):
+                return None
+            packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
+            kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
+            in_feat = int(getattr(packed, "in_features", 0))
+            padded_in = int(getattr(packed, "padded_in_features", 0))
+            if (
+                packed is not None
+                and type(kernel) is B12xMxfp8LinearKernel
+                and in_feat > 0
+                and in_feat == padded_in
+                and in_feat % 128 == 0
+            ):
+                return in_feat
+            return None
+
+        if (
+            self.g_proj is not None
+            and getattr(self.o_proj, "input_is_parallel", True)
+            and _b12x_mxfp8_unpadded_in_features(self.o_proj) is not None
+        ):
+            self.o_proj.prequantized_input = True
+            self._can_fuse_gate_o_proj_mxfp8 = True
+
+        if self.q_lora_rank is not None:
+            qkv_in = _b12x_mxfp8_unpadded_in_features(self.fused_qkv_a_proj)
+            if qkv_in is not None:
+                if (
+                    self.g_proj is not None
+                    and _b12x_mxfp8_unpadded_in_features(self.g_proj) == qkv_in
+                ):
+                    assert self.fused_qkv_a_proj is not None
+                    self.fused_qkv_a_proj.prequantized_input = True
+                    self.g_proj.prequantized_input = True
+                    self._can_share_qkv_g_mxfp8_input = True
+                if (
+                    self.is_sparse
+                    and not self.skip_topk
+                    and self.indexer is not None
+                    and getattr(self.indexer, "supports_precomputed_wkv", False)
+                ):
+                    wkv_linear = getattr(self.indexer, "wkv_index", None)
+                    wkv_weight = getattr(wkv_linear, "weight", None)
+                    if (
+                        isinstance(wkv_weight, torch.Tensor)
+                        and wkv_weight.is_cuda
+                        and wkv_weight.dtype == torch.bfloat16
+                        and wkv_weight.ndim == 2
+                        and int(wkv_weight.shape[1]) == qkv_in
+                    ):
+                        assert self.fused_qkv_a_proj is not None
+                        self.fused_qkv_a_proj.prequantized_input = True
+                        self._can_fuse_wkv_index_mxfp8_input = True
 
     def forward(
         self,
@@ -181,7 +260,12 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
         skip_o_proj: bool = False,
-    ) -> torch.Tensor:
+        *,
+        precomputed_qkv_lora: torch.Tensor | None = None,
+        precomputed_gate: torch.Tensor | None = None,
+        precomputed_wkv: torch.Tensor | None = None,
+        return_gate_with_skip_o_proj: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         q_c = None
         kv_lora = None
 
@@ -196,16 +280,72 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 "q_b_proj is required when q_lora_rank is not None"
             )
 
-            qkv_in = (
-                per_token_fp8_quant_pdl(hidden_states)
-                if hidden_states.ndim == 2
-                and hidden_states.stride(1) == 1
-                and can_pdl_fp8_token_quant(
-                    self.fused_qkv_a_proj, hidden_states.shape[1]
+            if precomputed_qkv_lora is not None:
+                qkv_lora = precomputed_qkv_lora
+            else:
+                use_shared_input_mxfp8 = (
+                    (
+                        self._can_share_qkv_g_mxfp8_input
+                        or self._can_fuse_wkv_index_mxfp8_input
+                    )
+                    and envs.VLLM_PREFILL_QUANT_FUSION
+                    and hidden_states.is_cuda
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.ndim == 2
+                    and hidden_states.stride(1) == 1
+                    and hidden_states.shape[1] % 128 == 0
+                    and not torch.compiler.is_compiling()
+                    and not envs.VLLM_BATCH_INVARIANT
                 )
-                else hidden_states
-            )
-            qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
+                if use_shared_input_mxfp8:
+                    from vllm.model_executor.kernels.linear.decode_gemv import (
+                        SM12X_DECODE_GEMV,
+                    )
+                    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (  # noqa: E501
+                        quantize_mxfp8_rows_swizzled_activation,
+                        quantize_mxfp8_rows_swizzled_with_linear,
+                    )
+
+                    if (
+                        hidden_states.shape[0] > SM12X_DECODE_GEMV.max_rows
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        if (
+                            self._can_fuse_wkv_index_mxfp8_input
+                            and self.indexer is not None
+                            and self.is_sparse
+                            and not self.skip_topk
+                        ):
+                            qkv_in, precomputed_wkv = (
+                                quantize_mxfp8_rows_swizzled_with_linear(
+                                    hidden_states,
+                                    self.indexer.wkv_index.weight,
+                                )
+                            )
+                        else:
+                            qkv_in = quantize_mxfp8_rows_swizzled_activation(
+                                hidden_states
+                            )
+                        qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
+                        if (
+                            self._can_share_qkv_g_mxfp8_input
+                            and self.g_proj is not None
+                        ):
+                            precomputed_gate = self.g_proj(qkv_in)[0]
+                        del qkv_in
+                    else:
+                        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+                else:
+                    qkv_in = (
+                        per_token_fp8_quant_pdl(hidden_states)
+                        if hidden_states.ndim == 2
+                        and hidden_states.stride(1) == 1
+                        and can_pdl_fp8_token_quant(
+                            self.fused_qkv_a_proj, hidden_states.shape[1]
+                        )
+                        else hidden_states
+                    )
+                    qkv_lora = self.fused_qkv_a_proj(qkv_in)[0]
             q_c, kv_lora = qkv_lora.split(
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
@@ -276,7 +416,16 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             )
 
         if self.indexer and self.is_sparse and not self.skip_topk:
-            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+            if precomputed_wkv is not None:
+                self.indexer(
+                    hidden_states,
+                    q_c,
+                    positions,
+                    self.indexer_rope_emb,
+                    precomputed_wkv=precomputed_wkv,
+                )
+            else:
+                self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
@@ -296,9 +445,51 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         )
 
         if self.g_proj is not None:
-            attn_out = attn_out * self.g_proj(hidden_states)[0].sigmoid()
+            gate = (
+                precomputed_gate
+                if precomputed_gate is not None
+                else self.g_proj(hidden_states)[0]
+            )
+            if skip_o_proj and return_gate_with_skip_o_proj:
+                return attn_out, gate
+            if (
+                not skip_o_proj
+                and self._can_fuse_gate_o_proj_mxfp8
+                and envs.VLLM_PREFILL_QUANT_FUSION
+                and attn_out.is_cuda
+                and gate.is_cuda
+                and attn_out.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and attn_out.ndim == 2
+                and gate.shape == attn_out.shape
+                and attn_out.stride(1) == 1
+                and gate.stride(1) == 1
+                and attn_out.shape[1] % 128 == 0
+                and not torch.compiler.is_compiling()
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                from vllm.model_executor.kernels.linear.decode_gemv import (
+                    SM12X_DECODE_GEMV,
+                )
+                from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (  # noqa: E501
+                    gate_sigmoid_mul_mxfp8_swizzled,
+                    is_gate_sigmoid_mul_mxfp8_swizzled_warmed,
+                )
+
+                if attn_out.shape[0] > SM12X_DECODE_GEMV.max_rows and (
+                    not torch.cuda.is_current_stream_capturing()
+                    or is_gate_sigmoid_mul_mxfp8_swizzled_warmed(
+                        attn_out.device, attn_out.shape[1]
+                    )
+                ):
+                    return self.o_proj(
+                        gate_sigmoid_mul_mxfp8_swizzled(attn_out, gate)
+                    )[0]
+            attn_out = attn_out * gate.sigmoid()
 
         if skip_o_proj:
+            if return_gate_with_skip_o_proj:
+                return attn_out, None
             return attn_out
         o_in = (
             per_token_fp8_quant_pdl(attn_out)

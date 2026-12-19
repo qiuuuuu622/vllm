@@ -134,6 +134,85 @@ def _is_retargeted_replay_error(exc: BaseException) -> bool:
     return "cudaGraphExecMemcpyNodeSetParams1D" in msg or "cudaErrorInvalidValue" in msg
 
 
+def _probe_sharded_retarget_host_only(
+    runtime: Any,
+    dtype: torch.dtype,
+    device: torch.device,
+    world_size: int,
+) -> bool:
+    """Host-only probe of `cudaGraphExecMemcpyNodeSetParams1D` on prepared
+    sharded replay rings without launching any GPU graph or collective.
+
+    Returns True if retargeting failed and sharded eager replay must be
+    disabled across all ranks.
+    """
+    replays_map = getattr(runtime, "_sharded_replays", None)
+    if not isinstance(replays_map, dict):
+        return False
+    replays = replays_map.get(dtype)
+    if not replays:
+        return False
+    try:
+        import cuda.bindings.runtime as cudart
+    except ImportError:
+        return False
+
+    cap, rs_ring, ag_ring = replays[0]
+    if not isinstance(cap, int) or cap <= 0:
+        return False
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    shard_bytes = cap * elem_size
+    probe_buf = torch.zeros(cap * max(1, world_size), dtype=dtype, device=device)
+    probe_ptr = probe_buf.data_ptr()
+    kind = cudart.cudaMemcpyKind.cudaMemcpyDefault
+
+    for ring in (ag_ring, rs_ring):
+        exec_handle = getattr(ring, "_exec", None)
+        nodes = getattr(ring, "_nodes", None)
+        if exec_handle is None or not nodes:
+            continue
+        send_role = getattr(ring, "SEND", 0)
+        fixed_role = getattr(ring, "FIXED", 2)
+        target = next(
+            (n for n in nodes if n[1] == send_role and n[4] > 0),
+            next((n for n in nodes if n[1] == fixed_role and n[4] > 0), None),
+        )
+        if target is None:
+            continue
+        node, role, chunk, offset, capacity, fixed, fixed_src = target
+        nbytes = min(max(shard_bytes - offset, 0), capacity)
+        if nbytes <= 0:
+            continue
+        if role == send_role:
+            dst = fixed
+            src = probe_ptr + chunk * shard_bytes + offset
+        else:
+            dst = fixed
+            src = fixed_src
+        try:
+            res = cudart.cudaGraphExecMemcpyNodeSetParams1D(
+                exec_handle, node, dst, src, nbytes, kind
+            )
+            err = res[0] if isinstance(res, tuple) else res
+            if int(err) != 0:
+                logger.warning_once(
+                    "PCIe DMA ring host retarget probe returned CUDA error %s; "
+                    "will disable sharded eager replay across ranks.",
+                    err,
+                )
+                return True
+        except RuntimeError as exc:
+            if not _is_retargeted_replay_error(exc):
+                raise
+            logger.warning_once(
+                "PCIe DMA ring host retarget probe failed (%s); "
+                "will disable sharded eager replay across ranks.",
+                exc,
+            )
+            return True
+    return False
+
+
 def resolve_pcie_dma_max_bytes(
     vllm_config: Any | None = None,
     *,
@@ -463,6 +542,20 @@ class PcieDmaRing:
                     torch.bfloat16, plan=self.plan, shard_elements=shard_sizes
                 )
         torch.accelerator.synchronize(device)
+        if shard_sizes:
+            local_replay_failed = _probe_sharded_retarget_host_only(
+                self.runtime, torch.bfloat16, device, self.world_size
+            )
+            gathered_failures: list[bool] = [False] * self.world_size
+            dist.all_gather_object(gathered_failures, local_replay_failed, group=group)
+            if any(gathered_failures):
+                self._disable_sharded_eager_replay = True
+                logger.warning_once(
+                    "PCIe DMA ring disabled sharded eager replay unanimously "
+                    "across all %d ranks (probe failures=%s).",
+                    self.world_size,
+                    gathered_failures,
+                )
         self.stream = torch.cuda.Stream(device=device, priority=_RING_STREAM_PRIORITY)
         self.disabled = False
         _register_active_dma_ring(self)
@@ -624,11 +717,43 @@ class PcieDmaRing:
         pieces = getattr(rt, "_pieces_override", None)
         if pieces is None:
             pieces = _parse_b12x_int_env("B12X_PCIE_DMA_PIECES", 0)
+        eager_epoch = getattr(rt, "eager_epoch_enabled", None)
+        if eager_epoch is None:
+            eager_epoch = (
+                os.getenv("B12X_PCIE_DMA_EAGER_EPOCH", "0").strip().lower()
+                not in ("", "0", "false", "off", "no")
+            )
+        eager_skip_piece_event = getattr(rt, "eager_skip_piece_event", None)
+        if eager_skip_piece_event is None:
+            eager_skip_piece_event = (
+                os.getenv("B12X_PCIE_DMA_EAGER_SKIP_PIECE_EVENT", "0").strip().lower()
+                not in ("", "0", "false", "off", "no")
+            )
+        bidir_ring = getattr(rt, "bidir_ring_enabled", None)
+        if bidir_ring is None:
+            bidir_ring = getattr(rt, "_bidir_ring_enabled", None)
+        if bidir_ring is None:
+            bidir_ring = (
+                os.getenv("B12X_PCIE_DMA_BIDIR_RING", "0").strip().lower()
+                not in ("", "0", "false", "off", "no")
+            )
+        bidir_min_wire_bytes = getattr(rt, "_bidir_min_wire_bytes", None)
+        if bidir_min_wire_bytes is None:
+            raw_bidir_mb = os.getenv("B12X_PCIE_DMA_BIDIR_MIN_WIRE_MB", "4").strip()
+            try:
+                mb = float(raw_bidir_mb)
+                bidir_min_wire_bytes = int(mb * 1024 * 1024) if mb >= 0 else 4 << 20
+            except ValueError:
+                bidir_min_wire_bytes = 4 << 20
         return {
             "topology_mode": str(topo),
             "hier_auto_max_wire_bytes": int(hier_cap),
             "stream_memops_mode": memops,
             "pieces": int(pieces),
+            "eager_epoch": bool(eager_epoch),
+            "eager_skip_piece_event": bool(eager_skip_piece_event),
+            "bidir_ring": bool(bidir_ring),
+            "bidir_min_wire_bytes": int(bidir_min_wire_bytes) if bidir_ring else 0,
         }
 
     def dispatch_signature(self) -> str:
@@ -652,6 +777,12 @@ class PcieDmaRing:
             )
         else:
             sig += f":t={topo}:{hier_cap}:{memops}:{pieces}"
+        if tf["eager_epoch"]:
+            sig += ":ep1"
+        if tf["eager_skip_piece_event"]:
+            sig += ":spe1"
+        if tf["bidir_ring"]:
+            sig += f":bd1:{tf['bidir_min_wire_bytes']}"
         return sig
 
     def calibration_points(self, row_numel: int, max_rows: int) -> list[int]:
@@ -850,10 +981,31 @@ class PcieDmaRing:
             buffers.clear()
         self.curves = curves
 
+    def supports_lossless_reduce_scatter(self) -> bool:
+        """Whether this ring can run lossless BF16 reduce-scatter even if
+        ``rs_codec`` is compressed."""
+        if self.disabled or self.runtime is None:
+            return False
+        if not self.rs_codec:
+            return True
+        if not hasattr(self, "_rs_accepts_compressed_kw"):
+            import inspect
+
+            try:
+                sig = inspect.signature(self.runtime.reduce_scatter)
+                self._rs_accepts_compressed_kw = "compressed" in sig.parameters
+            except (TypeError, ValueError):
+                self._rs_accepts_compressed_kw = False
+        return bool(self._rs_accepts_compressed_kw)
+
     def reduce_scatter(
-        self, inp: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        compressed: bool | None = None,
     ) -> torch.Tensor:
-        """Dim-0 BF16 reduce-scatter (BF16 or block-INT8 wire codec)."""
+        """Dim-0 BF16 reduce-scatter (BF16 or compressed wire codec)."""
         assert self.runtime is not None
         if inp.dim() < 1 or inp.shape[0] % self.world_size != 0:
             raise ValueError(
@@ -862,7 +1014,17 @@ class PcieDmaRing:
             )
         if out is None:
             out = inp.new_empty((inp.shape[0] // self.world_size, *inp.shape[1:]))
-        return self._run_sharded(self.runtime.reduce_scatter, inp, out)
+        extra_kwargs: dict[str, Any] = {}
+        if self.rs_codec and compressed is not None:
+            if not self.supports_lossless_reduce_scatter():
+                raise TypeError(
+                    "Underlying FlashInfer PCIe DMA runtime.reduce_scatter does not "
+                    "accept compressed= override"
+                )
+            extra_kwargs["compressed"] = bool(compressed)
+        return self._run_sharded(
+            self.runtime.reduce_scatter, inp, out, extra_kwargs=extra_kwargs
+        )
 
     def all_gather(
         self,
@@ -886,6 +1048,178 @@ class PcieDmaRing:
         )
         return self._run_sharded(
             self.runtime.all_gather, inp, out, extra_kwargs=extra_kwargs
+        )
+
+    def supports_streamed_ag_mxfp8_bf16_dual(self) -> bool:
+        """Whether the underlying FlashInfer runtime supports single-pass dual
+        ``FP4 -> (MXFP8 swizzled + BF16)`` and 3D cyclic buffers in
+        ``all_gather_ring_streamed``."""
+        if self.disabled or self.runtime is None:
+            return False
+        if not hasattr(self, "_ag_streamed_supports_dual"):
+            import inspect
+
+            supported = False
+            try:
+                can_fn = getattr(self.runtime, "can_stream_flat_ring_ag", None)
+                ag_fn = getattr(self.runtime, "all_gather_ring_streamed", None)
+                if callable(can_fn) and callable(ag_fn):
+                    supported = (
+                        "mxfp8_bf16_dual" in inspect.signature(can_fn).parameters
+                        and "bf16_out" in inspect.signature(ag_fn).parameters
+                    )
+            except (TypeError, ValueError):
+                supported = False
+            self._ag_streamed_supports_dual = supported
+        return bool(self._ag_streamed_supports_dual)
+
+    def supports_streamed_ag_cyclic_mxfp8(self) -> bool:
+        """Whether ``all_gather_ring_streamed`` accepts 3D cyclic
+        ``(num_slots, shard_rows, cols)`` MXFP8 staging buffers without
+        silently bypassing an active bidirectional ring."""
+        if not self.supports_streamed_ag_mxfp8_bf16_dual():
+            return False
+        rt_check = getattr(self.runtime, "supports_streamed_ag_cyclic_mxfp8", None)
+        if callable(rt_check):
+            return bool(rt_check())
+        return not bool(getattr(self.runtime, "_bidir_ring_enabled", False))
+
+    def can_stream_ring_hop_ag(
+        self,
+        inp: torch.Tensor,
+        *,
+        mxfp8_direct: bool = False,
+        mxfp8_bf16_dual: bool = False,
+        min_shard_rows: int = 1024,
+    ) -> bool:
+        """Whether ``all_gather_ring_streamed`` can overlap flat-ring AG hops
+        with compute on ``inp``."""
+        rt = self.runtime
+        if (
+            self.disabled
+            or rt is None
+            or not hasattr(rt, "all_gather_ring_streamed")
+            or not hasattr(rt, "can_stream_flat_ring_ag")
+            or _is_stream_capturing(inp)
+            or not inp.is_cuda
+            or inp.dtype != torch.bfloat16
+            or inp.ndim != 2
+            or int(inp.shape[0]) < int(min_shard_rows)
+            or not self.supports_sharded(
+                inp, inp.numel() * self.world_size, min_bytes=self.sharded_min_bytes
+            )
+        ):
+            return False
+        if mxfp8_bf16_dual:
+            if not self.supports_streamed_ag_mxfp8_bf16_dual():
+                return False
+            return bool(
+                rt.can_stream_flat_ring_ag(
+                    inp.numel(),
+                    inp.dtype,
+                    cols=int(inp.shape[1]),
+                    mxfp8_direct=True,
+                    mxfp8_bf16_dual=True,
+                )
+            )
+        return bool(
+            rt.can_stream_flat_ring_ag(
+                inp.numel(),
+                inp.dtype,
+                cols=int(inp.shape[1]),
+                mxfp8_direct=mxfp8_direct,
+            )
+        )
+
+    def can_stream_ring_hop_rs(
+        self,
+        shard_rows: int,
+        cols: int,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device | None = None,
+        min_shard_rows: int = 1024,
+        compressed: bool | None = None,
+    ) -> bool:
+        """Whether ``reduce_scatter_ring_streamed`` can overlap chunk production
+        with flat-ring RS hops."""
+        rt = self.runtime
+        if (
+            self.disabled
+            or rt is None
+            or not hasattr(rt, "reduce_scatter_ring_streamed")
+            or not hasattr(rt, "can_stream_flat_ring_rs")
+            or torch.cuda.is_current_stream_capturing()
+            or dtype != torch.bfloat16
+            or (device is not None and device != self.device)
+            or int(shard_rows) < int(min_shard_rows)
+            or int(cols) <= 0
+        ):
+            return False
+        shard_elems = int(shard_rows) * int(cols)
+        full_numel = shard_elems * self.world_size
+        if not (
+            self.sharded_min_bytes > 0
+            and self.sharded_min_bytes <= full_numel * 2 <= self.max_numel * 2
+            and full_numel % (self.world_size * 8) == 0
+        ):
+            return False
+        return bool(
+            rt.can_stream_flat_ring_rs(
+                shard_elems,
+                dtype,
+                cols=int(cols),
+                compressed=compressed,
+            )
+        )
+
+    def all_gather_ring_streamed(
+        self,
+        inp: torch.Tensor,
+        *,
+        on_chunk_ready: Callable[..., Any],
+        out: torch.Tensor | None = None,
+        mxfp8_codes: torch.Tensor | None = None,
+        mxfp8_scales: torch.Tensor | None = None,
+        bf16_out: torch.Tensor | None = None,
+        compressed: bool | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run eager flat-ring streamed all-gather on ``self.stream`` while
+        invoking ``on_chunk_ready`` on the caller's compute stream per hop."""
+        assert self.runtime is not None
+        extra_kwargs: dict[str, Any] = {}
+        if bf16_out is not None:
+            extra_kwargs["bf16_out"] = bf16_out
+        return self.runtime.all_gather_ring_streamed(
+            inp,
+            plan=self.plan,
+            on_chunk_ready=on_chunk_ready,
+            comm_stream=self.stream,
+            out=out,
+            mxfp8_codes=mxfp8_codes,
+            mxfp8_scales=mxfp8_scales,
+            compressed=compressed,
+            **extra_kwargs,
+        )
+
+    def reduce_scatter_ring_streamed(
+        self,
+        out: torch.Tensor,
+        *,
+        produce_chunk: Callable[[int, torch.Tensor], Any],
+        slot_bufs: torch.Tensor | None = None,
+        compressed: bool | None = None,
+    ) -> torch.Tensor:
+        """Run eager flat-ring streamed reduce-scatter on ``self.stream`` while
+        invoking ``produce_chunk`` on the caller's compute stream per hop."""
+        assert self.runtime is not None
+        return self.runtime.reduce_scatter_ring_streamed(
+            out,
+            plan=self.plan,
+            produce_chunk=produce_chunk,
+            comm_stream=self.stream,
+            slot_bufs=slot_bufs,
+            compressed=compressed,
         )
 
     def supports_ragged_sharded(self) -> bool:
@@ -1049,6 +1383,15 @@ class PcieDmaRing:
                 op(inp, plan=self.plan, out=out, **kw)
             except RuntimeError as exc:
                 if not _is_retargeted_replay_error(exc):
+                    raise
+                if getattr(self.runtime, "eager_epoch_enabled", False):
+                    logger.error(
+                        "PCIe DMA ring retargeted graph replay failed while "
+                        "eager_epoch is enabled (%s); refusing single-rank "
+                        "fallback to native eager launches to avoid cross-rank "
+                        "bank deadlock.",
+                        exc,
+                    )
                     raise
                 logger.warning_once(
                     "PCIe DMA ring retargeted graph replay failed (%s); "

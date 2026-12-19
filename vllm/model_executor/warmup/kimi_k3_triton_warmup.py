@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.scheduler import (
     estimate_shape_compile_weight,
@@ -100,6 +101,80 @@ def _warm_attn_res(worker: Worker) -> None:
             eps=eps,
             output_norm_eps=eps if apply_output_norm else 0.0,
         )
+
+    if (
+        (envs.VLLM_KIMI_K3_ATTN_RES_7168 or envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE)
+        and dtype == torch.bfloat16
+        and hidden_size % 128 == 0
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    ):
+        from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+            _ATTN_RES_SM120_MIN_TOKENS,
+            attn_res_with_mxfp8,
+        )
+
+        # Warm the SM120 prefill specializations (M >= 256) so the first large
+        # prefill step does not pay staggered per-rank Triton JIT across TP/EP.
+        prefill_m = _ATTN_RES_SM120_MIN_TOKENS
+        p_pre = torch.zeros((prefill_m, hidden_size), dtype=dtype, device=device)
+        d_pre = torch.zeros_like(p_pre)
+        b_pre = torch.zeros(
+            (prefill_m, max_blocks, hidden_size),
+            dtype=dtype,
+            device=device,
+        )
+        sm120_profiles: list[tuple[int, bool, int, bool, bool]] = []
+        if envs.VLLM_KIMI_K3_ATTN_RES_7168 and hidden_size == 7168:
+            # Layer 0 pre-attn starts with hidden_states=None (has_delta=False)
+            # and writes block 0.
+            sm120_profiles.append((0, False, 0, True, False))
+            for nb in range(0, max_blocks + 1):
+                sm120_profiles.append((nb, True, -1, True, False))
+                sm120_profiles.append((nb, False, -1, True, False))
+                if 0 < nb < max_blocks:
+                    sm120_profiles.append((nb, True, nb, True, False))
+            sm120_profiles.append((max_blocks, True, -1, False, False))
+        if envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE:
+            for nb in range(1, max_blocks + 1):
+                sm120_profiles.append((nb, True, -1, True, True))
+                sm120_profiles.append((nb, False, -1, True, True))
+        for (
+            num_blocks,
+            has_delta,
+            block_write_idx,
+            apply_output_norm,
+            fuse_mxfp8,
+        ) in schedule_warmup_items_for_rank(
+            tuple(sm120_profiles),
+            weight_fn=estimate_shape_compile_weight,
+        ):
+            if fuse_mxfp8:
+                attn_res_with_mxfp8(
+                    p_pre,
+                    d_pre if has_delta else None,
+                    b_pre,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                )
+            else:
+                attn_res(
+                    p_pre,
+                    d_pre if has_delta else None,
+                    b_pre,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                )
 
 
 def _warm_recurrent_kda(

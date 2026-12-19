@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -932,10 +933,74 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 self.gemm_rs_ar = gemm_rs_ar
             else:
                 gemm_rs_ar.warn_incompatible_projection()
+        self._can_fuse_o_norm_o_proj_mxfp8 = False
+        self._can_fuse_in_proj_mxfp8 = False
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    def process_weights_after_loading(self) -> None:
+        self._can_fuse_o_norm_o_proj_mxfp8 = False
+        self._can_fuse_in_proj_mxfp8 = False
+        if (
+            not envs.VLLM_PREFILL_QUANT_FUSION
+            or self.gemm_rs_ar is not None
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability_family(120)
+        ):
+            return
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            B12xMxfp8LinearKernel,
+        )
+
+        # Detect whether in_proj_qkvgfab can consume prequantized MXFP8 rows
+        # directly (used only when VLLM_KIMI_K3_RING_HOP_OVERLAP=1).
+        if getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False):
+            in_proj = getattr(self, "in_proj_qkvgfab", None)
+            in_packed = getattr(in_proj, "b12x_mxfp8_packed_weight", None)
+            in_kernel = getattr(getattr(in_proj, "quant_method", None), "kernel", None)
+            in_feat = int(getattr(in_packed, "in_features", 0))
+            in_padded = int(getattr(in_packed, "padded_in_features", 0))
+            hidden_size = int(getattr(self, "hidden_size", 0))
+            if (
+                in_proj is not None
+                and in_packed is not None
+                and type(in_kernel) is B12xMxfp8LinearKernel
+                and getattr(in_proj, "bias", None) is None
+                and not getattr(in_proj, "requires_unquantized_input", False)
+                and in_feat == hidden_size
+                and in_feat == in_padded
+                and in_feat > 0
+                and in_feat % 128 == 0
+            ):
+                in_proj.prequantized_input = True
+                self._can_fuse_in_proj_mxfp8 = True
+
+        if (
+            self.head_dim != 128
+            or self.o_norm.bias is not None
+            or self.o_norm.weight is None
+            or self.o_norm.activation not in ("sigmoid", "silu", "swish")
+            or getattr(self.o_proj, "bias", None) is not None
+            or not getattr(self.o_proj, "input_is_parallel", True)
+            or getattr(self.o_proj, "requires_unquantized_input", False)
+        ):
+            return
+
+        packed = getattr(self.o_proj, "b12x_mxfp8_packed_weight", None)
+        o_kernel = getattr(getattr(self.o_proj, "quant_method", None), "kernel", None)
+        o_in = int(getattr(packed, "in_features", 0))
+        o_padded_in = int(getattr(packed, "padded_in_features", 0))
+        if (
+            packed is not None
+            and type(o_kernel) is B12xMxfp8LinearKernel
+            and o_in == self.local_num_heads * self.head_dim
+            and o_in == o_padded_in
+            and o_in % 128 == 0
+        ):
+            self.o_proj.prequantized_input = True
+            self._can_fuse_o_norm_o_proj_mxfp8 = True
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
@@ -985,24 +1050,108 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             g1 = self.f_b_proj(f_a)[0]
 
         beta = beta.unsqueeze(0)
-        g1 = rearrange(g1, "n (h d) -> 1 n h d", d=self.head_dim)
-        g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
+        g1 = g1.reshape(1, num_tokens, self.local_num_heads, self.head_dim)
+        g2 = g_proj_states.reshape(num_tokens, self.local_num_heads, self.head_dim)
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._forward(
+        fuse_o_norm_mxfp8 = False
+        if (
+            self._can_fuse_o_norm_o_proj_mxfp8
+            and envs.VLLM_PREFILL_QUANT_FUSION
+            and self.gemm_rs_ar is None
+            and core_attn_out.is_cuda
+            and g2.is_cuda
+            and core_attn_out.dtype == torch.bfloat16
+            and g2.dtype == torch.bfloat16
+            and g2.ndim == 3
+            and g2.stride(2) == 1
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            from vllm.model_executor.kernels.linear.decode_gemv import (
+                SM12X_DECODE_GEMV,
+            )
+
+            fuse_o_norm_mxfp8 = (
+                num_tokens > SM12X_DECODE_GEMV.max_rows
+                and not torch.cuda.is_current_stream_capturing()
+            )
+        skipped_o_norm_tokens = self._forward(
             mixed_qkv=mixed_qkv,
             g1=g1,
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
+            skip_o_norm=fuse_o_norm_mxfp8,
         )
-        core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
+        if skipped_o_norm_tokens is not None:
+            from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (  # noqa: E501
+                rms_norm_gated_mxfp8_swizzled,
+            )
+
+            assert self.o_norm.weight is not None
+            o_in = rms_norm_gated_mxfp8_swizzled(
+                core_attn_out[0],
+                g2,
+                self.o_norm.weight,
+                self.o_norm.eps,
+                activation=self.o_norm.activation,
+                num_valid_tokens=skipped_o_norm_tokens,
+            )
+            return self.o_proj(o_in)[0]
+        core_attn_out = core_attn_out.reshape(num_tokens, self.local_projection_size)
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(core_attn_out):
             return self.gemm_rs_ar.apply(core_attn_out, self.o_proj)
         return self.o_proj(core_attn_out)[0]
+
+    def forward_preprojected_core(
+        self,
+        projected_qkvgfab: torch.Tensor,
+        g1_flat: torch.Tensor,
+        *,
+        skip_o_norm: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, int | None]:
+        """Run KDA conv1d + recurrence from precomputed ``in_proj_qkvgfab`` and
+        ``f_b_proj`` outputs, returning ``(core_attn_out, g2, skipped_o_norm_tokens)``
+        so callers can pipeline ``(o_norm + o_proj)`` with reduce-scatter hops."""
+        num_tokens = int(projected_qkvgfab.size(0))
+        split_sizes = [
+            3 * self.local_projection_size,
+            self.local_projection_size,
+            self.head_dim,
+            self.local_num_heads,
+        ]
+        if self.in_proj_padding:
+            split_sizes.append(self.in_proj_padding)
+        projected = projected_qkvgfab.split(split_sizes, dim=-1)
+        mixed_qkv, g_proj_states, _f_a, beta = projected[:4]
+        beta = beta.unsqueeze(0)
+        g1 = g1_flat.reshape(1, num_tokens, self.local_num_heads, self.head_dim)
+        g2 = g_proj_states.reshape(num_tokens, self.local_num_heads, self.head_dim)
+        core_attn_out = torch.empty(
+            (1, num_tokens, self.local_num_heads, self.head_dim),
+            dtype=projected_qkvgfab.dtype,
+            device=projected_qkvgfab.device,
+        )
+        skipped_o_norm_tokens = self._forward(
+            mixed_qkv=mixed_qkv,
+            g1=g1,
+            g2=g2,
+            beta=beta,
+            core_attn_out=core_attn_out,
+            skip_o_norm=skip_o_norm,
+        )
+        if (
+            skipped_o_norm_tokens is None
+            and get_forward_context().attn_metadata is None
+        ):
+            # Dummy/profile runs leave core_attn_out unwritten; zero it so
+            # downstream streamed o_proj + FP4 RS never consumes uninitialized NaNs.
+            core_attn_out.zero_()
+        return core_attn_out, g2, skipped_o_norm_tokens
 
     def _recoverssm_verify(
         self,
@@ -1100,11 +1249,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+        skip_o_norm: bool = False,
+    ) -> int | None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
         if attn_metadata_raw is None:
-            return
+            return None
 
         from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
             chunk_kda_with_fused_gate,
@@ -1115,7 +1265,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
-            return
+            return None
         assert isinstance(attn_metadata_narrowed, KimiK3KDAMetadata)
         m = attn_metadata_narrowed
         has_initial_state = m.has_initial_state
@@ -1171,7 +1321,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 norm_eps=self.o_norm.eps,
                 output=core_attn_out[:, :num_actual_tokens],
             )
-            return
+            return None
 
         if (
             self.kda_decode_backend != "triton"
@@ -1218,7 +1368,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     norm_weight=self.decode_norm_weight,
                     norm_eps=self.o_norm.eps,
                 )
-            return
+            return None
 
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
@@ -1378,10 +1528,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
                     k_ns = _prefill_conv(k_ns, k_conv_state, k_conv_weight)
                     v_ns = _prefill_conv(v_ns, v_conv_state, v_conv_weight)
-                q_ns, k_ns, v_ns = (
-                    rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
-                    for x in (q_ns, k_ns, v_ns)
-                )
+                n_ns = q_ns.size(0)
+                q_ns = q_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                k_ns = k_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                v_ns = v_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
 
                 assert non_spec_state_indices_tensor is not None
                 assert has_initial_state is not None
@@ -1614,6 +1764,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 ]
         else:
             assert core_attn_out_spec is not None
+        if skip_o_norm:
+            return int(num_actual_tokens)
         # Triton normalizes in place, so this is a self-copy with no device
         # work. Keep it for the out-of-place native implementation.
         core_attn_out.copy_(self.o_norm(core_attn_out, g2))
+        return None

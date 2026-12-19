@@ -586,6 +586,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
 
     _chunk_pipeline_accumulate_shared_output: bool = False
     _chunk_pipeline_defer_last_combine: bool = False
+    _chunk_pipeline_defer_separate_shared: bool = False
 
     _agrs_pipeline_combine_shared: bool = False
     _agrs_pipeline_defer_last_combine: bool = False

@@ -17,6 +17,7 @@ from vllm.utils.platform_utils import num_compute_units
 
 if TYPE_CHECKING:
     from humming import dtypes as dtypes
+    from humming.config import ComputeConfig as ComputeConfig
     from humming.config import GemmType as GemmType
     from humming.config import InputQuantizationMode as InputQuantizationMode
     from humming.config import LayerConfig as LayerConfig
@@ -73,6 +74,7 @@ if TYPE_CHECKING:
 _EXPORTS: dict[str, str] = {
     "dtypes": "humming.dtypes",
     "DataType": "humming.dtypes:DataType",
+    "ComputeConfig": "humming.config:ComputeConfig",
     "GemmType": "humming.config:GemmType",
     "LayerConfig": "humming.config:LayerConfig",
     "WeightScaleType": "humming.config:WeightScaleType",

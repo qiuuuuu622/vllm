@@ -697,6 +697,8 @@ def _try_cublas_grouped_dense_gemm(
     out_dtype: torch.dtype,
     stream: Any = None,
     return_mxfp8_mma: bool = False,
+    out: torch.Tensor | None = None,
+    min_m: int | None = None,
 ) -> torch.Tensor | QuantizedActivation | None:
     """Large-M zero-copy 2-stream cuBLASLt fast path for grouped MXFP8 BMM.
 
@@ -714,7 +716,8 @@ def _try_cublas_grouped_dense_gemm(
         or _ATEN_SCALED_MM_V2_OUT is None
     ):
         return None
-    if tokens < _CUBLAS_BMM_MIN_M or (
+    eff_min_m = _CUBLAS_BMM_MIN_M if min_m is None else int(min_m)
+    if tokens < eff_min_m or (
         (tokens % 16) != 0 and not _cublas_unaligned_m_enabled()
     ):
         return None
@@ -854,9 +857,22 @@ def _try_cublas_grouped_dense_gemm(
             return None
     else:
         stripe_scratch = None
-        out_buf = torch.empty((m_exec, g_count, n_dim), dtype=out_dtype, device=device)
-        if (out_buf.data_ptr() % 16) != 0:
-            return None
+        if (
+            out is not None
+            and out.is_cuda
+            and out.device == device
+            and out.dtype == out_dtype
+            and out.shape == (m_exec, g_count, n_dim)
+            and out.is_contiguous()
+            and (out.data_ptr() % 16) == 0
+        ):
+            out_buf = out
+        else:
+            out_buf = torch.empty(
+                (m_exec, g_count, n_dim), dtype=out_dtype, device=device
+            )
+            if (out_buf.data_ptr() % 16) != 0:
+                return None
 
     dev_idx = (
         device.index
@@ -1266,6 +1282,69 @@ def _run_grouped_dense_gemm(
         stream=stream,
         return_mxfp8_mma=return_mxfp8_mma,
     )
+
+
+def try_cublas_grouped_mxfp8_bmm(
+    packed: PackedGroupedMxfp8Weight,
+    x: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    stream: Any = None,
+) -> torch.Tensor | None:
+    """Run `[T, G, K]` BF16 activations strictly on the 2-stream cuBLASLt
+    grouped MXFP8 path (`T >= _CUBLAS_MXFP8_MIN_M`), returning `None` before
+    quantizing activations if any guard fails so callers fall back directly to
+    BF16 `torch.bmm` without invoking un-warmed CuTe-DSL JIT kernels."""
+    assert x.ndim == 3 and x.shape[1] == packed.num_groups
+    assert x.shape[2] == packed.in_features
+    tokens = int(x.shape[0])
+    if (
+        tokens < _CUBLAS_MXFP8_MIN_M
+        or ((tokens % 16) != 0 and not _cublas_unaligned_m_enabled())
+        or not _CUBLAS_MXFP8_AVAILABLE
+        or _E8M0_DTYPE is None
+        or _SCALING_TYPE is None
+        or _SWIZZLE_TYPE is None
+        or _ATEN_SCALED_MM_V2_OUT is None
+        or packed.num_groups < 2
+        or (packed.in_features % 128) != 0
+        or (packed.out_features % 128) != 0
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or envs.VLLM_BATCH_INVARIANT
+        or dbo_enabled()
+    ):
+        return None
+    wo = get_b12x_wo_mxfp8()
+    if wo is None:
+        return None
+    x_c = x.contiguous()
+    x_q = None
+    if (
+        tokens >= _m16_zeropad_bmm_min_tokens()
+        and (tokens % 16) != 0
+        and _m16_zeropad_enabled()
+    ):
+        x_q = _quantize_wo_a_input_mxfp8_padded(wo, x_c, (tokens + 15) & ~15)
+    if x_q is None:
+        x_q = wo.quantize_wo_a_input_mxfp8(x_c)
+    res = _try_cublas_grouped_dense_gemm(
+        x_q,
+        packed,
+        tokens=tokens,
+        out_dtype=x.dtype,
+        stream=stream,
+        out=out,
+        min_m=_CUBLAS_MXFP8_MIN_M,
+    )
+    if not isinstance(res, torch.Tensor):
+        return None
+    if out is not None and res is not out:
+        out.copy_(res)
+        return out
+    return res
 
 
 def apply_grouped_mxfp8_bmm(

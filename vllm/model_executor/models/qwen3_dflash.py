@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import regex as re
 import torch
@@ -10,11 +10,13 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen3Config
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -38,6 +40,7 @@ from vllm.model_executor.utils import (
     copy_weight_,
     refill_derived,
 )
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
@@ -62,6 +65,69 @@ logger = init_logger(__name__)
 
 
 _SLIDING_ATTENTION = "sliding_attention"
+_SPLIT_CONTEXT_ROWS_MIN_TOKENS = 2048
+
+
+def _sp_all_gather_context_states(
+    local_normed: torch.Tensor,
+    full_num_tokens: int,
+) -> torch.Tensor:
+    """All-gather TP-sharded normalized context states, chunking rows when the
+    full buffer would exceed the PCIe DMA ring limit and fall back to NCCL."""
+    tp_group = get_tp_group()
+    tp_size = tp_group.world_size
+    if tp_size <= 1:
+        return local_normed[:full_num_tokens]
+    local_rows, hidden = local_normed.shape
+    full_bytes = local_normed.nbytes * tp_size
+    comm = getattr(tp_group, "device_communicator", None)
+    ring = getattr(comm, "pcie_dma_ring", None) if comm is not None else None
+    max_dma_bytes = (
+        int(ring.max_numel) * 2
+        if ring is not None and not getattr(ring, "disabled", False)
+        else None
+    )
+    if max_dma_bytes is None or full_bytes <= max_dma_bytes:
+        return sp_all_gather(local_normed.contiguous())[:full_num_tokens]
+    row_bytes_all_ranks = hidden * local_normed.element_size() * tp_size
+    max_local_rows = max(1, max_dma_bytes // row_bytes_all_ranks)
+    if max_local_rows >= 16:
+        max_local_rows = (max_local_rows // 16) * 16
+    gathered_full = torch.empty(
+        (tp_size * local_rows, hidden),
+        dtype=local_normed.dtype,
+        device=local_normed.device,
+    )
+    out_view = gathered_full.view(tp_size, local_rows, hidden)
+    for start in range(0, local_rows, max_local_rows):
+        end = min(start + max_local_rows, local_rows)
+        chunk = sp_all_gather(local_normed[start:end].contiguous())
+        out_view[:, start:end, :].copy_(chunk.view(tp_size, end - start, hidden))
+    return gathered_full[:full_num_tokens]
+
+
+def _maybe_dspark_fc_online_mxfp8_config(
+    quant_config: QuantizationConfig | None,
+    input_size: int,
+    output_size: int,
+) -> QuantizationConfig | None:
+    """Enable SM120 online MXFP8 for unquantized DSpark/DFlash `fc` when
+    `VLLM_KIMI_K3_DSPARK_TP_MXFP8=1` and dimensions are 128-aligned."""
+    if (
+        quant_config is not None
+        or not envs.VLLM_KIMI_K3_DSPARK_TP_MXFP8
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+        or (input_size % 128) != 0
+        or (output_size % 128) != 0
+    ):
+        return quant_config
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    return OnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
 
 
 def _is_mxfp8_linear(layer: nn.Module) -> bool:
@@ -446,6 +512,9 @@ class DFlashQwen3Model(nn.Module):
     # Maps module paths in the draft checkpoint's quantization exclusions to
     # this model's module paths.
     quant_config_mapper: WeightsMapper | None = None
+    # Class default for subclasses (e.g. Gemma4DSparkModel, MuseSparkDSparkModel)
+    # that skip DFlashQwen3Model.__init__.
+    split_context_rows: bool = False
 
     def __init__(
         self,
@@ -517,15 +586,23 @@ class DFlashQwen3Model(nn.Module):
                 for layer_idx in range(self.config.num_hidden_layers)
             ]
         )
+        self.split_context_rows = bool(
+            envs.VLLM_KIMI_K3_DSPARK_TP_MXFP8
+            and get_tensor_model_parallel_world_size() > 1
+        )
         if self.use_aux_hidden_state:
+            fc_input_size = _get_dflash_fc_input_size(vllm_config)
+            fc_quant_config = _maybe_dspark_fc_online_mxfp8_config(
+                self.quant_config,
+                fc_input_size,
+                self.config.hidden_size,
+            )
             self.fc = ReplicatedLinear(
-                input_size=_get_dflash_fc_input_size(
-                    vllm_config,
-                ),
+                input_size=fc_input_size,
                 output_size=self.config.hidden_size,
                 bias=False,
                 params_dtype=vllm_config.model_config.dtype,
-                quant_config=self.quant_config,
+                quant_config=fc_quant_config,
                 prefix=maybe_prefix(prefix, "fc"),
                 return_bias=False,
             )
@@ -692,17 +769,15 @@ class DFlashQwen3Model(nn.Module):
         )
         return normed_context_states
 
-    def _project_context_kv_token_major(
+    def _project_normalized_context_kv_token_major(
         self,
-        context_states: torch.Tensor,
+        normed_context_states: torch.Tensor,
         num_ctx: int,
         num_layers: int,
         num_kv_heads: int,
         head_dim: int,
     ) -> torch.Tensor:
-        """Context K/V of every layer, `[num_ctx, L, 2, nkv, hd]`."""
-        # --- Fused KV projection (one GEMM for all layers) ---
-        normed_context_states = self._normalize_context_states(context_states)
+        """Project already-normalized context states to `[num_ctx, L, 2, nkv, hd]`."""
         if self._fused_kv_weight is not None:
             all_kv_flat = F.linear(
                 normed_context_states, self._fused_kv_weight, self._fused_kv_bias
@@ -723,6 +798,21 @@ class DFlashQwen3Model(nn.Module):
                 )
             all_kv = torch.stack(layer_kv, dim=1)
         return all_kv
+
+    def _project_context_kv_token_major(
+        self,
+        context_states: torch.Tensor,
+        num_ctx: int,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+    ) -> torch.Tensor:
+        """Context K/V of every layer, `[num_ctx, L, 2, nkv, hd]`."""
+        # --- Fused KV projection (one GEMM for all layers) ---
+        normed_context_states = self._normalize_context_states(context_states)
+        return self._project_normalized_context_kv_token_major(
+            normed_context_states, num_ctx, num_layers, num_kv_heads, head_dim
+        )
 
     def _project_context_kv(
         self,
@@ -780,6 +870,8 @@ class DFlashQwen3Model(nn.Module):
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        *,
+        pre_normed: bool = False,
     ) -> None:
         """Precompute K/V for context states write them into each layer's KV cache.
 
@@ -798,7 +890,17 @@ class DFlashQwen3Model(nn.Module):
         hd = self._head_dim
         nkv = self._num_kv_heads
 
-        all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
+        if pre_normed:
+            all_kv = (
+                self._project_normalized_context_kv_token_major(
+                    context_states, num_ctx, L, nkv, hd
+                )
+                .permute(2, 1, 0, 3, 4)
+                .contiguous()
+            )
+            all_k, all_v = all_kv[0], all_kv[1]
+        else:
+            all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
         all_k_normed = self._normalize_context_k(all_k)
 
         self._apply_context_rope(all_k_normed, context_positions)
@@ -827,6 +929,85 @@ class DFlashQwen3Model(nn.Module):
                 all_v[i],
                 kv_cache,
                 slot_mapping,
+            )
+
+    @torch.inference_mode()
+    def store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor | Sequence[torch.Tensor],
+        context_positions: torch.Tensor,
+        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        *,
+        aux_is_sp_sharded: bool = False,
+    ) -> None:
+        """Project target aux hidden states and store draft context K/V.
+
+        When `split_context_rows` is active (or `aux_is_sp_sharded` is True),
+        each TP rank projects and normalizes only its row shard via `fc` +
+        `hidden_norm`, then all-gathers the normalized context states before
+        computing this rank's local KV heads.
+        """
+        num_tokens = int(context_positions.shape[0])
+        if num_tokens == 0:
+            return
+        can_pre_norm = (
+            type(self)._project_context_kv is DFlashQwen3Model._project_context_kv
+            and type(self)._project_context_kv_token_major
+            is DFlashQwen3Model._project_context_kv_token_major
+        )
+        use_row_split = aux_is_sp_sharded or (
+            can_pre_norm
+            and getattr(self, "split_context_rows", False)
+            and num_tokens >= _SPLIT_CONTEXT_ROWS_MIN_TOKENS
+        )
+        if not use_row_split:
+            aux_cat = (
+                torch.cat(list(aux_hidden_states), dim=-1)
+                if isinstance(aux_hidden_states, (list, tuple))
+                else aux_hidden_states
+            )
+            if self.use_aux_hidden_state:
+                context_states = self.fc(aux_cat.to(self.fc.params_dtype))
+            else:
+                context_states = aux_cat
+            self.precompute_and_store_context_kv(
+                context_states, context_positions, context_slot_mapping
+            )
+            return
+
+        if aux_is_sp_sharded:
+            local_aux = (
+                torch.cat(list(aux_hidden_states), dim=-1)
+                if isinstance(aux_hidden_states, (list, tuple))
+                else aux_hidden_states.contiguous()
+            )
+        elif isinstance(aux_hidden_states, (list, tuple)):
+            local_aux = torch.cat([sp_shard(h) for h in aux_hidden_states], dim=-1)
+        else:
+            local_aux = sp_shard(aux_hidden_states).contiguous()
+
+        if self.use_aux_hidden_state:
+            local_ctx = self.fc(local_aux.to(self.fc.params_dtype))
+        else:
+            local_ctx = local_aux
+        if can_pre_norm:
+            local_normed = self._normalize_context_states(local_ctx)
+            normed_context_states = _sp_all_gather_context_states(
+                local_normed, num_tokens
+            )
+            self.precompute_and_store_context_kv(
+                normed_context_states,
+                context_positions,
+                context_slot_mapping,
+                pre_normed=True,
+            )
+        else:
+            gathered_ctx = _sp_all_gather_context_states(local_ctx, num_tokens)
+            self.precompute_and_store_context_kv(
+                gathered_ctx,
+                context_positions,
+                context_slot_mapping,
+                pre_normed=False,
             )
 
     def forward(
@@ -975,6 +1156,10 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         logits_new[:, targets] = logits
         return logits_new
 
+    # Let DFlashSpeculator._store_context_kv pass the aux list directly so
+    # row-split projection shards each tensor before concatenating.
+    accepts_aux_list_in_store_context_kv: bool = True
+
     def precompute_and_store_context_kv(
         self,
         context_states: torch.Tensor,
@@ -984,6 +1169,22 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         """Precompute projected + RoPE'd K/V and write to cache."""
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mapping
+        )
+
+    def store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor | Sequence[torch.Tensor],
+        context_positions: torch.Tensor,
+        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        *,
+        aux_is_sp_sharded: bool = False,
+    ) -> None:
+        """Project target aux hidden states and store context K/V."""
+        self.model.store_context_kv(
+            aux_hidden_states,
+            context_positions,
+            context_slot_mapping,
+            aux_is_sp_sharded=aux_is_sp_sharded,
         )
 
     def context_kv_modules(self) -> list[nn.Module]:

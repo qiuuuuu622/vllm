@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -22,12 +24,30 @@ def _load_envs_module():
     return mod
 
 
-def _load_compile_factors_module():
+def _load_compile_factors_module(envs_mod=None):
     path = _VLLM_ROOT / "vllm/envs_compile_factors.py"
     spec = importlib.util.spec_from_file_location("vllm_cf_d27c_test", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # On CPU-only hosts without torch, avoid executing vllm/__init__.py when
+    # envs_compile_factors imports symbols from vllm.envs.
+    saved: dict[str, types.ModuleType | None] = {}
+    if envs_mod is not None and "vllm.envs" not in sys.modules:
+        for key in ("vllm", "vllm.envs"):
+            saved[key] = sys.modules.get(key)
+        pkg = types.ModuleType("vllm")
+        pkg.__path__ = [str(_VLLM_ROOT / "vllm")]
+        pkg.envs = envs_mod  # type: ignore[attr-defined]
+        sys.modules["vllm"] = pkg
+        sys.modules["vllm.envs"] = envs_mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        for key, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = prev
     return mod
 
 
@@ -55,7 +75,7 @@ def _extract_selector_fn(envs_mod):
 
 def test_vllm_envs_and_compile_factors_registration(monkeypatch):
     envs_mod = _load_envs_module()
-    cf_mod = _load_compile_factors_module()
+    cf_mod = _load_compile_factors_module(envs_mod)
     new_vars = (
         "VLLM_FLASHINFER_RDMA_COMBINE_MICRO",
         "VLLM_FLASHINFER_RDMA_LSA_P2P",
@@ -178,6 +198,52 @@ def test_selector_defaults_perform_zero_env_mutations(monkeypatch):
             2,
             {"FLASHINFER_RDMA_GIN": "2"},
         ),
+        (
+            "off",
+            "0",
+            False,
+            0,
+            2,
+            {
+                "FLASHINFER_RDMA_COMBINE_MICRO": "off",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "off",
+                "FLASHINFER_RDMA_GIN": "2",
+            },
+        ),
+        (
+            "false",
+            "0",
+            False,
+            0,
+            0,
+            {
+                "FLASHINFER_RDMA_COMBINE_MICRO": "off",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "off",
+            },
+        ),
+        (
+            "chunk32",
+            "0",
+            False,
+            0,
+            2,
+            {
+                "FLASHINFER_RDMA_COMBINE_MICRO": "chunk32",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "chunk32",
+                "FLASHINFER_RDMA_GIN": "2",
+            },
+        ),
+        (
+            "force_chunk32",
+            "0",
+            False,
+            0,
+            0,
+            {
+                "FLASHINFER_RDMA_COMBINE_MICRO": "chunk32",
+                "FLASHINFER_RDMA_COMBINE_MICRO_W01": "chunk32",
+            },
+        ),
     ],
 )
 def test_selector_mapping_and_explicit_flashinfer_precedence(
@@ -222,7 +288,7 @@ def test_selector_mapping_and_explicit_flashinfer_precedence(
 def test_vllm_compile_factors_ast_completeness_for_touched_files():
     """Mirror tests/test_envs_compile_factors.py AST audit on our touched vLLM files."""
     envs_mod = _load_envs_module()
-    cf_mod = _load_compile_factors_module()
+    cf_mod = _load_compile_factors_module(envs_mod)
     declared = cf_mod.COMPILE_FACTORS.keys() | cf_mod.NOT_COMPILE_FACTORS.keys()
     assert not (cf_mod.COMPILE_FACTORS.keys() & cf_mod.NOT_COMPILE_FACTORS.keys())
 

@@ -11,6 +11,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dcp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     DCP_GATHER_PAGE_ROWS,
     DCPPrefillGather,
@@ -44,6 +45,67 @@ from vllm.v1.worker.ubatching import (
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
+
+
+logger = init_logger(__name__)
+
+_DEFAULT_SM120_FP8_PREFILL_HEADS: tuple[int, ...] = (8, 16, 32, 64, 128)
+
+
+@functools.cache
+def _sm120_fp8_prefill_supports_heads(
+    d_qk: int,
+    kv_scale_format: str,
+    num_heads: int,
+    topk: int,
+    page_block_size: int,
+) -> bool:
+    """Query the loaded FlashInfer SM120 sparse-MLA module for native FP8
+    prefill support at `num_heads` (e.g. `12` or `96` with JIT).
+
+    Queries the compiled C++ planner (`_policy.prefill_variant`) rather than
+    the decode-only static envelope so prebuilt AOT `.so` builds without
+    non-power-of-two heads safely fall back to head padding while JIT/upgraded
+    `.so` builds bypass `F.pad` and output `.contiguous()` copy automatically.
+    """
+    if num_heads in _DEFAULT_SM120_FP8_PREFILL_HEADS:
+        return True
+    try:
+        from flashinfer.mla._sparse_mla_sm120 import _execution, _policy
+
+        model_type = _execution.resolve_model_type(d_qk, kv_scale_format)
+        variant = _policy.prefill_variant(
+            model_type,
+            num_heads,
+            topk,
+            page_block_size,
+            False,
+            getattr(_policy, "_PREFILL_IMPL_AUTO", 0),
+        )
+        supported = variant is not None
+        logger.info_once(
+            "SM120 FP8 sparse MLA prefill native head probe: "
+            "d_qk=%d kv_scale_format=%s num_heads=%d topk=%d page=%d -> variant=%s",
+            d_qk,
+            kv_scale_format,
+            num_heads,
+            topk,
+            page_block_size,
+            variant,
+        )
+        return supported
+    except Exception as exc:
+        logger.warning_once(
+            "SM120 FP8 sparse MLA prefill native head probe failed "
+            "(d_qk=%d kv_scale_format=%s num_heads=%d topk=%d page=%d): %r",
+            d_qk,
+            kv_scale_format,
+            num_heads,
+            topk,
+            page_block_size,
+            exc,
+        )
+        return False
 
 
 class _DCPGatherWorkspace:
@@ -209,9 +271,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode = True
     supports_dcp = True
-    # Pure-prefill DCP steps attend the all-gathered context
+    # Pure-prefill and mixed DCP steps attend the all-gathered prefill context
     # (`forward_mqa_dcp_gathered`).
     supports_dcp_prefill_gather: ClassVar[bool] = True
+    supports_dcp_mixed_prefill_gather: ClassVar[bool] = True
     # FlashInfer SM120 sparse MLA returns base-2 softmax LSE.
     lse_base_on_e = False
     # The kernel reads explicit top-k rows; the DCP index conversion maps them
@@ -328,6 +391,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         # step's token-sharded rows.
         if vllm_config.attention_config.hisparse_config is not None:
             self.use_shardq = False
+            # HiSparse forward_mqa returns lse=None, incompatible with mixed DCP
+            # decode combine + prefill gather.
+            self.supports_dcp_mixed_prefill_gather = False
         parallel_config = vllm_config.parallel_config
         self.dcp_gather_workspace: _DCPGatherWorkspace | None = None
         if (
@@ -485,11 +551,14 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
 
         assert self.topk_indices_buffer is not None
-        topk_start = attn_metadata.topk_start
+        token_offset = gather.num_decode_tokens
+        topk_start = attn_metadata.topk_start + token_offset
         topk = dbo_token_rows(self.topk_indices_buffer)[
             topk_start : topk_start + num_tokens
         ]
-        req_ids = attn_metadata.req_id_per_token[:num_tokens]
+        req_ids = attn_metadata.req_id_per_token[
+            token_offset : token_offset + num_tokens
+        ]
         index_group = getattr(self, "index_group", None)
         if index_group is not None and not topk_start:
             gathered_topk = index_group.convert_dcp_gathered_topk(
@@ -790,16 +859,27 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         orig_heads = q.shape[1]
         if num_actual_toks == 0:
             return q.new_empty((0, orig_heads, self.kv_lora_rank), dtype=q.dtype), None
-        # SM120 FP8 sparse MLA prefill kernels instantiate {8, 16, 32, 64, 128}
-        # heads; pad non-power-of-two head counts (e.g. 12/24/48/96) when >64 tokens.
+        sparse_capacity = topk_indices_physical.shape[1]
+        page_block_size = max(1, int(kv_cache.shape[1])) if kv_cache.ndim >= 2 else 64
+        # SM120 FP8 sparse MLA prefill kernels instantiate `{8, 16, 32, 64, 128}`
+        # heads by default and may also instantiate native non-power-of-two head
+        # counts (such as `12`); query the loaded FlashInfer C++ planner before
+        # paying for `F.pad` and output `.contiguous()` copies when >64 tokens.
         run_heads = orig_heads
         q_in = q
-        if num_actual_toks > 64 and orig_heads not in (8, 16, 32, 64, 128):
-            for _dh in (8, 16, 32, 64, 128):
+        if num_actual_toks > 64 and not _sm120_fp8_prefill_supports_heads(
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            self.kv_scale_format,
+            orig_heads,
+            sparse_capacity,
+            page_block_size,
+        ):
+            for _dh in _DEFAULT_SM120_FP8_PREFILL_HEADS:
                 if _dh >= orig_heads:
                     run_heads = _dh
                     break
-            q_in = torch.nn.functional.pad(q, (0, 0, 0, run_heads - orig_heads))
+            if run_heads != orig_heads:
+                q_in = torch.nn.functional.pad(q, (0, 0, 0, run_heads - orig_heads))
 
         output = q.new_empty(
             (num_actual_toks, run_heads, self.kv_lora_rank),
@@ -814,8 +894,6 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         from vllm.utils.flashinfer import (
             flashinfer_trtllm_batch_decode_with_kv_cache_mla,
         )
-
-        sparse_capacity = topk_indices_physical.shape[1]
         # FlashInfer offers its split-K decode kernels only to calls of at most
         # 64 rows and serves larger calls with the prefill kernel; a positive
         # chunk size keeps large decode batches (e.g. MTP verify rows) on the
@@ -846,6 +924,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 return_lse=lse is not None,
                 lse=None if lse is None else lse[rows],
             )
+        # Release padded query (up to ~2.4 GiB at 16K tokens x 128 heads) before
+        # allocating the contiguous unpadded output slice so the caching
+        # allocator can reuse its memory instead of peaking at q_in + out + slice.
+        del q_in, kv_view
         if run_heads != orig_heads:
             output = output[:, :orig_heads, :].contiguous()
             if lse is not None:

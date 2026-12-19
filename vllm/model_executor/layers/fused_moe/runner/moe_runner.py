@@ -20,6 +20,8 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
+    in_cudagraph_capture_warmup,
+    in_piecewise_cudagraph,
     is_forward_context_available,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -31,6 +33,14 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+    PendingChunkCombine,
+    flush_pending_chunk_combine,
+    has_pending_chunk_combine,
+    pop_pending_chunk_combine,
+    register_pending_chunk_combine,
+    wait_pending_chunk_combine,
+)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPMonolithic,
     _quantize_input,
@@ -258,6 +268,48 @@ def _unpack(
         return (None, result)
 
 
+class _DeferredRoutedTailEvent:
+    """Completes ``result[ready_rows:]`` after an in-flight ``C(last)`` combine."""
+
+    __slots__ = ("_pending", "_finish_tail", "_comm_done", "_tail_done")
+
+    def __init__(
+        self,
+        pending: PendingChunkCombine,
+        finish_tail: Callable[[], None],
+    ) -> None:
+        self._pending: PendingChunkCombine | None = pending
+        self._finish_tail: Callable[[], None] | None = finish_tail
+        self._comm_done = False
+        self._tail_done = False
+
+    def _wait_comm(self) -> None:
+        if self._comm_done:
+            return
+        pending = self._pending
+        if pending is not None:
+            wait_pending_chunk_combine(pending)
+        self._comm_done = True
+        self._pending = None
+
+    def wait(self) -> None:
+        if self._tail_done:
+            return
+        self._wait_comm()
+        self._tail_done = True
+        finish_tail = self._finish_tail
+        self._finish_tail = None
+        if finish_tail is not None:
+            finish_tail()
+
+    def abort_wait(self) -> None:
+        """Exception-path cleanup: order stream after the underlying RDMA
+        ``C(last)`` event without launching tail GEMMs that could mask OOM."""
+        self._tail_done = True
+        self._finish_tail = None
+        self._wait_comm()
+
+
 class MoERunner(MoERunnerInterface):
     """Standard MoE runner implementation for executing Mixture of Experts layers.
 
@@ -315,6 +367,12 @@ class MoERunner(MoERunnerInterface):
         # RDMA chunk combine before touching trailing rows.
         self._defer_last_combine_to_next_mhc: bool = False
         self._defer_wave_add_to_next_mhc: bool = False
+        # Opt-in mode for models with separate shared_experts / latent
+        # routed_output_transform (e.g. Kimi-K3.1 SP) that split post-combine
+        # work across ready_rows to overlap C(last) without touching
+        # DeepSeek-V4.1's expert_pipeline / AGRS / mHC defer flags:
+        # 0 = off, 1 = Phase 1 only (join in MoERunner), 2 = Phase 1 + Phase 2.
+        self._defer_chunk_combine_separate_shared_mode: int = 0
         # Set by models on layers immediately preceding an Engram layer
         # (e.g. DeepSeek-V4.1 L0/L13) so expert pipeline can isolate C(last)
         # onto the hardware-disjoint comm GreenCtx stream.
@@ -713,6 +771,189 @@ class MoERunner(MoERunnerInterface):
             and self.moe_config.pcp_size == 1
             and not self.moe_config.is_lora_enabled
         )
+
+    def _can_defer_chunk_combine_separate_shared(
+        self,
+        *,
+        accumulated_shared: bool,
+    ) -> bool:
+        """Whether chunk-pipeline ``C(last)`` may be deferred when
+        ``routed_output_transform`` and/or separate ``shared_experts`` run in
+        ``MoERunner.forward`` (e.g. Kimi-K3.1 SP latent MoE)."""
+        return (
+            self._defer_chunk_combine_separate_shared_mode > 0
+            and not accumulated_shared
+            and not self.do_naive_dispatch_combine
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_lora_enabled
+            and not isinstance(self.router, ZeroExpertRouter)
+            and (
+                self.moe_config.is_sequence_parallel
+                or (self.moe_config.tp_size == 1 and self._fused_output_is_reduced)
+            )
+            and not in_piecewise_cudagraph()
+            and not in_cudagraph_capture_warmup()
+            and not torch.compiler.is_compiling()
+            and (
+                not torch.cuda.is_available()
+                or not torch.cuda.is_current_stream_capturing()
+            )
+        )
+
+    def _try_apply_deferred_post_combine(
+        self,
+        fused_output: torch.Tensor,
+        shared_output: torch.Tensor | None,
+        *,
+        og_hidden_dim_pre_xform: int | None,
+        og_hidden_dim_post_xform: int | None,
+        fused_output_is_reduced: bool,
+    ) -> torch.Tensor | None:
+        """Split post-combine scaling/transform/shared-add across ``ready_rows``
+        so rows ``[:ready_rows]`` overlap ``C(last)``. Mode 1 waits ``C(last)``
+        and finishes ``[ready_rows:]`` inside ``MoERunner``; mode 2 defers
+        ``[ready_rows:]`` to the next consumer (e.g. next-layer ``attn_res``)."""
+        mode = self._defer_chunk_combine_separate_shared_mode
+        if mode <= 0 or not has_pending_chunk_combine():
+            return None
+        need_early_reduce = (
+            self.routed_output_transform is not None
+            and not getattr(self.routed_output_transform, "reduce_commutative", False)
+            and not self.moe_config.is_sequence_parallel
+            and (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
+            and not fused_output_is_reduced
+        )
+        need_final_reduce = (
+            not self.moe_config.is_sequence_parallel
+            and not self.moe_config.skip_final_all_reduce
+            and (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
+            and not fused_output_is_reduced
+        )
+        # `_maybe_pad_hidden_states` sets `og_hidden_dim_post_xform` to
+        # `shared_experts_hidden_dim` whenever a routed transform + shared
+        # expert coexist, even with zero padding. Only flush when actual
+        # post-transform truncation is needed.
+        post_truncation_required = og_hidden_dim_post_xform is not None and (
+            shared_output is None or og_hidden_dim_post_xform != shared_output.shape[-1]
+        )
+        if (
+            og_hidden_dim_pre_xform is not None
+            or post_truncation_required
+            or isinstance(self.router, ZeroExpertRouter)
+            or need_early_reduce
+            or need_final_reduce
+        ):
+            flush_pending_chunk_combine()
+            return None
+
+        has_post_combine_work = (
+            self.routed_output_transform is not None
+            or shared_output is not None
+            or self.routed_scaling_factor != 1.0
+        )
+        if not has_post_combine_work:
+            return None
+
+        pending = pop_pending_chunk_combine(fused_output)
+        if pending is None:
+            return None
+
+        # Avoid splitting tiny <256-row tails (both GEMM occupancy & Triton
+        # `attn_res` reduction regime stay consistent at >=256 rows).
+        min_split_rows = 256
+        try:
+            num_tokens = fused_output.shape[0]
+            ready_rows = pending.ready_rows
+            if (
+                fused_output.ndim != 2
+                or not fused_output.is_contiguous()
+                or not (min_split_rows <= ready_rows <= num_tokens - min_split_rows)
+                or (
+                    shared_output is not None
+                    and (
+                        shared_output.ndim != 2 or shared_output.shape[0] != num_tokens
+                    )
+                )
+                or in_piecewise_cudagraph()
+                or in_cudagraph_capture_warmup()
+                or torch.compiler.is_compiling()
+                or (
+                    torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            ):
+                wait_pending_chunk_combine(pending)
+                return None
+
+            shared_output = self._maybe_reduce_shared_expert_output(
+                shared_output, fused_output_is_reduced
+            )
+            accumulates_residual = bool(
+                shared_output is not None
+                and getattr(self.routed_output_transform, "accumulates_residual", False)
+            )
+
+            def _apply_slice(
+                start: int,
+                end: int,
+                out_slice: torch.Tensor | None,
+            ) -> torch.Tensor:
+                fused_slice = fused_output[start:end]
+                shared_slice = (
+                    None if shared_output is None else shared_output[start:end]
+                )
+                shared_slice, fused_slice = self._maybe_apply_routed_scale_to_output(
+                    shared_slice, fused_slice
+                )
+                if accumulates_residual:
+                    assert shared_slice is not None
+                    if out_slice is not None:
+                        out_slice.copy_(shared_slice)
+                        return self.apply_routed_output_transform(
+                            fused_slice, residual=out_slice
+                        )
+                    return self.apply_routed_output_transform(
+                        fused_slice, residual=shared_slice.clone()
+                    )
+                transformed = self.apply_routed_output_transform(fused_slice)
+                if shared_slice is None:
+                    if out_slice is not None:
+                        out_slice.copy_(transformed)
+                        return out_slice
+                    return transformed
+                if out_slice is not None:
+                    return torch.add(shared_slice, transformed, out=out_slice)
+                return shared_slice + transformed
+
+            if shared_output is not None:
+                out = torch.empty_like(shared_output)
+                _apply_slice(0, ready_rows, out[:ready_rows])
+            else:
+                head_out = _apply_slice(0, ready_rows, None)
+                out = head_out.new_empty((num_tokens, head_out.shape[1]))
+                out[:ready_rows].copy_(head_out)
+
+            if mode == 1:
+                wait_pending_chunk_combine(pending)
+                _apply_slice(ready_rows, num_tokens, out[ready_rows:])
+                return out
+
+            tail_event = _DeferredRoutedTailEvent(
+                pending,
+                lambda: _apply_slice(ready_rows, num_tokens, out[ready_rows:]),
+            )
+            register_pending_chunk_combine(
+                PendingChunkCombine(
+                    tensor_data_ptr=out.data_ptr(),
+                    ready_rows=ready_rows,
+                    done_event=tail_event,
+                    keepalive=(out, fused_output, shared_output, pending),
+                )
+            )
+            return out
+        except BaseException:
+            wait_pending_chunk_combine(pending)
+            raise
 
     def _supports_chunk_pipeline_accumulate_shared_output(self) -> bool:
         """Whether the cross-chunk RDMA pipeline can accumulate routed outputs
@@ -1144,6 +1385,12 @@ class MoERunner(MoERunnerInterface):
                 and self._supports_chunk_pipeline_accumulate_shared_output()
                 else None
             )
+            chunk_defer_pf = (
+                modular_impl.prepare_finalize
+                if modular_impl is not None
+                and modular_impl.prepare_finalize.supports_chunk_pipeline()
+                else None
+            )
             expert_pipe_pf = (
                 modular_impl.prepare_finalize
                 if modular_impl is not None
@@ -1166,9 +1413,16 @@ class MoERunner(MoERunnerInterface):
             )
             if chunk_pipe_pf is not None:
                 chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = True
-                chunk_pipe_pf._chunk_pipeline_defer_last_combine = (
-                    self._defer_last_combine_to_next_mhc
-                )
+            if chunk_defer_pf is not None:
+                if chunk_pipe_pf is not None:
+                    chunk_defer_pf._chunk_pipeline_defer_last_combine = (
+                        self._defer_last_combine_to_next_mhc
+                    )
+                elif self._can_defer_chunk_combine_separate_shared(
+                    accumulated_shared=accumulated_shared
+                ):
+                    chunk_defer_pf._chunk_pipeline_defer_last_combine = True
+                    chunk_defer_pf._chunk_pipeline_defer_separate_shared = True
             if expert_defer_pf is not None:
                 expert_defer_pf._expert_pipeline_defer_last_combine = (
                     self._defer_last_combine_to_next_mhc
@@ -1218,7 +1472,9 @@ class MoERunner(MoERunnerInterface):
             finally:
                 if chunk_pipe_pf is not None:
                     chunk_pipe_pf._chunk_pipeline_accumulate_shared_output = False
-                    chunk_pipe_pf._chunk_pipeline_defer_last_combine = False
+                if chunk_defer_pf is not None:
+                    chunk_defer_pf._chunk_pipeline_defer_last_combine = False
+                    chunk_defer_pf._chunk_pipeline_defer_separate_shared = False
                 if expert_defer_pf is not None:
                     expert_defer_pf._expert_pipeline_defer_last_combine = False
                     expert_defer_pf._expert_pipeline_defer_wave_add = False
@@ -1403,10 +1659,19 @@ class MoERunner(MoERunnerInterface):
         shared_output, fused_output = _unpack(result)
         fused_output = cast(torch.Tensor, fused_output)
 
+        fused_output_is_reduced = self._fused_output_is_reduced
+        deferred_result = self._try_apply_deferred_post_combine(
+            fused_output,
+            shared_output,
+            og_hidden_dim_pre_xform=og_hidden_dim_pre_xform,
+            og_hidden_dim_post_xform=og_hidden_dim_post_xform,
+            fused_output_is_reduced=fused_output_is_reduced,
+        )
+        if deferred_result is not None:
+            return deferred_result
+
         if og_hidden_dim_pre_xform is not None:
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
-
-        fused_output_is_reduced = self._fused_output_is_reduced
 
         # Latent routed output has to be reduced before output transform,
         # because the transform may include non-linear normalization.

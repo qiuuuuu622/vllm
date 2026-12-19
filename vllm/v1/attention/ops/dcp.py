@@ -592,6 +592,87 @@ def cp_lse_ag_out_rs(
     return out
 
 
+def cp_lse_ag_out_rs_v_up_proj(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    w_uv: torch.Tensor | B12xMxfp8BmmWeight,
+    out: torch.Tensor,
+    cp_group: GroupCoordinator,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    policy: DCPCombinePolicy | None = None,
+) -> None:
+    """Combine partial MLA outputs with AG(LSE)+RS(out) and up-project by W_UV.
+
+    Selects between `v_first` (up-project into contiguous head-major
+    `[H, B, V]`, scale in-place via `_cp_lse_common`, and dim-0
+    `reduce_scatter` moving `V` instead of `L` with zero pre/post `movedim`
+    copies) and `latent_first` (`cp_lse_ag_out_rs` before local `W_UV` BMM).
+    """
+    B, H, L = cp_attn_out.shape
+    V = w_uv.shape[-1]
+    if B == 0:
+        return
+    if cp_group.world_size == 1:
+        _get_b12x_mla_bmm().mla_bmm(
+            cp_attn_out.transpose(0, 1),
+            w_uv,
+            out=out.view(B, H, V).transpose(0, 1),
+        )
+        return
+    if H % cp_group.world_size != 0:
+        raise ValueError(
+            f"H={H} must be divisible by DCP world size {cp_group.world_size}."
+        )
+    H_per_rank = H // cp_group.world_size
+    strategy = (
+        policy.select_a2a_v_up_proj(B)
+        if policy is not None
+        else default_a2a_v_up_proj_strategy(num_tokens=B, head_dim_l=L, v_head_dim=V)
+    )
+    if strategy == "latent_first":
+        rank = cp_group.rank_in_group
+        latent = cp_lse_ag_out_rs(
+            cp_attn_out,
+            cp_attn_lse,
+            cp_group,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+        assert isinstance(latent, torch.Tensor)
+        bmm_mod = _get_b12x_mla_bmm()
+        bmm_mod.mla_bmm(
+            latent.transpose(0, 1),
+            bmm_mod.slice_mla_bmm_weight(
+                w_uv, rank * H_per_rank, (rank + 1) * H_per_rank
+            ),
+            out=out.view(B, H_per_rank, V).transpose(0, 1),
+        )
+        return
+    # v_first: project directly into contiguous head-major [H, B, V] so
+    # `_cp_lse_common` scales 4x fewer elements (coalesced along V) and
+    # `reduce_scatter(..., dim=0)` avoids both [B,H,V]<->[H,B,V] movedims.
+    v_hm = cp_attn_out.new_empty((H, B, V))
+    _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hm)
+    _cp_lse_common(
+        v_hm.transpose(0, 1),
+        cp_attn_lse,
+        cp_group,
+        is_lse_base_on_e=is_lse_base_on_e,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+    )
+    reduced_hm = cp_group.reduce_scatter(v_hm, dim=0)
+    del v_hm
+    out_view = out.view(B, H_per_rank, V)
+    if reduced_hm.is_cuda and reduced_hm.is_contiguous() and out_view.is_contiguous():
+        _transpose_dim0_dim1_into(reduced_hm, out_view)
+    else:
+        out_view.copy_(reduced_hm.transpose(0, 1))
+
+
 def cp_lse_ag_out_ar(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -1812,6 +1893,14 @@ class MLADCPManager:
                 head_dim=output_head_dim,
                 is_base_e=is_lse_base_on_e,
             )
+            if self.v_up_proj_combine is not None and v_head_dim is not None:
+                _CORRECT_ATTN_CP_OUT_KERNEL.register_warmup(
+                    vllm_config,
+                    output_dtype=output_dtype,
+                    num_heads=num_heads,
+                    head_dim=v_head_dim,
+                    is_base_e=is_lse_base_on_e,
+                )
         if (
             vllm_config.kernel_config.enable_jit_warmup
             and self.use_a2a
@@ -1879,7 +1968,14 @@ class MLADCPManager:
         """Row widths reduce-scattered over the DCP group (`ag_rs` head outputs)."""
         if self.group.world_size <= 1 or self.use_a2a or self.use_pcp:
             return ()
-        return ((self.num_heads * self.output_head_dim, self.output_dtype),)
+        widths = [(self.num_heads * self.output_head_dim, self.output_dtype)]
+        if (
+            self.v_up_proj_combine is not None
+            and self.v_head_dim is not None
+            and self.v_head_dim != self.output_head_dim
+        ):
+            widths.append((self.num_heads * self.v_head_dim, self.output_dtype))
+        return tuple(widths)
 
     def query_token_wire_bytes(self, num_tokens: int) -> int:
         """Wire bytes moved per query token by the non-gather DCP path
@@ -1950,6 +2046,19 @@ class MLADCPManager:
         if self.use_a2a and not use_pcp:
             self.v_up_proj_combine = functools.partial(
                 dcp_a2a_v_up_proj_lse_reduce,
+                cp_group=self.group,
+                is_lse_base_on_e=is_lse_base_on_e,
+                policy=self.policy,
+            )
+        elif (
+            not self.use_a2a
+            and not use_pcp
+            and envs.VLLM_SM120_DCP_V_FIRST_AGRS
+            and self.v_head_dim is not None
+            and 0 < self.v_head_dim < head_dim
+        ):
+            self.v_up_proj_combine = functools.partial(
+                cp_lse_ag_out_rs_v_up_proj,
                 cp_group=self.group,
                 is_lse_base_on_e=is_lse_base_on_e,
                 policy=self.policy,
@@ -2044,13 +2153,28 @@ class MLADCPManager:
             and aiter_comm.should_custom_ag(query)
         )
 
+    def _can_use_cuda_coalesced_query_gather(self, query: torch.Tensor) -> bool:
+        return (
+            current_platform.is_cuda()
+            and envs.VLLM_SM120_DCP_COALESCED_QGATHER
+            and query.is_cuda
+            and query.ndim == 3
+            and query.shape[0] > 0
+            and query.is_contiguous()
+            and not torch.cuda.is_current_stream_capturing()
+            and hasattr(self.group, "all_gather_into")
+        )
+
     def _gather_query(self, query: torch.Tensor) -> torch.Tensor:
-        if self._can_use_rocm_coalesced_query_gather(query):
+        if self._can_use_rocm_coalesced_query_gather(
+            query
+        ) or self._can_use_cuda_coalesced_query_gather(query):
             T, H, D = query.shape
             W = self.group.world_size
             raw = torch.empty((W, T, H, D), dtype=query.dtype, device=query.device)
             self.group.all_gather_into(raw.view(W * T, H, D), query)
             query = _transpose_dcp_gathered_query(raw)
+            del raw
         else:
             query = self.group.all_gather(query, dim=1)
         if self.padded_num_heads is not None:
@@ -2138,17 +2262,25 @@ def _transpose_dcp_gathered_query_kernel(
     tl.store(dst_ptr + dst_off, val, mask=mask)
 
 
+def _transpose_dim0_dim1_into(src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Coalesced transpose of contiguous `[A, T, ...]` into contiguous `[T, A, ...]`."""
+    A, T = src.shape[0], src.shape[1]
+    M = src.numel() // max(A * T, 1)
+    if A == 0 or T == 0 or M == 0:
+        return out
+    block_m = max(128, min(1024, triton.next_power_of_2(M)))
+    num_warps = 4 if block_m <= 256 else 8
+    _transpose_dcp_gathered_query_kernel[(T, A, triton.cdiv(M, block_m))](
+        src, out, T, M, W=A, BLOCK_M=block_m, num_warps=num_warps
+    )
+    return out
+
+
 def _transpose_dcp_gathered_query(raw: torch.Tensor) -> torch.Tensor:
     """Transpose contiguous `[W, T, H, D]` into contiguous `[T, W * H, D]`."""
     W, T, H, D = raw.shape
     out = torch.empty((T, W, H, D), dtype=raw.dtype, device=raw.device)
-    if T == 0 or H == 0 or D == 0:
-        return out.view(T, W * H, D)
-    M = H * D
-    block_m = 1024
-    _transpose_dcp_gathered_query_kernel[(T, W, triton.cdiv(M, block_m))](
-        raw, out, T, M, W=W, BLOCK_M=block_m, num_warps=8
-    )
+    _transpose_dim0_dim1_into(raw, out)
     return out.view(T, W * H, D)
 
 

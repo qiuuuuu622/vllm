@@ -172,10 +172,12 @@ def mxfp4_k_norm_quant_insert(
     kv_cache: torch.Tensor,
     topk_indices_buffer: torch.Tensor,
     num_tokens: int,
+    *,
+    skip_topk_clear: bool = False,
 ) -> None:
     """`indexer_k_norm_quant_insert` for the MXFP4 cache: LayerNorm + MXFP4
-    quant + cache insert of the indexer key, and the -1 fill of the top-k rows
-    `[:num_tokens]`.
+    quant + cache insert of the indexer key, and optionally the -1 fill of the
+    top-k rows `[:num_tokens]`.
 
     `kv_cache` is `[num_blocks, block_size, indexer_cache_entry_bytes]` uint8,
     possibly a strided page view of a packed cache. Rows past `slot_mapping` or
@@ -189,7 +191,8 @@ def mxfp4_k_norm_quant_insert(
     assert triton.next_power_of_2(head_dim) == head_dim
     cache = _cache_bytes(kv_cache, head_dim)
     topk = topk_indices_buffer.shape[-1]
-    _mxfp4_k_norm_quant_insert_kernel[(num_tokens, 2)](
+    grid = (num_tokens, 1 if skip_topk_clear else 2)
+    _mxfp4_k_norm_quant_insert_kernel[grid](
         k,
         k.stride(0),
         norm_weight,

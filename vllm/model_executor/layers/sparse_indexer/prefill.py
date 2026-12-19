@@ -186,12 +186,44 @@ def run_prefill(
         use_mx_scales=not use_fp4_cache and mqa_logits_use_mx_scales(),
         use_fp4_cache=use_fp4_cache,
     )
+    # Pure-prefill DCP KV-gather callers (e.g. KimiK3DSAIndexer) may compact-
+    # project and quantize only this rank's `[local_q_start:local_q_end]` rows
+    # concatenated across `prefill_chunks`. Detect that strictly when every
+    # chunk enters `_run_dcp_kv_gathered_prefill_chunk` and the row count
+    # matches the exact sum of local_q spans (strictly < full_chunk_end).
+    compact_dcp_kv_gather = False
+    if (
+        indices is None
+        and prefill_dcp_world_size > 1
+        and candidate_blocks is None
+        and not torch.cuda.is_current_stream_capturing()
+        and prefill_chunks
+        and all(
+            c.dcp_kv_gather is not None and c.pcp_deinterleave_idx is None
+            for c in prefill_chunks
+        )
+    ):
+        full_chunk_end = max(c.token_end for c in prefill_chunks)
+        total_local_q = sum(
+            c.dcp_kv_gather.local_q_end - c.dcp_kv_gather.local_q_start
+            for c in prefill_chunks
+            if c.dcp_kv_gather is not None
+        )
+        if (
+            total_local_q < full_chunk_end
+            and prefill_q.shape[0] == total_local_q
+            and prefill_weights.shape[0] == total_local_q
+            and (prefill_q_scale is None or prefill_q_scale.shape[0] == total_local_q)
+        ):
+            compact_dcp_kv_gather = True
+
     # Track global (DCP KV-gathered) and rank-local K workspace occupancy
     # separately so a tail sub-chunk falling back from `dcp_kv_gather` to local
     # scoring (e.g. <256 rows with `skip_kv_gather=True` and DBO disabled)
     # never reuses global K rows with rank-local `cu_seqlen_ks/ke`.
     k_gathered_global_at: int | None = None
     k_gathered_local_at: int | None = None
+    compact_q_offset = 0
     for chunk in prefill_chunks:
         row_start, row_end = chunk.token_start, chunk.token_end
         if (
@@ -201,18 +233,36 @@ def run_prefill(
             and candidate_blocks is None
             and not torch.cuda.is_current_stream_capturing()
         ):
+            if compact_dcp_kv_gather:
+                local_m = (
+                    chunk.dcp_kv_gather.local_q_end - chunk.dcp_kv_gather.local_q_start
+                )
+                q_arg = prefill_q[compact_q_offset : compact_q_offset + local_m]
+                q_scale_arg = (
+                    prefill_q_scale[compact_q_offset : compact_q_offset + local_m]
+                    if prefill_q_scale is not None
+                    else None
+                )
+                weights_arg = prefill_weights[
+                    compact_q_offset : compact_q_offset + local_m
+                ]
+                compact_q_offset += local_m
+            else:
+                q_arg = prefill_q[row_start:row_end]
+                q_scale_arg = (
+                    prefill_q_scale[row_start:row_end]
+                    if prefill_q_scale is not None
+                    else None
+                )
+                weights_arg = prefill_weights[row_start:row_end]
             k_gathered_global_at = _run_dcp_kv_gathered_prefill_chunk(
                 chunk=chunk,
                 kv_cache=prefill_kv_cache,
                 k_quant_full=k_quant_full,
                 k_scale_full=k_scale_full,
-                q_slice=prefill_q[row_start:row_end],
-                q_scale_slice=(
-                    prefill_q_scale[row_start:row_end]
-                    if prefill_q_scale is not None
-                    else None
-                ),
-                weights_slice=prefill_weights[row_start:row_end],
+                q_slice=q_arg,
+                q_scale_slice=q_scale_arg,
+                weights_slice=weights_arg,
                 topk_indices=topk_indices_buffer[row_start:row_end, :topk_tokens],
                 quant_block_size=quant_block_size,
                 topk_tokens=topk_tokens,
@@ -223,6 +273,7 @@ def run_prefill(
                 topk_backend=topk_backend,
                 logits_dtype=logits_dtype,
                 k_gathered_at=k_gathered_global_at,
+                q_is_local=compact_dcp_kv_gather,
             )
             if k_gathered_global_at is not None:
                 k_gathered_local_at = None

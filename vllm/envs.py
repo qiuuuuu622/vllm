@@ -272,6 +272,18 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_KIMI_K3_MLA_BMM_MXFP8: bool = False
+    VLLM_KIMI_K3_DSPARK_TP_MXFP8: bool = False
+    VLLM_KIMI_K3_RING_HOP_OVERLAP: bool = False
+    VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
+    VLLM_KIMI_K3_ATTN_RES_7168: bool = False
+    VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
+    VLLM_KIMI_K3_DEFER_LAST_COMBINE: int = 0
+    VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE: str = ""
+    VLLM_HUMMING_PREFILL_2CTA_MIN_M: int = 4097
+    VLLM_SM120_DCP_COALESCED_QGATHER: bool = False
+    VLLM_SM120_DCP_V_FIRST_AGRS: bool = False
+    VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -2371,6 +2383,84 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # Opt-in SM120 grouped MXFP8 BMM for MLA W_UK_T (query absorption) and
+    # W_UV (V up-projection) on large prefill batches (>=1024 tokens) when head
+    # dims are multiples of 128. Off by default pending accuracy validation.
+    "VLLM_KIMI_K3_MLA_BMM_MXFP8": lambda: (
+        os.getenv("VLLM_KIMI_K3_MLA_BMM_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in TP row-split + SM120 Online MXFP8 for Kimi-K3.1 DSpark context
+    # projection (prefill_context_kv_only): keeps target aux hidden states
+    # SP-sharded across TP, quantizes draft `fc` to MXFP8 online, and gathers
+    # only the normalized projected context states.
+    "VLLM_KIMI_K3_DSPARK_TP_MXFP8": lambda: (
+        os.getenv("VLLM_KIMI_K3_DSPARK_TP_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in eager flat-ring PCIe DMA ring-hop CE<->SM overlap for Kimi-K3.1
+    # sequence-parallel attention: streams AG||in_proj (with direct FP4->MXFP8
+    # swizzled transcode on KDA) and (o_norm+o_proj)||RS.
+    "VLLM_KIMI_K3_RING_HOP_OVERLAP": lambda: (
+        os.getenv("VLLM_KIMI_K3_RING_HOP_OVERLAP", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in Wave 17B-2 single-pass dual FP4->(MXFP8+BF16) and 3-slot L2-hot
+    # cyclic ring-hop AG for Kimi-K3.1 DSA (and KDA cyclic MXFP8 buffers).
+    "VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8": lambda: (
+        os.getenv("VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in SM120 H=7168 7x1024 prefix-first AttnRes kernel (A/B vs stock).
+    "VLLM_KIMI_K3_ATTN_RES_7168": lambda: (
+        os.getenv("VLLM_KIMI_K3_ATTN_RES_7168", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in SM120 dual-output BF16 + F8_128x4 swizzled MXFP8 fusion in AttnRes.
+    "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": lambda: (
+        os.getenv("VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in Kimi-K3.1 SP latent-MoE deferred last-chunk RDMA combine:
+    # 0 = off (default), 1 = Phase 1 only (overlap routed_output_transform
+    # [:ready_rows] with C(last) and join inside MoERunner), 2 = Phase 1 +
+    # Phase 2 (also overlap next-layer SM120 Triton attn_res[:ready_rows]).
+    "VLLM_KIMI_K3_DEFER_LAST_COMBINE": lambda: int(
+        os.getenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "0").strip() or "0"
+    ),
+    # Opt-in B300 (SM100/103) K3.1 stock DSA indexer logits dtype override
+    # ("" keeps attention_config.indexer_logits_dtype; "bfloat16"/"bf16" or
+    # "float32"/"fp32" overrides on SM100/SM103 without editing attention-config).
+    "VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE", "").strip().lower()
+    ),
+    # Opt-in minimum M cutoff for SM120 Humming 2-CTA/SM prefill kernel
+    # (48x256x128 c=2) when VLLM_HUMMING_MASKED_PREFILL_2CTA=1 and E <= 32.
+    # Default 4097 keeps stock max(4096, 128*E)+1 / max(4096, 64*E)+1.
+    "VLLM_HUMMING_PREFILL_2CTA_MIN_M": lambda: int(
+        os.getenv("VLLM_HUMMING_PREFILL_2CTA_MIN_M", "4097")
+    ),
+    # Opt-in CUDA/SM120 coalesced Triton transpose for MLA DCP query all-gather
+    # (uses all_gather_into + coalesced [W, T, H, D] -> [T, W*H, D] copy
+    # instead of generic PyTorch dim=1 movedim copy on non-capturing calls).
+    "VLLM_SM120_DCP_COALESCED_QGATHER": lambda: (
+        os.getenv("VLLM_SM120_DCP_COALESCED_QGATHER", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in CUDA/SM120 MLA DCP ag_rs v_first combine: up-project W_UV into
+    # head-major [H, B, V] before dim-0 reduce_scatter (4x wire contraction
+    # 512 -> 128 and zero pre/post movedim transposes on ag_rs).
+    "VLLM_SM120_DCP_V_FIRST_AGRS": lambda: (
+        os.getenv("VLLM_SM120_DCP_V_FIRST_AGRS", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in cross-chunk RDMA MoE schedule: defer MK_INTERNAL_OVERLAPPED
+    # `shared_experts` from the head D(0) window to run concurrently with the
+    # exposed tail C(last) RDMA combine window.
+    "VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE": lambda: (
+        os.getenv("VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
@@ -3901,9 +3991,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1", "yes", "on")
     ),
     # D26-C / D27-C (flashinfer#7): Opt-in selector bridging SM120 planned
-    # NVFP4 combine micro-kernel modes ("0"/off, "auto" [W2 >=48 SMs],
-    # "all"/"w01" [W0/W1 + W2], "chunk4", "w01_chunk8", "force_chunk8") to
-    # FlashInfer RDMA buffers before construction. Default OFF.
+    # NVFP4 combine micro-kernel modes ("0" [no-op], "off"/"false"/"no"
+    # [explicitly force micro off], "auto" [W2 >=48 SMs], "all"/"w01"
+    # [W0/W1 + W2], "chunk4", "w01_chunk8", "force_chunk8",
+    # "chunk32"/"force_chunk32") to FlashInfer RDMA buffers before
+    # construction. Default "0" (no env mutation).
     "VLLM_FLASHINFER_RDMA_COMBINE_MICRO": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_COMBINE_MICRO", "0").strip().lower()
     ),
