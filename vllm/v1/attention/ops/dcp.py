@@ -654,6 +654,11 @@ def cp_lse_ag_out_rs_v_up_proj(
     # v_first: project directly into contiguous head-major [H, B, V] so
     # `_cp_lse_common` scales 4x fewer elements (coalesced along V) and
     # `reduce_scatter(..., dim=0)` avoids both [B,H,V]<->[H,B,V] movedims.
+    # View contiguous [W * H_per_rank, B, V] as [W * B, H_per_rank * V] so each
+    # rank's dim-0 chunk covers the exact same H_per_rank * B * V slice while
+    # exposing the batch-invariant width `H_per_rank * V` registered in
+    # `MLADCPManager.dcp_reduce_scatter_widths` (otherwise `pcie_transport`
+    # flattens `[H, B, V]` to width `B * V` and falls back to NCCL).
     v_hm = cp_attn_out.new_empty((H, B, V))
     _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hm)
     _cp_lse_common(
@@ -664,7 +669,9 @@ def cp_lse_ag_out_rs_v_up_proj(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    reduced_hm = cp_group.reduce_scatter(v_hm, dim=0)
+    reduced_hm = cp_group.reduce_scatter(
+        v_hm.view(cp_group.world_size * B, H_per_rank * V), dim=0
+    ).reshape(H_per_rank, B, V)
     del v_hm
     out_view = out.view(B, H_per_rank, V)
     if reduced_hm.is_cuda and reduced_hm.is_contiguous() and out_view.is_contiguous():

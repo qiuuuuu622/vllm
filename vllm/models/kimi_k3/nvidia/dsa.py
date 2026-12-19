@@ -274,6 +274,43 @@ class KimiK3DSAIndexer(nn.Module):
         # The specialized decode merges each rank's packed local top-N in one
         # exchange (0 keeps the generic merge).
         self.dcp_local_topk = init_dcp_topk_merge(vllm_config, index_topk)
+        if self.dcp_world_size > 1:
+            # Declare the DCP merge all-gather row widths (same contract as
+            # SparseAttnIndexer) so PCIe IPC all-gather tunes and calibrates
+            # the 8B fp32 candidate pairs, int32 winning-id shards, and
+            # sharded-prefill indexer gathers instead of falling back to NCCL.
+            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+                DCP_INDEXER_GATHER_ROW_GROUP,
+                indexer_kv_row_layout,
+            )
+            from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+                dcp_topk_u20_packed_cols,
+            )
+
+            dcp_ag_widths: list[tuple[int, torch.dtype]] = [
+                (index_topk * 2, torch.float32),
+                (index_topk, torch.int32),
+            ]
+            if self.dcp_local_topk > 0:
+                from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+                    packed_row_words,
+                )
+
+                dcp_ag_widths.append(
+                    (packed_row_words(self.dcp_local_topk), torch.int32)
+                )
+            self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = tuple(
+                dcp_ag_widths
+            )
+            _, _, kv_row_bytes = indexer_kv_row_layout(
+                self.index_head_dim, self.quant_block_size, self.use_fp4_cache
+            )
+            self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
+                (index_topk, torch.bfloat16),
+                (dcp_topk_u20_packed_cols(index_topk), torch.int32),
+                (index_topk, torch.int32),
+                (DCP_INDEXER_GATHER_ROW_GROUP * kv_row_bytes, torch.uint8),
+            )
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:
