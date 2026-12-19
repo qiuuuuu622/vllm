@@ -160,7 +160,7 @@ COMPILE_FACTORS: dict[str, str] = {
     "GreenCtx moe_stream so D0 launches unblocked on comm GreenCtx.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
     "VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE": "Hybrid RDMA MoE pipeline: "
-    "2-wave expert pipeline for decode/CG and full-E cross-chunk pipeline "
+    "2-wave expert pipeline for decode and full-E cross-chunk pipeline "
     "for multi-chunk prefill.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_COMM_SMS": "SM split of the chunked "
     "RDMA MoE pipeline.",

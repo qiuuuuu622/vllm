@@ -2444,6 +2444,17 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def supports_chunk_pipeline(self) -> bool:
         return self._chunk_pipeline
 
+    def supports_chunk_pipeline_capture(self) -> bool:
+        # All ranks replay the same fixed chunk plan using two persistent slots.
+        return (
+            self._hybrid_chunk_pipeline
+            and len(self._chunk_buffers) == 2
+            and self._chunk_comm_stream is not None
+            and not envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+            and not envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO
+            and not envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS
+        )
+
     def _buffer_supports_combine_accumulate(self, buf: Any) -> bool:
         if getattr(buf, "combine_reduction", None) == _PLANNED_REDUCTION:
             return False
@@ -2646,7 +2657,10 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return (
             tensor.is_cuda
             and self._chunk_comm_stream is not None
-            and not torch.cuda.is_current_stream_capturing()
+            and (
+                not torch.cuda.is_current_stream_capturing()
+                or self.supports_chunk_pipeline_capture()
+            )
         )
 
     def _buf_supports_compact_dispatch(self, buf: Any) -> bool:
@@ -2889,10 +2903,32 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if cached is not None:
             return cached
 
-        outputs = tuple(
-            torch.empty(shape, dtype=dt, device=target_device)
-            for shape, dt in zip(shapes, dtypes, strict=True)
-        )
+        # Hybrid chunks and expert waves are mutually exclusive. Keep the two
+        # in-flight waves on distinct slots and reuse only matching padded layouts.
+        outputs = None
+        if (
+            self._hybrid_chunk_pipeline
+            and not use_compact
+            and len(self.buffers) == len(self._chunk_buffers) == 2
+        ):
+            for wave, chunk in zip(self.buffers, self._chunk_buffers, strict=True):
+                if buf is not wave:
+                    continue
+                total = getattr(chunk, "num_experts", None)
+                if not isinstance(total, int) or total % num_ranks:
+                    break
+                full_experts = total // num_ranks
+                full_shapes = tuple((full_experts, *s[1:]) for s in shapes)
+                full_key = (id(chunk), full_shapes, dtypes, target_device)
+                full = self._resolve_dispatch_out_cache(chunk).get(full_key)
+                if full is not None and local_experts <= full_experts:
+                    outputs = tuple(t[:local_experts] for t in full)
+                break
+        if outputs is None:
+            outputs = tuple(
+                torch.empty(shape, dtype=dt, device=target_device)
+                for shape, dt in zip(shapes, dtypes, strict=True)
+            )
         if not (target_device.type == "cuda" and _is_current_stream_capturing()):
             cache[key] = outputs
             if use_compact:

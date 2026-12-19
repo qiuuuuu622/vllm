@@ -628,6 +628,10 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         passes and accumulate the results."""
         return None
 
+    def supports_chunk_pipeline_capture(self) -> bool:
+        """Whether multi-chunk prefill can replay the same pipeline as eager."""
+        return False
+
     def supports_chunk_pipeline_combine_accumulate(self) -> bool:
         """Whether `run_chunk_pipeline` can accumulate routed outputs directly
         into `shared_experts` output inside the combine kernel."""
@@ -2473,7 +2477,14 @@ class FusedMoEKernelModularImpl:
                 self.prepare_finalize.supports_chunk_pipeline()
                 and chunk_cap is not None
                 and chunk_cap > 0
-                and not (a1.is_cuda and torch.cuda.is_current_stream_capturing())
+                and (
+                    not a1.is_cuda
+                    or not torch.cuda.is_current_stream_capturing()
+                    or (
+                        num_chunks > 1
+                        and self.prepare_finalize.supports_chunk_pipeline_capture()
+                    )
+                )
             ):
                 hybrid_num_chunks, hybrid_chunk_cap, hybrid_chunk_sizes = (
                     self._plan_chunk_pipeline_split(a1.size(0), num_chunks, chunk_cap)

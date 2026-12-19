@@ -2960,11 +2960,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Hybrid dual-mode FlashInfer RDMA MoE pipeline (default OFF). When
     # enabled together with VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1, keeps
-    # single-chunk / CUDA-Graph decode batches on the N-wave expert pipeline
-    # while allocating full-E cross-chunk buffers so multi-chunk non-capturing
-    # prefill batches (num_chunks >= 2) run `run_chunk_pipeline` (1x full-E
-    # rank-dedup wire traffic, 50% fewer RDMA launches, cross-chunk overlap,
-    # and full-E Humming PDL) instead of serial chunked N-wave calls.
+    # single-chunk batches on the expert pipeline. Multi-chunk prefill uses
+    # full-expert buffers in eager mode and fixed two-slot CUDA Graph plans.
     "VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE", "0").lower()
         in ("true", "1")
