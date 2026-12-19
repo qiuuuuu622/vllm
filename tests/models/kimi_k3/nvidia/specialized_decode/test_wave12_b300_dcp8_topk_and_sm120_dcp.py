@@ -795,8 +795,9 @@ def test_cp_lse_ag_out_rs_v_up_proj_exact_multi_rank_math_and_empty_nan_safety(
             rs_dims.append(dim)
             # Placeholder of right shape (summed after all ranks run).
             if dim == 0:
+                chunk = x.shape[0] // self.world_size
                 return x[
-                    self.rank_in_group * h_local : (self.rank_in_group + 1) * h_local
+                    self.rank_in_group * chunk : (self.rank_in_group + 1) * chunk
                 ].clone()
             return x[
                 :, self.rank_in_group * h_local : (self.rank_in_group + 1) * h_local
@@ -816,10 +817,15 @@ def test_cp_lse_ag_out_rs_v_up_proj_exact_multi_rank_math_and_empty_nan_safety(
         )
 
     assert len(rs_inputs) == world
-    assert all(t.shape[-1] == expected_dim for t in rs_inputs)
     if expected_dim == dim_v:
         assert rs_dims == [0] * world
+        # v_first views [W * H_per_rank, B, V] as [W * B, H_per_rank * V] so
+        # PCIe IPC reduce_scatter hits the batch-invariant calibrated width.
+        assert all(
+            t.shape == (world * num_tokens, h_local * dim_v) for t in rs_inputs
+        )
     else:
+        assert all(t.shape[-1] == expected_dim for t in rs_inputs)
         assert rs_dims == [1] * world
 
     summed = torch.stack(rs_inputs, dim=0).sum(dim=0)
@@ -828,8 +834,9 @@ def test_cp_lse_ag_out_rs_v_up_proj_exact_multi_rank_math_and_empty_nan_safety(
     class _Pass2Group(_Pass1Group):
         def reduce_scatter(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
             if dim == 0:
+                chunk = summed.shape[0] // self.world_size
                 return summed[
-                    self.rank_in_group * h_local : (self.rank_in_group + 1) * h_local
+                    self.rank_in_group * chunk : (self.rank_in_group + 1) * chunk
                 ].clone()
             return summed[
                 :, self.rank_in_group * h_local : (self.rank_in_group + 1) * h_local
@@ -857,3 +864,98 @@ def test_cp_lse_ag_out_rs_v_up_proj_exact_multi_rank_math_and_empty_nan_safety(
             num_tokens, h_local * dim_v
         )
         torch.testing.assert_close(out_r, expected_r, atol=1e-4, rtol=1e-4)
+
+
+def test_kimi_k3_dsa_indexer_declares_dcp_all_gather_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KimiK3DSAIndexer must declare DCP merge all-gather widths so PCIe IPC
+    all-gather calibrates and routes TopK gathers instead of falling back to NCCL."""
+    from vllm.distributed.device_communicators import (
+        flashinfer_pcie_ipc_all_reduce as pcie_ipc,
+    )
+    from vllm.models.kimi_k3.nvidia import dsa as kimi_dsa
+
+    class _DummyLinear(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.quant_method = None
+            self.bias = None
+
+    class _DummyNorm(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    class _DummyCache(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    monkeypatch.setattr(kimi_dsa, "ReplicatedLinear", _DummyLinear)
+    monkeypatch.setattr(kimi_dsa, "MergedColumnParallelLinear", _DummyLinear)
+    monkeypatch.setattr(kimi_dsa, "KimiK3DSAIndexerKNorm", _DummyNorm)
+    monkeypatch.setattr(kimi_dsa, "RMSNorm", _DummyNorm)
+    monkeypatch.setattr(kimi_dsa, "KimiK3IndexerCache", _DummyCache)
+    monkeypatch.setattr(kimi_dsa, "kimi_k3_indexer_uses_fp4", lambda _cfg: False)
+    monkeypatch.setattr(
+        kimi_dsa.v32_indexer, "get_max_prefill_buffer_size", lambda _cfg: 1024
+    )
+    monkeypatch.setattr(
+        kimi_dsa, "_resolve_kimi_k3_indexer_logits_dtype", lambda _cfg: torch.bfloat16
+    )
+    monkeypatch.setattr(kimi_dsa, "init_dcp_topk_merge", lambda _cfg, _k: 0)
+    monkeypatch.setattr(
+        kimi_dsa, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+
+    def _make_indexer(dcp_size: int) -> kimi_dsa.KimiK3DSAIndexer:
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=8192),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=dcp_size,
+                cp_kv_cache_interleave_size=1,
+            ),
+            kernel_config=SimpleNamespace(sparse_indexer_topk_backend="flashinfer_sm120"),
+        )
+        return kimi_dsa.KimiK3DSAIndexer(
+            vllm_config=cfg,  # type: ignore[arg-type]
+            hidden_size=7168,
+            index_q_input_size=1536,
+            index_head_dim=128,
+            index_num_heads=64,
+            index_topk=2048,
+            rms_norm_eps=1e-6,
+            index_rope_dim=0,
+            index_k_norm_type="layernorm",
+            prefix="layers.0.self_attn.dsa_indexer",
+        )
+
+    idx_no_dcp = _make_indexer(1)
+    assert not hasattr(idx_no_dcp, "dcp_all_gather_widths")
+    assert pcie_ipc.all_gather_widths([idx_no_dcp], torch.bfloat16, include_dcp=True) == set()
+
+    idx_dcp = _make_indexer(8)
+    assert idx_dcp.dcp_all_gather_widths == (
+        (4096, torch.float32),
+        (2048, torch.int32),
+    )
+    widths_decode = pcie_ipc.all_gather_widths(
+        [idx_dcp], torch.bfloat16, include_dcp=True, include_dcp_prefill=False
+    )
+    assert widths_decode == {8192, 4096}
+    widths_all = pcie_ipc.all_gather_widths(
+        [idx_dcp], torch.bfloat16, include_dcp=True, include_dcp_prefill=True
+    )
+    assert {8192, 4096, 2048}.issubset(widths_all)
+
+    # Specialized packed top-N merge (dcp_local_topk > 0) also declares its packed width.
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import packed_row_words
+
+    monkeypatch.setattr(kimi_dsa, "init_dcp_topk_merge", lambda _cfg, _k: 256)
+    idx_packed = _make_indexer(8)
+    packed_words = packed_row_words(256)
+    assert (packed_words, torch.int32) in idx_packed.dcp_all_gather_widths
+    widths_packed = pcie_ipc.all_gather_widths(
+        [idx_packed], torch.bfloat16, include_dcp=True, include_dcp_prefill=False
+    )
+    assert packed_words * 2 in widths_packed
