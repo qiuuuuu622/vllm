@@ -279,6 +279,19 @@ def test_resolve_indexed_activation_quant_dispatch(
         params=(False, 0.0, 1.0, 0.0), quantize_mxfp8=False
     )
 
+    assert (
+        resolve_indexed_activation_quant(
+            mx_cfg,
+            MoEActivation.SITU,
+            ApplyMoEActivationConfig(activation_situ_beta=1.5),
+            hadamard_block_size=None,
+            scatter_idx=None,
+            num_valid_tokens=None,
+            hidden_dim=288,
+        )
+        is None
+    )
+
     # Disqualified by Hadamard, non-multiple-of-32 width, or a non-SM120 GPU.
     assert (
         resolve_indexed_activation_quant(
