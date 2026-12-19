@@ -386,6 +386,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "F8_128x4 swizzled MXFP8 fusion in AttnRes.",
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "Opt-in Kimi-K3 SP latent-MoE deferred "
     "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2).",
+    "VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE": "Opt-in B300 Kimi-K3 DSA "
+    "indexer logits dtype override (bfloat16/float32).",
     "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
     "minimum-M cutoff override for E <= 32.",
     "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "

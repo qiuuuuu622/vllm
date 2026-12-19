@@ -279,6 +279,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
     VLLM_KIMI_K3_DEFER_LAST_COMBINE: int = 0
+    VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE: str = ""
     VLLM_HUMMING_PREFILL_2CTA_MIN_M: int = 4097
     VLLM_SM120_DCP_COALESCED_QGATHER: bool = False
     VLLM_SM120_DCP_V_FIRST_AGRS: bool = False
@@ -2426,6 +2427,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Phase 2 (also overlap next-layer SM120 Triton attn_res[:ready_rows]).
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": lambda: int(
         os.getenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "0").strip() or "0"
+    ),
+    # Opt-in B300 (SM100/103) K3.1 stock DSA indexer logits dtype override
+    # ("" keeps attention_config.indexer_logits_dtype; "bfloat16"/"bf16" or
+    # "float32"/"fp32" overrides on SM100/SM103 without editing attention-config).
+    "VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_INDEXER_LOGITS_DTYPE", "").strip().lower()
     ),
     # Opt-in minimum M cutoff for SM120 Humming 2-CTA/SM prefill kernel
     # (48x256x128 c=2) when VLLM_HUMMING_MASKED_PREFILL_2CTA=1 and E <= 32.
