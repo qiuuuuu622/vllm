@@ -1803,6 +1803,58 @@ def test_sm120_indexed_w2_exact_pad_k288_selects_2cta(monkeypatch):
     assert not _validate_sm120_mxfp8_mxfp4_cfg(lc_288, _FakeGemmType.INDEXED, cand)
 
 
+@pytest.mark.parametrize(
+    "n,k,block,expected",
+    [
+        (576, 5120, (64, 64, 128), (16, 64, 128)),
+        (5120, 288, (80, 256, 64), (16, 128, 64)),
+    ],
+)
+def test_indexed_prefill_large_tiles(monkeypatch, n, k, block, expected):
+    from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe as fhm
+
+    monkeypatch.setitem(vars(fhm._hm), "GemmType", _FakeGemmType)
+    monkeypatch.setattr(fhm, "has_humming", lambda: True)
+    monkeypatch.setattr(fhm.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        fhm.current_platform, "is_device_capability_family", lambda x: x == 120
+    )
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_SM120_TUNE", "1")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_W13_2CTA", "1")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_W2_2CTA", "auto")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_W13_2CTA_MIN_M", "768")
+    monkeypatch.setenv("VLLM_HUMMING_W2_EXACT_PAD_K", "1")
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_PROFILE", "")
+    layer = _make_layer_config(num_experts=384, a_bits=8, shape_n=n, shape_k=k)
+    layer.b_dtype.is_floating_point_type = True
+    tile = dict(
+        mma_type="mxmma", block_shape=block, warp_shape=(block[0], 32, block[2])
+    )
+
+    def refine(allowed):
+        monkeypatch.setattr(fhm, "_validate_sm120_mxfp8_mxfp4_cfg", lambda *_: allowed)
+        return _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
+            layer,
+            [[0, 1 << 30, tile]],
+            gemm_type=_FakeGemmType.INDEXED,
+            use_f16_accum=False,
+            use_batch_invariant=False,
+            num_sms=188,
+        )
+
+    result = refine(True)
+    _assert_contiguous(result)
+    assert _lookup(result, 6144)["block_shape"] == block
+    for m in (6145, 18432, 24576):
+        cfg = _lookup(result, m)
+        assert cfg["block_shape"] == expected
+        assert cfg["use_tma_b"] and not cfg["use_stream_k"]
+        assert not cfg["evict_weights_first"]
+    assert _lookup(refine(False), 18432)["block_shape"] == block
+    monkeypatch.setenv("VLLM_HUMMING_INDEXED_W13_2CTA", "0")
+    assert _lookup(refine(True), 18432)["block_shape"] == block
+
+
 @pytest.mark.parametrize("shape_k", [288, 320])
 def test_sm120_indexed_w2_prefill_bm32_48_64_avoids_r255_spill(
     monkeypatch, shape_k: int
