@@ -26,7 +26,7 @@ from cutlass import Float32, Int32, Int64
 
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from ..common.host import architecture, dynamic_fake
+from ..common.host import architecture, dynamic_fake, fake
 from ..common.primitives import (
     alloc,
     fma,
@@ -250,9 +250,9 @@ def _compiled(
         *(dynamic_fake(1, i64) for _ in range(6)),  # base addresses, strides [L]
         dynamic_fake(2, param_dtype),  # A_log [L, H]
         dynamic_fake(3, param_dtype),  # dt_bias [L, H, K]
-        *(dynamic_fake(1, i32) for _ in range(5)),  # per-request plan [B]
+        *(fake((cute.sym_int(),), (1,), i32, align=4) for _ in range(5)),  # plan [B]
     )
-    rows = (dynamic_fake(1, i32),) if indexed else ()
+    rows = (fake((cute.sym_int(),), (1,), i32, align=4),) if indexed else ()
     return cute.compile(
         KdaCommitF32(heads, window, align, indexed=indexed),
         *fakes,

@@ -31,6 +31,7 @@ any GEMM tiling may; ties keep the first token as vLLM's two-level argmax does.
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -717,8 +718,9 @@ def _markov_local_select_kernel(
 
 @triton.jit
 def _markov_global_select_kernel(
-    gathered_ptr,  # [rows, TP * 4] int32: every rank's (key bits, token, 0, 0)
-    gathered_stride,
+    gathered_ptr,  # [rows, TP * 4] or [TP, rows, 4] int32: (key bits, token, 0, 0)
+    gathered_row_stride,
+    gathered_rank_stride,
     prev_tok_ptr,
     tokens_ptr,
     tokens_stride,
@@ -730,11 +732,14 @@ def _markov_global_select_kernel(
     # token, as the stock select's first of the largest per-program maxima.
     r = tl.program_id(0).to(tl.int64)
     w = tl.arange(0, W_POW2)
-    bits = tl.load(gathered_ptr + r * gathered_stride + w * 4, mask=w < W, other=0)
+    off = r * gathered_row_stride + w.to(tl.int64) * gathered_rank_stride
+    bits = tl.load(gathered_ptr + off, mask=w < W, other=0)
     m = bits.to(tl.float32, bitcast=True)
     m = tl.where(w < W, m, float("-inf"))
-    best = tl.argmax(m, axis=0, tie_break_left=True)
-    tok = tl.load(gathered_ptr + r * gathered_stride + best * 4 + 1).to(tl.int64)
+    best = tl.argmax(m, axis=0, tie_break_left=True).to(tl.int64)
+    tok = tl.load(
+        gathered_ptr + r * gathered_row_stride + best * gathered_rank_stride + 1
+    ).to(tl.int64)
     tl.store(prev_tok_ptr + r, tok)
     tl.store(tokens_ptr + r * tokens_stride + STEP, tok)
 
@@ -767,8 +772,64 @@ def _markov_cache_scatter_kernel(
     tl.store(cache_ptr + crow * cache_stride0 + step * cache_stride1 + v, x, mask=m)
 
 
+@triton.jit
+def _markov_cache_scatter_sharded_kernel(
+    src_ptr,  # [TP, rows * k, vs] raw all_gather_into_tensor output
+    src_rank_stride,
+    src_row_stride,
+    cache_ptr,
+    cache_stride0,
+    cache_stride1,
+    row_map_ptr,
+    idx_map_ptr,
+    idx_stride,
+    vs,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Direct fused scatter from raw TP-major all-gather [TP, M, V / TP] into
+    # [cache_rows, K, V], eliminating the [TP, M, V / TP] -> [M, V] transpose copy.
+    flat = tl.program_id(0)
+    r = (flat // K).to(tl.int64)
+    step = flat % K
+    req = tl.load(idx_map_ptr + r * idx_stride + step).to(tl.int64)
+    crow = draft_logits_row(req, row_map_ptr)
+    if (req >= 0) & (crow >= 0):
+        rank = tl.program_id(2).to(tl.int64)
+        v_local = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        m = v_local < vs
+        src_off = (
+            rank * src_rank_stride
+            + flat.to(tl.int64) * src_row_stride
+            + v_local.to(tl.int64)
+        )
+        x = tl.load(src_ptr + src_off, mask=m)
+        v_global = rank * vs + v_local.to(tl.int64)
+        tl.store(
+            cache_ptr + crow * cache_stride0 + step * cache_stride1 + v_global,
+            x,
+            mask=m,
+        )
+
+
 SCATTER_BLOCK = 2048
 SHARD_VB = 64
+SHARDED_MARKOV_MAX_CAP = 256
+
+
+def _sharded_markov_max_rows(max_rows: int) -> int:
+    """Resolve ShardedMarkov's max request capacity.
+
+    Requests up to `ROWS_CAP` (64) use the Lamport multicast `Gather` mailboxes;
+    opt-in wider capacities (`65..SHARDED_MARKOV_MAX_CAP`) exchange the 4-word
+    per-request top-1 pairs via deadlock-free `torch.distributed.all_gather_into_tensor`
+    without growing Lamport symmetric mailboxes or exceeding 64 Gather CTAs.
+    """
+    from .comm import ROWS_CAP
+
+    env_cap = envs.VLLM_KIMI_K3_B300_SHARDED_MARKOV_MAX_REQS
+    target_cap = min(max(ROWS_CAP, env_cap), SHARDED_MARKOV_MAX_CAP)
+    return min(max_rows, target_cap)
 
 
 class ShardedMarkov:
@@ -788,10 +849,18 @@ class ShardedMarkov:
         self.nb = triton.cdiv(self.vs, self.vb)
         self.nb_pow2 = triton.next_power_of_2(self.nb)
         self.tp_pow2 = triton.next_power_of_2(self.tp)
-        # Requests per call (the per-request scratch) and sampled rows (R * k: the
-        # logits gather's mailbox rows).
-        self.max_rows = min(max_rows, ROWS_CAP)
+        # Requests per call: by default Lamport mailboxes stay at ROWS_CAP (64)
+        # and wider batches (up to self.max_rows) use TP all_gather_into_tensor.
+        # Under VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER=1:
+        #   (1) the 4-word top-1 Lamport Gather mailboxes scale to self.max_rows
+        #       (<=256: 64 KiB symm mem, <=256 256-thread CTAs = 28.8% of B300
+        #       co-residency cap, eliminating K NCCL launches per step);
+        #   (2) wide final logits scatter directly from raw [TP, M, V / TP]
+        #       all_gather_into_tensor output without the [M, V] transpose copy.
+        self.max_rows = _sharded_markov_max_rows(max_rows)
         self.rows_cap = ROWS_CAP
+        self.fused_scatter = bool(envs.VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER)
+        self.exchange_cap = self.max_rows if self.fused_scatter else ROWS_CAP
         self.calls = 0
         self.off = False
         self.device = device
@@ -800,14 +869,32 @@ class ShardedMarkov:
         self.out_arg = torch.empty(rows, self.nb, dtype=torch.int64, device=device)
         self.prev = torch.zeros(rows, dtype=torch.int64, device=device)
         self.packed = torch.zeros(rows, 4, dtype=torch.int32, device=device)
-        self.gathered = torch.empty(rows, 4 * self.tp, dtype=torch.int32, device=device)
-        self.boxes = [
-            LamportRows(comm.group, device, (ROWS_CAP, 4 * self.tp), PAIR_SENT)
-            for _ in range(2)
-        ]
-        self.exchange = compile_gather(
-            self.tp, 4, ROWS_CAP, PAIR_SENT, True, True, device
+        self.gathered = torch.empty(
+            min(rows, self.exchange_cap), 4 * self.tp, dtype=torch.int32, device=device
         )
+        self.ag_flat = (
+            torch.empty(self.tp * rows * 4, dtype=torch.int32, device=device)
+            if rows > self.exchange_cap
+            else None
+        )
+        if self.exchange_cap > ROWS_CAP:
+            self.boxes = [
+                LamportRows(
+                    comm.group, device, (self.exchange_cap, 4 * self.tp), PAIR_SENT
+                )
+                for _ in range(2)
+            ]
+            self.exchange = compile_gather(
+                self.tp, 4, self.exchange_cap, PAIR_SENT, True, True, device
+            )
+        else:
+            self.boxes = [
+                LamportRows(comm.group, device, (ROWS_CAP, 4 * self.tp), PAIR_SENT)
+                for _ in range(2)
+            ]
+            self.exchange = compile_gather(
+                self.tp, 4, ROWS_CAP, PAIR_SENT, True, True, device
+            )
         self.noise = None
         self.stream = None
         torch.accelerator.synchronize(device)
@@ -903,7 +990,8 @@ class ShardedMarkov:
         tokens = spec.draft_tokens
         grid = (triton.cdiv(num_reqs, RB), self.nb)
         packed = self.packed[:num_reqs]
-        gathered = self.gathered[:num_reqs]
+        use_lamport = num_reqs <= self.exchange_cap
+        gathered = self.gathered[:num_reqs] if use_lamport else None
         for step in range(n_spec):
             _markov_shard_step_kernel[grid](
                 self.prev,
@@ -943,11 +1031,28 @@ class ShardedMarkov:
             _markov_local_select_kernel[(num_reqs,)](
                 self.out_max, self.out_arg, packed, self.nb, NB_POW2=self.nb_pow2
             )
-            box, mc = self.boxes[step % 2].view()
-            self.exchange(packed, gathered, box, mc, self.rank, 1)
+            if use_lamport:
+                assert gathered is not None
+                box, mc = self.boxes[step % 2].view()
+                self.exchange(packed, gathered, box, mc, self.rank, 1)
+                select_src = gathered
+                row_stride = gathered.stride(0)
+                rank_stride = 4
+            else:
+                assert self.ag_flat is not None
+                ag_out = self.ag_flat[: self.tp * num_reqs * 4].view(
+                    self.tp, num_reqs, 4
+                )
+                torch.distributed.all_gather_into_tensor(
+                    ag_out.view(self.tp * num_reqs, 4), packed, group=self.comm.group
+                )
+                select_src = ag_out
+                row_stride = ag_out.stride(1)
+                rank_stride = ag_out.stride(0)
             _markov_global_select_kernel[(num_reqs,)](
-                gathered,
-                gathered.stride(0),
+                select_src,
+                row_stride,
+                rank_stride,
                 self.prev,
                 tokens,
                 tokens.stride(0),
@@ -956,10 +1061,43 @@ class ShardedMarkov:
                 STEP=step,
             )
         full = self.comm.gather_logits(final)
+        cache = spec.draft_logits.values
+        if (
+            full is None
+            and self.fused_scatter
+            and model is not None
+            and bool(model.logits_processor.use_all_gather)
+        ):
+            rows_total = num_reqs * n_spec
+            ag_buf = torch.empty(
+                (self.tp, rows_total, vs), dtype=final.dtype, device=final.device
+            )
+            torch.distributed.all_gather_into_tensor(
+                ag_buf.view(self.tp * rows_total, vs),
+                final.contiguous(),
+                group=self.comm.group,
+            )
+            _markov_cache_scatter_sharded_kernel[
+                (rows_total, triton.cdiv(vs, SCATTER_BLOCK), self.tp)
+            ](
+                ag_buf,
+                ag_buf.stride(0),
+                ag_buf.stride(1),
+                cache,
+                cache.stride(0),
+                cache.stride(1),
+                spec.draft_logits.row_mapping,
+                idx_map,
+                idx_map.stride(0),
+                vs,
+                K=n_spec,
+                BLOCK=SCATTER_BLOCK,
+                num_warps=4,
+            )
+            return
         if full is None:
             assert model is not None
             full = model.logits_processor._gather_logits(final)
-        cache = spec.draft_logits.values
         _markov_cache_scatter_kernel[
             (num_reqs * n_spec, triton.cdiv(self.vocab, SCATTER_BLOCK))
         ](
@@ -1018,7 +1156,9 @@ def _sharded(spec, model, w2, device):
     from .linears import _draft_lm_head_gemm
 
     _draft_lm_head_gemm(model)
-    key = (device, vocab, comm.tp, comm.rank)
+    cap = _sharded_markov_max_rows(spec.max_num_reqs)
+    fused_scatter = bool(envs.VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER)
+    key = (id(comm), device, vocab, comm.tp, comm.rank, cap, fused_scatter)
     sharded = _SHARDED.get(key)
     if sharded is None:
         if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
@@ -1029,8 +1169,10 @@ def _sharded(spec, model, w2, device):
         sharded = ShardedMarkov(comm, vocab, spec.max_num_reqs, device)
         _SHARDED[key] = sharded
         logger.info_once(
-            "DSpark Markov sampling sharded over %d ranks (%d tokens each)",
+            "DSpark Markov sampling sharded over %d ranks "
+            "(%d tokens each, max_reqs=%d)",
             comm.tp,
             sharded.vs,
+            sharded.max_rows,
         )
     return sharded

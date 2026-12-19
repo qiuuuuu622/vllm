@@ -68,6 +68,12 @@ SCAN_REGISTERS, PREP_REGISTERS = 168, 88
 PAGE_BYTES = K * K * 4
 COPY_BYTES = 16384
 SMEM_LIMIT = 227 * 1024
+# Strict 1-CTA/SM shared-memory floor (> half of Blackwell's 228 KB SMEM/SM).
+# `setmaxnreg(168 / 88)` on 256 + 256 threads demands 65,536 registers/CTA
+# (100% of an SM's register file); without this floor, small q=2 (RQ=2, win=4)
+# shapes allocate ~111 KB SMEM and can co-schedule 2 CTAs/SM at launch, causing
+# `setmaxnreg.inc` register-pool deadlock/fault.
+SMEM_MIN_1CTA = 118 * 1024
 META = 8  # live, request, head, token, n, record slot, state slot
 
 
@@ -98,12 +104,27 @@ def staging_bytes(tokens, rq, conv_dim_first, window, conv_size):
     return rows + conv + records
 
 
-def shared_bytes(tokens, rq, conv_dim_first, window, conv_size):
+def exact_smem_bytes(tokens, rq, conv_dim_first, window, conv_size):
+    """Exact byte footprint of `KdaFusedWS.kernel`'s SmemAllocator allocations
+    (every allocation is a multiple of 16 bytes, `page` aligned to 1024)."""
     staging = staging_bytes(tokens, rq, conv_dim_first, window, conv_size)
-    sums = 2 * 64 * 4 * 4 + 2 * 8 * 4 * 4
+    sums = 2 * (32 + 64 + 8) * 4 * 4  # sums(32) + psums(64) + out_sums(8)
     dots = K * (2 * tokens + 1) * 4
     blocks = 4 * operand_bytes(tokens, rq)
-    return PAGE_BYTES + blocks + 2 * staging + sums + dots + 12 * 8 + 1024
+    return PAGE_BYTES + blocks + 2 * staging + sums + dots + 12 * 8
+
+
+def smem_pad_bytes(tokens, rq, conv_dim_first, window, conv_size):
+    """Extra SMEM padding needed to guarantee strictly 1 CTA/SM (0 for T>=3)."""
+    raw = exact_smem_bytes(tokens, rq, conv_dim_first, window, conv_size)
+    if raw >= SMEM_MIN_1CTA:
+        return 0
+    return ((SMEM_MIN_1CTA - raw + 15) // 16) * 16
+
+
+def shared_bytes(tokens, rq, conv_dim_first, window, conv_size):
+    raw = exact_smem_bytes(tokens, rq, conv_dim_first, window, conv_size) + 1024
+    return max(raw, SMEM_MIN_1CTA + 1024)
 
 
 class KdaFusedWS:
@@ -283,7 +304,12 @@ class KdaFusedWS:
         psums = alloc(smem, Float32, (2, 64, 4))
         out_sums = alloc(smem, Float32, (2, 8, 4))
         dots = alloc(smem, Float32, (K, 2 * T + 1))
-        bars = smem.allocate(cutlass.Uint64, 12)
+        bars = smem.allocate_array(cutlass.Uint64, 12, byte_alignment=8)
+        pad: cutlass.Constexpr = smem_pad_bytes(
+            T, RQ, self.conv_dim_first, self.window, conv_type.width // 8
+        )
+        if cutlass.const_expr(pad > 0):
+            smem.allocate_array(cutlass.Uint8, pad, byte_alignment=16)
         state_full, state_empty, ops_full, done = bars, bars + 2, bars + 4, bars + 8
 
         if tid == 0:

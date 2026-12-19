@@ -196,8 +196,11 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
     items, kind = heads * requests, kind_of(tokens, record)
     if replays(heads, requests, fused):
         streamed = stream_layout(specs, tokens)
-        # q = 2 (k = 1): KdaFusedWS faults (open issue), KdaFused serves it.
-        if streamed is not None and items >= FUSED_WS_ITEMS and tokens >= 3:
+        # q = 2 (k = 1): opt-in via VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2 (after
+        # fixing `bars = smem.allocate_array(Uint64, 12)` 32B SMEM OOB at T=2
+        # and adding the 1-CTA/SM SMEM occupancy floor); default keeps q >= 3.
+        min_tokens = 2 if envs.VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2 else 3
+        if streamed is not None and items >= FUSED_WS_ITEMS and tokens >= min_tokens:
             conv_size = torch.empty((), dtype=specs[3][2]).element_size()
             rq = specs[15][0][2]  # tokens a record holds (corrections)
             size = fused_ws.shared_bytes(tokens, rq, *streamed, conv_size)

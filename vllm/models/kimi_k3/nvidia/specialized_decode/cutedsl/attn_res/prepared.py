@@ -78,6 +78,8 @@ class PreparedAttnRes:
         self.code = self._compile(0, 0)
         self.ring: Any = None
         self.aux: Any = None
+        self.wide_ring: Any = None
+        self.wide_aux: Any = None
         self.stats: Any = None
 
     def _compile(self, slots, cap, aux=False, stats=0):
@@ -103,6 +105,14 @@ class PreparedAttnRes:
         shape = tuple(mailbox.shape[:2])
         self.ring = self._compile(*shape), to_cute(mailbox), shape
 
+    def bind_wide_ring(self, mailbox):
+        """Lamport input for WideMoE's `[1, max_m, 7168]` tail mailbox (kept
+        separate from narrow `self.ring` and `self.stats`)."""
+        shape = tuple(mailbox.shape[:2])
+        self.wide_ring = self._compile(*shape), to_cute(mailbox), shape
+        if self.aux is not None:
+            self.wide_aux = self._compile(*shape, True)
+
     def bind_aux(self):
         """Variants that also store the updated prefix rows (a stock aux stream)."""
         ring = None
@@ -110,6 +120,9 @@ class PreparedAttnRes:
             slots, cap = self.ring[2]
             ring = self._compile(slots, cap, True)
         self.aux = self._compile(0, 0, True), ring
+        if self.wide_ring is not None:
+            slots, cap = self.wide_ring[2]
+            self.wide_aux = self._compile(slots, cap, True)
 
     def bind_statistics(self, mixture, scal, rows):
         """`rows` run the precomputed variants of the bound codes (ordinary, ring,
@@ -137,6 +150,11 @@ class PreparedAttnRes:
         code = self.ring[0] if aux is None else self.aux[1]
         code, stats = self._variant(code, 1 if aux is None else 3, prefix.shape[0])
         return self._launch(code, self.ring[1], prefix, blocks, out, aux, stats)
+
+    def run_wide_ring(self, prefix, blocks, out, aux=None):
+        """Consume WideMoE's tail Lamport mailbox directly into AttnRes."""
+        code = self.wide_ring[0] if aux is None else self.wide_aux
+        return self._launch(code, self.wide_ring[1], prefix, blocks, out, aux, ())
 
     def run(self, delta, prefix, blocks, out, aux=None):
         code = self.code if aux is None else self.aux[0]

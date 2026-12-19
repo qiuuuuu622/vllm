@@ -744,66 +744,99 @@ class FusedAddMulticastGemm:
                     (None, mma_tile_coord_mnl[1], None, mma_tile_coord_mnl[2])
                 ]
 
-                # Prime a short prefix of the existing combined A+B ring with
-                # B only.  Its barrier still expects A+B bytes, so the MMA
-                # consumer cannot observe a half-filled stage.
+                # Only the CTA's first persistent tile starts with ab_producer at
+                # ring index 0 and needs the B-only prefix + griddepcontrol_wait
+                # overlap with the producer AR. Subsequent persistent tiles
+                # (M > 320, >20 clusters) inherit a wrapped ring index whenever
+                # k_tile_cnt % num_ab_stage != 0 (e.g. 56 % 18 == 2) and run
+                # after the producer AR has already retired, so resetting
+                # a_fill_state to index 0 would fill different mbarrier slots
+                # than ab_producer's B-prime and deadlock. Run the combined A+B
+                # loop from k_tile=0 on Tile 1+.
                 ab_producer.reset()
                 peek_ab_empty_status = ab_producer.try_acquire()
 
-                for _ in cutlass.range(0, self.b_prime_stages, 1, unroll=1):
-                    handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
-                    cute.copy(
-                        tma_atom_b,
-                        tBgB_slice[(None, handle.count)],
-                        tBsB[(None, handle.index)],
-                        tma_bar_ptr=handle.barrier,
-                        mcast_mask=b_full_mcast_mask,
+                if tile_sched.num_tiles_executed == 0:
+                    for _ in cutlass.range(0, self.b_prime_stages, 1, unroll=1):
+                        handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, handle.count)],
+                            tBsB[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=b_full_mcast_mask,
+                        )
+                        peek_ab_empty_status = cutlass.Boolean(1)
+                        if handle.count + 1 < self.b_prime_stages:
+                            peek_ab_empty_status = ab_producer.try_acquire()
+
+                    cute.arch.griddepcontrol_wait()
+
+                    # Supply A to the very same stages [0, b_prime_stages) after
+                    # the producer AR has programmatically released this kernel.
+                    a_fill_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Producer, self.num_ab_stage
                     )
-                    peek_ab_empty_status = cutlass.Boolean(1)
-                    if handle.count + 1 < self.b_prime_stages:
-                        peek_ab_empty_status = ab_producer.try_acquire()
+                    for k_tile in cutlass.range(0, self.b_prime_stages, 1, unroll=1):
+                        a_barrier = ab_pipeline.producer_get_barrier(a_fill_state)
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, k_tile)],
+                            tAsA[(None, a_fill_state.index)],
+                            tma_bar_ptr=a_barrier,
+                            mcast_mask=a_full_mcast_mask,
+                        )
+                        a_fill_state.advance()
 
-                cute.arch.griddepcontrol_wait()
+                    if cutlass.const_expr(self.b_prime_stages > 0):  # noqa: SIM102
+                        if self.b_prime_stages < k_tile_cnt:
+                            peek_ab_empty_status = ab_producer.try_acquire()
 
-                # Supply A to the very same stages after the producer AR has
-                # programmatically released this dependent kernel.
-                a_fill_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Producer, self.num_ab_stage
-                )
-                for k_tile in cutlass.range(0, self.b_prime_stages, 1, unroll=1):
-                    a_barrier = ab_pipeline.producer_get_barrier(a_fill_state)
-                    cute.copy(
-                        tma_atom_a,
-                        tAgA_slice[(None, k_tile)],
-                        tAsA[(None, a_fill_state.index)],
-                        tma_bar_ptr=a_barrier,
-                        mcast_mask=a_full_mcast_mask,
-                    )
-                    a_fill_state.advance()
+                    for _ in cutlass.range(
+                        self.b_prime_stages, k_tile_cnt, 1, unroll=1
+                    ):
+                        handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
 
-                peek_ab_empty_status = ab_producer.try_acquire()
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, handle.count)],
+                            tAsA[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=a_full_mcast_mask,
+                        )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, handle.count)],
+                            tBsB[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=b_full_mcast_mask,
+                        )
 
-                for _ in cutlass.range(self.b_prime_stages, k_tile_cnt, 1, unroll=1):
-                    handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
+                        peek_ab_empty_status = cutlass.Boolean(1)
+                        if handle.count + 1 < k_tile_cnt:
+                            peek_ab_empty_status = ab_producer.try_acquire()
+                else:
+                    for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                        handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
 
-                    cute.copy(
-                        tma_atom_a,
-                        tAgA_slice[(None, handle.count)],
-                        tAsA[(None, handle.index)],
-                        tma_bar_ptr=handle.barrier,
-                        mcast_mask=a_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_b,
-                        tBgB_slice[(None, handle.count)],
-                        tBsB[(None, handle.index)],
-                        tma_bar_ptr=handle.barrier,
-                        mcast_mask=b_full_mcast_mask,
-                    )
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, handle.count)],
+                            tAsA[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=a_full_mcast_mask,
+                        )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, handle.count)],
+                            tBsB[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=b_full_mcast_mask,
+                        )
 
-                    peek_ab_empty_status = cutlass.Boolean(1)
-                    if handle.count + 1 < k_tile_cnt:
-                        peek_ab_empty_status = ab_producer.try_acquire()
+                        peek_ab_empty_status = cutlass.Boolean(1)
+                        if handle.count + 1 < k_tile_cnt:
+                            peek_ab_empty_status = ab_producer.try_acquire()
 
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
@@ -1110,6 +1143,8 @@ class AdaptiveUpProjectionKernel:
         mma_tiler_mn: tuple[int, int],
         cluster_shape_mn: tuple[int, int],
         b_prime_stages: int,
+        dynamic_schedules: tuple[tuple[int, tuple[int, int], tuple[int, int]], ...]
+        | None = None,
     ) -> None:
         if hidden_dim % tp_size:
             raise ValueError("hidden_dim must be divisible by TP size")
@@ -1125,9 +1160,46 @@ class AdaptiveUpProjectionKernel:
         self.mma_tiler_mn = mma_tiler_mn
         self.cluster_shape_mn = cluster_shape_mn
         self.b_prime_stages = b_prime_stages
+
+        if dynamic_schedules is None:
+            resolved_schedules: tuple[
+                tuple[int, tuple[int, int], tuple[int, int]], ...
+            ] = ((max_m, mma_tiler_mn, cluster_shape_mn),)
+        else:
+            if not dynamic_schedules:
+                raise ValueError("dynamic_schedules must not be empty")
+            prev_bound = 0
+            for bound, tiler, cluster in dynamic_schedules:
+                if bound <= prev_bound or bound > max_m:
+                    raise ValueError(
+                        "dynamic_schedules bounds must be strictly increasing "
+                        f"in [1, {max_m}], got {dynamic_schedules}"
+                    )
+                validate_configuration(
+                    latent_dim=latent_dim,
+                    shard_dim=self.shard_dim,
+                    mma_tiler_mn=tiler,
+                    cluster_shape_mn=cluster,
+                    b_prime_stages=b_prime_stages,
+                )
+                prev_bound = bound
+            if prev_bound != max_m:
+                raise ValueError(
+                    f"dynamic_schedules last bound ({prev_bound}) must equal "
+                    f"max_m ({max_m})"
+                )
+            resolved_schedules = tuple(dynamic_schedules)
+
+        self._dynamic_schedules = resolved_schedules
+        self._unique_schedules: tuple[tuple[tuple[int, int], tuple[int, int]], ...] = (
+            tuple(dict.fromkeys((t, c) for _, t, c in resolved_schedules))
+        )
         device = torch.device("cuda", torch.accelerator.current_device_index())
         self._device = device
         self._dynamic: Any | None = None
+        self._dynamic_by_schedule: dict[
+            tuple[tuple[int, int], tuple[int, int]], Any
+        ] = {}
         self._skinny_by_m: dict[int, FusedAddMulticastSkinnyGemmKernel] = {}
         validate_configuration(
             latent_dim=latent_dim,
@@ -1153,15 +1225,45 @@ class AdaptiveUpProjectionKernel:
             raise RuntimeError("mailbox NVLS multicast mapping is unavailable")
         self._mailbox_multicast_ptr = int(multicast_ptr)
 
-        cluster_size = math.prod(cluster_shape_mn)
-        self._max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
-        )
+        hw_info = utils.HardwareInfo()
+        self._max_active_clusters_by_schedule = {
+            sched: hw_info.get_max_active_clusters(math.prod(sched[1]))
+            for sched in self._unique_schedules
+        }
+        self._max_active_clusters = self._max_active_clusters_by_schedule[
+            self._unique_schedules[0]
+        ]
         self._mailbox_c = _as_cute(self._mailbox)
 
-    def compile_dynamic(self) -> None:
-        if self._dynamic is not None:
+    @property
+    def dynamic_schedules(
+        self,
+    ) -> tuple[tuple[int, tuple[int, int], tuple[int, int]], ...]:
+        return self._dynamic_schedules
+
+    @property
+    def unique_schedules(
+        self,
+    ) -> tuple[tuple[tuple[int, int], tuple[int, int]], ...]:
+        return self._unique_schedules
+
+    def schedule_for_m(self, m: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        if not 1 <= m <= self.max_m:
+            raise ValueError(f"runtime M={m} must be in [1, {self.max_m}]")
+        for bound, tiler, cluster in self._dynamic_schedules:
+            if m <= bound:
+                return (tiler, cluster)
+        _, tiler, cluster = self._dynamic_schedules[-1]
+        return (tiler, cluster)
+
+    def _compile_schedule(
+        self, schedule: tuple[tuple[int, int], tuple[int, int]]
+    ) -> None:
+        if schedule in self._dynamic_by_schedule:
             return
+        if schedule not in self._max_active_clusters_by_schedule:
+            raise ValueError(f"Unknown up-projection schedule: {schedule}")
+        tiler, cluster = schedule
         device = self._device
         with torch.accelerator.device_index(device.index):
             compile_latent = torch.empty(
@@ -1186,7 +1288,7 @@ class AdaptiveUpProjectionKernel:
             compile_weight_c = _as_cute(compile_weight.unsqueeze(0))
             compile_shared_c = _as_cute(compile_shared)
 
-            self._dynamic = compile_kernel(
+            compiled = compile_kernel(
                 (self.max_m, self.shard_dim, self.latent_dim, 1),
                 compile_latent_c,
                 compile_weight_c,
@@ -1194,11 +1296,24 @@ class AdaptiveUpProjectionKernel:
                 compile_shared_c,
                 self.hidden_dim,
                 self.shard_dim,
-                self.mma_tiler_mn,
-                self.cluster_shape_mn,
-                self._max_active_clusters,
+                tiler,
+                cluster,
+                self._max_active_clusters_by_schedule[schedule],
                 self.b_prime_stages,
             )
+            self._dynamic_by_schedule[schedule] = compiled
+            if schedule == self._unique_schedules[0]:
+                self._dynamic = compiled
+
+    def compile_dynamic(
+        self,
+        schedule: tuple[tuple[int, int], tuple[int, int]] | None = None,
+    ) -> None:
+        if schedule is not None:
+            self._compile_schedule(schedule)
+            return
+        for sched in self._unique_schedules:
+            self._compile_schedule(sched)
 
     def compile_skinny(self, m: int) -> None:
         if not 1 <= m <= self.skinny_max_m:
@@ -1222,7 +1337,7 @@ class AdaptiveUpProjectionKernel:
         if m <= self.skinny_max_m:
             self.compile_skinny(m)
         else:
-            self.compile_dynamic()
+            self.compile_dynamic(self.schedule_for_m(m))
 
     def __call__(
         self,
@@ -1277,11 +1392,16 @@ class AdaptiveUpProjectionKernel:
                 self._mailbox_multicast_ptr,
             )
 
-        if self._dynamic is None:
-            raise RuntimeError("Dynamic up-projection was not compiled before launch.")
+        sched = self.schedule_for_m(m)
+        compiled = self._dynamic_by_schedule.get(sched)
+        if compiled is None:
+            raise RuntimeError(
+                f"Dynamic up-projection schedule {sched} was not compiled "
+                "before launch."
+            )
         with torch.accelerator.device_index(device.index):
             stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-            self._dynamic(
+            compiled(
                 _as_cute(latent.unsqueeze(0), dynamic_m=True),
                 _as_cute(weight.unsqueeze(0)),
                 self._mailbox_c,

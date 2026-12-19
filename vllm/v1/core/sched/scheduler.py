@@ -983,6 +983,63 @@ class Scheduler(SchedulerInterface):
                 return 0
         return pad_k
 
+    def _pad_spec_exceeds_dynamic_ladder(
+        self,
+        next_num_reqs: int,
+        pad_k: int,
+    ) -> bool:
+        """Whether admitting one more request padded to `pad_k` would exceed
+        the dynamic spec ladder's request ceiling for `pad_k` (which caps
+        `decode_cudagraph_capture_shapes` for `q = 1 + pad_k`)."""
+        if (
+            not envs.VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD
+            or self.dynamic_sd_lookup is None
+            or pad_k <= 0
+            or next_num_reqs <= 0
+            or (
+                getattr(self, "_dp_sync_dynamic_sd", False)
+                and getattr(self, "_dp_synced_num_spec_tokens", None) is not None
+            )
+        ):
+            return False
+        idx = min(next_num_reqs, len(self.dynamic_sd_lookup) - 1)
+        return self.dynamic_sd_lookup[idx] < pad_k
+
+    def _pad_spec_skips_mamba_block_split(
+        self,
+        request: Request,
+        pad_spec_tokens: int,
+        num_new_local_computed_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+    ) -> bool:
+        """Whether a `pad_spec_decode` placeholder tail stays strictly inside
+        the same Mamba physical block as the sole real token and can safely
+        bypass `_mamba_block_aligned_split`.
+
+        Crossing a Mamba block boundary (e.g. start=2303, pad_k=3 -> 2307 across
+        block_size=1152) MUST keep `_mamba_block_aligned_split` active so the
+        prefix cache never publishes a block whose Mamba state advanced into the
+        next physical block.
+        """
+        if not envs.VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD or pad_spec_tokens <= 0:
+            return False
+        mamba_bs = int(self.cache_config.block_size)
+        if mamba_bs <= 0:
+            return False
+        if (
+            getattr(self, "mamba_partial_cache_hit", False)
+            and getattr(self, "hash_block_size", 0) > 0
+        ):
+            mamba_bs = min(mamba_bs, int(self.hash_block_size))
+        start = (
+            request.num_computed_tokens
+            + num_new_local_computed_tokens
+            + num_external_computed_tokens
+        )
+        # cdiv(start + 1 + pad_k, bs) == cdiv(start + 1, bs)
+        # <=> (start + pad_k) // bs == start // bs.
+        return (start + pad_spec_tokens) // mamba_bs == start // mamba_bs
+
     def _mamba_block_aligned_split(
         self,
         request: Request,
@@ -1692,6 +1749,7 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
+        ladder_deferred_waiting_reqs = 0
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if (
                 plan_prefills
@@ -2240,6 +2298,35 @@ class Scheduler(SchedulerInterface):
                                 + self.num_sampled_tokens_per_step
                                 <= self.max_model_len
                             ):
+                                next_num_reqs = (
+                                    len(scheduled_running_reqs)
+                                    + len(scheduled_new_reqs)
+                                    + 1
+                                )
+                                if self._pad_spec_exceeds_dynamic_ladder(
+                                    next_num_reqs, candidate_pad_k
+                                ):
+                                    # Admitting at candidate_pad_k would cross
+                                    # the ladder ceiling and miss the FULL CUDA
+                                    # graph for q = 1 + candidate_pad_k; defer
+                                    # 1 step and lower next-step K via
+                                    # ladder_deferred_waiting_reqs without
+                                    # starving async_kv_waiting admissions.
+                                    ladder_deferred_waiting_reqs += 1
+                                    if request_queue is self.async_kv_waiting:
+                                        take_async_kv = False
+                                        continue
+                                    max_inflight = (
+                                        self.scheduler_config.max_num_inflight_kv_loads
+                                    )
+                                    if (
+                                        take_async_kv
+                                        and max_inflight
+                                        and self._pause_state == PauseState.UNPAUSED
+                                    ):
+                                        skip_prefill_admissions = True
+                                        continue
+                                    break
                                 if padded_num_tokens > request_token_budget or (
                                     replay_token_budget is not None
                                     and is_waiting_replay
@@ -2303,7 +2390,19 @@ class Scheduler(SchedulerInterface):
                         )
 
                     # Apply Mamba alignment before encoder caps.
-                    if self.need_mamba_block_aligned_split:
+                    # Only skip alignment for `pad_spec_decode` when the
+                    # placeholder tail stays strictly within the same Mamba
+                    # physical block; crossing a block boundary must keep
+                    # alignment active to avoid prefix-cache state corruption.
+                    if self.need_mamba_block_aligned_split and not (
+                        pad_spec_decode
+                        and self._pad_spec_skips_mamba_block_split(
+                            request,
+                            pad_spec_tokens,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
+                    ):
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -2772,9 +2871,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     num_spec_tokens_to_schedule = self._dp_synced_num_spec_tokens
                 else:
-                    num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                        len(self.running)
-                    ]
+                    target_running = len(self.running)
+                    if ladder_deferred_waiting_reqs > 0:
+                        target_running = min(
+                            len(self.dynamic_sd_lookup) - 1,
+                            target_running + ladder_deferred_waiting_reqs,
+                        )
+                    num_spec_tokens_to_schedule = self.dynamic_sd_lookup[target_running]
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
