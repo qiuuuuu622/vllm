@@ -2445,14 +2445,26 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return self._chunk_pipeline
 
     def supports_chunk_pipeline_capture(self) -> bool:
-        # All ranks replay the same fixed chunk plan using two persistent slots.
+        if (
+            not self._hybrid_chunk_pipeline
+            or self._chunk_comm_stream is None
+            or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
+            or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO
+            or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS
+        ):
+            return False
+        if len(self._chunk_buffers) == 2:
+            return True
+        # Overlapping D(i+1), MoE(i) and C(i-1) requires independent forward
+        # progress for both communication kernels throughout graph replay.
         return (
-            self._hybrid_chunk_pipeline
-            and len(self._chunk_buffers) == 2
-            and self._chunk_comm_stream is not None
-            and not envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
-            and not envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_RATIO
-            and not envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_FIRST_CHUNK_MAX_TOKENS
+            len(self._chunk_buffers) == 3
+            and self._chunk_comm_disjoint
+            and self._chunk_combine_stream is not None
+            and self._chunk_moe_stream is not None
+            and self._chunk_comm_stream != self._chunk_combine_stream
+            and self._chunk_moe_stream != self._chunk_comm_stream
+            and self._chunk_moe_stream != self._chunk_combine_stream
         )
 
     def _buffer_supports_combine_accumulate(self, buf: Any) -> bool:
@@ -2909,11 +2921,13 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if (
             self._hybrid_chunk_pipeline
             and not use_compact
-            and len(self.buffers) == len(self._chunk_buffers) == 2
+            and len(self.buffers) == 2
+            and len(self._chunk_buffers) in (2, 3)
         ):
-            for wave, chunk in zip(self.buffers, self._chunk_buffers, strict=True):
+            for i, wave in enumerate(self.buffers):
                 if buf is not wave:
                     continue
+                chunk = self._chunk_buffers[i]
                 total = getattr(chunk, "num_experts", None)
                 if not isinstance(total, int) or total % num_ranks:
                     break
