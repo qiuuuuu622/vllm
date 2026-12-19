@@ -1052,7 +1052,7 @@ class PcieDmaRing:
 
     def supports_streamed_ag_mxfp8_bf16_dual(self) -> bool:
         """Whether the underlying FlashInfer runtime supports single-pass dual
-        ``FP4 -> (MXFP8 swizzled + BF16)`` and 3D cyclic buffers in
+        ``FP4 -> (MXFP8 swizzled + BF16)`` with non-cyclic 2D buffers in
         ``all_gather_ring_streamed``."""
         if self.disabled or self.runtime is None:
             return False
@@ -1074,15 +1074,12 @@ class PcieDmaRing:
         return bool(self._ag_streamed_supports_dual)
 
     def supports_streamed_ag_cyclic_mxfp8(self) -> bool:
-        """Whether ``all_gather_ring_streamed`` accepts 3D cyclic
-        ``(num_slots, shard_rows, cols)`` MXFP8 staging buffers without
-        silently bypassing an active bidirectional ring."""
-        if not self.supports_streamed_ag_mxfp8_bf16_dual():
-            return False
-        rt_check = getattr(self.runtime, "supports_streamed_ag_cyclic_mxfp8", None)
-        if callable(rt_check):
-            return bool(rt_check())
-        return not bool(getattr(self.runtime, "_bidir_ring_enabled", False))
+        """Whether ``all_gather_ring_streamed`` accepts 3D cyclic MXFP8 buffers.
+
+        Always ``False``: 3D cyclic AG staging was removed to prevent
+        bidirectional ``ring_stream <-> compute_stream`` PFIFO deadlocks.
+        """
+        return False
 
     def can_stream_ring_hop_ag(
         self,

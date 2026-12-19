@@ -168,7 +168,7 @@ def _alloc_head_simultaneous(
     tail_reserved_bytes: int,
     allow_ws: bool,
 ) -> list[torch.Tensor]:
-    """Borrow transient leaf comm scratch (AG cyclic slots / RS `slot_bufs`)
+    """Borrow transient leaf comm scratch (non-cyclic 2D AG staging / RS `slot_bufs`)
     from the head of `WorkspaceManager` without ever growing while a tail slab
     is live or tripping a locked-workspace assertion."""
     head_bytes = _specs_total_bytes(specs)
@@ -287,22 +287,10 @@ def _stream_kda_ag_proj(
 
     if use_mxfp8_direct:
         scale_bytes_per_shard = (shard_rows // 128) * (attn.hidden_size // 128) * 512
-        use_cyclic_mxfp8 = bool(
-            envs.VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8
-            and ring.world_size >= 2
-            and getattr(ring, "supports_streamed_ag_cyclic_mxfp8", lambda: False)()
+        ag_specs = (
+            ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+            ((ring.world_size, scale_bytes_per_shard), torch.uint8),
         )
-        if use_cyclic_mxfp8:
-            num_slots = min(3, ring.world_size)
-            ag_specs = (
-                ((num_slots, shard_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((num_slots, scale_bytes_per_shard), torch.uint8),
-            )
-        else:
-            ag_specs = (
-                ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((ring.world_size, scale_bytes_per_shard), torch.uint8),
-            )
         mxfp8_codes, mxfp8_scales = _alloc_head_simultaneous(
             device,
             ag_specs,
@@ -436,21 +424,8 @@ def _run_kda_ring_hop(
     core_head_bytes = _specs_total_bytes(core_specs)
     if use_mxfp8_direct:
         scale_bytes_per_shard = (shard_rows // 128) * (attn.hidden_size // 128) * 512
-        use_cyclic = bool(
-            envs.VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8
-            and ring.world_size >= 2
-            and getattr(ring, "supports_streamed_ag_cyclic_mxfp8", lambda: False)()
-        )
         ag_head_bytes = _specs_total_bytes(
             (
-                (
-                    (min(3, ring.world_size), shard_rows, attn.hidden_size),
-                    _MXFP8_VALUE_DTYPE,
-                ),
-                ((min(3, ring.world_size), scale_bytes_per_shard), torch.uint8),
-            )
-            if use_cyclic
-            else (
                 ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
                 ((ring.world_size, scale_bytes_per_shard), torch.uint8),
             )
@@ -663,33 +638,21 @@ def _stream_dsa_ag_proj(
         )
     )
 
-    num_slots = min(3, ring.world_size)
     scale_bytes_per_shard = (shard_rows // 128) * (attn.hidden_size // 128) * 512
+    dual_ag_specs = (
+        ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+        ((ring.world_size, scale_bytes_per_shard), torch.uint8),
+        ((full_num_tokens, attn.hidden_size), dtype),
+    )
+    mxfp8_only_ag_specs = (
+        ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
+        ((ring.world_size, scale_bytes_per_shard), torch.uint8),
+    )
     ag_head_bytes = 0
     if use_dual:
-        ag_head_bytes = _specs_total_bytes(
-            (
-                ((num_slots, shard_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((num_slots, scale_bytes_per_shard), torch.uint8),
-                ((num_slots, shard_rows, attn.hidden_size), dtype),
-            )
-        )
+        ag_head_bytes = _specs_total_bytes(dual_ag_specs)
     elif use_mxfp8_only:
-        use_cyclic_mxfp8 = bool(
-            ring.world_size >= 2
-            and getattr(ring, "supports_streamed_ag_cyclic_mxfp8", lambda: False)()
-        )
-        ag_head_bytes = _specs_total_bytes(
-            (
-                ((num_slots, shard_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((num_slots, scale_bytes_per_shard), torch.uint8),
-            )
-            if use_cyclic_mxfp8
-            else (
-                ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((ring.world_size, scale_bytes_per_shard), torch.uint8),
-            )
-        )
+        ag_head_bytes = _specs_total_bytes(mxfp8_only_ag_specs)
     rs_num_slots = _streamed_rs_num_slots(ring)
     rs_head_bytes = (
         _specs_total_bytes((((rs_num_slots, shard_rows, attn.hidden_size), dtype),))
@@ -724,17 +687,14 @@ def _stream_dsa_ag_proj(
 
     if use_dual:
         assert wkv_w_t is not None and wkv_out is not None
-        # Single-pass FP4 -> (Swizzled-MXFP8 + 3-slot L2-hot BF16) dual
-        # streamed AG: eliminates full 117 MB ag_buf materialization,
-        # per-hop quantize_mxfp8_rows_swizzled_activation launches, and
-        # 4-piece separate BF16 decodes while keeping wkv_index 0-ULP BF16.
-        mxfp8_codes, mxfp8_scales, bf16_slots = _alloc_head_simultaneous(
+        # Single-pass FP4 -> (Swizzled-MXFP8 + BF16) dual streamed AG with
+        # non-cyclic 2D staging (strictly one-way ring_stream -> compute_stream
+        # DAG): eliminates per-hop quantize_mxfp8_rows_swizzled_activation
+        # launches and 4-piece separate BF16 decodes while keeping wkv_index
+        # 0-ULP BF16 and reusing WorkspaceManager head disjoint from tail.
+        mxfp8_codes, mxfp8_scales, bf16_buf = _alloc_head_simultaneous(
             device,
-            (
-                ((num_slots, shard_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((num_slots, scale_bytes_per_shard), torch.uint8),
-                ((num_slots, shard_rows, attn.hidden_size), dtype),
-            ),
+            dual_ag_specs,
             tail_reserved_bytes=tail_bytes,
             allow_ws=allow_ws,
         )
@@ -764,7 +724,7 @@ def _stream_dsa_ag_proj(
             on_chunk_ready=_on_dsa_dual_mxfp8_bf16_chunk,
             mxfp8_codes=mxfp8_codes,
             mxfp8_scales=mxfp8_scales,
-            bf16_out=bf16_slots,
+            bf16_out=bf16_buf,
         )
         # qkv_lora, gate_out (if g_proj), and wkv_out (if sparse indexer)
         # are all precomputed; MLA / indexer only read hidden_states shape
@@ -775,24 +735,9 @@ def _stream_dsa_ag_proj(
         return hidden_proxy, qkv_lora, gate_out, wkv_out, tail_bytes
 
     if use_mxfp8_only:
-        use_cyclic_mxfp8 = bool(
-            ring.world_size >= 2
-            and getattr(ring, "supports_streamed_ag_cyclic_mxfp8", lambda: False)()
-        )
-        ag_specs = (
-            (
-                ((num_slots, shard_rows, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((num_slots, scale_bytes_per_shard), torch.uint8),
-            )
-            if use_cyclic_mxfp8
-            else (
-                ((full_num_tokens, attn.hidden_size), _MXFP8_VALUE_DTYPE),
-                ((ring.world_size, scale_bytes_per_shard), torch.uint8),
-            )
-        )
         mxfp8_codes, mxfp8_scales = _alloc_head_simultaneous(
             device,
-            ag_specs,
+            mxfp8_only_ag_specs,
             tail_reserved_bytes=tail_bytes,
             allow_ws=allow_ws,
         )
