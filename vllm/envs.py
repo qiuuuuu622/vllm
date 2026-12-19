@@ -2546,8 +2546,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         0, int(os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX", "0"))
     ),
     # Opt-in B300 (SM100/103) K3.1 WideMoE routed-expert engine crossover table
-    # ("" keeps default "65-320:spec,321-1024:trtllm"; e.g.
-    # "65-160:spec,161-1024:trtllm" for skewed AgentX routing).
+    # ("" keeps default "65-320:spec,321-1024:trtllm"; engines: spec (8-tok
+    # tcgen05), spec16 (16-tok tcgen05), trtllm; e.g.
+    # "65-256:spec,257-640:spec16,641-1024:trtllm").
     "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": lambda: (
         os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES", "").strip()
     ),

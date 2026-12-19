@@ -59,8 +59,14 @@ def early_group(tp, batch):
     return pregrouped(tp, batch) and bool(table.get(batch, 0))
 
 
-def stealing(batch):
-    """B>8 experts balance the FC2(B) tail by claims."""
+def stealing(batch, unit_tokens=8):
+    """B>8 experts balance the FC2(B) tail by claims.
+
+    With 16-token units (`unit_tokens=16`), 4 CTAs (owner + 3 victims) stay
+    within window 3's 16-unit capacity through B640, and `fc2_steal` guards
+    denser routing at runtime up to `WIDE_ROWS`."""
+    if unit_tokens == 16:
+        return batch > 8
     return batch > 8 and bool(batch_table(STEAL).get(batch, 0))
 
 
@@ -94,14 +100,16 @@ DYNAMIC = "4-8:1"
 @functools.cache
 def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
     """Only code and geometry are cached; no owner tensors or descriptors. `knobs`:
-    (B<=8 stream, pregrouped, steal, listed, ahead, static, dynamic)."""
+    (B<=8 stream, pregrouped, steal, listed, ahead, static, dynamic, unit_tokens)."""
     defaults: tuple = (streamed(batch), False, False, False, False, static(batch))
-    defaults += (dynamic(batch),)
-    stream, grouped, steal, listed, ahead, walk, claims = knobs + defaults[len(knobs) :]
+    defaults += (dynamic(batch), 8)
+    stream, grouped, steal, listed, ahead, walk, claims, unit_tokens = (
+        knobs + defaults[len(knobs) :]
+    )
     capacity = 1 << (batch - 1).bit_length()
     moe = ExpertsKernel(
         tp, capacity, experts, grid, publish, stream, grouped, steal, listed, ahead,
-        walk, claims,
+        walk, claims, unit_tokens=unit_tokens,
     )  # fmt: skip
     flat = lambda n, dtype=c.Uint8, align=16: fake((n,), (1,), dtype, align)
     box = (c.Int64(0), c.Int32(0), c.Int32(0)) if publish else ()
@@ -122,11 +130,13 @@ def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
 
 
 @functools.cache
-def compile_group(tp, experts, batch, grid, device, early=False):
+def compile_group(tp, experts, batch, grid, device, early=False, unit_tokens=8):
     """The pregrouped experts' unit-table kernel: (ids, workspace, batch); `early`:
     it releases the experts at entry."""
     capacity = 1 << (batch - 1).bit_length()
-    kernel = ExpertsGroupKernel(tp, capacity, experts, grid, early=early)
+    kernel = ExpertsGroupKernel(
+        tp, capacity, experts, grid, early=early, unit_tokens=unit_tokens
+    )
     flat = lambda n, dtype=c.Uint8: fake((n,), (1,), dtype, 16)
     args = (flat(batch * 16, c.Int32), flat(kernel.workspace_bytes), c.Int32(batch))
     with torch.accelerator.device_index(device):
@@ -142,14 +152,18 @@ def compile_plan(batch, device):
         return cute.compile(ExpertsPlanKernel(batch), *args)
 
 
-def scratch(tp, device, wide=False):
+def scratch(tp, device, wide=False, unit_tokens=8, plan=None):
     """Model-owned expert buffers: the workspace and the grouped plan (MXFP8 x, written
     by the routing kernel or `compile_plan`). `wide`: the wide engines' own
-    workspace and plan (B > 64), never shared with the B <= 64 engines."""
-    geometry = ExpertsGeometry(tp, WIDE_ROWS if wide else 8)
+    workspace and plan (B > 64), never shared with the B <= 64 engines.
+    `unit_tokens`: 8 (default) or 16 (wide 16-token tile engine); pass `plan`
+    to share the unit-independent MXFP8 plan across unit sizes."""
+    capacity = WIDE_ROWS if wide else (64 if unit_tokens == 16 else 8)
+    geometry = ExpertsGeometry(tp, capacity, unit_tokens=unit_tokens)
     size, u8 = (geometry.workspace_bytes, torch.uint8)
     workspace = torch.full((size,), 255, device=device, dtype=u8)
-    plan = torch.empty(plan_bytes(geometry.plan_rows), device=device, dtype=u8)
+    if plan is None:
+        plan = torch.empty(plan_bytes(geometry.plan_rows), device=device, dtype=u8)
     buffers = {"workspace": workspace, "plan": plan}
     if wide:  # the listed engines' routing lists (counts start at 0)
         buffers["lists"] = torch.zeros(LIST_WORDS, device=device, dtype=torch.int32)
@@ -207,7 +221,7 @@ class PersistentExperts:
 
     def prepare(
         self, batch, buffers, out, publish=(), planned=False, twoshot=False,
-        early=False, ahead=False, listed=False,
+        early=False, ahead=False, listed=False, unit_tokens=8,
     ):  # fmt: skip
         """`publish`: (multicast, parity, rank) of the WaveMoeTail latent slot to
         publish (`twoshot`: the `common.twoshot` push box); `planned`: B>8 calls
@@ -215,14 +229,16 @@ class PersistentExperts:
         `early`: the caller runs `group` (pregrouped batches) before `run`;
         `listed` (wide): the routing kernel appended the routing lists
         (`buffers["lists"]`, passed to `run` as `ids`) and wrote the plan; no
-        unit-table kernel runs."""
+        unit-table kernel runs; `unit_tokens`: 8 (default) or 16 (wide 16-tok tile)."""
         mode = "twoshot" if twoshot else bool(publish)
         grouped = pregrouped(self.tp, batch)
         listed = listed and batch > 64
         args: tuple = (batch, self.grid_for(batch), self.device.index, mode)
         ahead = ahead and (batch > 8 or streamed(batch))  # the stream() producer
-        args += (streamed(batch), grouped, stealing(batch), listed, ahead)
+        args += (streamed(batch), grouped, stealing(batch, unit_tokens), listed, ahead)
         args += (static(batch), dynamic(batch))
+        if unit_tokens != 8:
+            args += (unit_tokens,)
         code = compile_experts(self.tp, self.experts, *args)
         # CTAs wait on other clusters' partials: the whole grid must be resident.
         check_residency(code, self.device.index, args[1], 384, "Kimi K3 MoE experts")
@@ -240,7 +256,9 @@ class PersistentExperts:
             plan = plan[:1] if planned else plan
         if grouped and not listed:
             release = early_group(self.tp, batch)
-            grouping = compile_group(self.tp, self.experts, *args[:3], release)
+            grouping = compile_group(
+                self.tp, self.experts, *args[:3], release, unit_tokens=unit_tokens
+            )
             group = grouping, ws, early
         self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps, group)
         self.ahead[batch] = ahead

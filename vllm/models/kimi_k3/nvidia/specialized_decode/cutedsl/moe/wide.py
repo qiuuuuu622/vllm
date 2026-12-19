@@ -87,7 +87,7 @@ logger = init_logger(__name__)
 _SHARDED_FRONT_EXPERTS = 896
 _SHARDED_FRONT_LATENT = 3584
 _SHARDED_FRONT_HIDDEN = 7168
-_VALID_WIDE_MOE_ENGINES = frozenset(("spec", "trtllm"))
+_VALID_WIDE_MOE_ENGINES = frozenset(("spec", "spec16", "trtllm"))
 
 
 def _wide_moe_engines_spec() -> str:
@@ -222,18 +222,20 @@ ROUTING = "65-1024:sharded"
 
 
 def engine(batch, defers):
-    """'spec' or 'trtllm' for `batch` (`defers`: the stock experts would leave
-    this batch unfinalized)."""
+    """'spec', 'spec16', or 'trtllm' for `batch` (`defers`: the stock experts
+    would leave this batch unfinalized)."""
     name = _wide_moe_engine_table().get(batch, "spec")
     if defers:
-        if name == "trtllm" and envs.VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES:
-            logger.info_once(
-                "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES requested 'trtllm' at "
-                "batch=%d, but stock routed experts defer/cannot run "
-                "monolithically for this batch; falling back to 'spec'.",
-                batch,
-            )
-        return "spec"
+        if name == "trtllm":
+            if envs.VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES:
+                logger.info_once(
+                    "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES requested 'trtllm' at "
+                    "batch=%d, but stock routed experts defer/cannot run "
+                    "monolithically for this batch; falling back to 'spec'.",
+                    batch,
+                )
+            return "spec"
+        return name
     return name
 
 
@@ -253,9 +255,9 @@ class WideRoute(RouteSitu):
     `ExpertsPlanKernel`). The experts release at the end (late: they must not take
     SMs from routing)."""
 
-    def __init__(self, batch, renorm, tp):
+    def __init__(self, batch, renorm, tp, unit_tokens=8):
         super().__init__(batch, 1, renorm, False, (True, True, False), False)
-        geometry = ExpertsGeometry(tp, WIDE_ROWS)
+        geometry = ExpertsGeometry(tp, WIDE_ROWS, unit_tokens=unit_tokens)
         self.calls, self.xsf = geometry.ws_calls, plan_xsf(WIDE_ROWS)
 
     @cute.jit
@@ -298,8 +300,8 @@ class WideRouteSharded(WideRoute):
     plan CTAs poll the latent row and write the MXFP8 plan; both re-arm what they
     read (Lamport: no dependency wait on the data)."""
 
-    def __init__(self, batch, renorm, tp):
-        super().__init__(batch, renorm, tp)
+    def __init__(self, batch, renorm, tp, unit_tokens=8):
+        super().__init__(batch, renorm, tp, unit_tokens=unit_tokens)
         self.polled = True
 
     @cute.kernel
@@ -468,27 +470,29 @@ def compile_trtllm_unpack(batch, device, rows):
 
 
 @functools.cache
-def compile_sharded_route(batch, renorm, tp, device, rows, padded=False):
+def compile_sharded_route(batch, renorm, tp, device, rows, padded=False, unit_tokens=8):
     f32, i32, u8 = cutlass.Float32, cutlass.Int32, cutlass.Uint8
     args: tuple = (fake((1, rows, 3584 + 1792)), fake((896,), None, f32))
     args += (fake((batch, 16), None, i32), fake((batch, 16)))
     args += (fake((plan_bytes(WIDE_ROWS),), None, u8), fake((LIST_WORDS,), None, i32))
-    args += (fake((ExpertsGeometry(tp, WIDE_ROWS).workspace_bytes,), None, u8),)
+    ws_bytes = ExpertsGeometry(tp, WIDE_ROWS, unit_tokens=unit_tokens).workspace_bytes
+    args += (fake((ws_bytes,), None, u8),)
     args += (f32(1), fake((batch,), None, u8) if padded else None, make_fake_stream())
     with torch.accelerator.device_index(device):
-        return cute.compile(WideRouteSharded(batch, renorm, tp), *args)
+        return cute.compile(WideRouteSharded(batch, renorm, tp, unit_tokens), *args)
 
 
 @functools.cache
-def compile_wide_route(batch, renorm, tp, device, padded=False):
+def compile_wide_route(batch, renorm, tp, device, padded=False, unit_tokens=8):
     f32, i32, u8 = cutlass.Float32, cutlass.Int32, cutlass.Uint8
     args: tuple = (fake((batch, 896), None, f32), fake((896,), None, f32))
     args += (fake((batch, 16), None, i32), fake((batch, 16)), fake((batch, 3584)))
     args += (fake((plan_bytes(WIDE_ROWS),), None, u8), fake((LIST_WORDS,), None, i32))
-    args += (fake((ExpertsGeometry(tp, WIDE_ROWS).workspace_bytes,), None, u8),)
+    ws_bytes = ExpertsGeometry(tp, WIDE_ROWS, unit_tokens=unit_tokens).workspace_bytes
+    args += (fake((ws_bytes,), None, u8),)
     args += (f32(1), fake((batch,), None, u8) if padded else None, make_fake_stream())
     with torch.accelerator.device_index(device):
-        return cute.compile(WideRoute(batch, renorm, tp), *args)
+        return cute.compile(WideRoute(batch, renorm, tp, unit_tokens), *args)
 
 
 class Finalize:
@@ -544,6 +548,7 @@ class WideScratch:
     def __init__(self, tp, device, batches):
         from ..oproj.prepared import OprojMailbox
 
+        self.tp = tp
         self.batches = tuple(batches)
         cap = max(self.batches, default=0)
         self.device = torch.device(device)
@@ -560,6 +565,7 @@ class WideScratch:
         self.trtllm_logits = empty((0, 896), torch.float32)
         self.trtllm_bound = False
         self.experts = expert_scratch(tp, self.device, wide=True)
+        self.experts16: dict[str, torch.Tensor] | None = None
         h = 6144 // tp  # RouteSitu's (unused) SiTU-role arguments
         self.unused: tuple = (empty((1, 64, WIDTH)), empty((cap, 3584)))
         self.unused += (empty((cap, 2 * h), torch.float32), empty((cap, h)))
@@ -592,6 +598,20 @@ class WideScratch:
             self.trtllm_logits = self.empty(
                 (batch, _SHARDED_FRONT_EXPERTS), torch.float32
             )
+
+    def reserve_experts16(self):
+        """Lazily allocate isolated wide `unit_tokens=16` workspace and routing
+        lists (sharing the unit-independent MXFP8 `plan` with `self.experts`;
+        zero memory overhead when `spec16` is not configured)."""
+        if self.experts16 is None:
+            self.experts16 = expert_scratch(
+                self.tp,
+                self.device,
+                wide=True,
+                unit_tokens=16,
+                plan=self.experts["plan"],
+            )
+        return self.experts16
 
     def trtllm_buffers(self, batch):
         self.trtllm_bound = True
@@ -657,9 +677,11 @@ class WideMoE:
         for b in state.batches:
             defers = routed.moe_config.should_defer_moe_finalize(b)
             names[b] = engine(b, defers or not monolithic)
-            if names[b] == "spec" and self.shared.get(b) == "beside":
+            if names[b] in ("spec", "spec16") and self.shared.get(b) == "beside":
                 experts.grids[b] = BESIDE_GRID
-        state.reserve(max((b for b, n in names.items() if n == "spec"), default=0))
+        state.reserve(
+            max((b for b, n in names.items() if n in ("spec", "spec16")), default=0)
+        )
         trtllm_sharded = _can_use_trtllm_sharded_front(module, tp)
         if trtllm_sharded:
             max_trtllm = max((b for b, n in names.items() if n == "trtllm"), default=0)
@@ -705,6 +727,15 @@ class WideMoE:
                 else:
                     self.plans[b] = (name,)
                 continue
+            unit_tokens = 16 if name == "spec16" else 8
+            buffers = state.reserve_experts16() if unit_tokens == 16 else state.experts
+            if unit_tokens == 16:
+                logger.info_once(
+                    "Kimi K3.1 WideMoE spec16 (16-token tcgen05 MXFP4 "
+                    "PersistentExperts) enabled (tp=%d, routing=%s)",
+                    tp,
+                    self.routing.get(b, "sharded"),
+                )
             expanded = state.rows(b)
             out = (to_cute(expanded), to_cute(weights), to_cute(state.latent[:b]))
             finalize = tuple(compile_finalize(b, dev, p) for p in (False, True))
@@ -718,11 +749,19 @@ class WideMoE:
                 publish = compile_publish(b, n, valid, 3584 // tp, dev)
                 rows = state.mailbox.buffer.shape[1]
                 route = tuple(
-                    compile_sharded_route(b, renorm, tp, dev, rows, p)
+                    compile_sharded_route(
+                        b, renorm, tp, dev, rows, p, unit_tokens=unit_tokens
+                    )
                     for p in (False, True)
                 )
-                buffers = state.experts
-                experts.prepare(b, buffers, expanded, planned=True, listed=True)
+                experts.prepare(
+                    b,
+                    buffers,
+                    expanded,
+                    planned=True,
+                    listed=True,
+                    unit_tokens=unit_tokens,
+                )
                 tail = tuple(map(to_cute, (buffers["plan"], buffers["lists"])))
                 tail += (to_cute(buffers["workspace"]), scalars[0])
                 box = to_cute(state.mailbox.buffer), cutlass.Int64(state.mailbox.mc)
@@ -736,10 +775,17 @@ class WideMoE:
                 continue
             if self.routing.get(b) == "listed":
                 route = tuple(
-                    compile_wide_route(b, renorm, tp, dev, p) for p in (False, True)
+                    compile_wide_route(b, renorm, tp, dev, p, unit_tokens=unit_tokens)
+                    for p in (False, True)
                 )
-                buffers = state.experts
-                experts.prepare(b, buffers, expanded, planned=True, listed=True)
+                experts.prepare(
+                    b,
+                    buffers,
+                    expanded,
+                    planned=True,
+                    listed=True,
+                    unit_tokens=unit_tokens,
+                )
                 tail = tuple(map(to_cute, (buffers["plan"], buffers["lists"])))
                 tail += (to_cute(buffers["workspace"]), scalars[0])
                 args = (bias, to_cute(ids), to_cute(weights)), tail
@@ -750,7 +796,7 @@ class WideMoE:
             mailbox, latent, gate, hidden = state.unused
             args = (bias, to_cute(ids), to_cute(weights), to_cute(mailbox))
             args += (to_cute(latent[:b]), to_cute(gate[:b]), to_cute(hidden[:b]))
-            experts.prepare(b, state.experts, expanded)
+            experts.prepare(b, buffers, expanded, unit_tokens=unit_tokens)
             self.plans[b] = name, route, args + scalars, finalize, out, ids
 
     def serves(self, batch):
