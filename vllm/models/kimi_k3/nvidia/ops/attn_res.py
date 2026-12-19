@@ -24,29 +24,65 @@ _ATTN_RES_7168_K_TILES = _ATTN_RES_7168_HIDDEN // 128  # 56
 _ATTN_RES_SM120_MIN_TOKENS = 256
 _ATTN_RES_SM120_DECODE_MAX_TOKENS = 256
 _ATTN_RES_SM120_DECODE_MAX_BLOCKS = 8
-_ATTN_RES_SM120_DECODE_VALID_SPLITS = (1, 7, 14, 28)
+_ATTN_RES_SM120_DECODE_VALID_SPLITS = (1, 14, 28)
 _ATTN_RES_SM120_DECODE_WS_GRAM_STRIDE = 160  # 9 Gram rows x 16 + 1 dot row x 16
 _ATTN_RES_SM120_DECODE_WS_NONORM_STRIDE = 32  # 1 ss row x 16 + 1 dot row x 16
 
 
-def select_sm120_decode_splits(num_tokens: int) -> int:
-    """Choose column-split factor S dividing 56 MXFP8 K-tiles (7168 / 128) for
-    SM120 (188 SMs) small-batch decode.
+def select_sm120_decode_splits(
+    num_tokens: int,
+    num_blocks: int = 0,
+    *,
+    fused_mxfp8: bool = True,
+) -> int | None:
+    """Choose wave-quantization-aware column-split factor `S in {1, 14, 28}`
+    dividing 56 MXFP8 K-tiles (`7168 / 128`) for SM120 (188 SMs) decode, or
+    return `None` to fall back cleanly to stock (or stock + MXFP8 quant).
 
-    Each split owns `56 // S` disjoint 128-col MXFP8 K-tiles so `F8_128x4`
-    swizzled scale writes have zero cross-CTA conflicts:
-      - B in [1, 12]  -> S=28 (D_SPLIT=256,  2 K-tiles/split; 28..336 CTAs)
-      - B in [13, 32] -> S=14 (D_SPLIT=512,  4 K-tiles/split; 182..448 CTAs)
-      - B in [33, 64] -> S=7  (D_SPLIT=1024, 8 K-tiles/split; 231..448 CTAs)
-      - B > 64        -> S=1  (1-pass `_attn_res_7168_kernel`; 65..256 CTAs)
+    100% deterministic from static `(num_tokens, num_blocks, fused_mxfp8)` so
+    CUDA Graph warmup, capture, and replay execute the exact same schedule,
+    while each Split-D CTA owns `56 // S` disjoint 128-col MXFP8 K-tiles (zero
+    cross-CTA `F8_128x4` swizzled scale conflicts):
+
+    Fused AttnRes + MXFP8 (`fused_mxfp8=True`):
+      - `B <= 5` (`(5 + 1) * 28 = 168 <= 188`, 1 wave incl. pad CTA): `S=28`.
+      - `nb == 0`: `6 <= B <= 64` -> `S=14`; `B > 64` -> `S=1`
+        (`_attn_res_7168_kernel`).
+      - `nb == 1`: `B >= 6` -> `S=1` (`_attn_res_7168_kernel`).
+      - `nb >= 2`: `6 <= B <= 32` -> `S=14`; `B > 32` -> `None` (stock+q).
+
+    Standalone AttnRes (`fused_mxfp8=False`, Split-D only where strictly >1.0x):
+      - `nb == 0`: `B <= 5` -> `S=28`; `6 <= B <= 64` -> `S=14`; else `None`.
+      - `nb == 1`: `None` (stock `BLOCK_L=1` is faster).
+      - `nb >= 2`: `B <= 5` -> `S=28`; `6 <= B <= 13` (`13 * 14 = 182 <= 188`,
+        1 wave) -> `S=14`; else `None` (stock `BLOCK_L=4`).
     """
-    if num_tokens <= 12:
+    if num_tokens <= 0:
+        return None
+    if fused_mxfp8:
+        if num_tokens <= 5:
+            return 28
+        if num_blocks == 0:
+            return 14 if num_tokens <= 64 else 1
+        if num_blocks == 1:
+            return 1
+        if num_tokens <= 32:
+            return 14
+        return None
+
+    if num_blocks == 0:
+        if num_tokens <= 5:
+            return 28
+        if num_tokens <= 64:
+            return 14
+        return None
+    if num_blocks == 1:
+        return None
+    if num_tokens <= 5:
         return 28
-    if num_tokens <= 32:
+    if num_tokens <= 13:
         return 14
-    if num_tokens <= 64:
-        return 7
-    return 1
+    return None
 
 
 # Consumed by kimi_k3_triton_warmup.py during kernel_warmup().
@@ -481,13 +517,14 @@ def _attn_res_7168_split_pass1_kernel(
     APPLY_OUTPUT_NORM: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
-    """Pass 1 of SM120 Split-D AttnRes (H=7168, NUM_SPLITS in {7, 14, 28}).
+    """Pass 1 of SM120 Split-D AttnRes (H=7168, NUM_SPLITS in {14, 28}).
 
     Updates `prefix` (if HAS_DELTA) and writes `blocks[block_write_idx]` (if
     WRITE_BLOCK) across `D_SPLIT` columns, then accumulates partial dot
-    products (`dot_all`) and either the BF16-exact FP32 Gram matrix
+    products (`dot_vec`) and either the BF16-exact FP32 Gram matrix
     (`APPLY_OUTPUT_NORM=True`, via Tensor Core `tl.dot`) or diagonal sum-of-
-    squares (`APPLY_OUTPUT_NORM=False`) into `ws` for Pass 2.
+    squares (`APPLY_OUTPUT_NORM=False`) into `ws` for Pass 2, reducing across
+    columns only once after the K-loop.
     """
     row_idx = tl.program_id(0).to(tl.int64)
     split_idx = tl.program_id(1).to(tl.int64)
@@ -504,13 +541,13 @@ def _attn_res_7168_split_pass1_kernel(
         block_mask = s_idx < num_blocks
         is_prefix_row = s_idx == num_blocks
         num_sources = num_blocks + 1
-        dot_acc = tl.zeros((16,), dtype=tl.float32)
+        dot_vec = tl.zeros((16, K_STEP), dtype=tl.float32)
         if APPLY_OUTPUT_NORM:
             gram_acc = tl.zeros((16, 16), dtype=tl.float32)
         else:
-            ss_acc = tl.zeros((16,), dtype=tl.float32)
+            ss_vec = tl.zeros((16, K_STEP), dtype=tl.float32)
     else:
-        ss0_acc = tl.zeros((), dtype=tl.float32)
+        ss0_vec = tl.zeros((K_STEP,), dtype=tl.float32)
 
     p_row_base = prefix_ptr + row_idx * stride_prefix_m
     if HAS_DELTA:
@@ -554,21 +591,22 @@ def _attn_res_7168_split_pass1_kernel(
                 is_prefix_row[:, None], p_bf16.to(tl.bfloat16)[None, :], v_blocks
             )
             v_all_f32 = v_all.to(tl.float32)
-            dot_acc += tl.sum(v_all_f32 * q[None, :], axis=1)
+            dot_vec += v_all_f32 * q[None, :]
             if APPLY_OUTPUT_NORM:
                 gram_acc = tl.dot(
                     v_all, tl.trans(v_all), acc=gram_acc, out_dtype=tl.float32
                 )
             else:
-                ss_acc += tl.sum(v_all_f32 * v_all_f32, axis=1)
+                ss_vec += v_all_f32 * v_all_f32
         elif APPLY_OUTPUT_NORM:
             p_f32 = p_bf16.to(tl.float32)
-            ss0_acc += tl.sum(p_f32 * p_f32, axis=0)
+            ss0_vec += p_f32 * p_f32
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
     if HAS_BLOCKS:
+        dot_acc = tl.sum(dot_vec, axis=1)
         if APPLY_OUTPUT_NORM:
             ws_base = (row_idx * NUM_SPLITS + split_idx) * 160
             rc_mask = (s_idx[:, None] < num_sources) & (s_idx[None, :] < num_sources)
@@ -583,6 +621,7 @@ def _attn_res_7168_split_pass1_kernel(
                 mask=s_idx < num_sources,
             )
         else:
+            ss_acc = tl.sum(ss_vec, axis=1)
             ws_base = (row_idx * NUM_SPLITS + split_idx) * 32
             tl.store(
                 ws_ptr + ws_base + s_idx,
@@ -595,6 +634,7 @@ def _attn_res_7168_split_pass1_kernel(
                 mask=s_idx < num_sources,
             )
     elif APPLY_OUTPUT_NORM:
+        ss0_acc = tl.sum(ss0_vec, axis=0)
         tl.store(ws_ptr + row_idx * NUM_SPLITS + split_idx, ss0_acc)
 
 
@@ -626,7 +666,7 @@ def _attn_res_7168_split_pass2_kernel(
     FUSE_HUMMING_SCALES: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
-    """Pass 2 of SM120 Split-D AttnRes (H=7168, NUM_SPLITS in {7, 14, 28}).
+    """Pass 2 of SM120 Split-D AttnRes (H=7168, NUM_SPLITS in {14, 28}).
 
     Reduces the tiny FP32 workspace across `NUM_SPLITS` to recover exact
     softmax weights and exact `output_rstd = rsqrt(w^T G w / 7168 + eps)`,
@@ -853,12 +893,14 @@ def _launch_sm120_decode_attn_res(
     m_pad: int | None = None,
     num_splits: int | None = None,
 ) -> None:
-    """Launch SM120 CUDA-Graph-safe H=7168 decode AttnRes (`S in {1, 7, 14, 28}`)."""
+    """Launch SM120 CUDA-Graph-safe H=7168 decode AttnRes (`S in {1, 14, 28}`)."""
     num_tokens = prefix.shape[0]
     eff_m_pad = num_tokens if m_pad is None else m_pad
     m_tiles = (eff_m_pad + 127) // 128 if eff_m_pad > 0 else 0
     splits = (
-        select_sm120_decode_splits(num_tokens) if num_splits is None else num_splits
+        select_sm120_decode_splits(num_tokens, num_blocks, fused_mxfp8=fuse_mxfp8)
+        if num_splits is None
+        else num_splits
     )
     assert splits in _ATTN_RES_SM120_DECODE_VALID_SPLITS, (
         f"SM120 decode AttnRes num_splits={splits} must be in "
@@ -1253,24 +1295,33 @@ def attn_res(
         output = out
         if num_tokens == 0:
             return output
-    if _sm120_decode_fuse_eligible(prefix, delta, blocks, num_blocks, block_write_idx):
-        _launch_sm120_decode_attn_res(
-            prefix,
-            delta,
-            blocks,
-            norm_weight,
-            qk_weight,
-            output_norm_weight,
-            output,
-            num_blocks=num_blocks,
-            block_write_idx=block_write_idx,
-            eps=eps,
-            output_norm_eps=output_norm_eps,
-            fuse_mxfp8=False,
+    decode_eligible = _sm120_decode_fuse_eligible(
+        prefix, delta, blocks, num_blocks, block_write_idx
+    )
+    if decode_eligible:
+        decode_splits = select_sm120_decode_splits(
+            num_tokens, num_blocks, fused_mxfp8=False
         )
-        return output
+        if decode_splits is not None:
+            _launch_sm120_decode_attn_res(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                output,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=output_norm_eps,
+                fuse_mxfp8=False,
+                num_splits=decode_splits,
+            )
+            return output
     if (
-        envs.VLLM_KIMI_K3_ATTN_RES_7168
+        not decode_eligible
+        and envs.VLLM_KIMI_K3_ATTN_RES_7168
         and hidden_size == _ATTN_RES_7168_HIDDEN
         and _sm120_eager_eligible(prefix, delta, blocks, num_blocks, block_write_idx)
     ):
@@ -1396,10 +1447,16 @@ def attn_res_with_mxfp8(
 
     _validate_attn_res_shapes(prefix, delta, blocks, num_blocks, block_write_idx)
     num_tokens, hidden_size = prefix.shape
-    use_sm120_decode = _sm120_decode_fuse_eligible(
+    decode_eligible = _sm120_decode_fuse_eligible(
         prefix, delta, blocks, num_blocks, block_write_idx
     )
-    use_sm120_prefill = not use_sm120_decode and (
+    decode_splits = (
+        select_sm120_decode_splits(num_tokens, num_blocks, fused_mxfp8=True)
+        if decode_eligible
+        else None
+    )
+    use_sm120_decode = decode_splits is not None
+    use_sm120_prefill = not decode_eligible and (
         envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
         and _sm120_eager_eligible(prefix, delta, blocks, num_blocks, block_write_idx)
     )
@@ -1471,6 +1528,7 @@ def attn_res_with_mxfp8(
                 scales_u8=scales_u8,
                 linear_scales_u8=linear_scales_u8,
                 m_pad=m_pad,
+                num_splits=decode_splits,
             )
         elif envs.VLLM_KIMI_K3_ATTN_RES_7168 and hidden_size == _ATTN_RES_7168_HIDDEN:
             _attn_res_7168_kernel[(m_tiles * 128,)](

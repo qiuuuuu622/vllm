@@ -320,13 +320,13 @@ def _extract_method(path: pathlib.Path, class_name: str, method_name: str, ns: d
 
 
 @pytest.mark.parametrize("num_blocks", [0, 1, 2, 4, 8])
-@pytest.mark.parametrize("num_splits", [7, 14, 28])
+@pytest.mark.parametrize("num_splits", [14, 28])
 @pytest.mark.parametrize("apply_output_norm", [True, False])
 def test_gram_matrix_output_rstd_and_split_d_equivalence(
     num_blocks: int, num_splits: int, apply_output_norm: bool
 ):
     """Verify w^T G w == ||sum_j w_j v_j||^2 to <1e-6 relative error across
-    all num_blocks in {0,1,2,4,8} and Split-D factors {7,14,28}."""
+    all num_blocks in {0,1,2,4,8} and Split-D factors {14,28}."""
     torch.manual_seed(100 + num_blocks * 17 + num_splits)
     num_tokens = 3
     eps = 1e-6
@@ -465,12 +465,13 @@ def test_gram_matrix_adversarial_near_cancellation_no_nan():
     assert torch.equal(sp_out, ref_out)
 
 
-@pytest.mark.parametrize("num_splits", [1, 7, 14, 28])
+@pytest.mark.parametrize("num_splits", [14, 28])
 @pytest.mark.parametrize(
     ("num_tokens", "m_pad"),
     [
         (1, 1),
         (4, 4),
+        (5, 5),
         (16, 16),
         (17, 17),
         (32, 32),
@@ -485,7 +486,7 @@ def test_f8_128x4_swizzle_tile_disjointness_and_padding(
     num_splits: int, num_tokens: int, m_pad: int
 ):
     """Verify F8_128x4 swizzle tile ownership is strictly disjoint across all
-    S in {1, 7, 14, 28} and matches standalone reference byte-for-byte."""
+    Split-D factors S in {14, 28} and matches standalone reference byte-for-byte."""
     assert K_TILES % num_splits == 0
     k_tiles_per_split = K_TILES // num_splits
     owned = [
@@ -495,9 +496,6 @@ def test_f8_128x4_swizzle_tile_disjointness_and_padding(
     union = set().union(*owned)
     assert union == set(range(K_TILES))
     assert sum(len(s) for s in owned) == K_TILES  # pairwise disjoint
-
-    if num_splits == 1:
-        return  # Mode D S=1 bit-exactness covered in test_wave10_attn_res_mxfp8.py
 
     torch.manual_seed(77 + num_tokens + num_splits)
     prefix = torch.randn((num_tokens, HIDDEN_SIZE), dtype=torch.bfloat16)
@@ -540,27 +538,288 @@ def test_f8_128x4_swizzle_tile_disjointness_and_padding(
 
 
 def test_select_sm120_decode_splits_schedule():
-    """Verify split schedule divides 56 K-tiles and covers B in [1, 256]."""
+    """Verify zero-regression wave-quantization-aware (188 SMs) split schedule
+    for both fused_mxfp8=True and standalone fused_mxfp8=False across all
+    (B in [0, 256], nb in [0, 8])."""
     select_splits = _extract_fn(ATTN_RES_PY, "select_sm120_decode_splits", {})
-    assert select_splits(1) == 28
-    assert select_splits(8) == 28
-    assert select_splits(12) == 28
-    assert select_splits(13) == 14
-    assert select_splits(16) == 14
-    assert select_splits(32) == 14
-    assert select_splits(33) == 7
-    assert select_splits(64) == 7
-    assert select_splits(65) == 1
-    assert select_splits(96) == 1
-    assert select_splits(128) == 1
-    assert select_splits(160) == 1
-    assert select_splits(256) == 1
-    for b in range(1, 257):
-        s = select_splits(b)
-        assert s in (1, 7, 14, 28)
-        assert K_TILES % s == 0
-        if s > 1:
-            assert (HIDDEN_SIZE // s) % 256 == 0
+    for nb in range(0, 9):
+        assert select_splits(0, nb, fused_mxfp8=True) is None
+        assert select_splits(0, nb, fused_mxfp8=False) is None
+        for b in range(1, 257):
+            s_fused = select_splits(b, nb, fused_mxfp8=True)
+            assert s_fused == select_splits(b, nb)  # default fused_mxfp8=True
+            assert s_fused in (None, 1, 14, 28)
+            if s_fused is not None:
+                assert K_TILES % s_fused == 0
+                if s_fused > 1:
+                    assert (HIDDEN_SIZE // s_fused) % 256 == 0
+            if b <= 5:
+                assert s_fused == 28
+                assert (b + 1) * s_fused <= 188  # 1 wave incl. pad CTA
+            elif nb == 0:
+                assert s_fused == (14 if b <= 64 else 1)
+            elif nb == 1:
+                assert s_fused == 1
+            elif b <= 32:
+                assert s_fused == 14
+            else:
+                assert s_fused is None
+
+            s_standalone = select_splits(b, nb, fused_mxfp8=False)
+            assert s_standalone in (None, 14, 28)
+            if nb == 0:
+                if b <= 5:
+                    assert s_standalone == 28
+                elif b <= 64:
+                    assert s_standalone == 14
+                else:
+                    assert s_standalone is None
+            elif nb == 1:
+                assert s_standalone is None
+            else:
+                if b <= 5:
+                    assert s_standalone == 28
+                elif b <= 13:
+                    assert s_standalone == 14
+                    assert b * s_standalone <= 188  # strictly 1 wave
+                else:
+                    assert s_standalone is None
+
+            # Whenever fused falls back to stock+q, standalone must also be stock.
+            if s_fused is None:
+                assert s_standalone is None
+
+
+def test_attn_res_and_fused_dispatch_schedule_and_fallbacks(monkeypatch):
+    """Verify:
+    1) Standalone `attn_res` dispatches Split-D only where strictly >1.0x and
+       falls back to stock `_attn_res_kernel` elsewhere (zero regressions).
+    2) Fused `attn_res_with_mxfp8` uses S=28/14/1 where faster and falls back
+       cleanly to stock `attn_res` + `quantize_mxfp8_activation_swizzled` for
+       `nb >= 2, B > 32` (returning `humming=None`), identically across eager
+       and CUDA Graph warmup/capture even at M=256 with prefill flags also ON.
+    3) `_launch_sm120_decode_attn_res(..., num_splits=1)` invokes
+       `_attn_res_7168_kernel` (tiled S=1 kernel deleted).
+    """
+    import sys
+    import types
+
+    select_splits = _extract_fn(ATTN_RES_PY, "select_sm120_decode_splits", {})
+    calls: list[tuple] = []
+
+    class _FakeKernel:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                if self.tag == "stock_kernel":
+                    calls.append(
+                        (
+                            self.tag,
+                            grid,
+                            kwargs["BLOCK_L"],
+                            kwargs["num_warps"],
+                            kwargs["FUSE_MXFP8"],
+                        )
+                    )
+                else:
+                    calls.append(
+                        (
+                            self.tag,
+                            grid,
+                            kwargs["num_warps"],
+                            kwargs["num_stages"],
+                            kwargs["FUSE_MXFP8"],
+                        )
+                    )
+
+            return _launch
+
+    def _fake_decode_launch(*args, **kwargs):
+        calls.append(
+            (
+                "decode",
+                kwargs["num_splits"],
+                kwargs["num_blocks"],
+                kwargs.get("fuse_mxfp8", False),
+            )
+        )
+
+    in_graph = SimpleNamespace(value=False)
+    envs_stub = SimpleNamespace(
+        VLLM_KIMI_K3_ATTN_RES_7168=True,
+        VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE=True,
+    )
+    ns = {
+        "torch": torch,
+        "envs": envs_stub,
+        "ops": SimpleNamespace(),
+        "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+        "current_platform": SimpleNamespace(is_arch_support_pdl=lambda: False),
+        "_validate_attn_res_shapes": lambda *a, **k: None,
+        "uses_native_sm100_attn_res": lambda *a, **k: False,
+        "_sm120_decode_fuse_eligible": lambda *a, **k: True,
+        "_sm120_eager_eligible": lambda *a, **k: not in_graph.value,
+        "select_sm120_decode_splits": select_splits,
+        "_launch_sm120_decode_attn_res": _fake_decode_launch,
+        "_attn_res_7168_kernel": _FakeKernel("7168_kernel"),
+        "_attn_res_kernel": _FakeKernel("stock_kernel"),
+        "_ATTN_RES_7168_HIDDEN": HIDDEN_SIZE,
+        "_ATTN_RES_SM120_DECODE_VALID_SPLITS": (1, 14, 28),
+        "_ATTN_RES_SM120_DECODE_WS_GRAM_STRIDE": 160,
+        "_ATTN_RES_SM120_DECODE_WS_NONORM_STRIDE": 32,
+    }
+    attn_res_fn = _extract_fn(ATTN_RES_PY, "attn_res", ns)
+    ns["attn_res"] = attn_res_fn
+    attn_res_mxfp8_fn = _extract_fn(ATTN_RES_PY, "attn_res_with_mxfp8", ns)
+    launch_fn = _extract_fn(ATTN_RES_PY, "_launch_sm120_decode_attn_res", dict(ns))
+
+    # Stub lazy imports inside attn_res_with_mxfp8
+    fake_qa_mod = types.ModuleType("vllm.model_executor.layers.fusion.quant_activation")
+
+    class _FakeQA:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_qa_mod.QuantizedActivation = _FakeQA
+    fake_mxfp8_mod = types.ModuleType(
+        "vllm.model_executor.layers.quantization.utils.mxfp8_activation"
+    )
+    fake_mxfp8_mod.MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
+    fake_mxfp8_mod._resolve_m16_pad = lambda m: ((m + 15) // 16) * 16 if m > 128 else m
+    fake_mxfp8_mod.quantize_mxfp8_activation_swizzled = lambda x: (
+        calls.append(("stock_quant", tuple(x.shape))) or "stock_qa"
+    )
+    fake_qu_mod = types.ModuleType(
+        "vllm.model_executor.layers.quantization.utils.quant_utils"
+    )
+    fake_qu_mod.kMxfp8Dynamic = "kMxfp8Dynamic"
+    fake_b12x_mod = types.ModuleType("vllm.model_executor.kernels.linear.mxfp8.b12x")
+    fake_b12x_mod._attach_m16_padded_2d = lambda *a, **k: None
+    for pkg in (
+        "vllm",
+        "vllm.model_executor",
+        "vllm.model_executor.layers",
+        "vllm.model_executor.layers.fusion",
+        "vllm.model_executor.layers.quantization",
+        "vllm.model_executor.layers.quantization.utils",
+        "vllm.model_executor.kernels",
+        "vllm.model_executor.kernels.linear",
+        "vllm.model_executor.kernels.linear.mxfp8",
+    ):
+        monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.layers.fusion.quant_activation", fake_qa_mod
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.quantization.utils.mxfp8_activation",
+        fake_mxfp8_mod,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.quantization.utils.quant_utils",
+        fake_qu_mod,
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.kernels.linear.mxfp8.b12x", fake_b12x_mod
+    )
+
+    w = torch.ones(HIDDEN_SIZE, dtype=torch.bfloat16)
+
+    # 1. Standalone attn_res dispatch
+    for b, nb, expected in (
+        (5, 0, ("decode", 28, 0, False)),
+        (6, 0, ("decode", 14, 0, False)),
+        (64, 0, ("decode", 14, 0, False)),
+        (96, 0, ("stock_kernel", (96,), 1, 4, False)),
+        (1, 1, ("stock_kernel", (1,), 1, 4, False)),
+        (64, 1, ("stock_kernel", (64,), 1, 4, False)),
+        (5, 8, ("decode", 28, 8, False)),
+        (6, 4, ("decode", 14, 4, False)),
+        (13, 8, ("decode", 14, 8, False)),
+        (14, 4, ("stock_kernel", (14,), 4, 8, False)),
+        (16, 4, ("stock_kernel", (16,), 4, 8, False)),
+        (32, 8, ("stock_kernel", (32,), 4, 8, False)),
+        (256, 8, ("stock_kernel", (256,), 1, 4, False)),
+    ):
+        p = torch.zeros((b, HIDDEN_SIZE), dtype=torch.bfloat16)
+        blks = torch.zeros((b, 8, HIDDEN_SIZE), dtype=torch.bfloat16)
+        for cg in (False, True):
+            in_graph.value = cg
+            calls.clear()
+            attn_res_fn(p, p, blks, w, w, w, nb, -1, 1e-6, 1e-6)
+            assert calls == [expected], (
+                f"standalone B={b}, nb={nb}, cg={cg}: "
+                f"got {calls}, expected {[expected]}"
+            )
+
+    # 2. Fused attn_res_with_mxfp8 dispatch + zero-regression fallback
+    for b, nb, expected_calls, expect_humming in (
+        (5, 8, [("decode", 28, 8, True)], True),
+        (6, 0, [("decode", 14, 0, True)], True),
+        (96, 0, [("decode", 1, 0, True)], True),
+        (5, 1, [("decode", 28, 1, True)], True),
+        (6, 1, [("decode", 1, 1, True)], True),
+        (160, 1, [("decode", 1, 1, True)], True),
+        (6, 4, [("decode", 14, 4, True)], True),
+        (32, 8, [("decode", 14, 8, True)], True),
+        (
+            33,
+            2,
+            [("stock_kernel", (33,), 4, 8, False), ("stock_quant", (33, HIDDEN_SIZE))],
+            False,
+        ),
+        (
+            64,
+            8,
+            [("stock_kernel", (64,), 4, 8, False), ("stock_quant", (64, HIDDEN_SIZE))],
+            False,
+        ),
+        (
+            256,
+            8,
+            [
+                ("stock_kernel", (256,), 1, 4, False),
+                ("stock_quant", (256, HIDDEN_SIZE)),
+            ],
+            False,
+        ),
+    ):
+        p = torch.zeros((b, HIDDEN_SIZE), dtype=torch.bfloat16)
+        blks = torch.zeros((b, 8, HIDDEN_SIZE), dtype=torch.bfloat16)
+        for cg in (False, True):
+            in_graph.value = cg
+            calls.clear()
+            _, _, h_qa = attn_res_mxfp8_fn(
+                p, p, blks, w, w, w, nb, -1, 1e-6, 1e-6, emit_humming_scales=True
+            )
+            assert calls == expected_calls, (
+                f"fused B={b}, nb={nb}, cg={cg}: got {calls}, expected {expected_calls}"
+            )
+            assert (h_qa is not None) is expect_humming
+
+    # 3. _launch_sm120_decode_attn_res(S=1) dispatches to _attn_res_7168_kernel
+    calls.clear()
+    p96 = torch.zeros((96, HIDDEN_SIZE), dtype=torch.bfloat16)
+    blks96 = torch.zeros((96, 8, HIDDEN_SIZE), dtype=torch.bfloat16)
+    launch_fn(
+        p96,
+        p96,
+        blks96,
+        w,
+        w,
+        w,
+        torch.empty_like(p96),
+        num_blocks=1,
+        block_write_idx=-1,
+        eps=1e-6,
+        output_norm_eps=1e-6,
+        fuse_mxfp8=True,
+        num_splits=1,
+    )
+    assert calls == [("7168_kernel", (128,), 8, 1, True)]
 
 
 def test_eligibility_guards_and_cudagraph_contract():
@@ -875,6 +1134,8 @@ def test_source_and_env_invariants():
 
     attn_src = ATTN_RES_PY.read_text()
     assert "from vllm.forward_context import in_cudagraph_capture_or_warmup" in attn_src
+    assert "_ATTN_RES_SM120_DECODE_VALID_SPLITS = (1, 14, 28)" in attn_src
+    assert "_attn_res_7168_tiled_kernel" not in attn_src
     assert "is_device_capability_family(120)" not in attn_src
     assert "os.environ" not in attn_src
 

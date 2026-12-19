@@ -202,10 +202,12 @@ def _warm_attn_res(worker: Worker) -> None:
         )
 
         # Warm the SM120 CUDA-Graph-safe decode regimes:
-        #   - Split-D S in {28, 14, 7} (M in {1, 16, 48}): `num_blocks` and
-        #     `block_write_idx` are runtime ints, so 5 profiles cover every
-        #     Split-D specialization.
-        #   - 1-pass S=1 (M=128): `_attn_res_7168_kernel` across nb=0..max_blocks.
+        #   - Split-D S=28 (M=1, nb in {0, 2}) and S=14 (M=8, nb in {0, 2}):
+        #     `num_blocks` and `block_write_idx` are runtime ints, so a small
+        #     set of profiles covers every Split-D specialization.
+        #   - Fused S=1 (`_attn_res_7168_kernel`, M=128) for nb in {0, 1}.
+        #   - Stock `_attn_res_kernel` fallback profiles (M=64, nb >= 2) since
+        #     the M=1 warmup loop above dispatches to Split-D S=28 when enabled.
         decode_max_blocks = min(max_blocks, _ATTN_RES_SM120_DECODE_MAX_BLOCKS)
         max_warm_m = 128
         p_dec = torch.zeros((max_warm_m, hidden_size), dtype=dtype, device=device)
@@ -218,17 +220,23 @@ def _warm_attn_res(worker: Worker) -> None:
         # (m, num_blocks, has_delta, block_write_idx,
         #  apply_output_norm, fuse_mxfp8, humming)
         dec_profiles: list[tuple[int, int, bool, int, bool, bool, bool]] = []
-        split_core = (
-            (0, False, 0, True),
-            (1, True, -1, True),
-            (1, False, -1, True),
-            (1, True, 1, True) if decode_max_blocks >= 2 else (1, True, -1, True),
-            (1, True, -1, False),
-        )
-        for m_rep in (1, 16, 48):
+        split_specs: tuple[tuple[int, int], ...] = ((1, 2), (8, 2))
+        for m_rep, rep_nb in split_specs:
+            split_core = [
+                (0, False, 0, True),
+                (0, True, -1, True),
+            ]
+            if rep_nb <= decode_max_blocks:
+                split_core.extend(
+                    [
+                        (rep_nb, True, -1, True),
+                        (rep_nb, False, -1, True),
+                        (rep_nb, True, -1, False),
+                    ]
+                )
+                if rep_nb < decode_max_blocks:
+                    split_core.append((rep_nb, True, rep_nb, True))
             for nb, has_delta, write_idx, apply_norm in dict.fromkeys(split_core):
-                if nb > decode_max_blocks:
-                    continue
                 dec_profiles.append(
                     (m_rep, nb, has_delta, write_idx, apply_norm, False, False)
                 )
@@ -240,20 +248,23 @@ def _warm_attn_res(worker: Worker) -> None:
                         dec_profiles.append(
                             (m_rep, nb, has_delta, write_idx, True, True, True)
                         )
-        # 1-pass S=1 (M=128) specializations for _attn_res_7168_kernel.
-        dec_profiles.append((128, 0, False, 0, True, False, False))
+        # Fused S=1 (`_attn_res_7168_kernel`, M=128) is only selected for nb in {0, 1}.
         dec_profiles.append((128, 0, False, 0, True, True, False))
-        for nb in range(1, decode_max_blocks + 1):
-            dec_profiles.append((128, nb, True, -1, True, False, False))
-            dec_profiles.append((128, nb, False, -1, True, False, False))
-            dec_profiles.append((128, nb, True, -1, True, True, False))
-            dec_profiles.append((128, nb, False, -1, True, True, False))
-            dec_profiles.append((128, nb, True, -1, True, True, True))
-            dec_profiles.append((128, nb, False, -1, True, True, True))
-            if nb < decode_max_blocks:
-                dec_profiles.append((128, nb, True, nb, True, False, False))
-                dec_profiles.append((128, nb, True, nb, True, True, False))
-        dec_profiles.append((128, decode_max_blocks, True, -1, False, False, False))
+        dec_profiles.append((128, 0, True, -1, True, True, False))
+        if decode_max_blocks >= 1:
+            dec_profiles.append((128, 1, True, -1, True, True, False))
+            dec_profiles.append((128, 1, False, -1, True, True, False))
+            dec_profiles.append((128, 1, True, -1, True, True, True))
+            dec_profiles.append((128, 1, False, -1, True, True, True))
+            if decode_max_blocks > 1:
+                dec_profiles.append((128, 1, True, 1, True, True, False))
+        # Warm stock `_attn_res_kernel` fallback profiles for B > 13 / nb >= 2.
+        for nb, has_delta, write_idx, apply_norm in get_attn_res_triton_warmup_profiles(
+            decode_max_blocks
+        ):
+            dec_profiles.append(
+                (64, nb, has_delta, write_idx, apply_norm, False, False)
+            )
 
         for (
             m_rep,

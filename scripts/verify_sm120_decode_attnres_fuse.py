@@ -149,6 +149,7 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
     from vllm.models.kimi_k3.nvidia.ops.attn_res import (
         attn_res,
         attn_res_with_mxfp8,
+        select_sm120_decode_splits,
     )
 
     eps = 1e-6
@@ -181,8 +182,8 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
                         )
                         q_ref = quantize_mxfp8_activation_swizzled(out_ref)
 
-                        # Test S in {1, 7, 14, 28} directly
-                        for splits in (1, 7, 14, 28):
+                        # Test S in {1, 14, 28} directly
+                        for splits in (1, 14, 28):
                             p_s = prefix0.clone()
                             b_s = blocks0.clone()
                             out_s, codes_s, scales_s, humming_s = _run_forced_split(
@@ -246,7 +247,7 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
                             assert humming_s.dtype == torch.int32
                             checked += 1
 
-                        # Test auto dispatch via attn_res_with_mxfp8
+                        # Test auto dispatch via attn_res_with_mxfp8 and attn_res
                         _set_decode_fuse_env(True)
                         p_a = prefix0.clone()
                         b_a = blocks0.clone()
@@ -263,7 +264,13 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
                             output_norm_eps=eps if apply_norm else 0.0,
                             emit_humming_scales=True,
                         )
-                        assert h_a is not None
+                        expected_fused_s = select_sm120_decode_splits(
+                            b, nb, fused_mxfp8=True
+                        )
+                        if expected_fused_s is not None:
+                            assert h_a is not None
+                        else:
+                            assert h_a is None
                         assert torch.equal(p_a, p_ref)
                         assert (
                             float((out_a.float() - out_ref.float()).abs().max().item())
@@ -275,6 +282,26 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
                             q_check.data.view(torch.uint8),
                         )
                         assert torch.equal(q_a.scale, q_check.scale)
+
+                        p_st = prefix0.clone()
+                        b_st = blocks0.clone()
+                        out_st = attn_res(
+                            p_st,
+                            d_in,
+                            b_st,
+                            norm_w,
+                            qk_w,
+                            ow_in,
+                            num_blocks=nb,
+                            block_write_idx=write_idx,
+                            eps=eps,
+                            output_norm_eps=eps if apply_norm else 0.0,
+                        )
+                        assert torch.equal(p_st, p_ref)
+                        assert (
+                            float((out_st.float() - out_ref.float()).abs().max().item())
+                            <= 0.032
+                        )
                         _ = q_ref
     print(f"PASSED all {checked} split configurations + auto-dispatch parity checks.")
 
@@ -283,7 +310,7 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
     cg_checked = 0
     for b in batches:
         prefix0, delta0, blocks0, norm_w, qk_w, out_w = _make_inputs(b, seed=99)
-        for nb in (0, 4, 8):
+        for nb in (0, 1, 4, 8):
             if nb not in nbs:
                 continue
             write_idx = 0 if nb == 0 else -1
@@ -333,16 +360,20 @@ def verify_parity(batches: list[int], nbs: list[int]) -> None:
                 g.replay()
             torch.accelerator.synchronize()
 
-            assert h_e is not None and h_g is not None
+            expected_fused_s = select_sm120_decode_splits(b, nb, fused_mxfp8=True)
             assert torch.equal(p_static, p_eager), f"CG prefix drift B={b} nb={nb}"
             assert torch.equal(out_g, out_e), f"CG output drift B={b} nb={nb}"
             assert torch.equal(
                 q_g.data.view(torch.uint8), q_e.data.view(torch.uint8)
             ), f"CG codes drift B={b} nb={nb}"
             assert torch.equal(q_g.scale, q_e.scale), f"CG scales drift B={b} nb={nb}"
-            assert torch.equal(h_g.scale, h_e.scale), (
-                f"CG humming scales drift B={b} nb={nb}"
-            )
+            if expected_fused_s is not None:
+                assert h_e is not None and h_g is not None
+                assert torch.equal(h_g.scale, h_e.scale), (
+                    f"CG humming scales drift B={b} nb={nb}"
+                )
+            else:
+                assert h_e is None and h_g is None
             cg_checked += 1
     print(f"PASSED all {cg_checked} CUDA Graph warmup/capture/replay bit-exact checks.")
 
@@ -408,12 +439,13 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
         "(µs/call, 186 calls/step) ==="
     )
     hdr = (
-        f"{'B':>4} {'nb':>3} | {'stock+q':>8} | {'S=1':>7} {'S=7':>7} "
-        f"{'S=14':>7} {'S=28':>7} | {'auto(S)':>10} | {'speedup':>7} | "
+        f"{'B':>4} {'nb':>3} | {'stock+q':>8} | {'S=1':>7} "
+        f"{'S=14':>7} {'S=28':>7} | {'auto(S)':>11} | {'speedup':>7} | "
         f"{'save/186':>9}"
     )
     print(hdr)
     print("-" * len(hdr))
+    fused_speedups: list[tuple[int, int, float]] = []
     for nb in nbs:
         for b in batches:
             p, d, blks, nw, qw, ow = _make_inputs(b, seed=2026)
@@ -437,7 +469,7 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
             )
 
             t_splits: dict[int, float] = {}
-            for s in (1, 7, 14, 28):
+            for s in (1, 14, 28):
                 t_splits[s] = _bench_cudagraph(
                     functools.partial(
                         _run_forced_split,
@@ -459,7 +491,8 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
                 )
 
             _set_decode_fuse_env(True)
-            auto_s = select_sm120_decode_splits(b)
+            auto_s = select_sm120_decode_splits(b, nb, fused_mxfp8=True)
+            auto_tag = "stk" if auto_s is None else f"{auto_s:2d}"
             t_auto = _bench_cudagraph(
                 functools.partial(
                     attn_res_with_mxfp8,
@@ -477,22 +510,30 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
                 iters=iters,
             )
             speedup = t_stock / t_auto
+            fused_speedups.append((b, nb, speedup))
             save_ms = (t_stock - t_auto) * 186.0 / 1000.0
             print(
                 f"{b:4d} {nb:3d} | {t_stock:8.2f} | "
-                f"{t_splits[1]:7.2f} {t_splits[7]:7.2f} "
-                f"{t_splits[14]:7.2f} {t_splits[28]:7.2f} | "
-                f"{t_auto:6.2f}({auto_s:2d}) | {speedup:6.2f}x | "
+                f"{t_splits[1]:7.2f} {t_splits[14]:7.2f} {t_splits[28]:7.2f} | "
+                f"{t_auto:6.2f}({auto_tag:>3}) | {speedup:6.2f}x | "
                 f"{save_ms:+7.2f}ms"
             )
+    min_b, min_nb, min_sp = min(fused_speedups, key=lambda x: x[2])
+    max_b, max_nb, max_sp = max(fused_speedups, key=lambda x: x[2])
+    n_reg = sum(1 for _, _, sp in fused_speedups if sp < 1.0)
+    print(
+        f"Fused summary: min={min_sp:.2f}x (B={min_b}, nb={min_nb}), "
+        f"max={max_sp:.2f}x (B={max_b}, nb={max_nb}), regressions(<1.0x)={n_reg}"
+    )
 
     print("\n=== 4. CUDA Graph Replay Benchmark: Standalone AttnRes (no MXFP8) ===")
     hdr2 = (
-        f"{'B':>4} {'nb':>3} | {'stock':>8} | {'S=1':>7} {'S=7':>7} "
-        f"{'S=14':>7} {'S=28':>7} | {'auto(S)':>10} | {'speedup':>7}"
+        f"{'B':>4} {'nb':>3} | {'stock':>8} | {'S=1':>7} "
+        f"{'S=14':>7} {'S=28':>7} | {'auto(S)':>11} | {'speedup':>7}"
     )
     print(hdr2)
     print("-" * len(hdr2))
+    standalone_speedups: list[tuple[int, int, float]] = []
     for nb in nbs:
         for b in batches:
             p, d, blks, nw, qw, ow = _make_inputs(b, seed=2027)
@@ -514,7 +555,7 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
                 iters=iters,
             )
             t_splits = {}
-            for s in (1, 7, 14, 28):
+            for s in (1, 14, 28):
                 t_splits[s] = _bench_cudagraph(
                     functools.partial(
                         _run_forced_split,
@@ -534,7 +575,8 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
                     iters=iters,
                 )
             _set_decode_fuse_env(True)
-            auto_s = select_sm120_decode_splits(b)
+            auto_s = select_sm120_decode_splits(b, nb, fused_mxfp8=False)
+            auto_tag = "stk" if auto_s is None else f"{auto_s:2d}"
             t_auto = _bench_cudagraph(
                 functools.partial(
                     attn_res,
@@ -551,12 +593,20 @@ def run_benchmark(batches: list[int], nbs: list[int], iters: int) -> None:
                 ),
                 iters=iters,
             )
+            sp = t_stock / t_auto
+            standalone_speedups.append((b, nb, sp))
             print(
                 f"{b:4d} {nb:3d} | {t_stock:8.2f} | "
-                f"{t_splits[1]:7.2f} {t_splits[7]:7.2f} "
-                f"{t_splits[14]:7.2f} {t_splits[28]:7.2f} | "
-                f"{t_auto:6.2f}({auto_s:2d}) | {t_stock / t_auto:6.2f}x"
+                f"{t_splits[1]:7.2f} {t_splits[14]:7.2f} {t_splits[28]:7.2f} | "
+                f"{t_auto:6.2f}({auto_tag:>3}) | {sp:6.2f}x"
             )
+    min_b, min_nb, min_sp = min(standalone_speedups, key=lambda x: x[2])
+    max_b, max_nb, max_sp = max(standalone_speedups, key=lambda x: x[2])
+    n_reg_st = sum(1 for _, _, sp in standalone_speedups if sp < 1.0)
+    print(
+        f"Standalone summary: min={min_sp:.2f}x (B={min_b}, nb={min_nb}), "
+        f"max={max_sp:.2f}x (B={max_b}, nb={max_nb}), regressions(<1.0x)={n_reg_st}"
+    )
 
 
 def main() -> int:
@@ -581,11 +631,15 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    batches = [1, 8, 16, 64, 160] if args.quick else [1, 4, 8, 16, 32, 64, 96, 128, 160]
+    batches = (
+        [1, 4, 8, 16, 32, 64, 160]
+        if args.quick
+        else [1, 4, 5, 6, 8, 13, 16, 24, 32, 64, 96, 128, 160]
+    )
     nbs = [0, 4, 8] if args.quick else [0, 1, 4, 8]
 
     if not args.bench_only:
-        parity_batches = batches if args.quick else [*batches, 256]
+        parity_batches = batches if args.quick else [*batches, 7, 135, 256]
         verify_parity(parity_batches, nbs)
     if not args.parity_only:
         run_benchmark(batches, nbs, iters=args.iters)
