@@ -1145,9 +1145,9 @@ def _select_indexed_multi_cta_candidate(
     """D20-1b SM120 INDEXED multi-CTA candidate selector for W13 and W2.
 
     For W2 (`shape_k <= 512`, `shape_n >= 2048`), stock SM120 INDEXED heuristics
-    choose `(32|48|64, 256, 64)` with `warp_shape=(bm, 32, 64)`, which blows past
+    choose `(32|48|64|80, 256, 64)` with large per-warp tiles, which blows past
     the 255-register hardware cap and spills kilobytes/thread to local memory
-    (1.5-3.0 ms/layer on prefill). Replacing `bm in (16, 32, 48, 64)` with the
+    on prefill. Replacing these tiles with the
     0-spill 2-CTA/SM `(16, 128, 64)` (`warp_shape=(16, 16, 64)`) kernel runs 5-9x
     faster with bit-exact 0-ULP output and zero extra fatbin compilation.
     """
@@ -1156,10 +1156,14 @@ def _select_indexed_multi_cta_candidate(
     w13_prof, w2_prof = _parse_indexed_profile()
 
     specs: list[tuple[tuple[int, int, int], tuple[int, int, int], int, int, bool]] = []
+    # The caller splits at one 16-row tile per expert. Only larger buckets
+    # exhibited spilling on 64x64 W13 and 80x256 W2.
+    num_experts = int(getattr(layer_config, "num_experts", 0) or 0)
+    large = hi is not None and num_experts > 0 and hi > 16 * num_experts
     # Deep-K narrow-N W13 regime (e.g. N=576/640, K=5120): replace 1-CTA
     # block_k=512 (smem=80KB, 4 K-warps) with 0-spill 2+ CTA/SM kw=1 tiles.
     if (
-        bm == 16
+        (bm == 16 or (large and (bm, bn) == (64, 64)))
         and w13_2cta_allowed
         and envs.VLLM_HUMMING_INDEXED_W13_2CTA
         and shape_k >= 2048
@@ -1191,7 +1195,7 @@ def _select_indexed_multi_cta_candidate(
     # ctas=2 stg=4 is 128 regs, 0/0 spills, and 5-9x faster across decode & prefill.
     elif (
         _indexed_w2_2cta_enabled()
-        and bm in (16, 32, 48, 64)
+        and (bm in (16, 32, 48, 64) or (large and (bm, bn) == (80, 256)))
         and shape_k <= 512
         and shape_n >= 2048
         and shape_n % 128 == 0
@@ -1216,7 +1220,6 @@ def _select_indexed_multi_cta_candidate(
     else:
         return None
 
-    num_experts = int(getattr(layer_config, "num_experts", 0) or 0)
     for bs_cand, ws_cand, ctas_cand, stg_cand, wspec_cand in specs:
         cand_bm, cand_bn, cand_bk = bs_cand
         allow_partial_k = _allows_w2_exact_partial_k(layer_config, shape_k, cand_bk)
@@ -1307,7 +1310,9 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
     is_w2_shape = shape_k <= 512 and shape_n >= 2048
     w2_bn64_hi = 0
     cuts: list[int] = []
-    if _indexed_w2_2cta_enabled() and is_w2_shape:
+    if (_indexed_w2_2cta_enabled() and is_w2_shape) or (
+        envs.VLLM_HUMMING_INDEXED_W13_2CTA and is_w13_shape
+    ):
         cuts.append(num_experts * 16)
     if low_m_opt_active:
         cuts.append(low_m_max_m)
@@ -1338,16 +1343,19 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
         new_cfg = dict(cfg)
         bs = tuple(new_cfg.get("block_shape", ()))
         ws = tuple(new_cfg.get("warp_shape", ()))
-        if (
-            len(bs) != 3
-            or len(ws) != 3
-            or new_cfg.get("mma_type") != "mxmma"
-            or int(bs[0]) > 64
-        ):
+        if len(bs) != 3 or len(ws) != 3 or new_cfg.get("mma_type") != "mxmma":
             refined.append([lo, hi, new_cfg])
             continue
 
         bm, bn, bk = map(int, bs)
+        if bm > 64 and not (
+            is_w2_shape
+            and (bm, bn, bk) == (80, 256, 64)
+            and lo >= 16 * num_experts
+            and _indexed_w2_2cta_enabled()
+        ):
+            refined.append([lo, hi, new_cfg])
+            continue
         allow_partial_k = _allows_w2_exact_partial_k(layer_config, shape_k, bk)
         if (
             bk <= 0
@@ -1420,6 +1428,9 @@ def _refine_sm120_indexed_mxfp8_mxfp4_tuning_config(
                 hi=hi,
                 w13_2cta_allowed=w13_2cta_allowed,
             )
+        if bm > 64 and chosen is None:
+            refined.append([lo, hi, cfg])
+            continue
         if chosen is None and (indexed_tune_on or (is_low_m and is_w13_shape)):
             # Cap stages at 4 when bk==64 & wspec=False (hard livelock guard).
             max_stage_cap = 4 if bk == 64 else 6
