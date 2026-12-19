@@ -237,6 +237,19 @@ def in_piecewise_cudagraph_capture_warmup() -> bool:
     return CUDAGraphMode.PIECEWISE in _cudagraph_capture_warmup_modes
 
 
+def in_cudagraph_capture_or_warmup() -> bool:
+    """Whether the current forward is captured into a CUDA graph or is the
+    eager warmup pass run right before that capture.
+
+    An eager-only dispatch has to be off in the warmup as well as in the
+    capture: the warmup compiles the kernels and prepares the plans (e.g.
+    b12x GEMM plans, which cannot be prepared under capture) that the capture
+    records, so it must issue the same launches."""
+    return (
+        in_cudagraph_capture_warmup() or current_platform.is_current_stream_capturing()
+    )
+
+
 @contextmanager
 def cudagraph_capture_warmup(cg_mode: CUDAGraphMode):
     """Mark an eager pre-capture warmup pass for `cg_mode`."""

@@ -20,6 +20,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import (
     get_forward_context,
+    in_cudagraph_capture_or_warmup,
     in_cudagraph_capture_warmup,
     in_piecewise_cudagraph,
     is_forward_context_available,
@@ -1282,7 +1283,7 @@ class KimiMoE(nn.Module):
             and current_platform.is_cuda()
             and current_platform.is_device_capability(120)
             and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
+            and not in_cudagraph_capture_or_warmup()
             and not envs.VLLM_BATCH_INVARIANT
         )
 
@@ -1673,9 +1674,7 @@ class KimiDecoderLayer(nn.Module):
                 )
             )
             assert isinstance(self.mlp, KimiMoE)
-            hidden_states = self.mlp(
-                hidden_states, prequantized_mxfp8=shared_mxfp8
-            )
+            hidden_states = self.mlp(hidden_states, prequantized_mxfp8=shared_mxfp8)
             return hidden_states, prefix_sum, residual
 
         hidden_states, prefix_sum, residual = self._post_attn_norm(

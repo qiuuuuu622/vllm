@@ -77,9 +77,7 @@ def _extract_function(rel_path: str, fn_name: str, ns: dict[str, Any]):
     src = src_path.read_text()
     tree = ast.parse(src, filename=str(src_path))
     fn_node = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == fn_name
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name
     )
     snippet = ast.get_source_segment(src, fn_node)
     assert snippet is not None
@@ -422,10 +420,11 @@ def test_kda_process_weights_and_capture_safety(monkeypatch):
     fn(kda_rs)
     assert kda_rs._can_fuse_o_norm_o_proj_mxfp8 is False
 
-    # Confirm forward() explicitly guards against CUDA graph capture, passes
-    # num_valid_tokens to zero padded tail rows, and dead warmed cache is gone.
+    # Confirm forward() keeps CUDA graphs (capture and its warmup) on BF16
+    # o_proj, passes num_valid_tokens to zero padded tail rows, and dead
+    # warmed cache is gone.
     kda_src = (_VLLM_ROOT / "vllm/models/kimi_k3/nvidia/kda.py").read_text()
-    assert "not torch.cuda.is_current_stream_capturing()" in kda_src
+    assert "not in_cudagraph_capture_or_warmup()" in kda_src
     assert "skip_o_norm=fuse_o_norm_mxfp8" in kda_src
     assert "num_valid_tokens=skipped_o_norm_tokens" in kda_src
     act_src = (
