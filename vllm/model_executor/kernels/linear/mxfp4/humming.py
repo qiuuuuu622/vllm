@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
     apply_humming_linear,
     convert_linear_layer_to_humming_standard,
@@ -10,6 +13,9 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     humming_executed_input_quant_key,
     prepare_humming_linear_layer_config,
     quant_key_to_input_schema,
+)
+from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (
+    masked_mxfp8_supported,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -109,10 +115,36 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)
 
+    def supports_prequantized_humming_mxfp8(self, layer: torch.nn.Module) -> bool:
+        """Whether this kernel directly accepts row-major MXFP8 `QuantizedActivation`
+        (FP8 E4M3 data + packed int32 UE8M0 group-32 scales) without padding or
+        input Hadamard rotation."""
+        layer_config = getattr(self, "layer_config", None)
+        compute_config = getattr(self, "compute_config", None)
+        if layer_config is None or compute_config is None:
+            return False
+        in_features = int(
+            getattr(layer, "input_size_per_partition", getattr(layer, "input_size", 0))
+        )
+        if (
+            in_features <= 0
+            or int(getattr(layer_config, "pad_shape_k", 0)) != 0
+            or int(getattr(layer_config, "shape_k", 0)) != in_features
+        ):
+            return False
+        hadamard = getattr(
+            getattr(layer, "weight_schema", None), "hadamard_block_size", None
+        )
+        if hadamard is not None and hadamard > 1:
+            return False
+        if json.loads(compute_config).get("use_m_major_input_scale", False):
+            return False
+        return masked_mxfp8_supported(layer_config, in_features)
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return apply_humming_linear(

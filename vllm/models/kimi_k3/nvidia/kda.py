@@ -42,6 +42,9 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
     gather_initial_states,
 )
+from vllm.model_executor.layers.mamba.ops.scatter_states import (
+    scatter_states,
+)
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMixedPrecisionConfig,
 )
@@ -406,7 +409,7 @@ def _flashkda_prefill(
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     lower_bound: float,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor | None,
     cu_seqlens: torch.Tensor,
     out: torch.Tensor,
     final_state: torch.Tensor,
@@ -417,9 +420,9 @@ def _flashkda_prefill(
     import vllm._flashkda_C  # noqa: F401
 
     # FlashKDA hardcodes dense Q/K/V/G strides. Beta may be row-strided because
-    # FlashKDA materializes its transposed [H, T] layout internally.
-    # TODO: Teach FlashKDA to consume beta in [T, H] layout directly instead
-    # of transposing it to contiguous [H, T] storage internally.
+    # FlashKDA consumes it directly (FLASHKDA_DIRECT_BETA=1) or transposes it
+    # internally. `initial_state=None` zero-initializes in registers on cold
+    # prefill while preserving FP32 state via `final_state`.
     torch.ops._flashkda_C.fwd(
         q.contiguous(),
         k.contiguous(),
@@ -433,7 +436,9 @@ def _flashkda_prefill(
         dt_bias.view(-1, q.shape[-1]).contiguous(),
         lower_bound,
         cu_seqlens=cu_seqlens.contiguous(),
-        initial_state=initial_state.contiguous(),
+        initial_state=(
+            initial_state.contiguous() if initial_state is not None else None
+        ),
         final_state=final_state,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=(
@@ -572,6 +577,8 @@ def _make_decode_norm_weight_loader(
 
 
 class KimiK3DeltaAttention(GatedDeltaNetAttention):
+    _supports_preallocated_core_attn_out: bool = True
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return KimiK3KDAAttentionBackend
 
@@ -845,6 +852,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
                 state_len=self.conv_size - 1
             )
+        _, recurrent_state_shape = self.get_state_shape()
+        scatter_states.register_warmup(
+            state_shape=recurrent_state_shape,
+            state_dtype=recurrent_state_dtype,
+            indices_dtype=torch.int32,
+            max_num_tokens=vllm_config.scheduler_config.max_num_seqs,
+        )
         if self.kda_prefill_backend == "flashkda":
             T = vllm_config.scheduler_config.max_num_batched_tokens
             N = vllm_config.scheduler_config.max_num_seqs
@@ -857,6 +871,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 ((N, H, D, D), self.get_state_dtype()[1]),
                 ((N, H, D, D), self.get_state_dtype()[1]),
                 ((workspace_size,), torch.uint8),
+                ((3, T, self.local_projection_size), self.model_config.dtype),
             )
         elif self.kda_prefill_backend == "flashinfer":
             assert self.gate_lower_bound is not None
@@ -1113,6 +1128,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g1_flat: torch.Tensor,
         *,
         skip_o_norm: bool,
+        core_attn_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int | None]:
         """Run KDA conv1d + recurrence from precomputed ``in_proj_qkvgfab`` and
         ``f_b_proj`` outputs, returning ``(core_attn_out, g2, skipped_o_norm_tokens)``
@@ -1131,11 +1147,17 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         beta = beta.unsqueeze(0)
         g1 = g1_flat.reshape(1, num_tokens, self.local_num_heads, self.head_dim)
         g2 = g_proj_states.reshape(num_tokens, self.local_num_heads, self.head_dim)
-        core_attn_out = torch.empty(
-            (1, num_tokens, self.local_num_heads, self.head_dim),
-            dtype=projected_qkvgfab.dtype,
-            device=projected_qkvgfab.device,
-        )
+        expected_core_shape = (1, num_tokens, self.local_num_heads, self.head_dim)
+        if core_attn_out is None:
+            core_attn_out = torch.empty(
+                expected_core_shape,
+                dtype=projected_qkvgfab.dtype,
+                device=projected_qkvgfab.device,
+            )
+        else:
+            assert core_attn_out.shape == expected_core_shape
+            assert core_attn_out.dtype == projected_qkvgfab.dtype
+            assert core_attn_out.device == projected_qkvgfab.device
         skipped_o_norm_tokens = self._forward(
             mixed_qkv=mixed_qkv,
             g1=g1,
@@ -1478,6 +1500,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             if non_spec_token_start is not None:
                 non_spec_out = core_attn_out[:, non_spec_slice]
             if m.num_prefills > 0:
+                flashkda_ws: tuple[torch.Tensor, ...] | None = None
+                conv_out_buf: torch.Tensor | None = None
+                if (
+                    self.kda_prefill_backend == "flashkda"
+                    and self._flashkda_buffer_specs is not None
+                    and is_workspace_manager_initialized()
+                ):
+                    flashkda_ws = tuple(
+                        current_workspace_manager().get_simultaneous(
+                            *self._flashkda_buffer_specs
+                        )
+                    )
+                    if len(flashkda_ws) >= 5:
+                        conv_ws = flashkda_ws[4]
+                        n_conv = int(mixed_qkv_ns.size(0))
+                        if (
+                            n_conv <= int(conv_ws.size(1))
+                            and conv_ws.dtype == mixed_qkv_ns.dtype
+                            and conv_ws.device == mixed_qkv_ns.device
+                        ):
+                            conv_out_buf = conv_ws.reshape(-1)[
+                                : 3 * n_conv * self.local_projection_size
+                            ].view(3, n_conv, self.local_projection_size)
+
                 q_ns, k_ns, v_ns = mixed_qkv_ns.split(
                     self.local_projection_size, dim=-1
                 )
@@ -1523,6 +1569,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         non_spec_state_indices_tensor,
                         has_initial_state,
                         self.local_projection_size,
+                        out=conv_out_buf,
                     ).unbind(0)
                 else:
                     q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
@@ -1535,18 +1582,31 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
                 assert non_spec_state_indices_tensor is not None
                 assert has_initial_state is not None
-                initial_state = gather_initial_states(
-                    recurrent_state,
-                    non_spec_state_indices_tensor,
-                    has_initial_state,
+                num_sequences = int(non_spec_state_indices_tensor.shape[0])
+                skip_cold_gather = (
+                    self.kda_prefill_backend == "flashkda"
+                    and not getattr(m, "any_has_initial_state", True)
+                )
+                initial_state: torch.Tensor | None = (
+                    None
+                    if skip_cold_gather
+                    else gather_initial_states(
+                        recurrent_state,
+                        non_spec_state_indices_tensor,
+                        has_initial_state,
+                    )
                 )
                 if self.kda_prefill_backend == "flashkda":
                     assert self.gate_lower_bound is not None
                     assert self._flashkda_buffer_specs is not None
-                    workspace_out, final_state, checkpoint_state, workspace = (
-                        current_workspace_manager().get_simultaneous(
-                            *self._flashkda_buffer_specs
+                    if flashkda_ws is None:
+                        flashkda_ws = tuple(
+                            current_workspace_manager().get_simultaneous(
+                                *self._flashkda_buffer_specs
+                            )
                         )
+                    workspace_out, final_state, checkpoint_state, workspace = (
+                        flashkda_ws[:4]
                     )
                     flashkda_out = (
                         workspace_out if has_spec_decode else core_attn_out
@@ -1555,7 +1615,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         flashkda_out = non_spec_out
                     if checkpoint is not None:
                         assert non_spec_query_start_loc is not None
-                        num_sequences = initial_state.shape[0]
                         assert checkpoint.checkpoint_offsets.shape == (num_sequences,)
                         final_state = final_state[:num_sequences]
                         checkpoint_state = checkpoint_state[:num_sequences]
@@ -1604,13 +1663,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                             initial_state=initial_state,
                             cu_seqlens=non_spec_query_start_loc,
                             out=flashkda_out,
-                            final_state=final_state[: initial_state.shape[0]],
+                            final_state=final_state[:num_sequences],
                             workspace=workspace,
                         )
                 elif self.kda_prefill_backend == "flashinfer":
+                    assert initial_state is not None
                     assert self.gate_lower_bound is not None
                     assert m.flashinfer_prefill_query_start_loc is not None
-                    if q_ns.shape[1] > initial_state.shape[0]:
+                    if q_ns.shape[1] > num_sequences:
                         assert m.flashinfer_prefill_seq_order is not None
                     need_workspace_out = non_spec_out is None and has_spec_decode
                     flashinfer_out = (
@@ -1672,11 +1732,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                             recurrent_rows=plan.rows,
                         )
                 else:
+                    assert initial_state is not None
                     checkpoint_state, checkpoint_offsets = (
                         get_triton_kda_checkpoint_buffer(
                             checkpoint,
                             self._triton_checkpoint_spec,
-                            initial_state.shape[0],
+                            num_sequences,
                         )
                     )
                     (
@@ -1709,9 +1770,39 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                             recurrent_state=recurrent_state,
                             cu_seqlens=non_spec_query_start_loc,
                         )
-                recurrent_state[non_spec_state_indices_tensor] = (
-                    last_recurrent_state.to(recurrent_state.dtype)
-                )
+                if num_sequences > 0:
+                    src_state = (
+                        last_recurrent_state
+                        if last_recurrent_state.dtype == recurrent_state.dtype
+                        else last_recurrent_state.to(recurrent_state.dtype)
+                    )
+                    if (
+                        (recurrent_state.is_cuda or recurrent_state.is_xpu)
+                        and non_spec_state_indices_tensor is not None
+                        and non_spec_state_indices_tensor.dtype
+                        in (torch.int32, torch.int64)
+                        and recurrent_state[0].is_contiguous()
+                        and src_state[0].is_contiguous()
+                        and (
+                            recurrent_state.storage_offset()
+                            * recurrent_state.element_size()
+                            % 16
+                            == 0
+                        )
+                        and (
+                            recurrent_state.stride(0)
+                            * recurrent_state.element_size()
+                            % 16
+                            == 0
+                        )
+                    ):
+                        scatter_states(
+                            recurrent_state,
+                            src_state,
+                            non_spec_state_indices_tensor,
+                        )
+                    else:
+                        recurrent_state[non_spec_state_indices_tensor] = src_state
             else:
                 # Pure non-speculative decode.
                 assert non_spec_state_indices_tensor is not None

@@ -549,8 +549,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
         # Activation quantization the checkpoint declares or defaults to, with
-        # any user override applied. Only backends that pick their activation
-        # format from the layer (Humming, AITER w4a16) consume it.
+        # any user override applied. Capture any active `targets` spec while
+        # `layer_target_spec_scope` is live in `get_quant_method` so deferred
+        # `process_weights_after_loading` -> `_setup_kernel` preserves it.
+        from vllm.config.quantization import _layer_target_spec
+
+        target_spec = _layer_target_spec.get()
+        if target_spec is not None and "activation" in target_spec.fields_set:
+            activation_key = target_spec.activation
         self.activation_key = activation_key
         # A requantization source only dequantizes its weights.
         self.is_k3_situ_aiter = (

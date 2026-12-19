@@ -541,6 +541,8 @@ class KimiMLP(nn.Module):
             )
         self._down_proj_padded_k = 0
         self._can_fuse_down_proj_mxfp8 = False
+        self._can_fuse_down_proj_humming_mxfp8 = False
+        self._humming_down_act_params: Any = None
 
     def process_weights_after_loading(self) -> None:
         padded_k_weight = getattr(self.down_proj, "b12x_mxfp8_padded_k_weight", None)
@@ -548,6 +550,8 @@ class KimiMLP(nn.Module):
             int(padded_k_weight.in_features) if padded_k_weight is not None else 0
         )
         self._can_fuse_down_proj_mxfp8 = False
+        self._can_fuse_down_proj_humming_mxfp8 = False
+        self._humming_down_act_params = None
         allow_padded_k_mxfp8 = (
             envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
             and self._down_proj_padded_k > 0
@@ -566,6 +570,9 @@ class KimiMLP(nn.Module):
             and current_platform.is_cuda()
             and current_platform.is_device_capability_family(120)
         ):
+            from vllm.model_executor.kernels.linear.mxfp4.humming import (
+                HummingMxFp4LinearKernel,
+            )
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                 B12xMxfp8LinearKernel,
             )
@@ -597,6 +604,35 @@ class KimiMLP(nn.Module):
             ):
                 self.down_proj.prequantized_input = True
                 self._can_fuse_down_proj_mxfp8 = True
+            elif (
+                type(down_kernel) is HummingMxFp4LinearKernel
+                and down_kernel.supports_prequantized_humming_mxfp8(self.down_proj)
+            ):
+                from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
+                    MaskedActivationParams,
+                )
+
+                if isinstance(self.act_fn, SituAndMul):
+                    if float(self.act_fn.beta) > 0.0:
+                        linear_beta = self.act_fn.linear_beta
+                        clamped = linear_beta is not None and float(linear_beta) > 0.0
+                        self._humming_down_act_params = MaskedActivationParams(
+                            clamped=clamped,
+                            limit=float(linear_beta) if clamped else 0.0,
+                            alpha=0.0,
+                            beta=float(self.act_fn.beta),
+                            is_situ=True,
+                        )
+                        self._can_fuse_down_proj_humming_mxfp8 = True
+                else:
+                    self._humming_down_act_params = MaskedActivationParams(
+                        clamped=False,
+                        limit=0.0,
+                        alpha=1.0,
+                        beta=0.0,
+                        is_situ=False,
+                    )
+                    self._can_fuse_down_proj_humming_mxfp8 = True
 
     def _forward_gate_up_act(
         self, x: torch.Tensor | QuantizedActivation
@@ -698,6 +734,48 @@ class KimiMLP(nn.Module):
                     clamped=False,
                     padded_width=fused_padded_w,
                 )
+        if (
+            getattr(self, "_can_fuse_down_proj_humming_mxfp8", False)
+            and getattr(self, "_humming_down_act_params", None) is not None
+            and envs.VLLM_PREFILL_QUANT_FUSION
+            and envs.VLLM_SHARED_EXPERTS_SILU_MXFP8
+            and self.gemm_rs_ar is None
+            and num_rows > SM12X_DECODE_GEMV.max_rows
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not envs.VLLM_BATCH_INVARIANT
+            and gate_up.is_cuda
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.ndim == 2
+            and gate_up.is_contiguous()
+            and gate_up.shape[1] % 64 == 0
+        ):
+            from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (  # noqa: E501
+                contiguous_gated_activation_mxfp8,
+            )
+            from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                kMxfp8Dynamic,
+            )
+
+            rows, width = gate_up.shape
+            n = width // 2
+            packed_groups = (n // 32 + 3) // 4
+            out_fp8 = torch.empty(
+                (rows, n), dtype=torch.float8_e4m3fn, device=gate_up.device
+            )
+            group_scales = torch.empty(
+                (rows, packed_groups), dtype=torch.int32, device=gate_up.device
+            )
+            contiguous_gated_activation_mxfp8(
+                gate_up, out_fp8, group_scales, self._humming_down_act_params
+            )
+            return QuantizedActivation(
+                data=out_fp8,
+                scale=group_scales,
+                orig_dtype=gate_up.dtype,
+                orig_shape=torch.Size((rows, n)),
+                quant_key=kMxfp8Dynamic,
+            )
         return self.act_fn(gate_up)
 
     def forward(self, x: torch.Tensor | QuantizedActivation):
@@ -1022,15 +1100,15 @@ class KimiMoE(nn.Module):
                 if getattr(param, "fill_on_reload", False):
                     param.data.zero_()
         self._can_share_mxfp8_input = False
+        self._can_down_proj_mxfp8_input = False
 
     def process_weights_after_loading(self) -> None:
         self._can_share_mxfp8_input = False
+        self._can_down_proj_mxfp8_input = False
         if (
             not envs.VLLM_PREFILL_QUANT_FUSION
             or self.use_mega_moe
             or self.routed_expert_down_proj is None
-            or self.shared_experts is None
-            or self.shared_experts.shard_sequence_parallel
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
             or (
@@ -1043,26 +1121,38 @@ class KimiMoE(nn.Module):
             B12xMxfp8LinearKernel,
         )
 
-        consumers = (self.routed_expert_down_proj, self.shared_experts.gate_up_proj)
-        in_features_set: set[int] = set()
-        for linear in consumers:
+        def _b12x_mxfp8_in_features(linear: nn.Module | None) -> int | None:
+            if linear is None:
+                return None
             if getattr(linear, "bias", None) is not None or getattr(
                 linear, "requires_unquantized_input", False
             ):
-                return
+                return None
             kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
             packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
             if type(kernel) is not B12xMxfp8LinearKernel or packed is None:
-                return
+                return None
             in_feat = int(getattr(packed, "in_features", 0))
             padded_in = int(getattr(packed, "padded_in_features", 0))
             if in_feat <= 0 or in_feat != padded_in or in_feat % 128 != 0:
-                return
-            in_features_set.add(in_feat)
-        if len(in_features_set) != 1:
+                return None
+            return in_feat
+
+        down_in_feat = _b12x_mxfp8_in_features(self.routed_expert_down_proj)
+        if down_in_feat is None:
             return
-        for linear in consumers:
-            linear.prequantized_input = True
+        self.routed_expert_down_proj.prequantized_input = True
+        self._can_down_proj_mxfp8_input = True
+
+        if (
+            self.shared_experts is None
+            or self.shared_experts.shard_sequence_parallel
+        ):
+            return
+        shared_in_feat = _b12x_mxfp8_in_features(self.shared_experts.gate_up_proj)
+        if shared_in_feat != down_in_feat:
+            return
+        self.shared_experts.gate_up_proj.prequantized_input = True
         self._can_share_mxfp8_input = True
 
     def _maybe_overlap_router_and_down_proj(
@@ -1178,7 +1268,10 @@ class KimiMoE(nn.Module):
         return (
             envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
             and envs.VLLM_PREFILL_QUANT_FUSION
-            and getattr(self, "_can_share_mxfp8_input", False)
+            and (
+                getattr(self, "_can_share_mxfp8_input", False)
+                or getattr(self, "_can_down_proj_mxfp8_input", False)
+            )
             and not getattr(self, "use_mega_moe", False)
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
@@ -1210,9 +1303,10 @@ class KimiMoE(nn.Module):
         # ``routed_expert_down_proj`` and ``shared_experts.gate_up_proj`` when
         # both consume ``b12x`` MXFP8 rows.
         shared_mxfp8: QuantizedActivation | None = prequantized_mxfp8
+        can_share = getattr(self, "_can_share_mxfp8_input", False)
         if (
             shared_mxfp8 is None
-            and self._can_share_mxfp8_input
+            and can_share
             and envs.VLLM_PREFILL_QUANT_FUSION
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
@@ -1261,13 +1355,18 @@ class KimiMoE(nn.Module):
             )
         else:
             # Routed experts consume the down-projected latent; shared experts
-            # (inside MoERunner) get the original hidden states (or shared
-            # pre-quantized MXFP8 activation) via shared_experts_input.
+            # (inside MoERunner) only receive the pre-quantized b12x MXFP8
+            # activation when `shared_experts.gate_up_proj` is also a b12x
+            # MXFP8 consumer (`can_share`). When `shared_experts` runs a
+            # non-b12x kernel (e.g. Humming W4A8), pass BF16 `hidden_states`
+            # while `routed_expert_down_proj` still consumes AttnRes+MXFP8.
             final_hidden_states = self.experts(
                 hidden_states=routed_hidden_states,
                 router_logits=router_output,
                 shared_experts_input=(
-                    shared_mxfp8 if shared_mxfp8 is not None else hidden_states
+                    shared_mxfp8
+                    if (shared_mxfp8 is not None and can_share)
+                    else hidden_states
                 ),
             )
         return final_hidden_states.view(num_tokens, hidden_size)
