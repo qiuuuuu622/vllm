@@ -37,6 +37,7 @@ from vllm.distributed.device_communicators.pcie_transport import (
     TransportContext,
     dma_ring_wins,
 )
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.model_executor.kernels.linear.decode_gemv import SM12X_DECODE_GEMV
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     run_b12x_mxfp8_prequantized_out,
@@ -988,7 +989,7 @@ def try_run_ring_hop_attention(
         or not hidden_states.is_cuda
         or hidden_states.dtype != torch.bfloat16
         or hidden_states.ndim != 2
-        or torch.cuda.is_current_stream_capturing()
+        or in_cudagraph_capture_or_warmup()
     ):
         return None
 
@@ -1080,7 +1081,7 @@ def sp_embed_tokens_lossless_rs(
         or embed_tokens.weight.dtype != torch.bfloat16
         or dbo_enabled()
         or torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
+        or in_cudagraph_capture_or_warmup()
     ):
         return None
 

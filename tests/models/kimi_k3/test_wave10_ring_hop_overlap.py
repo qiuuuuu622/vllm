@@ -20,6 +20,7 @@ import ast
 import importlib.util
 import sys
 import types
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +363,7 @@ def _build_stubs(
     prefill_quant_fusion: bool = True,
     dbo_active: bool = False,
     capturing: bool = False,
+    warmup: bool = False,
 ):
     envs_mod = types.ModuleType("vllm.envs")
     envs_mod.VLLM_KIMI_K3_RING_HOP_OVERLAP = ring_hop_enabled  # type: ignore[attr-defined]
@@ -518,12 +520,18 @@ def _build_stubs(
     )
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
 
+    fwd_ctx_mod = types.ModuleType("vllm.forward_context")
+    fwd_ctx_mod.in_cudagraph_capture_or_warmup = (  # type: ignore[attr-defined]
+        lambda: warmup or torch.cuda.is_current_stream_capturing()
+    )
+
     stubs = {
         "vllm": vllm_pkg,
         "vllm.envs": envs_mod,
         "vllm.distributed": dist_mod,
         "vllm.distributed.device_communicators": dev_comm_pkg,
         "vllm.distributed.device_communicators.pcie_transport": pcie_transport_mod,
+        "vllm.forward_context": fwd_ctx_mod,
         "vllm.model_executor.layers.fusion.quant_activation": quant_act_mod,
         "vllm.model_executor.layers.linear": linear_mod,
         "vllm.model_executor.layers.quantization.utils.quant_utils": qutils_mod,
@@ -1071,12 +1079,159 @@ def test_try_run_ring_hop_attention_guards(monkeypatch):
     # Capturing off.
     stubs_cg, _ = _build_stubs(monkeypatch, ring=ring, capturing=True)
     mod_cg = _load_ring_hop_module(monkeypatch, stubs=stubs_cg)
+    monkeypatch.setattr(
+        mod_cg,
+        "_get_tp_comm_and_ring",
+        lambda: (_ for _ in ()).throw(AssertionError("should short-circuit")),
+    )
     assert mod_cg.try_run_ring_hop_attention(layer, x, pos) is None
+
+    # CUDA Graph warmup off (even when is_current_stream_capturing() is False).
+    stubs_wu, _ = _build_stubs(monkeypatch, ring=ring, capturing=False, warmup=True)
+    mod_wu = _load_ring_hop_module(monkeypatch, stubs=stubs_wu)
+    monkeypatch.setattr(
+        mod_wu,
+        "_get_tp_comm_and_ring",
+        lambda: (_ for _ in ()).throw(AssertionError("should short-circuit")),
+    )
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert mod_wu.try_run_ring_hop_attention(layer, x, pos) is None
 
     # DBO off.
     stubs_dbo, _ = _build_stubs(monkeypatch, ring=ring, dbo_active=True)
     mod_dbo = _load_ring_hop_module(monkeypatch, stubs=stubs_dbo)
     assert mod_dbo.try_run_ring_hop_attention(layer, x, pos) is None
+
+
+def test_ring_hop_skips_cudagraph_warmup_and_capture(monkeypatch):
+    """`try_run_ring_hop_attention` and `sp_embed_tokens_lossless_rs` must both
+    return `None` during CUDA Graph warmup (even when
+    `is_current_stream_capturing()` is False) AND during capture, using the
+    real `vllm.forward_context` warmup/capture helper."""
+    src = (_VLLM_ROOT / "vllm/models/kimi_k3/nvidia/ring_hop_overlap.py").read_text()
+    assert "is_current_stream_capturing" not in src
+    assert "in_cudagraph_capture_or_warmup" in src
+
+    capturing_state = {"active": False}
+    fc_ns: dict[str, Any] = {
+        "Any": Any,
+        "CUDAGraphMode": str,
+        "contextmanager": contextmanager,
+        "_cudagraph_capture_warmup_modes": [],
+        "current_platform": types.SimpleNamespace(
+            is_current_stream_capturing=lambda: capturing_state["active"]
+        ),
+    }
+    _extract_function("vllm/forward_context.py", "in_cudagraph_capture_warmup", fc_ns)
+    in_cg_or_wu = _extract_function(
+        "vllm/forward_context.py", "in_cudagraph_capture_or_warmup", fc_ns
+    )
+    cg_warmup_ctx = contextmanager(
+        _extract_function("vllm/forward_context.py", "cudagraph_capture_warmup", fc_ns)
+    )
+
+    torch.manual_seed(120)
+    world, rank, shard_rows = 4, 0, 1024
+    gathered_rows = world * shard_rows
+    hidden, local_proj, head_dim, local_heads = 256, 256, 128, 2
+    in_proj_w_dim = 4 * local_proj + head_dim + local_heads
+
+    gathered_hidden = (torch.randn(gathered_rows, hidden) * 0.25).to(torch.bfloat16)
+    local_shard = gathered_hidden[:shard_rows].contiguous()
+    positions = torch.arange(gathered_rows, dtype=torch.long)
+
+    ring = _FakeStreamedRing(
+        world_size=world,
+        rank=rank,
+        all_shards=gathered_hidden,
+        allow_mxfp8_direct=True,
+        supports_lossless_rs=True,
+    )
+    stubs, _ = _build_stubs(monkeypatch, ring=ring)
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda *a, **kw: capturing_state["active"],
+    )
+    stubs["vllm.forward_context"].in_cudagraph_capture_or_warmup = in_cg_or_wu
+    mod = _load_ring_hop_module(monkeypatch, stubs=stubs)
+
+    w_in = (torch.randn(in_proj_w_dim, hidden) * 0.05).to(torch.bfloat16)
+    w_fb = (torch.randn(local_proj, head_dim) * 0.05).to(torch.bfloat16)
+    w_o = (torch.randn(hidden, local_proj) * 0.05).to(torch.bfloat16)
+    o_norm_w = torch.ones(head_dim, dtype=torch.bfloat16)
+
+    class _EligibleKDA(_FakeKimiK3DeltaAttention):
+        def __init__(self):
+            self.hidden_size = hidden
+            self.local_projection_size = local_proj
+            self.head_dim = head_dim
+            self.local_num_heads = local_heads
+            self.in_proj_padding = 0
+            self.gemm_rs_ar = None
+            self._can_fuse_in_proj_mxfp8 = True
+            self._can_fuse_o_norm_o_proj_mxfp8 = True
+            self.in_proj_qkvgfab = _FakeLinear(w_in)
+            self.f_b_proj = _FakeLinear(w_fb, unquant=True)
+            self.o_proj = _FakeLinear(w_o, reduce_results=False)
+            self.o_norm = types.SimpleNamespace(
+                weight=o_norm_w, eps=1e-5, activation="sigmoid"
+            )
+
+        def forward_preprojected_core(
+            self, projected_qkvgfab, g1_flat, *, skip_o_norm: bool
+        ):
+            q_part = projected_qkvgfab[:, :local_proj]
+            g_part = projected_qkvgfab[:, 3 * local_proj : 4 * local_proj]
+            core = (q_part + g1_flat).reshape(1, gathered_rows, local_heads, head_dim)
+            g2 = g_part.reshape(gathered_rows, local_heads, head_dim)
+            return core, g2, gathered_rows
+
+    layer = types.SimpleNamespace(use_sequence_parallel=True, self_attn=_EligibleKDA())
+    embed = _FakeVocabParallelEmbedding(
+        (torch.randn(64, 128) * 0.5).to(torch.bfloat16), tp_size=world, tp_rank=rank
+    )
+    ids = torch.arange(world * 128, dtype=torch.long)
+
+    # 1. Eager (outside warmup and capture): both fast paths execute.
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is not None
+    assert mod.sp_embed_tokens_lossless_rs(embed, ids) is not None
+    assert len(ring.ag_calls) == 1
+    assert len(ring.rs_calls) == 1
+    assert len(ring.plain_rs_calls) == 1
+    assert embed.unreduced_calls == 1
+
+    # 2. CUDA Graph warmup with is_current_stream_capturing() == False:
+    #    both must return None without touching the ring or embedding.
+    with cg_warmup_ctx("FULL"):
+        assert torch.cuda.is_current_stream_capturing() is False
+        assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is None
+        assert mod.sp_embed_tokens_lossless_rs(embed, ids) is None
+    assert len(ring.ag_calls) == 1
+    assert len(ring.rs_calls) == 1
+    assert len(ring.plain_rs_calls) == 1
+    assert embed.unreduced_calls == 1
+
+    # 3. CUDA Graph capture (is_current_stream_capturing() == True):
+    #    both must return None without touching the ring or embedding.
+    capturing_state["active"] = True
+    try:
+        assert torch.cuda.is_current_stream_capturing() is True
+        assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is None
+        assert mod.sp_embed_tokens_lossless_rs(embed, ids) is None
+    finally:
+        capturing_state["active"] = False
+    assert len(ring.ag_calls) == 1
+    assert len(ring.rs_calls) == 1
+    assert len(ring.plain_rs_calls) == 1
+    assert embed.unreduced_calls == 1
+
+    # 4. Eager again after capture ends: both fast paths execute again.
+    assert mod.try_run_ring_hop_attention(layer, local_shard, positions) is not None
+    assert mod.sp_embed_tokens_lossless_rs(embed, ids) is not None
+    assert len(ring.ag_calls) == 2
+    assert len(ring.plain_rs_calls) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1135,6 +1290,12 @@ def test_sp_embed_tokens_lossless_rs_and_nccl_fallback(monkeypatch):
     stubs_cg, _ = _build_stubs(monkeypatch, ring=ring, capturing=True)
     mod_cg = _load_ring_hop_module(monkeypatch, stubs=stubs_cg)
     assert mod_cg.sp_embed_tokens_lossless_rs(embed, ids) is None
+
+    # 7. CUDA Graph warmup returns None (even when capturing is False).
+    stubs_wu, _ = _build_stubs(monkeypatch, ring=ring, capturing=False, warmup=True)
+    mod_wu = _load_ring_hop_module(monkeypatch, stubs=stubs_wu)
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert mod_wu.sp_embed_tokens_lossless_rs(embed, ids) is None
 
 
 # ---------------------------------------------------------------------------
