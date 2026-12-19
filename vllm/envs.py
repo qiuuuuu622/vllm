@@ -278,6 +278,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
+    VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D: bool = False
+    VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS: int = 8192
     VLLM_KIMI_K3_DEFER_LAST_COMBINE: int = 0
     VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX: int = 0
     VLLM_KIMI_K3_B300_WIDE_MOE_MAX: int = 0
@@ -2436,6 +2438,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": lambda: (
         os.getenv("VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Opt-in FlashKDA K1 inline width-4 causal conv1d + SiLU (eliminates
+    # standalone packed_causal_conv1d_fn launch, Q/K HBM round-trip, and
+    # shrinks KDA conv workspace from 3 planes to 1 V plane).
+    "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D": lambda: (
+        os.getenv("VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Minimum non-spec prefill token count to dispatch FlashKDA K1 inline
+    # width-4 causal conv1d (real SM120 L0: +6.1% at T=16384, +3.0% at T=8192,
+    # -7.7% at T=4096; below threshold falls back cleanly to
+    # packed_causal_conv1d_fn while retaining the 1-plane workspace savings).
+    "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS", "8192")
     ),
     # Opt-in Kimi-K3.1 SP latent-MoE deferred last-chunk RDMA combine:
     # 0 = off (default), 1 = Phase 1 only (overlap routed_output_transform

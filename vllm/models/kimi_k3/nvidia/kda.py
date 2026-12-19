@@ -83,6 +83,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer_recurrent_kda,
 )
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
@@ -436,6 +437,152 @@ def _flashkda_prefill(
         dt_bias.view(-1, q.shape[-1]).contiguous(),
         lower_bound,
         cu_seqlens=cu_seqlens.contiguous(),
+        initial_state=(
+            initial_state.contiguous() if initial_state is not None else None
+        ),
+        final_state=final_state,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=(
+            checkpoint_offsets.contiguous() if checkpoint_offsets is not None else None
+        ),
+    )
+    return out, final_state
+
+
+_FLASHKDA_FUSED_CONV1D_OP_UNSET = object()
+_FLASHKDA_FUSED_CONV1D_OP_CACHE: Callable[..., None] | None | object = (
+    _FLASHKDA_FUSED_CONV1D_OP_UNSET
+)
+
+
+def _resolve_flashkda_fused_conv1d_op() -> Callable[..., None] | None:
+    """Resolve and cache K1 inline conv1d op from _flashkda_C or flash_kda."""
+    global _FLASHKDA_FUSED_CONV1D_OP_CACHE
+    if _FLASHKDA_FUSED_CONV1D_OP_CACHE is not _FLASHKDA_FUSED_CONV1D_OP_UNSET:
+        assert _FLASHKDA_FUSED_CONV1D_OP_CACHE is None or callable(
+            _FLASHKDA_FUSED_CONV1D_OP_CACHE
+        )
+        return _FLASHKDA_FUSED_CONV1D_OP_CACHE
+    resolved: Callable[..., None] | None = None
+    try:
+        import vllm._flashkda_C  # noqa: F401
+
+        op = getattr(torch.ops._flashkda_C, "fwd_fused_conv1d", None)
+        if op is not None:
+            resolved = op
+    except Exception:
+        pass
+    if resolved is None:
+        try:
+            import flash_kda  # noqa: F401
+
+            op = getattr(torch.ops.flash_kda, "fwd_fused_conv1d", None)
+            if op is not None:
+                resolved = op
+        except Exception:
+            pass
+    _FLASHKDA_FUSED_CONV1D_OP_CACHE = resolved
+    return resolved
+
+
+def _flashkda_fused_conv1d_supported(
+    mixed_qkv: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    conv_state: torch.Tensor,
+    local_projection_size: int,
+    head_dim: int,
+    min_tokens: int | None = None,
+) -> bool:
+    """Whether FlashKDA K1 fused width-4 causal conv1d + SiLU can run."""
+    if min_tokens is None:
+        min_tokens = int(
+            getattr(
+                globals().get("envs"),
+                "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS",
+                8192,
+            )
+        )
+    return (
+        head_dim == 128
+        and mixed_qkv.is_cuda
+        and mixed_qkv.dim() == 2
+        and mixed_qkv.size(0) >= max(1, int(min_tokens))
+        and mixed_qkv.stride(1) == 1
+        and (
+            mixed_qkv.size(0) <= 1
+            or mixed_qkv.stride(0) >= 3 * local_projection_size
+        )
+        and mixed_qkv.dtype == torch.bfloat16
+        and mixed_qkv.size(1) == 3 * local_projection_size
+        and conv_weight.is_cuda
+        and conv_weight.dtype == torch.float32
+        and conv_weight.dim() == 2
+        and conv_weight.size(0) == 3 * local_projection_size
+        and conv_weight.size(1) == 4
+        and conv_state.is_cuda
+        and conv_state.dtype in (torch.bfloat16, torch.float32)
+        and conv_state.dim() == 3
+        and conv_state.size(1) == 3 * local_projection_size
+        and conv_state.size(2) >= 3
+        and not (conv_state.size(0) > 1 and conv_state.stride(0) == 0)
+        and (
+            conv_bias is None
+            or (
+                conv_bias.is_cuda
+                and conv_bias.dtype == torch.float32
+                and conv_bias.dim() == 1
+                and conv_bias.size(0) == 3 * local_projection_size
+            )
+        )
+    )
+
+
+def _flashkda_prefill_fused_conv1d(
+    fused_op: Callable[..., None],
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_state_indices: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    has_initial_state: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+    out: torch.Tensor,
+    v_conv_out: torch.Tensor,
+    final_state: torch.Tensor,
+    workspace: torch.Tensor,
+    null_block_id: int = NULL_BLOCK_ID,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fused_op(
+        q,
+        k,
+        v,
+        g.contiguous(),
+        beta,
+        q.shape[-1] ** -0.5,
+        out,
+        v_conv_out,
+        workspace,
+        A_log.contiguous(),
+        dt_bias.view(-1, q.shape[-1]).contiguous(),
+        lower_bound,
+        cu_seqlens=cu_seqlens.contiguous(),
+        conv_weight=conv_weight,
+        conv_state=conv_state,
+        conv_state_indices=conv_state_indices,
+        conv_bias=(conv_bias.contiguous() if conv_bias is not None else None),
+        has_initial_state=has_initial_state,
+        null_block_id=int(null_block_id),
         initial_state=(
             initial_state.contiguous() if initial_state is not None else None
         ),
@@ -866,12 +1013,21 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             import vllm._flashkda_C  # noqa: F401
 
             workspace_size = torch.ops._flashkda_C.get_workspace_size(T, H, N)
+            use_fused_conv1d = (
+                envs.VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D
+                and _resolve_flashkda_fused_conv1d_op() is not None
+            )
+            conv_buf_spec = (
+                ((1, T, H, D), self.model_config.dtype)
+                if use_fused_conv1d
+                else ((3, T, self.local_projection_size), self.model_config.dtype)
+            )
             self._flashkda_buffer_specs = (
                 ((1, T, H, D), self.model_config.dtype),
                 ((N, H, D, D), self.get_state_dtype()[1]),
                 ((N, H, D, D), self.get_state_dtype()[1]),
                 ((workspace_size,), torch.uint8),
-                ((3, T, self.local_projection_size), self.model_config.dtype),
+                conv_buf_spec,
             )
         elif self.kda_prefill_backend == "flashinfer":
             assert self.gate_lower_bound is not None
@@ -1502,6 +1658,39 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             if m.num_prefills > 0:
                 flashkda_ws: tuple[torch.Tensor, ...] | None = None
                 conv_out_buf: torch.Tensor | None = None
+                v_conv_buf: torch.Tensor | None = None
+                fused_conv_op: Callable[..., None] | None = None
+                if (
+                    self.kda_prefill_backend == "flashkda"
+                    and getattr(
+                        globals().get("envs"),
+                        "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D",
+                        False,
+                    )
+                ):
+                    fused_conv_op = _resolve_flashkda_fused_conv1d_op()
+                    if fused_conv_op is None:
+                        logger.warning_once(
+                            "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D=1 requested, "
+                            "but fwd_fused_conv1d is unavailable in "
+                            "_flashkda_C/flash_kda; falling back to "
+                            "packed_causal_conv1d_fn."
+                        )
+
+                use_fused_conv1d = (
+                    fused_conv_op is not None
+                    and has_initial_state is not None
+                    and non_spec_query_start_loc is not None
+                    and non_spec_state_indices_tensor is not None
+                    and _flashkda_fused_conv1d_supported(
+                        mixed_qkv_ns,
+                        conv_weights,
+                        self.conv1d.bias,
+                        conv_state,
+                        self.local_projection_size,
+                        self.head_dim,
+                    )
+                )
                 if (
                     self.kda_prefill_backend == "flashkda"
                     and self._flashkda_buffer_specs is not None
@@ -1516,13 +1705,24 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         conv_ws = flashkda_ws[4]
                         n_conv = int(mixed_qkv_ns.size(0))
                         if (
-                            n_conv <= int(conv_ws.size(1))
-                            and conv_ws.dtype == mixed_qkv_ns.dtype
+                            conv_ws.dtype == mixed_qkv_ns.dtype
                             and conv_ws.device == mixed_qkv_ns.device
                         ):
-                            conv_out_buf = conv_ws.reshape(-1)[
-                                : 3 * n_conv * self.local_projection_size
-                            ].view(3, n_conv, self.local_projection_size)
+                            if use_fused_conv1d and conv_ws.numel() >= (
+                                n_conv * self.local_projection_size
+                            ):
+                                v_conv_buf = conv_ws.reshape(-1)[
+                                    : n_conv * self.local_projection_size
+                                ].view(1, n_conv, self.local_num_heads, self.head_dim)
+                            elif (
+                                not use_fused_conv1d
+                                and conv_ws.ndim == 3
+                                and conv_ws.size(0) == 3
+                                and n_conv <= int(conv_ws.size(1))
+                            ):
+                                conv_out_buf = conv_ws.reshape(-1)[
+                                    : 3 * n_conv * self.local_projection_size
+                                ].view(3, n_conv, self.local_projection_size)
 
                 q_ns, k_ns, v_ns = mixed_qkv_ns.split(
                     self.local_projection_size, dim=-1
@@ -1547,7 +1747,15 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         metadata=m,
                     ).transpose(0, 1)
 
-                if (
+                n_ns = q_ns.size(0)
+                if use_fused_conv1d:
+                    # Zero-copy raw strided views into mixed_qkv_ns; K1 runs
+                    # width-4 causal conv1d + SiLU inline into shared memory
+                    # for Q/K and dense v_conv_buf for K2.
+                    q_ns = q_ns.view(1, n_ns, self.local_num_heads, self.head_dim)
+                    k_ns = k_ns.view(1, n_ns, self.local_num_heads, self.head_dim)
+                    v_ns = v_ns.view(1, n_ns, self.local_num_heads, self.head_dim)
+                elif (
                     has_initial_state is not None
                     and non_spec_query_start_loc is not None
                     and non_spec_state_indices_tensor is not None
@@ -1571,14 +1779,16 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         self.local_projection_size,
                         out=conv_out_buf,
                     ).unbind(0)
+                    q_ns = q_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                    k_ns = k_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                    v_ns = v_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
                 else:
                     q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
                     k_ns = _prefill_conv(k_ns, k_conv_state, k_conv_weight)
                     v_ns = _prefill_conv(v_ns, v_conv_state, v_conv_weight)
-                n_ns = q_ns.size(0)
-                q_ns = q_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
-                k_ns = k_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
-                v_ns = v_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                    q_ns = q_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                    k_ns = k_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
+                    v_ns = v_ns.reshape(1, n_ns, self.local_num_heads, self.head_dim)
 
                 assert non_spec_state_indices_tensor is not None
                 assert has_initial_state is not None
@@ -1608,6 +1818,23 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     workspace_out, final_state, checkpoint_state, workspace = (
                         flashkda_ws[:4]
                     )
+                    if use_fused_conv1d and v_conv_buf is None:
+                        if (
+                            len(flashkda_ws) >= 5
+                            and flashkda_ws[4].dtype == mixed_qkv_ns.dtype
+                            and flashkda_ws[4].device == mixed_qkv_ns.device
+                            and flashkda_ws[4].numel()
+                            >= n_ns * self.local_projection_size
+                        ):
+                            v_conv_buf = flashkda_ws[4].reshape(-1)[
+                                : n_ns * self.local_projection_size
+                            ].view(1, n_ns, self.local_num_heads, self.head_dim)
+                        else:
+                            v_conv_buf = torch.empty(
+                                (1, n_ns, self.local_num_heads, self.head_dim),
+                                dtype=mixed_qkv_ns.dtype,
+                                device=mixed_qkv_ns.device,
+                            )
                     flashkda_out = (
                         workspace_out if has_spec_decode else core_attn_out
                     )[:, : q_ns.shape[1]]
@@ -1619,23 +1846,54 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         final_state = final_state[:num_sequences]
                         checkpoint_state = checkpoint_state[:num_sequences]
                         checkpoint_offsets = checkpoint.checkpoint_offsets
-                        _flashkda_prefill(
-                            q=q_ns,
-                            k=k_ns,
-                            v=v_ns,
-                            g=g1_ns,
-                            beta=beta_ns,
-                            A_log=self.A_log,
-                            dt_bias=self.dt_bias,
-                            lower_bound=self.gate_lower_bound,
-                            initial_state=initial_state,
-                            cu_seqlens=non_spec_query_start_loc,
-                            out=flashkda_out,
-                            final_state=final_state,
-                            workspace=workspace,
-                            checkpoint_state=checkpoint_state,
-                            checkpoint_offsets=checkpoint_offsets,
-                        )
+                        if use_fused_conv1d:
+                            assert fused_conv_op is not None
+                            assert v_conv_buf is not None
+                            _flashkda_prefill_fused_conv1d(
+                                fused_op=fused_conv_op,
+                                q=q_ns,
+                                k=k_ns,
+                                v=v_ns,
+                                g=g1_ns,
+                                beta=beta_ns,
+                                A_log=self.A_log,
+                                dt_bias=self.dt_bias,
+                                lower_bound=self.gate_lower_bound,
+                                conv_weight=conv_weights,
+                                conv_state=conv_state,
+                                conv_state_indices=non_spec_state_indices_tensor,
+                                conv_bias=self.conv1d.bias,
+                                has_initial_state=(
+                                    None if skip_cold_gather else has_initial_state
+                                ),
+                                initial_state=initial_state,
+                                cu_seqlens=non_spec_query_start_loc,
+                                out=flashkda_out,
+                                v_conv_out=v_conv_buf,
+                                final_state=final_state,
+                                workspace=workspace,
+                                null_block_id=NULL_BLOCK_ID,
+                                checkpoint_state=checkpoint_state,
+                                checkpoint_offsets=checkpoint_offsets,
+                            )
+                        else:
+                            _flashkda_prefill(
+                                q=q_ns,
+                                k=k_ns,
+                                v=v_ns,
+                                g=g1_ns,
+                                beta=beta_ns,
+                                A_log=self.A_log,
+                                dt_bias=self.dt_bias,
+                                lower_bound=self.gate_lower_bound,
+                                initial_state=initial_state,
+                                cu_seqlens=non_spec_query_start_loc,
+                                out=flashkda_out,
+                                final_state=final_state,
+                                workspace=workspace,
+                                checkpoint_state=checkpoint_state,
+                                checkpoint_offsets=checkpoint_offsets,
+                            )
                         core_attn_out_non_spec = flashkda_out
                         last_recurrent_state = final_state
                         assert self._checkpoint_exporter is not None
@@ -1648,24 +1906,56 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                             cu_seqlens=non_spec_query_start_loc,
                         )
                     else:
-                        (
-                            core_attn_out_non_spec,
-                            last_recurrent_state,
-                        ) = _flashkda_prefill(
-                            q=q_ns,
-                            k=k_ns,
-                            v=v_ns,
-                            g=g1_ns,
-                            beta=beta_ns,
-                            A_log=self.A_log,
-                            dt_bias=self.dt_bias,
-                            lower_bound=self.gate_lower_bound,
-                            initial_state=initial_state,
-                            cu_seqlens=non_spec_query_start_loc,
-                            out=flashkda_out,
-                            final_state=final_state[:num_sequences],
-                            workspace=workspace,
-                        )
+                        if use_fused_conv1d:
+                            assert fused_conv_op is not None
+                            assert v_conv_buf is not None
+                            (
+                                core_attn_out_non_spec,
+                                last_recurrent_state,
+                            ) = _flashkda_prefill_fused_conv1d(
+                                fused_op=fused_conv_op,
+                                q=q_ns,
+                                k=k_ns,
+                                v=v_ns,
+                                g=g1_ns,
+                                beta=beta_ns,
+                                A_log=self.A_log,
+                                dt_bias=self.dt_bias,
+                                lower_bound=self.gate_lower_bound,
+                                conv_weight=conv_weights,
+                                conv_state=conv_state,
+                                conv_state_indices=non_spec_state_indices_tensor,
+                                conv_bias=self.conv1d.bias,
+                                has_initial_state=(
+                                    None if skip_cold_gather else has_initial_state
+                                ),
+                                initial_state=initial_state,
+                                cu_seqlens=non_spec_query_start_loc,
+                                out=flashkda_out,
+                                v_conv_out=v_conv_buf,
+                                final_state=final_state[:num_sequences],
+                                workspace=workspace,
+                                null_block_id=NULL_BLOCK_ID,
+                            )
+                        else:
+                            (
+                                core_attn_out_non_spec,
+                                last_recurrent_state,
+                            ) = _flashkda_prefill(
+                                q=q_ns,
+                                k=k_ns,
+                                v=v_ns,
+                                g=g1_ns,
+                                beta=beta_ns,
+                                A_log=self.A_log,
+                                dt_bias=self.dt_bias,
+                                lower_bound=self.gate_lower_bound,
+                                initial_state=initial_state,
+                                cu_seqlens=non_spec_query_start_loc,
+                                out=flashkda_out,
+                                final_state=final_state[:num_sequences],
+                                workspace=workspace,
+                            )
                 elif self.kda_prefill_backend == "flashinfer":
                     assert initial_state is not None
                     assert self.gate_lower_bound is not None
