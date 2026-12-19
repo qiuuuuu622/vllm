@@ -289,6 +289,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_B300_WIDE_MOE_SHARDED_FRONT: bool = False
     VLLM_KIMI_K3_B300_KDA_FUSED_WS_Q2: bool = False
     VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE: bool = False
+    VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA: bool = False
     VLLM_KIMI_K3_B300_FP8_DS_MLA_SPLIT_QUERY: bool = False
     VLLM_KIMI_K3_B300_DCP_WIDE_UNLOCK: bool = False
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX: int = 0
@@ -2511,6 +2512,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # local_slots filter on FlashMLASparseImpl DCP decode).
     "VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE": lambda: (
         os.getenv("VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP>1 Native 96-head fp8_ds_mla (656 B KV)
+    # CuTeDSL sparse decode kernel (`DsMla96Decode`), replacing FlashMLA's
+    # 96->128 head-padded kernel + split-KV combine + per-layer
+    # `get_mla_metadata()` rebuilds.
+    "VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in B300 (SM100/103) K3.1 fp8_ds_mla Split Query (QueryNorm + Q_B

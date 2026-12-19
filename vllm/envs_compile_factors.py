@@ -411,6 +411,8 @@ COMPILE_FACTORS: dict[str, str] = {
     "warp-specialized kernel for q=2/3 wide batches.",
     "VLLM_KIMI_K3_B300_DCP8_TOPK_EXCHANGE": "Opt-in B300 Kimi-K3 DCP=8 "
     "fp8_ds_mla single-round NVLink LL64 TopkExchange.",
+    "VLLM_KIMI_K3_B300_NATIVE_96HEAD_DS_MLA": "Opt-in B300 Kimi-K3 DCP>1 "
+    "native 96-head fp8_ds_mla (656 B KV) CuTeDSL tcgen05 sparse decode.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX": "Opt-in B300 Kimi-K3 "
     "WideMoE.tail() KimiK3LatentMoETailOp fused max token cap override.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": "Opt-in B300 Kimi-K3 WideMoE "
