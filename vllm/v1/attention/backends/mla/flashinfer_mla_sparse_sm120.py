@@ -290,6 +290,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         )
         self.supports_dense_mha_prefill = self.qk_rope_head_dim > 0
         vllm_config = get_current_vllm_config()
+        # CUDA graph capture runs outside the config context: keep what it reads.
+        self._static_forward_context = (
+            vllm_config.compilation_config.static_forward_context
+        )
+        self._model_dtype = (
+            vllm_config.model_config.dtype if vllm_config.model_config else None
+        )
         model_type = None
         if vllm_config.model_config is not None:
             model_type = getattr(
@@ -679,9 +686,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         return output, None
 
     def _find_owner_layer(self) -> tuple[str, Any] | None:
-        vllm_config = get_current_vllm_config()
-        static_ctx = vllm_config.compilation_config.static_forward_context
-        for name, layer in static_ctx.items():
+        for name, layer in self._static_forward_context.items():
             if getattr(layer, "impl", None) is self:
                 return name, layer
         return None
@@ -736,7 +741,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             return
         assert self.topk_indices_buffer is not None
         device = kv_cache.device
-        q_dtype = get_current_vllm_config().model_config.dtype
+        q_dtype = self._model_dtype
         q = torch.empty(
             (num_tokens, self.num_heads, self.kv_lora_rank + self.qk_rope_head_dim),
             dtype=q_dtype,
