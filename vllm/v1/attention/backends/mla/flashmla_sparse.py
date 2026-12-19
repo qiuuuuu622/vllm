@@ -459,7 +459,7 @@ class FlashMLASparseMetadataBuilder(
         self._init_reorder_batch_threshold(
             threshold,
             supports_spec_as_decode=True,
-            supports_dcp_with_varlen=(parallel_config.cp_kv_cache_interleave_size == 1),
+            supports_dcp_with_varlen=True,
         )
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)

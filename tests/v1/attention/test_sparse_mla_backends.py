@@ -5319,6 +5319,125 @@ def test_hisparse_flashmla_reorders_full_speculative_window_as_decode():
     assert builder.reorder_batch_threshold == 4
 
 
+def test_flashmla_sparse_dcp_interleave_keeps_spec_decode_reorder_threshold(
+    monkeypatch,
+):
+    """Non-trivial DCP interleave must not clamp FlashMLASparse's reorder
+    threshold to 1; otherwise uniform MTP verify batches (q=1+num_spec) are
+    misclassified as prefills."""
+    from vllm.v1.attention.ops.dcp import MLADCPManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    num_q_heads = 16
+    dcp_size = 8
+    interleave_size = 1152
+    block_size = 1152
+    num_spec_tokens = 4
+    layer_name = "layer.0"
+
+    attention_layer = SimpleNamespace(
+        prefill_backend=None,
+        kv_cache_dtype="fp8_ds_mla",
+        get_attn_backend=lambda: FlashMLASparseBackend,
+        impl=SimpleNamespace(
+            masked_mha_available=False,
+            supports_dcp_prefill_gather=False,
+        ),
+        dcp_manager=object.__new__(MLADCPManager),
+        use_shardq=False,
+    )
+    hf_text_config = SimpleNamespace(
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        index_topk=2048,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=hf_text_config,
+            max_model_len=8192,
+            model_arch_config=SimpleNamespace(
+                total_num_attention_heads=num_q_heads * dcp_size
+            ),
+            get_num_attention_heads=lambda _pc: num_q_heads,
+        ),
+        cache_config=SimpleNamespace(
+            block_size=block_size,
+            cache_dtype="fp8_ds_mla",
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=256,
+            max_num_seqs=16,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=dcp_size,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave_size,
+            use_ubatching=False,
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=None,
+            trtllm_ragged_backend=None,
+        ),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_spec_tokens,
+            max_num_new_slots_for_drafting=0,
+        ),
+        compilation_config=SimpleNamespace(
+            static_forward_context={layer_name: attention_layer},
+        ),
+    )
+    kv_cache_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        dcp_sharded=True,
+    )
+    monkeypatch.setattr(
+        sparse_mla_module,
+        "get_dcp_group",
+        lambda: SimpleNamespace(world_size=dcp_size),
+    )
+
+    builder = FlashMLASparseMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=[layer_name],
+        vllm_config=vllm_config,  # type: ignore[arg-type]
+        device=torch.device("cpu"),
+    )
+
+    assert builder.reorder_batch_threshold == 128
+
+    num_reqs = 4
+    verify_query_len = 1 + num_spec_tokens
+    common_metadata = SimpleNamespace(
+        max_query_len=verify_query_len,
+        num_reqs=num_reqs,
+        num_actual_tokens=num_reqs * verify_query_len,
+        query_start_loc_cpu=torch.arange(
+            0, (num_reqs + 1) * verify_query_len, verify_query_len, dtype=torch.int32
+        ),
+        is_prefilling=None,
+    )
+    num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+        split_decodes_and_prefills(
+            common_metadata,
+            decode_threshold=builder.reorder_batch_threshold,
+            require_uniform=FlashMLASparseMetadataBuilder.require_uniform_decodes,
+        )
+    )
+    assert (num_decodes, num_prefills) == (num_reqs, 0)
+    assert (num_decode_tokens, num_prefill_tokens) == (
+        num_reqs * verify_query_len,
+        0,
+    )
+
+
 def test_hisparse_mixed_single_token_batch_is_not_decode_only():
     cache = SimpleNamespace(
         runtime=SimpleNamespace(
