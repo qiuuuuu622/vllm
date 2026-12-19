@@ -69,6 +69,27 @@ _RING_HOP_TAIL_KEY = "kimi_k3_ring_hop_proj_tail"
 _RING_HOP_ACTIVE_DEVICES: set[int] = set()
 
 
+def _min_streamed_shard_rows() -> int:
+    """Minimum per-rank shard rows for streamed ring-hop AG/RS overlap.
+
+    Controlled by opt-in ``VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS`` (default
+    ``1024``). Validated to be ``>= 128`` and a multiple of ``128`` so
+    ``F8_128x4`` MXFP8 swizzle tile arithmetic stays aligned.
+    """
+    raw = (
+        envs.VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS
+        if hasattr(envs, "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS")
+        else _MIN_STREAMED_SHARD_ROWS
+    )
+    val = int(raw)
+    if val < 128 or (val % 128) != 0:
+        raise ValueError(
+            "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS must be >= 128 and a "
+            f"multiple of 128, got {val}."
+        )
+    return val
+
+
 def _round_up_align(nbytes: int) -> int:
     return ((nbytes + _WS_ALIGN - 1) // _WS_ALIGN) * _WS_ALIGN
 
@@ -809,20 +830,22 @@ def _run_kda_ring_hop(
     if getattr(attn.o_proj, "reduce_results", True):
         return None
     gathered_rows = shard_rows * ring.world_size
+    min_shard_rows = _min_streamed_shard_rows()
 
     use_mxfp8_direct = bool(
         getattr(attn, "_can_fuse_in_proj_mxfp8", False)
         and envs.VLLM_PREFILL_QUANT_FUSION
+        and (shard_rows % 128) == 0
         and ring.can_stream_ring_hop_ag(
             hidden_states,
             mxfp8_direct=True,
-            min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+            min_shard_rows=min_shard_rows,
         )
     )
     if not use_mxfp8_direct and not ring.can_stream_ring_hop_ag(
         hidden_states,
         mxfp8_direct=False,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     ):
         return None
 
@@ -834,7 +857,7 @@ def _run_kda_ring_hop(
         attn.hidden_size,
         dtype=hidden_states.dtype,
         device=hidden_states.device,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     )
 
     projected_qkvgfab, g1_flat, prealloc_core_out, tail_bytes, rs_num_slots = (
@@ -897,20 +920,22 @@ def _run_kda_ring_hop_deferred(
     if getattr(attn.o_proj, "reduce_results", True):
         return None
     gathered_rows = shard_rows * ring.world_size
+    min_shard_rows = _min_streamed_shard_rows()
 
     use_mxfp8_direct = bool(
         getattr(attn, "_can_fuse_in_proj_mxfp8", False)
         and envs.VLLM_PREFILL_QUANT_FUSION
+        and (shard_rows % 128) == 0
         and ring.can_stream_ring_hop_ag(
             norm_out,
             mxfp8_direct=True,
-            min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+            min_shard_rows=min_shard_rows,
         )
     )
     if not use_mxfp8_direct and not ring.can_stream_ring_hop_ag(
         norm_out,
         mxfp8_direct=False,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     ):
         return None
 
@@ -922,7 +947,7 @@ def _run_kda_ring_hop_deferred(
         attn.hidden_size,
         dtype=norm_out.dtype,
         device=norm_out.device,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     )
 
     projected_qkvgfab, g1_flat, prealloc_core_out, tail_bytes, rs_num_slots = (
@@ -1084,8 +1109,11 @@ def _prepare_dsa_ring_hop_plan(
         all_hidden_precomputed
         and getattr(ring, "supports_streamed_ag_mxfp8_bf16_dual", lambda: False)()
     )
+    min_shard_rows = _min_streamed_shard_rows()
+    shard_rows_mxfp8_aligned = (shard_rows % 128) == 0
     use_dual = bool(
         all_hidden_precomputed
+        and shard_rows_mxfp8_aligned
         and fuse_wkv
         and wkv_w_t is not None
         and supports_dual
@@ -1093,16 +1121,17 @@ def _prepare_dsa_ring_hop_plan(
             hidden_states,
             mxfp8_direct=True,
             mxfp8_bf16_dual=True,
-            min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+            min_shard_rows=min_shard_rows,
         )
     )
     use_mxfp8_only = bool(
         all_hidden_precomputed
+        and shard_rows_mxfp8_aligned
         and not fuse_wkv
         and ring.can_stream_ring_hop_ag(
             hidden_states,
             mxfp8_direct=True,
-            min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+            min_shard_rows=min_shard_rows,
         )
     )
 
@@ -1577,10 +1606,11 @@ def _run_dsa_ring_hop(
         or getattr(mla.o_proj, "reduce_results", True)
     ):
         return None
+    min_shard_rows = _min_streamed_shard_rows()
     if not ring.can_stream_ring_hop_ag(
         hidden_states,
         mxfp8_direct=False,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     ):
         return None
 
@@ -1593,7 +1623,7 @@ def _run_dsa_ring_hop(
         attn.hidden_size,
         dtype=hidden_states.dtype,
         device=hidden_states.device,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     )
 
     ag_buf, qkv_lora, gate_out, wkv_out, tail_bytes = _stream_dsa_ag_proj(
@@ -1648,10 +1678,11 @@ def _run_dsa_ring_hop_deferred(
         or getattr(mla.o_proj, "reduce_results", True)
     ):
         return None
+    min_shard_rows = _min_streamed_shard_rows()
     if not ring.can_stream_ring_hop_ag(
         norm_out,
         mxfp8_direct=False,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     ):
         return None
 
@@ -1664,7 +1695,7 @@ def _run_dsa_ring_hop_deferred(
         attn.hidden_size,
         dtype=norm_out.dtype,
         device=norm_out.device,
-        min_shard_rows=_MIN_STREAMED_SHARD_ROWS,
+        min_shard_rows=min_shard_rows,
     )
 
     plan = _prepare_dsa_ring_hop_plan(
@@ -1788,7 +1819,7 @@ def try_run_ring_hop_attention_with_deferred_combine(
     num_tokens = int(positions.shape[0])
     gathered_rows = shard_rows * ring.world_size
     if (
-        shard_rows < _MIN_STREAMED_SHARD_ROWS
+        shard_rows < _min_streamed_shard_rows()
         or not (0 < ready_rows < shard_rows)
         or not 0 <= gathered_rows - num_tokens < ring.world_size
     ):
@@ -1860,7 +1891,7 @@ def try_run_eager_attention_with_deferred_combine(
 ) -> torch.Tensor | None:
     """Level-3 ``VLLM_KIMI_K3_DEFER_LAST_COMBINE`` eager fallback for KDA/DSA
     when ring-hop overlap is off/ineligible (SP ``RING_HOP_OVERLAP=0``,
-    ``shard_rows < 1024``, or non-SP ``TP=1``).
+    ``shard_rows < _min_streamed_shard_rows()``, or non-SP ``TP=1``).
 
     Returns ``None`` WITHOUT invoking ``run_head_norm`` or ``wait_combine``
     whenever any precondition fails so the caller falls back to Level 2.
@@ -2189,7 +2220,7 @@ def try_run_ring_hop_attention(
     # `sp_shard` pads the batch to a multiple of the TP size, so the gathered
     # rows exceed the batch's tokens by up to `world_size - 1` padding rows.
     if (
-        shard_rows < _MIN_STREAMED_SHARD_ROWS
+        shard_rows < _min_streamed_shard_rows()
         or not 0 <= gathered_rows - num_tokens < ring.world_size
     ):
         return None

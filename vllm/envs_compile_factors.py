@@ -803,4 +803,13 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_HUMMING_COMPACT_ROW_CAP": "Opt-in row cap for D28 compact "
     "GROUPED_CONTIGUOUS Humming MoE workspaces (with dynamic fallback on "
     "overflow); does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD": "Opt-in 1-thread GPU device "
+    "assert replacing eager host .item() sync for VLLM_HUMMING_COMPACT_ROW_CAP; "
+    "does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS": "Eager-only minimum per-rank shard "
+    "row threshold for Kimi-K3 ring-hop overlap (default 1024); never runs "
+    "during torch.compile or CUDA Graph capture/warmup.",
+    "VLLM_DCP_ASYNC_LSE_AG": "Eager-only opt-in side-stream overlap of W_UV "
+    "mla_bmm with DCP LSE all_gather in v_first combine; guarded out of "
+    "torch.compile and CUDA Graph capture/warmup.",
 }

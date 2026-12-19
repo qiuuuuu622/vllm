@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DCP_Q_REPLICATE: bool = False
+    VLLM_DCP_ASYNC_LSE_AG: bool = False
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
@@ -275,6 +276,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_MLA_BMM_MXFP8: bool = False
     VLLM_KIMI_K3_DSPARK_TP_MXFP8: bool = False
     VLLM_KIMI_K3_RING_HOP_OVERLAP: bool = False
+    VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS: int = 1024
     VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
@@ -442,6 +444,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_MASKED_LOW_M_MAX_M: int = 48
     VLLM_HUMMING_MASKED_PDL: bool = False
     VLLM_HUMMING_COMPACT_ROW_CAP: int = 0
+    VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD: bool = False
     VLLM_DSV41_MHC_POST_V2_PREFETCH: bool = True
     VLLM_DSV41_TP_FAST_ROUTING: bool = False
     VLLM_DSV41_TP_FAST_ROUTING_FUSED: bool = False
@@ -2299,6 +2302,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt-in MLA DCP query replication: skip the decode query all-gather.
     "VLLM_DCP_Q_REPLICATE": lambda: bool(int(os.getenv("VLLM_DCP_Q_REPLICATE", "0"))),
+    # Opt-in eager side-stream overlap of W_UV mla_bmm with DCP LSE all_gather
+    # in cp_lse_ag_out_rs_v_up_proj (v_first path, guarded out of CUDA Graph
+    # capture/warmup).
+    "VLLM_DCP_ASYNC_LSE_AG": lambda: (
+        os.getenv("VLLM_DCP_ASYNC_LSE_AG", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # DeepGemm JITs the kernels on-demand. The warmup attempts to make DeepGemm
     # JIT all the required kernels before model execution so there is no
     # JIT'ing in the hot-path. However, this warmup increases the engine
@@ -2429,6 +2439,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_RING_HOP_OVERLAP": lambda: (
         os.getenv("VLLM_KIMI_K3_RING_HOP_OVERLAP", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Minimum per-rank shard rows for Kimi-K3 ring-hop overlap (default 1024;
+    # validated >= 128 and multiple of 128 so F8_128x4 MXFP8 swizzle tiles stay
+    # aligned, e.g. 256 covers T in [2048, 7680] tail steps on TP8).
+    "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS": lambda: int(
+        os.getenv("VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS", "1024") or "1024"
     ),
     # Opt-in Wave 17B-2 single-pass dual FP4->(MXFP8+BF16) and 3-slot L2-hot
     # cyclic ring-hop AG for Kimi-K3.1 DSA (and KDA cyclic MXFP8 buffers).
@@ -3642,6 +3658,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # exceeds the cap.
     "VLLM_HUMMING_COMPACT_ROW_CAP": lambda: int(
         os.environ.get("VLLM_HUMMING_COMPACT_ROW_CAP", "0") or "0"
+    ),
+    # Opt-in zero-sync GPU device guard for VLLM_HUMMING_COMPACT_ROW_CAP:
+    # replaces the eager host `expert_offsets[-1].item()` D2H sync with a
+    # 1-thread Triton device-side assert on the current stream (trapping before
+    # OOB expert writes on overflow instead of dynamically reallocating).
+    "VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD": lambda: (
+        os.environ.get("VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
     ),
     # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
     # M>=1024), zero-SMEM StatsFinishV2(row_group=4), Prefill in-place residual,
