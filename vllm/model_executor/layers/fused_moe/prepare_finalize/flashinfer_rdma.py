@@ -2557,14 +2557,19 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def supports_prequantized_input(self) -> bool:
         """Accept pre-quantized MXFP8 rows (`float8_e4m3fn [T, H]` + compact
-        UE8M0 scales) directly in `run_expert_pipeline` AND (under D18 or
-        hybrid mode) in `run_chunk_pipeline` when every buffer uses raw MXFP8
-        RDMA dispatch."""
+        UE8M0 scales) directly in `run_expert_pipeline`, in `run_chunk_pipeline`
+        (under D18 / hybrid / Kimi-K3 down-proj overlap), and in monolithic
+        `_prepare` (under `VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ`)
+        when every buffer uses raw MXFP8 RDMA dispatch."""
         # VLLM_PREFILL_QUANT_FUSION
-        allow_chunk = (
-            getattr(self, "_chunk_pipeline", False)
-            and envs.VLLM_PREFILL_QUANT_FUSION
-            and envs.VLLM_DSV41_PREFILL_MHC_MXFP8
+        allow_chunk = getattr(self, "_chunk_pipeline", False) and (
+            (envs.VLLM_PREFILL_QUANT_FUSION and envs.VLLM_DSV41_PREFILL_MHC_MXFP8)
+            or envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ
+        )
+        allow_monolithic = (
+            not getattr(self, "_expert_pipeline", False)
+            and not getattr(self, "_chunk_pipeline", False)
+            and envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ
         )
         extra_bufs: list[Any] = []
         if self._low_m_single_wave_buffer is not None:
@@ -2573,7 +2578,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             extra_bufs.extend(self._chunk_buffers)
         all_bufs = (*self.buffers, *extra_bufs) if extra_bufs else self.buffers
         return (
-            (getattr(self, "_expert_pipeline", False) or allow_chunk)
+            (
+                getattr(self, "_expert_pipeline", False)
+                or allow_chunk
+                or allow_monolithic
+            )
             and bool(self.buffers)
             and all(
                 getattr(b, "dispatch_layout", None) is not None
