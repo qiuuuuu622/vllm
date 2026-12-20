@@ -568,6 +568,43 @@ def test_explain_miss_names_the_changed_setting(tmp_path, caplog_vllm):
     assert "old-rank0, differs in env.VLLM_X" in caplog_vllm.text
 
 
+def test_explain_miss_normalizes_orthogonal_envs_when_ignoring_code_hash(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
+    directory = tmp_path / "target"
+    directory.mkdir()
+    saved = {
+        "code": "ignored",
+        "env": {
+            "VERBOSE": False,
+            "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": 0,
+            "VLLM_SM120_DCP_V_FIRST_AGRS": True,
+        },
+        "config": {"limits": None},
+    }
+    current = {
+        "code": "ignored",
+        "env": {
+            "VLLM_RELOAD_MODE": "auto",
+            "VLLM_ZENTORCH_WEIGHT_PREPACK": True,
+            "VLLM_SM120_DCP_V_FIRST_AGRS": False,
+        },
+        "config": {"limits": None},
+    }
+    (directory / "legacy-rank0.json").write_bytes(
+        msgspec.json.encode({"identity": saved})
+    )
+    with caplog.at_level(
+        "INFO", logger="vllm.model_executor.model_loader.weight_snapshot"
+    ):
+        explain_miss(directory, "new-rank0", current)
+    assert "legacy-rank0, differs in env.VLLM_SM120_DCP_V_FIRST_AGRS" in caplog.text
+    assert "env.VERBOSE" not in caplog.text
+    assert "VLLM_RELOAD_MODE" not in caplog.text
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA memory")
 def test_snapshot_keeps_each_byte_once():
     """A packed table and the views a module exposes over it (and the device
@@ -1268,6 +1305,7 @@ def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
         "VLLM_HUMMING_W2_EXACT_PAD_K": ("0", "1"),
         "VLLM_KIMI_K3_DSPARK_TP_MXFP8": ("0", "1"),
         "VLLM_KIMI_K3_MLA_BMM_MXFP8": ("0", "1"),
+        "VLLM_SM120_DCP_V_FIRST_AGRS": ("0", "1"),
         "VLLM_SM120_BF16_LMHEAD": ("0", "1"),
         "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT": ("0", "1"),
         "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS": ("0", "1"),
@@ -1310,11 +1348,19 @@ def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
         monkeypatch.setenv(var, v0)
     assert wsk.env_identity(scanned) == env_v1
 
-    # 2. Realistic legacy pre-allowlist manifest (with runtime keys present and
-    # VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED omitted under the old prefix filter)
+    # 2. Realistic legacy pre-allowlist manifest built directly from
+    # `envs.compile_factors()` (so it carries all legacy runtime keys like
+    # VERBOSE / VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN, includes
+    # VLLM_SM120_DCP_V_FIRST_AGRS, and naturally omits VLLM_RELOAD_MODE,
+    # VLLM_ZENTORCH_WEIGHT_PREPACK, and VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED)
     # matches cleanly via `find_compatible_snapshot`.
+    import json
+
+    import vllm.envs as vllm_envs
+
     legacy_env = {
-        **base_id["env"],
+        **vllm_envs.compile_factors(),
+        "VLLM_K3_SHARDED_MARKOV": None,
         "VLLM_AG_PCIE_DMA_CODEC": "bf16",
         "VLLM_AG_RS_PCIE_DMA_MIN_KB": 0,
         "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP": False,
@@ -1324,7 +1370,12 @@ def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
         "VLLM_SOME_FUTURE_SCHEDULER_FLAG": "1",
     }
     legacy_env.pop("VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED", None)
-    legacy_identity = {**base_id, "env": legacy_env}
+    assert "VLLM_RELOAD_MODE" not in legacy_env
+    assert "VLLM_ZENTORCH_WEIGHT_PREPACK" not in legacy_env
+    assert "VLLM_SM120_DCP_V_FIRST_AGRS" in legacy_env
+    legacy_identity = json.loads(
+        json.dumps({**base_id, "env": legacy_env}, sort_keys=True)
+    )
     assert wsk.orthogonal_env_normalized_identity(
         legacy_identity
     ) == wsk.orthogonal_env_normalized_identity(toggled_id)
@@ -1348,6 +1399,50 @@ def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
     )
     assert found is not None
     assert found[0] == legacy_path
+
+    # Intermediate vllm!87-era manifest that omitted VLLM_SM120_DCP_V_FIRST_AGRS
+    # must NOT falsely match (its W_UV_dcp tensor inventory is ambiguous).
+    ambiguous_env = dict(base_id["env"])
+    ambiguous_env.pop("VLLM_SM120_DCP_V_FIRST_AGRS")
+    ambiguous_id = {**base_id, "env": ambiguous_env}
+    ambiguous_dir = tmp_path / "ambiguous_snap" / "target"
+    ambiguous_path = ambiguous_dir / f"{identity_key(ambiguous_id)}-{layout}-rank0.json"
+    assert (
+        save_snapshot(
+            ambiguous_path,
+            _state(w=torch.arange(16, dtype=torch.float32)),
+            {},
+            ambiguous_id,
+            OneRank(),
+        )
+        is not None
+    )
+    assert (
+        ws.find_compatible_snapshot(ambiguous_dir, toggled_id, rank=0, layout=layout)
+        is None
+    )
+
+    # Non-default VLLM_RELOAD_MODE / VLLM_ZENTORCH_WEIGHT_PREPACK still bust
+    # legacy manifests that omitted them.
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    reload_direct_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert (
+        ws.find_compatible_snapshot(
+            snap_root / "target", reload_direct_id, rank=0, layout=layout
+        )
+        is None
+    )
+    monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
+
+    monkeypatch.setenv("VLLM_ZENTORCH_WEIGHT_PREPACK", "0")
+    no_prepack_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert (
+        ws.find_compatible_snapshot(
+            snap_root / "target", no_prepack_id, rank=0, layout=layout
+        )
+        is None
+    )
+    monkeypatch.delenv("VLLM_ZENTORCH_WEIGHT_PREPACK", raising=False)
 
     # 3. Toggling every genuine weight-shaping flag invalidates the key AND
     # refuses to match the legacy manifest.

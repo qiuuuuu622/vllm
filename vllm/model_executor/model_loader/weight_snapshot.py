@@ -146,13 +146,20 @@ def find_compatible_snapshot(
 def explain_miss(directory: Path, name: str, identity: dict[str, Any]) -> None:
     """Log what differs from the closest snapshot of the same rank."""
     rank = name.rsplit("-", 1)[1]
+    ignore_code = envs.VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH
+    target = orthogonal_env_normalized_identity(identity) if ignore_code else identity
     closest: tuple[int, str, list[str]] | None = None
     for path in directory.glob(f"*-{rank}.json"):
         try:
             head = msgspec.json.decode(path.read_bytes(), type=_ManifestHead)
         except Exception:
             continue
-        differences = identity_differences(head.identity, identity)
+        saved = (
+            orthogonal_env_normalized_identity(head.identity)
+            if ignore_code
+            else head.identity
+        )
+        differences = identity_differences(saved, target)
         if closest is None or len(differences) < closest[0]:
             closest = (len(differences), path.stem, differences)
     if closest is None:

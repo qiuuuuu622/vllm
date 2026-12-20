@@ -147,6 +147,9 @@ WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "VLLM_REPLICATE_EMBED",
         # Changes MLA Q-projection weight sharding under DCP.
         "VLLM_DCP_Q_REPLICATE",
+        # Enables SM120 V-first DCP combine, registering `W_UV_dcp` parameters
+        # on MLA layers in `KimiK3MLA.process_weights_after_loading()`.
+        "VLLM_SM120_DCP_V_FIRST_AGRS",
         # Changes layer assignment per pipeline stage.
         "VLLM_PP_LAYER_PARTITION",
         # --- CUDA / SM120 / FlashInfer / DeepGEMM / Quant & Kernel selection ---
@@ -212,12 +215,19 @@ WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 _WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = WEIGHT_SHAPING_ENV_ALLOWLIST
-# Allowlisted keys that legacy blacklist-era manifests omitted under the old
-# `VLLM_FLASHINFER_*` prefix exclusion. Normalized when equal to their default
-# in `orthogonal_env_normalized_identity()` so existing `/dev/shm` snapshots
-# match cleanly without a cold reload while non-default values still bust.
+# Allowlisted keys that legacy pre-allowlist manifests omitted under either the
+# old `VLLM_FLASHINFER_*` prefix exclusion or `envs.compile_factors()`'s
+# `ignored_factors`. Normalized when equal to their default in
+# `orthogonal_env_normalized_identity()` so existing `/dev/shm` snapshots match
+# cleanly without a cold reload while non-default values still bust.
+# Note: `VLLM_SM120_DCP_V_FIRST_AGRS` is intentionally NOT listed here — legacy
+# pre-vllm!87 manifests already recorded it, whereas intermediate vllm!87
+# manifests omitted it ambiguously for both `0` and `1` (`W_UV_dcp` present vs
+# absent), so omitting it must never falsely match.
 _LEGACY_OMITTED_ALLOWLIST_DEFAULTS: dict[str, Any] = {
     "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED": False,
+    "VLLM_RELOAD_MODE": "auto",
+    "VLLM_ZENTORCH_WEIGHT_PREPACK": True,
 }
 
 
