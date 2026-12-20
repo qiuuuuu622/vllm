@@ -185,6 +185,10 @@ class WarmPoolDaemon:
             client_sock.settimeout(None)
             self._active_jobs[child_pid] = ActiveJob(child_pid, client_sock)
             send_frame(client_sock, {"type": "started", "pid": child_pid})
+            _log(
+                f"Accepted client handoff -> child pid={child_pid} "
+                f"(active_jobs={len(self._active_jobs)})"
+            )
             self._replenish()
         except (OSError, EOFError, ValueError, RuntimeError):
             with contextlib.suppress(OSError):

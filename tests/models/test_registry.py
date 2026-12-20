@@ -391,3 +391,40 @@ def test_hf_registry_coverage():
         "Please add the following architectures to "
         f"`tests/models/registry.py`: {untested_archs}"
     )
+
+
+def test_run_in_subprocess_fork_fast_path_and_errors(monkeypatch):
+    """`_run_in_subprocess` isolates execution in a forked child when safe and
+    propagates errors cleanly without touching parent state."""
+    import os
+    import threading
+
+    import vllm.model_executor.models.registry as reg_mod
+
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork() unavailable on this platform")
+
+    monkeypatch.setattr(reg_mod, "_can_fork_in_subprocess", lambda: True)
+    marker: list[str] = []
+    parent_pid = os.getpid()
+
+    def _work() -> tuple[int, int]:
+        marker.append("mutated-in-child")
+        return os.getpid(), 42
+
+    child_pid, val = reg_mod._run_in_subprocess(_work)
+    assert child_pid != parent_pid
+    assert val == 42
+    assert marker == []
+
+    def _fail() -> None:
+        raise ValueError("boom-from-fork")
+
+    with pytest.raises(RuntimeError, match="boom-from-fork"):
+        reg_mod._run_in_subprocess(_fail)
+
+    # Multi-threaded guard must disable forking and fall back to subprocess.run.
+    monkeypatch.setattr(threading, "active_count", lambda: 2)
+    monkeypatch.undo()
+    monkeypatch.setattr(threading, "active_count", lambda: 2)
+    assert not reg_mod._can_fork_in_subprocess()

@@ -331,13 +331,21 @@ def _device_backend_str(torch_distributed_backend: str | Backend) -> str:
     """Normalize `torch_distributed_backend` to the `"<device>:<backend>"`
     format required by `split_group`'s `backend` argument.
 
-    Accepts either a bare backend name (e.g. `"nccl"`) or an already-prefixed
-    string (e.g. `"cuda:nccl"`).
+    Accepts either a bare backend name (e.g. `"nccl"`), an already-prefixed
+    string (e.g. `"cuda:nccl"`), or a comma-separated hybrid backend string
+    (e.g. `"cpu:gloo,cuda:nccl"`).
     """
     backend_str = str(torch_distributed_backend)
+    device_type = _platform_device_type()
+    if "," in backend_str:
+        prefix = f"{device_type}:"
+        for part in backend_str.split(","):
+            part = part.strip()
+            if part.startswith(prefix):
+                return part
     if ":" in backend_str:
         return backend_str
-    return f"{_platform_device_type()}:{backend_str}"
+    return f"{device_type}:{backend_str}"
 
 
 def _create_subgroups_split_group(
@@ -497,10 +505,56 @@ class GroupCoordinator:
         )
 
         self.cpu_timeout = get_cpu_distributed_timeout_or_none()
+        self._owns_process_groups = True
 
+        # Reuse existing full-world process groups instead of creating redundant
+        # communicators (e.g. `_WORLD` under split_group already matches the
+        # eagerly initialized default PG, and single-node TP=W matches `_WORLD`).
+        _FULL_WORLD_REUSE_GROUPS = frozenset(
+            {"tp", "etp", "dcp", "ep", "dp", "pp", "pcp"}
+        )
+        is_singleton_layout = bool(group_ranks) and all(
+            len(r) == 1 for r in group_ranks
+        )
+        is_full_world_layout = (
+            len(group_ranks) == 1
+            and group_ranks[0] == list(range(torch.distributed.get_world_size()))
+        )
+
+        if (
+            envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
+            and group_name == "world"
+            and is_full_world_layout
+        ):
+            default_pg = torch.distributed.distributed_c10d._get_default_group()
+            self_device_group = default_pg
+            self_cpu_group = default_pg
+            self.ranks = group_ranks[0]
+            self.world_size = len(self.ranks)
+            self.rank_in_group = self.ranks.index(self.rank)
+            self._owns_process_groups = False
+        elif (
+            group_name in _FULL_WORLD_REUSE_GROUPS
+            and isinstance(_WORLD, GroupCoordinator)
+            and is_full_world_layout
+            and group_ranks == getattr(_WORLD, "group_ranks", None)
+            and torch_distributed_backend
+            == getattr(_WORLD, "torch_distributed_backend", None)
+            and hasattr(_WORLD, "device_group")
+            and hasattr(_WORLD, "cpu_group")
+        ):
+            self_device_group = _WORLD.device_group
+            self_cpu_group = _WORLD.cpu_group
+            self.ranks = group_ranks[0]
+            self.world_size = len(self.ranks)
+            self.rank_in_group = self.ranks.index(self.rank)
+            self._owns_process_groups = False
         # VLLM_DISTRIBUTED_USE_SPLIT_GROUP gates the new ``split_group``
         # codepath. Default (False) preserves the legacy ``new_group`` path.
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        # Singleton layouts (`[[0], [1], ...]`) never execute inter-rank GPU
+        # collectives, so skip eager `ncclCommSplit` calls for them and use
+        # lazy `new_group` instead.
+        elif envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and not is_singleton_layout:
             self_device_group, self_cpu_group = _create_subgroups_split_group(
                 group_ranks, group_name, torch_distributed_backend
             )
@@ -1670,8 +1724,10 @@ class GroupCoordinator:
         # Release them before destroying the groups they depend on.
         if self.device_communicator is not None:
             self.device_communicator.destroy()
+        owns_pgs = getattr(self, "_owns_process_groups", True)
         if hasattr(self, "device_group"):
-            torch.distributed.destroy_process_group(self.device_group)
+            if owns_pgs:
+                torch.distributed.destroy_process_group(self.device_group)
             del self.device_group
         if hasattr(self, "cpu_group"):
             shm = getattr(self, "_shm_cpu_all_reduce", None)
@@ -1679,8 +1735,9 @@ class GroupCoordinator:
                 shm.close()
             self._shm_cpu_all_reduce = None
             self._shm_cpu_all_reduce_group = None
-            release_shm_cpu_all_reduce(self.cpu_group)
-            torch.distributed.destroy_process_group(self.cpu_group)
+            if owns_pgs:
+                release_shm_cpu_all_reduce(self.cpu_group)
+                torch.distributed.destroy_process_group(self.cpu_group)
             del self.cpu_group
         if self.mq_broadcaster is not None:
             self.mq_broadcaster = None
@@ -2508,8 +2565,11 @@ def initialize_model_parallel(
     else:
         world_size = torch.distributed.get_world_size()
         rank = torch.distributed.get_rank()
-        backend = backend or torch.distributed.get_backend(
-            get_world_group().device_group
+        world_group = get_world_group()
+        backend = (
+            backend
+            or getattr(world_group, "torch_distributed_backend", None)
+            or torch.distributed.get_backend(world_group.device_group)
         )
 
     # the layout order is: ExternalDP x DP x PP x PCP x TP
@@ -2887,7 +2947,11 @@ def ensure_model_parallel_initialized(
     if hasattr(world_group, "backend"):
         backend = backend or world_group.backend
     else:
-        backend = backend or torch.distributed.get_backend(world_group.device_group)
+        backend = (
+            backend
+            or getattr(world_group, "torch_distributed_backend", None)
+            or torch.distributed.get_backend(world_group.device_group)
+        )
     if not model_parallel_is_initialized():
         initialize_model_parallel(
             tensor_model_parallel_size,
