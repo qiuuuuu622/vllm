@@ -2303,13 +2303,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or not isinstance(buf_device, torch.device)
             ):
                 continue
+            if buf_device.type == "cuda" and in_cudagraph_capture_or_warmup():
+                continue
             if self._one_wave_split_shared:
-                if buf_device.type == "cuda" and in_cudagraph_capture_or_warmup():
-                    continue
                 output_dtype = "wire"
             else:
-                if buf_device.type == "cuda" and _is_current_stream_capturing():
-                    continue
                 precision = getattr(buf, "dispatch_dtype", None)
                 if precision == "raw":
                     output_dtype = "wire"
