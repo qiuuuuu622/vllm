@@ -30,9 +30,14 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     _store_shared_remote_v4,
 )
 
-CTA_K, ATOM_K = 128, 64  # K per tile; K per 128-byte swizzle atom (one A box)
+from .policy import (
+    ATOM_K,
+    CTA_K,
+    SM100_SMEM_CAPACITY_BYTES,
+    splitk_smem_bytes,
+)
 
-__all__ = ["SplitKTactic", "SplitKGemm"]
+__all__ = ["SplitKTactic", "SplitKGemm", "splitk_smem_bytes"]
 
 
 def _asm(code, constraints, operands, loc, ip):
@@ -83,7 +88,7 @@ class SplitKGemm:
     """BF16 GEMM with a cluster-local split-K reduction; `a_map` is the device
     address of A's tensor map (box {64, mma_m}, 128-byte swizzle)."""
 
-    def __init__(self, *, tactic: SplitKTactic):
+    def __init__(self, *, tactic: SplitKTactic, exact_smem: bool = False):
         self.acc_dtype = cutlass.Float32
         self.cta_m, self.cta_n, self.cta_k = tactic.mma_m, tactic.mma_n, CTA_K
         self.num_ab_stage, self.split_k = tactic.ab_stages, tactic.split_k
@@ -97,6 +102,20 @@ class SplitKGemm:
             (tactic.split_k - 1) * self.epilog_threads * values_per_thread
         )
         self.expected_transaction_bytes = self.mailbox_elements * 4
+        self.exact_smem = bool(exact_smem)
+        self.smem_bytes = splitk_smem_bytes(
+            tactic.mma_m, tactic.mma_n, tactic.split_k, tactic.ab_stages
+        )
+        if self.exact_smem and self.smem_bytes > SM100_SMEM_CAPACITY_BYTES:
+            raise ValueError(
+                f"SplitKGemm tactic {tactic} requires {self.smem_bytes} B SMEM > "
+                f"{SM100_SMEM_CAPACITY_BYTES} B"
+            )
+        self.launch_smem_bytes = (
+            self.smem_bytes
+            if self.exact_smem
+            else cutlass.memory.get_smem_capacity_in_bytes()
+        )
 
     @cute.experimental.jit
     def __call__(
@@ -112,7 +131,7 @@ class SplitKGemm:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(cutlass.memory.get_smem_capacity_in_bytes()),
+            smem=cute.Int64(self.launch_smem_bytes),
             stream=stream,
             use_pdl=True,
         )

@@ -21,6 +21,15 @@ at 64 columns and re-read the weight per column tile)."""
 
 import torch
 
+from .policy import (
+    PDL_PREDECESSOR_SMEM as _PDL_PREDECESSOR_SMEM,
+)
+from .policy import (
+    SPLIT_K_ROWS,
+    WARP_ROWS,
+    proj_cublas_min_rows,
+    proj_splitk_exact_smem,
+)
 from .projection import PreparedProjection
 from .warp_splitk import (
     _CTA_RESERVED_SMEM,
@@ -29,13 +38,6 @@ from .warp_splitk import (
     _smem_bytes,
     check_tactic,
 )
-
-WARP_ROWS = 16  # warp split-K up to here
-SPLIT_K_ROWS = 64  # cluster split-K up to here; cuBLAS past it
-# Reserve headroom on single-CTA-per-SM launches so a PDL predecessor
-# (e.g. ClusterAttnRes, ~3 KB SMEM) can co-reside on the same SM without
-# blocking tail CTAs from early PDL weight staging.
-_PDL_PREDECESSOR_SMEM = 4096
 
 
 def warp_tactic(m, n, k, sms, smem):
@@ -80,23 +82,40 @@ class DecodeProjection:
     `SPLIT_K_ROWS`, cuBLAS past it. `skinny`: an optional engine for the rows it
     prepares (`run(x, out)` with `configs`)."""
 
-    def __init__(self, weight, batches, policies, skinny=None):
+    def __init__(
+        self,
+        weight,
+        batches,
+        policies,
+        skinny=None,
+        *,
+        cublas_min_rows: int | None = None,
+        exact_smem: bool | None = None,
+    ):
         n, k = weight.shape
         sms, smem = sm_resources(weight.device)
+        cublas_from = proj_cublas_min_rows(cublas_min_rows)
+        warp_max = min(WARP_ROWS, cublas_from - 1)
+        split_max = min(SPLIT_K_ROWS, cublas_from - 1)
+        use_exact_smem = proj_splitk_exact_smem(exact_smem)
         self.weight, self.engines = weight, {}
         warp = {}
         packed = weight.stride() == (k, 1) and weight.data_ptr() % 32 == 0
         if warp_eligible(n, k) and packed:
             warp = {
-                b: warp_tactic(b, n, k, sms, smem) for b in batches if b <= WARP_ROWS
+                b: warp_tactic(b, n, k, sms, smem) for b in batches if b <= warp_max
             }
         split = {
             b: policies[b]
             for b in batches
-            if b not in warp and b <= SPLIT_K_ROWS and b in policies
+            if b not in warp and b <= split_max and b in policies
         }
         self.warp = PreparedWarpSplitK(weight, warp) if warp else None
-        self.split = PreparedProjection(weight, split).prepare() if split else None
+        self.split = (
+            PreparedProjection(weight, split, exact_smem=use_exact_smem).prepare()
+            if split
+            else None
+        )
         self.kinds = {}
         for b in batches:
             if skinny is not None and b in skinny.configs:

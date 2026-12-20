@@ -462,6 +462,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "multi-row Pre-PDL WideAttnRes kernel across M=65..768 (185 sites).",
     "VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION": "Opt-in B300 Kimi-K3 FP32-exact "
     "wide o_proj + TwoShot AR + WideAttnRes fusion across M=65..768.",
+    "VLLM_KIMI_K3_B300_PROJ_CUBLAS_MIN_ROWS": "Opt-in B300 Kimi-K3 "
+    "DecodeProjection split-K to cuBLAS minimum-M threshold override.",
+    "VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM": "Opt-in B300 Kimi-K3 "
+    "DecodeProjection SplitKGemm exact dynamic SMEM launch sizing.",
+    "VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY": "Opt-in B300 Kimi-K3 "
+    "DecodeProjection SplitKGemm tactic policy override (deep/splitk4/2cta).",
     "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
     "minimum-M cutoff override for E <= 32.",
     "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "

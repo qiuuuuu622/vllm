@@ -14,6 +14,7 @@ from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
 from ..common.host import architecture, tensor_maps, to_cute
 from ..common.host import stream as current_stream
+from .policy import validate_splitk_tactic
 from .splitk import SplitKGemm, SplitKTactic
 
 
@@ -27,7 +28,7 @@ def matrix_view(tensor, *, output=False):
 
 
 @cache
-def compile_projection(tactic, output_dtype, arch):
+def compile_projection(tactic, output_dtype, arch, *, exact_smem=False):
     """Code-only cache; weights, descriptors and activation pointers stay private."""
 
     def fake(leading, dtype=cutlass.BFloat16):
@@ -37,7 +38,7 @@ def compile_projection(tactic, output_dtype, arch):
 
     y = fake(0, cutlass.Float32 if output_dtype == torch.float32 else cutlass.BFloat16)
     split = SplitKTactic(*tactic)
-    kernel = SplitKGemm(tactic=split)
+    kernel = SplitKGemm(tactic=split, exact_smem=exact_smem)
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
@@ -60,7 +61,14 @@ def weight_map(weight, rows):
 class PreparedProjection:
     """Split-K projection with a per-batch tactic table and caller-owned outputs."""
 
-    def __init__(self, weight, policies, *, output_dtype=torch.bfloat16):
+    def __init__(
+        self,
+        weight,
+        policies,
+        *,
+        output_dtype=torch.bfloat16,
+        exact_smem: bool = False,
+    ):
         if weight.dim() != 2 or weight.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
                 f"projection weight must be a BF16/FP16 [N, K] matrix, got "
@@ -75,6 +83,10 @@ class PreparedProjection:
             raise ValueError(f"unsupported projection output dtype {output_dtype}")
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
+        self.exact_smem = bool(exact_smem)
+        k = weight.shape[1]
+        for tactic in self.policies.values():
+            validate_splitk_tactic(tactic, k=k)
         self.weight_view = matrix_view(weight)
         self.kernels, self.extra, self.maps = {}, {}, {}
 
@@ -82,7 +94,9 @@ class PreparedProjection:
         arch, dtype = architecture(self.device), self.output_dtype
         with torch.accelerator.device_index(self.device.index):
             for batch, tactic in self.policies.items():
-                code = compile_projection(tactic, dtype, arch)
+                code = compile_projection(
+                    tactic, dtype, arch, exact_smem=self.exact_smem
+                )
                 self.kernels[batch] = code
                 self.extra[batch] = self.weight_map(tactic[0])
         return self
