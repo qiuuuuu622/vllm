@@ -161,9 +161,26 @@ class _SimRdmaBuffer:
         )
         m, h = x.shape
         counts = torch.zeros((self.num_experts,), dtype=torch.int32)
+        wire_dtype = (
+            torch.uint8
+            if self.dispatch_dtype == "fp8" and x_scales is None
+            else x.dtype
+        )
+        data_3d = torch.zeros((self.num_experts, m, h), dtype=wire_dtype)
+        if wire_dtype == x.dtype:
+            data_3d[0] = x
+        scales_3d = (
+            torch.zeros(
+                (self.num_experts, m, x_scales.shape[-1]), dtype=x_scales.dtype
+            )
+            if x_scales is not None
+            else torch.empty((self.num_experts, m, 0), dtype=torch.uint8)
+        )
+        if x_scales is not None:
+            scales_3d[0] = x_scales
         return SimpleNamespace(
-            data=x,
-            scales=x_scales,
+            data=data_3d,
+            scales=scales_3d,
             counts=counts,
             handle=SimpleNamespace(tokens=m, hidden=h),
             recv_hook=(lambda: None) if return_recv_hook else None,
@@ -175,8 +192,9 @@ class _SimRdmaBuffer:
         handle: Any,
         *,
         out: torch.Tensor,
-        topk_ids: torch.Tensor | None = None,
+        topk_idx: torch.Tensor | None = None,
         topk_weights: torch.Tensor | None = None,
+        global_scale: torch.Tensor | None = None,
         return_recv_hook: bool = False,
         accumulate: bool = False,
     ) -> Any:
@@ -196,8 +214,8 @@ class _SimRdmaBuffer:
             else torch.ones((x_f32.shape[0], 1), dtype=torch.float32)
         )
         id_mix = (
-            topk_ids.to(torch.float32).sum(dim=-1, keepdim=True) * 1e-3
-            if topk_ids is not None
+            topk_idx.to(torch.float32).sum(dim=-1, keepdim=True) * 1e-3
+            if topk_idx is not None
             else 0.0
         )
         val = (x_f32 * (w_sum + id_mix)).to(out.dtype)
@@ -212,7 +230,9 @@ class _DummyBatchedExperts(mk.FusedMoEExpertsModular):
     """Minimal modular BatchedExperts advertising `kMxfp8Dynamic`."""
 
     def __init__(self, moe_config: Any, quant_config: FusedMoEQuantConfig) -> None:
-        super().__init__(moe_config, quant_config)
+        super().__init__(
+            moe_config, quant_config, max_num_tokens=256, num_dispatchers=1
+        )
         self._lora_context = None
 
     @staticmethod
@@ -256,7 +276,11 @@ class _DummyBatchedExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta,
         activation: MoEActivation,
     ):
-        return (M, N), (M, N // 2), (M, K)
+        return (
+            (local_num_experts, M, N),
+            (local_num_experts, M, N // 2),
+            (local_num_experts, M, K),
+        )
 
     def apply(
         self,
@@ -390,6 +414,11 @@ def _build_kimi_moe_harness(
         is_lora_enabled=is_lora_enabled,
         in_dtype=torch.bfloat16,
         device=torch.device("cpu"),
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        activation_situ_beta=None,
+        activation_situ_linear_beta=None,
         moe_parallel_config=SimpleNamespace(
             use_all2all_kernels=True,
             use_passthrough_all2all=False,
@@ -557,6 +586,16 @@ def _patch_fake_cuda_runtime(
 
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.setattr(fi_rdma, "quantize_mxfp8_rows", _cpu_quantize_rows)
+    monkeypatch.setattr(
+        fi_rdma,
+        "_dequantize_fp8_wire_batched",
+        lambda x, scales, counts: x.to(torch.bfloat16),
+    )
+    monkeypatch.setattr(
+        fi_rdma,
+        "_dequantize_nvfp4_wire_batched",
+        lambda x, scales, counts, gscale: x.to(torch.bfloat16),
+    )
     monkeypatch.setattr(
         k3_model.current_platform, "is_cuda", lambda: False, raising=False
     )
