@@ -1311,3 +1311,103 @@ def test_load_blobs_shared_fd_reuse_no_leak_and_tunables(tmp_path, monkeypatch):
         store.load_blobs(tmp_path, manifest, [torch.empty_like(src)])
     assert open_count == 1
     assert not opened_fds
+
+
+def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Weight snapshot traversal must skip process-local distributed
+    communicators, symmetric-memory peer-pointer workspaces, and explicitly
+    excluded runtime ops while preserving weight-holding helper objects."""
+    from vllm.model_executor.model_loader import weight_snapshot_state as wss
+
+    class FakeSymmMem:
+        pass
+
+    monkeypatch.setattr(wss, "_SYMM_MEM_TYPES", (FakeSymmMem,))
+
+    class FakeGroupCoordinator:
+        __module__ = "vllm.distributed.parallel_state"
+
+        def __init__(self) -> None:
+            self.mnnvl_peer_buffers = [torch.zeros(16, dtype=torch.uint8)]
+            self.rank_data = torch.zeros(8, dtype=torch.uint8)
+
+    class FakeSymmMemWorkspace:
+        def __init__(self) -> None:
+            self.symm_mem_handle = FakeSymmMem()
+            self.slab = torch.zeros(32, dtype=torch.uint8)
+            self.shared_peer_ptrs = torch.tensor([0x73AB_8FF0_2000], dtype=torch.int64)
+
+    class FakeNestedSymmMemWorkspace:
+        def __init__(self) -> None:
+            self._allocations = [(torch.zeros(8), FakeSymmMem(), [torch.zeros(8)])]
+            self.peer_output_ptrs = torch.tensor([0x73AC_6C30_3000], dtype=torch.int64)
+
+    class FakeMarkedTailOp:
+        _exclude_from_weight_snapshot = True
+
+        def __init__(self) -> None:
+            self._shared_peer_ptrs = torch.tensor([0x7F00_1000], dtype=torch.int64)
+            self._routed_flags = torch.zeros(9, dtype=torch.int32)
+
+    class FakeQuantMethod:
+        """Legitimate weight-holding helper that also references a TP group."""
+
+        def __init__(self) -> None:
+            self.tp_group = FakeGroupCoordinator()
+            self.packed_scales = torch.ones(4, dtype=torch.float32)
+
+    # Distributed communicator is skipped completely.
+    assert dict(wss._walk(FakeGroupCoordinator(), "m/_tp", 6, set())) == {}
+
+    # Direct & nested symmetric-memory workspaces (with peer VAs) are skipped.
+    assert dict(wss._walk(FakeSymmMemWorkspace(), "m/ws", 6, set())) == {}
+    assert dict(wss._walk(FakeNestedSymmMemWorkspace(), "m/dcp_ws", 6, set())) == {}
+
+    # Explicitly marked collective ops are skipped.
+    assert dict(wss._walk(FakeMarkedTailOp(), "m/_k3_tail", 6, set())) == {}
+
+    # Weight-holding helper keeps its weight tensor while skipping its tp_group.
+    qm = FakeQuantMethod()
+    assert dict(wss._walk(qm, "layer/quant_method", 6, set())) == {
+        "layer/quant_method.packed_scales": qm.packed_scales
+    }
+
+    # Verify the real K3 / DCP runtime classes declare the exclusion marker
+    # (checked via AST so this test stays fast and GPU/cutlass-free).
+    import ast
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for rel_path, cls_name in (
+        ("vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py", "KimiK3LatentMoETailOp"),
+        ("vllm/v1/attention/ops/dcp.py", "MLADCPManager"),
+        ("vllm/v1/attention/ops/cp_common.py", "DirectCPWorkspace"),
+        ("vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py", "DrafterComm"),
+        ("vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py", "LamportRows"),
+    ):
+        tree = ast.parse((repo_root / rel_path).read_text())
+        cls_node = next(
+            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name
+        )
+        found = False
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "_exclude_from_weight_snapshot"
+                        and isinstance(stmt.value, ast.Constant)
+                        and stmt.value.value is True
+                    ):
+                        found = True
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "_exclude_from_weight_snapshot"
+                and isinstance(stmt.value, ast.Constant)
+                and stmt.value.value is True
+            ):
+                found = True
+        assert found, f"{rel_path}:{cls_name} must set _exclude_from_weight_snapshot = True"

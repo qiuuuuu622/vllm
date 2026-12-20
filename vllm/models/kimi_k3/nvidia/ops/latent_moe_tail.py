@@ -139,6 +139,10 @@ class KimiK3LatentMoETailContract:
 class KimiK3LatentMoETailOp:
     """Process-wide cached K3 latent-MoE tail implementation."""
 
+    # Holds process-local symmetric-memory workspaces, live peer GPU VAs, and
+    # Lamport generation flags — never checkpoint weights.
+    _exclude_from_weight_snapshot: ClassVar[bool] = True
+
     _instances: ClassVar[
         dict[KimiK3LatentMoETailContract, "KimiK3LatentMoETailOp"]
     ] = {}

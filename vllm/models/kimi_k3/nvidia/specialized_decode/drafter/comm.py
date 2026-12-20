@@ -288,6 +288,8 @@ def gather_ctas(rows, frags_per_row):
 class LamportRows:
     """A sentinel-filled symmetric [*shape] int32 buffer with its multicast address."""
 
+    _exclude_from_weight_snapshot = True
+
     def __init__(self, group, device, shape, sentinel):
         self.buffer = symm_mem.empty(shape, dtype=torch.int32, device=device)
         _, self.mc = multicast_rendezvous(self.buffer, group, "DSpark drafter mailbox")
@@ -310,6 +312,8 @@ class DrafterComm:
     [ROWS_CAP, vocab_padded] (BF16). Built at model load, before the KV-cache memory
     profile and every capture. Methods return None for a shape they do not serve
     (the caller runs the stock collective)."""
+
+    _exclude_from_weight_snapshot = True
 
     def __init__(self, group, device, tp, rank, vocab_shard=None):
         self.group, self.device, self.tp, self.rank = group, device, tp, rank

@@ -102,6 +102,8 @@ def direct_cp_multicast_enabled(
 
 
 class DirectCPWorkspace:
+    _exclude_from_weight_snapshot = True
+
     def __init__(
         self,
         group: ProcessGroup,
