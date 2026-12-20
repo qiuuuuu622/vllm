@@ -269,6 +269,41 @@ def _ensure_dma_aligned(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def _ring_hop_m16_zerocopy_enabled() -> bool:
+    return bool(getattr(envs, "VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY", False))
+
+
+def _embed_streamed_rs_enabled() -> bool:
+    return bool(getattr(envs, "VLLM_KIMI_K3_EMBED_STREAMED_RS", False))
+
+
+def _cublas_mxfp8_min_m() -> int:
+    try:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _CUBLAS_MXFP8_MIN_M,
+        )
+    except ImportError:
+        return 1024
+    return int(_CUBLAS_MXFP8_MIN_M)
+
+
+def _maybe_attach_slot_m16_out(slot_buf: torch.Tensor, token_rows: int) -> torch.Tensor:
+    """Return ``slot_buf[:token_rows]``, attaching an M16-padded output backing
+    view when ``token_rows`` is unaligned and fits within ``slot_buf``."""
+    out_view = slot_buf[:token_rows]
+    if token_rows > 0 and (token_rows % 16) != 0:
+        m_pad = (token_rows + 15) & ~15
+        if m_pad <= int(slot_buf.shape[0]):
+            try:
+                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                    _attach_m16_padded_out,
+                )
+            except ImportError:
+                return out_view
+            _attach_m16_padded_out(out_view, slot_buf[:m_pad])
+    return out_view
+
+
 def _ring_tp_rank(ring: Any) -> int:
     rank = getattr(ring, "rank", None)
     if rank is not None:
@@ -572,6 +607,26 @@ def run_dsa_q_prep_head(
     )
 
 
+def _linear_bf16_or_copy(
+    linear: torch.nn.Module,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Write BF16 MXFP8 linear directly into ``out`` without triggering a
+    2-GEMM unaligned-M tail split."""
+    m = int(x.shape[0])
+    can_single_gemm = (m % 16) == 0 or getattr(out, "_m16_padded_out", None) is not None
+    if (
+        can_single_gemm
+        and getattr(linear, "bias", None) is None
+        and not getattr(linear, "reduce_results", False)
+        and not getattr(linear, "gather_output", False)
+        and _try_cublas_mxfp8_packed_linear_out(linear, x, out)
+    ):
+        return
+    out.copy_(linear(x)[0])
+
+
 def _rs_chunk_token_rows(
     chunk_idx: int, shard_rows: int, num_tokens: int
 ) -> tuple[int, int]:
@@ -683,6 +738,8 @@ def _stream_kda_ag_proj(
             allow_ws=allow_ws,
         )
 
+        use_m16_zerocopy = _ring_hop_m16_zerocopy_enabled()
+
         def _on_kda_bf16_chunk(owner: int, x_chunk: torch.Tensor) -> None:
             r0 = owner * shard_rows
             r1 = r0 + shard_rows
@@ -702,7 +759,10 @@ def _stream_kda_ag_proj(
                 )
                 return
             out_slice = projected_qkvgfab[r0:r1]
-            out_slice.copy_(attn.in_proj_qkvgfab(x_chunk)[0])
+            if use_m16_zerocopy:
+                _linear_bf16_or_copy(attn.in_proj_qkvgfab, x_chunk, out_slice)
+            else:
+                out_slice.copy_(attn.in_proj_qkvgfab(x_chunk)[0])
             f_a_slice = out_slice[:, f_a_start:f_a_end]
             if fb_w_t is not None:
                 torch.mm(f_a_slice, fb_w_t, out=g1_flat[r0:r1])
@@ -852,23 +912,38 @@ def _finish_kda_ring_hop_after_ag(
         tail_reserved_bytes=tail_bytes,
         allow_ws=allow_ws,
     )
+    use_m16_zerocopy = _ring_hop_m16_zerocopy_enabled()
     if skipped_o_norm_tokens is not None:
         assert attn.o_norm.weight is not None
         core_3d = core_attn_out[0]
 
         def _produce_kda_fused_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
             r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
-            valid_in_chunk = max(0, min(r1 - r0, skipped_o_norm_tokens - r0))
-            o_in = rms_norm_gated_mxfp8_swizzled(
-                core_3d[r0:r1],
-                g2[r0:r1],
-                attn.o_norm.weight,
-                attn.o_norm.eps,
-                activation=attn.o_norm.activation,
-                num_valid_tokens=valid_in_chunk,
-            )
-            _linear_prequant_or_copy(attn.o_proj, o_in, slot_buf[: r1 - r0])
-            _zero_sp_padding_rows(slot_buf, r1 - r0)
+            token_rows = r1 - r0
+            valid_in_chunk = max(0, min(token_rows, skipped_o_norm_tokens - r0))
+            if use_m16_zerocopy:
+                o_in = rms_norm_gated_mxfp8_swizzled(
+                    core_3d[r0:r1],
+                    g2[r0:r1],
+                    attn.o_norm.weight,
+                    attn.o_norm.eps,
+                    activation=attn.o_norm.activation,
+                    num_valid_tokens=valid_in_chunk,
+                    min_pad_tokens=_cublas_mxfp8_min_m(),
+                )
+                out_view = _maybe_attach_slot_m16_out(slot_buf, token_rows)
+            else:
+                o_in = rms_norm_gated_mxfp8_swizzled(
+                    core_3d[r0:r1],
+                    g2[r0:r1],
+                    attn.o_norm.weight,
+                    attn.o_norm.eps,
+                    activation=attn.o_norm.activation,
+                    num_valid_tokens=valid_in_chunk,
+                )
+                out_view = slot_buf[:token_rows]
+            _linear_prequant_or_copy(attn.o_proj, o_in, out_view)
+            _zero_sp_padding_rows(slot_buf, token_rows)
 
         return ring.reduce_scatter_ring_streamed(
             rs_out,
@@ -880,8 +955,13 @@ def _finish_kda_ring_hop_after_ag(
 
     def _produce_kda_bf16_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
         r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
-        slot_buf[: r1 - r0].copy_(attn.o_proj(core_2d[r0:r1])[0])
-        _zero_sp_padding_rows(slot_buf, r1 - r0)
+        token_rows = r1 - r0
+        if use_m16_zerocopy:
+            out_view = _maybe_attach_slot_m16_out(slot_buf, token_rows)
+            _linear_bf16_or_copy(attn.o_proj, core_2d[r0:r1], out_view)
+        else:
+            slot_buf[:token_rows].copy_(attn.o_proj(core_2d[r0:r1])[0])
+        _zero_sp_padding_rows(slot_buf, token_rows)
 
     return ring.reduce_scatter_ring_streamed(
         rs_out,
@@ -1519,6 +1599,8 @@ def _stream_dsa_ag_proj(
     # Fallback path passes `ag_buf` into `mla(...)`, so keep it standalone.
     ag_buf = torch.empty((gathered_rows, attn.hidden_size), dtype=dtype, device=device)
 
+    use_m16_zerocopy = _ring_hop_m16_zerocopy_enabled()
+
     def _on_dsa_bf16_chunk(owner: int, x_chunk: torch.Tensor) -> None:
         r0 = owner * shard_rows
         r1 = r0 + shard_rows
@@ -1546,7 +1628,16 @@ def _stream_dsa_ag_proj(
                     wkv_out[r0:r1].copy_(wkv_chunk)
                 else:
                     torch.mm(x_chunk, wkv_w_t, out=wkv_out[r0:r1])
-                    qkv_in = quantize_mxfp8_rows_swizzled_activation(x_chunk)
+                    if use_m16_zerocopy:
+                        qkv_in = quantize_mxfp8_rows_swizzled_activation(
+                            x_chunk, min_pad_tokens=_cublas_mxfp8_min_m()
+                        )
+                    else:
+                        qkv_in = quantize_mxfp8_rows_swizzled_activation(x_chunk)
+            elif use_m16_zerocopy:
+                qkv_in = quantize_mxfp8_rows_swizzled_activation(
+                    x_chunk, min_pad_tokens=_cublas_mxfp8_min_m()
+                )
             else:
                 qkv_in = quantize_mxfp8_rows_swizzled_activation(x_chunk)
             _linear_prequant_or_copy(mla.fused_qkv_a_proj, qkv_in, qkv_lora[r0:r1])
@@ -1655,14 +1746,25 @@ def _finish_dsa_ring_hop_after_ag(
         tail_reserved_bytes=tail_bytes,
         allow_ws=allow_ws,
     )
+    use_m16_zerocopy = _ring_hop_m16_zerocopy_enabled()
     if use_fused_gate_mxfp8:
         assert gate is not None
 
         def _produce_dsa_fused_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
             r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
-            o_in = gate_sigmoid_mul_mxfp8_swizzled(attn_out[r0:r1], gate[r0:r1])
-            _linear_prequant_or_copy(mla.o_proj, o_in, slot_buf[: r1 - r0])
-            _zero_sp_padding_rows(slot_buf, r1 - r0)
+            token_rows = r1 - r0
+            if use_m16_zerocopy:
+                o_in = gate_sigmoid_mul_mxfp8_swizzled(
+                    attn_out[r0:r1],
+                    gate[r0:r1],
+                    min_pad_tokens=_cublas_mxfp8_min_m(),
+                )
+                out_view = _maybe_attach_slot_m16_out(slot_buf, token_rows)
+            else:
+                o_in = gate_sigmoid_mul_mxfp8_swizzled(attn_out[r0:r1], gate[r0:r1])
+                out_view = slot_buf[:token_rows]
+            _linear_prequant_or_copy(mla.o_proj, o_in, out_view)
+            _zero_sp_padding_rows(slot_buf, token_rows)
 
         return ring.reduce_scatter_ring_streamed(
             rs_out,
@@ -1672,13 +1774,18 @@ def _finish_dsa_ring_hop_after_ag(
 
     def _produce_dsa_bf16_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
         r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
+        token_rows = r1 - r0
         chunk = (
             attn_out[r0:r1] * gate[r0:r1].sigmoid()
             if gate is not None
             else attn_out[r0:r1]
         )
-        slot_buf[: r1 - r0].copy_(mla.o_proj(chunk)[0])
-        _zero_sp_padding_rows(slot_buf, r1 - r0)
+        if use_m16_zerocopy:
+            out_view = _maybe_attach_slot_m16_out(slot_buf, token_rows)
+            _linear_bf16_or_copy(mla.o_proj, chunk, out_view)
+        else:
+            slot_buf[:token_rows].copy_(mla.o_proj(chunk)[0])
+        _zero_sp_padding_rows(slot_buf, token_rows)
 
     return ring.reduce_scatter_ring_streamed(
         rs_out,
@@ -2377,6 +2484,44 @@ def try_run_ring_hop_attention(
             _RING_HOP_ACTIVE_DEVICES.discard(dev_idx)
 
 
+def _can_use_fused_embed_into(
+    embed_tokens: Any,
+    input_ids: torch.Tensor,
+) -> bool:
+    return bool(
+        getattr(embed_tokens, "use_fused_embedding", False)
+        and getattr(embed_tokens, "shard_indices", None) is not None
+        and input_ids.dtype in (torch.int32, torch.int64)
+        and embed_tokens.weight.ndim == 2
+        and embed_tokens.weight.is_contiguous()
+        and hasattr(torch.ops, "_C")
+        and hasattr(torch.ops._C, "vocab_parallel_embedding")
+    )
+
+
+def _embed_lookup_unreduced_into(
+    embed_tokens: Any,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    use_fused_into: bool,
+) -> None:
+    if use_fused_into:
+        si = embed_tokens.shard_indices
+        torch.ops._C.vocab_parallel_embedding(
+            out,
+            ids,
+            embed_tokens.weight,
+            si.org_vocab_start_index,
+            si.org_vocab_end_index,
+            si.num_org_vocab_padding,
+            si.added_vocab_start_index,
+            si.added_vocab_end_index,
+        )
+        return
+    out.copy_(embed_tokens.forward_unreduced(ids))
+
+
 def sp_embed_tokens_lossless_rs(
     embed_tokens: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -2387,6 +2532,12 @@ def sp_embed_tokens_lossless_rs(
     prefill batches when ``VLLM_KIMI_K3_RING_HOP_OVERLAP=1``, halving wire
     bytes with 0-ULP bit-exact BF16 output. Never falls back into a lossy
     compressed PCIe DMA reduce-scatter.
+
+    When ``VLLM_KIMI_K3_EMBED_STREAMED_RS=1`` is also set, streams chunked
+    embedding lookups directly into L2-hot ``WorkspaceManager`` cyclic
+    ``slot_bufs`` overlapped with ``reduce_scatter_ring_streamed(...,
+    compressed=False)``, avoiding the full-batch standalone allocation and
+    SP-padding ``F.pad`` D2D copy.
     """
     if (
         not envs.VLLM_KIMI_K3_RING_HOP_OVERLAP
@@ -2413,6 +2564,10 @@ def sp_embed_tokens_lossless_rs(
         ring is not None or (router is not None and getattr(router, "enabled", False))
     )
 
+    num_tokens = int(input_ids.shape[0])
+    padded_rows = ((num_tokens + tp_size - 1) // tp_size) * tp_size
+    sp_pad = padded_rows - num_tokens
+
     if has_pcie_router:
         if (
             ring is None
@@ -2423,22 +2578,99 @@ def sp_embed_tokens_lossless_rs(
             # PCIe collective router is active: it could re-route into lossy
             # compressed DMA reduce-scatter (e.g. fp4_ring).
             return None
-        padded_rows = ((int(input_ids.shape[0]) + tp_size - 1) // tp_size) * tp_size
         full_bytes = padded_rows * int(embed_tokens.weight.shape[1]) * 2
         if not _router_allows_dma(comm, ring, full_bytes, "reduce_scatter"):
             return None
 
-    unreduced = embed_tokens.forward_unreduced(input_ids)
+    embed_streamed = _embed_streamed_rs_enabled()
     if (
-        unreduced.ndim != 2
-        or unreduced.dtype != torch.bfloat16
-        or not unreduced.is_cuda
+        embed_streamed
+        and has_pcie_router
+        and ring is not None
+        and embed_tokens.weight.ndim == 2
     ):
-        return None
+        shard_rows = padded_rows // tp_size
+        hidden_size = int(embed_tokens.weight.shape[1])
+        embed_dim = int(getattr(embed_tokens, "embedding_dim", hidden_size))
+        if (
+            hidden_size > 0
+            and hidden_size == embed_dim
+            and ring.can_stream_ring_hop_rs(
+                shard_rows,
+                hidden_size,
+                dtype=embed_tokens.weight.dtype,
+                device=input_ids.device,
+                min_shard_rows=_EMBED_LOSSLESS_RS_MIN_ROWS_PER_RANK,
+                compressed=False,
+            )
+        ):
+            ids = input_ids.contiguous()
+            use_fused_into = _can_use_fused_embed_into(embed_tokens, ids)
+            rs_out = _ensure_dma_aligned(
+                torch.empty(
+                    (shard_rows, hidden_size),
+                    dtype=embed_tokens.weight.dtype,
+                    device=input_ids.device,
+                )
+            )
+            rs_num_slots = _streamed_rs_num_slots(ring)
+            (rs_slot_bufs,) = _alloc_head_simultaneous(
+                input_ids.device,
+                (((rs_num_slots, shard_rows, hidden_size), embed_tokens.weight.dtype),),
+                tail_reserved_bytes=0,
+                allow_ws=True,
+            )
 
-    sp_pad = (-unreduced.shape[0]) % tp_size
-    if sp_pad > 0:
-        unreduced = torch.nn.functional.pad(unreduced, (0, 0, 0, sp_pad))
+            def _produce_embed_chunk(chunk_idx: int, slot_buf: torch.Tensor) -> None:
+                r0, r1 = _rs_chunk_token_rows(chunk_idx, shard_rows, num_tokens)
+                token_rows = r1 - r0
+                if token_rows > 0:
+                    _embed_lookup_unreduced_into(
+                        embed_tokens,
+                        ids[r0:r1],
+                        slot_buf[:token_rows],
+                        use_fused_into=use_fused_into,
+                    )
+                _zero_sp_padding_rows(slot_buf, token_rows)
+
+            return ring.reduce_scatter_ring_streamed(
+                rs_out,
+                produce_chunk=_produce_embed_chunk,
+                slot_bufs=rs_slot_bufs,
+                compressed=False,
+            )
+
+    if (
+        embed_streamed
+        and sp_pad > 0
+        and _can_use_fused_embed_into(embed_tokens, input_ids)
+        and int(embed_tokens.weight.shape[1])
+        == int(getattr(embed_tokens, "embedding_dim", embed_tokens.weight.shape[1]))
+    ):
+        hidden_size = int(embed_tokens.weight.shape[1])
+        unreduced = torch.empty(
+            (padded_rows, hidden_size),
+            dtype=embed_tokens.weight.dtype,
+            device=input_ids.device,
+        )
+        _embed_lookup_unreduced_into(
+            embed_tokens,
+            input_ids.contiguous(),
+            unreduced[:num_tokens],
+            use_fused_into=True,
+        )
+        unreduced[num_tokens:].zero_()
+    else:
+        unreduced = embed_tokens.forward_unreduced(input_ids)
+        if (
+            unreduced.ndim != 2
+            or unreduced.dtype != torch.bfloat16
+            or not unreduced.is_cuda
+        ):
+            return None
+
+        if sp_pad > 0:
+            unreduced = torch.nn.functional.pad(unreduced, (0, 0, 0, sp_pad))
 
     if has_pcie_router:
         assert ring is not None

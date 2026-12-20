@@ -20,7 +20,10 @@ from fastapi.responses import JSONResponse
 
 from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
-from vllm.v1.worker.hot_reload import normalize_hot_reload_args
+from vllm.v1.worker.hot_reload import (
+    normalize_hot_reload_args,
+    validate_hot_reload_env_updates,
+)
 
 logger = init_logger(__name__)
 
@@ -87,6 +90,18 @@ async def dev_hot_reload(raw_request: Request) -> JSONResponse:
             detail=str(exc),
         ) from exc
 
+    env_error = validate_hot_reload_env_updates(norm_env)
+    if env_error is not None:
+        return JSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            content={
+                "ok": False,
+                "status": "error",
+                "error": env_error,
+                "detail": env_error,
+            },
+        )
+
     rpc_kwargs: dict[str, Any] = {
         "env_updates": norm_env,
         "reload_modules": norm_mods,
@@ -152,6 +167,13 @@ async def dev_hot_reload(raw_request: Request) -> JSONResponse:
         response["phase_elapsed_s"] = dp_results[0].get("phase_elapsed_s", {})
         response["phase_elapsed_ms"] = dp_results[0].get("phase_elapsed_ms", {})
         response["engine_core"] = dp_results[0].get("engine_core")
+    if not ok:
+        first_err = next(
+            (d["error"] for d in dp_results if isinstance(d, dict) and d.get("error")),
+            None,
+        )
+        if first_err:
+            response["error"] = first_err
 
     return JSONResponse(content=response)
 

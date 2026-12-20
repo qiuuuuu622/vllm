@@ -137,13 +137,33 @@ _WEIGHT_SHAPING_ENV_FALLBACK: tuple[str, ...] = (
     "VLLM_DSPARK_MARKOV_W2_QUANT",
     "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT",
 )
+# Env vars inside runtime-scheduling prefixes (`VLLM_KIMI_K3_*`,
+# `VLLM_FLASHINFER_*`) that DO shape or release loaded weight tensors and must
+# remain part of the weight-snapshot identity.
+_WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        *_WEIGHT_SHAPING_ENV_FALLBACK,
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS",
+    }
+)
+# 4. Pure runtime execution, overlap, and scheduling switches that never alter
+# loaded/processed weight tensors (weight-shaping exceptions stay in
+# `_WEIGHT_SHAPING_ENV_ALLOWLIST`).
+_RUNTIME_SCHEDULE_ENV = re.compile(
+    r"^(VLLM_KIMI_K3_|VLLM_FLASHINFER_|VLLM_ASYNC_OUTPUT_"
+    r"|VLLM_UNIPROC_ASYNC_OUTPUT_|FLASHINFER_(?:RDMA_|SM120_))"
+    r"|^VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE$"
+)
 
 
 def _is_orthogonal_runtime_env(name: str) -> bool:
+    if name in _WEIGHT_SHAPING_ENV_ALLOWLIST:
+        return False
     return bool(
         _LOCATION_ENV.search(name)
         or _TRANSPORT_ENV.search(name)
         or _RUNTIME_PROBE_ENV.search(name)
+        or _RUNTIME_SCHEDULE_ENV.search(name)
     )
 
 

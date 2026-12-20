@@ -259,6 +259,7 @@ class _FakeStreamedRing:
         dtype=torch.bfloat16,
         device=None,
         min_shard_rows=1024,
+        compressed=None,
     ) -> bool:
         return self.allow_stream_rs and shard_rows >= min_shard_rows
 
@@ -448,6 +449,11 @@ def _build_stubs(
         return True
 
     b12x_mod.run_b12x_mxfp8_prequantized_out = _fake_prequant_out  # type: ignore[attr-defined]
+    b12x_mod.apply_cublas_mxfp8_packed_linear_out = lambda *a, **kw: False  # type: ignore[attr-defined]
+    b12x_mod._attach_m16_padded_out = lambda out_v, out_p: setattr(  # type: ignore[attr-defined]
+        out_v, "_m16_padded_out", out_p
+    )
+    b12x_mod._CUBLAS_MXFP8_MIN_M = 1024  # type: ignore[attr-defined]
 
     mxfp8_act_calls: list[dict[str, Any]] = []
     mxfp8_act_mod = types.ModuleType(
