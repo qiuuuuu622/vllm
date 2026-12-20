@@ -430,6 +430,9 @@ def _run_all2all_utils_1wave(
         staticmethod(lambda: True),
     )
 
+    _num_experts = num_experts
+    _world_size = world_size
+
     class _FakeMoe:
         use_fi_rdma_kernels = True
         use_alltoall_batched_kernels = False
@@ -444,8 +447,8 @@ def _run_all2all_utils_1wave(
         use_fi_nvl_one_sided_kernels = False
         use_fi_ep_ll_kernels = False
         hidden_dim = 3584
-        num_experts = num_experts
-        num_local_experts = num_experts // world_size
+        num_experts = _num_experts
+        num_local_experts = _num_experts // _world_size
         experts_per_token = 16
         max_num_tokens = 1280
         moe_parallel_config = SimpleNamespace(
@@ -743,6 +746,7 @@ def _build_1wave_e2e_harness(
         return s
 
     monkeypatch.setattr(rdma_mod, "current_stream", lambda: compute_s)
+    monkeypatch.setattr(rdma_mod, "_is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.setattr(torch.cuda, "Event", _track_event)
     monkeypatch.setattr(torch.cuda, "Stream", _track_stream)
@@ -859,6 +863,30 @@ def _build_1wave_e2e_harness(
             )
 
     class _FakeFusedExperts(mk.FusedMoEExpertsModular):
+        @staticmethod
+        def _supports_current_device() -> bool:
+            return True
+
+        @staticmethod
+        def _supports_no_act_and_mul() -> bool:
+            return True
+
+        @staticmethod
+        def _supports_quant_scheme(
+            *args: Any, **kwargs: Any
+        ) -> tuple[bool, str | None]:
+            return True, None
+
+        @staticmethod
+        def _supports_activation(activation: MoEActivation) -> bool:
+            return True
+
+        @staticmethod
+        def _supports_parallel_config(
+            moe_parallel_config: FusedMoEParallelConfig,
+        ) -> bool:
+            return True
+
         def __init__(self) -> None:
             self.moe_config = _make_moe_config(
                 num_experts=total_experts,
@@ -869,15 +897,11 @@ def _build_1wave_e2e_harness(
             )
             self.quant_config = FusedMoEQuantConfig()
             self.a2_scale = None
-            self.expects_unquantized_inputs = True
+            self._expects_unq = True
 
         @property
         def expects_unquantized_inputs(self) -> bool:
             return self._expects_unq
-
-        @expects_unquantized_inputs.setter
-        def expects_unquantized_inputs(self, v: bool) -> None:
-            self._expects_unq = v
 
         def activation_format(self) -> mk.FusedMoEActivationFormat:
             return mk.FusedMoEActivationFormat.BatchedExperts
