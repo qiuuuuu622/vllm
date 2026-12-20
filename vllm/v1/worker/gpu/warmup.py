@@ -678,8 +678,17 @@ def warmup_kernels(
     from vllm.v1.worker.gpu.serving_warmup import run_serving_warmup
 
     jit_warmup = model_runner.vllm_config.kernel_config.enable_jit_warmup
-    skip_triton_spec = envs.VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP
-    if skip_triton_spec and jit_warmup and HAS_TRITON:
+    fast_tune_warmup = envs.VLLM_FAST_TUNE_WARMUP
+    skip_triton_spec = (
+        fast_tune_warmup or envs.VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP
+    )
+    if fast_tune_warmup:
+        logger.info(
+            "Fast tuning warmup enabled (VLLM_FAST_TUNE_WARMUP=1): "
+            "skipping greedy rejection warmup, serving warmup, and extra "
+            "specialization sweeps while keeping minimal prefill/decode warmup"
+        )
+    elif skip_triton_spec and jit_warmup and HAS_TRITON:
         logger.info(
             "Skipping Triton specialization warmup "
             "(VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1)"
@@ -690,14 +699,26 @@ def warmup_kernels(
     serving_s = 0.0
     with _fixed_draft_counts(model_runner), recorder:
         sampling_start = time.perf_counter()
-        _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+        if fast_tune_warmup:
+            _warmup_kernels(
+                model_runner,
+                worker_execute_model,
+                worker_sample_tokens,
+                minimal=True,
+            )
+        else:
+            _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         sampling_s = time.perf_counter() - sampling_start
         greedy_s = 0.0
         # All PP ranks must run the same forwards to match sends and receives.
         # Prefill-context-KV-only workers never schedule or verify draft tokens,
         # so skip the decode-only greedy-rejection warmup pass.
-        if model_runner.speculative_config is not None and not getattr(
-            model_runner.speculative_config, "prefill_context_kv_only", False
+        if (
+            not fast_tune_warmup
+            and model_runner.speculative_config is not None
+            and not getattr(
+                model_runner.speculative_config, "prefill_context_kv_only", False
+            )
         ):
             # Greedy batches skip logits processing, so rejection kernels
             # also see model-dtype logits instead of FP32.
@@ -706,21 +727,27 @@ def warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
             greedy_s = time.perf_counter() - greedy_start
-        if jit_warmup:
+        if jit_warmup and not fast_tune_warmup:
             serving_start = time.perf_counter()
             run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
             serving_s = time.perf_counter() - serving_start
-        _warmup_bf16_sampler_and_rejection_kernels(model_runner)
-        _warmup_boundary_cache_loaders(model_runner)
+        if not fast_tune_warmup:
+            _warmup_bf16_sampler_and_rejection_kernels(model_runner)
+            _warmup_boundary_cache_loaders(model_runner)
     variants_start = time.perf_counter()
     num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
-    num_triton += _warmup_batch_shard_sampler_kernels(model_runner)
+    if not fast_tune_warmup:
+        num_triton += _warmup_batch_shard_sampler_kernels(model_runner)
     num_gemv = 0
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
-    if jit_warmup and decode_gemv is not None:
+    if jit_warmup and not fast_tune_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
-    num_lmhead = _warmup_bf16_lm_head_kernels()
-    num_gate = _warmup_sm120_gate_kernels(model_runner) if jit_warmup else 0
+    num_lmhead = 0 if fast_tune_warmup else _warmup_bf16_lm_head_kernels()
+    num_gate = (
+        _warmup_sm120_gate_kernels(model_runner)
+        if jit_warmup and not fast_tune_warmup
+        else 0
+    )
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
         "specializations %.2f s (%d Triton, %d GEMV, %d SM120-LMHead, "
@@ -1058,6 +1085,7 @@ def _warmup_kernels(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     greedy: bool = False,
+    minimal: bool = False,
 ) -> None:
     if model_runner.vllm_config.is_mm_encoder_only:
         return
@@ -1078,7 +1106,10 @@ def _warmup_kernels(
     if is_cache_only_prefill:
         num_decode_steps = 0
     elif not model_runner.is_pooling_model:
-        num_decode_steps = 5 if num_spec_steps > 0 else 3
+        if minimal:
+            num_decode_steps = 3 if num_spec_steps > 0 else 2
+        else:
+            num_decode_steps = 5 if num_spec_steps > 0 else 3
     # Size the block allocation for the worst case: every request advancing
     # decode_query_len tokens on every decode step.
     decode_len = prompt_len + num_decode_steps * decode_query_len
@@ -1112,6 +1143,13 @@ def _warmup_kernels(
         model_runner.scheduler_config.max_num_seqs,
         max(prompt_len, decode_query_len),
     )
+    if minimal:
+        # Keep >=2 requests (and >=tp_size for batch-sharded sampling) so
+        # multi-request SymInt dynamic shapes still warm cleanly without
+        # executing a full max_num_seqs warmup batch.
+        parallel_config = getattr(model_runner.vllm_config, "parallel_config", None)
+        tp_size = max(1, int(getattr(parallel_config, "tensor_parallel_size", 1) or 1))
+        num_reqs = min(num_reqs, max(2, tp_size))
     block_tables = getattr(model_runner, "block_tables", None)
     null_blocks = block_tables is not None and (
         block_tables.redirect_writes_to_null_block
@@ -1132,17 +1170,28 @@ def _warmup_kernels(
         pooling_params = PoolingParams(task=pooling_task)
         pooling_params.verify(model_runner.model_config)
     else:
-        sampling_params = (
-            SamplingParams(temperature=0)
-            if greedy
-            else SamplingParams.for_sampler_warmup()
-        )
+        if minimal:
+            # Lightweight stochastic sampling warms forward + rejection paths
+            # without compiling heavy penalty/logprob/watermark/grammar kernels.
+            sampling_params = SamplingParams(
+                max_tokens=16,
+                temperature=0.6,
+                top_p=0.95,
+                top_k=50,
+                watermarking=False,
+            )
+        else:
+            sampling_params = (
+                SamplingParams(temperature=0)
+                if greedy
+                else SamplingParams.for_sampler_warmup()
+            )
         pooling_params = None
     # The last request runs under a grammar: the steps that leave it out and
     # those that hold it compile both logit-bias variants.
     last_params = (
         SamplingParams.for_sampler_warmup(grammar=True)
-        if sampling_params is not None and not greedy and num_reqs > 1
+        if sampling_params is not None and not greedy and not minimal and num_reqs > 1
         else sampling_params
     )
 
@@ -1185,7 +1234,7 @@ def _warmup_kernels(
         # Warm up sampler and perform a decode step for non-pooling models.
 
         grammar_output = None
-        if model_runner.is_last_pp_rank:
+        if model_runner.is_last_pp_rank and not minimal:
             # Build a GrammarOutput to exercise the structured output bitmask
             # kernel during the prefill step.
             vocab_size = model_runner.model_config.get_vocab_size()
@@ -1253,10 +1302,13 @@ def _warmup_kernels(
         # Decode steps to warm, as (request indices, per-request spec flag).
         # Under spec decoding the scheduler drops requests the drafter proposed
         # nothing for, so warm each batch shape with and without draft tokens.
+        # In minimal mode (VLLM_FAST_TUNE_WARMUP=1), keep multi-req uniform
+        # decode plus N=1 (and q=1 when spec decoding) so torch.compile SymInt
+        # guards and FULL_DECODE_ONLY CUDA graph captures never JIT mid-capture.
         decode_steps: list[tuple[list[int], list[bool]]] = [
             (all_indices, [use_spec_decode] * num_reqs),
         ]
-        if num_reqs >= 2:
+        if not minimal and num_reqs >= 2:
             # Mixed spec / non-spec: GDN and KDA reclassify the non-spec decode
             # as a prefill and split the batch into spec/non-spec token indices.
             decode_steps.append(([0, 1], [use_spec_decode, False]))

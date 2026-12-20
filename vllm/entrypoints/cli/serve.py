@@ -355,7 +355,10 @@ def run_multi_api_server(args: argparse.Namespace):
         engine_args.mm_processor_cache_gb = 0
 
     usage_context = UsageContext.OPENAI_API_SERVER
-    vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+    vllm_config = engine_args.create_engine_config(
+        usage_context=usage_context,
+        rust_engine_only=bool(rust_frontend_path),
+    )
 
     if num_api_servers > 1 and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
         raise ValueError(

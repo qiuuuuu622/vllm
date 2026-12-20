@@ -1353,6 +1353,94 @@ class EngineCore:
             path=path, pattern=pattern, max_size=max_size
         )
 
+    def hot_reload_tune(
+        self,
+        env_updates: dict[str, str | None] | str | None = None,
+        reload_modules: list[str] | str | None = None,
+        recapture_cudagraphs: bool | str = False,
+        recapture_modes: list[str] | str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply live env/module hot-reload to EngineCore and all workers,
+        optionally recapturing GPU CUDA graphs without a container restart."""
+        from vllm.v1.worker.hot_reload import (
+            aggregate_hot_reload_results,
+            apply_process_hot_reload,
+            normalize_hot_reload_args,
+        )
+
+        t0 = time.perf_counter()
+        norm_env, norm_mods, norm_recapture, norm_modes = (
+            normalize_hot_reload_args(
+                env_updates=env_updates,
+                reload_modules=reload_modules,
+                recapture_cudagraphs=recapture_cudagraphs,
+                recapture_modes=recapture_modes,
+            )
+        )
+        dp_rank = int(
+            getattr(
+                getattr(self.vllm_config, "parallel_config", None),
+                "data_parallel_rank",
+                0,
+            )
+        )
+        core_result = apply_process_hot_reload(
+            env_updates=norm_env,
+            reload_modules=norm_mods,
+            recapture_cudagraphs=False,
+            recapture_modes=norm_modes,
+            role="engine_core",
+            rank=dp_rank,
+        )
+        t_workers = time.perf_counter()
+        rank_results = self.model_executor.collective_rpc(
+            "hot_reload_tune",
+            timeout=timeout,
+            kwargs={
+                "env_updates": norm_env,
+                "reload_modules": norm_mods,
+                "recapture_cudagraphs": norm_recapture,
+                "recapture_modes": norm_modes,
+                "_skip_env_reload_pid": os.getpid(),
+            },
+        )
+        workers_elapsed_s = time.perf_counter() - t_workers
+        total_elapsed_s = time.perf_counter() - t0
+        return aggregate_hot_reload_results(
+            engine_core_result=core_result,
+            rank_results=rank_results,
+            dp_rank=dp_rank,
+            total_elapsed_s=total_elapsed_s,
+            workers_elapsed_s=workers_elapsed_s,
+        )
+
+    def _dispatch_hot_reload_tune_rpc(
+        self,
+        timeout: float | None,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        kw = dict(kwargs or {})
+        positional_names = (
+            "env_updates",
+            "reload_modules",
+            "recapture_cudagraphs",
+            "recapture_modes",
+        )
+        for name, val in zip(positional_names, args):
+            if name in kw:
+                raise TypeError(
+                    f"hot_reload_tune() got multiple values for argument {name!r}"
+                )
+            kw[name] = val
+        if len(args) > len(positional_names):
+            raise TypeError(
+                f"hot_reload_tune() takes at most {len(positional_names)} "
+                f"positional arguments ({len(args)} given)"
+            )
+        return self.hot_reload_tune(timeout=timeout, **kw)
+
     def collective_rpc(
         self,
         method: str | Callable[..., _R],
@@ -1360,6 +1448,12 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        if method == "hot_reload_tune":
+            return [
+                self._dispatch_hot_reload_tune_rpc(
+                    timeout=timeout, args=args, kwargs=kwargs
+                )
+            ]  # type: ignore[list-item]
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def set_weight_version(self, weight_version: str) -> None:

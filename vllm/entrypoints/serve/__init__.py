@@ -54,6 +54,12 @@ def register_vllm_dev_api_routers(app: FastAPI):
 
     attach_rpc_router(app)
 
+    from .dev.hot_reload.api_router import (
+        attach_router as attach_hot_reload_router,
+    )
+
+    attach_hot_reload_router(app)
+
     from .dev.server_info.api_router import (
         attach_router as attach_server_info_router,
     )

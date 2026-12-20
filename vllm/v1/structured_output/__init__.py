@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
+import threading
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
@@ -84,6 +86,10 @@ class StructuredOutputManager:
             max_workers = max(1, min(multiprocessing.cpu_count() // 2, 8))
             self.executor_for_fillmask = ThreadPoolExecutor(max_workers=max_workers)
 
+        self._tokenizer: Any = None
+        self._tokenizer_loaded: bool = False
+        self._tokenizer_lock = threading.Lock()
+
         if not self.vllm_config.model_config.skip_tokenizer_init:
             # The default max_workers if not specified is the number of
             # CPUs * 5, which is way too high since these tasks are CPU-bound,
@@ -92,9 +98,14 @@ class StructuredOutputManager:
             # of CPUs.
             max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
             self.executor = ThreadPoolExecutor(max_workers=max_workers)
-            self.tokenizer = cached_tokenizer_from_config(
-                model_config=self.vllm_config.model_config
-            )
+            # Under RustFrontend, tokenization and detokenization run in Rust
+            # (`riptoken`), so defer loading the Python HF tokenizer until the
+            # first structured-output request actually needs grammar compilation.
+            if not envs.VLLM_USE_RUST_FRONTEND:
+                self._tokenizer = cached_tokenizer_from_config(
+                    model_config=self.vllm_config.model_config
+                )
+                self._tokenizer_loaded = True
             reasoning_parser_plugin = (
                 self.vllm_config.structured_outputs_config.reasoning_parser_plugin
             )
@@ -112,6 +123,27 @@ class StructuredOutputManager:
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
         )
+
+    @property
+    def tokenizer(self) -> Any:
+        if self._tokenizer_loaded:
+            return self._tokenizer
+        if self.vllm_config.model_config.skip_tokenizer_init:
+            raise AttributeError(
+                "Tokenizer is not available when `skip_tokenizer_init=True`"
+            )
+        with self._tokenizer_lock:
+            if not self._tokenizer_loaded:
+                self._tokenizer = cached_tokenizer_from_config(
+                    model_config=self.vllm_config.model_config
+                )
+                self._tokenizer_loaded = True
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, value: Any) -> None:
+        self._tokenizer = value
+        self._tokenizer_loaded = True
 
     def _get_reasoner(self, request: "Request") -> "ReasoningParser | None":
         structured_req = request.structured_output_request
