@@ -24,6 +24,7 @@ from typing import Any, NamedTuple
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+import vllm.envs as envs
 import vllm.version
 from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
 from vllm.config.utils import normalize_value
@@ -88,13 +89,27 @@ def check_ipc_platform_support() -> None:
     )
 
 
+def check_eplb_weight_cache_support(vllm_config: VllmConfig) -> None:
+    """Reject dynamic EPLB with the weight cache when routed-expert CoW is disabled."""
+    parallel_config = vllm_config.parallel_config
+    if not parallel_config.enable_eplb:
+        return
+    needs_cow = bool(
+        parallel_config.eplb_config.rebalance or parallel_config.enable_elastic_ep
+    )
+    if needs_cow and not envs.VLLM_IPC_CACHE_EPLB_COW:
+        raise ValueError(
+            "Dynamic EPLB with the weight cache requires "
+            "VLLM_IPC_CACHE_EPLB_COW=1 (routed-expert HBM copy-on-write)."
+        )
+
+
 def check_weight_cache_loader_support(
     vllm_config: VllmConfig, model_config: ModelConfig, *, is_draft: bool
 ) -> None:
     """Reject deployments a weight cache loader cannot serve (platform, EPLB, role)."""
     check_ipc_platform_support()
-    if vllm_config.parallel_config.enable_eplb:
-        raise ValueError("The weight cache loader does not support EPLB.")
+    check_eplb_weight_cache_support(vllm_config)
     spec = vllm_config.speculative_config
     inferred = spec is not None and model_config is spec.draft_model_config
     if inferred != is_draft:
@@ -364,6 +379,9 @@ class WeightCacheKey:
     indexer_kv_dtype: str = "auto"
     humming_w13_paired_gate_up: bool = False
     humming_w2_k288: bool = False
+    enable_eplb: bool = False
+    num_redundant_experts: int = 0
+    eplb_initial_placement_sha: str | None = None
 
     @classmethod
     def from_model_config(
@@ -388,6 +406,9 @@ class WeightCacheKey:
         kv_cache_dtype: str | None = None,
         humming_w13_paired_gate_up: bool = False,
         humming_w2_k288: bool = False,
+        enable_eplb: bool = False,
+        num_redundant_experts: int = 0,
+        eplb_initial_placement_sha: str | None = None,
     ) -> "WeightCacheKey":
         """Build the fingerprint for a model configuration.
 
@@ -451,6 +472,9 @@ class WeightCacheKey:
             indexer_kv_dtype=indexer_kv_dtype,
             humming_w13_paired_gate_up=bool(humming_w13_paired_gate_up),
             humming_w2_k288=bool(humming_w2_k288),
+            enable_eplb=bool(enable_eplb),
+            num_redundant_experts=int(num_redundant_experts),
+            eplb_initial_placement_sha=eplb_initial_placement_sha,
         )
 
     def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:

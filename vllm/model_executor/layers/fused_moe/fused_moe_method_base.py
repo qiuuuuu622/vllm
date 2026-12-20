@@ -59,6 +59,13 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             and self.moe_kernel.prefers_multi_stream_shared_experts
         )
 
+    @property
+    def mk_supports_sp_sharded_shared_overlap(self) -> bool:
+        return (
+            self.moe_kernel is not None
+            and self.moe_kernel.supports_sp_sharded_shared_overlap
+        )
+
     @abstractmethod
     def create_weights(
         self,

@@ -356,6 +356,8 @@ def _build_stubs(
         return True
 
     def _fake_bf16_out(linear, x, out, *, allow_capture=False) -> bool:
+        if isinstance(x, _FakeQuantizedActivation):
+            return False
         m = int(x.shape[0])
         out_pad = getattr(out, "_m16_padded_out", None)
         bf16_out_calls.append(
@@ -528,7 +530,8 @@ def test_opt_in_env_vars_default_off_and_registered(monkeypatch):
         assert getattr(envs_mod, name) is True
         monkeypatch.setenv(name, "0")
         assert getattr(envs_mod, name) is False
-        assert name in cf_mod.COMPILE_FACTORS
+        assert name in cf_mod.NOT_COMPILE_FACTORS
+        assert name not in cf_mod.COMPILE_FACTORS
 
 
 # ---------------------------------------------------------------------------

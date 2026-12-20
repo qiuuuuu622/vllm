@@ -182,8 +182,20 @@ class KimiK3ProcessingInfo(BaseProcessingInfo):
     def __init__(self, ctx: InputProcessingContext) -> None:
         super().__init__(ctx)
 
-        self.hf_config = hf_config = self.get_hf_config()
+        self.hf_config = self.get_hf_config()
+        self._processors_initialized = False
+        self._media_token_id: int | None = None
+        self._media_token: str | None = None
+        self._image_processor: Any = None
+        self._hf_processor: KimiK3Processor | None = None
+        self._media_tokens_calculator: Any = None
+        if self.ctx.tokenizer is not None:
+            self._ensure_processors()
 
+    def _ensure_processors(self) -> None:
+        if self._processors_initialized:
+            return
+        hf_config = self.hf_config
         tokenizer = self.get_tokenizer()
         image_processor = cached_get_image_processor(
             self.ctx.model_config.model,
@@ -214,15 +226,44 @@ class KimiK3ProcessingInfo(BaseProcessingInfo):
         else:
             media_token_id = config_token_id
 
-        self.media_token_id = media_token_id
-        self.media_token = tokenizer.decode(media_token_id)
+        self._media_token_id = media_token_id
+        self._media_token = tokenizer.decode(media_token_id)
 
-        self.image_processor = image_processor
-        self.hf_processor = KimiK3Processor(
+        self._image_processor = image_processor
+        self._hf_processor = KimiK3Processor(
             tokenizer=tokenizer,
             image_processor=image_processor,
         )
-        self.media_tokens_calculator = image_processor.media_tokens_calculator
+        self._media_tokens_calculator = image_processor.media_tokens_calculator
+        self._processors_initialized = True
+
+    @property
+    def media_token_id(self) -> int:
+        self._ensure_processors()
+        assert self._media_token_id is not None
+        return self._media_token_id
+
+    @property
+    def media_token(self) -> str:
+        self._ensure_processors()
+        assert self._media_token is not None
+        return self._media_token
+
+    @property
+    def image_processor(self) -> Any:
+        self._ensure_processors()
+        return self._image_processor
+
+    @property
+    def hf_processor(self) -> KimiK3Processor:
+        self._ensure_processors()
+        assert self._hf_processor is not None
+        return self._hf_processor
+
+    @property
+    def media_tokens_calculator(self) -> Any:
+        self._ensure_processors()
+        return self._media_tokens_calculator
 
     def get_hf_processor(self, **kwargs: object) -> KimiK3Processor:
         return self.hf_processor

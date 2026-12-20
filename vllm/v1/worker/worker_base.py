@@ -290,6 +290,30 @@ class WorkerBase:
         """Get vocabulary size from model configuration."""
         return self.model_config.get_vocab_size()
 
+    def hot_reload_tune(
+        self,
+        env_updates: dict[str, str | None] | str | None = None,
+        reload_modules: list[str] | str | None = None,
+        recapture_cudagraphs: bool | str = False,
+        recapture_modes: list[str] | str | None = None,
+        *,
+        _skip_env_reload_pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply live env updates and allowlisted module reloads in-process."""
+        from vllm.v1.worker.hot_reload import apply_process_hot_reload
+
+        return apply_process_hot_reload(
+            env_updates=env_updates,
+            reload_modules=reload_modules,
+            recapture_cudagraphs=recapture_cudagraphs,
+            recapture_modes=recapture_modes,
+            recapture_fn=None,
+            role="worker",
+            rank=getattr(self, "rank", None),
+            local_rank=getattr(self, "local_rank", None),
+            skip_env_reload_pid=_skip_env_reload_pid,
+        )
+
     def shutdown(self) -> None:
         """Clean up resources held by the worker."""
         return

@@ -128,8 +128,10 @@ class MultiModalRegistry:
         self,
         model_config: "ModelConfig",
         tokenizer: TokenizerLike | None = None,
+        *,
+        load_tokenizer: bool = True,
     ) -> InputProcessingContext:
-        if tokenizer is None:
+        if tokenizer is None and load_tokenizer:
             tokenizer = cached_tokenizer_from_config(model_config)
 
         return InputProcessingContext(model_config, tokenizer)
@@ -138,14 +140,25 @@ class MultiModalRegistry:
         self,
         model_config: "ModelConfig",
         tokenizer: TokenizerLike | None = None,
+        *,
+        load_tokenizer: bool = True,
     ) -> BaseProcessingInfo:
         model_cls = self._get_model_cls(model_config)
         factories = model_cls._processor_factory
-        ctx = self._create_processing_ctx(model_config, tokenizer)
+        ctx = self._create_processing_ctx(
+            model_config, tokenizer, load_tokenizer=load_tokenizer
+        )
         return factories.info(ctx)
 
-    def get_processing_info(self, model_config: "ModelConfig") -> BaseProcessingInfo:
-        return self._create_processing_info(model_config, tokenizer=None)
+    def get_processing_info(
+        self,
+        model_config: "ModelConfig",
+        *,
+        load_tokenizer: bool = True,
+    ) -> BaseProcessingInfo:
+        return self._create_processing_info(
+            model_config, tokenizer=None, load_tokenizer=load_tokenizer
+        )
 
     def create_processor(
         self,

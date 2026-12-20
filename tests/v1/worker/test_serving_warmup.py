@@ -566,6 +566,71 @@ def test_warmup_kernels_records_encoder_only_serving_warmup_before_compile(
     ]
 
 
+def test_warmup_kernels_skips_triton_specialization_when_env_set(monkeypatch):
+    """VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1 disables TritonLaunchRecorder
+    recording and skips cross-rank specialization all_gather/compile."""
+    recorded_enabled: list[bool] = []
+    compile_args: list[object] = []
+    logged_info: list[str] = []
+
+    class FakeRecorder:
+        def __init__(self, enabled: bool = True) -> None:
+            self.enabled = enabled
+            recorded_enabled.append(enabled)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def compile(self, all_gather=None) -> int:
+            compile_args.append(all_gather)
+            return 0
+
+    monkeypatch.setenv("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "1")
+    monkeypatch.setattr(warmup, "HAS_TRITON", True)
+    monkeypatch.setattr(warmup, "TritonLaunchRecorder", FakeRecorder)
+    monkeypatch.setattr(
+        warmup.logger,
+        "info",
+        lambda msg, *args, **kwargs: logged_info.append(
+            msg % args if args else str(msg)
+        ),
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_tp_all_gather",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("_tp_all_gather must not run when recorder is disabled")
+        ),
+    )
+    monkeypatch.setattr(warmup, "_warmup_kernels", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.serving_warmup.run_serving_warmup",
+        lambda *a, **kw: True,
+    )
+
+    runner = SimpleNamespace(
+        adaptive_verification=None,
+        rejection_sampler=None,
+        speculator=None,
+        speculative_config=None,
+        is_dsv41_encoder_only_prefill=True,
+        vllm_config=SimpleNamespace(
+            is_dsv41_encoder_only_prefill=True,
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        ),
+    )
+
+    warmup.warmup_kernels(runner, MagicMock(), MagicMock())
+    assert recorded_enabled == [False]
+    assert compile_args == [None]
+    assert any(
+        "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1" in line for line in logged_info
+    )
+
+
 def _attach_mm_warmup(
     runner: SimpleNamespace,
     *,
@@ -807,3 +872,166 @@ def test_dsv4_encode_images_packed_invokes_vision_spatial_merge(monkeypatch):
     out_2 = dsv4_vision.encode_images(vit, aligner, patches_2, [[2, 2], [2, 2]])
     assert len(out_2) == 2
     assert spatial_merge_calls == [((8, dim), (2, r * r))]
+
+
+def test_warmup_kernels_fast_tune_skips_serving_greedy_and_sweeps(monkeypatch):
+    """VLLM_FAST_TUNE_WARMUP=1 runs minimal prefill/decode warmup while
+    skipping greedy rejection warmup, serving warmup, TritonLaunchRecorder,
+    and GEMV/LMHead/SM120-Gate/sampler specialization sweeps."""
+    import sys
+
+    events: list[str] = []
+    recorder_enabled: list[bool] = []
+    warmup_calls: list[dict[str, object]] = []
+
+    class FakeRecorder:
+        def __init__(self, enabled: bool = True) -> None:
+            self.enabled = enabled
+            recorder_enabled.append(enabled)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def compile(self, all_gather=None) -> int:
+            assert all_gather is None
+            return 0
+
+    def fake_warmup_kernels(runner, exec_fn, sample_fn, **kwargs):
+        warmup_calls.append(kwargs)
+        events.append("warmup_kernels")
+
+    def forbidden(name: str):
+        def _fail(*args, **kwargs):
+            raise AssertionError(f"{name} must not run under VLLM_FAST_TUNE_WARMUP=1")
+
+        return _fail
+
+    monkeypatch.setenv("VLLM_FAST_TUNE_WARMUP", "1")
+    monkeypatch.setattr(warmup, "HAS_TRITON", True)
+    monkeypatch.setattr(warmup, "TritonLaunchRecorder", FakeRecorder)
+    monkeypatch.setattr(warmup, "_warmup_kernels", fake_warmup_kernels)
+    monkeypatch.setattr(warmup, "_tp_all_gather", forbidden("_tp_all_gather"))
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_bf16_sampler_and_rejection_kernels",
+        forbidden("_warmup_bf16_sampler_and_rejection_kernels"),
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_boundary_cache_loaders",
+        forbidden("_warmup_boundary_cache_loaders"),
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_batch_shard_sampler_kernels",
+        forbidden("_warmup_batch_shard_sampler_kernels"),
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_bf16_lm_head_kernels",
+        forbidden("_warmup_bf16_lm_head_kernels"),
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_warmup_sm120_gate_kernels",
+        forbidden("_warmup_sm120_gate_kernels"),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.serving_warmup.run_serving_warmup",
+        forbidden("run_serving_warmup"),
+    )
+    fake_gemv = SimpleNamespace(
+        warm_decode_gemv_rows=forbidden("warm_decode_gemv_rows")
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.kernels.linear.decode_gemv", fake_gemv
+    )
+
+    adaptive_warmed: list[bool] = []
+    estimator_warmed: list[bool] = []
+    runner = SimpleNamespace(
+        adaptive_verification=SimpleNamespace(
+            warmup_budget_kernel=lambda: adaptive_warmed.append(True)
+        ),
+        rejection_sampler=SimpleNamespace(enable_adaptive_verification=False),
+        speculator=SimpleNamespace(
+            acceptance_estimator=SimpleNamespace(
+                warmup=lambda: estimator_warmed.append(True)
+            )
+        ),
+        speculative_config=SimpleNamespace(prefill_context_kv_only=False),
+        vllm_config=SimpleNamespace(
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        ),
+    )
+
+    warmup.warmup_kernels(runner, MagicMock(), MagicMock())
+    assert recorder_enabled == [False]
+    assert events == ["warmup_kernels"]
+    assert warmup_calls == [{"minimal": True}]
+    # Adaptive verification + acceptance estimator stay warmed for capture.
+    assert adaptive_warmed == [True]
+    assert estimator_warmed == [True]
+
+
+def test_minimal_warmup_preserves_essential_shapes_for_cudagraph_capture(monkeypatch):
+    """`_warmup_kernels(..., minimal=True)` keeps prefill + multi-req uniform
+    decode + N=1 decode + q=1 plain decode (for spec decode) while capping
+    batch size and skipping heavy grammar/penalty/mixed-spec steps."""
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    steps: list = []
+    sample_grammars: list = []
+    spec_resets: list[bool] = []
+    zeroed_blocks: list[list[int]] = []
+
+    runner = _runner(steps)
+    runner.is_last_pp_rank = True
+    runner.scheduler_config = SimpleNamespace(max_num_seqs=64)
+    runner.vllm_config.parallel_config.tensor_parallel_size = 2
+    runner.block_tables = SimpleNamespace(redirect_writes_to_null_block=False)
+    runner.speculator = SimpleNamespace(reset_state=lambda: spec_resets.append(True))
+    runner.kv_block_zeroer = SimpleNamespace(
+        warmup=lambda n: None,
+        zero_block_ids=zeroed_blocks.append,
+    )
+
+    warmup._warmup_kernels(
+        runner,
+        steps.append,
+        lambda g: sample_grammars.append(g),
+        minimal=True,
+    )
+
+    # Prefill + 3 minimal decode steps (all_reqs spec, [0] spec, [0] plain) + cleanup.
+    assert len(steps) == 5
+    prefill, dec_multi, dec_one_spec, dec_one_plain, cleanup = steps
+
+    # Batch size capped to max(2, tp_size)=2 instead of max_num_seqs=64.
+    assert len(prefill.scheduled_new_reqs) == 2
+    assert prefill.total_num_scheduled_tokens == 2 * (runner.decode_query_len + 1)
+    # Lightweight sampling params (no penalties/logit_bias/watermark/grammar).
+    for req in prefill.scheduled_new_reqs:
+        assert req.sampling_params.frequency_penalty == 0.0
+        assert req.sampling_params.watermarking is False
+        assert req.sampling_params.structured_outputs is None
+    assert sample_grammars == [None, None, None, None]
+
+    # Essential decode shapes for torch.compile SymInt guards + FULL_DECODE_ONLY CG:
+    assert len(dec_multi.num_scheduled_tokens) == 2
+    assert set(dec_multi.num_scheduled_tokens.values()) == {runner.decode_query_len}
+    assert set(dec_multi.scheduled_spec_decode_tokens) == {"_warmup_0_", "_warmup_1_"}
+
+    assert dec_one_spec.num_scheduled_tokens == {"_warmup_0_": runner.decode_query_len}
+    assert set(dec_one_spec.scheduled_spec_decode_tokens) == {"_warmup_0_"}
+
+    assert dec_one_plain.num_scheduled_tokens == {"_warmup_0_": 1}
+    assert not dec_one_plain.scheduled_spec_decode_tokens
+
+    assert cleanup.finished_req_ids == {"_warmup_0_", "_warmup_1_"}
+    assert spec_resets == [True]
+    assert runner.connector_states == [True, False]
+    assert zeroed_blocks == [[0]]

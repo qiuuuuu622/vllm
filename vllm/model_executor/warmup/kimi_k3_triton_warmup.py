@@ -103,7 +103,11 @@ def _warm_attn_res(worker: Worker) -> None:
         )
 
     if (
-        (envs.VLLM_KIMI_K3_ATTN_RES_7168 or envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE)
+        (
+            envs.VLLM_KIMI_K3_ATTN_RES_7168
+            or envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
+            or envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD
+        )
         and dtype == torch.bfloat16
         and hidden_size % 128 == 0
         and current_platform.is_cuda()
@@ -119,6 +123,11 @@ def _warm_attn_res(worker: Worker) -> None:
         prefill_m = _ATTN_RES_SM120_MIN_TOKENS
         p_pre = torch.zeros((prefill_m, hidden_size), dtype=dtype, device=device)
         d_pre = torch.zeros_like(p_pre)
+        d2_pre = (
+            torch.zeros_like(p_pre)
+            if envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD
+            else None
+        )
         b_pre = torch.zeros(
             (prefill_m, max_blocks, hidden_size),
             dtype=dtype,
@@ -133,6 +142,12 @@ def _warm_attn_res(worker: Worker) -> None:
                 sm120_profiles.append((nb, True, -1, True, False))
                 sm120_profiles.append((nb, False, -1, True, False))
                 if 0 < nb < max_blocks:
+                    sm120_profiles.append((nb, True, nb, True, False))
+            sm120_profiles.append((max_blocks, True, -1, False, False))
+        elif envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD:
+            for nb in range(1, max_blocks + 1):
+                sm120_profiles.append((nb, True, -1, True, False))
+                if nb < max_blocks:
                     sm120_profiles.append((nb, True, nb, True, False))
             sm120_profiles.append((max_blocks, True, -1, False, False))
         if envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE:
@@ -175,6 +190,20 @@ def _warm_attn_res(worker: Worker) -> None:
                     output_norm_eps=eps if apply_output_norm else 0.0,
                     emit_humming_scales=True,
                 )
+                if d2_pre is not None and has_delta:
+                    attn_res_with_mxfp8(
+                        p_pre,
+                        d_pre,
+                        b_pre,
+                        norm_weight,
+                        qk_weight,
+                        output_norm_weight if apply_output_norm else None,
+                        num_blocks=num_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=eps if apply_output_norm else 0.0,
+                        delta2=d2_pre,
+                    )
             else:
                 attn_res(
                     p_pre,
@@ -188,6 +217,240 @@ def _warm_attn_res(worker: Worker) -> None:
                     eps=eps,
                     output_norm_eps=eps if apply_output_norm else 0.0,
                 )
+                if d2_pre is not None and has_delta:
+                    attn_res(
+                        p_pre,
+                        d_pre,
+                        b_pre,
+                        norm_weight,
+                        qk_weight,
+                        output_norm_weight if apply_output_norm else None,
+                        num_blocks=num_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=eps if apply_output_norm else 0.0,
+                        delta2=d2_pre,
+                    )
+
+    if (
+        envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+        and dtype == torch.bfloat16
+        and hidden_size == 7168
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    ):
+        from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+            _ATTN_RES_SM120_DECODE_MAX_BLOCKS,
+            attn_res_with_mxfp8,
+        )
+
+        # Warm the SM120 CUDA-Graph-safe decode regimes:
+        #   - Split-D S=28 (M=1, nb in {0, 2}) and S=14 (M=8, nb in {0, 2}):
+        #     `num_blocks` and `block_write_idx` are runtime ints, so a small
+        #     set of profiles covers every Split-D specialization.
+        #   - Fused S=1 (`_attn_res_7168_kernel`, M=128) for nb in {0, 1}.
+        #   - Stock `_attn_res_kernel` fallback profiles (M=64, nb >= 2) since
+        #     the M=1 warmup loop above dispatches to Split-D S=28 when enabled.
+        decode_max_blocks = min(max_blocks, _ATTN_RES_SM120_DECODE_MAX_BLOCKS)
+        max_warm_m = 128
+        p_dec = torch.zeros((max_warm_m, hidden_size), dtype=dtype, device=device)
+        d_dec = torch.zeros_like(p_dec)
+        b_dec = torch.zeros(
+            (max_warm_m, max_blocks, hidden_size),
+            dtype=dtype,
+            device=device,
+        )
+        # (m, num_blocks, has_delta, block_write_idx,
+        #  apply_output_norm, fuse_mxfp8, humming)
+        dec_profiles: list[tuple[int, int, bool, int, bool, bool, bool]] = []
+        split_specs: tuple[tuple[int, int], ...] = ((1, 2), (8, 2))
+        for m_rep, rep_nb in split_specs:
+            split_core = [
+                (0, False, 0, True),
+                (0, True, -1, True),
+            ]
+            if rep_nb <= decode_max_blocks:
+                split_core.extend(
+                    [
+                        (rep_nb, True, -1, True),
+                        (rep_nb, False, -1, True),
+                        (rep_nb, True, -1, False),
+                    ]
+                )
+                if rep_nb < decode_max_blocks:
+                    split_core.append((rep_nb, True, rep_nb, True))
+            for nb, has_delta, write_idx, apply_norm in dict.fromkeys(split_core):
+                dec_profiles.append(
+                    (m_rep, nb, has_delta, write_idx, apply_norm, False, False)
+                )
+                if apply_norm:
+                    dec_profiles.append(
+                        (m_rep, nb, has_delta, write_idx, True, True, False)
+                    )
+                    if nb > 0 and write_idx == -1:
+                        dec_profiles.append(
+                            (m_rep, nb, has_delta, write_idx, True, True, True)
+                        )
+        # Fused S=1 (`_attn_res_7168_kernel`, M=128) is only selected for nb in {0, 1}.
+        dec_profiles.append((128, 0, False, 0, True, True, False))
+        dec_profiles.append((128, 0, True, -1, True, True, False))
+        if decode_max_blocks >= 1:
+            dec_profiles.append((128, 1, True, -1, True, True, False))
+            dec_profiles.append((128, 1, False, -1, True, True, False))
+            dec_profiles.append((128, 1, True, -1, True, True, True))
+            dec_profiles.append((128, 1, False, -1, True, True, True))
+            if decode_max_blocks > 1:
+                dec_profiles.append((128, 1, True, 1, True, True, False))
+        # Warm stock `_attn_res_kernel` fallback profiles for B > 13 / nb >= 2.
+        for nb, has_delta, write_idx, apply_norm in get_attn_res_triton_warmup_profiles(
+            decode_max_blocks
+        ):
+            dec_profiles.append(
+                (64, nb, has_delta, write_idx, apply_norm, False, False)
+            )
+
+        for (
+            m_rep,
+            num_blocks,
+            has_delta,
+            block_write_idx,
+            apply_output_norm,
+            fuse_mxfp8,
+            humming,
+        ) in schedule_warmup_items_for_rank(
+            tuple(dict.fromkeys(dec_profiles)),
+            weight_fn=estimate_shape_compile_weight,
+        ):
+            p_slice = p_dec[:m_rep]
+            d_slice = d_dec[:m_rep] if has_delta else None
+            b_slice = b_dec[:m_rep]
+            if fuse_mxfp8:
+                attn_res_with_mxfp8(
+                    p_slice,
+                    d_slice,
+                    b_slice,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                    emit_humming_scales=humming,
+                )
+            else:
+                attn_res(
+                    p_slice,
+                    d_slice,
+                    b_slice,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight if apply_output_norm else None,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=eps if apply_output_norm else 0.0,
+                )
+
+    if (
+        envs.VLLM_KIMI_K3_SM120_SP_AG_MXFP8
+        and dtype == torch.bfloat16
+        and hidden_size == 7168
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+            _ATTN_RES_SM120_DECODE_MAX_BLOCKS,
+            attn_res_packed_mxfp8,
+        )
+        from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+            pack_mxfp8_rows_i32,
+            packed_mxfp8_i32_cols,
+            unpack_sp_mxfp8_swizzled,
+        )
+
+        decode_max_blocks = min(max_blocks, _ATTN_RES_SM120_DECODE_MAX_BLOCKS)
+        max_warm_m = 128
+        p_sp = torch.zeros((max_warm_m, hidden_size), dtype=dtype, device=device)
+        d_sp = torch.zeros_like(p_sp)
+        b_sp = torch.zeros(
+            (max_warm_m, max_blocks, hidden_size),
+            dtype=dtype,
+            device=device,
+        )
+
+        extra_modes: list[tuple[int, bool]] = [(0, False)]
+        dsa_cfg = getattr(config, "dsa_config", None)
+        if dsa_cfg is not None:
+            wkv_dim = int(dsa_cfg.index_head_dim) + int(dsa_cfg.index_num_heads)
+            if wkv_dim > 0 and wkv_dim % 8 == 0:
+                extra_modes.append((wkv_dim, True))
+
+        # (m, num_blocks, has_delta, block_write_idx, extra_cols, emit_bf16)
+        sp_profiles: list[tuple[int, int, bool, int, int, bool]] = []
+        for extra_cols, emit_bf16 in extra_modes:
+            for m_rep in (1, 8):
+                sp_profiles.append((m_rep, 0, False, 0, extra_cols, emit_bf16))
+                sp_profiles.append((m_rep, 0, True, -1, extra_cols, emit_bf16))
+                if decode_max_blocks >= 2:
+                    sp_profiles.append((m_rep, 2, True, -1, extra_cols, emit_bf16))
+                    if decode_max_blocks > 2:
+                        sp_profiles.append((m_rep, 2, True, 2, extra_cols, emit_bf16))
+            # Fused S=1 (`_attn_res_7168_kernel`): nb=0 (m>64) and nb=1 (m>=6).
+            sp_profiles.append((128, 0, False, 0, extra_cols, emit_bf16))
+            sp_profiles.append((128, 0, True, -1, extra_cols, emit_bf16))
+            if decode_max_blocks >= 1:
+                sp_profiles.append((8, 1, True, -1, extra_cols, emit_bf16))
+                if decode_max_blocks > 1:
+                    sp_profiles.append((8, 1, True, 1, extra_cols, emit_bf16))
+            # Generic `_attn_res_kernel` packed fallback for nb>=2, m>32.
+            for nb in range(2, decode_max_blocks + 1):
+                sp_profiles.append((64, nb, True, -1, extra_cols, emit_bf16))
+                if nb < decode_max_blocks:
+                    sp_profiles.append((64, nb, True, nb, extra_cols, emit_bf16))
+
+        for (
+            m_rep,
+            num_blocks,
+            has_delta,
+            block_write_idx,
+            extra_cols,
+            emit_bf16,
+        ) in schedule_warmup_items_for_rank(
+            tuple(dict.fromkeys(sp_profiles)),
+            weight_fn=estimate_shape_compile_weight,
+        ):
+            attn_res_packed_mxfp8(
+                p_sp[:m_rep],
+                d_sp[:m_rep] if has_delta else None,
+                b_sp[:m_rep],
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=eps,
+                extra_bf16_cols=extra_cols,
+                emit_bf16_out=emit_bf16,
+            )
+
+        # Warm unpack + F8_128x4 swizzle kernel for each active packed width.
+        for extra_cols, _ in extra_modes:
+            cols_i32 = packed_mxfp8_i32_cols(hidden_size, extra_cols)
+            gathered_dummy = torch.zeros(
+                (16, cols_i32), dtype=torch.int32, device=device
+            )
+            unpack_sp_mxfp8_swizzled(
+                gathered_dummy,
+                8,
+                hidden_size,
+                dtype,
+                extra_bf16_cols=extra_cols,
+            )
+        if envs.VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT:
+            pack_mxfp8_rows_i32(p_sp[:8])
 
 
 def _warm_routed_norm_mxfp8(worker: Worker) -> None:
@@ -223,6 +486,115 @@ def _warm_routed_norm_mxfp8(worker: Worker) -> None:
     x = torch.zeros((128, k), dtype=dtype, device=device)
     w = torch.ones((k,), dtype=dtype, device=device)
     rms_norm_mxfp8_swizzled(x, w, eps)
+
+
+def _warm_situ_and_mul_mxfp8_swizzled(worker: Worker) -> None:
+    """Warm `_situ_and_mul_mxfp8_swizzled_kernel` (and shared
+    `_quantize_mxfp8_rows_swizzled_kernel`) for eligible SM12x Kimi-K3 layers
+    so `_SITU_SWIZZLED_WARMED_KEYS` and `_SWIZZLED_QUANT_WARMED_KEYS` are
+    populated ahead of CUDA Graph warmup and capture (`#67` Rule #3)."""
+    if (
+        not envs.VLLM_PREFILL_QUANT_FUSION
+        or envs.VLLM_BATCH_INVARIANT
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+    ):
+        return
+    dtype = worker.model_config.dtype
+    if dtype != torch.bfloat16:
+        return
+    get_model = getattr(worker, "get_model", None)
+    model = get_model() if callable(get_model) else None
+    if model is None:
+        return
+
+    from vllm.model_executor.layers.activation import SituAndMul
+
+    warm_situ = bool(envs.VLLM_SHARED_EXPERTS_SILU_MXFP8)
+    pad_k_enabled = bool(envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K)
+    situ_profiles: list[tuple[int, int, float, float | None]] = []
+    quant_ks: list[int] = []
+
+    for mod in model.modules():
+        if (
+            warm_situ
+            and getattr(mod, "_can_fuse_down_proj_mxfp8", False)
+            and getattr(mod, "gemm_rs_ar", None) is None
+            and isinstance(getattr(mod, "act_fn", None), SituAndMul)
+        ):
+            down_proj = getattr(mod, "down_proj", None)
+            n_val = getattr(down_proj, "input_size_per_partition", None)
+            if n_val is None:
+                gate_up = getattr(mod, "gate_up_proj", None)
+                gu_out = getattr(gate_up, "output_size_per_partition", None)
+                if gu_out is not None and int(gu_out) % 2 == 0:
+                    n_val = int(gu_out) // 2
+            if n_val is None:
+                weight = getattr(down_proj, "weight", None)
+                if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+                    n_val = int(weight.shape[1])
+            if n_val is not None:
+                n = int(n_val)
+                raw_padded_k = int(getattr(mod, "_down_proj_padded_k", 0) or 0)
+                padded_k_mxfp8 = raw_padded_k > 0 and pad_k_enabled
+                if raw_padded_k == 0 or padded_k_mxfp8:
+                    fused_padded_w = raw_padded_k if padded_k_mxfp8 else 0
+                    padded_n = fused_padded_w if fused_padded_w > 0 else n
+                    if (
+                        n > 0
+                        and n % 32 == 0
+                        and padded_n >= n
+                        and padded_n % 128 == 0
+                        and (padded_k_mxfp8 or n % 128 == 0)
+                    ):
+                        act_fn = mod.act_fn
+                        beta = float(act_fn.beta)
+                        lin_beta = (
+                            None
+                            if act_fn.linear_beta is None
+                            else float(act_fn.linear_beta)
+                        )
+                        situ_profiles.append((n, fused_padded_w, beta, lin_beta))
+        if getattr(mod, "_can_share_mxfp8_input", False):
+            down_proj = getattr(mod, "routed_expert_down_proj", None)
+            k_val = getattr(down_proj, "input_size_per_partition", None)
+            if k_val is None:
+                weight = getattr(down_proj, "weight", None)
+                if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+                    k_val = int(weight.shape[1])
+            if k_val is None:
+                k_val = getattr(worker.model_config.hf_text_config, "hidden_size", None)
+            if k_val is not None:
+                k = int(k_val)
+                if k > 0 and k % 128 == 0:
+                    quant_ks.append(k)
+
+    unique_situ = tuple(dict.fromkeys(situ_profiles))
+    unique_ks = tuple(dict.fromkeys(quant_ks))
+    if not unique_situ and not unique_ks:
+        return
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        quantize_mxfp8_rows_swizzled,
+        situ_and_mul_mxfp8_swizzled,
+    )
+
+    device = getattr(worker, "device", None) or torch.device("cuda")
+    for n, fused_padded_w, beta, lin_beta in schedule_warmup_items_for_rank(
+        unique_situ,
+        weight_fn=estimate_shape_compile_weight,
+    ):
+        x = torch.zeros((8, 2 * n), dtype=dtype, device=device)
+        situ_and_mul_mxfp8_swizzled(
+            x,
+            beta=beta,
+            linear_beta=lin_beta,
+            padded_width=fused_padded_w,
+        )
+
+    for k in unique_ks:
+        x = torch.zeros((8, k), dtype=dtype, device=device)
+        quantize_mxfp8_rows_swizzled(x)
 
 
 def _warm_recurrent_kda(
@@ -492,4 +864,5 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
 
     _warm_attn_res(worker)
     _warm_routed_norm_mxfp8(worker)
+    _warm_situ_and_mul_mxfp8_swizzled(worker)
     _warm_recurrent_kda(layer, worker.model_config.dtype)

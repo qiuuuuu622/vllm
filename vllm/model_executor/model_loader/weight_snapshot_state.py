@@ -12,6 +12,74 @@ from torch import nn
 _MISSING = object()
 
 
+def _resolve_symm_mem_types() -> tuple[type, ...]:
+    resolved: list[type] = []
+    for mod_name, attr_name in (
+        ("torch._C._distributed_c10d", "_SymmetricMemory"),
+        ("torch.distributed._symmetric_memory", "_SymmetricMemory"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[attr_name])
+            cls = getattr(mod, attr_name, None)
+            if isinstance(cls, type) and cls not in resolved:
+                resolved.append(cls)
+        except Exception:
+            continue
+    return tuple(resolved)
+
+
+_SYMM_MEM_TYPES: tuple[type, ...] = _resolve_symm_mem_types()
+
+
+def _is_symm_mem_handle(obj: Any) -> bool:
+    return bool(_SYMM_MEM_TYPES) and isinstance(obj, _SYMM_MEM_TYPES)
+
+
+def _is_excluded_runtime_object(value: Any) -> bool:
+    """Skip distributed communicators, IPC/symmetric-memory handles, and
+    explicitly excluded process-local runtime state.
+
+    These objects hold live GPU virtual addresses (peer pointer tables,
+    NVLS/MNNVL IPC peer buffers, Lamport counters) that are invalid in later
+    processes and would cause Xid-31 illegal memory accesses if restored.
+    """
+    cls = type(value)
+    if getattr(cls, "_exclude_from_weight_snapshot", False):
+        return True
+    mod = getattr(cls, "__module__", "") or ""
+    if (
+        mod == "vllm.distributed"
+        or mod.startswith("vllm.distributed.")
+        or mod == "torch.distributed"
+        or mod.startswith("torch.distributed.")
+        or mod.startswith("torch._C._distributed_")
+    ):
+        return True
+    return _is_symm_mem_handle(value)
+
+
+def _attrs_hold_symm_mem(attrs: list[tuple[str, Any]]) -> bool:
+    """True when an object directly owns a PyTorch symmetric-memory handle."""
+    if not _SYMM_MEM_TYPES:
+        return False
+    for _, item in attrs:
+        if _is_symm_mem_handle(item):
+            return True
+        if isinstance(item, (list, tuple)):
+            for elem in item:
+                if _is_symm_mem_handle(elem):
+                    return True
+                if isinstance(elem, (list, tuple)) and any(
+                    _is_symm_mem_handle(sub) for sub in elem
+                ):
+                    return True
+        elif isinstance(item, dict) and any(
+            _is_symm_mem_handle(val) for val in item.values()
+        ):
+            return True
+    return False
+
+
 class SnapshotState(NamedTuple):
     tensors: dict[str, torch.Tensor]
     scales: dict[str, dict[str, float]]
@@ -72,7 +140,12 @@ def _walk(
             if isinstance(index, (str, int)):
                 yield from _walk(item, f"{key}[{index!r}]", depth - 1, seen)
     else:
-        for attr, item in _iter_attrs(value):
+        if _is_excluded_runtime_object(value):
+            return
+        attrs = list(_iter_attrs(value))
+        if _attrs_hold_symm_mem(attrs):
+            return
+        for attr, item in attrs:
             yield from _walk(item, f"{key}.{attr}", depth - 1, seen)
 
 

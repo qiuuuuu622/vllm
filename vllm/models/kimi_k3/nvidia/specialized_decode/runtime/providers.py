@@ -17,6 +17,7 @@ from ..cutedsl.dsa.attn_ds import TOPK
 from ..cutedsl.dsa.index import DIM, HEADS
 from ..cutedsl.dsa.prepared import QUERY_HEADS, PreparedDsa, dsa_on_flashinfer
 from ..cutedsl.gemm.decode import DecodeProjection
+from ..cutedsl.gemm.policy import resolve_projection_policies
 from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.mla.balanced import BalancedMla
 from ..cutedsl.mla.dcp import DcpBox, resolve_partials
@@ -150,19 +151,11 @@ def wide_caps(
     return caps
 
 
-def projection_policies(tp, rows, batches):
+def projection_policies(tp, rows, batches, *, k=None, policy=None):
     """Split-K (M tile, N tile, split, stages) per execution rows' next tested bin
-    (wider batches: 64-row N tiles)."""
-    policies = {}
-    for batch in batches:
-        n = next((b for b in (8, 16, 32) if batch <= b), 64)
-        if rows == 6288 and (tp == 8 or n > 8):
-            tactic = (64, 64, 1, 6) if n == 64 else (128, n, 2, 5 if n == 32 else 6)
-        else:  # TP16 KDA B64: a sixth stage, -0.7 us per layer in the KDA chain
-            stages = {8: 8, 16: 10, 32: 8, 64: 6 if rows == 3216 else 5}[n]
-            tactic = (64, n, 4 if n == 8 else 2, stages)
-        policies[batch] = tactic
-    return policies
+    (wider batches: 64-row N tiles), with opt-in B300 overrides via
+    `VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY` (default empty: stock tactics)."""
+    return resolve_projection_policies(tp, rows, batches, k=k, policy=policy)
 
 
 def scratch(runtime, name, shape, dtype=torch.bfloat16):
@@ -213,7 +206,7 @@ class Attention:
         # The rows of wide steps this layer's projection and core take (verify rows).
         self.wide = tuple(runtime.wide_batches(kind))
         batches = (*runtime.batches, *self.wide)
-        policies = projection_policies(tp, pitch, batches)
+        policies = projection_policies(tp, pitch, batches, k=weight.shape[1])
         self.projection = DecodeProjection(weight, batches, policies)
         self.core: Any  # PreparedKda, PreparedMla or PreparedDsa
         if kind == "dsa":

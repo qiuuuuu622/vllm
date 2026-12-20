@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass
 from typing import Any
 
 import cuda.bindings.driver as cuda
@@ -17,6 +19,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
@@ -51,6 +54,161 @@ _WIDE_FLAT_WARPS = _WIDE_FLAT_THREADS // 32  # 14 full warps
 _WIDE_FLAT_SUBGROUPS = 4  # 4 * 112 = 448 threads -> 112 shard vectors (896 BF16)
 _WIDE_FLAT_SHARD_VECTORS = 112
 _WIDE_FLAT_SMEM_FLOATS = 2 * _WIDE_FLAT_SUBGROUPS * VEC_BF16 * _WIDE_FLAT_SHARD_VECTORS
+_SYMM_SLAB_ALIGN = 4096
+
+_TORCH_TO_CUTLASS_DTYPE = {
+    torch.bfloat16: BFloat16,
+    torch.float32: Float32,
+    torch.int32: Int32,
+    torch.int64: Int64,
+    torch.uint32: Uint32,
+}
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _torch_to_cutlass_dtype(dtype: torch.dtype):
+    try:
+        return _TORCH_TO_CUTLASS_DTYPE[dtype]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported tensor dtype for CuTe compile: {dtype}") from exc
+
+
+def _make_fake_row_major(
+    dtype,
+    shape: tuple[Any, ...],
+    *,
+    assumed_align: int = 16,
+):
+    stride_order = tuple(reversed(range(len(shape))))
+    return make_fake_compact_tensor(
+        dtype,
+        shape,
+        stride_order=stride_order,
+        assumed_align=assumed_align,
+    )
+
+
+def _workspace_shape_signature(
+    latent_output: torch.Tensor,
+    routed_workspace: torch.Tensor,
+    routed_flags: torch.Tensor,
+    shared_output: torch.Tensor,
+    shared_workspace: torch.Tensor,
+    shared_flags: torch.Tensor,
+    shared_peer_ptrs: torch.Tensor,
+) -> tuple[Any, ...]:
+    return (
+        tuple(latent_output.shape),
+        tuple(routed_workspace.view(torch.bfloat16).shape),
+        (routed_flags.dtype, tuple(routed_flags.shape)),
+        tuple(shared_output.shape),
+        tuple(shared_workspace.shape),
+        (shared_flags.dtype, tuple(shared_flags.shape)),
+        (shared_peer_ptrs.dtype, tuple(shared_peer_ptrs.shape)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PooledSymmetricWorkspaces:
+    """Single-rendezvous symmetric slab backing routed, shared, and mailbox buffers."""
+
+    slab: torch.Tensor
+    symm_mem_handle: Any
+    routed_workspace: torch.Tensor
+    routed_bytes_per_buffer: int
+    routed_multicast_ptr: int
+    shared_workspace: torch.Tensor
+    shared_peer_ptrs: torch.Tensor
+    mailbox: torch.Tensor | None = None
+    mailbox_multicast_ptr: int | None = None
+
+
+def allocate_pooled_symmetric_workspaces(
+    *,
+    group: dist.ProcessGroup,
+    tp_size: int,
+    latent_dim: int,
+    hidden_dim: int,
+    max_m: int,
+    device: torch.device,
+    include_mailbox: bool = True,
+) -> PooledSymmetricWorkspaces:
+    """Pool routed, shared, and optional mailbox workspaces into one rendezvous.
+
+    All sub-regions share the identical 0x80000000 Lamport sentinel bit pattern
+    (FP32 -0.0 == int32 -0x80000000) and are 4096-byte aligned so TMA/NVLS/CuTe
+    alignment (16/32 B) and cache-line isolation hold strictly across regions.
+    """
+    validate_shape(tp_size=tp_size, latent_dim=latent_dim, hidden_dim=hidden_dim)
+    shard_dim = hidden_dim // tp_size
+    routed_bytes_per_buffer = max_m * tp_size * latent_dim * 2
+    routed_bytes = LAMPORT_GENERATIONS * routed_bytes_per_buffer
+    shared_bytes = LAMPORT_GENERATIONS * max_m * tp_size * shard_dim * 2
+    mailbox_bytes = max_m * hidden_dim * 2 if include_mailbox else 0
+
+    routed_offset = 0
+    shared_offset = _align_up(routed_bytes, _SYMM_SLAB_ALIGN)
+    mailbox_offset = _align_up(shared_offset + shared_bytes, _SYMM_SLAB_ALIGN)
+    total_bytes = _align_up(mailbox_offset + mailbox_bytes, _SYMM_SLAB_ALIGN)
+
+    slab = symm_mem.empty(total_bytes, dtype=torch.uint8, device=device)
+    handle = symm_mem.rendezvous(slab, group)
+    if handle.buffer_size < total_bytes:
+        raise RuntimeError("latent MoE tail symmetric workspace is too small")
+    multicast_ptr = handle.multicast_ptr
+    if multicast_ptr is None or multicast_ptr == 0:
+        raise RuntimeError("routed NVLS multicast mapping is unavailable")
+    base_multicast_ptr = int(multicast_ptr)
+
+    # One memset initializes all Lamport generations across every pooled region.
+    slab.view(torch.int32).fill_(-0x80000000)
+
+    routed_workspace = slab[routed_offset : routed_offset + routed_bytes].view(
+        torch.float32
+    )
+    shared_workspace = (
+        slab[shared_offset : shared_offset + shared_bytes]
+        .view(torch.bfloat16)
+        .view(LAMPORT_GENERATIONS, max_m, tp_size, shard_dim)
+    )
+    peer_base_ptrs = [
+        handle.get_buffer(peer, (total_bytes,), torch.uint8).data_ptr()
+        for peer in range(tp_size)
+    ]
+    if any(pointer == 0 for pointer in peer_base_ptrs):
+        raise RuntimeError("shared LSA peer mapping is unavailable")
+    shared_peer_ptrs = torch.tensor(
+        [pointer + shared_offset for pointer in peer_base_ptrs],
+        dtype=torch.int64,
+        device=device,
+    )
+    mailbox = (
+        slab[mailbox_offset : mailbox_offset + mailbox_bytes]
+        .view(torch.bfloat16)
+        .view(1, max_m, hidden_dim)
+        if include_mailbox
+        else None
+    )
+    mailbox_multicast_ptr = (
+        base_multicast_ptr + mailbox_offset if include_mailbox else None
+    )
+
+    torch.accelerator.synchronize(device)
+    dist.barrier(group=group, device_ids=[device.index])
+    return PooledSymmetricWorkspaces(
+        slab=slab,
+        symm_mem_handle=handle,
+        routed_workspace=routed_workspace,
+        routed_bytes_per_buffer=routed_bytes_per_buffer,
+        routed_multicast_ptr=base_multicast_ptr + routed_offset,
+        shared_workspace=shared_workspace,
+        shared_peer_ptrs=shared_peer_ptrs,
+        mailbox=mailbox,
+        mailbox_multicast_ptr=mailbox_multicast_ptr,
+    )
 
 
 def _make_top16_bf16_finalize_asm() -> str:
@@ -1449,6 +1607,7 @@ def _wide_flat_compile_key(
     max_m: int,
     max_token_ctas: int,
     fp32_internal: bool,
+    workspace_signature: tuple[Any, ...],
 ):
     return (
         torch.accelerator.current_device_index(),
@@ -1459,6 +1618,55 @@ def _wide_flat_compile_key(
         max_m,
         max_token_ctas,
         fp32_internal,
+        workspace_signature,
+    )
+
+
+def _wide_flat_compile_args(
+    *,
+    latent_dim: int,
+    hidden_dim: int,
+    max_m: int,
+    latent_output: torch.Tensor,
+    routed_workspace: torch.Tensor,
+    routed_flags: torch.Tensor,
+    shared_output: torch.Tensor,
+    shared_workspace: torch.Tensor,
+    shared_flags: torch.Tensor,
+    shared_peer_ptrs: torch.Tensor,
+):
+    """Symbolic AOT-cacheable arguments matching `_wide_flat_runtime_args` ABI."""
+    return (
+        _make_fake_row_major(BFloat16, (cute.sym_int32(), latent_dim), assumed_align=16),
+        _make_fake_row_major(BFloat16, (latent_dim,), assumed_align=16),
+        _make_fake_row_major(BFloat16, tuple(latent_output.shape), assumed_align=16),
+        _make_fake_row_major(
+            BFloat16,
+            tuple(routed_workspace.view(torch.bfloat16).shape),
+            assumed_align=16,
+        ),
+        _make_fake_row_major(
+            _torch_to_cutlass_dtype(routed_flags.dtype),
+            tuple(routed_flags.shape),
+            assumed_align=16,
+        ),
+        Int64(0),
+        _make_fake_row_major(BFloat16, (cute.sym_int32(), hidden_dim), assumed_align=16),
+        _make_fake_row_major(BFloat16, tuple(shared_output.shape), assumed_align=16),
+        _make_fake_row_major(BFloat16, tuple(shared_workspace.shape), assumed_align=16),
+        _make_fake_row_major(
+            _torch_to_cutlass_dtype(shared_flags.dtype),
+            tuple(shared_flags.shape),
+            assumed_align=16,
+        ),
+        _make_fake_row_major(
+            _torch_to_cutlass_dtype(shared_peer_ptrs.dtype),
+            tuple(shared_peer_ptrs.shape),
+            assumed_align=16,
+        ),
+        Int32(max_m),
+        Float32(0.0),
+        make_fake_stream(),
     )
 
 
@@ -1505,14 +1713,24 @@ def compile_wide_flat_kernel(
     latent_output: torch.Tensor,
     routed_workspace: torch.Tensor,
     routed_flags: torch.Tensor,
-    routed_multicast_ptr: int,
+    routed_multicast_ptr: int = 0,
     shared_output: torch.Tensor,
     shared_workspace: torch.Tensor,
     shared_flags: torch.Tensor,
     shared_peer_ptrs: torch.Tensor,
-    rms_eps: float,
+    rms_eps: float = 0.0,
     fp32_internal: bool,
 ) -> None:
+    del routed_multicast_ptr, rms_eps
+    ws_sig = _workspace_shape_signature(
+        latent_output,
+        routed_workspace,
+        routed_flags,
+        shared_output,
+        shared_workspace,
+        shared_flags,
+        shared_peer_ptrs,
+    )
     key = _wide_flat_compile_key(
         rank,
         tp_size,
@@ -1521,13 +1739,11 @@ def compile_wide_flat_kernel(
         max_m,
         max_token_ctas,
         fp32_internal,
+        ws_sig,
     )
     if key in _WIDE_FLAT_COMPILED:
         return
     device = latent_output.device
-    latent = torch.empty((max_m, latent_dim), dtype=torch.bfloat16, device=device)
-    gamma = torch.empty((latent_dim,), dtype=torch.bfloat16, device=device)
-    shared = torch.empty((max_m, hidden_dim), dtype=torch.bfloat16, device=device)
     kernel = WideFlatAllReduceRMSNormWithReduceScatter(
         rank=rank,
         tp_size=tp_size,
@@ -1537,23 +1753,27 @@ def compile_wide_flat_kernel(
         max_token_ctas=max_token_ctas,
         fp32_internal=fp32_internal,
     )
-    _WIDE_FLAT_COMPILED[key] = cute.compile(
-        kernel,
-        *_wide_flat_runtime_args(
-            latent,
-            gamma,
-            latent_output,
-            routed_workspace,
-            routed_flags,
-            routed_multicast_ptr,
-            shared,
-            shared_output,
-            shared_workspace,
-            shared_flags,
-            shared_peer_ptrs,
-            rms_eps,
-        ),
+    device_ctx = (
+        torch.accelerator.device_index(device.index)
+        if device.index is not None
+        else contextlib.nullcontext()
     )
+    with device_ctx:
+        _WIDE_FLAT_COMPILED[key] = cute.compile(
+            kernel,
+            *_wide_flat_compile_args(
+                latent_dim=latent_dim,
+                hidden_dim=hidden_dim,
+                max_m=max_m,
+                latent_output=latent_output,
+                routed_workspace=routed_workspace,
+                routed_flags=routed_flags,
+                shared_output=shared_output,
+                shared_workspace=shared_workspace,
+                shared_flags=shared_flags,
+                shared_peer_ptrs=shared_peer_ptrs,
+            ),
+        )
 
 
 def launch_wide_flat(
@@ -1596,6 +1816,15 @@ def launch_wide_flat(
         rms_eps=rms_eps,
         fp32_internal=fp32_internal,
     )
+    ws_sig = _workspace_shape_signature(
+        latent_output,
+        routed_workspace,
+        routed_flags,
+        shared_output,
+        shared_workspace,
+        shared_flags,
+        shared_peer_ptrs,
+    )
     _WIDE_FLAT_COMPILED[
         _wide_flat_compile_key(
             rank,
@@ -1605,6 +1834,7 @@ def launch_wide_flat(
             max_m,
             max_token_ctas,
             fp32_internal,
+            ws_sig,
         )
     ](
         *_wide_flat_runtime_args(
@@ -1638,6 +1868,7 @@ def _compile_key(
     fp32_internal: bool,
     include_reduce_scatter: bool,
     include_routed: bool,
+    workspace_signature: tuple[Any, ...],
     *,
     top_k: int,
 ):
@@ -1652,7 +1883,42 @@ def _compile_key(
         fp32_internal,
         include_reduce_scatter,
         include_routed,
+        workspace_signature,
         top_k,
+    )
+
+
+def _compile_args(
+    *,
+    latent_dim: int,
+    hidden_dim: int,
+    max_m: int,
+    top_k: int,
+    latent_output: torch.Tensor,
+    routed_workspace: torch.Tensor,
+    routed_flags: torch.Tensor,
+    shared_output: torch.Tensor,
+    shared_workspace: torch.Tensor,
+    shared_flags: torch.Tensor,
+    shared_peer_ptrs: torch.Tensor,
+):
+    """Symbolic AOT-cacheable arguments matching `_runtime_args` ABI."""
+    cols = max(top_k, 1)
+    return (
+        *_wide_flat_compile_args(
+            latent_dim=latent_dim,
+            hidden_dim=hidden_dim,
+            max_m=max_m,
+            latent_output=latent_output,
+            routed_workspace=routed_workspace,
+            routed_flags=routed_flags,
+            shared_output=shared_output,
+            shared_workspace=shared_workspace,
+            shared_flags=shared_flags,
+            shared_peer_ptrs=shared_peer_ptrs,
+        ),
+        _make_fake_row_major(BFloat16, (cute.sym_int32(), cols), assumed_align=16),
+        _make_fake_row_major(Int32, (cute.sym_int32(), cols), assumed_align=16),
     )
 
 
@@ -1704,18 +1970,28 @@ def compile_kernel(
     latent_output: torch.Tensor,
     routed_workspace: torch.Tensor,
     routed_flags: torch.Tensor,
-    routed_multicast_ptr: int,
+    routed_multicast_ptr: int = 0,
     shared_output: torch.Tensor,
     shared_workspace: torch.Tensor,
     shared_flags: torch.Tensor,
     shared_peer_ptrs: torch.Tensor,
-    rms_eps: float,
+    rms_eps: float = 0.0,
     fp32_internal: bool,
     include_reduce_scatter: bool = True,
     include_routed: bool = True,
     top_k: int = 0,
 ) -> None:
-    """Compile the rank/M specialization without retaining caller tensors."""
+    """Compile the rank/M specialization with pure-symbolic fake arguments."""
+    del routed_multicast_ptr, rms_eps
+    ws_sig = _workspace_shape_signature(
+        latent_output,
+        routed_workspace,
+        routed_flags,
+        shared_output,
+        shared_workspace,
+        shared_flags,
+        shared_peer_ptrs,
+    )
     key = _compile_key(
         rank,
         tp_size,
@@ -1726,19 +2002,12 @@ def compile_kernel(
         fp32_internal,
         include_reduce_scatter,
         include_routed,
+        ws_sig,
         top_k=top_k,
     )
     if key in _COMPILED:
         return
     device = latent_output.device
-    latent_rows = max_m * max(top_k, 1)
-    latent = torch.empty((latent_rows, latent_dim), dtype=torch.bfloat16, device=device)
-    expert_weights = torch.empty(
-        (max_m, max(top_k, 1)), dtype=torch.bfloat16, device=device
-    )
-    expanded_idx = torch.empty((max_m, max(top_k, 1)), dtype=torch.int32, device=device)
-    gamma = torch.empty((latent_dim,), dtype=torch.bfloat16, device=device)
-    shared = torch.empty((max_m, hidden_dim), dtype=torch.bfloat16, device=device)
     kernel = AllReduceRMSNormWithReduceScatterEarlyExit(
         rank=rank,
         tp_size=tp_size,
@@ -1751,25 +2020,28 @@ def compile_kernel(
         include_routed=include_routed,
         top_k=top_k,
     )
-    _COMPILED[key] = cute.compile(
-        kernel,
-        *_runtime_args(
-            latent,
-            gamma,
-            latent_output,
-            routed_workspace,
-            routed_flags,
-            routed_multicast_ptr,
-            shared,
-            shared_output,
-            shared_workspace,
-            shared_flags,
-            shared_peer_ptrs,
-            rms_eps,
-            expert_weights=expert_weights,
-            expanded_idx_to_permuted_idx=expanded_idx,
-        ),
+    device_ctx = (
+        torch.accelerator.device_index(device.index)
+        if device.index is not None
+        else contextlib.nullcontext()
     )
+    with device_ctx:
+        _COMPILED[key] = cute.compile(
+            kernel,
+            *_compile_args(
+                latent_dim=latent_dim,
+                hidden_dim=hidden_dim,
+                max_m=max_m,
+                top_k=top_k,
+                latent_output=latent_output,
+                routed_workspace=routed_workspace,
+                routed_flags=routed_flags,
+                shared_output=shared_output,
+                shared_workspace=shared_workspace,
+                shared_flags=shared_flags,
+                shared_peer_ptrs=shared_peer_ptrs,
+            ),
+        )
 
 
 def launch(
@@ -1820,6 +2092,15 @@ def launch(
         include_routed=include_routed,
         top_k=top_k,
     )
+    ws_sig = _workspace_shape_signature(
+        latent_output,
+        routed_workspace,
+        routed_flags,
+        shared_output,
+        shared_workspace,
+        shared_flags,
+        shared_peer_ptrs,
+    )
     _COMPILED[
         _compile_key(
             rank,
@@ -1831,6 +2112,7 @@ def launch(
             fp32_internal,
             include_reduce_scatter,
             include_routed,
+            ws_sig,
             top_k=top_k,
         )
     ](
@@ -1870,6 +2152,7 @@ class CollectiveKernel:
         fp32_internal: bool,
         top_k: int = 0,
         wide_flat_min_m: int = 0,
+        pooled_workspaces: PooledSymmetricWorkspaces | None = None,
     ) -> None:
         validate_shape(
             tp_size=tp_size,
@@ -1917,29 +2200,26 @@ class CollectiveKernel:
         else:
             self._wide_flat_token_ctas = 0
 
-        bytes_per_routed_buffer = max_m * tp_size * latent_dim * 2
-        routed_bytes = LAMPORT_GENERATIONS * bytes_per_routed_buffer
-        self._routed_workspace = symm_mem.empty(
-            routed_bytes // 4,
-            dtype=torch.float32,
-            device=device,
-        )
-        self._routed_symm_mem = symm_mem.rendezvous(self._routed_workspace, group)
-        self._routed_workspace.fill_(-0.0)
-        actual_bytes_per_buffer = (
-            self._routed_symm_mem.buffer_size // LAMPORT_GENERATIONS // 16 * 16
-        )
-        if actual_bytes_per_buffer < bytes_per_routed_buffer:
-            raise RuntimeError("routed symmetric workspace is too small")
+        if pooled_workspaces is None:
+            pooled_workspaces = allocate_pooled_symmetric_workspaces(
+                group=group,
+                tp_size=tp_size,
+                latent_dim=latent_dim,
+                hidden_dim=hidden_dim,
+                max_m=max_m,
+                device=device,
+                include_mailbox=False,
+            )
+        self._pooled_workspaces = pooled_workspaces
+        self._routed_workspace = pooled_workspaces.routed_workspace
+        self._routed_symm_mem = pooled_workspaces.symm_mem_handle
+        actual_bytes_per_buffer = pooled_workspaces.routed_bytes_per_buffer // 16 * 16
         self._routed_flags = torch.tensor(
             [0, 2, actual_bytes_per_buffer, 0, 0, 0, 0, 0, 0],
             dtype=torch.uint32,
             device=device,
         )
-        routed_multicast_ptr = self._routed_symm_mem.multicast_ptr
-        if routed_multicast_ptr is None or routed_multicast_ptr == 0:
-            raise RuntimeError("routed NVLS multicast mapping is unavailable")
-        self._routed_multicast_ptr = int(routed_multicast_ptr)
+        self._routed_multicast_ptr = pooled_workspaces.routed_multicast_ptr
 
         self._latent_output = torch.empty(
             (max_m, latent_dim), dtype=torch.bfloat16, device=device
@@ -1951,78 +2231,35 @@ class CollectiveKernel:
         shard_end = shard_start + self.shard_dim
         self._shared_shard = self._shared_output[:, shard_start:shard_end]
 
-        self._shared_workspace = symm_mem.empty(
-            (LAMPORT_GENERATIONS, max_m, tp_size, self.shard_dim),
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        self._shared_symm_mem = symm_mem.rendezvous(self._shared_workspace, group)
-        self._shared_workspace.view(torch.int32).fill_(-0x80000000)
+        self._shared_workspace = pooled_workspaces.shared_workspace
+        self._shared_symm_mem = pooled_workspaces.symm_mem_handle
         self._shared_flags = torch.zeros(12, dtype=torch.int32, device=device)
         self._shared_flags[1] = 1
         self._shared_flags[2] = max_m * tp_size * self.shard_dim * 2
-        peer_ptrs = [
-            self._shared_symm_mem.get_buffer(
-                peer,
-                self._shared_workspace.shape,
-                torch.bfloat16,
-            ).data_ptr()
-            for peer in range(tp_size)
-        ]
-        if any(pointer == 0 for pointer in peer_ptrs):
-            raise RuntimeError("shared LSA peer mapping is unavailable")
-        self._shared_peer_ptrs = torch.tensor(
-            peer_ptrs, dtype=torch.int64, device=device
-        )
+        self._shared_peer_ptrs = pooled_workspaces.shared_peer_ptrs
 
-        torch.accelerator.synchronize(device)
-        dist.barrier(group=group, device_ids=[device.index])
+        # Each rank owns distinct rank-specialized AOT keys, so all ranks can
+        # load warm .cuteaot hits (or compile on cold miss) in parallel without
+        # serializing across TP ranks.
         if self._seven_cta_max_m:
             specializations = (
                 (1, 1),
                 (self._seven_cta_max_m, self._seven_cta_max_m),
             )
-            for owner in range(tp_size):
-                if rank == owner:
-                    for compile_max_m, compile_token_ctas in specializations:
-                        if (compile_max_m, compile_token_ctas) == (
-                            max_m,
-                            max_token_ctas,
-                        ):
-                            continue
-                        compile_kernel(
-                            rank=rank,
-                            tp_size=tp_size,
-                            latent_dim=latent_dim,
-                            hidden_dim=hidden_dim,
-                            max_m=compile_max_m,
-                            max_token_ctas=compile_token_ctas,
-                            latent_output=self._latent_output,
-                            routed_workspace=self._routed_workspace,
-                            routed_flags=self._routed_flags,
-                            routed_multicast_ptr=self._routed_multicast_ptr,
-                            shared_output=self._shared_output,
-                            shared_workspace=self._shared_workspace,
-                            shared_flags=self._shared_flags,
-                            shared_peer_ptrs=self._shared_peer_ptrs,
-                            rms_eps=self.rms_eps,
-                            fp32_internal=fp32_internal,
-                            top_k=top_k,
-                        )
-                dist.barrier(group=group, device_ids=[device.index])
-        for owner in range(tp_size):
-            if rank == owner:
+            for compile_max_m, compile_token_ctas in specializations:
+                if (compile_max_m, compile_token_ctas) == (max_m, max_token_ctas):
+                    continue
                 compile_kernel(
                     rank=rank,
                     tp_size=tp_size,
                     latent_dim=latent_dim,
                     hidden_dim=hidden_dim,
-                    max_m=max_m,
-                    max_token_ctas=max_token_ctas,
+                    max_m=compile_max_m,
+                    max_token_ctas=compile_token_ctas,
                     latent_output=self._latent_output,
                     routed_workspace=self._routed_workspace,
                     routed_flags=self._routed_flags,
-                    routed_multicast_ptr=self._routed_multicast_ptr,
+                    routed_multicast_ptr=0,
                     shared_output=self._shared_output,
                     shared_workspace=self._shared_workspace,
                     shared_flags=self._shared_flags,
@@ -2031,26 +2268,44 @@ class CollectiveKernel:
                     fp32_internal=fp32_internal,
                     top_k=top_k,
                 )
-                if self._wide_flat_min_m:
-                    compile_wide_flat_kernel(
-                        rank=rank,
-                        tp_size=tp_size,
-                        latent_dim=latent_dim,
-                        hidden_dim=hidden_dim,
-                        max_m=max_m,
-                        max_token_ctas=self._wide_flat_token_ctas,
-                        latent_output=self._latent_output,
-                        routed_workspace=self._routed_workspace,
-                        routed_flags=self._routed_flags,
-                        routed_multicast_ptr=self._routed_multicast_ptr,
-                        shared_output=self._shared_output,
-                        shared_workspace=self._shared_workspace,
-                        shared_flags=self._shared_flags,
-                        shared_peer_ptrs=self._shared_peer_ptrs,
-                        rms_eps=self.rms_eps,
-                        fp32_internal=fp32_internal,
-                    )
-            dist.barrier(group=group, device_ids=[device.index])
+        compile_kernel(
+            rank=rank,
+            tp_size=tp_size,
+            latent_dim=latent_dim,
+            hidden_dim=hidden_dim,
+            max_m=max_m,
+            max_token_ctas=max_token_ctas,
+            latent_output=self._latent_output,
+            routed_workspace=self._routed_workspace,
+            routed_flags=self._routed_flags,
+            routed_multicast_ptr=0,
+            shared_output=self._shared_output,
+            shared_workspace=self._shared_workspace,
+            shared_flags=self._shared_flags,
+            shared_peer_ptrs=self._shared_peer_ptrs,
+            rms_eps=self.rms_eps,
+            fp32_internal=fp32_internal,
+            top_k=top_k,
+        )
+        if self._wide_flat_min_m:
+            compile_wide_flat_kernel(
+                rank=rank,
+                tp_size=tp_size,
+                latent_dim=latent_dim,
+                hidden_dim=hidden_dim,
+                max_m=max_m,
+                max_token_ctas=self._wide_flat_token_ctas,
+                latent_output=self._latent_output,
+                routed_workspace=self._routed_workspace,
+                routed_flags=self._routed_flags,
+                routed_multicast_ptr=0,
+                shared_output=self._shared_output,
+                shared_workspace=self._shared_workspace,
+                shared_flags=self._shared_flags,
+                shared_peer_ptrs=self._shared_peer_ptrs,
+                rms_eps=self.rms_eps,
+                fp32_internal=fp32_internal,
+            )
 
     def __call__(
         self,

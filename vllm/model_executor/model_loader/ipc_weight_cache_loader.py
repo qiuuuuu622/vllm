@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Map post-processed weights from a local daemon's pluggable sharing backend."""
 
+import bisect
 import contextlib
 import dataclasses
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import copy
 from typing import TypeVar
 
@@ -24,8 +25,9 @@ from vllm.model_executor.model_loader.utils import (
     build_model_from_processed_weights,
     get_draft_load_config,
 )
+from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
 from vllm.preload.ipc_backends import IPC_BACKENDS
-from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
+from vllm.preload.ipc_backends.base import StorageRecord, rebuild_entries, record_bytes
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
@@ -45,6 +47,7 @@ from vllm.preload.utils import (
 )
 from vllm.preload.weight_seed.utils import rebuild_tensors
 from vllm.tracing import instrument
+from vllm.utils.mem_utils import format_gib
 
 logger = init_logger(__name__)
 
@@ -53,6 +56,258 @@ _STATE_TIMEOUT_S = 300.0
 _STARTUP_RETRY_INTERVAL_S = 0.5
 
 _T = TypeVar("_T")
+
+
+def _requires_eplb_cow(vllm_config: VllmConfig) -> bool:
+    """Whether dynamic EPLB can mutate routed-expert weights in place."""
+    parallel_config = vllm_config.parallel_config
+    if not parallel_config.enable_eplb:
+        return False
+    return bool(
+        parallel_config.eplb_config.rebalance or parallel_config.enable_elastic_ep
+    )
+
+
+def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
+    """Half-open `[lo, hi)` virtual-address byte span covering all elements."""
+    if tensor.numel() == 0:
+        return None
+    base = tensor.data_ptr()
+    if base == 0:
+        return None
+    elem_size = tensor.element_size()
+    min_elem = 0
+    max_elem = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        if size <= 1 or stride == 0:
+            continue
+        delta = (size - 1) * stride
+        if delta < 0:
+            min_elem += delta
+        else:
+            max_elem += delta
+    return (base + min_elem * elem_size, base + (max_elem + 1) * elem_size)
+
+
+def _merge_intervals(
+    intervals: Iterable[tuple[int, int]], *, merge_touching: bool = False
+) -> list[tuple[int, int]]:
+    sorted_iv = sorted(intervals)
+    if not sorted_iv:
+        return []
+    merged = [sorted_iv[0]]
+    for lo, hi in sorted_iv[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi if merge_touching else lo < prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _overlaps_any(
+    byte_range: tuple[int, int], sorted_intervals: list[tuple[int, int]]
+) -> bool:
+    if not sorted_intervals:
+        return False
+    lo, hi = byte_range
+    idx = bisect.bisect_left(sorted_intervals, (lo, hi))
+    if idx > 0 and sorted_intervals[idx - 1][1] > lo:
+        return True
+    return idx < len(sorted_intervals) and sorted_intervals[idx][0] < hi
+
+
+def _shared_storage_ranges(
+    storages: Iterable[StorageRecord],
+) -> list[tuple[int, int]]:
+    return _merge_intervals(
+        (
+            record.storage.data_ptr(),
+            record.storage.data_ptr() + record.storage.nbytes(),
+        )
+        for record in storages
+        if record.storage.nbytes() > 0 and record.storage.data_ptr() != 0
+    )
+
+
+def _clone_preserving_layout(tensor: torch.Tensor) -> torch.Tensor:
+    """Clone a tensor while preserving exact shape, stride, dtype, and device."""
+    if tensor.numel() == 0 or tensor.is_contiguous():
+        return tensor.clone()
+    byte_range = _tensor_byte_range(tensor)
+    assert byte_range is not None
+    src_storage = tensor.untyped_storage()
+    storage_base = src_storage.data_ptr()
+    iv_lo, iv_hi = byte_range
+    src_bytes = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        src_storage, iv_lo - storage_base, (iv_hi - iv_lo,), (1,)
+    )
+    dst_bytes = src_bytes.clone()
+    rel_bytes = tensor.data_ptr() - iv_lo
+    return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+        dst_bytes.untyped_storage(),
+        rel_bytes // tensor.element_size(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+
+
+def _cow_clone_eplb_expert_weights(
+    model: nn.Module,
+    shared_ranges: list[tuple[int, int]],
+) -> tuple[int, int]:
+    """Copy-on-write clone ONLY EPLB-mutable routed-expert weights into private HBM.
+
+    Static weights (attention, norms, embeddings, router, shared experts,
+    lm_head) remain zero-copy mapped to the daemon's shared IPC/VMM slabs, even
+    when packed into the same VMM allocation as routed-expert weights.
+    """
+    if not shared_ranges:
+        return 0, 0
+    moe_model = get_mixture_of_experts_model(model)
+    if moe_model is None:
+        return 0, 0
+
+    expert_ranges: list[tuple[int, int]] = []
+    for layer in moe_model.moe_layers:
+        for weight in layer.get_expert_weights():
+            byte_range = _tensor_byte_range(weight)
+            if byte_range is not None and _overlaps_any(byte_range, shared_ranges):
+                expert_ranges.append(byte_range)
+    if not expert_ranges:
+        return 0, 0
+    merged_expert_ranges = _merge_intervals(expert_ranges, merge_touching=False)
+
+    matched_tensors: dict[int, torch.Tensor] = {}
+    bindings: dict[int, list[tuple[nn.Module, str, bool]]] = {}
+    for _, module in model.named_modules(remove_duplicate=False):
+        for leaf, param in list(module._parameters.items()):
+            if param is None:
+                continue
+            byte_range = _tensor_byte_range(param)
+            if (
+                byte_range is not None
+                and _overlaps_any(byte_range, merged_expert_ranges)
+                and _overlaps_any(byte_range, shared_ranges)
+            ):
+                tid = id(param)
+                matched_tensors[tid] = param
+                bindings.setdefault(tid, []).append((module, leaf, True))
+        for leaf, buf in list(module._buffers.items()):
+            if buf is None:
+                continue
+            byte_range = _tensor_byte_range(buf)
+            if (
+                byte_range is not None
+                and _overlaps_any(byte_range, merged_expert_ranges)
+                and _overlaps_any(byte_range, shared_ranges)
+            ):
+                tid = id(buf)
+                matched_tensors[tid] = buf
+                bindings.setdefault(tid, []).append((module, leaf, False))
+
+    if not matched_tensors:
+        return 0, 0
+
+    by_storage: dict[int, list[tuple[int, int, int, torch.Tensor]]] = {}
+    for tid, tensor in matched_tensors.items():
+        byte_range = _tensor_byte_range(tensor)
+        assert byte_range is not None
+        storage_ptr = tensor.untyped_storage().data_ptr()
+        by_storage.setdefault(storage_ptr, []).append(
+            (byte_range[0], byte_range[1], tid, tensor)
+        )
+
+    cloned_tensors = 0
+    cloned_bytes = 0
+    for items in by_storage.values():
+        items.sort(key=lambda item: (item[0], item[1]))
+        groups: list[list[tuple[int, int, int, torch.Tensor]]] = []
+        cur_group: list[tuple[int, int, int, torch.Tensor]] = []
+        cur_hi = -1
+        for item in items:
+            lo, hi, _, _ = item
+            if not cur_group:
+                cur_group = [item]
+                cur_hi = hi
+            elif lo < cur_hi:
+                cur_group.append(item)
+                cur_hi = max(cur_hi, hi)
+            else:
+                groups.append(cur_group)
+                cur_group = [item]
+                cur_hi = hi
+        if cur_group:
+            groups.append(cur_group)
+
+        for group in groups:
+            rep_tensor = group[0][3]
+            src_storage = rep_tensor.untyped_storage()
+            storage_base = src_storage.data_ptr()
+            storage_end = storage_base + src_storage.nbytes()
+            iv_lo = min(lo for lo, _, _, _ in group)
+            iv_hi = max(hi for _, hi, _, _ in group)
+            # Cover any padded EPLB view (e.g. DeepGemm SM90 block scales whose
+            # as_strided view spans trailing per-expert padding).
+            for e_lo, e_hi in merged_expert_ranges:
+                if e_lo < iv_hi and iv_lo < e_hi:
+                    iv_lo = max(storage_base, min(iv_lo, e_lo))
+                    iv_hi = min(storage_end, max(iv_hi, e_hi))
+
+            iv_offset = iv_lo - storage_base
+            iv_nbytes = iv_hi - iv_lo
+            src_bytes = torch.empty(
+                0, dtype=torch.uint8, device=rep_tensor.device
+            ).set_(src_storage, iv_offset, (iv_nbytes,), (1,))
+            dst_bytes = src_bytes.clone()
+            dst_storage = dst_bytes.untyped_storage()
+            cloned_bytes += iv_nbytes
+
+            for _, _, tid, tensor in group:
+                rel_bytes = tensor.data_ptr() - iv_lo
+                elem_size = tensor.element_size()
+                if rel_bytes >= 0 and rel_bytes % elem_size == 0:
+                    cloned = torch.empty(
+                        0, dtype=tensor.dtype, device=tensor.device
+                    ).set_(
+                        dst_storage,
+                        rel_bytes // elem_size,
+                        tuple(tensor.shape),
+                        tuple(tensor.stride()),
+                    )
+                else:
+                    cloned = _clone_preserving_layout(tensor)
+                    cloned_bytes += cloned.numel() * cloned.element_size()
+
+                if isinstance(tensor, nn.Parameter):
+                    tensor.data = cloned
+                else:
+                    for module, leaf, is_param in bindings[tid]:
+                        if not is_param:
+                            module._buffers[leaf] = cloned
+                cloned_tensors += 1
+
+    return cloned_tensors, cloned_bytes
+
+
+def _verify_no_shared_expert_weights(
+    model: nn.Module, shared_ranges: list[tuple[int, int]]
+) -> None:
+    """Fail loudly if any EPLB-managed expert weight still aliases a shared slab."""
+    if not shared_ranges:
+        return
+    moe_model = get_mixture_of_experts_model(model)
+    if moe_model is None:
+        return
+    for layer_idx, layer in enumerate(moe_model.moe_layers):
+        for weight_idx, weight in enumerate(layer.get_expert_weights()):
+            byte_range = _tensor_byte_range(weight)
+            if byte_range is not None and _overlaps_any(byte_range, shared_ranges):
+                raise RuntimeError(
+                    f"EPLB expert weight (layer {layer_idx}, tensor {weight_idx}, "
+                    f"shape={tuple(weight.shape)}, dtype={weight.dtype}) still "
+                    "aliases a shared IPC/VMM weight-cache slab after CoW clone."
+                )
 
 
 class IpcWeightCacheLoader(BaseModelLoader):
@@ -199,7 +454,17 @@ class IpcWeightCacheLoader(BaseModelLoader):
         state: WeightCacheState,
     ) -> nn.Module:
         tensors = self._rebuild_storages(state)
-        return build_model_from_processed_weights(
+        needs_cow = _requires_eplb_cow(vllm_config)
+        shared_ranges = _shared_storage_ranges(state.storages) if needs_cow else []
+        cow_stats = [0, 0]
+        cow_start = time.perf_counter()
+
+        def _pre_process_cow(model: nn.Module) -> None:
+            n_tensors, n_bytes = _cow_clone_eplb_expert_weights(model, shared_ranges)
+            cow_stats[0] += n_tensors
+            cow_stats[1] += n_bytes
+
+        model = build_model_from_processed_weights(
             vllm_config,
             model_config,
             prefix,
@@ -208,7 +473,24 @@ class IpcWeightCacheLoader(BaseModelLoader):
             aliases=state.aliases,
             attrs=state.attrs,
             load_config=self.load_config,
+            before_process_weights=_pre_process_cow if needs_cow else None,
         )
+        if needs_cow:
+            # Safety pass for any expert weights exposed during
+            # process_weights_after_loading, followed by a hard aliasing check.
+            n_tensors, n_bytes = _cow_clone_eplb_expert_weights(model, shared_ranges)
+            cow_stats[0] += n_tensors
+            cow_stats[1] += n_bytes
+            _verify_no_shared_expert_weights(model, shared_ranges)
+            if cow_stats[0]:
+                logger.info(
+                    "EPLB CoW cloned %d routed-expert tensors (%s GiB) into "
+                    "private HBM in %.1f ms; static weights remain zero-copy shared",
+                    cow_stats[0],
+                    format_gib(cow_stats[1]),
+                    (time.perf_counter() - cow_start) * 1000.0,
+                )
+        return model
 
     def _rebuild_storages(self, state: WeightCacheState) -> dict[str, torch.Tensor]:
         """Rebuild manifest tensors from one imported buffer per storage."""

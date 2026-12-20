@@ -47,7 +47,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     cutlass_group_gemm_supported,
 )
-from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.model_executor.utils import (
+    is_restoring_weight_snapshot,
+    is_weights_pre_processed,
+)
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
@@ -1028,6 +1031,15 @@ def swizzle_mxfp4_scales(
     # Pad N to multiple of 128 and scale_cols to multiple of 4
     padded_N = num_m_tiles * 128
     padded_scale_cols = num_k_tiles * 4
+
+    if is_restoring_weight_snapshot():
+        if scales.is_contiguous() and scales.shape == (padded_N, padded_scale_cols):
+            return scales.view(-1)
+        return torch.empty(
+            (padded_N * padded_scale_cols,),
+            dtype=torch.uint8,
+            device=scales.device,
+        )
 
     # Start with flat scales, pad if needed
     padded = torch.zeros(

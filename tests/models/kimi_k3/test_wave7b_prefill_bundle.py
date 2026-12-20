@@ -123,9 +123,7 @@ def test_sp_all_gather_splits_when_packed_exceeds_dma_ring_limit(monkeypatch):
     monkeypatch.setattr(
         "vllm.models.kimi_k3.nvidia.model.get_tp_group", lambda: fake_tp
     )
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.nvidia.model.sp_all_gather", fake_sp_ag
-    )
+    monkeypatch.setattr("vllm.models.kimi_k3.nvidia.model.sp_all_gather", fake_sp_ag)
 
     out = _sp_all_gather_hidden_list(tensors, full_tokens)
     assert len(calls) == 4
@@ -142,9 +140,7 @@ def test_sp_all_gather_keeps_packed_for_small_decode_batch(monkeypatch):
     local_rows = 8
     hidden = 256
     full_tokens = 60
-    tensors = [
-        torch.randn(local_rows, hidden, dtype=torch.bfloat16) for _ in range(4)
-    ]
+    tensors = [torch.randn(local_rows, hidden, dtype=torch.bfloat16) for _ in range(4)]
     fake_ring = SimpleNamespace(disabled=False, max_numel=(128 << 20) // 2)
     fake_tp = SimpleNamespace(
         world_size=tp_size,
@@ -159,9 +155,7 @@ def test_sp_all_gather_keeps_packed_for_small_decode_batch(monkeypatch):
     monkeypatch.setattr(
         "vllm.models.kimi_k3.nvidia.model.get_tp_group", lambda: fake_tp
     )
-    monkeypatch.setattr(
-        "vllm.models.kimi_k3.nvidia.model.sp_all_gather", fake_sp_ag
-    )
+    monkeypatch.setattr("vllm.models.kimi_k3.nvidia.model.sp_all_gather", fake_sp_ag)
 
     out = _sp_all_gather_hidden_list(tensors, full_tokens)
     assert calls == [(local_rows, hidden * 4)]
@@ -265,9 +259,7 @@ def _make_meta(
     num_decode_tokens: int = 0,
 ) -> DeepseekV32IndexerMetadata:
     return DeepseekV32IndexerMetadata(
-        seq_lens=torch.tensor(
-            [c.total_seq_lens for c in chunks], dtype=torch.int32
-        ),
+        seq_lens=torch.tensor([c.total_seq_lens for c in chunks], dtype=torch.int32),
         max_seq_len=max(c.total_seq_lens for c in chunks),
         slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
         num_decodes=num_decodes,
@@ -305,9 +297,7 @@ def test_dcp_kv_gather_plan_single_chunk_and_multichunk(monkeypatch):
     assert isinstance(rows_mc, torch.Tensor)
     expected = torch.cat(
         [
-            torch.arange(
-                c1.dcp_kv_gather.local_q_start, c1.dcp_kv_gather.local_q_end
-            ),
+            torch.arange(c1.dcp_kv_gather.local_q_start, c1.dcp_kv_gather.local_q_end),
             torch.arange(
                 501 + c2.dcp_kv_gather.local_q_start,
                 501 + c2.dcp_kv_gather.local_q_end,
@@ -349,9 +339,16 @@ def test_dcp_kv_gather_plan_safety_fallbacks(monkeypatch):
     fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
     assert idx._dcp_kv_gather_plan(512, torch.device("cpu")) == (None, False)
 
-    # CUDA graph stream capture -> disabled
+    # CUDA graph warmup (is_current_stream_capturing() == False) -> disabled
+    from vllm.forward_context import cudagraph_capture_warmup
+    from vllm.platforms import current_platform
+
     fc.cudagraph_runtime_mode = CUDAGraphMode.NONE
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        assert idx._dcp_kv_gather_plan(512, torch.device("cpu")) == (None, False)
+
+    # CUDA graph stream capture -> disabled
+    monkeypatch.setattr(current_platform, "is_current_stream_capturing", lambda: True)
     assert idx._dcp_kv_gather_plan(512, torch.device("cpu")) == (None, False)
 
 
@@ -477,12 +474,12 @@ def test_run_prefill_compact_dcp_kv_gather_matches_full(
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
-    q_full = torch.arange(
-        num_tokens * num_heads * head_dim, dtype=torch.int8
-    ).view(num_tokens, num_heads, head_dim)
-    w_full = torch.arange(
-        num_tokens * num_heads, dtype=torch.float32
-    ).view(num_tokens, num_heads)
+    q_full = torch.arange(num_tokens * num_heads * head_dim, dtype=torch.int8).view(
+        num_tokens, num_heads, head_dim
+    )
+    w_full = torch.arange(num_tokens * num_heads, dtype=torch.float32).view(
+        num_tokens, num_heads
+    )
     kv_cache = torch.zeros((4, 16, 132), dtype=torch.uint8)
     buf_full = torch.full((num_tokens, topk_tokens), -1, dtype=torch.int32)
 
@@ -647,9 +644,7 @@ def test_pcie_router_raw_uint8_ag_bypasses_lossy_ag_codec_curve():
 
     # 2 MiB full gather (256 KiB per rank) in uint8 -> bypasses lossy curve -> True
     u8_2mb = torch.empty((256 << 10,), dtype=torch.uint8)
-    assert router.can_dma_gather(
-        u8_2mb, TransportContext.SM_FREE, allow_subfloor=True
-    )
+    assert router.can_dma_gather(u8_2mb, TransportContext.SM_FREE, allow_subfloor=True)
 
     # Same 2 MiB in bfloat16 -> uses compressed mxfp8_ring -> respects curve -> False
     bf16_2mb = torch.empty((128 << 10,), dtype=torch.bfloat16)
@@ -687,9 +682,7 @@ def test_situ_and_mul_mxfp8_reference_accuracy_and_overflow_safety(
     m_pad = (m + 15) & ~15
     x = torch.randn((m, 2 * n), dtype=torch.bfloat16) * 2.5
     # Inject extreme values in dedicated group 0 to verify tanh overflow protection
-    x[0, :32] = torch.tensor(
-        [50.0, -50.0, 100.0, -100.0] * 8, dtype=torch.bfloat16
-    )
+    x[0, :32] = torch.tensor([50.0, -50.0, 100.0, -100.0] * 8, dtype=torch.bfloat16)
     x[0, n : n + 32] = torch.tensor(
         [100.0, -100.0, 1e4, -1e4] * 8, dtype=torch.bfloat16
     )
@@ -1013,12 +1006,8 @@ def test_mla_wrapper_fuses_gate_sigmoid_mul_mxfp8(monkeypatch):
             return True
 
     m = 64
-    attn_out = torch.zeros((m, 6144), dtype=torch.bfloat16).as_subclass(
-        _FakeCudaTensor
-    )
-    gate_out = torch.zeros((m, 6144), dtype=torch.bfloat16).as_subclass(
-        _FakeCudaTensor
-    )
+    attn_out = torch.zeros((m, 6144), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    gate_out = torch.zeros((m, 6144), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
     fused_qa = QuantizedActivation(
         data=torch.zeros((m, 6144), dtype=torch.float8_e4m3fn),
         scale=torch.zeros((1 * 48 * 512,), dtype=torch.uint8),
@@ -1086,10 +1075,8 @@ def test_sm120_sparse_mla_dynamic_h12_probe(monkeypatch, native_h12, expected_q_
     fake_exec.resolve_model_type = _resolve_model_type
     fake_policy = types.ModuleType("flashinfer.mla._sparse_mla_sm120._policy")
     fake_policy._PREFILL_IMPL_AUTO = 0
-    fake_policy.prefill_variant = (
-        lambda mt, heads, topk, pbs, has_extra, pref: (
-            1 if (native_h12 and heads == 12) else None
-        )
+    fake_policy.prefill_variant = lambda mt, heads, topk, pbs, has_extra, pref: (
+        1 if (native_h12 and heads == 12) else None
     )
     fake_pkg = types.ModuleType("flashinfer.mla._sparse_mla_sm120")
     fake_pkg._execution = fake_exec
@@ -1163,6 +1150,7 @@ def test_sm120_sparse_mla_h96_probe_and_early_q_in_release(
     sm120_mla._sm120_fp8_prefill_supports_heads.cache_clear()
 
     seen_policy_args: list[tuple] = []
+
     def _resolve_model_type(d_qk, fmt):
         assert d_qk == 576, f"expected absorbed d_qk=576, got {d_qk}"
         return 0

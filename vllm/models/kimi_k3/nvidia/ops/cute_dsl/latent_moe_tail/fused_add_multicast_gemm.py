@@ -1145,6 +1145,9 @@ class AdaptiveUpProjectionKernel:
         b_prime_stages: int,
         dynamic_schedules: tuple[tuple[int, tuple[int, int], tuple[int, int]], ...]
         | None = None,
+        mailbox: torch.Tensor | None = None,
+        mailbox_multicast_ptr: int | None = None,
+        mailbox_symm_mem: Any = None,
     ) -> None:
         if hidden_dim % tp_size:
             raise ValueError("hidden_dim must be divisible by TP size")
@@ -1213,17 +1216,33 @@ class AdaptiveUpProjectionKernel:
                 "Skinny up-projection requires latent_dim divisible by 1792."
             )
 
-        self._mailbox = symm_mem.empty(
-            (1, max_m, hidden_dim),
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        self._mailbox_symm_mem = symm_mem.rendezvous(self._mailbox, group)
-        self._mailbox.view(torch.int32).fill_(-0x80000000)
-        multicast_ptr = self._mailbox_symm_mem.multicast_ptr
-        if multicast_ptr is None or multicast_ptr == 0:
-            raise RuntimeError("mailbox NVLS multicast mapping is unavailable")
-        self._mailbox_multicast_ptr = int(multicast_ptr)
+        if mailbox is not None:
+            if mailbox_multicast_ptr is None or mailbox_multicast_ptr == 0:
+                raise RuntimeError("mailbox NVLS multicast mapping is unavailable")
+            if (
+                mailbox.shape != (1, max_m, hidden_dim)
+                or mailbox.dtype != torch.bfloat16
+                or not mailbox.is_contiguous()
+            ):
+                raise ValueError(
+                    "pooled mailbox must be contiguous BF16 "
+                    f"[1, {max_m}, {hidden_dim}]"
+                )
+            self._mailbox = mailbox
+            self._mailbox_symm_mem = mailbox_symm_mem
+            self._mailbox_multicast_ptr = int(mailbox_multicast_ptr)
+        else:
+            self._mailbox = symm_mem.empty(
+                (1, max_m, hidden_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            self._mailbox_symm_mem = symm_mem.rendezvous(self._mailbox, group)
+            self._mailbox.view(torch.int32).fill_(-0x80000000)
+            multicast_ptr = self._mailbox_symm_mem.multicast_ptr
+            if multicast_ptr is None or multicast_ptr == 0:
+                raise RuntimeError("mailbox NVLS multicast mapping is unavailable")
+            self._mailbox_multicast_ptr = int(multicast_ptr)
 
         hw_info = utils.HardwareInfo()
         self._max_active_clusters_by_schedule = {

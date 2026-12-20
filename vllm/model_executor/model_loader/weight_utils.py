@@ -909,10 +909,9 @@ def _has_matching_weight_snapshot(
     from vllm.distributed.utils import all_reduce_int
     from vllm.model_executor.model_loader.weight_snapshot import (
         _SNAPSHOT_LOAD_FORMATS,
-        _usable_manifest,
+        find_compatible_snapshot,
     )
     from vllm.model_executor.model_loader.weight_snapshot_key import (
-        identity_key,
         snapshot_identity,
     )
 
@@ -948,10 +947,8 @@ def _has_matching_weight_snapshot(
                 _snapshot_root_prefix(prefix),
                 tp_world_size,
             )
-            key = identity_key(identity)
-            local_hit = any(
-                _usable_manifest(path) is not None
-                for path in directory.glob(f"{key}-*-rank{rank}.json")
+            local_hit = (
+                find_compatible_snapshot(directory, identity, rank) is not None
             )
     except Exception:
         local_hit = False

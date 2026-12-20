@@ -571,6 +571,23 @@ def apply_decode_gemv(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor |
     return out.view(*x.shape[:-1], out.shape[-1])
 
 
+def linear_uses_decode_gemv(
+    layer: torch.nn.Module | None,
+    num_tokens: int,
+    *,
+    gated: bool = False,
+) -> bool:
+    """Whether `apply_decode_gemv(layer, x)` would dispatch to the FP8 decode
+    GEMV (rather than falling back to the layer's own kernel) for a contiguous
+    `[num_tokens, K]` BF16 input. Purely shape/policy based (CUDA-Graph safe)."""
+    gemv: _DecodeGemv | None = getattr(layer, "decode_gemv", None)
+    if gemv is None or gemv.pairs != gated:
+        return False
+    if not (0 < num_tokens <= gemv.policy.max_rows):
+        return False
+    return not gemv._bypasses_to_b12x_zcgemv(num_tokens, gated=gated)
+
+
 def pair_gate_up(layer: torch.nn.Module) -> bool:
     """Keep `layer`'s copy of a merged `[gate; up]` MXFP8 weight in gate/up
     pairs for `apply_gated_silu`; call after each load. Returns whether the

@@ -889,9 +889,10 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return int(cuda_get_device_properties(device_id, ("total_memory",))[0])
 
     @classmethod
+    @lru_cache(maxsize=32)
     @with_nvml_context
-    def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
-        """Query if the set of gpus are fully connected by nvlink (1 hop)."""
+    def _is_fully_connected_cached(cls, physical_device_ids: tuple[int, ...]) -> bool:
+        """Cached NVML query for 1-hop NVLink full connectivity."""
         handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
         for i, handle in enumerate(handles):
             for j, peer_handle in enumerate(handles):
@@ -911,6 +912,11 @@ class NvmlCudaPlatform(CudaPlatformBase):
                         )
                         return False
         return True
+
+    @classmethod
+    def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        """Query if the set of gpus are fully connected by nvlink (1 hop)."""
+        return cls._is_fully_connected_cached(tuple(sorted(set(physical_device_ids))))
 
     @classmethod
     def _get_physical_device_name(cls, device_id: int = 0) -> str:

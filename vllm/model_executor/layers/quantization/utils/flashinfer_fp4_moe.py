@@ -19,7 +19,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     amax_for_moe_activation_quant,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import (
+    is_restoring_weight_snapshot,
+    replace_parameter,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -45,6 +48,8 @@ def reorder_w1w3_to_w3w1(
     assert scale.is_contiguous(), "scale must be contiguous"
     size = weight.size(dim)
     assert size % 2 == 0, f"Expected even size in dim {dim}, got {size}"
+    if is_restoring_weight_snapshot():
+        return weight, scale
     half = size // 2
     d = dim % weight.dim()
 
@@ -79,6 +84,8 @@ def interleave_linear_and_gate(
     assert sizes[dim] % (group_size * 2) == 0, (
         f"dim {dim} size {sizes[dim]} must be divisible by {group_size * 2}"
     )
+    if is_restoring_weight_snapshot():
+        return x.contiguous()
     prev_sizes = sizes[:dim]
     post_sizes = sizes[dim + 1 :]
     x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size, *post_sizes)
@@ -92,6 +99,8 @@ def reorder_w13_to_w31_for_flashinfer_cutedsl(
     w13_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize gated w13 rows to the [up; gate] order used by FlashInfer."""
+    if is_restoring_weight_snapshot():
+        return w13.contiguous(), w13_scale.contiguous()
     if activation == MoEActivation.SWIGLUOAI:
         # gpt-oss checkpoints store w13 interleaved as [gate0, up0, gate1, ...].
         gate, up = w13[:, 0::2], w13[:, 1::2]
@@ -400,14 +409,6 @@ def prepare_static_weights_for_trtllm_fp4_moe(
     is_gated_activation: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Shuffle NVFP4 weights into the FlashInfer TRT-LLM layout."""
-    from flashinfer import nvfp4_block_scale_interleave
-    from flashinfer.fused_moe.core import (
-        _maybe_get_cached_w3_w1_permute_indices,
-        get_w2_permute_indices_with_cache,
-    )
-
-    permute_indices_cache: dict[tuple[object, ...], torch.Tensor] = {}
-    epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
     gemm1_intermediate_size = (
         2 * intermediate_size if is_gated_activation else intermediate_size
     )
@@ -428,6 +429,23 @@ def prepare_static_weights_for_trtllm_fp4_moe(
     gemm2_scales_linear_fp4 = gemm2_scales_linear_fp4_bytes.view(
         torch.float8_e4m3fn
     ).reshape(num_experts, hidden_size, intermediate_size // 16)  # fp8 scaling factors
+
+    if is_restoring_weight_snapshot():
+        return (
+            gemm1_weights_fp4.view(torch.uint8).contiguous(),
+            gemm1_scales_linear_fp4.contiguous(),
+            gemm2_weights_fp4.view(torch.uint8).contiguous(),
+            gemm2_scales_linear_fp4.contiguous(),
+        )
+
+    from flashinfer import nvfp4_block_scale_interleave
+    from flashinfer.fused_moe.core import (
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
+    )
+
+    permute_indices_cache: dict[tuple[object, ...], torch.Tensor] = {}
+    epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
 
     gemm1_weight_indices = _maybe_get_cached_w3_w1_permute_indices(
         permute_indices_cache,

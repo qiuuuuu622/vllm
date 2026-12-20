@@ -15,6 +15,7 @@ import torch.distributed as dist
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import (
     WarmupChoices,
@@ -42,7 +43,7 @@ from vllm.v1.attention.ops.dcp_combine_policy import (
     DCPCombinePolicy,
     default_a2a_v_up_proj_strategy,
 )
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 
 logger = init_logger(__name__)
 
@@ -56,6 +57,28 @@ if TYPE_CHECKING:
 
 
 _b12x_mla_bmm_mod: Any = None
+_DCP_LSE_OVERLAP_STREAMS: dict[
+    int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
+] = {}
+
+
+def _get_dcp_lse_overlap_stream(
+    device: torch.device,
+) -> tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
+    """Return cached `(bmm_stream, ev_fork, ev_join)` for overlapping W_UV
+    `mla_bmm` on a side stream with DCP LSE `all_gather` on the main stream."""
+    dev_idx = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    entry = _DCP_LSE_OVERLAP_STREAMS.get(dev_idx)
+    if entry is None:
+        entry = (
+            torch.cuda.Stream(device=device),
+            torch.cuda.Event(enable_timing=False),
+            torch.cuda.Event(enable_timing=False),
+        )
+        _DCP_LSE_OVERLAP_STREAMS[dev_idx] = entry
+    return entry
 
 
 def _get_b12x_mla_bmm() -> Any:
@@ -582,7 +605,25 @@ def cp_lse_ag_out_rs(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    out = cp_group.reduce_scatter(out, dim=1)
+    world_size = cp_group.world_size
+    if world_size > 1 and out.ndim == 3 and out.shape[1] % world_size == 0:
+        B, H, D = out.shape
+        H_per_rank = H // world_size
+        # Pack [B, W * H_per_rank, D] into rank-major 2D [W * B, H_per_rank * D]
+        # before dim-0 reduce_scatter so PCIe IPC sees the batch-invariant width
+        # `H_per_rank * D` registered in `MLADCPManager.dcp_reduce_scatter_widths`
+        # (instead of falling back to NCCL on `[H, B, D]` width `B * D`) and so
+        # each rank's `[B, H_per_rank * D]` chunk reshapes zero-copy back to
+        # `[B, H_per_rank, D]` without a post-RS movedim copy.
+        rs_in = (
+            out.reshape(B, world_size, H_per_rank, D)
+            .movedim(1, 0)
+            .contiguous()
+            .view(world_size * B, H_per_rank * D)
+        )
+        out = cp_group.reduce_scatter(rs_in, dim=0).reshape(B, H_per_rank, D)
+    else:
+        out = cp_group.reduce_scatter(out, dim=1)
 
     if return_lse:
         cp_num_heads = lse.shape[1] // cp_group.world_size
@@ -654,17 +695,65 @@ def cp_lse_ag_out_rs_v_up_proj(
     # v_first: project directly into contiguous head-major [H, B, V] so
     # `_cp_lse_common` scales 4x fewer elements (coalesced along V) and
     # `reduce_scatter(..., dim=0)` avoids both [B,H,V]<->[H,B,V] movedims.
+    # View contiguous [W * H_per_rank, B, V] as [W * B, H_per_rank * V] so each
+    # rank's dim-0 chunk covers the exact same H_per_rank * B * V slice while
+    # exposing the batch-invariant width `H_per_rank * V` registered in
+    # `MLADCPManager.dcp_reduce_scatter_widths` (otherwise `pcie_transport`
+    # flattens `[H, B, V]` to width `B * V` and falls back to NCCL).
     v_hm = cp_attn_out.new_empty((H, B, V))
-    _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hm)
-    _cp_lse_common(
-        v_hm.transpose(0, 1),
-        cp_attn_lse,
-        cp_group,
-        is_lse_base_on_e=is_lse_base_on_e,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
+    use_async_lse_ag = bool(
+        envs.VLLM_DCP_ASYNC_LSE_AG
+        and cp_attn_out.is_cuda
+        and cp_attn_lse.is_cuda
+        and not in_cudagraph_capture_or_warmup()
+        and not torch.compiler.is_compiling()
+        and not dbo_enabled()
     )
-    reduced_hm = cp_group.reduce_scatter(v_hm, dim=0)
+    if use_async_lse_ag:
+        bmm_stream, ev_fork, ev_join = _get_dcp_lse_overlap_stream(cp_attn_out.device)
+        main_stream = torch.cuda.current_stream(cp_attn_out.device)
+        # Mask empty shards on main_stream before forking so the tiny Triton
+        # kernel cannot queue behind the large W_UV BMM and ev_fork captures
+        # cp_attn_out + v_hm allocator dependencies.
+        cp_attn_lse_contig = cp_attn_lse.contiguous()
+        mask_dcp_empty_shards_(cp_attn_lse_contig, seq_lens, query_start_loc)
+        ev_fork.record(main_stream)
+        # Keep cp_group.all_gather on main_stream (preserving PCIe IPC
+        # `_stream_compatible`, PcieDmaRing eager semantics, and PyNccl's
+        # bound communicator) and enqueue it BEFORE mla_bmm so DMA/NCCL/IPC
+        # starts immediately while mla_bmm runs concurrently on bmm_stream.
+        lses = cp_group.all_gather(cp_attn_lse_contig, dim=0).reshape(
+            (cp_group.world_size,) + cp_attn_lse_contig.shape
+        )
+        bmm_stream.wait_event(ev_fork)
+        with torch.cuda.stream(bmm_stream):
+            cp_attn_out.record_stream(bmm_stream)
+            if isinstance(w_uv, torch.Tensor):
+                w_uv.record_stream(bmm_stream)
+            v_hm.record_stream(bmm_stream)
+            _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hm)
+            ev_join.record(bmm_stream)
+        main_stream.wait_event(ev_join)
+        correct_attn_out(
+            v_hm.transpose(0, 1),
+            lses,
+            cp_group.rank_in_group,
+            CPTritonContext(),
+            is_lse_base_on_e=is_lse_base_on_e,
+        )
+    else:
+        _get_b12x_mla_bmm().mla_bmm(cp_attn_out.transpose(0, 1), w_uv, out=v_hm)
+        _cp_lse_common(
+            v_hm.transpose(0, 1),
+            cp_attn_lse,
+            cp_group,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+    reduced_hm = cp_group.reduce_scatter(
+        v_hm.view(cp_group.world_size * B, H_per_rank * V), dim=0
+    ).reshape(H_per_rank, B, V)
     del v_hm
     out_view = out.view(B, H_per_rank, V)
     if reduced_hm.is_cuda and reduced_hm.is_contiguous() and out_view.is_contiguous():
@@ -1827,6 +1916,10 @@ class DCPCombine(Protocol):
 
 class MLADCPManager:
     """Select and own layer-level collective implementations for MLA DCP."""
+
+    # Owns process-local symmetric-memory peer pointer tables and DCP
+    # collective scratch buffers — never checkpoint weights.
+    _exclude_from_weight_snapshot = True
 
     _kv_gather: Callable[[torch.Tensor, torch.Tensor], object]
     dcp_q_replicate: bool = False

@@ -11,6 +11,7 @@ import torch
 from vllm.distributed import (
     get_dcp_group,
 )
+from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.model_executor.layers.sparse_indexer.dcp_exchange import (
     _merge_dcp_topk_sharded,
 )
@@ -106,6 +107,18 @@ class DcpTopkAggregator:
         direct_max_rows = self.direct_max_rows
         if dcp_world_size <= 1:
             return
+        if logits.shape[0] != topk_indices.shape[0]:
+            raise ValueError(
+                "DCP sparse-indexer merge requires matching row counts: "
+                f"logits has {logits.shape[0]} rows, "
+                f"topk_indices has {topk_indices.shape[0]} rows."
+            )
+        if row_starts is not None and row_starts.shape[0] != topk_indices.shape[0]:
+            raise ValueError(
+                "DCP sparse-indexer merge requires row_starts length "
+                f"({row_starts.shape[0]}) to match topk_indices rows "
+                f"({topk_indices.shape[0]})."
+            )
 
         if current_platform.is_rocm():
             from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
@@ -145,7 +158,7 @@ class DcpTopkAggregator:
             )
         elif (
             topk_indices.shape[0] >= _SHARDED_DCP_TOPK_MIN_ROWS
-            and not torch.cuda.is_current_stream_capturing()
+            and not in_cudagraph_capture_or_warmup()
         ):
             dcp_cutedsl = _load_dcp_cutedsl()
             _merge_dcp_topk_sharded(

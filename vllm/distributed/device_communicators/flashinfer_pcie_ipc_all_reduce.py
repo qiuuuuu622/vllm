@@ -2028,11 +2028,15 @@ class FlashInferPcieIpcAllGather:
         prepare_fn = getattr(self.workspace, "prepare", None)
         if not callable(prepare_fn):
             return
+        candidate_rows = {num_tokens}
+        if self.world_size > 1:
+            candidate_rows.add(cdiv(num_tokens, self.world_size))
         missing = [
-            (num_tokens, width)
+            (rows, width)
+            for rows in sorted(candidate_rows)
             for width in sorted(self.widths)
-            if num_tokens <= self.max_rows.get(width, 0)
-            and (num_tokens, width) not in self._prepared_shapes
+            if rows <= self.max_rows.get(width, 0)
+            and (rows, width) not in self._prepared_shapes
         ]
         if missing:
             prepare_fn(missing, dtype=self.dtype)
@@ -2384,7 +2388,17 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
         return
 
     runner = worker.model_runner
-    base_capture_sizes = worker.vllm_config.compilation_config.cudagraph_capture_sizes
+    compilation_config = worker.vllm_config.compilation_config
+    base_capture_sizes = compilation_config.cudagraph_capture_sizes
+    # Speculative drafters (e.g. DSpark) run at decode request sizes such as
+    # M=1..4 that can lie below the target's `cudagraph_capture_sizes` floor
+    # (e.g. multiples of `1 + num_spec_tokens = 5`). Include them so PCIe IPC
+    # tunes, prepares, and envelope-calibrates small draft shapes instead of
+    # falling back to untuned seed configs.
+    decode_req_sizes = (
+        getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+        or ()
+    )
     model_state = getattr(runner, "model_state", None)
     inner_capture_sizes = (
         model_state.inner_cudagraph_capture_sizes()
@@ -2392,9 +2406,17 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
         and hasattr(model_state, "inner_cudagraph_capture_sizes")
         else ()
     )
+    extra_capture_sizes = (
+        *(
+            s
+            for s in decode_req_sizes
+            if isinstance(s, int) and not isinstance(s, bool) and s > 0
+        ),
+        *inner_capture_sizes,
+    )
     capture_sizes = (
-        sorted({*(base_capture_sizes or ()), *inner_capture_sizes})
-        if inner_capture_sizes
+        sorted({*(base_capture_sizes or ()), *extra_capture_sizes})
+        if extra_capture_sizes
         else base_capture_sizes
     )
     if not capture_sizes:

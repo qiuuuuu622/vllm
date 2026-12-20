@@ -110,6 +110,21 @@ COMPILE_FACTORS: dict[str, str] = {
     "splits via localized 16-row zero-padding at producers.",
     "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": "Allows warmed and cached cuBLASLt MXFP8 "
     "GEMMs and prefill post-GEMM quant kernels inside CUDA Graph capture.",
+    "VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID": "Routes SM12x "
+    "FlashInferCutlassMxfp8LinearKernel through FlashInfer's b12x_cutlass "
+    "hybrid backend (narrow-N + atomic-BF16 split-K b12x at low M, CUTLASS "
+    "above max_m).",
+    "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": "Allows SM12x "
+    "FlashInferCutlassMxfp8LinearKernel layers to consume pre-quantized "
+    "F8_128x4 swizzled MXFP8 activations across Kimi-K3 and MLA fusion sites.",
+    "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8": "Routes SM12x C(last)-concurrent "
+    "deferred combine GEMMs through non-persistent cuBLASLt (zero-copy for "
+    "both FlashInferCutlassMxfp8LinearKernel and B12xMxfp8LinearKernel) so "
+    "they co-reside on the 156 free SMs alongside 32-SM GreenCtx C(last).",
+    "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M": "Unlocks SM12x fused SituAndMul "
+    "and KimiMoE shared F8_128x4 swizzled MXFP8 quantization at small M "
+    "(<= SM12X_DECODE_GEMV.max_rows) whenever downstream linears do not "
+    "dispatch to SM12X_DECODE_GEMV.",
     "VLLM_TP8_FUSED_WO_A_MXFP8": "Fuses single-group (Pure-TP8) wo_a -> wo_b "
     "MXFP8 activation handoff in DeepSeek-V4.1 o_proj.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
@@ -152,6 +167,21 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM": "Runs split "
     "shared_experts Phase 2 (w2) on compute GreenCtx moe_stream FIFO after "
     "MoE(N-1) when C(last) executes on a comm stream.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE": "Splits shared_experts "
+    "into Phase 1 (w13+act overlapped with dispatch) and Phase 2 (down_proj "
+    "overlapped with comm-stream combine) in 1-Wave monolithic FlashInfer "
+    "RDMA decode without cutting routed_experts or dense GEMM SMs.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE": "Selects 1-Wave "
+    "monolithic FlashInfer RDMA shared-expert overlap schedule (combine-only, "
+    "split, hook_split, or hook_combine) with support for TP-sharded "
+    "sequence-parallel shared experts.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS": "Dispatch SM budget for 1-Wave "
+    "monolithic FlashInfer RDMA split shared-expert overlap.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS": "Combine SM budget for 1-Wave "
+    "monolithic FlashInfer RDMA split-shared-combine overlap.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX": "Routes 1-Wave monolithic "
+    "FlashInfer RDMA split-shared combine onto a comm-only hardware Green "
+    "Context while keeping dispatch and compute on full primary SMs.",
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": "D28-B SM budget for tail-wave C(last) RDMA "
     "combine on primary c_last_stream when overlapping shared_experts.w2 "
     "under DISJOINT_COMM_GREEN_CTX=1.",
@@ -163,6 +193,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_MAX_TOP_K": "Caps the top-k used to size compact "
     "RDMA dispatch buffers during graph capture.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED": "Splits shared_experts "
+    "in the cross-chunk RDMA pipeline into Phase 1 (gate_up+act overlapped "
+    "with D(0)) and Phase 2 (down_proj overlapped with C(last)) while "
+    "preserving deferred C(last) overlap on multi-chunk batches.",
     "VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE": "Hybrid RDMA MoE pipeline: "
     "2-wave expert pipeline for decode and full-E cross-chunk pipeline "
     "for multi-chunk prefill.",
@@ -378,23 +412,28 @@ COMPILE_FACTORS: dict[str, str] = {
     "DSpark context projection.",
     "VLLM_KIMI_K3_RING_HOP_OVERLAP": "Eager flat-ring PCIe DMA ring-hop CE<->SM "
     "overlap for Kimi-K3 sequence-parallel attention.",
-    "VLLM_KIMI_K3_EMBED_STREAMED_RS": "Opt-in streamed lossless BF16 "
-    "reduce-scatter for Kimi-K3 SP embed_tokens.",
-    "VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY": "Opt-in M16 zero-pad and direct-out "
-    "zero-copy dispatch inside Kimi-K3 ring-hop overlap.",
     "VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8": "Opt-in single-pass dual FP4->(MXFP8+BF16) "
     "and 3-slot cyclic streamed AG for Kimi-K3 DSA/KDA ring-hop overlap.",
     "VLLM_KIMI_K3_ATTN_RES_7168": "Opt-in SM120 H=7168 7x1024 prefix-first "
     "AttnRes Triton kernel.",
     "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": "Opt-in SM120 dual-output BF16 + "
     "F8_128x4 swizzled MXFP8 fusion in AttnRes.",
+    "VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD": "Opt-in Kimi-K3 prefill fusion that "
+    "skips standalone deferred MoE torch.add and folds shared+routed BF16 add "
+    "into the next AttnRes kernel via delta2.",
+    "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": "Opt-in SM120 CUDA-Graph-safe "
+    "small-batch decode Split-D AttnRes + fused F8_128x4 MXFP8 quantization.",
+    "VLLM_KIMI_K3_SM120_SP_AG_MXFP8": "Opt-in SM120 CUDA-Graph-safe decode "
+    "MXFP8-packed sequence-parallel all_gather (+ F8_128x4 swizzle unpack and "
+    "PCIe IPC int32 width registration).",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D": "Opt-in FlashKDA K1 inline width-4 "
     "causal conv1d + SiLU fusion for Kimi-K3 prefill.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS": "Minimum non-spec prefill "
     "token count for FlashKDA K1 inline width-4 causal conv1d fusion "
     "(default 8192).",
     "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "Opt-in Kimi-K3 SP latent-MoE deferred "
-    "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2).",
+    "last-chunk RDMA combine mode (0=off, 1=Phase 1, 2=Phase 1+2, "
+    "3=Phase 1+2+3 next-layer attention projection overlap).",
     "VLLM_KIMI_K3_B300_WIDE_ATTENTION_MAX": "Opt-in B300 Kimi-K3 DCP=1 wide "
     "specialized attention token cap override (0 keeps default).",
     "VLLM_KIMI_K3_B300_WIDE_MOE_MAX": "Opt-in B300 Kimi-K3 DCP=1 WideMoE "
@@ -427,6 +466,15 @@ COMPILE_FACTORS: dict[str, str] = {
     "deferring pad_spec_decode admissions that cross dynamic_sd_lookup rungs.",
     "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS": "Opt-in B300 Kimi-K3 "
     "DCP=8 TopkExchange 2-warp/rank digits histogram max-row cap.",
+    "VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK": "Opt-in B300 Kimi-K3 DCP #63 "
+    "per-rank round-1 candidate count override (e.g. 512 for block interleave).",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE": "Opt-in B300 Kimi-K3 DCP "
+    "#63 TopkExchange vectorized 16B push_local_topk and pipelined post-plane "
+    "LL reload.",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_LOCAL_SPLIT_MID": "Opt-in B300 Kimi-K3 "
+    "DCP=8 2-CTA/row IndexerLocalTopk cluster split for rows 41..74.",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_PDL_MAX_ROWS": "Opt-in B300 Kimi-K3 DCP "
+    "#63 ExchangeMerge PDL max-row cap override.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES": "Opt-in B300 Kimi-K3 "
     "WideMoE tail direct Lamport fusion into next-layer ClusterAttnRes.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": "Optional B300 Kimi-K3 wide "
@@ -435,6 +483,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "multi-row Pre-PDL WideAttnRes kernel across M=65..768 (185 sites).",
     "VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION": "Opt-in B300 Kimi-K3 FP32-exact "
     "wide o_proj + TwoShot AR + WideAttnRes fusion across M=65..768.",
+    "VLLM_KIMI_K3_B300_PROJ_CUBLAS_MIN_ROWS": "Opt-in B300 Kimi-K3 "
+    "DecodeProjection split-K to cuBLAS minimum-M threshold override.",
+    "VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM": "Opt-in B300 Kimi-K3 "
+    "DecodeProjection SplitKGemm exact dynamic SMEM launch sizing.",
+    "VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY": "Opt-in B300 Kimi-K3 "
+    "DecodeProjection SplitKGemm tactic policy override (deep/splitk4/2cta).",
     "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
     "minimum-M cutoff override for E <= 32.",
     "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "
@@ -715,6 +769,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WEIGHT_CACHE_RDMA_HOST": "Weight cache transfer endpoint.",
     "VLLM_WEIGHT_CACHE_RDMA_DEVICE": "Weight cache transfer endpoint.",
     "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL": "Weight cache transfer protocol.",
+    "VLLM_IPC_CACHE_EPLB_COW": "Controls HBM D2D copy-on-write cloning of "
+    "routed-expert tensors when attaching to an IPC/VMM weight cache under "
+    "dynamic EPLB; does not alter compiled graphs, kernels, or weights.",
     "MC_ENABLE_DEST_DEVICE_AFFINITY": "Mooncake store transfer affinity "
     "(unregistered).",
     "NCCL_EP_TIMEOUT_MS": "Timeout of the FlashInfer EP all-to-all manager "
@@ -727,6 +784,34 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WARM_POOL_SOCKET": "Warm-pool control socket (unregistered).",
     # Locations and caching switches.
     "VLLM_WEIGHT_SNAPSHOT_DIR": "Where processed-weight snapshots live.",
+    "VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH": "Opt-in weight snapshot key "
+    "relaxation skipping the source code walk while retaining checkpoint, "
+    "config, platform, weight-shaping env vars, and layout digest checks; "
+    "does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS": "Opt-in weight snapshot key "
+    "relaxation omitting scheduler token/sequence limits while keeping model "
+    "layout digest and tensor shape checks; does not alter compiled graphs, "
+    "kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB": "Pinned host staging chunk size in "
+    "MiB for weight snapshot GPU restore I/O; does not alter compiled graphs, "
+    "kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS": "Number of pinned host ring-buffer "
+    "slots for weight snapshot GPU restore I/O; does not alter compiled "
+    "graphs, kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_READ_THREADS": "Host reader thread count for weight "
+    "snapshot GPU restore I/O; does not alter compiled graphs, kernels, or "
+    "processed weights.",
+    "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP": "Opt-in startup switch to skip "
+    "TritonLaunchRecorder specialization pre-compilation during warmup; does "
+    "not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_FAST_TUNE_WARMUP": "Opt-in startup switch to skip serving warmup, "
+    "greedy rejection warmup, and extra specialization sweeps while keeping "
+    "minimal prefill/decode warmup; does not alter compiled graphs, kernels, "
+    "or processed weights.",
+    "VLLM_RUST_HEADLESS_SKIP_TOKENIZER": "Opt-in startup switch to skip "
+    "redundant Python tokenizer initialization in Rust-frontend headless "
+    "EngineCore processes when no Python-side tokenizer consumer is active; "
+    "does not alter compiled graphs, kernels, or processed weights.",
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": "Time budget for collapsing Engram "
     "host tables into huge pages.",
     "VLLM_ENGRAM_CUMEM_POSIX_FD": "Whether DP-shared Engram host tables use "
@@ -742,6 +827,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "cached; the kernels are the same.",
     "VLLM_CUTE_DSL_AOT_CACHE": "Whether CuTe DSL AOT results are cached; the "
     "kernels are the same.",
+    "VLLM_CUTE_AOT_HASH_FULL_VLLM": "Escape hatch to hash the full vllm "
+    "package instead of CuTe-DSL-relevant subtrees in CuTe DSL AOT cache "
+    "code identity; does not alter compiled graphs, kernels, or weights.",
     "VLLM_KIMI_AKR_WARM_WORKERS": "Number of AKR warm-up compile workers; the "
     "kernels are the same.",
     "CUTE_DSL_CACHE_DIR": "Cache directory location (unregistered).",
@@ -804,4 +892,26 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_HUMMING_COMPACT_ROW_CAP": "Opt-in row cap for D28 compact "
     "GROUPED_CONTIGUOUS Humming MoE workspaces (with dynamic fallback on "
     "overflow); does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD": "Opt-in 1-thread GPU device "
+    "assert replacing eager host .item() sync for VLLM_HUMMING_COMPACT_ROW_CAP; "
+    "does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS": "Eager-only minimum per-rank shard "
+    "row threshold for Kimi-K3 ring-hop overlap (default 1024); never runs "
+    "during torch.compile or CUDA Graph capture/warmup.",
+    "VLLM_KIMI_K3_EMBED_STREAMED_RS": "Eager-only opt-in streamed lossless BF16 "
+    "reduce-scatter for Kimi-K3 SP embed_tokens; guarded out of torch.compile "
+    "and CUDA Graph capture/warmup and does not alter compiled graphs, kernels, "
+    "or processed weights.",
+    "VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY": "Eager-only opt-in M16 zero-pad and "
+    "direct-out zero-copy dispatch inside Kimi-K3 ring-hop overlap; guarded out "
+    "of torch.compile and CUDA Graph capture/warmup and does not alter compiled "
+    "graphs, kernels, or processed weights.",
+    "VLLM_DCP_ASYNC_LSE_AG": "Eager-only opt-in side-stream overlap of W_UV "
+    "mla_bmm with DCP LSE all_gather in v_first combine; guarded out of "
+    "torch.compile and CUDA Graph capture/warmup.",
+    "VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ": "Opt-in runtime stream "
+    "schedule overlapping Kimi-K3 grouped top-k (main stream) and packed "
+    "MXFP8 activation quantization (aux stream) behind routed_expert_down_proj "
+    "on non-torch.compile decode batches; guarded out of torch.compile and "
+    "does not alter compiled graphs, kernels, or processed weights.",
 }

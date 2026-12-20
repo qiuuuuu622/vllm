@@ -289,3 +289,33 @@ def test_config_hf_backed_tokenizer_preserves_code_revision(
     _load_config_tokenizer(loader, config, **overrides)
     assert len(config_tokenizer_backend) == 1
     assert config_tokenizer_backend[0]["code_revision"] == expected
+
+
+def test_cached_tokenizer_from_config_shares_generate_and_draft(
+    config_tokenizer_backend,
+):
+    """Speculative draft ModelConfig reuses the target's cached tokenizer."""
+    target = SimpleNamespace(
+        model="test-model",
+        tokenizer="test-model",
+        runner_type="generate",
+        tokenizer_mode="kimi_k3",
+        tokenizer_revision=None,
+        code_revision=None,
+        trust_remote_code=True,
+        skip_tokenizer_init=False,
+    )
+    draft = SimpleNamespace(
+        model="test-model/dspark",
+        tokenizer="test-model",
+        runner_type="draft",
+        tokenizer_mode="kimi_k3",
+        tokenizer_revision=None,
+        code_revision=None,
+        trust_remote_code=True,
+        skip_tokenizer_init=False,
+    )
+    tok_target = cached_tokenizer_from_config(target)
+    tok_draft = cached_tokenizer_from_config(draft)
+    assert tok_draft is tok_target
+    assert len(config_tokenizer_backend) == 1

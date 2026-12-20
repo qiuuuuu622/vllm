@@ -320,13 +320,15 @@ class LatentMoERunner(MoERunner):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
     ) -> torch.Tensor:
-        if self._use_fused_path() and not isinstance(
-            shared_experts_input, QuantizedActivation
+        if (
+            self._use_fused_path()
+            and not isinstance(hidden_states, QuantizedActivation)
+            and not isinstance(shared_experts_input, QuantizedActivation)
         ):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input

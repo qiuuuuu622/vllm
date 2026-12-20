@@ -15,6 +15,7 @@ import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.forward_context import (
     get_forward_context,
+    in_cudagraph_capture_or_warmup,
     in_piecewise_cudagraph,
     is_forward_context_available,
 )
@@ -84,6 +85,67 @@ _NVFP4_LOCAL_PARTIAL_REDUCTIONS = (
 # Shared-expert prequantized MXFP8 handoff threshold (matches SM12X_DECODE_GEMV).
 _SHARED_EXPERT_PREQUANT_MIN_ROWS = 32
 _ADAPTIVE_CHUNK_ALIGNMENT = 128
+# Maximum CTA grid size of FlashInfer PCIe IPC AG/RS (`ipc::kMaxBlocks = 64`).
+# Overlapping cooperative RDMA comm with an intra-node TP collective requires
+# `worst_case_rdma_ctas + _PCIE_IPC_MAX_BLOCKS <= device_num_sms` to guarantee
+# simultaneous SM co-residency across all ranks (zero AB-BA deadlock).
+_PCIE_IPC_MAX_BLOCKS = 64
+_DEFAULT_1WAVE_SP_COMBINE_SMS = 64
+_DEFAULT_1WAVE_SP_DISPATCH_SMS = 48
+
+
+def resolve_1wave_shared_overlap_mode(raw: str | None = None) -> str:
+    """Normalize ``VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE``.
+
+    Returns one of ``"off"``, ``"combine"``, ``"split"``, ``"hook_split"``, or
+    ``"hook_combine"``. Raises ``ValueError`` on unrecognized non-empty values
+    so typos never silently degrade to no-op.
+    """
+    val = (
+        envs.VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE
+        if raw is None
+        else str(raw)
+    )
+    norm = val.strip().lower()
+    if norm in ("", "0", "off", "false", "no"):
+        return "off"
+    if norm in ("combine", "combine_only", "1"):
+        return "combine"
+    if norm in ("split", "split_sp", "2"):
+        return "split"
+    if norm in ("hook_split", "hook", "zero_sm_split"):
+        return "hook_split"
+    if norm in ("hook_combine", "hook_combine_only", "zero_sm_combine"):
+        return "hook_combine"
+    raise ValueError(
+        "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE must be one of "
+        "'off', 'combine', 'split', 'hook_split', or 'hook_combine' (got "
+        f"{val!r})."
+    )
+
+
+def _tensors_storage_disjoint(out_t: torch.Tensor, se_in: Any) -> bool:
+    """Whether ``out_t`` and all tensor buffers inside ``se_in`` have disjoint
+    underlying storages (prevents WAR/WAW races when running whole
+    ``shared_experts`` concurrently with ``combine(..., out=out_t)``)."""
+
+    def _storage_ptr(t: Any) -> int | None:
+        if not isinstance(t, torch.Tensor):
+            return None
+        untyped = getattr(t, "untyped_storage", None)
+        if callable(untyped):
+            return int(untyped().data_ptr())
+        return int(t.data_ptr())
+
+    out_ptr = _storage_ptr(out_t)
+    if out_ptr is None or out_ptr == 0:
+        return True
+    tensors = (
+        (se_in.data, se_in.scale, se_in.scale2)
+        if isinstance(se_in, QuantizedActivation)
+        else (se_in,)
+    )
+    return all((ptr := _storage_ptr(t)) is None or ptr != out_ptr for t in tensors)
 
 
 def plan_adaptive_rdma_chunks(
@@ -306,13 +368,21 @@ def _resolve_chunk_pipeline_ranges(
 @dataclass(slots=True)
 class PendingChunkCombine:
     """In-flight final-chunk RDMA combine whose completion is deferred to the
-    next consumer (e.g. chunked SM12x prefill mHC) so rows ``[0:ready_rows]``
-    can start executing while ``C(last)`` finishes ``[ready_rows:]``."""
+    next consumer (e.g. chunked SM12x prefill mHC / Kimi-K3 AttnRes) so rows
+    ``[0:ready_rows]`` can start executing while ``C(last)`` finishes
+    ``[ready_rows:]``.
+
+    When ``delta2`` is set (``VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD=1``), the
+    deferred tensor holds only the routed transform output and ``delta2``
+    holds the matching ``shared_output`` to be fused into the next AttnRes
+    kernel (or materialized via ``done_event.wait()`` on any non-fused path).
+    """
 
     tensor_data_ptr: int
     ready_rows: int
     done_event: Any
     keepalive: tuple[Any, ...]
+    delta2: torch.Tensor | None = None
 
 
 def _wait_join_events(events: tuple[Any, ...]) -> None:
@@ -1628,15 +1698,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     @classmethod
     def runtime_max_rdma_top_k(cls) -> int:
-        raw = os.environ.get("VLLM_FLASHINFER_RDMA_MAX_TOP_K", "").strip()
-        if raw:
-            val = int(raw)
-            if val in (8, 16):
-                return val
-            raise ValueError(
-                f"VLLM_FLASHINFER_RDMA_MAX_TOP_K must be 8 or 16, got {raw!r}."
-            )
-        return cls.MAX_RDMA_TOP_K
+        if not envs.is_set("VLLM_FLASHINFER_RDMA_MAX_TOP_K"):
+            return cls.MAX_RDMA_TOP_K
+        val = envs.VLLM_FLASHINFER_RDMA_MAX_TOP_K
+        if val in (8, 16):
+            return val
+        raise ValueError(
+            f"VLLM_FLASHINFER_RDMA_MAX_TOP_K must be 8 or 16, got {val!r}."
+        )
 
     @staticmethod
     def runtime_supported_hidden_sizes() -> tuple[int, ...]:
@@ -1828,6 +1897,12 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         pipeline_disp_can_run_combine: bool = True,
         compact_dispatch: bool = False,
         experts_per_token: int | None = None,
+        one_wave_split_shared: bool = False,
+        one_wave_dispatch_stream: torch.cuda.Stream | None = None,
+        one_wave_combine_stream: torch.cuda.Stream | None = None,
+        one_wave_combine_green_sms: int | None = None,
+        one_wave_shared_overlap_mode: str = "split",
+        one_wave_allow_sp_sharded_shared: bool = False,
     ):
         super().__init__()
         apply_rdma_combine_micro_and_lsa_env()
@@ -1835,6 +1910,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if expert_pipeline and chunk_pipeline:
             raise ValueError(
                 "expert_pipeline=True and chunk_pipeline=True are mutually exclusive."
+            )
+        if one_wave_split_shared and (expert_pipeline or chunk_pipeline):
+            raise ValueError(
+                "one_wave_split_shared=True is incompatible with "
+                "expert_pipeline=True or chunk_pipeline=True."
             )
         hybrid_chunk_pipeline = chunk_pipeline_buffers is not None
         if hybrid_chunk_pipeline:
@@ -1900,6 +1980,42 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._expert_pipeline = expert_pipeline
         self._hybrid_chunk_pipeline = hybrid_chunk_pipeline
         self._chunk_pipeline = chunk_pipeline or hybrid_chunk_pipeline
+        self._one_wave_split_shared = bool(one_wave_split_shared)
+        if one_wave_shared_overlap_mode not in (
+            "split",
+            "combine_only",
+            "hook_split",
+            "hook_combine",
+        ):
+            raise ValueError(
+                "one_wave_shared_overlap_mode must be 'split', "
+                "'combine_only', 'hook_split', or 'hook_combine', got "
+                f"{one_wave_shared_overlap_mode!r}."
+            )
+        self._one_wave_shared_overlap_mode = one_wave_shared_overlap_mode
+        self._one_wave_allow_sp_sharded_shared = bool(
+            one_wave_allow_sp_sharded_shared
+        )
+        self._one_wave_dispatch_stream = (
+            None
+            if one_wave_shared_overlap_mode
+            in ("combine_only", "hook_split", "hook_combine")
+            else one_wave_dispatch_stream
+        )
+        self._one_wave_combine_stream = (
+            None
+            if one_wave_shared_overlap_mode in ("hook_split", "hook_combine")
+            else (
+                one_wave_combine_stream
+                if one_wave_combine_stream is not None
+                else one_wave_dispatch_stream
+            )
+        )
+        self._one_wave_combine_green_sms = (
+            None
+            if one_wave_shared_overlap_mode in ("hook_split", "hook_combine")
+            else one_wave_combine_green_sms
+        )
         self._chunk_buffers: tuple[Any, ...] = (
             chunk_pipeline_buffers if hybrid_chunk_pipeline else self.buffers
         )
@@ -2021,6 +2137,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._compact_dispatch = True
         self._ev_prep_done: torch.cuda.Event | None = None
         self._ev_moe_entry: torch.cuda.Event | None = None
+        self._ev_shared_w13_done: torch.cuda.Event | None = None
         self._ev_shared_w2_done: torch.cuda.Event | None = None
         self._ev_w13_first: torch.cuda.Event | None = None
         self._ev_w13_last: torch.cuda.Event | None = None
@@ -2080,9 +2197,29 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         self._chunk_combine_stream = torch.cuda.Stream(priority=-1)
                 self._ev_rest_quant_done = torch.cuda.Event(enable_timing=False)
                 self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
+                if self._ev_shared_w13_done is None:
+                    self._ev_shared_w13_done = torch.cuda.Event(enable_timing=False)
                 if self._ev_shared_w2_done is None:
                     self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
                 self._ensure_chunk_events(4)
+        if (
+            self._one_wave_split_shared
+            and self._one_wave_shared_overlap_mode
+            not in ("hook_split", "hook_combine")
+            and torch.cuda.is_available()
+            and current_platform.is_cuda()
+        ):
+            if self._one_wave_shared_overlap_mode == "combine_only":
+                if self._one_wave_combine_stream is None:
+                    self._one_wave_combine_stream = torch.cuda.Stream(priority=-1)
+            else:
+                if self._one_wave_dispatch_stream is None:
+                    self._one_wave_dispatch_stream = torch.cuda.Stream(priority=-1)
+                if self._one_wave_combine_stream is None:
+                    self._one_wave_combine_stream = self._one_wave_dispatch_stream
+                if self._ev_prep_done is None:
+                    self._ev_prep_done = torch.cuda.Event(enable_timing=False)
+            self._ensure_wave_events(1)
         self._maybe_preallocate_combine_global_scale()
 
         topk_dtype = self.topk_indices_dtype()
@@ -2104,6 +2241,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and tensor.is_cuda
             and isinstance(stream, torch.cuda.Stream)
             and not _is_current_stream_capturing()
+        ):
+            tensor.record_stream(stream)
+
+    @staticmethod
+    def _record_stream_cg_safe(tensor: Any, stream: Any) -> None:
+        """Record cross-stream tensor lifetime outside CUDA Graph warmup and
+        capture (`in_cudagraph_capture_or_warmup()`)."""
+        if (
+            isinstance(tensor, torch.Tensor)
+            and tensor.is_cuda
+            and isinstance(stream, torch.cuda.Stream)
+            and not in_cudagraph_capture_or_warmup()
         ):
             tensor.record_stream(stream)
 
@@ -2225,11 +2374,20 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         `determine_available_memory()`)."""
         if self._expert_pipeline and not self._hybrid_chunk_pipeline:
             return
-        prealloc_bufs = (
-            self._chunk_buffers if self._hybrid_chunk_pipeline else self.buffers
-        )
-        if len(prealloc_bufs) < 2 or prealloc_bufs[0] is prealloc_bufs[1]:
-            return
+        if self._one_wave_split_shared:
+            if self._one_wave_shared_overlap_mode in (
+                "combine_only",
+                "hook_split",
+                "hook_combine",
+            ):
+                return
+            prealloc_bufs = (self.buffers[0],)
+        else:
+            prealloc_bufs = (
+                self._chunk_buffers if self._hybrid_chunk_pipeline else self.buffers
+            )
+            if len(prealloc_bufs) < 2 or prealloc_bufs[0] is prealloc_bufs[1]:
+                return
         share_recv_payload = self._uses_full_duplex_2slot_recv_payload()
         total_bytes = 0
         seen_tensor_ids: set[int] = set()
@@ -2251,22 +2409,29 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or not isinstance(buf_device, torch.device)
             ):
                 continue
-            if buf_device.type == "cuda" and _is_current_stream_capturing():
+            if buf_device.type == "cuda" and in_cudagraph_capture_or_warmup():
                 continue
-            precision = getattr(buf, "dispatch_dtype", None)
-            if precision == "raw":
+            if self._one_wave_split_shared:
                 output_dtype = "wire"
-            elif prealloc_output_dtype is not None:
-                output_dtype = prealloc_output_dtype
             else:
-                output_dtype = "wire"
+                precision = getattr(buf, "dispatch_dtype", None)
+                if precision == "raw":
+                    output_dtype = "wire"
+                elif prealloc_output_dtype is not None:
+                    output_dtype = prealloc_output_dtype
+                else:
+                    output_dtype = "wire"
             outputs = self._get_wave_dispatch_out(
                 buf,
                 local_experts=buf_num_experts // buf_num_ranks,
                 hidden_size=buf_hidden,
                 output_dtype=output_dtype,
                 device=buf_device,
-                compact=False if self._hybrid_chunk_pipeline else None,
+                compact=(
+                    False
+                    if (self._hybrid_chunk_pipeline or self._one_wave_split_shared)
+                    else None
+                ),
                 recv_payload_slot=(slot_idx % 2) if share_recv_payload else None,
             )
             if outputs is not None:
@@ -2278,12 +2443,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         total_bytes += t.numel() * t.element_size()
         if allocated_buffers > 0:
             mode_label = (
-                "hybrid-chunk-pipeline"
-                if self._hybrid_chunk_pipeline
+                "1-wave-split-shared"
+                if self._one_wave_split_shared
                 else (
-                    "compact chunk-pipeline"
-                    if self._compact_dispatch
-                    else ("chunk-pipeline" if self._chunk_pipeline else "DBO")
+                    "hybrid-chunk-pipeline"
+                    if self._hybrid_chunk_pipeline
+                    else (
+                        "compact chunk-pipeline"
+                        if self._compact_dispatch
+                        else ("chunk-pipeline" if self._chunk_pipeline else "DBO")
+                    )
                 )
             )
             logger.info_once(
@@ -2446,15 +2615,96 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def prefers_multi_stream_shared_experts(self) -> bool:
         # FlashInfer GIN dispatch/combine phase=1 calls gin_finish_peer()
         # before returning, so MK_INTERNAL_OVERLAPPED runs shared_experts
-        # serially after combine send RTT. Outside DBO, 2-wave pipeline, and
-        # cross-chunk pipeline, running shared_experts on the aux stream
-        # overlaps it with router + quant + dispatch on idle SMs with 1.0x
-        # weight reads and CUDA graph safety. Under 2-wave pipeline and
-        # cross-chunk pipeline, the pipeline runs MK_INTERNAL_OVERLAPPED
-        # inside D(0) on compute_stream directly.
+        # serially after combine send RTT. Outside DBO, 2-wave pipeline,
+        # cross-chunk pipeline, and 1-wave split-shared-combine, running
+        # shared_experts on the aux stream overlaps it with router + quant +
+        # dispatch on idle SMs with 1.0x weight reads and CUDA graph safety.
+        # Under 1-wave split-shared-combine, 2-wave pipeline, and cross-chunk
+        # pipeline, the backend runs MK_INTERNAL_OVERLAPPED directly to split
+        # w13 into dispatch and w2 into combine.
         return (
-            not dbo_enabled() and not self._expert_pipeline and not self._chunk_pipeline
+            not dbo_enabled()
+            and not self._expert_pipeline
+            and not self._chunk_pipeline
+            and not self._one_wave_split_shared
         )
+
+    def supports_single_wave_split_shared(self) -> bool:
+        return (
+            self._one_wave_split_shared
+            and not self._expert_pipeline
+            and not self._chunk_pipeline
+        )
+
+    def supports_sp_sharded_shared_overlap(self) -> bool:
+        return (
+            self._one_wave_split_shared
+            and self._one_wave_allow_sp_sharded_shared
+            and not self._expert_pipeline
+            and not self._chunk_pipeline
+            and not dbo_enabled()
+        )
+
+    def _resolve_device_num_sms(self, device: torch.device) -> int | None:
+        if device.type != "cuda":
+            return None
+        dev_idx = (
+            device.index
+            if device.index is not None
+            else torch.accelerator.current_device_index()
+        )
+        device_sms = self._device_sm_count.get(dev_idx)
+        if device_sms is None:
+            if not torch.cuda.is_available():
+                return None
+            device_sms = int(
+                torch.cuda.get_device_properties(dev_idx).multi_processor_count
+            )
+            self._device_sm_count[dev_idx] = device_sms
+        return device_sms
+
+    def _comm_op_safe_for_sp_collective_overlap(
+        self,
+        buf: Any,
+        *,
+        op: str,
+        device: torch.device,
+        green_ctx_sms: int | None = None,
+    ) -> bool:
+        """Verify cooperative RDMA ``op`` ('combine' or 'dispatch') leaves at
+        least ``_PCIE_IPC_MAX_BLOCKS`` (64) SMs free for concurrent intra-node
+        TP PCIe IPC collectives (`sp_all_gather` / `sp_reduce_scatter`),
+        guaranteeing simultaneous SM co-residency and zero AB-BA deadlock."""
+        buf_cfg = getattr(buf, "config", None)
+        attr = "combine_num_sms" if op == "combine" else "dispatch_num_sms"
+        sms_budget = getattr(buf_cfg, attr, None)
+        if (
+            not isinstance(sms_budget, int)
+            or isinstance(sms_budget, bool)
+            or sms_budget <= 0
+        ):
+            return False
+        device_sms = self._resolve_device_num_sms(device)
+        if device_sms is None:
+            # Non-CUDA / mock-CUDA test harness without a physical GPU: apply
+            # the SM120 188-SM budget (`<= 124` SMs) conservatively.
+            device_sms = 188
+        if op == "combine":
+            if green_ctx_sms is not None and green_ctx_sms > 0:
+                worst_case_sms = min(sms_budget, green_ctx_sms)
+            else:
+                multi_cta_per_sm = (
+                    getattr(buf, "combine_reduction", None)
+                    in _NVFP4_LOCAL_PARTIAL_REDUCTIONS
+                )
+                worst_case_sms = (
+                    min(256, sms_budget * 2) if multi_cta_per_sm else sms_budget
+                )
+        else:
+            # Rank-packet dispatch can pack >=2 CTAs/SM which hardware spreads
+            # round-robin across SMs.
+            worst_case_sms = min(256, sms_budget * 2)
+        return (worst_case_sms + _PCIE_IPC_MAX_BLOCKS) <= device_sms
 
     def supports_sync_single_launch(self) -> bool:
         return True
@@ -2557,14 +2807,19 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def supports_prequantized_input(self) -> bool:
         """Accept pre-quantized MXFP8 rows (`float8_e4m3fn [T, H]` + compact
-        UE8M0 scales) directly in `run_expert_pipeline` AND (under D18 or
-        hybrid mode) in `run_chunk_pipeline` when every buffer uses raw MXFP8
-        RDMA dispatch."""
+        UE8M0 scales) directly in `run_expert_pipeline`, in `run_chunk_pipeline`
+        (under D18 / hybrid / Kimi-K3 down-proj overlap), and in monolithic
+        `_prepare` (under `VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ`)
+        when every buffer uses raw MXFP8 RDMA dispatch."""
         # VLLM_PREFILL_QUANT_FUSION
-        allow_chunk = (
-            getattr(self, "_chunk_pipeline", False)
-            and envs.VLLM_PREFILL_QUANT_FUSION
-            and envs.VLLM_DSV41_PREFILL_MHC_MXFP8
+        allow_chunk = getattr(self, "_chunk_pipeline", False) and (
+            (envs.VLLM_PREFILL_QUANT_FUSION and envs.VLLM_DSV41_PREFILL_MHC_MXFP8)
+            or envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ
+        )
+        allow_monolithic = (
+            not getattr(self, "_expert_pipeline", False)
+            and not getattr(self, "_chunk_pipeline", False)
+            and envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ
         )
         extra_bufs: list[Any] = []
         if self._low_m_single_wave_buffer is not None:
@@ -2573,7 +2828,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             extra_bufs.extend(self._chunk_buffers)
         all_bufs = (*self.buffers, *extra_bufs) if extra_bufs else self.buffers
         return (
-            (getattr(self, "_expert_pipeline", False) or allow_chunk)
+            (
+                getattr(self, "_expert_pipeline", False)
+                or allow_chunk
+                or allow_monolithic
+            )
             and bool(self.buffers)
             and all(
                 getattr(b, "dispatch_layout", None) is not None
@@ -4376,6 +4635,20 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
+        non_greenctx_comm_c_last_eligible = (
+            not use_comb_stream_for_c_last
+            and not comm_c_last_eligible
+            and not c_last_split_eligible
+            and can_split_shared_experts
+            and c_last_stream_mode == "comm"
+            and use_cuda_streams
+            and num_waves >= 2
+            and not self._pipeline_comm_disjoint
+            and self._pipeline_comm_green_sms is None
+            and self._pipeline_moe_green_sms is None
+            and comb_stream is not None
+            and comb_stream is not compute_stream
+        )
         split_shared_overlap = (
             can_split_shared_experts
             and not _has_post_moe1_ovl
@@ -4383,6 +4656,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 comm_c_last_eligible
                 or use_disjoint_comm_c_last
                 or c_last_split_eligible
+                or non_greenctx_comm_c_last_eligible
             )
         )
         use_comm_stream_for_c_last = comm_c_last_eligible and unchain_active
@@ -4409,7 +4683,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        if use_comb_stream_for_c_last:
+        if use_comb_stream_for_c_last or non_greenctx_comm_c_last_eligible:
             effective_c_last_stream = comb_stream
         elif use_comm_stream_for_c_last:
             effective_c_last_stream = disp_stream
@@ -4695,7 +4969,25 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                 moe_kwargs["num_sms"] = moe_sms
             else:
-                eff_overlap_sms = overlap_sms + engram_sms_reserve
+                actual_overlap_comm_sms = overlap_sms
+                if overlap_sms > 0:
+                    for w_idx, b in enumerate(active_buffers):
+                        b_cfg = getattr(b, "config", None)
+                        if w_idx > 0:
+                            b_disp = getattr(b_cfg, "dispatch_num_sms", None)
+                            if (
+                                isinstance(b_disp, int)
+                                and b_disp > actual_overlap_comm_sms
+                            ):
+                                actual_overlap_comm_sms = b_disp
+                        if w_idx < num_waves - 1:
+                            b_comb = getattr(b_cfg, "combine_num_sms", None)
+                            if (
+                                isinstance(b_comb, int)
+                                and b_comb > actual_overlap_comm_sms
+                            ):
+                                actual_overlap_comm_sms = b_comb
+                eff_overlap_sms = actual_overlap_comm_sms + engram_sms_reserve
                 resolved_moe_sms = self._resolve_expert_pipeline_moe_sms(
                     eff_overlap_sms, a1.device
                 )
@@ -4863,6 +5155,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         is_last
                         and (
                             use_comm_stream_for_c_last
+                            or non_greenctx_comm_c_last_eligible
                             or c_last_split_needs_prev_sync
                             or (
                                 use_pre_engram_comm_c_last
@@ -4888,7 +5181,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 target_c_stream = (
                     disp_stream
                     if (is_last and use_comm_stream_for_c_last_chained)
-                    else (c_last_stream if is_last else comb_stream)
+                    else (
+                        comb_stream
+                        if (is_last and non_greenctx_comm_c_last_eligible)
+                        else (c_last_stream if is_last else comb_stream)
+                    )
                 )
                 acc_w = c0_accumulate if w == 0 else True
                 assert target_c_stream is not None
@@ -4916,6 +5213,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     elif use_comm_stream_for_c_last_chained:
                         for prev_w in range(w):
                             target_c_stream.wait_event(self._ev_wave_c[prev_w])
+                        _combine_wave(
+                            w,
+                            expert_out_w,
+                            d_w.handle,
+                            combine_out,
+                            accumulate=True,
+                            return_recv_hook=False,
+                        )
+                    elif non_greenctx_comm_c_last_eligible:
                         _combine_wave(
                             w,
                             expert_out_w,
@@ -5068,8 +5374,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     and disp_stream is not compute_stream
                 )
                 or (
+                    non_greenctx_comm_c_last_eligible
+                    and comb_stream is not None
+                    and comb_stream is not compute_stream
+                )
+                or (
                     not unchain_active
                     and not use_comm_stream_for_c_last_chained
+                    and not non_greenctx_comm_c_last_eligible
                     and c_last_stream is not None
                     and c_last_stream is not compute_stream
                 )
@@ -5289,6 +5601,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         chunk_sizes: tuple[int, ...] | None = None,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
         defer_last_combine: bool | None = None,
         a1_scale: torch.Tensor | None = None,
@@ -5850,24 +6163,91 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             and shared_experts.uses_mk_internal_overlap(shared_experts_input)
             and _storage_disjoint(output, se_input)
         )
+        shared_green_stream = (
+            chunk_moe_stream
+            if use_cuda_streams
+            and chunk_moe_stream is not None
+            and chunk_moe_stream is not compute_stream
+            and (not full_duplex or chunk_comm_disjoint)
+            else None
+        )
+        split_shared_overlap = bool(
+            getattr(envs, "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED", False)
+            and use_cuda_streams
+            and not defer_shared_to_tail_combine
+            and shared_experts is not None
+            and se_input is not None
+            and hasattr(shared_experts, "supports_split_forward")
+            and shared_experts.supports_split_forward(se_input)
+            and _storage_disjoint(output, se_input)
+        )
+        run_split_shared_on_green_stream = bool(
+            split_shared_overlap
+            and shared_green_stream is not None
+            and _dispatch_before_shared_mode() == "always"
+        )
         run_shared_on_moe_stream = (
             use_moe_green_stream
             and shared_experts is not None
             and not defer_shared_to_tail_combine
+            and not split_shared_overlap
             and _dispatch_before_shared_mode() == "always"
         )
         moe_entry_recorded = False
+        shared_waited_moe_entry = False
+        wait_shared_w13_on_compute = False
         deferred_se_input: SharedExpertsInput | None = None
+        split_shared_mid: SharedExpertsInput | None = None
         if shared_experts is not None:
             assert se_input is not None
             if defer_shared_to_tail_combine:
                 deferred_se_input = se_input
+            elif split_shared_overlap:
+                if run_split_shared_on_green_stream:
+                    assert compute_stream is not None
+                    assert shared_green_stream is not None
+                    if self._ev_moe_entry is None:
+                        self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
+                    self._ev_moe_entry.record(compute_stream)
+                    moe_entry_recorded = True
+                    if isinstance(se_input, QuantizedActivation):
+                        self._record_stream(se_input.data, shared_green_stream)
+                        self._record_stream(se_input.scale, shared_green_stream)
+                        self._record_stream(se_input.scale2, shared_green_stream)
+                    else:
+                        self._record_stream(se_input, shared_green_stream)
+                    with torch.cuda.stream(shared_green_stream):
+                        shared_green_stream.wait_event(self._ev_moe_entry)
+                        split_shared_mid = shared_experts.forward_gate_up_act(
+                            se_input,
+                            SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                        )
+                        if split_shared_mid is not None and not use_moe_green_stream:
+                            if getattr(self, "_ev_shared_w13_done", None) is None:
+                                self._ev_shared_w13_done = torch.cuda.Event(
+                                    enable_timing=False
+                                )
+                            assert self._ev_shared_w13_done is not None
+                            self._ev_shared_w13_done.record(shared_green_stream)
+                            wait_shared_w13_on_compute = True
+                    if use_moe_green_stream:
+                        shared_waited_moe_entry = True
+                else:
+                    split_shared_mid = shared_experts.forward_gate_up_act(
+                        se_input,
+                        SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                    )
+                if split_shared_mid is None:
+                    split_shared_overlap = False
+                    run_split_shared_on_green_stream = False
+                    wait_shared_w13_on_compute = False
             elif run_shared_on_moe_stream:
                 assert compute_stream is not None and moe_stream is not None
                 if self._ev_moe_entry is None:
                     self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
                 self._ev_moe_entry.record(compute_stream)
                 moe_entry_recorded = True
+                shared_waited_moe_entry = True
                 if isinstance(se_input, QuantizedActivation):
                     self._record_stream(se_input.data, moe_stream)
                     self._record_stream(se_input.scale, moe_stream)
@@ -5944,18 +6324,29 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         split_w2_min_tokens = (
             envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS
         )
-        allow_split_w2 = (
+        split_w2_base = (
             use_moe_green_stream
             and eff_moe_green_sms is not None
             and has_split_w13_w2
             and num_steps >= 2
             and not full_duplex
-            and (
-                split_w2_min_tokens < 0
-                or (split_w2_min_tokens > 0 and chunk_cap >= split_w2_min_tokens)
-            )
         )
-        split_w2_first = allow_split_w2
+
+        def _should_split_w2_for_step(step_idx: int) -> bool:
+            if not split_w2_base:
+                return False
+            if split_w2_min_tokens < 0:
+                return True
+            if split_w2_min_tokens == 0:
+                return False
+            chunk_idx = step_plan[step_idx][0]
+            step_tokens = (
+                chunk_sizes[chunk_idx] if chunk_sizes is not None else chunk_cap
+            )
+            return step_tokens >= split_w2_min_tokens
+
+        split_w2_first = _should_split_w2_for_step(0)
+        split_w2_last = _should_split_w2_for_step(num_steps - 1)
 
         chunk_global_tokens: list[int] | None = None
         _is_fwd_ctx = globals().get("is_forward_context_available")
@@ -6101,9 +6492,16 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 nonlocal ws13_slots, workspace2, expert_out_slots
                 if use_cuda_streams:
                     assert moe_stream is not None
-                    if use_moe_green_stream and c == 0 and not run_shared_on_moe_stream:
+                    if (
+                        use_moe_green_stream
+                        and c == 0
+                        and not shared_waited_moe_entry
+                    ):
                         assert self._ev_moe_entry is not None
                         moe_stream.wait_event(self._ev_moe_entry)
+                    if c == 0 and wait_shared_w13_on_compute:
+                        assert self._ev_shared_w13_done is not None
+                        moe_stream.wait_event(self._ev_shared_w13_done)
                     if c == 1 and split_w2_first:
                         moe_stream.wait_event(self._ev_chunk_moe[0])
                     if c >= 2:
@@ -6278,7 +6676,9 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             self._ev_moe_entry = torch.cuda.Event(enable_timing=False)
                         self._ev_moe_entry.record(compute_stream)
                         moe_entry_recorded = True
-                if (c == 0 or c == num_steps - 1) and allow_split_w2:
+                if (c == 0 and split_w2_first) or (
+                    c == num_steps - 1 and split_w2_last
+                ):
                     assert callable(apply_w13_fn) and callable(apply_w2_fn)
                     if c == 0:
                         if self._ev_w13_first is None:
@@ -6289,7 +6689,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                             self._ev_w13_last = torch.cuda.Event(enable_timing=False)
                         ev_w13 = self._ev_w13_last
                     with torch.cuda.stream(moe_stream):
-                        if c == 0 and not run_shared_on_moe_stream:
+                        if c == 0 and not shared_waited_moe_entry:
                             assert self._ev_moe_entry is not None
                             moe_stream.wait_event(self._ev_moe_entry)
                         if c == 1 and split_w2_first:
@@ -6479,6 +6879,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert compute_stream is not None
             last_idx = num_steps - 1
             tail_shared_ev: torch.cuda.Event | None = None
+            split_shared_mid_keepalive: Any = None
             if defer_shared_to_tail_combine and use_moe_green_stream:
                 assert (
                     shared_experts is not None
@@ -6494,7 +6895,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if self._ev_shared_w2_done is None:
                     self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
                 with torch.cuda.stream(moe_stream):
-                    if allow_split_w2:
+                    if split_w2_last:
                         moe_stream.wait_event(self._ev_chunk_moe[last_idx])
                     shared_experts(
                         deferred_se_input,
@@ -6506,6 +6907,26 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     self._record_stream(se_out, compute_stream)
                     shared_experts.restore_output(se_out)
                 tail_shared_ev = self._ev_shared_w2_done
+            elif split_shared_overlap and run_split_shared_on_green_stream:
+                assert (
+                    shared_experts is not None
+                    and split_shared_mid is not None
+                    and shared_green_stream is not None
+                )
+                if self._ev_shared_w2_done is None:
+                    self._ev_shared_w2_done = torch.cuda.Event(enable_timing=False)
+                with torch.cuda.stream(shared_green_stream):
+                    if split_w2_last or not use_moe_green_stream:
+                        shared_green_stream.wait_event(self._ev_chunk_moe[last_idx])
+                    se_out = shared_experts.forward_down_proj(
+                        split_shared_mid,
+                        store_output=True,
+                    )
+                    self._ev_shared_w2_done.record(shared_green_stream)
+                self._record_stream(se_out, compute_stream)
+                tail_shared_ev = self._ev_shared_w2_done
+                split_shared_mid_keepalive = split_shared_mid
+                split_shared_mid = None
             if use_moe_green_stream:
                 compute_stream.wait_event(self._ev_chunk_moe[last_idx])
             _pop_c_last_ovl = globals().get("pop_pending_post_moe1_overlap")
@@ -6525,6 +6946,17 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         deferred_se_input,
                         SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
                     )
+            elif split_shared_overlap:
+                if tail_shared_ev is not None:
+                    compute_stream.wait_event(tail_shared_ev)
+                    del split_shared_mid_keepalive
+                else:
+                    assert shared_experts is not None and split_shared_mid is not None
+                    shared_experts.forward_down_proj(
+                        split_shared_mid,
+                        store_output=True,
+                    )
+                    split_shared_mid = None
             last_chunk_idx, _ = step_plan[last_idx]
             last_start, _ = chunk_ranges[last_chunk_idx]
             allow_separate_shared_defer = bool(
@@ -6575,7 +7007,24 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                 )
             else:
-                compute_stream.wait_event(self._ev_chunk_c[last_idx])
+                prefetching_after = False
+                if (
+                    l2_prefetcher is not None
+                    and shared_experts is not None
+                    and (
+                        not in_cudagraph_capture_or_warmup()
+                        or getattr(shared_experts, "_prefetch_after_table", None)
+                        is not None
+                    )
+                ):
+                    table = shared_experts.prefetch_after_table()
+                    if table is not None:
+                        prefetching_after = bool(l2_prefetcher.fork((), table))
+                try:
+                    compute_stream.wait_event(self._ev_chunk_c[last_idx])
+                finally:
+                    if prefetching_after and l2_prefetcher is not None:
+                        l2_prefetcher.join()
 
         return combine_out
 
@@ -6693,6 +7142,850 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if x_scales is not None:
             x_scales = normalize_batched_scales_shape(x_scales, num_experts)
         return x_q, x_scales
+
+    def run_single_wave_split_shared(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: mk.FusedMoEExpertsModular,
+        run_fused_experts: Callable[
+            [torch.Tensor, torch.Tensor | None, mk.ExpertTokensMetadata | None],
+            torch.Tensor | mk.UnfinalizedMoEOutput,
+        ],
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Execute 1-Wave monolithic RDMA MoE with split shared-experts overlap:
+        1. ``dispatch`` on high-priority ``dispatch_stream`` overlapped with
+           ``shared_experts.forward_gate_up_act()`` (w13 + act) on primary
+           ``compute_stream``.
+        2. Full-SM routed experts (``run_fused_experts``) on primary
+           ``compute_stream`` (no static compute GreenCtx SM cut).
+        3. ``combine`` on high-priority ``combine_stream`` (primary or opt-in
+           combine-only comm GreenCtx) overlapped with
+           ``shared_experts.forward_down_proj()`` (w2) on primary
+           ``compute_stream``.
+
+        Falls back safely to overlapping whole ``shared_experts`` with
+        ``dispatch`` + inline ``combine`` whenever ``shared_experts`` cannot
+        split, and to inline execution when ``shared_experts`` already ran
+        outside MK overlap or on non-CUDA tensors. Strictly 0-ULP bit-identical
+        and FULL CUDA Graph compatible.
+        """
+        if self._expert_pipeline or self._chunk_pipeline:
+            raise RuntimeError(
+                "run_single_wave_split_shared() is only valid for 1-wave "
+                "monolithic FlashInferRdmaPrepareAndFinalize."
+            )
+        assert isinstance(
+            fused_experts.finalize_weight_and_reduce_impl(),
+            TopKWeightAndReduceDelegate,
+        ), "Weight application and reduction happen in the RDMA combine kernel."
+
+        prequantized_mxfp8 = a1_scale is not None
+        if prequantized_mxfp8:
+            if a1.dtype != torch.float8_e4m3fn:
+                raise ValueError(
+                    "FlashInfer RDMA MoE AlltoAll pre-quantized input requires "
+                    f"float8_e4m3fn activations, got {a1.dtype}."
+                )
+        elif a1.dtype != torch.bfloat16:
+            raise ValueError(
+                "FlashInfer RDMA MoE AlltoAll requires bfloat16 activations, "
+                f"got {a1.dtype}."
+            )
+        hidden_size = a1.size(1)
+        if hidden_size not in self.SUPPORTED_HIDDEN_SIZES:
+            raise ValueError(
+                f"Hidden size {hidden_size} is not supported by FlashInfer "
+                f"RDMA MoE AlltoAll (supported: {self.SUPPORTED_HIDDEN_SIZES})."
+            )
+        if a1.size(0) > self.max_tokens_per_rank:
+            raise ValueError(
+                f"Token count {a1.size(0)} exceeds FlashInfer RDMA AlltoAll "
+                f"capacity {self.max_tokens_per_rank}."
+            )
+
+        act_dtype = in_dtype if in_dtype is not None else a1.dtype
+        buf = self._buffer(0)
+        quant_config = fused_experts.quant_config
+        defer_input_quant = fused_experts.expects_unquantized_inputs
+
+        x_in = a1.contiguous()
+        dispatch_topk_ids = (
+            self._map_global_to_physical_ids(topk_ids).to(torch.int32).contiguous()
+        )
+        dispatch_dtype = buf.dispatch_dtype
+        wire_mxfp8, wire_fp8 = self._wire_modes(buf, quant_config, defer_input_quant)
+
+        x_mxfp8: torch.Tensor | None = None
+        x_mxfp8_scales: torch.Tensor | None = None
+        if prequantized_mxfp8:
+            if not wire_mxfp8:
+                raise ValueError(
+                    "Pre-quantized MXFP8 input requires raw MXFP8 RDMA dispatch."
+                )
+            assert a1_scale is not None
+            x_mxfp8 = x_in
+            x_mxfp8_scales = _pack_mxfp8_scales_int32(a1_scale, a1.size(0), hidden_size)
+        elif wire_mxfp8:
+            x_mxfp8, x_mxfp8_scales = _quantize_mxfp8_packed(x_in)
+
+        planned = self._is_planned_reduction(buf)
+        dispatch_weights = (
+            topk_weights.to(torch.float32).contiguous() if planned else None
+        )
+
+        is_hook_split_mode = self._one_wave_shared_overlap_mode == "hook_split"
+        is_hook_combine_mode = self._one_wave_shared_overlap_mode == "hook_combine"
+        is_hook_mode = is_hook_split_mode or is_hook_combine_mode
+        is_combine_only_mode = self._one_wave_shared_overlap_mode == "combine_only"
+        dispatch_stream = (
+            None
+            if (is_combine_only_mode or is_hook_mode)
+            else (self._one_wave_dispatch_stream if a1.is_cuda else None)
+        )
+        combine_stream = (
+            None
+            if is_hook_mode
+            else (
+                (
+                    self._one_wave_combine_stream
+                    if self._one_wave_combine_stream is not None
+                    else dispatch_stream
+                )
+                if a1.is_cuda
+                else None
+            )
+        )
+        use_cuda_streams = (
+            not is_hook_mode
+            and a1.is_cuda
+            and (dispatch_stream is not None or combine_stream is not None)
+        )
+        compute_stream = current_stream() if use_cuda_streams else None
+        if (
+            use_cuda_streams
+            and (dispatch_stream is None or dispatch_stream is compute_stream)
+            and (combine_stream is None or combine_stream is compute_stream)
+        ):
+            use_cuda_streams = False
+
+        shared_layer = (
+            getattr(shared_experts, "_layer", None)
+            if shared_experts is not None
+            else None
+        )
+        is_sp_sharded_shared = bool(
+            getattr(shared_layer, "shard_sequence_parallel", False)
+        )
+
+        se_input: SharedExpertsInput | None = None
+        if shared_experts is not None:
+            assert shared_experts_input is not None
+            se_input = shared_experts_input
+            if (
+                not is_sp_sharded_shared
+                and x_mxfp8 is not None
+                and x_mxfp8_scales is not None
+                and se_input is a1
+                and a1.size(0) > _SHARED_EXPERT_PREQUANT_MIN_ROWS
+                and getattr(
+                    getattr(shared_layer, "gate_up_proj", None),
+                    "prequantized_input",
+                    False,
+                )
+            ):
+                se_input = QuantizedActivation(
+                    x_mxfp8,
+                    x_mxfp8_scales.view(torch.uint8),
+                    act_dtype,
+                    a1.shape,
+                    kMxfp8Dynamic,
+                )
+
+        se_num_tokens = (
+            int(se_input.orig_shape[0])
+            if isinstance(se_input, QuantizedActivation)
+            else (int(se_input.shape[0]) if se_input is not None else -1)
+        )
+        uses_mk_overlap = (
+            shared_experts is not None
+            and se_input is not None
+            and shared_experts.uses_mk_internal_overlap(se_input)
+        )
+        allow_sp_split = (
+            is_sp_sharded_shared and self._one_wave_allow_sp_sharded_shared
+        )
+
+        if is_hook_mode:
+            return self._run_single_wave_hook_overlap(
+                output=output,
+                buf=buf,
+                a1=a1,
+                w1=w1,
+                x_in=x_in,
+                x_mxfp8=x_mxfp8,
+                x_mxfp8_scales=x_mxfp8_scales,
+                dispatch_topk_ids=dispatch_topk_ids,
+                dispatch_weights=dispatch_weights,
+                topk_weights=topk_weights,
+                quant_config=quant_config,
+                defer_input_quant=defer_input_quant,
+                dispatch_dtype=dispatch_dtype,
+                wire_fp8=wire_fp8,
+                wire_mxfp8=wire_mxfp8,
+                planned=planned,
+                run_fused_experts=run_fused_experts,
+                shared_experts=shared_experts,
+                se_input=se_input,
+                se_num_tokens=se_num_tokens,
+                uses_mk_overlap=uses_mk_overlap,
+                allow_sp_split=allow_sp_split,
+                l2_prefetcher=l2_prefetcher,
+                is_hook_split_mode=is_hook_split_mode,
+            )
+        combine_sp_safe = (
+            self._comm_op_safe_for_sp_collective_overlap(
+                buf,
+                op="combine",
+                device=a1.device,
+                green_ctx_sms=self._one_wave_combine_green_sms,
+            )
+            if is_sp_sharded_shared
+            else True
+        )
+        dispatch_sp_safe = (
+            self._comm_op_safe_for_sp_collective_overlap(
+                buf,
+                op="dispatch",
+                device=a1.device,
+            )
+            if (is_sp_sharded_shared and not is_combine_only_mode)
+            else True
+        )
+        if is_sp_sharded_shared and uses_mk_overlap and use_cuda_streams:
+            if not combine_sp_safe:
+                logger.warning_once(
+                    "1-wave SP-sharded shared_experts overlap disabled for "
+                    "combine (combine_num_sms=%s does not reserve >=%d SMs "
+                    "for concurrent PCIe IPC collectives); falling back to "
+                    "inline execution to guarantee zero deadlock.",
+                    getattr(getattr(buf, "config", None), "combine_num_sms", None),
+                    _PCIE_IPC_MAX_BLOCKS,
+                )
+            elif not is_combine_only_mode and not dispatch_sp_safe:
+                logger.warning_once(
+                    "1-wave SP-sharded split overlap cannot safely overlap "
+                    "dispatch (dispatch_num_sms=%s does not reserve >=%d SMs "
+                    "for concurrent PCIe IPC sp_all_gather); degrading to "
+                    "combine-only whole shared_experts overlap.",
+                    getattr(getattr(buf, "config", None), "dispatch_num_sms", None),
+                    _PCIE_IPC_MAX_BLOCKS,
+                )
+
+        can_split_shared = False
+        if (
+            not is_combine_only_mode
+            and not torch.compiler.is_compiling()
+            and shared_experts is not None
+            and se_input is not None
+            and se_num_tokens == a1.size(0)
+            and hasattr(shared_experts, "supports_split_forward")
+        ):
+            if allow_sp_split:
+                try:
+                    can_split_shared = bool(
+                        shared_experts.supports_split_forward(
+                            se_input, allow_sp_sharded=True
+                        )
+                    )
+                except TypeError:
+                    can_split_shared = False
+            else:
+                can_split_shared = bool(
+                    shared_experts.supports_split_forward(se_input)
+                )
+
+        split_shared_overlap = (
+            not is_combine_only_mode
+            and can_split_shared
+            and use_cuda_streams
+            and dispatch_stream is not None
+            and dispatch_stream is not compute_stream
+            and combine_stream is not None
+            and combine_stream is not compute_stream
+            and dispatch_sp_safe
+            and combine_sp_safe
+        )
+        combine_only_overlap = (
+            not split_shared_overlap
+            and (is_combine_only_mode or allow_sp_split)
+            and use_cuda_streams
+            and combine_stream is not None
+            and combine_stream is not compute_stream
+            and uses_mk_overlap
+            and combine_sp_safe
+            and _tensors_storage_disjoint(output, se_input)
+        )
+        overlap_dispatch = (
+            not is_combine_only_mode
+            and not combine_only_overlap
+            and use_cuda_streams
+            and dispatch_stream is not None
+            and dispatch_stream is not compute_stream
+            and (split_shared_overlap or (uses_mk_overlap and not is_sp_sharded_shared))
+        )
+
+        # Pre-resolve persistent dispatch output on compute_stream before
+        # forking dispatch_stream (zero allocation on comm streams during CG).
+        dispatch_out = (
+            self._get_dispatch_out(
+                buf,
+                num_experts=global_num_experts,
+                hidden_size=hidden_size,
+                output_dtype="wire",
+                device=a1.device,
+                raw_x=x_mxfp8 if wire_mxfp8 else None,
+                raw_scales=x_mxfp8_scales if wire_mxfp8 else None,
+            )
+            if overlap_dispatch
+            else None
+        )
+
+        if overlap_dispatch or split_shared_overlap or combine_only_overlap:
+            if not in_cudagraph_capture_or_warmup():
+                if overlap_dispatch and self._ev_prep_done is None:
+                    self._ev_prep_done = torch.cuda.Event(enable_timing=False)
+                self._ensure_wave_events(1)
+            if overlap_dispatch:
+                assert self._ev_prep_done is not None
+                assert len(self._ev_wave_d) >= 1
+            if split_shared_overlap or combine_only_overlap:
+                assert len(self._ev_wave_moe) >= 1
+                assert len(self._ev_wave_c) >= 1
+
+        def _dispatch_full() -> Any:
+            if wire_mxfp8:
+                assert x_mxfp8 is not None and x_mxfp8_scales is not None
+                return self._dispatch(
+                    buf,
+                    x_mxfp8,
+                    dispatch_topk_ids,
+                    dispatch_out,
+                    x_mxfp8_scales,
+                    dispatch_weights,
+                    recv_hook=False,
+                    compact=False,
+                )
+            return self._dispatch(
+                buf,
+                x_in,
+                dispatch_topk_ids,
+                dispatch_out,
+                None,
+                dispatch_weights,
+                recv_hook=False,
+                compact=False,
+            )
+
+        dispatch_in_flight = False
+        combine_in_flight = False
+        prefetching_w1 = False
+        prefetching_after = False
+        shared_mid: SharedExpertsInput | None = None
+        d_res: Any = None
+        try:
+            # 1. Dispatch (uncontended full-SM on compute_stream in combine-only
+            #    mode, or overlapped on dispatch_stream with shared_experts
+            #    Phase 1 / fallback whole shared_experts in split mode).
+            if overlap_dispatch:
+                assert compute_stream is not None
+                assert dispatch_stream is not None
+                assert self._ev_prep_done is not None
+                self._ev_prep_done.record(compute_stream)
+                for _t in (
+                    x_in,
+                    x_mxfp8,
+                    x_mxfp8_scales,
+                    a1_scale,
+                    dispatch_topk_ids,
+                    dispatch_weights,
+                ):
+                    self._record_stream_cg_safe(_t, dispatch_stream)
+                with torch.cuda.stream(dispatch_stream):
+                    dispatch_stream.wait_event(self._ev_prep_done)
+                    d_res = _dispatch_full()
+                    self._ev_wave_d[0].record(dispatch_stream)
+                    dispatch_in_flight = True
+
+                if split_shared_overlap:
+                    assert shared_experts is not None and se_input is not None
+                    if allow_sp_split:
+                        shared_mid = shared_experts.forward_gate_up_act(
+                            se_input,
+                            SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                            allow_sp_sharded=True,
+                        )
+                    else:
+                        shared_mid = shared_experts.forward_gate_up_act(
+                            se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+                        )
+                    if shared_mid is None:
+                        split_shared_overlap = False
+                elif uses_mk_overlap:
+                    assert shared_experts is not None and se_input is not None
+                    shared_experts(se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
+
+                if l2_prefetcher is not None:
+                    w1_scale = (
+                        quant_config.w1_scale if quant_config is not None else None
+                    )
+                    prefetching_w1 = bool(l2_prefetcher.fork((w1, w1_scale)))
+
+                compute_stream.wait_event(self._ev_wave_d[0])
+                dispatch_in_flight = False
+                for _t in (d_res.data, d_res.scales, d_res.counts):
+                    self._record_stream_cg_safe(_t, compute_stream)
+            else:
+                if l2_prefetcher is not None:
+                    w1_scale = (
+                        quant_config.w1_scale if quant_config is not None else None
+                    )
+                    prefetching_w1 = bool(l2_prefetcher.fork((w1, w1_scale)))
+                d_res = _dispatch_full()
+                if uses_mk_overlap and not combine_only_overlap:
+                    assert shared_experts is not None and se_input is not None
+                    shared_experts(se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
+
+            # 2. Full-SM routed experts on primary compute_stream.
+            a1q, a1q_scale = self._postprocess_recv(
+                d_res.data,
+                d_res.scales,
+                d_res.counts,
+                quant_config,
+                defer_input_quant,
+                dispatch_dtype,
+                wire_fp8,
+                wire_mxfp8,
+            )
+            expert_tokens_meta = mk.ExpertTokensMetadata(
+                expert_num_tokens=d_res.counts,
+                expert_num_tokens_cpu=None,
+            )
+            fused_out = run_fused_experts(a1q, a1q_scale, expert_tokens_meta)
+            if prefetching_w1 and l2_prefetcher is not None:
+                l2_prefetcher.join()
+                prefetching_w1 = False
+            if isinstance(fused_out, mk.UnfinalizedMoEOutput):
+                raise RuntimeError(
+                    f"{type(self).__name__} cannot pass through a deferred MoE output."
+                )
+
+            expert_out = fused_out.contiguous()
+
+            # Prepare combine routing tensors on compute_stream (zero alloc on
+            # combine_stream).
+            combine_topk_weights: torch.Tensor | None = None
+            global_scale: torch.Tensor | None = None
+            routing: tuple[torch.Tensor | None, ...] = ()
+            if not planned:
+                combine_topk_weights = topk_weights.to(torch.float32).contiguous()
+                global_scale = (
+                    self._get_combine_global_scale(expert_out)
+                    if self._needs_combine_global_scale(buf)
+                    else None
+                )
+                routing = (dispatch_topk_ids, combine_topk_weights, global_scale)
+
+            # 3. Combine on high-priority combine_stream overlapped with either
+            #    whole `shared_experts` (combine_only_overlap) or Phase 2
+            #    (`forward_down_proj`, split_shared_overlap) on compute_stream.
+            if split_shared_overlap or combine_only_overlap:
+                assert compute_stream is not None
+                assert combine_stream is not None
+                assert shared_experts is not None
+                self._ev_wave_moe[0].record(compute_stream)
+                for _t in (
+                    expert_out,
+                    output,
+                    dispatch_topk_ids,
+                    combine_topk_weights,
+                    global_scale,
+                ):
+                    self._record_stream_cg_safe(_t, combine_stream)
+                plan_obj = getattr(d_res.handle, "_combine_plan", None)
+                if plan_obj is not None:
+                    for _pt in getattr(plan_obj, "tensors", ()):
+                        self._record_stream_cg_safe(_pt, combine_stream)
+                with torch.cuda.stream(combine_stream):
+                    combine_stream.wait_event(self._ev_wave_moe[0])
+                    self._combine(
+                        buf,
+                        expert_out,
+                        d_res.handle,
+                        output,
+                        routing,
+                        recv_hook=False,
+                        accumulate=False,
+                    )
+                    self._ev_wave_c[0].record(combine_stream)
+                    combine_in_flight = True
+
+                if l2_prefetcher is not None and (
+                    not in_cudagraph_capture_or_warmup()
+                    or getattr(shared_experts, "_prefetch_after_table", None)
+                    is not None
+                ):
+                    table = shared_experts.prefetch_after_table()
+                    if table is not None:
+                        prefetching_after = bool(l2_prefetcher.fork((), table))
+
+                if split_shared_overlap:
+                    assert shared_mid is not None
+                    if allow_sp_split:
+                        shared_experts.forward_down_proj(
+                            shared_mid, store_output=True, allow_sp_sharded=True
+                        )
+                    else:
+                        shared_experts.forward_down_proj(
+                            shared_mid, store_output=True
+                        )
+                    shared_mid = None
+                else:
+                    assert se_input is not None
+                    shared_experts(se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
+
+                # Pin cross-stream combine inputs/output until compute_stream
+                # joins combine_stream's completion event (CG-safe).
+                keepalive = (
+                    expert_out,
+                    output,
+                    dispatch_topk_ids,
+                    combine_topk_weights,
+                    global_scale,
+                    d_res,
+                )
+                compute_stream.wait_event(self._ev_wave_c[0])
+                combine_in_flight = False
+                del keepalive
+                self._record_stream_cg_safe(output, compute_stream)
+                if prefetching_after and l2_prefetcher is not None:
+                    l2_prefetcher.join()
+                    prefetching_after = False
+            else:
+                self._combine(
+                    buf,
+                    expert_out,
+                    d_res.handle,
+                    output,
+                    routing,
+                    recv_hook=False,
+                    accumulate=False,
+                )
+        finally:
+            if (
+                dispatch_in_flight
+                and compute_stream is not None
+                and len(self._ev_wave_d) >= 1
+            ):
+                compute_stream.wait_event(self._ev_wave_d[0])
+            if (
+                combine_in_flight
+                and compute_stream is not None
+                and len(self._ev_wave_c) >= 1
+            ):
+                compute_stream.wait_event(self._ev_wave_c[0])
+            if prefetching_w1 and l2_prefetcher is not None:
+                l2_prefetcher.join()
+            if prefetching_after and l2_prefetcher is not None:
+                l2_prefetcher.join()
+        del d_res
+        return output
+
+    def _run_single_wave_hook_overlap(
+        self,
+        *,
+        output: torch.Tensor,
+        buf: Any,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        x_in: torch.Tensor,
+        x_mxfp8: torch.Tensor | None,
+        x_mxfp8_scales: torch.Tensor | None,
+        dispatch_topk_ids: torch.Tensor,
+        dispatch_weights: torch.Tensor | None,
+        topk_weights: torch.Tensor,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool,
+        dispatch_dtype: str,
+        wire_fp8: bool,
+        wire_mxfp8: bool,
+        planned: bool,
+        run_fused_experts: Callable[
+            [torch.Tensor, torch.Tensor | None, mk.ExpertTokensMetadata],
+            torch.Tensor | mk.UnfinalizedMoEOutput,
+        ],
+        shared_experts: SharedExperts | None,
+        se_input: SharedExpertsInput | None,
+        se_num_tokens: int,
+        uses_mk_overlap: bool,
+        allow_sp_split: bool,
+        l2_prefetcher: Any | None,
+        is_hook_split_mode: bool,
+    ) -> torch.Tensor:
+        """Zero-SM single-stream temporal overlap on primary ``compute_stream``.
+
+        Paired with FlashInfer ``FLASHINFER_RDMA_HOOK_DEFER_FLUSH=1``:
+        - ``hook_split``: ``dispatch(SEND)`` (~10-14us, exits all SMs) ->
+          ``shared_experts.forward_gate_up_act`` (full 188 SMs, incl. SP-AG
+          MXFP8) -> ``dispatch_recv_hook()`` (flushes + unpacks) -> Humming
+          routed experts (full 188 SMs) -> ``combine(SEND)`` (~12-16us, exits
+          all SMs) -> ``shared_experts.forward_down_proj`` (full 188 SMs) ->
+          ``combine_recv_hook()`` (flushes + reduces).
+        - ``hook_combine``: full-SM ``dispatch`` -> Humming routed experts ->
+          ``combine(SEND)`` -> whole ``shared_experts`` (full 188 SMs) ->
+          ``combine_recv_hook()``.
+
+        Because SEND_PHASE exits all SMs before ``shared_experts`` starts, no
+        RDMA kernel runs concurrently with intra-node TP PCIe IPC collectives
+        (zero SM co-residency deadlock, zero SM capping, zero stream fork/join,
+        100% single-stream FULL CUDA Graph safe, 0-ULP bit-identical).
+        """
+        can_split_shared = False
+        if (
+            is_hook_split_mode
+            and not torch.compiler.is_compiling()
+            and uses_mk_overlap
+            and shared_experts is not None
+            and se_input is not None
+            and se_num_tokens == a1.size(0)
+            and hasattr(shared_experts, "supports_split_forward")
+        ):
+            if allow_sp_split:
+                try:
+                    can_split_shared = bool(
+                        shared_experts.supports_split_forward(
+                            se_input, allow_sp_sharded=True
+                        )
+                    )
+                except TypeError:
+                    can_split_shared = False
+            else:
+                can_split_shared = bool(
+                    shared_experts.supports_split_forward(se_input)
+                )
+
+        use_hook_split = is_hook_split_mode and can_split_shared
+        use_hook_combine = (
+            not use_hook_split
+            and not torch.compiler.is_compiling()
+            and uses_mk_overlap
+            and shared_experts is not None
+            and se_input is not None
+            and _tensors_storage_disjoint(output, se_input)
+        )
+
+        def _dispatch_call(*, recv_hook: bool) -> Any:
+            if wire_mxfp8:
+                assert x_mxfp8 is not None and x_mxfp8_scales is not None
+                return self._dispatch(
+                    buf,
+                    x_mxfp8,
+                    dispatch_topk_ids,
+                    None,
+                    x_mxfp8_scales,
+                    dispatch_weights,
+                    recv_hook=recv_hook,
+                    compact=False,
+                )
+            return self._dispatch(
+                buf,
+                x_in,
+                dispatch_topk_ids,
+                None,
+                None,
+                dispatch_weights,
+                recv_hook=recv_hook,
+                compact=False,
+            )
+
+        pending_recv_hook: Callable[[], None] | None = None
+        prefetching_w1 = False
+        prefetching_after = False
+        shared_mid: SharedExpertsInput | None = None
+        d_res: Any = None
+        try:
+            # 1. Dispatch on primary compute_stream (full primary SMs).
+            if use_hook_split:
+                assert shared_experts is not None and se_input is not None
+                d_res = _dispatch_call(recv_hook=True)
+                pending_recv_hook = getattr(d_res, "recv_hook", None)
+
+                if l2_prefetcher is not None:
+                    w1_scale = (
+                        quant_config.w1_scale if quant_config is not None else None
+                    )
+                    prefetching_w1 = bool(l2_prefetcher.fork((w1, w1_scale)))
+
+                if allow_sp_split:
+                    shared_mid = shared_experts.forward_gate_up_act(
+                        se_input,
+                        SharedExpertsOrder.MK_INTERNAL_OVERLAPPED,
+                        allow_sp_sharded=True,
+                    )
+                else:
+                    shared_mid = shared_experts.forward_gate_up_act(
+                        se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+                    )
+
+                if pending_recv_hook is not None:
+                    hook = pending_recv_hook
+                    pending_recv_hook = None
+                    hook()
+            else:
+                if l2_prefetcher is not None:
+                    w1_scale = (
+                        quant_config.w1_scale if quant_config is not None else None
+                    )
+                    prefetching_w1 = bool(l2_prefetcher.fork((w1, w1_scale)))
+                d_res = _dispatch_call(recv_hook=False)
+                if uses_mk_overlap and not use_hook_combine:
+                    assert shared_experts is not None and se_input is not None
+                    shared_experts(se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
+
+            # 2. Full-SM routed experts on primary compute_stream.
+            a1q, a1q_scale = self._postprocess_recv(
+                d_res.data,
+                d_res.scales,
+                d_res.counts,
+                quant_config,
+                defer_input_quant,
+                dispatch_dtype,
+                wire_fp8,
+                wire_mxfp8,
+            )
+            expert_tokens_meta = mk.ExpertTokensMetadata(
+                expert_num_tokens=d_res.counts,
+                expert_num_tokens_cpu=None,
+            )
+            fused_out = run_fused_experts(a1q, a1q_scale, expert_tokens_meta)
+            if prefetching_w1 and l2_prefetcher is not None:
+                l2_prefetcher.join()
+                prefetching_w1 = False
+            if isinstance(fused_out, mk.UnfinalizedMoEOutput):
+                raise RuntimeError(
+                    f"{type(self).__name__} cannot pass through a deferred MoE output."
+                )
+
+            expert_out = fused_out.contiguous()
+
+            combine_topk_weights: torch.Tensor | None = None
+            global_scale: torch.Tensor | None = None
+            routing: tuple[torch.Tensor | None, ...] = ()
+            if not planned:
+                combine_topk_weights = topk_weights.to(torch.float32).contiguous()
+                global_scale = (
+                    self._get_combine_global_scale(expert_out)
+                    if self._needs_combine_global_scale(buf)
+                    else None
+                )
+                routing = (dispatch_topk_ids, combine_topk_weights, global_scale)
+
+            # 3. Combine on primary compute_stream with Zero-SM hook overlap.
+            overlap_combine_split = (
+                shared_mid is not None
+                and shared_experts is not None
+                and _tensors_storage_disjoint(output, shared_mid)
+            )
+            if overlap_combine_split or use_hook_combine:
+                assert shared_experts is not None
+                c_res = self._combine(
+                    buf,
+                    expert_out,
+                    d_res.handle,
+                    output,
+                    routing,
+                    recv_hook=True,
+                    accumulate=False,
+                )
+                pending_recv_hook = getattr(c_res, "recv_hook", None)
+
+                if l2_prefetcher is not None and (
+                    not in_cudagraph_capture_or_warmup()
+                    or getattr(shared_experts, "_prefetch_after_table", None)
+                    is not None
+                ):
+                    table = shared_experts.prefetch_after_table()
+                    if table is not None:
+                        prefetching_after = bool(l2_prefetcher.fork((), table))
+
+                if overlap_combine_split:
+                    assert shared_mid is not None
+                    if allow_sp_split:
+                        shared_experts.forward_down_proj(
+                            shared_mid, store_output=True, allow_sp_sharded=True
+                        )
+                    else:
+                        shared_experts.forward_down_proj(
+                            shared_mid, store_output=True
+                        )
+                    shared_mid = None
+                else:
+                    assert se_input is not None
+                    shared_experts(se_input, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
+
+                if pending_recv_hook is not None:
+                    hook = pending_recv_hook
+                    pending_recv_hook = None
+                    hook()
+
+                if prefetching_after and l2_prefetcher is not None:
+                    l2_prefetcher.join()
+                    prefetching_after = False
+            else:
+                if shared_mid is not None and shared_experts is not None:
+                    if allow_sp_split:
+                        shared_experts.forward_down_proj(
+                            shared_mid, store_output=True, allow_sp_sharded=True
+                        )
+                    else:
+                        shared_experts.forward_down_proj(
+                            shared_mid, store_output=True
+                        )
+                    shared_mid = None
+                self._combine(
+                    buf,
+                    expert_out,
+                    d_res.handle,
+                    output,
+                    routing,
+                    recv_hook=False,
+                    accumulate=False,
+                )
+        finally:
+            if pending_recv_hook is not None:
+                hook = pending_recv_hook
+                pending_recv_hook = None
+                hook()
+            if prefetching_w1 and l2_prefetcher is not None:
+                l2_prefetcher.join()
+            if prefetching_after and l2_prefetcher is not None:
+                l2_prefetcher.join()
+        del d_res
+        return output
 
     def _prepare(
         self,

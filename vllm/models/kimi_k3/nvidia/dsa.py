@@ -21,8 +21,12 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    in_cudagraph_capture_or_warmup,
+)
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -270,6 +274,43 @@ class KimiK3DSAIndexer(nn.Module):
         # The specialized decode merges each rank's packed local top-N in one
         # exchange (0 keeps the generic merge).
         self.dcp_local_topk = init_dcp_topk_merge(vllm_config, index_topk)
+        if self.dcp_world_size > 1:
+            # Declare the DCP merge all-gather row widths (same contract as
+            # SparseAttnIndexer) so PCIe IPC all-gather tunes and calibrates
+            # the 8B fp32 candidate pairs, int32 winning-id shards, and
+            # sharded-prefill indexer gathers instead of falling back to NCCL.
+            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_kv_gather import (
+                DCP_INDEXER_GATHER_ROW_GROUP,
+                indexer_kv_row_layout,
+            )
+            from vllm.model_executor.kernels.attention.dsa.dcp_topk_wire import (
+                dcp_topk_u20_packed_cols,
+            )
+
+            dcp_ag_widths: list[tuple[int, torch.dtype]] = [
+                (index_topk * 2, torch.float32),
+                (index_topk, torch.int32),
+            ]
+            if self.dcp_local_topk > 0:
+                from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+                    packed_row_words,
+                )
+
+                dcp_ag_widths.append(
+                    (packed_row_words(self.dcp_local_topk), torch.int32)
+                )
+            self.dcp_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = tuple(
+                dcp_ag_widths
+            )
+            _, _, kv_row_bytes = indexer_kv_row_layout(
+                self.index_head_dim, self.quant_block_size, self.use_fp4_cache
+            )
+            self.dcp_prefill_all_gather_widths: tuple[tuple[int, torch.dtype], ...] = (
+                (index_topk, torch.bfloat16),
+                (dcp_topk_u20_packed_cols(index_topk), torch.int32),
+                (index_topk, torch.int32),
+                (DCP_INDEXER_GATHER_ROW_GROUP * kv_row_bytes, torch.uint8),
+            )
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:
@@ -324,7 +365,7 @@ class KimiK3DSAIndexer(nn.Module):
         forward_context = get_forward_context()
         if (
             forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or torch.cuda.is_current_stream_capturing()
+            or in_cudagraph_capture_or_warmup()
         ):
             return None
         attn_metadata = forward_context.attn_metadata
@@ -365,7 +406,7 @@ class KimiK3DSAIndexer(nn.Module):
         forward_context = get_forward_context()
         if (
             forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE
-            or torch.cuda.is_current_stream_capturing()
+            or in_cudagraph_capture_or_warmup()
         ):
             return None, False
         attn_metadata = forward_context.attn_metadata
@@ -464,6 +505,19 @@ class KimiK3DSAIndexer(nn.Module):
             skip_topk_clear=skip_topk_clear,
         )
 
+    def plan_scored_rows(
+        self, num_tokens: int, device: torch.device
+    ) -> tuple[slice | torch.Tensor | None, bool]:
+        """Return ``(rows, skip_topk_clear)`` selecting which tokens this rank
+        projects and scores in ``forward()``."""
+        rows: slice | torch.Tensor | None = (
+            self._shardq_indexer_rows() if self.use_fused_k_insert else None
+        )
+        skip_topk_clear = False
+        if rows is None:
+            rows, skip_topk_clear = self._dcp_kv_gather_plan(num_tokens, device)
+        return rows, skip_topk_clear
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -471,6 +525,7 @@ class KimiK3DSAIndexer(nn.Module):
         positions: torch.Tensor | None = None,
         rotary_emb: nn.Module | None = None,
         precomputed_wkv: torch.Tensor | None = None,
+        precomputed_index_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if index_q_input is None:
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
@@ -479,19 +534,31 @@ class KimiK3DSAIndexer(nn.Module):
         # A ShardQ or pure-prefill DCP KV-gather step scores only this rank's
         # rows: project and quantize the query of just those (the op detects
         # the compact query).
-        rows: slice | torch.Tensor | None = (
-            self._shardq_indexer_rows() if self.use_fused_k_insert else None
+        rows, skip_topk_clear = self.plan_scored_rows(
+            hidden_states.shape[0], hidden_states.device
         )
-        skip_topk_clear = False
-        if rows is None:
-            rows, skip_topk_clear = self._dcp_kv_gather_plan(
-                hidden_states.shape[0], hidden_states.device
+        if precomputed_index_q is not None:
+            if rows is None:
+                expected_q_rows = int(hidden_states.shape[0])
+            elif isinstance(rows, slice):
+                expected_q_rows = len(
+                    range(*rows.indices(int(hidden_states.shape[0])))
+                )
+            else:
+                expected_q_rows = int(rows.shape[0])
+            index_q = precomputed_index_q.view(
+                -1, self.index_num_heads, self.index_head_dim
             )
-        if rows is not None:
-            index_q_input = index_q_input[rows]
-        index_q = self.wq_index(index_q_input)[0].view(
-            -1, self.index_num_heads, self.index_head_dim
-        )
+            assert index_q.shape[0] == expected_q_rows, (
+                f"precomputed_index_q rows {index_q.shape[0]} != "
+                f"expected {expected_q_rows}"
+            )
+        else:
+            if rows is not None:
+                index_q_input = index_q_input[rows]
+            index_q = self.wq_index(index_q_input)[0].view(
+                -1, self.index_num_heads, self.index_head_dim
+            )
         wkv_out = (
             precomputed_wkv
             if precomputed_wkv is not None
@@ -619,6 +686,7 @@ class KimiK3DSAAttention(nn.Module):
 
         self.num_heads = num_heads
         tp_size = get_tensor_model_parallel_world_size()
+        self.tp_size = tp_size
         if num_heads % tp_size > 0:
             num_padded_heads = (num_heads + tp_size - 1) // tp_size * tp_size
             logger.warning_once(
@@ -902,13 +970,47 @@ class KimiK3DSAAttention(nn.Module):
             self._gate_events = (torch.cuda.Event(), torch.cuda.Event())
         logger.info_once("Kimi K3.1 DSA layers use the fused forward.")
 
+    def can_consume_prequantized_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether `_pre_attn_norm` may fuse swizzled MXFP8 quantization into
+        AttnRes for this DSA layer on SM120 decode (CUDA-Graph safe)."""
+        if self._packed is not None:
+            return False
+        return self.mla_attn.can_consume_prequantized_mxfp8(hidden_states)
+
+    def sp_ag_mxfp8_extra_wkv_cols(
+        self,
+        shard_hidden: torch.Tensor,
+        full_num_tokens: int,
+    ) -> int | None:
+        """Return exact-BF16 `wkv_index` tail cols (`0` or `wkv_dim`) if this
+        DSA layer can run SP-AG-MXFP8 without BF16 `hidden_states`, else None."""
+        if self._packed is not None:
+            return None
+        return self.mla_attn.sp_ag_mxfp8_extra_wkv_cols(shard_hidden, full_num_tokens)
+
+    def project_local_wkv(
+        self,
+        hidden_states_shard: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Project exact BF16 `wkv_index` on local SP shard directly into `out`."""
+        torch.mm(hidden_states_shard, self.dsa_indexer.wkv_index.weight.t(), out=out)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        prequantized_mxfp8: QuantizedActivation | None = None,
+        precomputed_wkv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._packed is None:
-            return self.mla_attn(positions, hidden_states)
+            return self.mla_attn(
+                positions,
+                hidden_states,
+                prequantized_mxfp8=prequantized_mxfp8,
+                precomputed_wkv=precomputed_wkv,
+            )
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.
         if (

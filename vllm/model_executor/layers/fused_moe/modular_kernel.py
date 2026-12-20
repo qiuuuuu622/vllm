@@ -596,6 +596,46 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         optional 2-chunk AG/MoE/RS pipelining."""
         return False
 
+    def supports_single_wave_split_shared(self) -> bool:
+        """Whether `run_single_wave_split_shared` can run 1-wave monolithic
+        dispatch || shared_experts.w13, full-SM routed experts, and
+        combine || shared_experts.w2 (or combine-only whole shared_experts)
+        overlap."""
+        return False
+
+    def supports_sp_sharded_shared_overlap(self) -> bool:
+        """Whether `MK_INTERNAL_OVERLAPPED` safely executes a
+        `shard_sequence_parallel=True` shared expert on the primary compute
+        stream while SM-capped RDMA combine (and optionally dispatch) runs on
+        a disjoint high-priority comm stream."""
+        return False
+
+    def run_single_wave_split_shared(
+        self,
+        *,
+        output: torch.Tensor,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        fused_experts: "FusedMoEExpertsModular",
+        run_fused_experts: Callable[
+            [torch.Tensor, torch.Tensor | None, ExpertTokensMetadata | None],
+            torch.Tensor | UnfinalizedMoEOutput,
+        ],
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
+        a1_scale: torch.Tensor | None = None,
+        in_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
     def run_agrs_pipeline(
         self,
         *,
@@ -657,6 +697,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         chunk_sizes: tuple[int, ...] | None = None,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
         defer_last_combine: bool | None = None,
         a1_scale: torch.Tensor | None = None,
@@ -2544,6 +2585,8 @@ class FusedMoEKernelModularImpl:
                     hybrid_chunk_kwargs: dict[str, Any] = {}
                     if hybrid_chunk_sizes is not None:
                         hybrid_chunk_kwargs["chunk_sizes"] = hybrid_chunk_sizes
+                    if pipeline_l2_prefetcher is not None:
+                        hybrid_chunk_kwargs["l2_prefetcher"] = pipeline_l2_prefetcher
                     return self.prepare_finalize.run_chunk_pipeline(
                         output=output,
                         a1=a1,
@@ -2711,6 +2754,8 @@ class FusedMoEKernelModularImpl:
                 chunk_pipeline_kwargs: dict[str, Any] = {}
                 if pipeline_chunk_sizes is not None:
                     chunk_pipeline_kwargs["chunk_sizes"] = pipeline_chunk_sizes
+                if self._l2_prefetch_enabled():
+                    chunk_pipeline_kwargs["l2_prefetcher"] = self.l2_prefetcher
                 return self.prepare_finalize.run_chunk_pipeline(
                     output=output,
                     a1=a1,
@@ -2788,6 +2833,61 @@ class FusedMoEKernelModularImpl:
                 fused_experts=self.fused_experts,
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
+                a1_scale=a1_scale,
+                in_dtype=in_dtype,
+            )
+
+        if (
+            self.prepare_finalize.supports_single_wave_split_shared()
+            and num_chunks == 1
+            and not needs_topk_split
+            and not dbo_enabled()
+            and not accumulate_output
+            and not apply_router_weight_on_input
+            and (
+                a1_scale is None or self.prepare_finalize.supports_prequantized_input()
+            )
+            and a1_scale2 is None
+            and eplb_state is None
+            and getattr(self.fused_experts, "_lora_context", None) is None
+            and shared_experts is not None
+            and shared_experts_input is not None
+        ):
+            return self.prepare_finalize.run_single_wave_split_shared(
+                output=output,
+                a1=a1,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                fused_experts=self.fused_experts,
+                run_fused_experts=lambda a1q, a1q_scale, meta: self._fused_experts(
+                    in_dtype=in_dtype,
+                    a1q=a1q,
+                    a1q_scale=a1q_scale,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    local_num_experts=local_num_experts,
+                    expert_map=expert_map,
+                    apply_router_weight_on_input=False,
+                    expert_tokens_meta=meta,
+                    output_alias=output,
+                    a1q_scale2=None,
+                    accumulate_output=False,
+                ),
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+                l2_prefetcher=(
+                    self.l2_prefetcher if self._l2_prefetch_enabled() else None
+                ),
                 a1_scale=a1_scale,
                 in_dtype=in_dtype,
             )
@@ -3000,6 +3100,12 @@ class FusedMoEKernel:
     def prefers_multi_stream_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
             return self.impl.prepare_finalize.prefers_multi_stream_shared_experts()
+        return False
+
+    @property
+    def supports_sp_sharded_shared_overlap(self) -> bool:
+        if isinstance(self.impl, FusedMoEKernelModularImpl):
+            return self.impl.prepare_finalize.supports_sp_sharded_shared_overlap()
         return False
 
     @property

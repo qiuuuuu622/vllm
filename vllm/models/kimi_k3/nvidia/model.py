@@ -3,7 +3,9 @@
 """Kimi-K3 multimodal model implementation for vLLM."""
 
 import math
-from collections.abc import Hashable, Iterable
+import threading
+from collections.abc import Hashable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -21,7 +23,6 @@ from vllm.distributed import (
 from vllm.forward_context import (
     get_forward_context,
     in_cudagraph_capture_or_warmup,
-    in_cudagraph_capture_warmup,
     in_piecewise_cudagraph,
     is_forward_context_available,
 )
@@ -37,19 +38,31 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.l2_prefetch import prefetch_next_attention
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+    FlashInferRdmaPrepareAndFinalize,
+    _quantize_mxfp8_packed_into,
     abort_pending_chunk_combine,
     flush_pending_chunk_combine,
+    has_pending_chunk_combine,
     pop_pending_chunk_combine,
     wait_pending_chunk_combine,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
 )
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -127,13 +140,17 @@ from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
 )
 from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
 from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+    _sm120_sp_ag_mxfp8_eligible,
     attn_res,
+    attn_res_packed_mxfp8,
     attn_res_with_mxfp8,
     uses_native_sm100_attn_res,
 )
 from vllm.models.kimi_k3.nvidia.ring_hop_overlap import (
     sp_embed_tokens_lossless_rs,
+    try_run_eager_attention_with_deferred_combine,
     try_run_ring_hop_attention,
+    try_run_ring_hop_attention_with_deferred_combine,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import NestedTensors
@@ -143,7 +160,7 @@ from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
-from vllm.utils.torch_utils import aux_stream, is_meta_module
+from vllm.utils.torch_utils import aux_stream, current_stream, is_meta_module
 
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
@@ -168,6 +185,61 @@ _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD = 256
 
 # KimiMoE._hybrid_ep before the layer's first forward has built it (or not).
 _HYBRID_EP_UNBUILT = object()
+
+
+class _OverlapRoutingFront:
+    """Thread-local one-shot routing handoff from `KimiMoE` to `MoERunner`.
+
+    Allows `KimiMoE._maybe_overlap_router_and_down_proj` to run grouped top-k
+    on the main stream concurrently with `routed_expert_down_proj` on the
+    auxiliary stream, then hand `(topk_weights, topk_ids)` straight to
+    `MoERunner._apply_quant_method` via `MoERunner.routing_front` without
+    launching top-k a second time.
+    """
+
+    def __init__(self) -> None:
+        self._given = threading.local()
+
+    @contextmanager
+    def given(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> Iterator[None]:
+        self._given.routing = (topk_weights, topk_ids)
+        try:
+            yield
+        finally:
+            self._given.routing = None
+
+    def __call__(
+        self,
+        runner: MoERunner,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        given = getattr(self._given, "routing", None)
+        if given is not None:
+            self._given.routing = None
+        return given
+
+
+def _record_cross_stream(obj: Any, stream: Any) -> None:
+    """Record cross-stream tensor ownership for eager caching-allocator safety.
+
+    Skipped during CUDA Graph warmup/capture (`in_cudagraph_capture_or_warmup`)
+    per #67 Rule #3; cross-stream safety under capture is enforced by
+    allocating prequantized outputs on the main stream before `event0.record()`
+    and keeping all inputs referenced until after `event1.wait()`.
+    """
+    if not isinstance(stream, torch.cuda.Stream) or in_cudagraph_capture_or_warmup():
+        return
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, QuantizedActivation):
+        for tensor in (obj.data, obj.scale, obj.scale2):
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                tensor.record_stream(stream)
 
 
 def use_kimi_k3_sequence_parallel(vllm_config: VllmConfig) -> bool:
@@ -350,11 +422,21 @@ def _attn_res_with_pending_combine(
     try:
         num_tokens = prefix_sum.shape[0]
         ready_rows = pending.ready_rows
+        cand_delta2 = getattr(pending, "delta2", None)
+        delta2_invalid = cand_delta2 is not None and not (
+            isinstance(cand_delta2, torch.Tensor)
+            and cand_delta2.shape == delta.shape
+            and cand_delta2.dtype == delta.dtype == prefix_sum.dtype
+            and cand_delta2.device == delta.device
+            and cand_delta2.is_contiguous()
+            and callable(getattr(pending.done_event, "claim_delta2", None))
+        )
         # Never bypass SM100/SM103 native CUDA `kimi_k3_attn_res` via Triton
         # `out=`, and keep both Triton slices in the same >=256 reduction regime.
         min_split_rows = 256
         if (
-            not (min_split_rows <= ready_rows <= num_tokens - min_split_rows)
+            delta2_invalid
+            or not (min_split_rows <= ready_rows <= num_tokens - min_split_rows)
             or not prefix_sum.is_contiguous()
             or not delta.is_contiguous()
             or delta.shape[0] != num_tokens
@@ -368,9 +450,8 @@ def _attn_res_with_pending_combine(
                 block_write_idx=block_write_idx,
             )
             or in_piecewise_cudagraph()
-            or in_cudagraph_capture_warmup()
+            or in_cudagraph_capture_or_warmup()
             or torch.compiler.is_compiling()
-            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
         ):
             wait_pending_chunk_combine(pending)
             waited = True
@@ -387,10 +468,65 @@ def _attn_res_with_pending_combine(
                 output_norm_eps=output_norm_eps,
             )
         out = prefix_sum.new_empty(prefix_sum.shape)
+        fused_delta2: torch.Tensor | None = None
+        if cand_delta2 is not None:
+            if not pending.done_event.claim_delta2():
+                wait_pending_chunk_combine(pending)
+                waited = True
+                return attn_res(
+                    prefix_sum,
+                    delta,
+                    residual,
+                    norm_weight,
+                    qk_weight,
+                    output_norm_weight,
+                    num_blocks=num_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=output_norm_eps,
+                    out=out,
+                )
+            fused_delta2 = cand_delta2
+        if fused_delta2 is not None:
+            attn_res(
+                prefix_sum[:ready_rows],
+                delta[:ready_rows],
+                residual[:ready_rows],
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=output_norm_eps,
+                delta2=fused_delta2[:ready_rows],
+                out=out[:ready_rows],
+            )
+        else:
+            attn_res(
+                prefix_sum[:ready_rows],
+                delta[:ready_rows],
+                residual[:ready_rows],
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=output_norm_eps,
+                out=out[:ready_rows],
+            )
+        wait_pending_chunk_combine(pending)
+        waited = True
+    except BaseException:
+        if not waited:
+            _abort_pending_combine_comm_only(pending)
+        raise
+    if fused_delta2 is not None:
         attn_res(
-            prefix_sum[:ready_rows],
-            delta[:ready_rows],
-            residual[:ready_rows],
+            prefix_sum[ready_rows:],
+            delta[ready_rows:],
+            residual[ready_rows:],
             norm_weight,
             qk_weight,
             output_norm_weight,
@@ -398,27 +534,23 @@ def _attn_res_with_pending_combine(
             block_write_idx=block_write_idx,
             eps=eps,
             output_norm_eps=output_norm_eps,
-            out=out[:ready_rows],
+            delta2=fused_delta2[ready_rows:],
+            out=out[ready_rows:],
         )
-        wait_pending_chunk_combine(pending)
-        waited = True
-    except BaseException:
-        if not waited:
-            _abort_pending_combine_comm_only(pending)
-        raise
-    attn_res(
-        prefix_sum[ready_rows:],
-        delta[ready_rows:],
-        residual[ready_rows:],
-        norm_weight,
-        qk_weight,
-        output_norm_weight,
-        num_blocks=num_blocks,
-        block_write_idx=block_write_idx,
-        eps=eps,
-        output_norm_eps=output_norm_eps,
-        out=out[ready_rows:],
-    )
+    else:
+        attn_res(
+            prefix_sum[ready_rows:],
+            delta[ready_rows:],
+            residual[ready_rows:],
+            norm_weight,
+            qk_weight,
+            output_norm_weight,
+            num_blocks=num_blocks,
+            block_write_idx=block_write_idx,
+            eps=eps,
+            output_norm_eps=output_norm_eps,
+            out=out[ready_rows:],
+        )
     return out
 
 
@@ -430,10 +562,12 @@ def _enable_kimi_defer_last_combine(
     compilation_mode: CompilationMode,
     cudagraph_mode: CUDAGraphMode,
     defer_mode: int | None = None,
+    fuse_moe_add: bool | None = None,
 ) -> None:
-    """Opt Kimi-K3 MoE layers into chunk-pipeline ``C(last)`` deferral when
+    """Opt Kimi-K3 layers into chunk-pipeline ``C(last)`` deferral when
     explicitly requested via ``VLLM_KIMI_K3_DEFER_LAST_COMBINE`` (1=Phase 1,
-    2=Phase 1+2), pure eager execution (``CompilationMode.NONE`` and
+    2=Phase 1+2, 3=Phase 1+2+3 next-layer attention projection overlap),
+    pure eager execution (``CompilationMode.NONE`` and
     ``CUDAGraphMode.NONE``), and SP/TP=1."""
     mode = (
         int(envs.VLLM_KIMI_K3_DEFER_LAST_COMBINE)
@@ -447,11 +581,23 @@ def _enable_kimi_defer_last_combine(
         or not (use_sequence_parallel or tp_size == 1)
     ):
         return
+    enable_fuse_moe_add = (
+        bool(getattr(envs, "VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD", False))
+        and not bool(getattr(envs, "VLLM_BATCH_INVARIANT", False))
+        if fuse_moe_add is None
+        else bool(fuse_moe_add)
+    )
     for layer in layers:
+        layer._defer_last_combine_mode = mode
         moe = getattr(layer, "block_sparse_moe", None)
         experts = getattr(moe, "experts", None)
         if isinstance(experts, MoERunner):
             experts._defer_chunk_combine_separate_shared_mode = mode
+            experts._defer_chunk_combine_fuse_moe_add = bool(
+                mode >= 2
+                and enable_fuse_moe_add
+                and getattr(layer, "use_attn_res", True)
+            )
 
 
 class KimiMLP(nn.Module):
@@ -543,6 +689,8 @@ class KimiMLP(nn.Module):
         self._down_proj_padded_k = 0
         self._can_fuse_down_proj_mxfp8 = False
         self._can_fuse_down_proj_humming_mxfp8 = False
+        self._can_fuse_gate_up_mxfp8_input = False
+        self._can_sp_ag_gate_up_mxfp8 = False
         self._humming_down_act_params: Any = None
 
     def process_weights_after_loading(self) -> None:
@@ -552,7 +700,42 @@ class KimiMLP(nn.Module):
         )
         self._can_fuse_down_proj_mxfp8 = False
         self._can_fuse_down_proj_humming_mxfp8 = False
+        self._can_fuse_gate_up_mxfp8_input = False
+        self._can_sp_ag_gate_up_mxfp8 = False
         self._humming_down_act_params = None
+        allow_flashinfer_cutlass = getattr(
+            envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
+        )
+        sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+        if (
+            (
+                (
+                    envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                    and not self.shard_sequence_parallel
+                )
+                or (sp_ag_mxfp8 and self.shard_sequence_parallel)
+            )
+            and getattr(self.gate_up_proj, "bias", None) is None
+            and not getattr(self.gate_up_proj, "requires_unquantized_input", False)
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        ):
+            from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                swizzled_mxfp8_in_features,
+            )
+
+            if (
+                swizzled_mxfp8_in_features(
+                    self.gate_up_proj,
+                    allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+                )
+                == 7168
+            ):
+                self.gate_up_proj.prequantized_input = True
+                if self.shard_sequence_parallel:
+                    self._can_sp_ag_gate_up_mxfp8 = True
+                else:
+                    self._can_fuse_gate_up_mxfp8_input = True
         allow_padded_k_mxfp8 = (
             envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
             and self._down_proj_padded_k > 0
@@ -577,16 +760,15 @@ class KimiMLP(nn.Module):
             from vllm.model_executor.kernels.linear.mxfp8.b12x import (
                 B12xMxfp8LinearKernel,
             )
+            from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                swizzled_mxfp8_in_features,
+            )
 
             packed_down = getattr(self.down_proj, "b12x_mxfp8_packed_weight", None)
             down_kernel = getattr(
                 getattr(self.down_proj, "quant_method", None), "kernel", None
             )
             down_in = int(getattr(packed_down, "in_features", 0))
-            down_padded_in = int(getattr(packed_down, "padded_in_features", 0))
-            unpadded_ok = (
-                down_in > 0 and down_in == down_padded_in and down_in % 128 == 0
-            )
             padded_ok = (
                 allow_padded_k_mxfp8
                 and down_in > 0
@@ -599,9 +781,16 @@ class KimiMLP(nn.Module):
                 == self._down_proj_padded_k
             )
             if (
-                packed_down is not None
-                and type(down_kernel) is B12xMxfp8LinearKernel
-                and (unpadded_ok or padded_ok)
+                swizzled_mxfp8_in_features(
+                    self.down_proj,
+                    allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+                )
+                is not None
+                or (
+                    packed_down is not None
+                    and type(down_kernel) is B12xMxfp8LinearKernel
+                    and padded_ok
+                )
             ):
                 self.down_proj.prequantized_input = True
                 self._can_fuse_down_proj_mxfp8 = True
@@ -648,13 +837,26 @@ class KimiMLP(nn.Module):
         padded_k_mxfp8 = (
             self._down_proj_padded_k > 0 and envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
         )
+        allow_small_m = bool(
+            getattr(envs, "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", False)
+        )
+        if allow_small_m and isinstance(self.act_fn, SituAndMul):
+            from vllm.model_executor.kernels.linear.decode_gemv import (
+                linear_uses_decode_gemv,
+            )
+
+            rows_eligible = num_rows > 0 and not linear_uses_decode_gemv(
+                self.down_proj, num_rows
+            )
+        else:
+            rows_eligible = num_rows > SM12X_DECODE_GEMV.max_rows
         use_fused_act_mxfp8 = (
             self._can_fuse_down_proj_mxfp8
             and envs.VLLM_PREFILL_QUANT_FUSION
             and envs.VLLM_SHARED_EXPERTS_SILU_MXFP8
             and (self._down_proj_padded_k == 0 or padded_k_mxfp8)
             and self.gemm_rs_ar is None
-            and num_rows > SM12X_DECODE_GEMV.max_rows
+            and rows_eligible
             and not torch.compiler.is_compiling()
             and not envs.VLLM_BATCH_INVARIANT
         )
@@ -715,7 +917,7 @@ class KimiMLP(nn.Module):
                 n = gate_up.shape[1] // 2
                 padded_n = fused_padded_w if fused_padded_w > 0 else n
                 if (
-                    not torch.cuda.is_current_stream_capturing()
+                    not in_cudagraph_capture_or_warmup()
                     or is_situ_and_mul_mxfp8_swizzled_warmed(
                         gate_up.device,
                         n,
@@ -779,6 +981,140 @@ class KimiMLP(nn.Module):
             )
         return self.act_fn(gate_up)
 
+    def can_consume_prequantized_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether `_post_attn_norm` may fuse swizzled MXFP8 quantization into
+        AttnRes for this dense `KimiMLP` on SM120 decode (CUDA-Graph safe)."""
+        if not (
+            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            and getattr(self, "_can_fuse_gate_up_mxfp8_input", False)
+            and not getattr(self, "shard_sequence_parallel", False)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 256
+            and hidden_states.shape[1] == 7168
+            and hidden_states.is_contiguous()
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        return not linear_uses_decode_gemv(self.gate_up_proj, hidden_states.shape[0])
+
+    @property
+    def tp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
+        """Packed int32 row width when sharded SP MLP uses MXFP8 SP all-gather."""
+        if (
+            getattr(self, "shard_sequence_parallel", False)
+            and getattr(self, "_can_sp_ag_gate_up_mxfp8", False)
+            and getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+            and not getattr(envs, "VLLM_BATCH_INVARIANT", False)
+        ):
+            from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+                packed_mxfp8_i32_cols,
+            )
+
+            return ((packed_mxfp8_i32_cols(7168), torch.int32),)
+        return ()
+
+    def _can_sp_ag_mxfp8(self, x: torch.Tensor) -> bool:
+        """Whether this TP-sharded SP `KimiMLP` may pack MXFP8 locally before
+        `sp_all_gather` (CUDA-Graph safe on SM120 decode)."""
+        if not (
+            getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+            and getattr(self, "_can_sp_ag_gate_up_mxfp8", False)
+            and getattr(self, "shard_sequence_parallel", False)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and 0 < x.shape[0] <= 256
+            and x.shape[1] == 7168
+            and x.is_contiguous()
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
+        return not linear_uses_decode_gemv(self.gate_up_proj, full_rows)
+
+    def supports_split_forward(self, *, allow_sp_sharded: bool = False) -> bool:
+        """Whether this MLP can split into `forward_gate_up_act` (w13 + act)
+        and `forward_down_proj` (w2) with identical kernels and 1.0x weight
+        reads. When `allow_sp_sharded=True`, TP-sharded SP MLPs
+        (`shard_sequence_parallel=True`, `gemm_rs_ar is None`) are also
+        splittable (`sp_all_gather + gate_up + act` -> `down_proj +
+        sp_reduce_scatter`)."""
+        if self.gemm_rs_ar is not None:
+            return False
+        if self.shard_sequence_parallel:
+            return bool(allow_sp_sharded)
+        return not (
+            getattr(self.down_proj, "reduce_results", False)
+            and getattr(self.down_proj, "tp_size", 1) > 1
+        )
+
+    def forward_gate_up_act(
+        self,
+        x: torch.Tensor | QuantizedActivation,
+        *,
+        allow_sp_sharded: bool = False,
+    ) -> torch.Tensor | QuantizedActivation:
+        """Phase 1 of split shared-expert overlap: optional SP all-gather
+        (including MXFP8 packing when eligible) + `gate_up_proj` + activation
+        (+ fused MXFP8 pre-quantization when eligible)."""
+        assert allow_sp_sharded or not self.shard_sequence_parallel, (
+            "KimiMLP.forward_gate_up_act does not support shard_sequence_parallel."
+        )
+        if self.shard_sequence_parallel:
+            assert isinstance(x, torch.Tensor)
+            if self._can_sp_ag_mxfp8(x):
+                from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+                    pack_mxfp8_rows_i32,
+                    sp_all_gather_packed_mxfp8,
+                )
+
+                packed_i32 = pack_mxfp8_rows_i32(x)
+                full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
+                x, _ = sp_all_gather_packed_mxfp8(
+                    packed_i32,
+                    full_rows,
+                    x.shape[1],
+                    x.dtype,
+                )
+            else:
+                x = sp_all_gather(x)
+        return self._forward_gate_up_act(x)
+
+    def forward_down_proj(
+        self,
+        x: torch.Tensor | QuantizedActivation,
+        *,
+        allow_sp_sharded: bool = False,
+    ) -> torch.Tensor:
+        """Phase 2 of split shared-expert overlap: `down_proj` (w2) + optional
+        SP reduce-scatter."""
+        assert (
+            allow_sp_sharded or not self.shard_sequence_parallel
+        ) and self.gemm_rs_ar is None, (
+            "KimiMLP.forward_down_proj does not support shard_sequence_parallel "
+            "or gemm_rs_ar."
+        )
+        out, _ = self.down_proj(x)
+        if self.shard_sequence_parallel:
+            out = sp_reduce_scatter(out)
+        return out
+
     def forward(self, x: torch.Tensor | QuantizedActivation):
         if self.shard_sequence_parallel:
             # Each rank holds a weight shard but only its own tokens, so it
@@ -786,7 +1122,22 @@ class KimiMLP(nn.Module):
             # compute this rank's partial for all of them, then reduce-scatter,
             # which sums across TP and restores the sequence sharding.
             assert isinstance(x, torch.Tensor)
-            x = sp_all_gather(x)
+            if self._can_sp_ag_mxfp8(x):
+                from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+                    pack_mxfp8_rows_i32,
+                    sp_all_gather_packed_mxfp8,
+                )
+
+                packed_i32 = pack_mxfp8_rows_i32(x)
+                full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
+                x, _ = sp_all_gather_packed_mxfp8(
+                    packed_i32,
+                    full_rows,
+                    x.shape[1],
+                    x.dtype,
+                )
+            else:
+                x = sp_all_gather(x)
         x = self._forward_gate_up_act(x)
 
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
@@ -799,6 +1150,9 @@ class KimiMLP(nn.Module):
 
 
 class KimiRoutedOutputTransform(nn.Module):
+    supports_direct_out: bool = True
+    supports_cublas_overlap_out: bool = True
+
     def __init__(
         self,
         norm: RMSNorm | None,
@@ -826,20 +1180,18 @@ class KimiRoutedOutputTransform(nn.Module):
             or not current_platform.is_device_capability(120)
         ):
             return
-        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            B12xMxfp8LinearKernel,
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            swizzled_mxfp8_in_features,
         )
 
-        kernel = getattr(getattr(self.up_proj, "quant_method", None), "kernel", None)
-        packed = getattr(self.up_proj, "b12x_mxfp8_packed_weight", None)
-        if type(kernel) is not B12xMxfp8LinearKernel or packed is None:
-            return
-        in_feat = int(getattr(packed, "in_features", 0))
-        padded_in = int(getattr(packed, "padded_in_features", 0))
+        in_feat = swizzled_mxfp8_in_features(
+            self.up_proj,
+            allow_flashinfer_cutlass=getattr(
+                envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
+            ),
+        )
         if (
-            in_feat <= 0
-            or in_feat != padded_in
-            or in_feat % 128 != 0
+            in_feat is None
             or in_feat > 16384
             or int(self.norm.weight.shape[0]) != in_feat
         ):
@@ -852,6 +1204,9 @@ class KimiRoutedOutputTransform(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None = None,
+        *,
+        out: torch.Tensor | None = None,
+        prefer_cublas_mxfp8: bool = False,
     ) -> torch.Tensor:
         """Project the routed latent back to the hidden dim.
 
@@ -860,8 +1215,54 @@ class KimiRoutedOutputTransform(nn.Module):
             residual: Optional tensor of the up-projection's output shape to
                 accumulate into. Unquantized projections fuse the addition
                 into the GEMM epilogue.
+            out: Optional contiguous destination buffer to write into directly
+                when ``residual is None`` (zero copy for MXFP8 / unquantized
+                ``up_proj``).
+            prefer_cublas_mxfp8: When True alongside
+                ``VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8=1`` (during deferred
+                ``C(last)`` overlap), prefer non-persistent cuBLASLt MXFP8 so
+                ``up_proj`` co-resides on the 156 free SMs instead of
+                serializing persistent CUTLASS/b12x CTAs against 32-SM GreenCtx.
 
         """
+        want_cublas_overlap = bool(
+            prefer_cublas_mxfp8
+            and residual is None
+            and getattr(envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False)
+        )
+
+        def _try_up_proj_cublas(
+            x_in: torch.Tensor | QuantizedActivation,
+            dst: torch.Tensor | None,
+        ) -> torch.Tensor | None:
+            if not want_cublas_overlap:
+                return None
+            from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                apply_cublas_mxfp8_overlap_out,
+                supports_cublas_mxfp8_overlap_linear,
+            )
+
+            if dst is not None:
+                return (
+                    dst
+                    if apply_cublas_mxfp8_overlap_out(self.up_proj, x_in, dst)
+                    else None
+                )
+            if not supports_cublas_mxfp8_overlap_linear(self.up_proj):
+                return None
+            n_out = getattr(self.up_proj, "output_size_per_partition", None)
+            if n_out is None:
+                return None
+            m_rows = (
+                int(x_in.orig_shape[0])
+                if isinstance(x_in, QuantizedActivation)
+                else int(x_in.shape[0])
+            )
+            out_buf = hidden_states.new_empty((m_rows, int(n_out)))
+            if apply_cublas_mxfp8_overlap_out(self.up_proj, x_in, out_buf):
+                return out_buf
+            return None
+
         if (
             getattr(self, "_can_fuse_norm_mxfp8", False)
             and self.norm is not None
@@ -889,9 +1290,33 @@ class KimiRoutedOutputTransform(nn.Module):
                     self.norm.weight,
                     self.norm.variance_epsilon,
                 )
+                cublas_res = _try_up_proj_cublas(q_act, out)
+                if cublas_res is not None:
+                    return cublas_res
+                if residual is None and out is not None:
+                    try:
+                        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                            run_b12x_mxfp8_prequantized_out,
+                        )
+                    except ImportError:
+                        run_b12x_mxfp8_prequantized_out = None
+                    if run_b12x_mxfp8_prequantized_out is not None and (
+                        run_b12x_mxfp8_prequantized_out(self.up_proj, q_act, out)
+                    ):
+                        return out
+                    if getattr(envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", False):
+                        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                            run_flashinfer_cutlass_mxfp8_out,
+                        )
+
+                        if run_flashinfer_cutlass_mxfp8_out(self.up_proj, q_act, out):
+                            return out
                 hidden_states, _ = self.up_proj(q_act)
                 if residual is not None:
                     return residual.add_(hidden_states)
+                if out is not None:
+                    out.copy_(hidden_states)
+                    return out
                 return hidden_states
         if self.norm is not None:
             hidden_states = self.norm(hidden_states)
@@ -899,9 +1324,29 @@ class KimiRoutedOutputTransform(nn.Module):
             self.up_proj.quant_method, UnquantizedLinearMethod
         ):
             return residual.addmm_(hidden_states, self.up_proj.weight.t())
+        cublas_res = _try_up_proj_cublas(hidden_states, out)
+        if cublas_res is not None:
+            return cublas_res
+        if residual is None and out is not None:
+            if (
+                isinstance(self.up_proj.quant_method, UnquantizedLinearMethod)
+                and getattr(self.up_proj, "bias", None) is None
+                and out.is_contiguous()
+            ):
+                return torch.mm(hidden_states, self.up_proj.weight.t(), out=out)
+            if getattr(envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", False):
+                from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                    run_flashinfer_cutlass_mxfp8_out,
+                )
+
+                if run_flashinfer_cutlass_mxfp8_out(self.up_proj, hidden_states, out):
+                    return out
         hidden_states, _ = self.up_proj(hidden_states)
         if residual is not None:
             return residual.add_(hidden_states)
+        if out is not None:
+            out.copy_(hidden_states)
+            return out
         return hidden_states
 
 
@@ -1185,7 +1630,10 @@ class KimiMoE(nn.Module):
         self._can_share_humming_mxfp8_input = False
         self._can_down_proj_mxfp8_input = False
         if (
-            not envs.VLLM_PREFILL_QUANT_FUSION
+            not (
+                envs.VLLM_PREFILL_QUANT_FUSION
+                or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            )
             or self.use_mega_moe
             or self.routed_expert_down_proj is None
             or not current_platform.is_cuda()
@@ -1196,28 +1644,18 @@ class KimiMoE(nn.Module):
             )
         ):
             return
-        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            B12xMxfp8LinearKernel,
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            swizzled_mxfp8_in_features,
         )
 
-        def _b12x_mxfp8_in_features(linear: nn.Module | None) -> int | None:
-            if linear is None:
-                return None
-            if getattr(linear, "bias", None) is not None or getattr(
-                linear, "requires_unquantized_input", False
-            ):
-                return None
-            kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
-            packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
-            if type(kernel) is not B12xMxfp8LinearKernel or packed is None:
-                return None
-            in_feat = int(getattr(packed, "in_features", 0))
-            padded_in = int(getattr(packed, "padded_in_features", 0))
-            if in_feat <= 0 or in_feat != padded_in or in_feat % 128 != 0:
-                return None
-            return in_feat
+        allow_flashinfer_cutlass = getattr(
+            envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
+        )
 
-        down_in_feat = _b12x_mxfp8_in_features(self.routed_expert_down_proj)
+        down_in_feat = swizzled_mxfp8_in_features(
+            self.routed_expert_down_proj,
+            allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+        )
         if down_in_feat is None:
             return
         self.routed_expert_down_proj.prequantized_input = True
@@ -1229,7 +1667,10 @@ class KimiMoE(nn.Module):
         ):
             return
         shared_gate_up = self.shared_experts.gate_up_proj
-        shared_in_feat = _b12x_mxfp8_in_features(shared_gate_up)
+        shared_in_feat = swizzled_mxfp8_in_features(
+            shared_gate_up,
+            allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+        )
         if shared_in_feat == down_in_feat:
             shared_gate_up.prequantized_input = True
             self._can_share_mxfp8_input = True
@@ -1256,12 +1697,208 @@ class KimiMoE(nn.Module):
             # emitted alongside the shared FP8 codes by `attn_res_with_mxfp8`.
             self._can_share_humming_mxfp8_input = True
 
+    def _can_precompute_modular_routing(self) -> bool:
+        """Whether `self.experts` accepts precomputed `(topk_weights, topk_ids)`
+        via `MoERunner.routing_front` identically to `_apply_quant_method`."""
+        experts = getattr(self, "experts", None)
+        if not isinstance(experts, MoERunner):
+            return False
+        if (
+            experts.gate is not None
+            or experts.do_naive_dispatch_combine
+            or experts.moe_config.pcp_size != 1
+        ):
+            return False
+        routed_experts = experts.routed_experts
+        quant_method = routed_experts.quant_method
+        if quant_method.is_monolithic:
+            return False
+        router = experts.router
+        if not isinstance(router, BaseRouter) or isinstance(
+            router, (RoutingSimulatorRouter, ZeroExpertRouter)
+        ):
+            return False
+        if (
+            router.capture_fn is not None
+            or router._routing_replay_out is not None
+            or getattr(routed_experts, "expert_substitution", None) is not None
+        ):
+            return False
+        existing_front = getattr(experts, "routing_front", None)
+        own_front = getattr(self, "_overlap_routing_front", None)
+        if existing_front is not None and existing_front is not own_front:
+            return False
+        moe_kernel = getattr(quant_method, "moe_kernel", None)
+        prepare_finalize = (
+            moe_kernel.prepare_finalize if moe_kernel is not None else None
+        )
+        if (
+            router.eplb_state is not None
+            and prepare_finalize is not None
+            and prepare_finalize.supports_fused_eplb()
+        ):
+            return False
+        return True
+
+    def _can_prequantize_routed_mxfp8_on_down_proj(
+        self, hidden_states: torch.Tensor
+    ) -> bool:
+        """Whether `routed_expert_down_proj` output can be packed into Humming
+        MXFP8 (`kMxfp8Dynamic`) on `_down_proj_stream` and consumed zero-copy
+        by `FlashInferRdmaPrepareAndFinalize`."""
+        experts = getattr(self, "experts", None)
+        if not isinstance(experts, MoERunner):
+            return False
+        moe_hidden_size = getattr(self, "moe_hidden_size", 0)
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim != 2
+            or not hidden_states.is_cuda
+            or moe_hidden_size <= 0
+            or moe_hidden_size % 128 != 0
+            or moe_hidden_size != experts.moe_config.hidden_dim
+            or experts.moe_config.is_lora_enabled
+            or experts.moe_config.pcp_size != 1
+            or experts.do_naive_dispatch_combine
+            or experts.routed_input_transform is not None
+        ):
+            return False
+        if isinstance(experts, LatentMoERunner) and experts._use_fused_path():
+            return False
+        routed_experts = experts.routed_experts
+        if getattr(routed_experts, "apply_router_weight_on_input", False):
+            return False
+        quant_method = routed_experts.quant_method
+        if quant_method.is_monolithic:
+            return False
+        moe_kernel = getattr(quant_method, "moe_kernel", None)
+        if moe_kernel is None:
+            return False
+        prepare_finalize = getattr(moe_kernel, "prepare_finalize", None)
+        if not isinstance(prepare_finalize, FlashInferRdmaPrepareAndFinalize):
+            return False
+        if moe_hidden_size not in prepare_finalize.SUPPORTED_HIDDEN_SIZES:
+            return False
+        if getattr(moe_kernel.fused_experts, "_lora_context", None) is not None:
+            return False
+        if not prepare_finalize.supports_prequantized_input():
+            return False
+        return experts.routed_input_quant_key == kMxfp8Dynamic
+
+    def _ensure_overlap_routing_front(self) -> _OverlapRoutingFront:
+        front = getattr(self, "_overlap_routing_front", None)
+        if front is None:
+            front = _OverlapRoutingFront()
+            self._overlap_routing_front = front
+        if getattr(self.experts, "routing_front", None) is None:
+            self.experts.routing_front = front
+        return front
+
+    def _overlap_router_topk_and_down_proj_quant(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        down_proj: nn.Module,
+        down_in: torch.Tensor | QuantizedActivation,
+        overlap_stream: torch.cuda.Stream,
+        precompute_routing: bool,
+        prequantize_mxfp8: bool,
+    ) -> tuple[
+        torch.Tensor | QuantizedActivation,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        num_tokens = hidden_states.shape[0]
+        event0, event1 = self._down_proj_events
+        main_stream = (
+            current_stream()
+            if torch.cuda.is_available()
+            and isinstance(overlap_stream, torch.cuda.Stream)
+            else None
+        )
+        # Pre-allocate packed MXFP8 outputs on the main stream before
+        # `event0.record()` so their caching-allocator blocks belong to the
+        # main stream and never cross stream pools under CUDA Graph capture.
+        x_q: torch.Tensor | None = None
+        x_scales: torch.Tensor | None = None
+        if prequantize_mxfp8:
+            x_q = torch.empty(
+                (num_tokens, self.moe_hidden_size),
+                dtype=torch.float8_e4m3fn,
+                device=hidden_states.device,
+            )
+            x_scales = torch.empty(
+                (num_tokens, self.moe_hidden_size // 128),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
+            _record_cross_stream(x_q, overlap_stream)
+            _record_cross_stream(x_scales, overlap_stream)
+        _record_cross_stream(down_in, overlap_stream)
+
+        routed_result: torch.Tensor | QuantizedActivation | None = None
+        event0.record()
+        try:
+            with torch.cuda.stream(overlap_stream):
+                event0.wait()
+                try:
+                    routed_out, _ = down_proj(down_in)
+                    if (
+                        prequantize_mxfp8
+                        and x_q is not None
+                        and x_scales is not None
+                        and routed_out.dtype == torch.bfloat16
+                        and routed_out.ndim == 2
+                        and routed_out.shape == (num_tokens, self.moe_hidden_size)
+                    ):
+                        _quantize_mxfp8_packed_into(
+                            routed_out.contiguous(), x_q, x_scales
+                        )
+                        routed_result = QuantizedActivation(
+                            x_q,
+                            x_scales,
+                            routed_out.dtype,
+                            routed_out.shape,
+                            kMxfp8Dynamic,
+                        )
+                    else:
+                        routed_result = routed_out
+                finally:
+                    event1.record()
+
+            router_logits, _ = self.gate(hidden_states)
+            if precompute_routing:
+                precomputed_routing: tuple[torch.Tensor, torch.Tensor] | None = (
+                    self.experts.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self.experts._quant_method.topk_indices_dtype,
+                        input_ids=None,
+                    )
+                )
+            else:
+                precomputed_routing = None
+        finally:
+            event1.wait()
+
+        assert routed_result is not None
+        if (
+            not isinstance(routed_result, QuantizedActivation)
+            and main_stream is not None
+        ):
+            _record_cross_stream(routed_result, main_stream)
+        return routed_result, router_logits, precomputed_routing
+
     def _maybe_overlap_router_and_down_proj(
         self,
         hidden_states: torch.Tensor,
         *,
         down_proj_input: torch.Tensor | QuantizedActivation | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor | QuantizedActivation,
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
         """Compute the routed-expert down projection alongside the router,
         overlapping them on separate CUDA streams when latent MoE is enabled.
 
@@ -1271,13 +1908,22 @@ class KimiMoE(nn.Module):
         grouped top-k selection consumes only the gate logits, so it also runs
         on the default stream and overlaps the down projection.
 
+        When `VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ=1` is enabled on
+        modular non-MegaMoE decode batches (`num_tokens <= 256`), grouped top-k
+        also runs on the main stream right after the gate and—when raw MXFP8
+        RDMA dispatch is active—packed MXFP8 activation quantization runs on
+        the aux stream right after `routed_expert_down_proj`.
+
         Returns:
             `(routed_hidden_states, router_output, topk_ids)`.
-            `routed_hidden_states` is the down-projected latent (or the
-            original `hidden_states` when latent MoE is disabled). For MegaMoE
-            `router_output` holds the grouped top-k weights and `topk_ids`
-            the selected experts; otherwise `router_output` holds the raw gate
-            logits and `topk_ids` is `None`.
+            `routed_hidden_states` is the down-projected latent (a
+            `QuantizedActivation` when pre-quantized for raw MXFP8 RDMA
+            dispatch, or the original `hidden_states` when latent MoE is
+            disabled). For MegaMoE `router_output` holds the grouped top-k
+            weights and `topk_ids` the selected experts; otherwise
+            `router_output` holds the raw gate logits and `topk_ids` is either
+            a precomputed `(topk_weights, topk_ids)` tuple (when overlapped) or
+            `None`.
 
         """
 
@@ -1305,15 +1951,44 @@ class KimiMoE(nn.Module):
             return hidden_states, router_output, topk_ids
         down_in = hidden_states if down_proj_input is None else down_proj_input
         num_tokens = hidden_states.shape[0]
+        overlap_stream = (
+            self._down_proj_stream
+            if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
+            else None
+        )
+        if (
+            envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ
+            and not self.use_mega_moe
+            and overlap_stream is not None
+            and num_tokens > 0
+            and hidden_states.is_cuda
+            and not torch.compiler.is_compiling()
+        ):
+            from vllm.compilation.breakable_cudagraph import (
+                BreakableCUDAGraphCapture,
+            )
+
+            if not BreakableCUDAGraphCapture.is_active():
+                precompute_routing = self._can_precompute_modular_routing()
+                prequantize_mxfp8 = self._can_prequantize_routed_mxfp8_on_down_proj(
+                    hidden_states
+                )
+                if precompute_routing or prequantize_mxfp8:
+                    return self._overlap_router_topk_and_down_proj_quant(
+                        hidden_states=hidden_states,
+                        down_proj=down_proj,
+                        down_in=down_in,
+                        overlap_stream=overlap_stream,
+                        precompute_routing=precompute_routing,
+                        prequantize_mxfp8=prequantize_mxfp8,
+                    )
         (router_output, topk_ids), (routed_hidden_states, _) = (
             maybe_execute_in_parallel(
                 lambda: _router(hidden_states),
                 lambda: down_proj(down_in),
                 self._down_proj_events[0],
                 self._down_proj_events[1],
-                self._down_proj_stream
-                if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
-                else None,
+                overlap_stream,
             )
         )
         return routed_hidden_states, router_output, topk_ids
@@ -1366,25 +2041,51 @@ class KimiMoE(nn.Module):
         """Whether `_post_attn_norm` may fuse swizzled MXFP8 quantization into
         AttnRes and hand the resulting `QuantizedActivation` straight into this
         MoE layer (skipping standalone `_quantize_mxfp8_rows_swizzled`)."""
-        return (
-            envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
-            and envs.VLLM_PREFILL_QUANT_FUSION
-            and (
-                getattr(self, "_can_share_mxfp8_input", False)
-                or getattr(self, "_can_down_proj_mxfp8_input", False)
-            )
+        can_share = getattr(self, "_can_share_mxfp8_input", False)
+        can_down = getattr(self, "_can_down_proj_mxfp8_input", False)
+        if not (
+            (can_share or can_down)
             and not getattr(self, "use_mega_moe", False)
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 2
-            and hidden_states.shape[0] >= 256
-            and hidden_states.shape[1] % 128 == 0
             and hidden_states.is_contiguous()
             and current_platform.is_cuda()
             and current_platform.is_device_capability(120)
             and not torch.compiler.is_compiling()
-            and not in_cudagraph_capture_or_warmup()
             and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        num_tokens, hidden_size = hidden_states.shape
+        if (
+            getattr(envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False)
+            and 0 < num_tokens <= 256
+            and hidden_size == 7168
+        ):
+            from vllm.model_executor.kernels.linear.decode_gemv import (
+                linear_uses_decode_gemv,
+            )
+
+            down_wants = can_down and not linear_uses_decode_gemv(
+                getattr(self, "routed_expert_down_proj", None), num_tokens
+            )
+            shared_experts = getattr(self, "shared_experts", None)
+            shared_gate_up = (
+                getattr(shared_experts, "gate_up_proj", None)
+                if shared_experts is not None
+                else None
+            )
+            shared_wants = can_share and not linear_uses_decode_gemv(
+                shared_gate_up, num_tokens
+            )
+            can_share_humming = getattr(self, "_can_share_humming_mxfp8_input", False)
+            return down_wants or shared_wants or can_share_humming
+        return (
+            envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
+            and envs.VLLM_PREFILL_QUANT_FUSION
+            and num_tokens >= 256
+            and hidden_size % 128 == 0
+            and not in_cudagraph_capture_or_warmup()
         )
 
     def forward(
@@ -1425,16 +2126,51 @@ class KimiMoE(nn.Module):
                 quantize_mxfp8_activation_swizzled,
             )
 
-            if num_tokens > SM12X_DECODE_GEMV.max_rows and (
-                not torch.cuda.is_current_stream_capturing()
+            allow_small_m = bool(
+                getattr(envs, "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", False)
+            )
+            if allow_small_m:
+                from vllm.model_executor.kernels.linear.decode_gemv import (
+                    linear_uses_decode_gemv,
+                )
+
+                shared_experts = getattr(self, "shared_experts", None)
+                shared_gate_up = (
+                    getattr(shared_experts, "gate_up_proj", None)
+                    if shared_experts is not None
+                    else None
+                )
+                moe_rows_eligible = (
+                    num_tokens > 0
+                    and not linear_uses_decode_gemv(
+                        getattr(self, "routed_expert_down_proj", None), num_tokens
+                    )
+                    and not linear_uses_decode_gemv(shared_gate_up, num_tokens)
+                )
+            else:
+                moe_rows_eligible = num_tokens > SM12X_DECODE_GEMV.max_rows
+            if moe_rows_eligible and (
+                not in_cudagraph_capture_or_warmup()
                 or is_quantize_mxfp8_rows_swizzled_warmed(
                     hidden_states.device, hidden_size
                 )
             ):
                 shared_mxfp8 = quantize_mxfp8_activation_swizzled(hidden_states)
+        down_proj_in: torch.Tensor | QuantizedActivation | None = shared_mxfp8
+        if (
+            down_proj_in is not None
+            and envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            and num_tokens <= 256
+        ):
+            from vllm.model_executor.kernels.linear.decode_gemv import (
+                linear_uses_decode_gemv,
+            )
+
+            if linear_uses_decode_gemv(self.routed_expert_down_proj, num_tokens):
+                down_proj_in = None
         routed_hidden_states, router_output, topk_ids = (
             self._maybe_overlap_router_and_down_proj(
-                hidden_states, down_proj_input=shared_mxfp8
+                hidden_states, down_proj_input=down_proj_in
             )
         )
         if self.use_mega_moe:
@@ -1466,17 +2202,42 @@ class KimiMoE(nn.Module):
             #     Humming W4A8 consumer (`can_share_humming`), or
             #   - BF16 `hidden_states` otherwise.
             can_share_humming = getattr(self, "_can_share_humming_mxfp8_input", False)
-            if shared_mxfp8 is not None and can_share:
+            use_shared_mxfp8 = shared_mxfp8 is not None and can_share
+            if (
+                use_shared_mxfp8
+                and envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                and num_tokens <= 256
+                and self.shared_experts is not None
+            ):
+                from vllm.model_executor.kernels.linear.decode_gemv import (
+                    linear_uses_decode_gemv,
+                )
+
+                if linear_uses_decode_gemv(
+                    self.shared_experts.gate_up_proj, num_tokens
+                ):
+                    use_shared_mxfp8 = False
+            if use_shared_mxfp8:
+                assert shared_mxfp8 is not None
                 shared_experts_in: torch.Tensor | QuantizedActivation = shared_mxfp8
             elif prequantized_humming_mxfp8 is not None and can_share_humming:
                 shared_experts_in = prequantized_humming_mxfp8
             else:
                 shared_experts_in = hidden_states
-            final_hidden_states = self.experts(
-                hidden_states=routed_hidden_states,
-                router_logits=router_output,
-                shared_experts_input=shared_experts_in,
-            )
+            if isinstance(topk_ids, tuple):
+                routing_front = self._ensure_overlap_routing_front()
+                with routing_front.given(*topk_ids):
+                    final_hidden_states = self.experts(
+                        hidden_states=routed_hidden_states,
+                        router_logits=router_output,
+                        shared_experts_input=shared_experts_in,
+                    )
+            else:
+                final_hidden_states = self.experts(
+                    hidden_states=routed_hidden_states,
+                    router_logits=router_output,
+                    shared_experts_input=shared_experts_in,
+                )
         return final_hidden_states.view(num_tokens, hidden_size)
 
 
@@ -1506,6 +2267,7 @@ class KimiDecoderLayer(nn.Module):
         )
 
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
+        self._defer_last_combine_mode: int = 0
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
@@ -1635,11 +2397,45 @@ class KimiDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        *,
+        prequantized_mxfp8: QuantizedActivation | None = None,
     ) -> torch.Tensor:
+        if prequantized_mxfp8 is not None:
+            return self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                prequantized_mxfp8=prequantized_mxfp8,
+            )
         return self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
         )
+
+    def _pre_attn_norm_mxfp8(
+        self,
+        hidden_states: torch.Tensor | None,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor, QuantizedActivation, torch.Tensor, torch.Tensor]:
+        if hidden_states is None:
+            flush_pending_chunk_combine()
+        else:
+            pending = pop_pending_chunk_combine(hidden_states)
+            if pending is not None:
+                wait_pending_chunk_combine(pending)
+        hidden_states, prequantized_mxfp8 = attn_res_with_mxfp8(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.self_attention_res_norm.weight,
+            self.self_attention_res_proj.weight.squeeze(0),
+            self.input_layernorm.weight,
+            num_blocks=self.prev_valid_blocks,
+            block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
+            eps=self.self_attention_res_norm.variance_epsilon,
+            output_norm_eps=self.input_layernorm.variance_epsilon,
+        )
+        return hidden_states, prequantized_mxfp8, prefix_sum, residual
 
     def _pre_attn_norm(
         self,
@@ -1781,6 +2577,389 @@ class KimiDecoderLayer(nn.Module):
             residual,
         )
 
+    def _try_pre_attn_and_attention_defer3(
+        self,
+        positions: torch.Tensor,
+        delta: torch.Tensor,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor, bool] | None:
+        """Level-3 ``VLLM_KIMI_K3_DEFER_LAST_COMBINE``: keep ``C(last)``
+        in-flight across ``attn_res[:ready_rows]`` AND next-layer KDA/DSA
+        attention input projections on ``[:ready_rows]`` before calling
+        ``wait_pending_chunk_combine(pending)``.
+
+        Returns:
+          - ``None`` when no pending combine targeting ``delta`` exists.
+          - ``(attn_out, True)`` when BOTH pre-attn norm and attention ran.
+          - ``(norm_out, False)`` when Level 3 fell back to Level 2 (pre-attn
+            norm completed; caller runs standard attention on ``norm_out``).
+
+        """
+        if (
+            getattr(self, "_defer_last_combine_mode", 0) < 3
+            or not self.use_attn_res
+            or not has_pending_chunk_combine()
+            or in_piecewise_cudagraph()
+            or in_cudagraph_capture_or_warmup()
+            or torch.compiler.is_compiling()
+            or envs.VLLM_BATCH_INVARIANT
+        ):
+            return None
+        pending = pop_pending_chunk_combine(delta)
+        if pending is None:
+            return None
+
+        waited = False
+        block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+        norm_w = self.self_attention_res_norm.weight
+        qk_w = self.self_attention_res_proj.weight.squeeze(0)
+        out_norm_w = self.input_layernorm.weight
+        eps = self.self_attention_res_norm.variance_epsilon
+        out_norm_eps = self.input_layernorm.variance_epsilon
+        try:
+            num_tokens = prefix_sum.shape[0]
+            ready_rows = pending.ready_rows
+            cand_delta2 = getattr(pending, "delta2", None)
+            delta2_invalid = cand_delta2 is not None and not (
+                isinstance(cand_delta2, torch.Tensor)
+                and cand_delta2.shape == delta.shape
+                and cand_delta2.dtype == delta.dtype == prefix_sum.dtype
+                and cand_delta2.device == delta.device
+                and cand_delta2.is_contiguous()
+                and callable(getattr(pending.done_event, "claim_delta2", None))
+            )
+            min_split_rows = 256
+            if (
+                delta2_invalid
+                or not (min_split_rows <= ready_rows <= num_tokens - min_split_rows)
+                or not prefix_sum.is_contiguous()
+                or not delta.is_contiguous()
+                or delta.shape[0] != num_tokens
+                or residual.ndim != 3
+                or residual.shape[0] != num_tokens
+                or uses_native_sm100_attn_res(
+                    prefix_sum,
+                    delta,
+                    residual,
+                    num_blocks=self.prev_valid_blocks,
+                    block_write_idx=block_write_idx,
+                )
+            ):
+                wait_pending_chunk_combine(pending)
+                waited = True
+                norm_out = attn_res(
+                    prefix_sum,
+                    delta,
+                    residual,
+                    norm_w,
+                    qk_w,
+                    out_norm_w,
+                    num_blocks=self.prev_valid_blocks,
+                    block_write_idx=block_write_idx,
+                    eps=eps,
+                    output_norm_eps=out_norm_eps,
+                )
+                return norm_out, False
+
+            fused_delta2: torch.Tensor | None = None
+            if cand_delta2 is not None:
+                if not pending.done_event.claim_delta2():
+                    wait_pending_chunk_combine(pending)
+                    waited = True
+                    norm_out = attn_res(
+                        prefix_sum,
+                        delta,
+                        residual,
+                        norm_w,
+                        qk_w,
+                        out_norm_w,
+                        num_blocks=self.prev_valid_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=out_norm_eps,
+                    )
+                    return norm_out, False
+                fused_delta2 = cand_delta2
+
+            hidden_size = int(prefix_sum.shape[1])
+
+            def _run_slice_norm(
+                start: int,
+                end: int,
+                out_slice: torch.Tensor,
+                want_mxfp8: bool,
+            ) -> QuantizedActivation | None:
+                if (
+                    want_mxfp8
+                    and envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
+                    and envs.VLLM_PREFILL_QUANT_FUSION
+                    and hidden_size % 128 == 0
+                ):
+                    if fused_delta2 is not None:
+                        _, q_act = attn_res_with_mxfp8(
+                            prefix_sum[start:end],
+                            delta[start:end],
+                            residual[start:end],
+                            norm_w,
+                            qk_w,
+                            out_norm_w,
+                            num_blocks=self.prev_valid_blocks,
+                            block_write_idx=block_write_idx,
+                            eps=eps,
+                            output_norm_eps=out_norm_eps,
+                            delta2=fused_delta2[start:end],
+                            out=out_slice,
+                        )
+                    else:
+                        _, q_act = attn_res_with_mxfp8(
+                            prefix_sum[start:end],
+                            delta[start:end],
+                            residual[start:end],
+                            norm_w,
+                            qk_w,
+                            out_norm_w,
+                            num_blocks=self.prev_valid_blocks,
+                            block_write_idx=block_write_idx,
+                            eps=eps,
+                            output_norm_eps=out_norm_eps,
+                            out=out_slice,
+                        )
+                    return q_act
+                if fused_delta2 is not None:
+                    attn_res(
+                        prefix_sum[start:end],
+                        delta[start:end],
+                        residual[start:end],
+                        norm_w,
+                        qk_w,
+                        out_norm_w,
+                        num_blocks=self.prev_valid_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=out_norm_eps,
+                        delta2=fused_delta2[start:end],
+                        out=out_slice,
+                    )
+                else:
+                    attn_res(
+                        prefix_sum[start:end],
+                        delta[start:end],
+                        residual[start:end],
+                        norm_w,
+                        qk_w,
+                        out_norm_w,
+                        num_blocks=self.prev_valid_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=out_norm_eps,
+                        out=out_slice,
+                    )
+                return None
+
+            def _run_head_norm(
+                out_slice: torch.Tensor, want_mxfp8: bool
+            ) -> QuantizedActivation | None:
+                return _run_slice_norm(0, ready_rows, out_slice, want_mxfp8)
+
+            def _wait_combine() -> None:
+                nonlocal waited
+                wait_pending_chunk_combine(pending)
+                waited = True
+
+            def _run_tail_norm(
+                out_slice: torch.Tensor, want_mxfp8: bool
+            ) -> QuantizedActivation | None:
+                return _run_slice_norm(ready_rows, num_tokens, out_slice, want_mxfp8)
+
+            if self.use_sequence_parallel:
+                ring_out = try_run_ring_hop_attention_with_deferred_combine(
+                    self,
+                    positions,
+                    prefix_sum,
+                    ready_rows=ready_rows,
+                    run_head_norm=_run_head_norm,
+                    wait_combine=_wait_combine,
+                    run_tail_norm=_run_tail_norm,
+                )
+                if ring_out is not None:
+                    return ring_out, True
+
+            eager_out = try_run_eager_attention_with_deferred_combine(
+                self,
+                positions,
+                prefix_sum,
+                ready_rows=ready_rows,
+                run_head_norm=_run_head_norm,
+                wait_combine=_wait_combine,
+                run_tail_norm=_run_tail_norm,
+                sp_all_gather_fn=sp_all_gather,
+                sp_reduce_scatter_fn=sp_reduce_scatter,
+            )
+            if eager_out is not None:
+                return eager_out, True
+
+            # Unsupported attention module: fall back identically to Level 2.
+            norm_out = prefix_sum.new_empty(prefix_sum.shape)
+            _run_head_norm(norm_out[:ready_rows], False)
+            _wait_combine()
+        except BaseException:
+            if not waited:
+                _abort_pending_combine_comm_only(pending)
+            raise
+        _run_tail_norm(norm_out[ready_rows:], False)
+        return norm_out, False
+
+    @property
+    def tp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
+        """Packed int32 row width(s) for SM120 MXFP8 SP all-gather."""
+        if not (
+            self.use_sequence_parallel
+            and self.use_attn_res
+            and self.hidden_size == 7168
+            and getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+            and not getattr(envs, "VLLM_BATCH_INVARIANT", False)
+        ):
+            return ()
+        from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+            packed_mxfp8_i32_cols,
+        )
+
+        if isinstance(self.self_attn, KimiK3DeltaAttention):
+            if getattr(self.self_attn, "_can_fuse_in_proj_mxfp8", False):
+                return ((packed_mxfp8_i32_cols(self.hidden_size), torch.int32),)
+            return ()
+        if isinstance(self.self_attn, KimiK3DSAAttention):
+            mla = self.self_attn.mla_attn
+            can_qkv = getattr(mla, "_can_fuse_qkv_a_mxfp8_input", False)
+            can_share_g = getattr(mla, "_can_share_qkv_g_mxfp8_input", False)
+            if (
+                self.self_attn._packed is None
+                and mla.q_lora_rank is not None
+                and mla.fused_qkv_a_proj is not None
+                and (can_qkv or can_share_g)
+                and (mla.g_proj is None or can_share_g)
+            ):
+                if mla.is_sparse and not mla.skip_topk:
+                    if self.self_attn.dsa_indexer.supports_precomputed_wkv:
+                        wkv_weight = self.self_attn.dsa_indexer.wkv_index.weight
+                        wkv_dim = int(wkv_weight.shape[0])
+                        if wkv_dim > 0 and wkv_dim % 8 == 0:
+                            return (
+                                (
+                                    packed_mxfp8_i32_cols(self.hidden_size, wkv_dim),
+                                    torch.int32,
+                                ),
+                            )
+                    return ()
+                return ((packed_mxfp8_i32_cols(self.hidden_size), torch.int32),)
+        return ()
+
+    def _try_sp_ag_mxfp8_pre_attn_and_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """SM120 decode SP-AG-MXFP8 fast path: fuses local MXFP8 packing into
+        sharded AttnRes, optionally projects exact BF16 DSA `wkv_index` into
+        the packed tail, gathers int32 rows over PCIe IPC (-48.4% / -46.2%
+        wire bytes), unpacks + F8_128x4 swizzles, and feeds `self_attn`."""
+        if not getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False):
+            return None
+        full_num_tokens = int(positions.shape[0])
+        shard_rows = int(prefix_sum.shape[0])
+        if full_num_tokens <= 0 or shard_rows <= 0:
+            return None
+        if getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False):
+            from vllm.models.kimi_k3.nvidia.ring_hop_overlap import (
+                _min_streamed_shard_rows,
+            )
+
+            if shard_rows >= _min_streamed_shard_rows():
+                return None
+
+        extra_wkv_cols: int | None
+        if callable(getattr(self.self_attn, "can_consume_sp_ag_mxfp8", None)):
+            if not self.self_attn.can_consume_sp_ag_mxfp8(prefix_sum, full_num_tokens):
+                return None
+            extra_wkv_cols = 0
+        elif callable(getattr(self.self_attn, "sp_ag_mxfp8_extra_wkv_cols", None)):
+            extra_wkv_cols = self.self_attn.sp_ag_mxfp8_extra_wkv_cols(
+                prefix_sum, full_num_tokens
+            )
+            if extra_wkv_cols is None:
+                return None
+        else:
+            return None
+
+        block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+        if not _sm120_sp_ag_mxfp8_eligible(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.prev_valid_blocks,
+            block_write_idx,
+        ):
+            return None
+
+        if hidden_states is None:
+            flush_pending_chunk_combine()
+        else:
+            pending = pop_pending_chunk_combine(hidden_states)
+            if pending is not None:
+                wait_pending_chunk_combine(pending)
+
+        from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+            packed_mxfp8_row_bytes,
+            sp_all_gather_packed_mxfp8,
+        )
+
+        packed_i32, bf16_shard = attn_res_packed_mxfp8(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.self_attention_res_norm.weight,
+            self.self_attention_res_proj.weight.squeeze(0),
+            self.input_layernorm.weight,
+            num_blocks=self.prev_valid_blocks,
+            block_write_idx=block_write_idx,
+            eps=self.self_attention_res_norm.variance_epsilon,
+            output_norm_eps=self.input_layernorm.variance_epsilon,
+            extra_bf16_cols=extra_wkv_cols,
+            emit_bf16_out=extra_wkv_cols > 0,
+        )
+        if extra_wkv_cols > 0:
+            assert bf16_shard is not None
+            mxfp8_bf16_cols = packed_mxfp8_row_bytes(prefix_sum.shape[1]) // 2
+            wkv_dst = packed_i32.view(prefix_sum.dtype)[:, mxfp8_bf16_cols:]
+            self.self_attn.project_local_wkv(bf16_shard, out=wkv_dst)
+
+        pre_attn_mxfp8, precomputed_wkv = sp_all_gather_packed_mxfp8(
+            packed_i32,
+            full_num_tokens,
+            prefix_sum.shape[1],
+            prefix_sum.dtype,
+            extra_bf16_cols=extra_wkv_cols,
+        )
+        if precomputed_wkv is not None:
+            attn_out = self.self_attn(
+                hidden_states=pre_attn_mxfp8.data,
+                positions=positions,
+                prequantized_mxfp8=pre_attn_mxfp8,
+                precomputed_wkv=precomputed_wkv,
+            )
+        else:
+            attn_out = self.self_attn(
+                hidden_states=pre_attn_mxfp8.data,
+                positions=positions,
+                prequantized_mxfp8=pre_attn_mxfp8,
+            )
+        if attn_out.shape[0] == full_num_tokens:
+            attn_out = sp_reduce_scatter(attn_out)
+        return attn_out, prefix_sum, residual
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1789,29 +2968,99 @@ class KimiDecoderLayer(nn.Module):
         prefix_sum: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        hidden_states, prefix_sum, residual = self._pre_attn_norm(
-            hidden_states, residual, prefix_sum
+        pre_attn_mxfp8: QuantizedActivation | None = None
+        can_pre_attn_fuse = (
+            not self.use_sequence_parallel
+            and self.use_attn_res
+            and residual is not None
+            and prefix_sum is not None
+            and callable(
+                getattr(self.self_attn, "can_consume_prequantized_mxfp8", None)
+            )
+            and self.self_attn.can_consume_prequantized_mxfp8(prefix_sum)
         )
+        defer3_res: tuple[torch.Tensor, bool] | None = None
+        if (
+            not can_pre_attn_fuse
+            and getattr(self, "_defer_last_combine_mode", 0) >= 3
+            and self.use_attn_res
+            and hidden_states is not None
+            and residual is not None
+            and prefix_sum is not None
+        ):
+            defer3_res = self._try_pre_attn_and_attention_defer3(
+                positions, hidden_states, residual, prefix_sum
+            )
+        if defer3_res is not None:
+            hidden_states, attn_done = defer3_res
+        elif (
+            self.use_sequence_parallel
+            and self.use_attn_res
+            and residual is not None
+            and prefix_sum is not None
+            and (
+                sp_ag_res := self._try_sp_ag_mxfp8_pre_attn_and_attention(
+                    positions, hidden_states, residual, prefix_sum
+                )
+            )
+            is not None
+        ):
+            hidden_states, prefix_sum, residual = sp_ag_res
+            attn_done = True
+        else:
+            attn_done = False
+            if can_pre_attn_fuse:
+                assert residual is not None
+                assert prefix_sum is not None
+                hidden_states, pre_attn_mxfp8, prefix_sum, residual = (
+                    self._pre_attn_norm_mxfp8(hidden_states, residual, prefix_sum)
+                )
+            else:
+                hidden_states, prefix_sum, residual = self._pre_attn_norm(
+                    hidden_states, residual, prefix_sum
+                )
         assert hidden_states is not None
 
-        if self.use_sequence_parallel:
-            ring_hop_out = try_run_ring_hop_attention(self, hidden_states, positions)
-            if ring_hop_out is not None:
-                hidden_states = ring_hop_out
+        if not attn_done:
+            if self.use_sequence_parallel:
+                ring_hop_out = try_run_ring_hop_attention(
+                    self, hidden_states, positions
+                )
+                if ring_hop_out is not None:
+                    hidden_states = ring_hop_out
+                else:
+                    hidden_states = sp_all_gather(hidden_states)
+                    # Remove SP padding before attention.
+                    hidden_states = hidden_states[: positions.shape[0]]
+                    M = hidden_states.shape[0]
+                    # Attention.
+                    hidden_states = self._run_self_attn(positions, hidden_states)
+                    # GEMM-RS returns the local sequence shard; standard O-proj
+                    # preserves M.
+                    if hidden_states.shape[0] == M:
+                        # Add SP padding if needed, and then perform reduce scatter.
+                        hidden_states = sp_reduce_scatter(hidden_states)
             else:
-                hidden_states = sp_all_gather(hidden_states)
-                # Remove SP padding before attention.
-                hidden_states = hidden_states[: positions.shape[0]]
-                M = hidden_states.shape[0]
                 # Attention.
-                hidden_states = self._run_self_attn(positions, hidden_states)
-                # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
-                if hidden_states.shape[0] == M:
-                    # Add SP padding if needed, and then perform reduce scatter.
-                    hidden_states = sp_reduce_scatter(hidden_states)
-        else:
-            # Attention.
-            hidden_states = self._run_self_attn(positions, hidden_states)
+                hidden_states = self._run_self_attn(
+                    positions, hidden_states, prequantized_mxfp8=pre_attn_mxfp8
+                )
+
+        if (
+            self.use_attn_res
+            and residual is not None
+            and prefix_sum is not None
+            and isinstance(self.mlp, KimiMLP)
+            and self.mlp.can_consume_prequantized_mxfp8(hidden_states)
+        ):
+            hidden_states, shared_mxfp8, prefix_sum, residual = (
+                self._post_attn_norm_impl(
+                    hidden_states, residual, prefix_sum, fuse_mxfp8=True
+                )
+            )
+            assert shared_mxfp8 is not None
+            hidden_states = self.mlp(shared_mxfp8)
+            return hidden_states, prefix_sum, residual
 
         fuse_mxfp8 = (
             self.use_attn_res
@@ -2013,7 +3262,13 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             tp_size=world_size,
             compilation_mode=vllm_config.compilation_config.mode,
             cudagraph_mode=vllm_config.compilation_config.cudagraph_mode,
+            fuse_moe_add=(
+                self.use_attn_res
+                and envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD
+                and not envs.VLLM_BATCH_INVARIANT
+            ),
         )
+        prefetch_next_attention(self.layers[self.start_layer : self.end_layer])
         spec_cfg = vllm_config.speculative_config
         draft_mc = getattr(spec_cfg, "draft_model_config", None)
         draft_archs = tuple(getattr(draft_mc, "architectures", None) or ())

@@ -15,6 +15,7 @@ from vllm.config.kernel import (
 )
 from vllm.config.quantization import user_activation_override
 from vllm.logger import init_logger
+from vllm.model_executor.utils import is_restoring_weight_snapshot
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
     RoutedExperts,
@@ -131,11 +132,13 @@ def _pack_deepgemm_mxfp4_scales(
 
 def _swizzle_cutlass_mxfp4_scales(scale: torch.Tensor) -> torch.Tensor:
     """Swizzle [E, N, K // 32] block scales into the CUTLASS tiled layout."""
+    n, scale_k = scale.shape[1:]
+    if is_restoring_weight_snapshot() and n % 128 == 0 and scale_k % 4 == 0:
+        return scale.contiguous()
     from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
         swizzle_mxfp4_scales,
     )
 
-    n, scale_k = scale.shape[1:]
     return torch.stack(
         [swizzle_mxfp4_scales(s, n, scale_k * 32).reshape(n, scale_k) for s in scale]
     )
@@ -1935,6 +1938,34 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     sf_block_size = 32  # mxfp4 block size
 
     if mxfp4_backend in TRTLLM_BACKENDS:
+        w13_scale_target = (
+            num_experts,
+            w13_weight_scale.shape[1],
+            hidden_size // sf_block_size,
+        )
+        w2_scale_target = (
+            num_experts,
+            hidden_size,
+            intermediate_size // sf_block_size,
+        )
+        if (
+            is_restoring_weight_snapshot()
+            and w13_weight_scale.shape == w13_scale_target
+            and w2_weight_scale.shape == w2_scale_target
+        ):
+            return (
+                w13_weight.data.view(torch.uint8).contiguous(),
+                w2_weight.data.view(torch.uint8).contiguous(),
+                w13_weight_scale.data.view(torch.float8_e4m3fn).contiguous(),
+                w2_weight_scale.data.view(torch.float8_e4m3fn).contiguous(),
+                w13_bias.data.to(torch.float32).reshape(num_experts, -1).contiguous()
+                if w13_bias is not None
+                else None,
+                w2_bias.data.to(torch.float32).reshape(num_experts, -1).contiguous()
+                if w2_bias is not None
+                else None,
+            )
+
         assert _cache_permute_indices is not None
         from flashinfer.fp4_quantization import nvfp4_block_scale_interleave
         from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
@@ -2256,6 +2287,22 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
     ):
+        if (
+            mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8
+            and is_restoring_weight_snapshot()
+        ):
+            return (
+                w13_weight.data.contiguous(),
+                w2_weight,
+                w13_weight_scale.data.view(torch.uint8).contiguous(),
+                w2_weight_scale.data.view(torch.uint8).contiguous(),
+                w13_bias.data.to(torch.bfloat16).contiguous()
+                if w13_bias is not None
+                else None,
+                w2_bias.data.to(torch.bfloat16).contiguous()
+                if w2_bias is not None
+                else None,
+            )
         # Standard checkpoints store fused gate/up tensors as [w1; w3], while
         # FlashInfer CUTLASS consumes [w3; w1]. Keep weights, scales, and bias
         # in the same order before applying the backend-specific interleave.

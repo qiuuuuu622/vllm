@@ -3922,7 +3922,7 @@ class LookupKeyClient:
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
         )
-        self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 2.0)
+        self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 30.0)
 
     @property
     def prefetch_enabled(self) -> bool:

@@ -91,6 +91,46 @@ def get_flashinfer_mm_encoder_autotune_config(
     return mm_config
 
 
+def _sm120_b12x_mxfp8_autotune_factors() -> dict[str, object] | None:
+    """Identity factors for SM120 b12x_cutlass hybrid MXFP8 autotune cache.
+
+    `flashinfer_autotune_root()` only keys on FlashInfer's release version and
+    SM arch, so changing b12x split-K / max_m overrides or updating the b12x
+    tactic-space version in a dev FlashInfer build would otherwise collide with
+    a stale per-rank cache and skip `_run_flashinfer_autotune_dummy_runs()`.
+    """
+    if not envs.VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID:
+        return None
+    tactic_version = "legacy"
+    split_k_default = True
+    max_m_default = 160
+    split_k = split_k_default
+    max_m = max_m_default
+    try:
+        from flashinfer.gemm import gemm_mm_mxfp8_cute_dsl as fi_b12x
+
+        tactic_version = str(
+            getattr(fi_b12x, "SM120_B12X_TACTIC_CACHE_VERSION", tactic_version)
+        )
+        split_k = bool(
+            fi_b12x._sm120_mxfp8_b12x_split_k_enabled(default=split_k_default)
+        )
+        max_m = int(fi_b12x._sm120_mxfp8_b12x_max_m(default=max_m_default))
+    except Exception:
+        raw_sk = os.environ.get("FLASHINFER_SM120_MXFP8_B12X_SPLIT_K", "").strip()
+        if raw_sk:
+            split_k = raw_sk.lower() not in ("0", "false", "no", "off")
+        raw_max_m = os.environ.get("FLASHINFER_SM120_MXFP8_B12X_MAX_M", "").strip()
+        if raw_max_m:
+            with suppress(ValueError):
+                max_m = max(0, int(raw_max_m))
+    return {
+        "tactic_version": tactic_version,
+        "split_k": split_k,
+        "max_m": max_m,
+    }
+
+
 def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
@@ -126,6 +166,9 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         )
     ):
         factors = {**factors, "moe_routed": True}
+    b12x_factors = _sm120_b12x_mxfp8_autotune_factors()
+    if b12x_factors is not None:
+        factors = {**factors, "sm120_b12x_mxfp8": b12x_factors}
     return hash_factors(factors)
 
 
