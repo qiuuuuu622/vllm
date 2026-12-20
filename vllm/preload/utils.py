@@ -189,6 +189,18 @@ def build_weight_cache_key(
     )
     engram_config = vllm_config.engram_config
     cache_config = vllm_config.cache_config
+    enable_eplb = bool(parallel_config.enable_eplb)
+    eplb_config = parallel_config.eplb_config
+    num_redundant_experts = (
+        int(eplb_config.num_redundant_experts or 0) if enable_eplb else 0
+    )
+    eplb_initial_placement_sha: str | None = None
+    if enable_eplb and eplb_config.initial_placement:
+        from vllm.distributed.eplb import initial_placement
+
+        eplb_initial_placement_sha = initial_placement.load(
+            initial_placement.resolve(eplb_config.initial_placement)
+        ).sha
     return WeightCacheKey.from_model_config(
         model_config,
         cache_config=cache_config,
@@ -211,6 +223,9 @@ def build_weight_cache_key(
         indexer_kv_dtype=vllm_config.attention_config.indexer_kv_dtype,
         humming_w13_paired_gate_up=envs.VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8,
         humming_w2_k288=envs.VLLM_HUMMING_W2_EXACT_PAD_K,
+        enable_eplb=enable_eplb,
+        num_redundant_experts=num_redundant_experts,
+        eplb_initial_placement_sha=eplb_initial_placement_sha,
     )
 
 
@@ -225,6 +240,19 @@ def build_warmup_runner(
     if is_draft:
         vllm_config = replace(
             vllm_config, model_config=model_config, speculative_config=None
+        )
+    if (
+        vllm_config.parallel_config.enable_eplb
+        and vllm_config.parallel_config.eplb_config.rebalance
+    ):
+        vllm_config = replace(
+            vllm_config,
+            parallel_config=replace(
+                vllm_config.parallel_config,
+                eplb_config=replace(
+                    vllm_config.parallel_config.eplb_config, rebalance=False
+                ),
+            ),
         )
     device = torch.device(current_platform.device_type, local_rank)
     with set_current_vllm_config(vllm_config):

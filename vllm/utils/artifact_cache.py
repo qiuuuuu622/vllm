@@ -67,7 +67,11 @@ def atomic_write_json(path: _PathLike, obj: Any, *, mode: int = 0o644) -> bool:
 
 
 def scan_package_files(
-    package: str, roots: Iterable[str], *, binaries: bool = False
+    package: str,
+    roots: Iterable[str],
+    *,
+    binaries: bool = False,
+    path_filter: Callable[[str], bool] | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Scan roots with `os.scandir` into `(label, path, mtime_ns, size)`."""
     files: list[tuple[str, str, int, int]] = []
@@ -88,9 +92,12 @@ def scan_package_files(
                 elif name.endswith(".py") or (
                     binaries and (name.endswith(".so") or ".so." in name)
                 ):
+                    rel_path = f"{rel}{name}"
+                    if path_filter is not None and not path_filter(rel_path):
+                        continue
                     st = e.stat(follow_symlinks=True)
                     if not stat.S_ISDIR(st.st_mode):
-                        lbl = f"{package}/{rel}{name}"
+                        lbl = f"{package}/{rel_path}"
                         files.append((lbl, e.path, st.st_mtime_ns, st.st_size))
         stack.extend(sorted(subdirs, reverse=True))
     return files

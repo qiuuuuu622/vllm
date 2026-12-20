@@ -335,6 +335,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_CUTE_DSL_COMPILE_CACHE: bool = False
     VLLM_CUTE_DSL_AOT_CACHE: bool = False
+    VLLM_CUTE_AOT_HASH_FULL_VLLM: bool = False
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
@@ -733,6 +734,7 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_CACHE_RDMA_HOST: str | None = None
     VLLM_WEIGHT_CACHE_RDMA_DEVICE: str | None = None
     VLLM_WEIGHT_CACHE_RDMA_PROTOCOL: str | None = None
+    VLLM_IPC_CACHE_EPLB_COW: bool = True
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
@@ -3050,6 +3052,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CUTE_DSL_AOT_CACHE": lambda: bool(
         int(os.getenv("VLLM_CUTE_DSL_AOT_CACHE", "0"))
     ),
+    # If set to 1, hash the entire installed `vllm` package into the CuTe DSL
+    # AOT code identity instead of only CuTe-DSL-relevant subtrees.
+    "VLLM_CUTE_AOT_HASH_FULL_VLLM": lambda: bool(
+        int(os.getenv("VLLM_CUTE_AOT_HASH_FULL_VLLM", "0"))
+    ),
     # Flashinfer fused allreduce backend.
     "VLLM_FLASHINFER_ALLREDUCE_BACKEND": env_with_choices(
         "VLLM_FLASHINFER_ALLREDUCE_BACKEND",
@@ -5339,6 +5346,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL": lambda: os.getenv(
         "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL", None
+    ),
+    # Allow IPC/VMM weight cache sharing with dynamic EPLB by cloning only
+    # mutable routed-expert tensors into private HBM on worker attach while
+    # keeping static weights zero-copy shared.
+    "VLLM_IPC_CACHE_EPLB_COW": lambda: bool(
+        int(os.getenv("VLLM_IPC_CACHE_EPLB_COW", "1"))
     ),
     # If set to 1, enable the HPC fused kernels (requires the hpc package
     # (.so) and an sm100/sm103 device). Covers:

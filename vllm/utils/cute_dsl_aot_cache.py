@@ -122,6 +122,54 @@ _POINTER_TYPES = {"flashinfer.cute_dsl.utils._Pointer"}
 # vLLM and FlashInfer extensions are not traced.
 _SOURCE_PACKAGES = ("vllm", "flashinfer", "quack")
 _BINARY_PACKAGES = ("cutlass", "tvm_ffi")
+# Narrow `vllm` source-identity hashing to CuTe-DSL-relevant subtrees and files
+# so editing unrelated host/scheduler/entrypoint/loader code does not bust all
+# persisted `.cuteaot` binaries. Any `vllm.*` module outside this set that is
+# compiled directly still falls back to per-file hashing in `_module_identity`.
+_VLLM_CUTE_SUBTREE_PREFIXES = (
+    "cute_utils/",
+    "third_party/tml_fa4/",
+    "vllm_flash_attn/cute/",
+    "model_executor/kernels/attention/dsa/",
+    "model_executor/kernels/linear/cute_dsl/",
+    "model_executor/layers/fused_moe/router/",
+    "model_executor/layers/mamba/ops/gdn_chunk_cutedsl/",
+    "models/common/ops/",
+    "models/deepseek_v41/nvidia/ops/",
+    "models/deepseek_v41/nvidia/specialized_decode/",
+    "models/ergo/nvidia/specialized_decode/",
+    "models/flint/ops/",
+    "models/glm5next/nvidia/specialized_decode/",
+    "models/inkling/nvidia/ops/",
+    "models/kimi_k3/nvidia/kv_balanced_mla/",
+    "models/kimi_k3/nvidia/ops/",
+    "models/kimi_k3/nvidia/recoverssm/",
+    "models/kimi_k3/nvidia/specialized_decode/",
+    "models/minimax_m3/nvidia/ops/",
+    "models/minimax_m3/nvidia/specialized_decode/",
+    "models/muse_spark/nvidia/ops/",
+    "models/muse_spark/nvidia/specialized_decode/",
+    "models/nemotron_shortcut/nvidia/sdsa/",
+    "models/step5/nvidia/ops/",
+    "v1/attention/ops/dcp_shardq/",
+)
+_VLLM_CUTE_EXACT_FILES = frozenset(
+    {
+        "distributed/device_communicators/pcie_ipc_vocab_all_to_all.py",
+        "model_executor/layers/attention/sparse_mla_mask.py",
+        "v1/attention/backends/flash_attn.py",
+    }
+)
+
+
+def _is_vllm_cute_relpath(rel_path: str) -> bool:
+    """Whether a `vllm`-relative POSIX path is CuTe-DSL-relevant."""
+    normalized = rel_path.replace(os.sep, "/")
+    if normalized in _VLLM_CUTE_EXACT_FILES or normalized.startswith(
+        _VLLM_CUTE_SUBTREE_PREFIXES
+    ):
+        return True
+    return "cute" in normalized.lower()
 # Identified by their distribution version rather than their content.
 _VERSIONED_MODULES = frozenset({"torch"})
 _KEY_DISTRIBUTIONS = (
@@ -291,11 +339,20 @@ def _code_identity_manifest_path() -> str:
 
 def _code_identity() -> str:
     stat_start_ns = time.time_ns()
+    full_vllm = bool(envs.VLLM_CUTE_AOT_HASH_FULL_VLLM)
     file_entries: list[tuple[str, str, int, int]] = []
     for package in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         roots = _hashed_roots(package)
+        path_filter = (
+            None
+            if package != "vllm" or full_vllm
+            else _is_vllm_cute_relpath
+        )
         file_entries += scan_package_files(
-            package, roots, binaries=package in _BINARY_PACKAGES
+            package,
+            roots,
+            binaries=package in _BINARY_PACKAGES,
+            path_filter=path_filter,
         )
     for label, path in _runtime_libraries():
         st = os.stat(path)
@@ -309,9 +366,13 @@ def _code_identity() -> str:
             versions.append(f"{dist} absent")
     versions_str = ",".join(versions)
 
+    extra_tokens: tuple[str, ...] = ()
+    if "vllm" in _SOURCE_PACKAGES:
+        extra_tokens = ("vllm-scope:full" if full_vllm else "vllm-scope:cute",)
     files_digest = stat_merkle_digest(
         file_entries,
         manifest_path=_code_identity_manifest_path(),
+        extra_tokens=extra_tokens,
         racy_window_ns=_MANIFEST_RACY_WINDOW_NS,
         stat_time_ns=stat_start_ns,
         file_digest_fn=_file_digest,
@@ -442,6 +503,20 @@ def _is_under(path: str, roots: Iterable[str]) -> bool:
     return any(real.startswith(os.path.join(os.path.realpath(r), "")) for r in roots)
 
 
+def _is_covered_by_code_identity(
+    package: str, path: str, *, full_vllm: bool
+) -> bool:
+    real = os.path.realpath(path)
+    for root in _hashed_roots(package):
+        real_root = os.path.realpath(root)
+        if real.startswith(os.path.join(real_root, "")):
+            if package != "vllm" or full_vllm:
+                return True
+            rel = os.path.relpath(real, real_root).replace(os.sep, "/")
+            return _is_vllm_cute_relpath(rel)
+    return False
+
+
 def _source_digest(module_name: str, path: str | None) -> str:
     if not path or not path.endswith(".py"):
         raise _Uncacheable(f"code in {module_name} that cannot be fingerprinted")
@@ -466,14 +541,16 @@ def _package_digest(package: str) -> str:
 
 
 @functools.cache
-def _module_identity(module_name: str) -> str:
+def _module_identity_cached(module_name: str, full_vllm: bool) -> str:
     """Full name of `module_name` plus whatever identifies its code.
 
-    Hashed packages are covered by the code identity, the standard library by
-    the Python version and versioned modules by their distribution version.
-    Other code is identified by the content of its whole top-level package,
-    since a module behaves according to the helpers it imports from there. A
-    module whose file lies outside its package's tree adds its own content.
+    Hashed packages (and, for `vllm` unless `VLLM_CUTE_AOT_HASH_FULL_VLLM` is
+    set, its CuTe-DSL-relevant subtrees) are covered by the code identity, the
+    standard library by the Python version and versioned modules by their
+    distribution version. Other code is identified by the content of its whole
+    top-level package, since a module behaves according to the helpers it
+    imports from there. A module whose file lies outside its hashed tree adds
+    its own content.
     """
     if module_name == "__main__":
         raise _Uncacheable("code in __main__")
@@ -484,7 +561,9 @@ def _module_identity(module_name: str) -> str:
     if top in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         # Names without a file of their own come from the package's hashed
         # extension binaries.
-        if path is None or _is_under(path, _hashed_roots(top)):
+        if path is None or _is_covered_by_code_identity(
+            top, path, full_vllm=full_vllm
+        ):
             return module_name
         return f"{module_name}@{_source_digest(module_name, path)}"
     identity = f"{module_name}@{top}:{_package_digest(top)}"
@@ -492,6 +571,16 @@ def _module_identity(module_name: str) -> str:
     if roots and (path is None or not _is_under(path, roots)):
         identity += f"@{_source_digest(module_name, path)}"
     return identity
+
+
+def _module_identity(module_name: str) -> str:
+    return _module_identity_cached(
+        module_name, bool(envs.VLLM_CUTE_AOT_HASH_FULL_VLLM)
+    )
+
+
+_module_identity.cache_clear = _module_identity_cached.cache_clear  # type: ignore[attr-defined]
+_module_identity.cache_info = _module_identity_cached.cache_info  # type: ignore[attr-defined]
 
 
 class _DynamicScalar:

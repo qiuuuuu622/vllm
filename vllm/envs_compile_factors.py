@@ -769,6 +769,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WEIGHT_CACHE_RDMA_HOST": "Weight cache transfer endpoint.",
     "VLLM_WEIGHT_CACHE_RDMA_DEVICE": "Weight cache transfer endpoint.",
     "VLLM_WEIGHT_CACHE_RDMA_PROTOCOL": "Weight cache transfer protocol.",
+    "VLLM_IPC_CACHE_EPLB_COW": "Controls HBM D2D copy-on-write cloning of "
+    "routed-expert tensors when attaching to an IPC/VMM weight cache under "
+    "dynamic EPLB; does not alter compiled graphs, kernels, or weights.",
     "MC_ENABLE_DEST_DEVICE_AFFINITY": "Mooncake store transfer affinity "
     "(unregistered).",
     "NCCL_EP_TIMEOUT_MS": "Timeout of the FlashInfer EP all-to-all manager "
@@ -816,6 +819,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "cached; the kernels are the same.",
     "VLLM_CUTE_DSL_AOT_CACHE": "Whether CuTe DSL AOT results are cached; the "
     "kernels are the same.",
+    "VLLM_CUTE_AOT_HASH_FULL_VLLM": "Escape hatch to hash the full vllm "
+    "package instead of CuTe-DSL-relevant subtrees in CuTe DSL AOT cache "
+    "code identity; does not alter compiled graphs, kernels, or weights.",
     "VLLM_KIMI_AKR_WARM_WORKERS": "Number of AKR warm-up compile workers; the "
     "kernels are the same.",
     "CUTE_DSL_CACHE_DIR": "Cache directory location (unregistered).",

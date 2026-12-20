@@ -315,9 +315,20 @@ class KimiK3LatentMoETailOp:
             AdaptiveUpProjectionKernel,
             CollectiveKernel,
             LamportCopyKernel,
+            allocate_pooled_symmetric_workspaces,
         )
 
         with torch.accelerator.device_index(contract.device.index):
+            pooled_workspaces = allocate_pooled_symmetric_workspaces(
+                group=group,
+                tp_size=contract.tp_size,
+                latent_dim=contract.latent_size,
+                hidden_dim=contract.hidden_size,
+                max_m=contract.max_num_tokens,
+                device=contract.device,
+                include_mailbox=True,
+            )
+            self._pooled_workspaces = pooled_workspaces
             self._collective = CollectiveKernel(
                 group=group,
                 rank=self.rank,
@@ -330,6 +341,7 @@ class KimiK3LatentMoETailOp:
                 fp32_internal=False,
                 top_k=contract.experts_per_token,
                 wide_flat_min_m=wide_flat_min_m,
+                pooled_workspaces=pooled_workspaces,
             )
             self._up_projection = AdaptiveUpProjectionKernel(
                 group=group,
@@ -343,6 +355,9 @@ class KimiK3LatentMoETailOp:
                 cluster_shape_mn=_GEMM_CLUSTER_MN,
                 b_prime_stages=_B_PRIME_STAGES,
                 dynamic_schedules=dynamic_schedules,
+                mailbox=pooled_workspaces.mailbox,
+                mailbox_multicast_ptr=pooled_workspaces.mailbox_multicast_ptr,
+                mailbox_symm_mem=pooled_workspaces.symm_mem_handle,
             )
             self._lamport_copy = LamportCopyKernel(
                 hidden_dim=contract.hidden_size,
