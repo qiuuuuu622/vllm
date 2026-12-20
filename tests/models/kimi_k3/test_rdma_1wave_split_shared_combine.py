@@ -751,6 +751,7 @@ def _build_1wave_e2e_harness(
         created_streams.append(s)
         return s
 
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_MAX_TOP_K", str(max(8, top_k)))
     monkeypatch.setattr(rdma_mod, "current_stream", lambda: compute_s)
     monkeypatch.setattr(rdma_mod, "_is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
@@ -902,7 +903,6 @@ def _build_1wave_e2e_harness(
                 ep_size=num_ranks,
             )
             self.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
-            self.a2_scale = None
             self._expects_unq = True
 
         @property
