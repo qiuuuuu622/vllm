@@ -114,6 +114,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "FlashInferCutlassMxfp8LinearKernel through FlashInfer's b12x_cutlass "
     "hybrid backend (narrow-N + atomic-BF16 split-K b12x at low M, CUTLASS "
     "above max_m).",
+    "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": "Allows SM12x "
+    "FlashInferCutlassMxfp8LinearKernel layers to consume pre-quantized "
+    "F8_128x4 swizzled MXFP8 activations across Kimi-K3 and MLA fusion sites.",
     "VLLM_TP8_FUSED_WO_A_MXFP8": "Fuses single-group (Pure-TP8) wo_a -> wo_b "
     "MXFP8 activation handoff in DeepSeek-V4.1 o_proj.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
@@ -388,6 +391,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "AttnRes Triton kernel.",
     "VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE": "Opt-in SM120 dual-output BF16 + "
     "F8_128x4 swizzled MXFP8 fusion in AttnRes.",
+    "VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD": "Opt-in Kimi-K3 prefill fusion that "
+    "skips standalone deferred MoE torch.add and folds shared+routed BF16 add "
+    "into the next AttnRes kernel via delta2.",
     "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": "Opt-in SM120 CUDA-Graph-safe "
     "small-batch decode Split-D AttnRes + fused F8_128x4 MXFP8 quantization.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D": "Opt-in FlashKDA K1 inline width-4 "

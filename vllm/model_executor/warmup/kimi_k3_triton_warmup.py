@@ -103,7 +103,11 @@ def _warm_attn_res(worker: Worker) -> None:
         )
 
     if (
-        (envs.VLLM_KIMI_K3_ATTN_RES_7168 or envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE)
+        (
+            envs.VLLM_KIMI_K3_ATTN_RES_7168
+            or envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
+            or envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD
+        )
         and dtype == torch.bfloat16
         and hidden_size % 128 == 0
         and current_platform.is_cuda()
@@ -119,6 +123,11 @@ def _warm_attn_res(worker: Worker) -> None:
         prefill_m = _ATTN_RES_SM120_MIN_TOKENS
         p_pre = torch.zeros((prefill_m, hidden_size), dtype=dtype, device=device)
         d_pre = torch.zeros_like(p_pre)
+        d2_pre = (
+            torch.zeros_like(p_pre)
+            if envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD
+            else None
+        )
         b_pre = torch.zeros(
             (prefill_m, max_blocks, hidden_size),
             dtype=dtype,
@@ -133,6 +142,12 @@ def _warm_attn_res(worker: Worker) -> None:
                 sm120_profiles.append((nb, True, -1, True, False))
                 sm120_profiles.append((nb, False, -1, True, False))
                 if 0 < nb < max_blocks:
+                    sm120_profiles.append((nb, True, nb, True, False))
+            sm120_profiles.append((max_blocks, True, -1, False, False))
+        elif envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD:
+            for nb in range(1, max_blocks + 1):
+                sm120_profiles.append((nb, True, -1, True, False))
+                if nb < max_blocks:
                     sm120_profiles.append((nb, True, nb, True, False))
             sm120_profiles.append((max_blocks, True, -1, False, False))
         if envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE:
@@ -175,6 +190,20 @@ def _warm_attn_res(worker: Worker) -> None:
                     output_norm_eps=eps if apply_output_norm else 0.0,
                     emit_humming_scales=True,
                 )
+                if d2_pre is not None and has_delta:
+                    attn_res_with_mxfp8(
+                        p_pre,
+                        d_pre,
+                        b_pre,
+                        norm_weight,
+                        qk_weight,
+                        output_norm_weight if apply_output_norm else None,
+                        num_blocks=num_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=eps if apply_output_norm else 0.0,
+                        delta2=d2_pre,
+                    )
             else:
                 attn_res(
                     p_pre,
@@ -188,6 +217,20 @@ def _warm_attn_res(worker: Worker) -> None:
                     eps=eps,
                     output_norm_eps=eps if apply_output_norm else 0.0,
                 )
+                if d2_pre is not None and has_delta:
+                    attn_res(
+                        p_pre,
+                        d_pre,
+                        b_pre,
+                        norm_weight,
+                        qk_weight,
+                        output_norm_weight if apply_output_norm else None,
+                        num_blocks=num_blocks,
+                        block_write_idx=block_write_idx,
+                        eps=eps,
+                        output_norm_eps=eps if apply_output_norm else 0.0,
+                        delta2=d2_pre,
+                    )
 
     if (
         envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE

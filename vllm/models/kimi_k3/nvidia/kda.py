@@ -1125,8 +1125,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             or not current_platform.is_device_capability_family(120)
         ):
             return
-        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            B12xMxfp8LinearKernel,
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            swizzled_mxfp8_in_features,
+        )
+
+        allow_flashinfer_cutlass = getattr(
+            envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
         )
 
         # Detect whether in_proj_qkvgfab can consume prequantized MXFP8 rows
@@ -1139,22 +1143,16 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             or defer_last_combine >= 3
         ):
             in_proj = getattr(self, "in_proj_qkvgfab", None)
-            in_packed = getattr(in_proj, "b12x_mxfp8_packed_weight", None)
-            in_kernel = getattr(getattr(in_proj, "quant_method", None), "kernel", None)
-            in_feat = int(getattr(in_packed, "in_features", 0))
-            in_padded = int(getattr(in_packed, "padded_in_features", 0))
             hidden_size = int(getattr(self, "hidden_size", 0))
             if (
-                in_proj is not None
-                and in_packed is not None
-                and type(in_kernel) is B12xMxfp8LinearKernel
-                and getattr(in_proj, "bias", None) is None
-                and not getattr(in_proj, "requires_unquantized_input", False)
-                and in_feat == hidden_size
-                and in_feat == in_padded
-                and in_feat > 0
-                and in_feat % 128 == 0
+                hidden_size > 0
+                and swizzled_mxfp8_in_features(
+                    in_proj,
+                    allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+                )
+                == hidden_size
             ):
+                assert in_proj is not None
                 in_proj.prequantized_input = True
                 self._can_fuse_in_proj_mxfp8 = True
 
@@ -1172,16 +1170,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         ):
             return
 
-        packed = getattr(self.o_proj, "b12x_mxfp8_packed_weight", None)
-        o_kernel = getattr(getattr(self.o_proj, "quant_method", None), "kernel", None)
-        o_in = int(getattr(packed, "in_features", 0))
-        o_padded_in = int(getattr(packed, "padded_in_features", 0))
+        expected_o_in = self.local_num_heads * self.head_dim
         if (
-            packed is not None
-            and type(o_kernel) is B12xMxfp8LinearKernel
-            and o_in == self.local_num_heads * self.head_dim
-            and o_in == o_padded_in
-            and o_in % 128 == 0
+            expected_o_in > 0
+            and swizzled_mxfp8_in_features(
+                self.o_proj,
+                allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+            )
+            == expected_o_in
         ):
             self.o_proj.prequantized_input = True
             self._can_fuse_o_norm_o_proj_mxfp8 = True

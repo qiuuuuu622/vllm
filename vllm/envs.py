@@ -280,6 +280,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
+    VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD: bool = False
     VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE: bool = False
     VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D: bool = False
@@ -555,6 +556,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLAS_M16_ZEROPAD: bool = True
     VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
     VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID: bool = False
+    VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE: bool = False
     VLLM_TP8_FUSED_WO_A_MXFP8: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS: int = 0
@@ -2465,6 +2467,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
+    # Opt-in Kimi-K3 prefill fusion: skip standalone torch.add(shared, routed)
+    # in deferred MoE post-combine and pass (routed, shared) as (delta, delta2)
+    # into the next layer's AttnRes kernel with 0-ULP BF16 parity.
+    "VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD": lambda: (
+        os.getenv("VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
     # Opt-in SM120 CUDA-Graph-safe small-batch decode AttnRes (H=7168,
     # num_tokens <= 256) with Split-D Gram-matrix parallelism and fused
     # F8_128x4 swizzled MXFP8 quantization (plus optional Humming scales).
@@ -4325,6 +4334,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # b12x kernels against CUTLASS at low M and keeps CUTLASS at high M).
     "VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID": lambda: (
         os.environ.get("VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Opt-in SM12x pre-quantized F8_128x4 swizzled MXFP8 fusion enablement for
+    # FlashInferCutlassMxfp8LinearKernel across Kimi-K3/MLA linear consumers.
+    "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": lambda: (
+        os.environ.get("VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", "0")
+        .strip()
+        .lower()
         in ("1", "true", "yes", "on")
     ),
     # Fuse single-group (Pure-TP8, num_groups == 1) DeepSeek-V4.1 o_proj

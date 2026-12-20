@@ -20,7 +20,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
-    in_cudagraph_capture_warmup,
+    in_cudagraph_capture_or_warmup,
     in_piecewise_cudagraph,
     is_forward_context_available,
 )
@@ -269,19 +269,50 @@ def _unpack(
 
 
 class _DeferredRoutedTailEvent:
-    """Completes ``result[ready_rows:]`` after an in-flight ``C(last)`` combine."""
+    """Completes ``result[ready_rows:]`` after an in-flight ``C(last)`` combine.
 
-    __slots__ = ("_pending", "_finish_tail", "_comm_done", "_tail_done")
+    When ``VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD=1`` defers the BF16 addition of
+    ``shared_output`` (``PendingChunkCombine.delta2``) into the next AttnRes
+    kernel, a fused consumer calls ``claim_delta2()`` before ``wait()``. Any
+    non-fused consumer calling ``wait()`` directly automatically runs
+    ``materialize_delta2()`` so ``result`` holds the exact ``shared + routed``
+    sum without silent corruption.
+    """
+
+    __slots__ = (
+        "_pending",
+        "_finish_tail",
+        "_materialize_delta2",
+        "_comm_done",
+        "_tail_done",
+        "_delta2_claimed",
+    )
 
     def __init__(
         self,
         pending: PendingChunkCombine,
         finish_tail: Callable[[], None],
+        materialize_delta2: Callable[[], None] | None = None,
     ) -> None:
         self._pending: PendingChunkCombine | None = pending
         self._finish_tail: Callable[[], None] | None = finish_tail
+        self._materialize_delta2: Callable[[], None] | None = materialize_delta2
         self._comm_done = False
         self._tail_done = False
+        self._delta2_claimed = False
+
+    def claim_delta2(self) -> bool:
+        """Claim ownership of deferred ``delta2`` addition for fused
+        consumption by downstream AttnRes (must be called before ``wait()``)."""
+        if (
+            self._tail_done
+            or self._delta2_claimed
+            or self._materialize_delta2 is None
+        ):
+            return False
+        self._delta2_claimed = True
+        self._materialize_delta2 = None
+        return True
 
     def _wait_comm(self) -> None:
         if self._comm_done:
@@ -301,12 +332,17 @@ class _DeferredRoutedTailEvent:
         self._finish_tail = None
         if finish_tail is not None:
             finish_tail()
+        materialize = self._materialize_delta2
+        self._materialize_delta2 = None
+        if materialize is not None and not self._delta2_claimed:
+            materialize()
 
     def abort_wait(self) -> None:
         """Exception-path cleanup: order stream after the underlying RDMA
         ``C(last)`` event without launching tail GEMMs that could mask OOM."""
         self._tail_done = True
         self._finish_tail = None
+        self._materialize_delta2 = None
         self._wait_comm()
 
 
@@ -373,6 +409,7 @@ class MoERunner(MoERunnerInterface):
         # DeepSeek-V4.1's expert_pipeline / AGRS / mHC defer flags:
         # 0 = off, 1 = Phase 1 only (join in MoERunner), 2 = Phase 1 + Phase 2.
         self._defer_chunk_combine_separate_shared_mode: int = 0
+        self._defer_chunk_combine_fuse_moe_add: bool = False
         # Set by models on layers immediately preceding an Engram layer
         # (e.g. DeepSeek-V4.1 L0/L13) so expert pipeline can isolate C(last)
         # onto the hardware-disjoint comm GreenCtx stream.
@@ -532,6 +569,8 @@ class MoERunner(MoERunnerInterface):
         self,
         fused_output: torch.Tensor,
         residual: torch.Tensor | None = None,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply transform to routed expert output (e.g., latent to full dim).
 
@@ -539,14 +578,29 @@ class MoERunner(MoERunnerInterface):
         operate in a compressed latent space and need projection back to
         the full hidden dimension before combining with shared expert output.
         `residual` is passed only to transforms that set `accumulates_residual`.
+        When `out` is provided (and `residual is None`), transforms declaring
+        `supports_direct_out` write directly into `out` without an extra copy.
         """
         if self.routed_output_transform is not None:
-            r = (
-                self.routed_output_transform(fused_output)
-                if residual is None
-                else self.routed_output_transform(fused_output, residual=residual)
-            )
+            if (
+                out is not None
+                and residual is None
+                and getattr(self.routed_output_transform, "supports_direct_out", False)
+            ):
+                r = self.routed_output_transform(fused_output, out=out)
+            else:
+                r = (
+                    self.routed_output_transform(fused_output)
+                    if residual is None
+                    else self.routed_output_transform(fused_output, residual=residual)
+                )
             fused_output = r[0] if isinstance(r, tuple) else r
+            if out is not None and fused_output is not out:
+                out.copy_(fused_output)
+                return out
+        elif out is not None:
+            out.copy_(fused_output)
+            return out
         return fused_output
 
     def _maybe_apply_routed_scale_to_output(
@@ -792,12 +846,8 @@ class MoERunner(MoERunnerInterface):
                 or (self.moe_config.tp_size == 1 and self._fused_output_is_reduced)
             )
             and not in_piecewise_cudagraph()
-            and not in_cudagraph_capture_warmup()
+            and not in_cudagraph_capture_or_warmup()
             and not torch.compiler.is_compiling()
-            and (
-                not torch.cuda.is_available()
-                or not torch.cuda.is_current_stream_capturing()
-            )
         )
 
     def _try_apply_deferred_post_combine(
@@ -875,12 +925,8 @@ class MoERunner(MoERunnerInterface):
                     )
                 )
                 or in_piecewise_cudagraph()
-                or in_cudagraph_capture_warmup()
+                or in_cudagraph_capture_or_warmup()
                 or torch.compiler.is_compiling()
-                or (
-                    torch.cuda.is_available()
-                    and torch.cuda.is_current_stream_capturing()
-                )
             ):
                 wait_pending_chunk_combine(pending)
                 return None
@@ -891,6 +937,15 @@ class MoERunner(MoERunnerInterface):
             accumulates_residual = bool(
                 shared_output is not None
                 and getattr(self.routed_output_transform, "accumulates_residual", False)
+            )
+            fuse_moe_add = bool(
+                getattr(self, "_defer_chunk_combine_fuse_moe_add", False)
+                and mode >= 2
+                and shared_output is not None
+                and not accumulates_residual
+                and shared_output.dtype == torch.bfloat16
+                and fused_output.dtype == torch.bfloat16
+                and shared_output.is_contiguous()
             )
 
             def _apply_slice(
@@ -915,6 +970,18 @@ class MoERunner(MoERunnerInterface):
                     return self.apply_routed_output_transform(
                         fused_slice, residual=shared_slice.clone()
                     )
+                if fuse_moe_add:
+                    assert out_slice is not None
+                    if getattr(
+                        self.routed_output_transform, "supports_direct_out", False
+                    ):
+                        return self.apply_routed_output_transform(
+                            fused_slice, out=out_slice
+                        )
+                    transformed = self.apply_routed_output_transform(fused_slice)
+                    if transformed is not out_slice:
+                        out_slice.copy_(transformed)
+                    return out_slice
                 transformed = self.apply_routed_output_transform(fused_slice)
                 if shared_slice is None:
                     if out_slice is not None:
@@ -938,18 +1005,35 @@ class MoERunner(MoERunnerInterface):
                 _apply_slice(ready_rows, num_tokens, out[ready_rows:])
                 return out
 
-            tail_event = _DeferredRoutedTailEvent(
-                pending,
-                lambda: _apply_slice(ready_rows, num_tokens, out[ready_rows:]),
-            )
-            register_pending_chunk_combine(
-                PendingChunkCombine(
-                    tensor_data_ptr=out.data_ptr(),
-                    ready_rows=ready_rows,
-                    done_event=tail_event,
-                    keepalive=(out, fused_output, shared_output, pending),
+            if fuse_moe_add:
+                assert shared_output is not None
+                tail_event = _DeferredRoutedTailEvent(
+                    pending,
+                    lambda: _apply_slice(ready_rows, num_tokens, out[ready_rows:]),
+                    materialize_delta2=lambda: torch.add(shared_output, out, out=out),
                 )
-            )
+                register_pending_chunk_combine(
+                    PendingChunkCombine(
+                        tensor_data_ptr=out.data_ptr(),
+                        ready_rows=ready_rows,
+                        done_event=tail_event,
+                        keepalive=(out, fused_output, shared_output, pending),
+                        delta2=shared_output,
+                    )
+                )
+            else:
+                tail_event = _DeferredRoutedTailEvent(
+                    pending,
+                    lambda: _apply_slice(ready_rows, num_tokens, out[ready_rows:]),
+                )
+                register_pending_chunk_combine(
+                    PendingChunkCombine(
+                        tensor_data_ptr=out.data_ptr(),
+                        ready_rows=ready_rows,
+                        done_event=tail_event,
+                        keepalive=(out, fused_output, shared_output, pending),
+                    )
+                )
             return out
         except BaseException:
             wait_pending_chunk_combine(pending)
