@@ -1251,7 +1251,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
         # Warmup-param pass: warmup_kernels (run after the KV cache is sized)
         # pays for the fp32 logits pipeline, so the profiled peak must too.
-        warmup_params = SamplingParams.for_sampler_warmup()
+        # Under VLLM_FAST_TUNE_WARMUP=1, match minimal warmup's lightweight
+        # stochastic params so fast tuning restarts do not compile heavy
+        # penalty / logit_bias / bad_words / logprobs / watermark kernels here.
+        if envs.VLLM_FAST_TUNE_WARMUP:
+            warmup_params = SamplingParams(
+                max_tokens=16,
+                temperature=0.6,
+                top_p=0.95,
+                top_k=50,
+                watermarking=False,
+            )
+        else:
+            warmup_params = SamplingParams.for_sampler_warmup()
         for req_idx in range(num_reqs):
             self.sampler.add_request(req_idx, warmup_params)
         self.sampler.apply_staged_writes()

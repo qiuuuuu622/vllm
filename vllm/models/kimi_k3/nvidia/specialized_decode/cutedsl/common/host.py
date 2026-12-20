@@ -17,8 +17,34 @@ _NAMES = ("BFloat16", "Float32", "Uint8", "Uint32", "Int32", "Int64")
 _DTYPES = {getattr(torch, name.lower()): getattr(cutlass, name) for name in _NAMES}
 
 
+# Canonical static extents for paged KV / indexer / SSM caches and flat scratch
+# buffers whose compiled kernels do not depend on pool block count (or take it
+# as a dynamic scalar). Keeping a fixed non-1 static extent preserves exact
+# static-memref ABI parity with `to_cute()` (unlike `cute.sym_int()`, which
+# expects extra runtime shape fields in the native C memref descriptor), avoids
+# CuTe/MLIR dim-1 coordinate zero-folding, and keeps `VLLM_CUTE_DSL_AOT_CACHE`
+# keys invariant across KV pool resizes.
+CANONICAL_CACHE_BLOCKS = 1 << 24
+CANONICAL_SCRATCH_ELEMS = 1 << 30
+
+
 def layout(tensor):
     return tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
+
+
+def canonical_cache_shape(
+    shape, axis: int = 0, canonical: int = CANONICAL_CACHE_BLOCKS
+):
+    shape = tuple(shape)
+    idx = axis if axis >= 0 else len(shape) + axis
+    if shape[idx] <= canonical:
+        return (*shape[:idx], canonical, *shape[idx + 1 :])
+    return shape
+
+
+def cache_layout(tensor, axis: int = 0, canonical: int = CANONICAL_CACHE_BLOCKS):
+    shape, stride, dtype = layout(tensor)
+    return canonical_cache_shape(shape, axis, canonical), stride, dtype
 
 
 def stream(device):

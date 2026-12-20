@@ -55,7 +55,15 @@ from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
     packed_row_words,
 )
 
-from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
+from ..common.host import (
+    CANONICAL_SCRATCH_ELEMS,
+    canonical_cache_shape,
+    dynamic_fake,
+    dynamic_view,
+    fake,
+    stream,
+    to_cute,
+)
 from ..common.policy import batch_table
 from ..common.primitives import (
     asm,
@@ -497,6 +505,7 @@ class IndexerScore:
         table_address: Int64,  # Int32 [requests, pages]: index block ids
         table_pitch: Int32,
         table_width: Int32,
+        blocks: Int32,  # committed/capacity indexer pages for p1 clamp
         row_ends: cute.Tensor,  # Int32 [rows]
         logits: cute.Tensor,  # BF16 bits as Int16 [capacity]
         tops: cute.Tensor,  # Int16 [capacity / 8]: each 8 logits' largest key
@@ -572,6 +581,7 @@ class IndexerScore:
             scales,
             weights,
             (table_address, table_pitch, table_width),
+            blocks,
             row_ends,
             logits,
             tops,
@@ -846,6 +856,7 @@ class IndexerScore:
         scales: cute.Tensor,
         weights: cute.Tensor,
         table,
+        blocks: Int32,
         row_ends: cute.Tensor,
         logits: cute.Tensor,
         tops: cute.Tensor,
@@ -1006,7 +1017,6 @@ class IndexerScore:
         g = lo
         r = r_lo
         max_page = table[2] - 1
-        blocks = scales.shape[0]
         if warp == self.producer:
             # One item of metadata ahead: the next item's dependent loads overlap
             # the current item's tiles.
@@ -2906,11 +2916,22 @@ def compile_indexer(
         weights = fake((rows * HEADS,), (1,), torch.bfloat16)
         scale_view = fake(*scales, torch.int32)
         table = Int64(0), Int32(0), Int32(0)
+        blocks_arg = Int32(0)
         ends = fake((rows,), (1,), torch.int32, 4)
         scratch = fake(logits, (1,), cutlass.Int16)
         tops = fake(tops, (1,), cutlass.Int16)
         s = make_fake_stream()
-        args: tuple = query, weights, key_view, scale_view, *table, ends, scratch, tops
+        args: tuple = (
+            query,
+            weights,
+            key_view,
+            scale_view,
+            *table,
+            blocks_arg,
+            ends,
+            scratch,
+            tops,
+        )
         args += (q_scales, s)
         score_kernel = cute.compile(score, *args)
         if pitch:
@@ -3021,11 +3042,25 @@ class FusedIndexer:
                 if self.exchanges(rows):
                     self.exchange_kernels[rows, q] = self.compile_exchange(rows, q)
 
+    def _compile_specs(self):
+        logits = canonical_cache_shape(
+            self.logits.shape, 0, CANONICAL_SCRATCH_ELEMS
+        )
+        keys = (
+            canonical_cache_shape(self.keys.shape, 2),
+            tuple(self.keys.stride()),
+        )
+        scales = (
+            canonical_cache_shape(self.scales.shape, 0),
+            tuple(self.scales.stride()),
+        )
+        tops = canonical_cache_shape(
+            self.tops.shape, 0, CANONICAL_SCRATCH_ELEMS
+        )
+        return keys, scales, logits, tops
+
     def compile(self, rows, q):
-        logits = tuple(self.logits.shape)
-        keys = tuple(self.keys.shape), tuple(self.keys.stride())
-        scales = tuple(self.scales.shape), tuple(self.scales.stride())
-        tops = tuple(self.tops.shape)
+        keys, scales, logits, tops = self._compile_specs()
         args: tuple = rows, q, self.topk, self.ctas, keys, scales, logits, tops
         packed = self.packs(rows)
         args += (self.device.index, self.ids is not None, self.pitch, packed)
@@ -3051,10 +3086,7 @@ class FusedIndexer:
         """(the push-variant local select, ExchangeMerge) of (rows, q)."""
         from .topk_exchange import ExchangeMerge
 
-        logits = tuple(self.logits.shape)
-        keys = tuple(self.keys.shape), tuple(self.keys.stride())
-        scales = tuple(self.scales.shape), tuple(self.scales.stride())
-        tops = tuple(self.tops.shape)
+        keys, scales, logits, tops = self._compile_specs()
         args: tuple = rows, q, self.topk, self.ctas, keys, scales, logits, tops
         args += (self.device.index, False, self.pitch, True)
         world = self.exchange.world
@@ -3137,6 +3169,7 @@ class FusedIndexer:
             to_cute(self.keys),
             to_cute(self.scales),
             *self._table(index_table),
+            Int32(self.scales.shape[0]),
             to_cute(ends, 4),
             to_cute(self.logits),
             to_cute(self.tops),

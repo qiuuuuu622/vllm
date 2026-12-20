@@ -165,6 +165,20 @@ def close_fds_quietly(fds: Sequence[int]) -> None:
                 os.close(fd)
 
 
+def kill_process_or_group(pid: int, signum: int) -> None:
+    """Signal `pid`'s process group when `pid` is its own pgrp leader, else `pid`."""
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signum)
+            return
+    except ProcessLookupError:
+        return
+    except OSError:
+        pass
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signum)
+
+
 def teardown_daemon_resources(
     socket_path: str,
     server_sock: socket.socket | None,
@@ -211,5 +225,5 @@ def reap_pids(pids: Sequence[int], timeout_s: float = 2.0) -> None:
             time.sleep(0.02)
         else:
             with contextlib.suppress(ProcessLookupError, ChildProcessError):
-                os.kill(pid, signal.SIGKILL)
+                kill_process_or_group(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)

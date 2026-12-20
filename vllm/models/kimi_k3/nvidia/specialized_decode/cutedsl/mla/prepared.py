@@ -15,7 +15,14 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
-from ..common.host import fake, layout, prepare_shared_carveout, stream, to_cute
+from ..common.host import (
+    cache_layout,
+    fake,
+    layout,
+    prepare_shared_carveout,
+    stream,
+    to_cute,
+)
 from .balanced import BALANCED_MAX_REQUESTS, supported
 from .dcp import (
     PROJECTED,
@@ -187,7 +194,10 @@ class PreparedMla:
         self.uv_gathered = dcp.value_weights(attention.W_UV) if dcp else None
 
     def prepare_cache(self, kv):
-        specs = tuple(layout(w) for w in (*self.weights, kv.view(torch.uint8)))
+        specs = (
+            *(layout(w) for w in self.weights),
+            cache_layout(kv.view(torch.uint8)),
+        )
         for batch, q in self.cores:
             device = self.device.index
             dcp = self.dcp.size if self.dcp is not None else 0
