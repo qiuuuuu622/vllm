@@ -845,6 +845,7 @@ def test_evict_checkpoint_uses_safetensors_index_without_safe_open(
 
 def test_load_blobs_concurrent_cpu_and_non_contiguous(tmp_path, monkeypatch):
     import hashlib
+    from pathlib import Path
 
     from vllm.model_executor.model_loader import weight_snapshot_store as store
 
@@ -1039,3 +1040,258 @@ def test_weight_snapshot_multi_accelerator_support_and_identity(
         )
         == {}
     )
+
+
+def test_snapshot_identity_ignore_code_hash_skips_walk_and_keeps_weight_envs(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from vllm.model_executor.model_loader import weight_snapshot_key as wsk
+
+    (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (tmp_path / "config.json").write_text("{}")
+
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+    monkeypatch.setattr(
+        wsk,
+        "code_identity",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("code_identity must be skipped when IGNORE_CODE_HASH=1")
+        ),
+    )
+
+    cfg, model = _serving(PRODUCTION_MODEL)
+    base = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    assert base["code"] == "ignored"
+    assert base["version"] == wsk.VERSION
+    assert base["tp_world_size"] == 8
+    assert base["checkpoint"]
+    assert base["platform"]
+    assert base["config"] == json.loads(
+        json.dumps(config_identity(cfg, model, "target", ""), sort_keys=True)
+    )
+
+    # Snapshot tuning knobs and warmup skip are orthogonal and must not bust keys.
+    for var, val in (
+        ("VLLM_WEIGHT_SNAPSHOT_DIR", "/dev/shm/snap-a"),
+        ("VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB", "64"),
+        ("VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS", "16"),
+        ("VLLM_WEIGHT_SNAPSHOT_READ_THREADS", "12"),
+        ("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "1"),
+    ):
+        assert var not in base["env"]
+        monkeypatch.setenv(var, val)
+    toggled = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    assert toggled == base
+    assert identity_key(toggled) == identity_key(base)
+
+    # Weight-shaping switches (both compile_factors and fallback raw env) still
+    # invalidate the snapshot key.
+    for var in (
+        "VLLM_HUMMING_W2_EXACT_PAD_K",
+        "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8",
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8",
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
+        "VLLM_KIMI_K3_DSPARK_TP_MXFP8",
+        "VLLM_KIMI_K3_MLA_BMM_MXFP8",
+        "VLLM_K3_SHARDED_MARKOV",
+    ):
+        assert var in base["env"]
+
+    monkeypatch.setenv("VLLM_HUMMING_W2_EXACT_PAD_K", "1")
+    changed_registered = wsk.snapshot_identity(
+        cfg, model, str(tmp_path), "target", "", 8
+    )
+    assert identity_key(changed_registered) != identity_key(base)
+
+    monkeypatch.delenv("VLLM_HUMMING_W2_EXACT_PAD_K", raising=False)
+    monkeypatch.setenv("VLLM_K3_SHARDED_MARKOV", "0")
+    changed_fallback = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    assert identity_key(changed_fallback) != identity_key(base)
+
+
+def test_config_identity_ignore_limits(monkeypatch):
+    cfg_a, model_a = _serving(
+        PRODUCTION_MODEL,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=16),
+    )
+    cfg_b, model_b = _serving(
+        PRODUCTION_MODEL,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=32768, max_num_seqs=128
+        ),
+    )
+
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS", raising=False)
+    assert config_identity(cfg_a, model_a, "target", "") != config_identity(
+        cfg_b, model_b, "target", ""
+    )
+
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS", "1")
+    id_a = config_identity(cfg_a, model_a, "target", "")
+    id_b = config_identity(cfg_b, model_b, "target", "")
+    assert id_a["limits"] is None
+    assert id_a == id_b
+    assert identity_key(id_a) == identity_key(id_b)
+
+    # Non-limit weight-shaping config changes still invalidate the identity.
+    cfg_c, model_c = _serving(
+        PRODUCTION_MODEL,
+        parallel_config=ParallelConfig(tensor_parallel_size=4),
+    )
+    assert config_identity(cfg_c, model_c, "target", "") != id_a
+
+
+def test_read_manifest_scandir_validates_missing_truncated_and_fallback(
+    tmp_path, monkeypatch
+):
+    from vllm.model_executor.model_loader import weight_snapshot_store as store
+
+    weight = torch.arange(64, dtype=torch.float32)
+    path, _ = _save(
+        tmp_path,
+        "scan",
+        _state(a=weight, b=weight.clone(), c=torch.ones(11, dtype=torch.uint8)),
+    )
+
+    # Fast scandir path succeeds without calling per-blob has_blob().
+    monkeypatch.setattr(
+        store,
+        "has_blob",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("scandir path must not fall back to has_blob")
+        ),
+    )
+    manifest = read_manifest(path)
+    assert len(manifest.tensors) == 3
+
+    # Truncated blob is caught by scandir validation.
+    blob_c = blob_path(tmp_path, manifest.tensors[2].digest)
+    with blob_c.open("r+b") as file:
+        file.truncate(10)
+    with pytest.raises(ValueError, match="Missing or truncated"):
+        read_manifest(path)
+
+    # Missing blob is caught by scandir validation.
+    blob_c.unlink()
+    with pytest.raises(ValueError, match="Missing or truncated"):
+        read_manifest(path)
+
+    # Restore blob and verify OSError during scandir falls back to has_blob.
+    monkeypatch.undo()
+    blob_c.write_bytes(bytes([1] * 11))
+    monkeypatch.setattr(
+        os,
+        "scandir",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("no list")),
+    )
+    assert read_manifest(path).name == "scan-rank0"
+    with blob_c.open("r+b") as file:
+        file.truncate(5)
+    with pytest.raises(ValueError, match="Missing or truncated"):
+        read_manifest(path)
+
+
+def test_load_blobs_shared_fd_reuse_no_leak_and_tunables(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from vllm.model_executor.model_loader import weight_snapshot_store as store
+
+    # Verify default GPU read tunables and env overrides (with 64 MiB clamp).
+    for var in (
+        "VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB",
+        "VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS",
+        "VLLM_WEIGHT_SNAPSHOT_READ_THREADS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    assert store._gpu_read_chunk_bytes() == 32 << 20
+    assert store._gpu_pinned_slots() == 12
+    assert store._gpu_read_threads() == 8
+
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB", "64")
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS", "16")
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_READ_THREADS", "10")
+    assert store._gpu_read_chunk_bytes() == 64 << 20
+    assert store._gpu_pinned_slots() == 16
+    assert store._gpu_read_threads() == 10
+
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB", "128")
+    assert store._gpu_read_chunk_bytes() == 64 << 20
+
+    # Multi-chunk blob reuses a single fd across chunks and closes it cleanly.
+    monkeypatch.setattr(store, "_CPU_READ_CHUNK", 1024)
+    (tmp_path / "blobs").mkdir(parents=True, exist_ok=True)
+    src = torch.arange(1024, dtype=torch.float32)  # 4096 bytes -> 4 chunks
+    raw = bytes(store.byte_view(src).numpy())
+    digest = hashlib.sha256(raw).hexdigest()
+    blob_file = store.blob_path(tmp_path, digest)
+    blob_file.write_bytes(raw)
+    manifest = store.SnapshotManifest(
+        schema=store.SCHEMA,
+        name="fd-test",
+        tensors=[
+            store.SnapshotTensor(
+                key="big",
+                device="cpu",
+                shape=list(src.shape),
+                stride=list(src.stride()),
+                dtype=str(src.dtype),
+                nbytes=len(raw),
+                digest=digest,
+            )
+        ],
+        scales={},
+        model_attrs={},
+        identity={},
+    )
+
+    real_open = os.open
+    real_close = os.close
+    fd_lock = threading.Lock()
+    opened_fds: set[int] = set()
+    open_count = 0
+
+    def tracked_open(path, flags, *args, **kwargs):
+        nonlocal open_count
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == blob_file:
+            with fd_lock:
+                open_count += 1
+                opened_fds.add(fd)
+        return fd
+
+    def tracked_close(fd):
+        with fd_lock:
+            opened_fds.discard(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "close", tracked_close)
+
+    dst = torch.empty_like(src)
+    store.load_blobs(tmp_path, manifest, [dst])
+    assert torch.equal(dst, src)
+    assert open_count == 1
+    assert not opened_fds
+
+    # Error during chunk read must still close every opened fd (zero leaks).
+    open_count = 0
+    real_pread = store._pread_exact
+    calls = 0
+
+    def failing_pread(fd, view, offset, key):
+        nonlocal calls
+        with fd_lock:
+            calls += 1
+            should_fail = calls == 2
+        if should_fail:
+            raise OSError("simulated chunk read failure")
+        return real_pread(fd, view, offset, key)
+
+    monkeypatch.setattr(store, "_pread_exact", failing_pread)
+    with pytest.raises(OSError, match="simulated chunk read failure"):
+        store.load_blobs(tmp_path, manifest, [torch.empty_like(src)])
+    assert open_count == 1
+    assert not opened_fds

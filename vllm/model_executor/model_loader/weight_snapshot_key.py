@@ -116,6 +116,24 @@ _RUNTIME_PROBE_ENV = re.compile(
     r"|VLLM_LOG_MODEL_INSPECTION|VLLM_GC_DEBUG|VLLM_ENABLE_CUDAGRAPH_GC"
     r"|VLLM_GPU_SYNC_CHECK|VLLM_FASTSAFETENSORS_QUEUE_SIZE"
     r"|TRITON_PRINT_AUTOTUNING)$"
+    r"|^VLLM_WEIGHT_SNAPSHOT_"
+)
+# Explicit fallback list of weight-layout-shaping env vars checked via
+# `os.environ.get(...)` when `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1` skips
+# scanning `_CODE_SCOPE` (covers any raw or unregistered switches missing from
+# `envs.compile_factors()`).
+_WEIGHT_SHAPING_ENV_FALLBACK: tuple[str, ...] = (
+    "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8",
+    "VLLM_HUMMING_W2_EXACT_PAD_K",
+    "VLLM_HUMMING_FUSED_W13_SILU_MXFP8",
+    "VLLM_HUMMING_MOE_PAD_N",
+    "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
+    "VLLM_KIMI_K3_DSPARK_TP_MXFP8",
+    "VLLM_KIMI_K3_MLA_BMM_MXFP8",
+    "VLLM_K3_SHARDED_MARKOV",
+    "VLLM_DSV41_ENGRAM_SHARD_WKV",
+    "VLLM_DSPARK_MARKOV_W2_QUANT",
+    "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT",
 )
 
 
@@ -191,16 +209,32 @@ def code_identity(package: Path) -> tuple[str, frozenset[str]]:
     return digest.hexdigest(), frozenset(names)
 
 
-def env_identity(names: frozenset[str]) -> dict[str, Any]:
+def env_identity(names: frozenset[str] | None) -> dict[str, Any]:
     """Values of the environment variables the weight code names.
 
     Drops orthogonal runtime layers (locations, transport fabrics, and
     host/platform probes) uniformly for both registered and raw env vars, and
     follows `envs.compile_factors()` for remaining vLLM variables.
+
+    When `names` is None (`VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1`), skips
+    the codebase scan and hashes all non-orthogonal `envs.compile_factors()`
+    entries plus `_WEIGHT_SHAPING_ENV_FALLBACK` so weight-layout changes never
+    reuse a stale snapshot.
     """
     compiled = envs.compile_factors()
+    if names is None:
+        values: dict[str, Any] = {
+            name: compiled[name]
+            for name in sorted(compiled)
+            if not _is_orthogonal_runtime_env(name)
+        }
+        for name in _WEIGHT_SHAPING_ENV_FALLBACK:
+            if name not in values and not _is_orthogonal_runtime_env(name):
+                values[name] = os.environ.get(name)
+        return values
+
     known = set(envs.environment_variables)
-    values: dict[str, Any] = {}
+    values = {}
     for name in sorted(names):
         if _is_orthogonal_runtime_env(name):
             continue
@@ -261,7 +295,9 @@ def config_identity(
         "offload": _without(config.offload_config, ()),
         "kv_cache_dtype": config.cache_config.cache_dtype,
         # Buffers sized by these limits are saved with the weights.
-        "limits": {
+        "limits": None
+        if envs.VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS
+        else {
             "max_num_batched_tokens": scheduler.max_num_batched_tokens,
             "max_num_seqs": scheduler.max_num_seqs,
         },
@@ -319,7 +355,11 @@ def snapshot_identity(
     tp_world_size: int,
 ) -> dict[str, Any]:
     """All identity components, in their JSON form; `identity_key` hashes them."""
-    code, names = code_identity(Path(vllm.__file__).parent)
+    if envs.VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH:
+        code = "ignored"
+        names: frozenset[str] | None = None
+    else:
+        code, names = code_identity(Path(vllm.__file__).parent)
     identity = {
         "version": VERSION,
         "config": config_identity(config, model_config, role, prefix),

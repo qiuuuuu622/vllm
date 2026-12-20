@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -677,7 +678,15 @@ def warmup_kernels(
     from vllm.v1.worker.gpu.serving_warmup import run_serving_warmup
 
     jit_warmup = model_runner.vllm_config.kernel_config.enable_jit_warmup
-    recorder = TritonLaunchRecorder(enabled=jit_warmup and HAS_TRITON)
+    skip_triton_spec = envs.VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP
+    if skip_triton_spec and jit_warmup and HAS_TRITON:
+        logger.info(
+            "Skipping Triton specialization warmup "
+            "(VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1)"
+        )
+    recorder = TritonLaunchRecorder(
+        enabled=jit_warmup and HAS_TRITON and not skip_triton_spec
+    )
     serving_s = 0.0
     with _fixed_draft_counts(model_runner), recorder:
         sampling_start = time.perf_counter()
