@@ -108,7 +108,7 @@ _LOCATION_ENV = re.compile(
 _TRANSPORT_ENV = re.compile(
     r"^(UCX|NCCL|RCCL|HCCL|XCCL|NIXL|GLOO|MC|MOONCAKE|MLX5|IBV"
     r"|VLLM_NIXL|VLLM_NCCL|VLLM_MOONCAKE|VLLM_P2P|VLLM_WEIGHT_CACHE_RDMA"
-    r"|VLLM_DISTRIBUTED)_"
+    r"|VLLM_DISTRIBUTED|VLLM_ALLREDUCE)_"
 )
 # 3. Runtime-only host/platform probes, diagnostics, and loader I/O knobs.
 _RUNTIME_PROBE_ENV = re.compile(
@@ -375,6 +375,27 @@ def snapshot_identity(
 
 def identity_key(identity: dict[str, Any]) -> str:
     return hash_factors(identity)
+
+
+def orthogonal_env_normalized_identity(identity: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of `identity` with orthogonal runtime env keys stripped.
+
+    Allows snapshots written before new orthogonal env prefixes were excluded
+    (e.g. `VLLM_DISTRIBUTED_*`, `VLLM_ALLREDUCE_*`) to match cleanly under
+    `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1` without weakening any
+    weight-shaping field check.
+    """
+    env = identity.get("env")
+    if not isinstance(env, dict):
+        return identity
+    return {
+        **identity,
+        "env": {
+            name: value
+            for name, value in env.items()
+            if not _is_orthogonal_runtime_env(name)
+        },
+    }
 
 
 def identity_differences(saved: Any, current: Any) -> list[str]:
