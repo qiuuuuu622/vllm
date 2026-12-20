@@ -552,6 +552,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLAS_UNALIGNED_M: bool = True
     VLLM_MXFP8_CUBLAS_M16_ZEROPAD: bool = True
     VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
+    VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID: bool = False
     VLLM_TP8_FUSED_WO_A_MXFP8: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS: int = 0
@@ -4300,6 +4301,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH", "1").strip().lower()
         not in ("0", "false", "no", "off")
+    ),
+    # Opt-in SM12x hybrid b12x + CUTLASS MXFP8 linear dispatch for
+    # FlashInferCutlassMxfp8LinearKernel (races narrow-N + atomic-BF16 split-K
+    # b12x kernels against CUTLASS at low M and keeps CUTLASS at high M).
+    "VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID": lambda: (
+        os.environ.get("VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID", "0").strip().lower()
+        in ("1", "true", "yes", "on")
     ),
     # Fuse single-group (Pure-TP8, num_groups == 1) DeepSeek-V4.1 o_proj
     # wo_a -> wo_b MXFP8 activation handoff via b12x quantized-C epilogue

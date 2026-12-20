@@ -110,6 +110,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "splits via localized 16-row zero-padding at producers.",
     "VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH": "Allows warmed and cached cuBLASLt MXFP8 "
     "GEMMs and prefill post-GEMM quant kernels inside CUDA Graph capture.",
+    "VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID": "Routes SM12x "
+    "FlashInferCutlassMxfp8LinearKernel through FlashInfer's b12x_cutlass "
+    "hybrid backend (narrow-N + atomic-BF16 split-K b12x at low M, CUTLASS "
+    "above max_m).",
     "VLLM_TP8_FUSED_WO_A_MXFP8": "Fuses single-group (Pure-TP8) wo_a -> wo_b "
     "MXFP8 activation handoff in DeepSeek-V4.1 o_proj.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "
