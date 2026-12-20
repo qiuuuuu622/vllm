@@ -697,6 +697,7 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         chunk_sizes: tuple[int, ...] | None = None,
         shared_experts: SharedExperts | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
+        l2_prefetcher: Any | None = None,
         accumulate_shared_output: bool | None = None,
         defer_last_combine: bool | None = None,
         a1_scale: torch.Tensor | None = None,
@@ -2584,6 +2585,8 @@ class FusedMoEKernelModularImpl:
                     hybrid_chunk_kwargs: dict[str, Any] = {}
                     if hybrid_chunk_sizes is not None:
                         hybrid_chunk_kwargs["chunk_sizes"] = hybrid_chunk_sizes
+                    if pipeline_l2_prefetcher is not None:
+                        hybrid_chunk_kwargs["l2_prefetcher"] = pipeline_l2_prefetcher
                     return self.prepare_finalize.run_chunk_pipeline(
                         output=output,
                         a1=a1,
@@ -2751,6 +2754,8 @@ class FusedMoEKernelModularImpl:
                 chunk_pipeline_kwargs: dict[str, Any] = {}
                 if pipeline_chunk_sizes is not None:
                     chunk_pipeline_kwargs["chunk_sizes"] = pipeline_chunk_sizes
+                if self._l2_prefetch_enabled():
+                    chunk_pipeline_kwargs["l2_prefetcher"] = self.l2_prefetcher
                 return self.prepare_finalize.run_chunk_pipeline(
                     output=output,
                     a1=a1,

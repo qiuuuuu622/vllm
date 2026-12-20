@@ -575,6 +575,7 @@ class MoERunner(MoERunnerInterface):
         residual: torch.Tensor | None = None,
         *,
         out: torch.Tensor | None = None,
+        prefer_cublas_mxfp8: bool = False,
     ) -> torch.Tensor:
         """Apply transform to routed expert output (e.g., latent to full dim).
 
@@ -584,17 +585,33 @@ class MoERunner(MoERunnerInterface):
         `residual` is passed only to transforms that set `accumulates_residual`.
         When `out` is provided (and `residual is None`), transforms declaring
         `supports_direct_out` write directly into `out` without an extra copy.
+        When `prefer_cublas_mxfp8` is True (during deferred `C(last)` overlap),
+        transforms declaring `supports_cublas_overlap_out` may route MXFP8
+        GEMMs through non-persistent cuBLASLt.
         """
         if self.routed_output_transform is not None:
+            cublas_kw: dict[str, Any] = (
+                {"prefer_cublas_mxfp8": True}
+                if (
+                    prefer_cublas_mxfp8
+                    and residual is None
+                    and getattr(
+                        self.routed_output_transform,
+                        "supports_cublas_overlap_out",
+                        False,
+                    )
+                )
+                else {}
+            )
             if (
                 out is not None
                 and residual is None
                 and getattr(self.routed_output_transform, "supports_direct_out", False)
             ):
-                r = self.routed_output_transform(fused_output, out=out)
+                r = self.routed_output_transform(fused_output, out=out, **cublas_kw)
             else:
                 r = (
-                    self.routed_output_transform(fused_output)
+                    self.routed_output_transform(fused_output, **cublas_kw)
                     if residual is None
                     else self.routed_output_transform(fused_output, residual=residual)
                 )
@@ -952,10 +969,20 @@ class MoERunner(MoERunnerInterface):
                 and shared_output.is_contiguous()
             )
 
+            use_cublas_overlap_head = bool(
+                getattr(
+                    self.routed_output_transform,
+                    "supports_cublas_overlap_out",
+                    False,
+                )
+            )
+
             def _apply_slice(
                 start: int,
                 end: int,
                 out_slice: torch.Tensor | None,
+                *,
+                prefer_cublas: bool = False,
             ) -> torch.Tensor:
                 fused_slice = fused_output[start:end]
                 shared_slice = (
@@ -979,14 +1006,32 @@ class MoERunner(MoERunnerInterface):
                     if getattr(
                         self.routed_output_transform, "supports_direct_out", False
                     ):
+                        if prefer_cublas:
+                            return self.apply_routed_output_transform(
+                                fused_slice,
+                                out=out_slice,
+                                prefer_cublas_mxfp8=True,
+                            )
                         return self.apply_routed_output_transform(
                             fused_slice, out=out_slice
                         )
-                    transformed = self.apply_routed_output_transform(fused_slice)
+                    transformed = (
+                        self.apply_routed_output_transform(
+                            fused_slice, prefer_cublas_mxfp8=True
+                        )
+                        if prefer_cublas
+                        else self.apply_routed_output_transform(fused_slice)
+                    )
                     if transformed is not out_slice:
                         out_slice.copy_(transformed)
                     return out_slice
-                transformed = self.apply_routed_output_transform(fused_slice)
+                transformed = (
+                    self.apply_routed_output_transform(
+                        fused_slice, prefer_cublas_mxfp8=True
+                    )
+                    if prefer_cublas
+                    else self.apply_routed_output_transform(fused_slice)
+                )
                 if shared_slice is None:
                     if out_slice is not None:
                         out_slice.copy_(transformed)
@@ -998,9 +1043,16 @@ class MoERunner(MoERunnerInterface):
 
             if shared_output is not None:
                 out = torch.empty_like(shared_output)
-                _apply_slice(0, ready_rows, out[:ready_rows])
+                _apply_slice(
+                    0,
+                    ready_rows,
+                    out[:ready_rows],
+                    prefer_cublas=use_cublas_overlap_head,
+                )
             else:
-                head_out = _apply_slice(0, ready_rows, None)
+                head_out = _apply_slice(
+                    0, ready_rows, None, prefer_cublas=use_cublas_overlap_head
+                )
                 out = head_out.new_empty((num_tokens, head_out.shape[1]))
                 out[:ready_rows].copy_(head_out)
 

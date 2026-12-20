@@ -117,6 +117,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": "Allows SM12x "
     "FlashInferCutlassMxfp8LinearKernel layers to consume pre-quantized "
     "F8_128x4 swizzled MXFP8 activations across Kimi-K3 and MLA fusion sites.",
+    "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8": "Routes SM12x C(last)-concurrent "
+    "deferred combine GEMMs through non-persistent cuBLASLt (zero-copy for "
+    "both FlashInferCutlassMxfp8LinearKernel and B12xMxfp8LinearKernel) so "
+    "they co-reside on the 156 free SMs alongside 32-SM GreenCtx C(last).",
     "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M": "Unlocks SM12x fused SituAndMul "
     "and KimiMoE shared F8_128x4 swizzled MXFP8 quantization at small M "
     "(<= SM12X_DECODE_GEMV.max_rows) whenever downstream linears do not "
@@ -188,6 +192,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_MAX_TOP_K": "Caps the top-k used to size compact "
     "RDMA dispatch buffers during graph capture.",
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE": "Chunked RDMA MoE pipeline.",
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED": "Splits shared_experts "
+    "in the cross-chunk RDMA pipeline into Phase 1 (gate_up+act overlapped "
+    "with D(0)) and Phase 2 (down_proj overlapped with C(last)) while "
+    "preserving deferred C(last) overlap on multi-chunk batches.",
     "VLLM_FLASHINFER_RDMA_HYBRID_CHUNK_PIPELINE": "Hybrid RDMA MoE pipeline: "
     "2-wave expert pipeline for decode and full-E cross-chunk pipeline "
     "for multi-chunk prefill.",

@@ -314,11 +314,34 @@ def _try_flashinfer_cutlass_mxfp8_out(
     return bool(run_flashinfer_cutlass_mxfp8_out(linear, x, out))
 
 
+def _try_defer_combine_cublas_mxfp8_out(
+    linear: torch.nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    out: torch.Tensor,
+) -> bool:
+    """Lazily invoke opt-in non-persistent cuBLASLt MXFP8 direct-out projection
+    for ``C(last)``-concurrent deferred-combine head GEMMs (both
+    ``FlashInferCutlassMxfp8LinearKernel`` and ``B12xMxfp8LinearKernel``)."""
+    if not getattr(envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False):
+        return False
+    try:
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            apply_cublas_mxfp8_overlap_out,
+        )
+    except ImportError:
+        return False
+    return bool(apply_cublas_mxfp8_overlap_out(linear, x, out))
+
+
 def _linear_prequant_or_copy(
     linear: torch.nn.Module,
     x: QuantizedActivation,
     out: torch.Tensor,
+    *,
+    prefer_cublas_mxfp8: bool = False,
 ) -> None:
+    if prefer_cublas_mxfp8 and _try_defer_combine_cublas_mxfp8_out(linear, x, out):
+        return
     if run_b12x_mxfp8_prequantized_out(linear, x, out):
         return
     if (
@@ -338,7 +361,11 @@ def _linear_bf16_or_cublas_out(
     linear: torch.nn.Module,
     x: torch.Tensor,
     out: torch.Tensor,
+    *,
+    prefer_cublas_mxfp8: bool = False,
 ) -> None:
+    if prefer_cublas_mxfp8 and _try_defer_combine_cublas_mxfp8_out(linear, x, out):
+        return
     if (
         getattr(linear, "bias", None) is None
         and not getattr(linear, "reduce_results", False)
@@ -407,11 +434,22 @@ def _project_kda_slice(
     out_g1: torch.Tensor,
     *,
     fb_w_t: torch.Tensor | None,
+    prefer_cublas_mxfp8: bool = False,
 ) -> None:
     if isinstance(x, QuantizedActivation):
-        _linear_prequant_or_copy(attn.in_proj_qkvgfab, x, out_qkvgfab)
+        _linear_prequant_or_copy(
+            attn.in_proj_qkvgfab,
+            x,
+            out_qkvgfab,
+            prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+        )
     else:
-        _linear_bf16_or_cublas_out(attn.in_proj_qkvgfab, x, out_qkvgfab)
+        _linear_bf16_or_cublas_out(
+            attn.in_proj_qkvgfab,
+            x,
+            out_qkvgfab,
+            prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+        )
     f_a_start = 4 * attn.local_projection_size
     f_a_end = f_a_start + attn.head_dim
     f_a_slice = out_qkvgfab[:, f_a_start:f_a_end]
@@ -503,6 +541,8 @@ def run_dsa_q_prep_head(
     mla: Any,
     qkv_lora_head: torch.Tensor,
     bufs: _DsaQPrepBuffers,
+    *,
+    prefer_cublas_mxfp8: bool = True,
 ) -> None:
     """Compute ``[row_start:row_end]`` of ``kv_c_normed``, ``q``, and optional
     ``index_q`` / ``q_c`` ahead of ``wait_pending_chunk_combine``."""
@@ -513,6 +553,14 @@ def run_dsa_q_prep_head(
         idx0, _idx1 = bufs.index_q_span
         idx_dst = bufs.index_q_out[r0 - idx0 : r1 - idx0]
         idx_rel = (0, r1 - r0)
+    extra_kw: dict[str, Any] = (
+        {"prefer_cublas_mxfp8": True}
+        if (
+            prefer_cublas_mxfp8
+            and getattr(envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False)
+        )
+        else {}
+    )
     mla.project_q_prep_slice(
         qkv_lora_head,
         q_out_slice=bufs.q_out[r0:r1],
@@ -520,6 +568,7 @@ def run_dsa_q_prep_head(
         q_c_out_slice=None if bufs.q_c_full is None else bufs.q_c_full[r0:r1],
         index_q_out_slice=idx_dst,
         index_rel_range=idx_rel,
+        **extra_kw,
     )
 
 
@@ -1014,6 +1063,7 @@ def _run_kda_ring_hop_deferred(
         projected_qkvgfab[my_r0:my_split],
         g1_flat[my_r0:my_split],
         fb_w_t=fb_w_t,
+        prefer_cublas_mxfp8=True,
     )
 
     # Join C(last) + deferred MoE tail up_proj, then finish tail AttnRes.
@@ -1238,6 +1288,7 @@ def _project_dsa_input_slice(
     share_g_mxfp8: bool,
     wkv_weight: torch.Tensor | None,
     wkv_w_t: torch.Tensor | None,
+    prefer_cublas_mxfp8: bool = False,
 ) -> None:
     if use_shared_mxfp8:
         if wkv_w_t is not None and wkv_dst is not None:
@@ -1263,17 +1314,42 @@ def _project_dsa_input_slice(
                 if q_act is not None
                 else quantize_mxfp8_rows_swizzled_activation(x_bf16)
             )
-        _linear_prequant_or_copy(mla.fused_qkv_a_proj, qkv_in, qkv_dst)
+        _linear_prequant_or_copy(
+            mla.fused_qkv_a_proj,
+            qkv_in,
+            qkv_dst,
+            prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+        )
         if share_g_mxfp8 and gate_dst is not None:
-            _linear_prequant_or_copy(mla.g_proj, qkv_in, gate_dst)
+            _linear_prequant_or_copy(
+                mla.g_proj,
+                qkv_in,
+                gate_dst,
+                prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+            )
         elif gate_dst is not None:
-            _linear_bf16_or_cublas_out(mla.g_proj, x_bf16, gate_dst)
+            _linear_bf16_or_cublas_out(
+                mla.g_proj,
+                x_bf16,
+                gate_dst,
+                prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+            )
         return
     if wkv_w_t is not None and wkv_dst is not None:
         torch.mm(x_bf16, wkv_w_t, out=wkv_dst)
-    _linear_bf16_or_cublas_out(mla.fused_qkv_a_proj, x_bf16, qkv_dst)
+    _linear_bf16_or_cublas_out(
+        mla.fused_qkv_a_proj,
+        x_bf16,
+        qkv_dst,
+        prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+    )
     if gate_dst is not None:
-        _linear_bf16_or_cublas_out(mla.g_proj, x_bf16, gate_dst)
+        _linear_bf16_or_cublas_out(
+            mla.g_proj,
+            x_bf16,
+            gate_dst,
+            prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+        )
 
 
 def _stream_dsa_ag_proj(
@@ -1762,6 +1838,7 @@ def _run_dsa_ring_hop_deferred(
         share_g_mxfp8=plan.share_g_mxfp8,
         wkv_weight=plan.wkv_weight,
         wkv_w_t=plan.wkv_w_t,
+        prefer_cublas_mxfp8=True,
     )
     if q_prep_bufs is not None:
         run_dsa_q_prep_head(mla, plan.qkv_lora[my_r0:my_split], q_prep_bufs)
@@ -1998,6 +2075,7 @@ def try_run_eager_attention_with_deferred_combine(
             projected_qkvgfab[my_r0:my_split],
             g1_flat[my_r0:my_split],
             fb_w_t=fb_w_t,
+            prefer_cublas_mxfp8=True,
         )
 
         # Join C(last) + deferred MoE tail up_proj, then finish tail AttnRes.
@@ -2155,6 +2233,7 @@ def try_run_eager_attention_with_deferred_combine(
             share_g_mxfp8=share_g_mxfp8,
             wkv_weight=wkv_weight,
             wkv_w_t=wkv_w_t,
+            prefer_cublas_mxfp8=True,
         )
         if q_prep_bufs is not None:
             run_dsa_q_prep_head(mla, qkv_lora[my_r0:my_split], q_prep_bufs)

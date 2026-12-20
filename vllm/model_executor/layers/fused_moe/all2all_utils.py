@@ -1523,7 +1523,13 @@ def maybe_make_prepare_finalize(
                             )
                             chunk_pipeline_moe_stream = ep_green_ctx.compute_stream
                             chunk_pipeline_moe_green_sms = ep_green_ctx.compute_sms
-                            if envs.VLLM_DSV41_OVERLAP_QKV_COMBINE <= 0:
+                            keep_c_last_in_green_ctx = (
+                                envs.VLLM_DSV41_OVERLAP_QKV_COMBINE > 0
+                                or envs.VLLM_KIMI_K3_DEFER_LAST_COMBINE > 0
+                                or envs.VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE
+                                or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED
+                            )
+                            if not keep_c_last_in_green_ctx:
                                 chunk_pipeline_last_combine_stream = (
                                     pipeline_last_combine_stream
                                 )
@@ -1734,7 +1740,13 @@ def maybe_make_prepare_finalize(
                 pipeline_moe_stream = chunk_green_ctx.compute_stream
                 pipeline_moe_green_sms = chunk_green_ctx.compute_sms
                 pipeline_comm_green_sms = chunk_green_ctx.comm_sms
-                if callable(get_stream) and envs.VLLM_DSV41_OVERLAP_QKV_COMBINE <= 0:
+                keep_c_last_in_green_ctx = (
+                    envs.VLLM_DSV41_OVERLAP_QKV_COMBINE > 0
+                    or envs.VLLM_KIMI_K3_DEFER_LAST_COMBINE > 0
+                    or envs.VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE
+                    or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED
+                )
+                if callable(get_stream) and not keep_c_last_in_green_ctx:
                     pipeline_last_combine_stream = get_stream(priority=-1)
                 logger.info_once(
                     "Chunk pipeline hardware GreenCtx active: "
