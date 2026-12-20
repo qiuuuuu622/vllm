@@ -1127,6 +1127,85 @@ def test_snapshot_identity_ignore_code_hash_skips_walk_and_keeps_weight_envs(
     assert identity_key(changed_fallback) != identity_key(base)
 
 
+def test_weight_snapshot_key_excludes_runtime_schedule_flags(tmp_path, monkeypatch):
+    """Changing pure runtime/scheduling/overlap flags (e.g.
+    VLLM_KIMI_K3_DEFER_LAST_COMBINE 3->2) must keep the weight-snapshot key
+    identical while weight-shaping K3/FlashInfer switches still invalidate it."""
+    from vllm.model_executor.model_loader import weight_snapshot_key as wsk
+
+    (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (tmp_path / "config.json").write_text("{}")
+
+    runtime_toggles = {
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE": ("3", "2"),
+        "VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD": ("0", "1"),
+        "VLLM_KIMI_K3_B300_WIDE_MOE_MAX": ("0", "128"),
+        "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS": ("1024", "2048"),
+        "VLLM_FLASHINFER_RDMA_GIN": ("0", "1"),
+        "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE": ("536870912", "1073741824"),
+        "VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE": ("0", "1"),
+        "VLLM_ASYNC_OUTPUT_NONBLOCKING_EVENT": ("0", "1"),
+        "VLLM_UNIPROC_ASYNC_OUTPUT_POLL": ("0", "1"),
+        "FLASHINFER_SM120_DSA_SAMPLE_TILES": ("32", "64"),
+        "FLASHINFER_RDMA_GIN": ("0", "1"),
+    }
+    weight_switches = (
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
+        "VLLM_KIMI_K3_DSPARK_TP_MXFP8",
+        "VLLM_KIMI_K3_MLA_BMM_MXFP8",
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS",
+    )
+    names = frozenset({*runtime_toggles, *weight_switches})
+
+    for var, (v0, _) in runtime_toggles.items():
+        monkeypatch.setenv(var, v0)
+    for var in weight_switches:
+        monkeypatch.setenv(var, "0")
+
+    # 1. Explicit code-scanned env_identity(names)
+    env_a = wsk.env_identity(names)
+    assert runtime_toggles.keys().isdisjoint(env_a)
+    for var in weight_switches:
+        assert var in env_a
+
+    for var, (_, v1) in runtime_toggles.items():
+        monkeypatch.setenv(var, v1)
+    env_b = wsk.env_identity(names)
+    assert env_b == env_a
+    assert identity_key({"env": env_b}) == identity_key({"env": env_a})
+
+    # 2. IGNORE_CODE_HASH=1 full snapshot_identity keeps identical key on 3->2 toggle
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+    cfg, model = _serving(PRODUCTION_MODEL)
+    monkeypatch.setenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "3")
+    snap_3 = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    monkeypatch.setenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "2")
+    snap_2 = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    assert "VLLM_KIMI_K3_DEFER_LAST_COMBINE" not in snap_3["env"]
+    assert snap_2 == snap_3
+    assert identity_key(snap_2) == identity_key(snap_3)
+
+    # 3. Pre-existing saved manifest carrying VLLM_KIMI_K3_DEFER_LAST_COMBINE
+    # normalizes to match cleanly under orthogonal_env_normalized_identity.
+    legacy_saved = {
+        **snap_2,
+        "env": {**snap_2["env"], "VLLM_KIMI_K3_DEFER_LAST_COMBINE": 3},
+    }
+    assert wsk.orthogonal_env_normalized_identity(
+        legacy_saved
+    ) == wsk.orthogonal_env_normalized_identity(snap_2)
+
+    # 4. Weight-shaping switches still invalidate the snapshot key.
+    monkeypatch.setenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "1")
+    snap_sharded = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    assert identity_key(snap_sharded) != identity_key(snap_2)
+
+    monkeypatch.setenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS", "1")
+    snap_free = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
+    assert identity_key(snap_free) != identity_key(snap_2)
+
+
 def test_config_identity_ignore_limits(monkeypatch):
     cfg_a, model_a = _serving(
         PRODUCTION_MODEL,

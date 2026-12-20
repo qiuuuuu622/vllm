@@ -21,8 +21,11 @@ from vllm.entrypoints.serve.dev.hot_reload.api_router import (
 )
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.worker.hot_reload import (
+    HOT_RELOAD_DISALLOWED_ENV_VARS,
+    VALID_SM120_DSA_SAMPLE_TILES,
     apply_process_hot_reload,
     normalize_hot_reload_args,
+    validate_hot_reload_env_updates,
     validate_reload_module_name,
 )
 from vllm.v1.worker.worker_base import WorkerBase
@@ -485,3 +488,192 @@ def test_dev_hot_reload_gated_behind_server_dev_mode(monkeypatch):
     register_task_api_routers(SimpleNamespace(), app_dev, ())
     dev_paths = {route.path for route in app_dev.routes}
     assert "/dev/hot_reload" in dev_paths
+
+
+@pytest.mark.parametrize(
+    "blocked_var",
+    [
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE",
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
+        "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS",
+        "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS",
+        "VLLM_FLASHINFER_RDMA_GIN",
+        "FLASHINFER_RDMA_GIN",
+        "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE",
+        "VLLM_DCP_GATHER_MAX_TOKENS",
+    ],
+)
+def test_hot_reload_rejects_denylisted_init_time_env_vars(
+    monkeypatch, blocked_var: str
+):
+    """Init-time-allocated/unsafe env vars are rejected cleanly with ok=False
+    before mutating os.environ (including co-bundled safe env vars)."""
+    assert blocked_var in HOT_RELOAD_DISALLOWED_ENV_VARS
+    monkeypatch.setenv(blocked_var, "orig_val")
+    monkeypatch.delenv("VLLM_SAFE_CO_KEY", raising=False)
+    recapture_called = False
+
+    def _recap(_modes):
+        nonlocal recapture_called
+        recapture_called = True
+        return True
+
+    # Rejects setting to a new value AND deleting (None) atomically.
+    for val in ("2", None):
+        res = apply_process_hot_reload(
+            env_updates={blocked_var: val, "VLLM_SAFE_CO_KEY": "should_not_apply"},
+            recapture_cudagraphs=True,
+            recapture_fn=_recap,
+            role="worker",
+            rank=0,
+        )
+        assert res["ok"] is False
+        assert res["status"] == "error"
+        assert blocked_var in res["error"]
+        assert res["applied_env"] == {}
+        assert res["recaptured_cudagraphs"] is False
+        assert recapture_called is False
+        assert os.environ[blocked_var] == "orig_val"
+        assert "VLLM_SAFE_CO_KEY" not in os.environ
+
+
+def test_hot_reload_rejects_denylisted_env_across_worker_core_and_http(monkeypatch):
+    """WorkerBase, EngineCore.collective_rpc, and POST /dev/hot_reload all
+    reject denylisted init-time env vars before mutating state or dispatching."""
+    monkeypatch.setenv("VLLM_KIMI_K3_DEFER_LAST_COMBINE", "3")
+    monkeypatch.delenv("VLLM_SAFE_OTHER", raising=False)
+
+    # 1. WorkerBase.hot_reload_tune
+    worker = object.__new__(WorkerBase)
+    worker.rank = 0
+    worker.local_rank = 0
+    w_res = worker.hot_reload_tune(
+        env_updates={
+            "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "2",
+            "VLLM_SAFE_OTHER": "1",
+        }
+    )
+    assert w_res["ok"] is False
+    assert "VLLM_KIMI_K3_DEFER_LAST_COMBINE" in w_res["error"]
+    assert os.environ["VLLM_KIMI_K3_DEFER_LAST_COMBINE"] == "3"
+    assert "VLLM_SAFE_OTHER" not in os.environ
+
+    # 2. EngineCore.collective_rpc("hot_reload_tune", ...)
+    dispatched: list[str] = []
+
+    class FakeExecutor:
+        def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+            dispatched.append(method)
+            return []
+
+    core = object.__new__(EngineCore)
+    core.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_rank=0)
+    )
+    core.model_executor = FakeExecutor()
+    core_results = core.collective_rpc(
+        "hot_reload_tune",
+        kwargs={
+            "env_updates": {
+                "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE": "1073741824",
+                "VLLM_SAFE_OTHER": "1",
+            }
+        },
+    )
+    assert len(core_results) == 1
+    assert core_results[0]["ok"] is False
+    assert core_results[0]["status"] == "error"
+    assert "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE" in core_results[0]["error"]
+    assert dispatched == []
+    assert "VLLM_SAFE_OTHER" not in os.environ
+
+    # 3. POST /dev/hot_reload
+    app = FastAPI()
+    attach_hot_reload_router(app)
+    http_calls: list[tuple] = []
+
+    class FakeEngineCoreClient:
+        async def call_utility_all_async(self, method, *args):
+            http_calls.append((method, args))
+            return []
+
+    app.state.engine_client = SimpleNamespace(engine_core=FakeEngineCoreClient())
+    client = TestClient(app)
+    resp = client.post(
+        "/dev/hot_reload",
+        json={
+            "env_updates": {
+                "VLLM_KIMI_K3_DEFER_LAST_COMBINE": "2",
+                "VLLM_SAFE_OTHER": "1",
+            }
+        },
+    )
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["status"] == "error"
+    assert "VLLM_KIMI_K3_DEFER_LAST_COMBINE" in body["error"]
+    assert "VLLM_KIMI_K3_DEFER_LAST_COMBINE" in body["detail"]
+    assert http_calls == []
+
+
+def test_hot_reload_validates_sm120_dsa_sample_tiles(monkeypatch):
+    """FLASHINFER_SM120_DSA_SAMPLE_TILES accepts only {'12','32','64'} or None
+    and rejects illegal tile sizes like '48' before mutating os.environ."""
+    assert set(VALID_SM120_DSA_SAMPLE_TILES) == {"12", "32", "64"}
+    monkeypatch.setenv("FLASHINFER_SM120_DSA_SAMPLE_TILES", "32")
+    monkeypatch.delenv("VLLM_SAFE_TILE_PEER", raising=False)
+
+    # Illegal values fail cleanly without mutating os.environ.
+    for bad_val in ("48", 48, "0", "", "16", "bogus"):
+        res = apply_process_hot_reload(
+            env_updates={
+                "FLASHINFER_SM120_DSA_SAMPLE_TILES": bad_val,
+                "VLLM_SAFE_TILE_PEER": "nope",
+            }
+        )
+        assert res["ok"] is False
+        assert res["status"] == "error"
+        assert "FLASHINFER_SM120_DSA_SAMPLE_TILES" in res["error"]
+        assert "Xid 13" in res["error"]
+        assert os.environ["FLASHINFER_SM120_DSA_SAMPLE_TILES"] == "32"
+        assert "VLLM_SAFE_TILE_PEER" not in os.environ
+
+    # HTTP endpoint also rejects illegal tile size with HTTP 400 + ok=False.
+    app = FastAPI()
+    attach_hot_reload_router(app)
+    http_calls: list[tuple] = []
+
+    class FakeEngineCoreClient:
+        async def call_utility_all_async(self, method, *args):
+            http_calls.append((method, args))
+            return []
+
+    app.state.engine_client = SimpleNamespace(engine_core=FakeEngineCoreClient())
+    client = TestClient(app)
+    bad_resp = client.post(
+        "/dev/hot_reload",
+        json={"env_updates": {"FLASHINFER_SM120_DSA_SAMPLE_TILES": "48"}},
+    )
+    assert bad_resp.status_code == 400
+    assert bad_resp.json()["ok"] is False
+    assert "FLASHINFER_SM120_DSA_SAMPLE_TILES" in bad_resp.json()["error"]
+    assert http_calls == []
+
+    # Legal values ('12', '32', '64', ints normalized to strings, and None) succeed.
+    for ok_val, expected in (("12", "12"), (64, "64"), ("32", "32")):
+        assert validate_hot_reload_env_updates(
+            {"FLASHINFER_SM120_DSA_SAMPLE_TILES": expected}
+        ) is None
+        res = apply_process_hot_reload(
+            env_updates={"FLASHINFER_SM120_DSA_SAMPLE_TILES": ok_val}
+        )
+        assert res["ok"] is True
+        assert os.environ["FLASHINFER_SM120_DSA_SAMPLE_TILES"] == expected
+
+    res_unset = apply_process_hot_reload(
+        env_updates={"FLASHINFER_SM120_DSA_SAMPLE_TILES": None}
+    )
+    assert res_unset["ok"] is True
+    assert "FLASHINFER_SM120_DSA_SAMPLE_TILES" not in os.environ
