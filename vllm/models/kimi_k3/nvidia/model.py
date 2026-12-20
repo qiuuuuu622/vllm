@@ -904,6 +904,38 @@ class KimiMLP(nn.Module):
 
         return not linear_uses_decode_gemv(self.gate_up_proj, hidden_states.shape[0])
 
+    def supports_split_forward(self) -> bool:
+        """Whether this MLP can split into `forward_gate_up_act` (w13 + act)
+        and `forward_down_proj` (w2) with identical kernels, 1.0x weight reads,
+        and no cross-rank TP collective inside `forward_down_proj`."""
+        if self.shard_sequence_parallel or self.gemm_rs_ar is not None:
+            return False
+        return not (
+            getattr(self.down_proj, "reduce_results", False)
+            and getattr(self.down_proj, "tp_size", 1) > 1
+        )
+
+    def forward_gate_up_act(
+        self, x: torch.Tensor | QuantizedActivation
+    ) -> torch.Tensor | QuantizedActivation:
+        """Phase 1 of split shared-expert overlap: `gate_up_proj` + activation
+        (+ fused MXFP8 pre-quantization when eligible)."""
+        assert not self.shard_sequence_parallel, (
+            "KimiMLP.forward_gate_up_act does not support shard_sequence_parallel."
+        )
+        return self._forward_gate_up_act(x)
+
+    def forward_down_proj(
+        self, x: torch.Tensor | QuantizedActivation
+    ) -> torch.Tensor:
+        """Phase 2 of split shared-expert overlap: `down_proj` (w2)."""
+        assert not self.shard_sequence_parallel and self.gemm_rs_ar is None, (
+            "KimiMLP.forward_down_proj does not support shard_sequence_parallel "
+            "or gemm_rs_ar."
+        )
+        out, _ = self.down_proj(x)
+        return out
+
     def forward(self, x: torch.Tensor | QuantizedActivation):
         if self.shard_sequence_parallel:
             # Each rank holds a weight shard but only its own tokens, so it
