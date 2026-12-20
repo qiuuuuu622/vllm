@@ -605,7 +605,25 @@ def cp_lse_ag_out_rs(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    out = cp_group.reduce_scatter(out, dim=1)
+    world_size = cp_group.world_size
+    if world_size > 1 and out.ndim == 3 and out.shape[1] % world_size == 0:
+        B, H, D = out.shape
+        H_per_rank = H // world_size
+        # Pack [B, W * H_per_rank, D] into rank-major 2D [W * B, H_per_rank * D]
+        # before dim-0 reduce_scatter so PCIe IPC sees the batch-invariant width
+        # `H_per_rank * D` registered in `MLADCPManager.dcp_reduce_scatter_widths`
+        # (instead of falling back to NCCL on `[H, B, D]` width `B * D`) and so
+        # each rank's `[B, H_per_rank * D]` chunk reshapes zero-copy back to
+        # `[B, H_per_rank, D]` without a post-RS movedim copy.
+        rs_in = (
+            out.reshape(B, world_size, H_per_rank, D)
+            .movedim(1, 0)
+            .contiguous()
+            .view(world_size * B, H_per_rank * D)
+        )
+        out = cp_group.reduce_scatter(rs_in, dim=0).reshape(B, H_per_rank, D)
+    else:
+        out = cp_group.reduce_scatter(out, dim=1)
 
     if return_lse:
         cp_num_heads = lse.shape[1] // cp_group.world_size

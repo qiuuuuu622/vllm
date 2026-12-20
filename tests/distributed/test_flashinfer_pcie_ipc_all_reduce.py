@@ -4004,3 +4004,60 @@ def test_pcie_ipc_fused_ar_post_collapse_mxfp8_fi28_and_legacy_fallback(
         t48, res48, post48, comb48, pre48, nw, 1e-6, mxfp8_mode=0
     )
     assert (out_r, out_x, out_aux) == (res48, t48, "empty_aux")
+
+
+def test_warmup_pcie_ipc_includes_decode_request_capture_sizes_for_drafter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`warmup_flashinfer_pcie_ipc` merges `decode_cudagraph_capture_request_sizes`
+    so draft M=1..4 shapes (below target spec-decode `cudagraph_capture_sizes`
+    multiples of 1+K) are tuned, prepared, and envelope-calibrated."""
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    ar_c = Mock(disabled=False, world_size=8)
+    ag_c = Mock(disabled=False, world_size=8)
+    tp_comm = cuda_communicator.CudaCommunicator.__new__(
+        cuda_communicator.CudaCommunicator
+    )
+    tp_comm.fi_pcie_ipc_ar_comm = ar_c
+    tp_comm.fi_pcie_ipc_ag_comm = ag_c
+    tp_comm.pynccl_comm = Mock(disabled=False)
+    tp_comm.pcie_dma_ring = None
+    tp_comm._owns_pcie_dma_ring = False
+
+    target_sizes = [5, 10, 15, 20, 40, 80, 160]
+    draft_req_sizes = [1, 2, 3, 4, 8, 16, 32]
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=target_sizes,
+                decode_cudagraph_capture_request_sizes=draft_req_sizes,
+                cudagraph_mode=None,
+            )
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, get_hidden_size=lambda: 7168
+        ),
+        model_runner=SimpleNamespace(
+            model=torch.nn.Linear(4, 4),
+            speculator=SimpleNamespace(model=torch.nn.Linear(4, 4)),
+            model_state=None,
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.warmup.flashinfer_autotune_cache.flashinfer_autotune_root",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(device_communicator=tp_comm, ranks=list(range(8))),
+    )
+    monkeypatch.setattr(parallel_state, "_DCP", None)
+
+    pcie_ipc.warmup_flashinfer_pcie_ipc(worker)
+    expected = sorted({*target_sizes, *draft_req_sizes})
+    assert ar_c.setup.call_args.kwargs["capture_sizes"] == expected
+    assert ag_c.setup.call_args.kwargs["capture_sizes"] == expected
+    assert ar_c.setup.call_args.kwargs["capture_sizes"][:4] == [1, 2, 3, 4]

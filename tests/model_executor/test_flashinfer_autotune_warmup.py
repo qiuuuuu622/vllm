@@ -893,3 +893,69 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
     elastic_a = config(**elastic, use_async=False)
     elastic_b = config(**elastic, use_async=False, step_interval=9999)
     assert key(elastic_a) == key(elastic_b)
+
+
+def test_autotune_cache_key_tracks_sm120_b12x_tactic_version_and_knobs(
+    monkeypatch,
+):
+    """Under `VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID=1`,
+    `flashinfer_autotune_cache_hash` isolates caches across b12x tactic-space
+    versions and split-K/max_m overrides, while leaving the hash untouched when
+    the hybrid flag is off."""
+    import os
+
+    from vllm.config import VllmConfig
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        flashinfer_autotune_cache_hash,
+    )
+
+    fake_fi_gemm = ModuleType("flashinfer.gemm")
+    fake_fi_b12x = ModuleType("flashinfer.gemm.gemm_mm_mxfp8_cute_dsl")
+    fake_fi_b12x.SM120_B12X_TACTIC_CACHE_VERSION = "sm120_b12x_sk2"  # type: ignore[attr-defined]
+
+    def _fake_split_k(default: bool = False) -> bool:
+        raw = os.environ.get("FLASHINFER_SM120_MXFP8_B12X_SPLIT_K", "").strip()
+        return default if not raw else raw.lower() not in ("0", "false", "no", "off")
+
+    def _fake_max_m(default: int = 0) -> int:
+        raw = os.environ.get("FLASHINFER_SM120_MXFP8_B12X_MAX_M", "").strip()
+        return default if not raw else int(raw)
+
+    fake_fi_b12x._sm120_mxfp8_b12x_split_k_enabled = _fake_split_k  # type: ignore[attr-defined]
+    fake_fi_b12x._sm120_mxfp8_b12x_max_m = _fake_max_m  # type: ignore[attr-defined]
+    fake_fi_gemm.gemm_mm_mxfp8_cute_dsl = fake_fi_b12x  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer.gemm", fake_fi_gemm)
+    monkeypatch.setitem(
+        sys.modules, "flashinfer.gemm.gemm_mm_mxfp8_cute_dsl", fake_fi_b12x
+    )
+
+    def cache_key() -> str:
+        model = SimpleNamespace(modules=lambda: iter([torch.nn.Linear(2, 2)]))
+        return flashinfer_autotune_cache_hash(
+            SimpleNamespace(vllm_config=VllmConfig(), get_model=lambda: model)
+        )
+
+    # Hybrid OFF: FlashInfer b12x env/version changes do not perturb cache hash.
+    monkeypatch.setenv("VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID", "0")
+    monkeypatch.delenv("FLASHINFER_SM120_MXFP8_B12X_SPLIT_K", raising=False)
+    monkeypatch.delenv("FLASHINFER_SM120_MXFP8_B12X_MAX_M", raising=False)
+    off_v2 = cache_key()
+    fake_fi_b12x.SM120_B12X_TACTIC_CACHE_VERSION = "sm120_b12x_sk3"  # type: ignore[attr-defined]
+    monkeypatch.setenv("FLASHINFER_SM120_MXFP8_B12X_MAX_M", "128")
+    assert cache_key() == off_v2
+
+    # Hybrid ON: version bump, split-K toggle, and max_m change each separate cache.
+    monkeypatch.setenv("VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID", "1")
+    monkeypatch.delenv("FLASHINFER_SM120_MXFP8_B12X_SPLIT_K", raising=False)
+    monkeypatch.delenv("FLASHINFER_SM120_MXFP8_B12X_MAX_M", raising=False)
+    fake_fi_b12x.SM120_B12X_TACTIC_CACHE_VERSION = "sm120_b12x_sk2"  # type: ignore[attr-defined]
+    on_sk2 = cache_key()
+    fake_fi_b12x.SM120_B12X_TACTIC_CACHE_VERSION = "sm120_b12x_sk3"  # type: ignore[attr-defined]
+    on_sk3 = cache_key()
+    monkeypatch.setenv("FLASHINFER_SM120_MXFP8_B12X_SPLIT_K", "0")
+    on_sk_off = cache_key()
+    monkeypatch.setenv("FLASHINFER_SM120_MXFP8_B12X_SPLIT_K", "1")
+    monkeypatch.setenv("FLASHINFER_SM120_MXFP8_B12X_MAX_M", "128")
+    on_m128 = cache_key()
+
+    assert len({off_v2, on_sk2, on_sk3, on_sk_off, on_m128}) == 5

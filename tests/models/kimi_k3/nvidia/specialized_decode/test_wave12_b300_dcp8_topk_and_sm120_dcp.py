@@ -817,16 +817,14 @@ def test_cp_lse_ag_out_rs_v_up_proj_exact_multi_rank_math_and_empty_nan_safety(
         )
 
     assert len(rs_inputs) == world
-    if expected_dim == dim_v:
-        assert rs_dims == [0] * world
-        # v_first views [W * H_per_rank, B, V] as [W * B, H_per_rank * V] so
-        # PCIe IPC reduce_scatter hits the batch-invariant calibrated width.
-        assert all(
-            t.shape == (world * num_tokens, h_local * dim_v) for t in rs_inputs
-        )
-    else:
-        assert all(t.shape[-1] == expected_dim for t in rs_inputs)
-        assert rs_dims == [1] * world
+    assert rs_dims == [0] * world
+    # Both v_first and latent_first pack into rank-major 2D
+    # `[W * B, H_per_rank * expected_dim]` with `dim=0` so PCIe IPC
+    # reduce_scatter hits the batch-invariant calibrated width instead of
+    # falling back to NCCL on `[H, B, D]`.
+    assert all(
+        t.shape == (world * num_tokens, h_local * expected_dim) for t in rs_inputs
+    )
 
     summed = torch.stack(rs_inputs, dim=0).sum(dim=0)
 
@@ -864,6 +862,102 @@ def test_cp_lse_ag_out_rs_v_up_proj_exact_multi_rank_math_and_empty_nan_safety(
             num_tokens, h_local * dim_v
         )
         torch.testing.assert_close(out_r, expected_r, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 5])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_cp_lse_ag_out_rs_packs_2d_dim0_width_and_matches_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    num_tokens: int,
+    return_lse: bool,
+) -> None:
+    """`cp_lse_ag_out_rs` packs `[B, W * H_per_rank, D]` to `[W * B, H_per_rank * D]`
+    with `dim=0` so PCIe IPC matches `MLADCPManager.dcp_reduce_scatter_widths`
+    (e.g. `12 * 512 = 6144` on Kimi-K3) and stays numerically exact."""
+    from vllm.v1.attention.ops import dcp
+
+    torch.manual_seed(17)
+    world, h_local, dim_l = 8, 12, 512
+    h_total = world * h_local
+    partials = torch.randn((world, num_tokens, h_total, dim_l), dtype=torch.float32)
+    lses_all = torch.randn((world, num_tokens, h_total), dtype=torch.float32)
+
+    def _cpu_correct_attn_out(out, lses, rank, _ctx, is_lse_base_on_e=True):
+        global_lse = torch.logsumexp(lses, dim=0)
+        scale = torch.exp(lses[rank] - global_lse).unsqueeze(-1)
+        out.mul_(scale)
+        return out, global_lse
+
+    monkeypatch.setattr(dcp, "correct_attn_out", _cpu_correct_attn_out)
+
+    gathered_lses = torch.cat([lses_all[r] for r in range(world)], dim=0)
+    ref_out = dcp._lse_weighted_combine(partials, lses_all, is_lse_base_on_e=True)
+    ref_lse = torch.logsumexp(lses_all, dim=0)
+    assert isinstance(ref_out, torch.Tensor)
+
+    rs_payloads: list[torch.Tensor] = []
+    rs_dims: list[int] = []
+
+    class _Pass1Group:
+        def __init__(self, r: int) -> None:
+            self.world_size = world
+            self.rank_in_group = r
+
+        def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            assert dim == 0
+            return gathered_lses
+
+        def reduce_scatter(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            rs_payloads.append(x.clone())
+            rs_dims.append(dim)
+            chunk = x.shape[0] // self.world_size
+            return x[
+                self.rank_in_group * chunk : (self.rank_in_group + 1) * chunk
+            ].clone()
+
+    for r in range(world):
+        dcp.cp_lse_ag_out_rs(
+            partials[r].clone(),
+            lses_all[r].clone(),
+            cp_group=_Pass1Group(r),  # type: ignore[arg-type]
+            return_lse=return_lse,
+        )
+
+    assert rs_dims == [0] * world
+    assert all(t.shape == (world * num_tokens, h_local * dim_l) for t in rs_payloads)
+    assert all(t.shape[1] == 6144 and t.is_contiguous() for t in rs_payloads)
+
+    summed = torch.stack(rs_payloads, dim=0).sum(dim=0)
+
+    class _Pass2Group(_Pass1Group):
+        def reduce_scatter(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            assert dim == 0
+            chunk = summed.shape[0] // self.world_size
+            return summed[
+                self.rank_in_group * chunk : (self.rank_in_group + 1) * chunk
+            ].clone()
+
+    for r in range(world):
+        res = dcp.cp_lse_ag_out_rs(
+            partials[r].clone(),
+            lses_all[r].clone(),
+            cp_group=_Pass2Group(r),  # type: ignore[arg-type]
+            return_lse=return_lse,
+        )
+        if return_lse:
+            out_r, lse_r = res
+            torch.testing.assert_close(
+                lse_r, ref_lse[:, r * h_local : (r + 1) * h_local]
+            )
+        else:
+            out_r = res
+        assert out_r.shape == (num_tokens, h_local, dim_l)
+        torch.testing.assert_close(
+            out_r,
+            ref_out[:, r * h_local : (r + 1) * h_local, :],
+            atol=1e-4,
+            rtol=1e-4,
+        )
 
 
 def test_kimi_k3_dsa_indexer_declares_dcp_all_gather_widths(
