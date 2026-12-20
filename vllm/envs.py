@@ -281,6 +281,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
     VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE: bool = False
+    VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS: int = 8192
     VLLM_KIMI_K3_DEFER_LAST_COMBINE: int = 0
@@ -2468,6 +2469,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # F8_128x4 swizzled MXFP8 quantization (plus optional Humming scales).
     "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": lambda: (
         os.getenv("VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in CUDA-Graph-safe Kimi-K3 non-MegaMoE decode overlap: runs grouped
+    # top-k on the main stream right after gate concurrently with
+    # routed_expert_down_proj (+ packed Humming MXFP8 quantization when raw
+    # MXFP8 RDMA dispatch is active) on the auxiliary down-proj stream.
+    "VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ": lambda: (
+        os.getenv("VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ", "0")
         .strip()
         .lower()
         in ("true", "1", "yes", "on")

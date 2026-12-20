@@ -816,4 +816,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_DCP_ASYNC_LSE_AG": "Eager-only opt-in side-stream overlap of W_UV "
     "mla_bmm with DCP LSE all_gather in v_first combine; guarded out of "
     "torch.compile and CUDA Graph capture/warmup.",
+    "VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ": "Opt-in runtime stream "
+    "schedule overlapping Kimi-K3 grouped top-k (main stream) and packed "
+    "MXFP8 activation quantization (aux stream) behind routed_expert_down_proj "
+    "on non-torch.compile decode batches; guarded out of torch.compile and "
+    "does not alter compiled graphs, kernels, or processed weights.",
 }

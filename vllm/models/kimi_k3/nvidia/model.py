@@ -3,7 +3,9 @@
 """Kimi-K3 multimodal model implementation for vLLM."""
 
 import math
-from collections.abc import Hashable, Iterable
+import threading
+from collections.abc import Hashable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -38,19 +40,29 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MegaMoEActivation,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
+    FlashInferRdmaPrepareAndFinalize,
+    _quantize_mxfp8_packed_into,
     abort_pending_chunk_combine,
     flush_pending_chunk_combine,
     has_pending_chunk_combine,
     pop_pending_chunk_combine,
     wait_pending_chunk_combine,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
 )
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -146,7 +158,7 @@ from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
-from vllm.utils.torch_utils import aux_stream, is_meta_module
+from vllm.utils.torch_utils import aux_stream, current_stream, is_meta_module
 
 from ..common.mm_preprocess import (
     KimiK3DummyInputsBuilder,
@@ -171,6 +183,61 @@ _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD = 256
 
 # KimiMoE._hybrid_ep before the layer's first forward has built it (or not).
 _HYBRID_EP_UNBUILT = object()
+
+
+class _OverlapRoutingFront:
+    """Thread-local one-shot routing handoff from `KimiMoE` to `MoERunner`.
+
+    Allows `KimiMoE._maybe_overlap_router_and_down_proj` to run grouped top-k
+    on the main stream concurrently with `routed_expert_down_proj` on the
+    auxiliary stream, then hand `(topk_weights, topk_ids)` straight to
+    `MoERunner._apply_quant_method` via `MoERunner.routing_front` without
+    launching top-k a second time.
+    """
+
+    def __init__(self) -> None:
+        self._given = threading.local()
+
+    @contextmanager
+    def given(
+        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> Iterator[None]:
+        self._given.routing = (topk_weights, topk_ids)
+        try:
+            yield
+        finally:
+            self._given.routing = None
+
+    def __call__(
+        self,
+        runner: MoERunner,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        given = getattr(self._given, "routing", None)
+        if given is not None:
+            self._given.routing = None
+        return given
+
+
+def _record_cross_stream(obj: Any, stream: Any) -> None:
+    """Record cross-stream tensor ownership for eager caching-allocator safety.
+
+    Skipped during CUDA Graph warmup/capture (`in_cudagraph_capture_or_warmup`)
+    per #67 Rule #3; cross-stream safety under capture is enforced by
+    allocating prequantized outputs on the main stream before `event0.record()`
+    and keeping all inputs referenced until after `event1.wait()`.
+    """
+    if not isinstance(stream, torch.cuda.Stream) or in_cudagraph_capture_or_warmup():
+        return
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, QuantizedActivation):
+        for tensor in (obj.data, obj.scale, obj.scale2):
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                tensor.record_stream(stream)
 
 
 def use_kimi_k3_sequence_parallel(vllm_config: VllmConfig) -> bool:
@@ -1317,12 +1384,208 @@ class KimiMoE(nn.Module):
             # emitted alongside the shared FP8 codes by `attn_res_with_mxfp8`.
             self._can_share_humming_mxfp8_input = True
 
+    def _can_precompute_modular_routing(self) -> bool:
+        """Whether `self.experts` accepts precomputed `(topk_weights, topk_ids)`
+        via `MoERunner.routing_front` identically to `_apply_quant_method`."""
+        experts = getattr(self, "experts", None)
+        if not isinstance(experts, MoERunner):
+            return False
+        if (
+            experts.gate is not None
+            or experts.do_naive_dispatch_combine
+            or experts.moe_config.pcp_size != 1
+        ):
+            return False
+        routed_experts = experts.routed_experts
+        quant_method = routed_experts.quant_method
+        if quant_method.is_monolithic:
+            return False
+        router = experts.router
+        if not isinstance(router, BaseRouter) or isinstance(
+            router, (RoutingSimulatorRouter, ZeroExpertRouter)
+        ):
+            return False
+        if (
+            router.capture_fn is not None
+            or router._routing_replay_out is not None
+            or getattr(routed_experts, "expert_substitution", None) is not None
+        ):
+            return False
+        existing_front = getattr(experts, "routing_front", None)
+        own_front = getattr(self, "_overlap_routing_front", None)
+        if existing_front is not None and existing_front is not own_front:
+            return False
+        moe_kernel = getattr(quant_method, "moe_kernel", None)
+        prepare_finalize = (
+            moe_kernel.prepare_finalize if moe_kernel is not None else None
+        )
+        if (
+            router.eplb_state is not None
+            and prepare_finalize is not None
+            and prepare_finalize.supports_fused_eplb()
+        ):
+            return False
+        return True
+
+    def _can_prequantize_routed_mxfp8_on_down_proj(
+        self, hidden_states: torch.Tensor
+    ) -> bool:
+        """Whether `routed_expert_down_proj` output can be packed into Humming
+        MXFP8 (`kMxfp8Dynamic`) on `_down_proj_stream` and consumed zero-copy
+        by `FlashInferRdmaPrepareAndFinalize`."""
+        experts = getattr(self, "experts", None)
+        if not isinstance(experts, MoERunner):
+            return False
+        moe_hidden_size = getattr(self, "moe_hidden_size", 0)
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim != 2
+            or not hidden_states.is_cuda
+            or moe_hidden_size <= 0
+            or moe_hidden_size % 128 != 0
+            or moe_hidden_size != experts.moe_config.hidden_dim
+            or experts.moe_config.is_lora_enabled
+            or experts.moe_config.pcp_size != 1
+            or experts.do_naive_dispatch_combine
+            or experts.routed_input_transform is not None
+        ):
+            return False
+        if isinstance(experts, LatentMoERunner) and experts._use_fused_path():
+            return False
+        routed_experts = experts.routed_experts
+        if getattr(routed_experts, "apply_router_weight_on_input", False):
+            return False
+        quant_method = routed_experts.quant_method
+        if quant_method.is_monolithic:
+            return False
+        moe_kernel = getattr(quant_method, "moe_kernel", None)
+        if moe_kernel is None:
+            return False
+        prepare_finalize = getattr(moe_kernel, "prepare_finalize", None)
+        if not isinstance(prepare_finalize, FlashInferRdmaPrepareAndFinalize):
+            return False
+        if moe_hidden_size not in prepare_finalize.SUPPORTED_HIDDEN_SIZES:
+            return False
+        if getattr(moe_kernel.fused_experts, "_lora_context", None) is not None:
+            return False
+        if not prepare_finalize.supports_prequantized_input():
+            return False
+        return experts.routed_input_quant_key == kMxfp8Dynamic
+
+    def _ensure_overlap_routing_front(self) -> _OverlapRoutingFront:
+        front = getattr(self, "_overlap_routing_front", None)
+        if front is None:
+            front = _OverlapRoutingFront()
+            self._overlap_routing_front = front
+        if getattr(self.experts, "routing_front", None) is None:
+            self.experts.routing_front = front
+        return front
+
+    def _overlap_router_topk_and_down_proj_quant(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        down_proj: nn.Module,
+        down_in: torch.Tensor | QuantizedActivation,
+        overlap_stream: torch.cuda.Stream,
+        precompute_routing: bool,
+        prequantize_mxfp8: bool,
+    ) -> tuple[
+        torch.Tensor | QuantizedActivation,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        num_tokens = hidden_states.shape[0]
+        event0, event1 = self._down_proj_events
+        main_stream = (
+            current_stream()
+            if torch.cuda.is_available()
+            and isinstance(overlap_stream, torch.cuda.Stream)
+            else None
+        )
+        # Pre-allocate packed MXFP8 outputs on the main stream before
+        # `event0.record()` so their caching-allocator blocks belong to the
+        # main stream and never cross stream pools under CUDA Graph capture.
+        x_q: torch.Tensor | None = None
+        x_scales: torch.Tensor | None = None
+        if prequantize_mxfp8:
+            x_q = torch.empty(
+                (num_tokens, self.moe_hidden_size),
+                dtype=torch.float8_e4m3fn,
+                device=hidden_states.device,
+            )
+            x_scales = torch.empty(
+                (num_tokens, self.moe_hidden_size // 128),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
+            _record_cross_stream(x_q, overlap_stream)
+            _record_cross_stream(x_scales, overlap_stream)
+        _record_cross_stream(down_in, overlap_stream)
+
+        routed_result: torch.Tensor | QuantizedActivation | None = None
+        event0.record()
+        try:
+            with torch.cuda.stream(overlap_stream):
+                event0.wait()
+                try:
+                    routed_out, _ = down_proj(down_in)
+                    if (
+                        prequantize_mxfp8
+                        and x_q is not None
+                        and x_scales is not None
+                        and routed_out.dtype == torch.bfloat16
+                        and routed_out.ndim == 2
+                        and routed_out.shape == (num_tokens, self.moe_hidden_size)
+                    ):
+                        _quantize_mxfp8_packed_into(
+                            routed_out.contiguous(), x_q, x_scales
+                        )
+                        routed_result = QuantizedActivation(
+                            x_q,
+                            x_scales,
+                            routed_out.dtype,
+                            routed_out.shape,
+                            kMxfp8Dynamic,
+                        )
+                    else:
+                        routed_result = routed_out
+                finally:
+                    event1.record()
+
+            router_logits, _ = self.gate(hidden_states)
+            if precompute_routing:
+                precomputed_routing: tuple[torch.Tensor, torch.Tensor] | None = (
+                    self.experts.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self.experts._quant_method.topk_indices_dtype,
+                        input_ids=None,
+                    )
+                )
+            else:
+                precomputed_routing = None
+        finally:
+            event1.wait()
+
+        assert routed_result is not None
+        if (
+            not isinstance(routed_result, QuantizedActivation)
+            and main_stream is not None
+        ):
+            _record_cross_stream(routed_result, main_stream)
+        return routed_result, router_logits, precomputed_routing
+
     def _maybe_overlap_router_and_down_proj(
         self,
         hidden_states: torch.Tensor,
         *,
         down_proj_input: torch.Tensor | QuantizedActivation | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor | QuantizedActivation,
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
         """Compute the routed-expert down projection alongside the router,
         overlapping them on separate CUDA streams when latent MoE is enabled.
 
@@ -1332,13 +1595,22 @@ class KimiMoE(nn.Module):
         grouped top-k selection consumes only the gate logits, so it also runs
         on the default stream and overlaps the down projection.
 
+        When `VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ=1` is enabled on
+        modular non-MegaMoE decode batches (`num_tokens <= 256`), grouped top-k
+        also runs on the main stream right after the gate and—when raw MXFP8
+        RDMA dispatch is active—packed MXFP8 activation quantization runs on
+        the aux stream right after `routed_expert_down_proj`.
+
         Returns:
             `(routed_hidden_states, router_output, topk_ids)`.
-            `routed_hidden_states` is the down-projected latent (or the
-            original `hidden_states` when latent MoE is disabled). For MegaMoE
-            `router_output` holds the grouped top-k weights and `topk_ids`
-            the selected experts; otherwise `router_output` holds the raw gate
-            logits and `topk_ids` is `None`.
+            `routed_hidden_states` is the down-projected latent (a
+            `QuantizedActivation` when pre-quantized for raw MXFP8 RDMA
+            dispatch, or the original `hidden_states` when latent MoE is
+            disabled). For MegaMoE `router_output` holds the grouped top-k
+            weights and `topk_ids` the selected experts; otherwise
+            `router_output` holds the raw gate logits and `topk_ids` is either
+            a precomputed `(topk_weights, topk_ids)` tuple (when overlapped) or
+            `None`.
 
         """
 
@@ -1366,15 +1638,44 @@ class KimiMoE(nn.Module):
             return hidden_states, router_output, topk_ids
         down_in = hidden_states if down_proj_input is None else down_proj_input
         num_tokens = hidden_states.shape[0]
+        overlap_stream = (
+            self._down_proj_stream
+            if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
+            else None
+        )
+        if (
+            envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ
+            and not self.use_mega_moe
+            and overlap_stream is not None
+            and num_tokens > 0
+            and hidden_states.is_cuda
+            and not torch.compiler.is_compiling()
+        ):
+            from vllm.compilation.breakable_cudagraph import (
+                BreakableCUDAGraphCapture,
+            )
+
+            if not BreakableCUDAGraphCapture.is_active():
+                precompute_routing = self._can_precompute_modular_routing()
+                prequantize_mxfp8 = self._can_prequantize_routed_mxfp8_on_down_proj(
+                    hidden_states
+                )
+                if precompute_routing or prequantize_mxfp8:
+                    return self._overlap_router_topk_and_down_proj_quant(
+                        hidden_states=hidden_states,
+                        down_proj=down_proj,
+                        down_in=down_in,
+                        overlap_stream=overlap_stream,
+                        precompute_routing=precompute_routing,
+                        prequantize_mxfp8=prequantize_mxfp8,
+                    )
         (router_output, topk_ids), (routed_hidden_states, _) = (
             maybe_execute_in_parallel(
                 lambda: _router(hidden_states),
                 lambda: down_proj(down_in),
                 self._down_proj_events[0],
                 self._down_proj_events[1],
-                self._down_proj_stream
-                if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
-                else None,
+                overlap_stream,
             )
         )
         return routed_hidden_states, router_output, topk_ids
@@ -1587,11 +1888,20 @@ class KimiMoE(nn.Module):
                 shared_experts_in = prequantized_humming_mxfp8
             else:
                 shared_experts_in = hidden_states
-            final_hidden_states = self.experts(
-                hidden_states=routed_hidden_states,
-                router_logits=router_output,
-                shared_experts_input=shared_experts_in,
-            )
+            if isinstance(topk_ids, tuple):
+                routing_front = self._ensure_overlap_routing_front()
+                with routing_front.given(*topk_ids):
+                    final_hidden_states = self.experts(
+                        hidden_states=routed_hidden_states,
+                        router_logits=router_output,
+                        shared_experts_input=shared_experts_in,
+                    )
+            else:
+                final_hidden_states = self.experts(
+                    hidden_states=routed_hidden_states,
+                    router_logits=router_output,
+                    shared_experts_input=shared_experts_in,
+                )
         return final_hidden_states.view(num_tokens, hidden_size)
 
 
