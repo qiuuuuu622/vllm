@@ -565,6 +565,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
     VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID: bool = False
     VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE: bool = False
+    VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M: bool = False
     VLLM_TP8_FUSED_WO_A_MXFP8: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST_MIN_ROWS: int = 0
@@ -4423,6 +4424,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # FlashInferCutlassMxfp8LinearKernel across Kimi-K3/MLA linear consumers.
     "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": lambda: (
         os.environ.get("VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Opt-in SM12x small-M unlock (M <= SM12X_DECODE_GEMV.max_rows) for fused
+    # SituAndMul + F8_128x4 swizzled MXFP8 down_proj quantization and KimiMoE
+    # shared swizzled MXFP8 quantization whenever downstream linears do not
+    # dispatch to SM12X_DECODE_GEMV (e.g. FlashInferCutlassMxfp8LinearKernel).
+    "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M": lambda: (
+        os.environ.get("VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", "0")
         .strip()
         .lower()
         in ("1", "true", "yes", "on")

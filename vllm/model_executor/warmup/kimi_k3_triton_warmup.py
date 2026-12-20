@@ -488,6 +488,115 @@ def _warm_routed_norm_mxfp8(worker: Worker) -> None:
     rms_norm_mxfp8_swizzled(x, w, eps)
 
 
+def _warm_situ_and_mul_mxfp8_swizzled(worker: Worker) -> None:
+    """Warm `_situ_and_mul_mxfp8_swizzled_kernel` (and shared
+    `_quantize_mxfp8_rows_swizzled_kernel`) for eligible SM12x Kimi-K3 layers
+    so `_SITU_SWIZZLED_WARMED_KEYS` and `_SWIZZLED_QUANT_WARMED_KEYS` are
+    populated ahead of CUDA Graph warmup and capture (`#67` Rule #3)."""
+    if (
+        not envs.VLLM_PREFILL_QUANT_FUSION
+        or envs.VLLM_BATCH_INVARIANT
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(120)
+    ):
+        return
+    dtype = worker.model_config.dtype
+    if dtype != torch.bfloat16:
+        return
+    get_model = getattr(worker, "get_model", None)
+    model = get_model() if callable(get_model) else None
+    if model is None:
+        return
+
+    from vllm.model_executor.layers.activation import SituAndMul
+
+    warm_situ = bool(envs.VLLM_SHARED_EXPERTS_SILU_MXFP8)
+    pad_k_enabled = bool(envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K)
+    situ_profiles: list[tuple[int, int, float, float | None]] = []
+    quant_ks: list[int] = []
+
+    for mod in model.modules():
+        if (
+            warm_situ
+            and getattr(mod, "_can_fuse_down_proj_mxfp8", False)
+            and getattr(mod, "gemm_rs_ar", None) is None
+            and isinstance(getattr(mod, "act_fn", None), SituAndMul)
+        ):
+            down_proj = getattr(mod, "down_proj", None)
+            n_val = getattr(down_proj, "input_size_per_partition", None)
+            if n_val is None:
+                gate_up = getattr(mod, "gate_up_proj", None)
+                gu_out = getattr(gate_up, "output_size_per_partition", None)
+                if gu_out is not None and int(gu_out) % 2 == 0:
+                    n_val = int(gu_out) // 2
+            if n_val is None:
+                weight = getattr(down_proj, "weight", None)
+                if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+                    n_val = int(weight.shape[1])
+            if n_val is not None:
+                n = int(n_val)
+                raw_padded_k = int(getattr(mod, "_down_proj_padded_k", 0) or 0)
+                padded_k_mxfp8 = raw_padded_k > 0 and pad_k_enabled
+                if raw_padded_k == 0 or padded_k_mxfp8:
+                    fused_padded_w = raw_padded_k if padded_k_mxfp8 else 0
+                    padded_n = fused_padded_w if fused_padded_w > 0 else n
+                    if (
+                        n > 0
+                        and n % 32 == 0
+                        and padded_n >= n
+                        and padded_n % 128 == 0
+                        and (padded_k_mxfp8 or n % 128 == 0)
+                    ):
+                        act_fn = mod.act_fn
+                        beta = float(act_fn.beta)
+                        lin_beta = (
+                            None
+                            if act_fn.linear_beta is None
+                            else float(act_fn.linear_beta)
+                        )
+                        situ_profiles.append((n, fused_padded_w, beta, lin_beta))
+        if getattr(mod, "_can_share_mxfp8_input", False):
+            down_proj = getattr(mod, "routed_expert_down_proj", None)
+            k_val = getattr(down_proj, "input_size_per_partition", None)
+            if k_val is None:
+                weight = getattr(down_proj, "weight", None)
+                if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+                    k_val = int(weight.shape[1])
+            if k_val is None:
+                k_val = getattr(worker.model_config.hf_text_config, "hidden_size", None)
+            if k_val is not None:
+                k = int(k_val)
+                if k > 0 and k % 128 == 0:
+                    quant_ks.append(k)
+
+    unique_situ = tuple(dict.fromkeys(situ_profiles))
+    unique_ks = tuple(dict.fromkeys(quant_ks))
+    if not unique_situ and not unique_ks:
+        return
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
+        quantize_mxfp8_rows_swizzled,
+        situ_and_mul_mxfp8_swizzled,
+    )
+
+    device = getattr(worker, "device", None) or torch.device("cuda")
+    for n, fused_padded_w, beta, lin_beta in schedule_warmup_items_for_rank(
+        unique_situ,
+        weight_fn=estimate_shape_compile_weight,
+    ):
+        x = torch.zeros((8, 2 * n), dtype=dtype, device=device)
+        situ_and_mul_mxfp8_swizzled(
+            x,
+            beta=beta,
+            linear_beta=lin_beta,
+            padded_width=fused_padded_w,
+        )
+
+    for k in unique_ks:
+        x = torch.zeros((8, k), dtype=dtype, device=device)
+        quantize_mxfp8_rows_swizzled(x)
+
+
 def _warm_recurrent_kda(
     layer: KimiK3DeltaAttention,
     input_dtype: torch.dtype,
@@ -755,4 +864,5 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
 
     _warm_attn_res(worker)
     _warm_routed_norm_mxfp8(worker)
+    _warm_situ_and_mul_mxfp8_swizzled(worker)
     _warm_recurrent_kda(layer, worker.model_config.dtype)
