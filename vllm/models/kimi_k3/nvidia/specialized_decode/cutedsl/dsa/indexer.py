@@ -2009,6 +2009,12 @@ LOCAL_SPLIT_FROM = 1024  # 8-key vectors: shorter rows select on CTA 0; tunable
 # longer run on one SM. Measured faster in A/B (8-rank LocalTopk -> merge chain,
 # synthetic 131K-600K and mixed contexts, and real logits). Opt-in; default off.
 LOCAL_SPLIT = {8: "25-35:4.2048,40:3.2048"}
+# Opt-in B300 (SM100/103) DCP=8 mid-batch 2-CTA/row local select split for
+# rows 41..74 (`74 * 2 == 148` B300 SMs; e.g. `rows = 50` -> 100/148 SMs
+# instead of 50/148 SMs). `IndexerLocalTopk` clamps `split_from` to at least
+# `clusters * (n + clusters)` so both `n=384` (1024) and `n=512` (1028) stay
+# valid. Paired with the PDL guard in `FusedIndexer.compile_exchange`.
+LOCAL_SPLIT_MID = {8: "41-74:2.1024"}
 LOCAL_SPLIT_ON = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE=1 (DCP scorer, `pitch` > 0): the producer issues the
 # first item's key tiles that hold only keys from before this step (their pages, scales
@@ -2021,8 +2027,17 @@ SCORE_PREFETCH = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 XC_COUNT, XC_SLOTS, XC_PREFIX = 0, 1, 2
 
 
+def _local_split_mid_entry(world: int, rows: int):
+    if not getattr(envs, "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_LOCAL_SPLIT_MID", False):
+        return None
+    return batch_table(LOCAL_SPLIT_MID.get(world, "")).get(rows)
+
+
 def local_cluster(world: int, rows: int) -> int:
     """CTAs per row of the local top-N of `rows` rows at DCP `world`."""
+    mid = _local_split_mid_entry(world, rows)
+    if mid is not None:
+        return mid[0]
     if LOCAL_SPLIT_ON:
         entry = batch_table(LOCAL_SPLIT.get(world, "")).get(rows)
         if entry is not None:
@@ -2033,6 +2048,9 @@ def local_cluster(world: int, rows: int) -> int:
 def local_split(world: int, rows: int):
     """The split threshold (8-key vectors) of the local top-N of `rows` rows at DCP
     `world` (None: LOCAL_SPLIT_FROM)."""
+    mid = _local_split_mid_entry(world, rows)
+    if mid is not None:
+        return mid[1]
     if LOCAL_SPLIT_ON:
         entry = batch_table(LOCAL_SPLIT.get(world, "")).get(rows)
         if entry is not None:
@@ -2864,6 +2882,8 @@ def compile_indexer(
     page=PAGE,
     fp4=False,
     exchange=0,
+    local_clusters: int | None = None,
+    local_split_from: int | None = None,
 ):
     """The score and select kernels of one (rows, q) for an indexer cache layout
     (every DSA layer's is the same). DCP (`pitch`): DeepGEMM-layout logits and,
@@ -2899,8 +2919,16 @@ def compile_indexer(
             width = packed_row_words(topk)
             out = fake((rows, width), (width, 1), torch.int32, 4)
             valid = fake((rows,), (1,), torch.int32, 4)
-            clusters = local_cluster(exchange, rows) if exchange else 1
-            split = local_split(exchange, rows) if exchange else None
+            clusters = (
+                local_clusters
+                if local_clusters is not None
+                else (local_cluster(exchange, rows) if exchange else 1)
+            )
+            split = (
+                local_split_from
+                if local_split_from is not None
+                else (local_split(exchange, rows) if exchange else None)
+            )
             local = IndexerLocalTopk(rows, topk, pitch, exchange, clusters, split)
             peers = dynamic_fake(1, torch.int64)
             epoch = dynamic_fake(1, torch.int32)
@@ -3030,8 +3058,22 @@ class FusedIndexer:
         args: tuple = rows, q, self.topk, self.ctas, keys, scales, logits, tops
         args += (self.device.index, False, self.pitch, True)
         world = self.exchange.world
-        _, local = compile_indexer(*args, page=self.page, fp4=self.fp4, exchange=world)
+        clusters = local_cluster(world, rows)
+        split = local_split(world, rows)
+        _, local = compile_indexer(
+            *args,
+            page=self.page,
+            fp4=self.fp4,
+            exchange=world,
+            local_clusters=clusters,
+            local_split_from=split,
+        )
         topk = self.indexer.topk_tokens
+        producer_ctas = (
+            rows * clusters
+            if clusters > 1 and _local_split_mid_entry(world, rows) is not None
+            else None
+        )
         merge = ExchangeMerge(
             self.exchange,
             self.workspace,
@@ -3040,6 +3082,7 @@ class FusedIndexer:
             self.page,
             emit_ids,
             interleave=self.interleave,
+            producer_ctas=producer_ctas,
         )
         return local, merge
 

@@ -302,6 +302,10 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER: bool = False
     VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD: bool = False
     VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS: int = 0
+    VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK: int = 0
+    VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE: bool = False
+    VLLM_KIMI_K3_B300_TOPK_EXCHANGE_LOCAL_SPLIT_MID: bool = False
+    VLLM_KIMI_K3_B300_TOPK_EXCHANGE_PDL_MAX_ROWS: int = -1
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES: bool = False
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE: str = ""
     VLLM_KIMI_K3_B300_WIDE_ATTN_RES: bool = False
@@ -2633,6 +2637,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS": lambda: max(
         0,
         int(os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS", "0")),
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP #63 TopkExchange per-rank round-1
+    # candidate count override (0 keeps stock 1.5x fair share = 384 at DCP8;
+    # e.g. 512 raises the PD+DCP block-interleave saturation threshold +33%
+    # while keeping 2-warp/rank digits merge and shrinking rescue_slots 5->3).
+    "VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK": lambda: max(
+        0,
+        int(os.getenv("VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK", "0")),
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP #63 TopkExchange fast rescue + pipelined
+    # post-plane LL reload: 16B-vectorized 4096-token-chunk `push_local_topk`
+    # with early exit and flattened peer stores, plus active-lane bit-plane
+    # polling and parallel post-plane key-pair reload in `exchange_merge_digits`.
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP=8 mid-batch 2-CTA/row `IndexerLocalTopk`
+    # cluster split for rows 41..74 (e.g. 50 rows -> 100/148 SMs) with automatic
+    # PDL livelock guard when `rows * clusters + rows > 148`.
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_LOCAL_SPLIT_MID": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_LOCAL_SPLIT_MID", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DCP #63 `ExchangeMerge` PDL max-row cap
+    # override (-1 keeps stock 148; 0 disables PDL to eliminate zero-backoff L2
+    # `ld.relaxed.sys` spin contention during `IndexerLocalTopk`).
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_PDL_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_PDL_MAX_ROWS", "-1")
     ),
     # Opt-in B300 (SM100/103) K3.1 WideMoE tail fusion directly into the next
     # layer's (or final) ClusterAttnRes (`PreparedAttnRes.run_wide_ring`),

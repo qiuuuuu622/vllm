@@ -445,6 +445,15 @@ COMPILE_FACTORS: dict[str, str] = {
     "deferring pad_spec_decode admissions that cross dynamic_sd_lookup rungs.",
     "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_DIGITS_MAX_ROWS": "Opt-in B300 Kimi-K3 "
     "DCP=8 TopkExchange 2-warp/rank digits histogram max-row cap.",
+    "VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK": "Opt-in B300 Kimi-K3 DCP #63 "
+    "per-rank round-1 candidate count override (e.g. 512 for block interleave).",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE": "Opt-in B300 Kimi-K3 DCP "
+    "#63 TopkExchange vectorized 16B push_local_topk and pipelined post-plane "
+    "LL reload.",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_LOCAL_SPLIT_MID": "Opt-in B300 Kimi-K3 "
+    "DCP=8 2-CTA/row IndexerLocalTopk cluster split for rows 41..74.",
+    "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_PDL_MAX_ROWS": "Opt-in B300 Kimi-K3 DCP "
+    "#63 ExchangeMerge PDL max-row cap override.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES": "Opt-in B300 Kimi-K3 "
     "WideMoE tail direct Lamport fusion into next-layer ClusterAttnRes.",
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE": "Optional B300 Kimi-K3 wide "
