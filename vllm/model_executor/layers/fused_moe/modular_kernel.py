@@ -599,7 +599,15 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
     def supports_single_wave_split_shared(self) -> bool:
         """Whether `run_single_wave_split_shared` can run 1-wave monolithic
         dispatch || shared_experts.w13, full-SM routed experts, and
-        combine || shared_experts.w2 overlap."""
+        combine || shared_experts.w2 (or combine-only whole shared_experts)
+        overlap."""
+        return False
+
+    def supports_sp_sharded_shared_overlap(self) -> bool:
+        """Whether `MK_INTERNAL_OVERLAPPED` safely executes a
+        `shard_sequence_parallel=True` shared expert on the primary compute
+        stream while SM-capped RDMA combine (and optionally dispatch) runs on
+        a disjoint high-priority comm stream."""
         return False
 
     def run_single_wave_split_shared(
@@ -3087,6 +3095,12 @@ class FusedMoEKernel:
     def prefers_multi_stream_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
             return self.impl.prepare_finalize.prefers_multi_stream_shared_experts()
+        return False
+
+    @property
+    def supports_sp_sharded_shared_overlap(self) -> bool:
+        if isinstance(self.impl, FusedMoEKernelModularImpl):
+            return self.impl.prepare_finalize.supports_sp_sharded_shared_overlap()
         return False
 
     @property

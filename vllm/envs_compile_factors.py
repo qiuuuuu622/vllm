@@ -163,6 +163,11 @@ COMPILE_FACTORS: dict[str, str] = {
     "into Phase 1 (w13+act overlapped with dispatch) and Phase 2 (down_proj "
     "overlapped with comm-stream combine) in 1-Wave monolithic FlashInfer "
     "RDMA decode without cutting routed_experts or dense GEMM SMs.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE": "Selects 1-Wave "
+    "monolithic FlashInfer RDMA shared-expert overlap schedule (combine-only "
+    "or split) with support for TP-sharded sequence-parallel shared experts.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS": "Dispatch SM budget for 1-Wave "
+    "monolithic FlashInfer RDMA split shared-expert overlap.",
     "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS": "Combine SM budget for 1-Wave "
     "monolithic FlashInfer RDMA split-shared-combine overlap.",
     "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX": "Routes 1-Wave monolithic "

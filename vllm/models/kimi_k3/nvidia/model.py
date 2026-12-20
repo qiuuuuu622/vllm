@@ -1034,36 +1034,71 @@ class KimiMLP(nn.Module):
         full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
         return not linear_uses_decode_gemv(self.gate_up_proj, full_rows)
 
-    def supports_split_forward(self) -> bool:
+    def supports_split_forward(self, *, allow_sp_sharded: bool = False) -> bool:
         """Whether this MLP can split into `forward_gate_up_act` (w13 + act)
-        and `forward_down_proj` (w2) with identical kernels, 1.0x weight reads,
-        and no cross-rank TP collective inside `forward_down_proj`."""
-        if self.shard_sequence_parallel or self.gemm_rs_ar is not None:
+        and `forward_down_proj` (w2) with identical kernels and 1.0x weight
+        reads. When `allow_sp_sharded=True`, TP-sharded SP MLPs
+        (`shard_sequence_parallel=True`, `gemm_rs_ar is None`) are also
+        splittable (`sp_all_gather + gate_up + act` -> `down_proj +
+        sp_reduce_scatter`)."""
+        if self.gemm_rs_ar is not None:
             return False
+        if self.shard_sequence_parallel:
+            return bool(allow_sp_sharded)
         return not (
             getattr(self.down_proj, "reduce_results", False)
             and getattr(self.down_proj, "tp_size", 1) > 1
         )
 
     def forward_gate_up_act(
-        self, x: torch.Tensor | QuantizedActivation
+        self,
+        x: torch.Tensor | QuantizedActivation,
+        *,
+        allow_sp_sharded: bool = False,
     ) -> torch.Tensor | QuantizedActivation:
-        """Phase 1 of split shared-expert overlap: `gate_up_proj` + activation
+        """Phase 1 of split shared-expert overlap: optional SP all-gather
+        (including MXFP8 packing when eligible) + `gate_up_proj` + activation
         (+ fused MXFP8 pre-quantization when eligible)."""
-        assert not self.shard_sequence_parallel, (
+        assert allow_sp_sharded or not self.shard_sequence_parallel, (
             "KimiMLP.forward_gate_up_act does not support shard_sequence_parallel."
         )
+        if self.shard_sequence_parallel:
+            assert isinstance(x, torch.Tensor)
+            if self._can_sp_ag_mxfp8(x):
+                from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+                    pack_mxfp8_rows_i32,
+                    sp_all_gather_packed_mxfp8,
+                )
+
+                packed_i32 = pack_mxfp8_rows_i32(x)
+                full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
+                x, _ = sp_all_gather_packed_mxfp8(
+                    packed_i32,
+                    full_rows,
+                    x.shape[1],
+                    x.dtype,
+                )
+            else:
+                x = sp_all_gather(x)
         return self._forward_gate_up_act(x)
 
     def forward_down_proj(
-        self, x: torch.Tensor | QuantizedActivation
+        self,
+        x: torch.Tensor | QuantizedActivation,
+        *,
+        allow_sp_sharded: bool = False,
     ) -> torch.Tensor:
-        """Phase 2 of split shared-expert overlap: `down_proj` (w2)."""
-        assert not self.shard_sequence_parallel and self.gemm_rs_ar is None, (
+        """Phase 2 of split shared-expert overlap: `down_proj` (w2) + optional
+        SP reduce-scatter."""
+        assert (
+            allow_sp_sharded or not self.shard_sequence_parallel
+        ) and self.gemm_rs_ar is None, (
             "KimiMLP.forward_down_proj does not support shard_sequence_parallel "
             "or gemm_rs_ar."
         )
         out, _ = self.down_proj(x)
+        if self.shard_sequence_parallel:
+            out = sp_reduce_scatter(out)
         return out
 
     def forward(self, x: torch.Tensor | QuantizedActivation):
