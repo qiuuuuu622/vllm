@@ -1606,20 +1606,35 @@ def attn_res_with_mxfp8(
         )
     )
     if not (use_sm120_decode or use_sm120_prefill):
-        output = attn_res(
-            prefix,
-            delta,
-            blocks,
-            norm_weight,
-            qk_weight,
-            output_norm_weight,
-            num_blocks,
-            block_write_idx,
-            eps,
-            output_norm_eps,
-            out=out,
-            delta2=delta2,
-        )
+        if delta2 is not None:
+            output = attn_res(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks,
+                block_write_idx,
+                eps,
+                output_norm_eps,
+                out=out,
+                delta2=delta2,
+            )
+        else:
+            output = attn_res(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks,
+                block_write_idx,
+                eps,
+                output_norm_eps,
+                out=out,
+            )
         quant_act = quantize_mxfp8_activation_swizzled(output)
         if emit_humming_scales:
             return output, quant_act, None
