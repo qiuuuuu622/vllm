@@ -386,6 +386,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM: bool = False
     VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE: bool = False
+    VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE: str = ""
+    VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS: int = 0
     VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS: int = 0
     VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX: bool = False
     VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS: int = 0
@@ -3339,6 +3341,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .strip()
         .lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Opt-in 1-Wave monolithic FlashInfer RDMA shared-expert overlap schedule
+    # (default "" / "off" = zero baseline drift):
+    # - "combine" (or "combine_only"): keeps dispatch uncontended on full
+    #   primary SMs and overlaps the entire shared_experts MLP (including
+    #   VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1 TP-sharded SP MLPs with zero
+    #   weight bloat and !71 MXFP8 SP-AG) on the primary compute stream while
+    #   SM-capped low_precision_combine runs on a high-priority combine stream.
+    # - "split": splits shared_experts (including TP-sharded SP MLPs) into
+    #   Phase 1 (sp_all_gather + w13 + act) overlapped with SM-capped dispatch
+    #   and Phase 2 (w2 + sp_reduce_scatter) overlapped with SM-capped combine.
+    # Strictly 0-ULP bit-identical and FULL CUDA Graph compatible.
+    "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE", "")
+        .strip()
+        .lower()
+    ),
+    # Optional dispatch SM budget for 1-Wave split shared-expert overlap
+    # (default 0 = FlashInfer default / auto-capped to 48 in "split" mode for
+    # SP-sharded shared experts). Setting e.g. 32..56 prevents cooperative
+    # dispatch_channels_rank_packet (256 CTAs uncapped) from contending with
+    # concurrent shared_experts Phase 1 without cutting routed_experts SMs.
+    # Ignored in "combine" mode where dispatch runs uncontended on full SMs.
+    "VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS": lambda: max(
+        0,
+        int(
+            os.getenv("VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS", "0").strip()
+            or "0"
+        ),
     ),
     # Optional combine SM budget for 1-Wave split-shared-combine (default 0 =
     # leave FlashInfer default / VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS intact).

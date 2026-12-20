@@ -50,6 +50,7 @@ class SharedExperts(torch.nn.Module):
         enable_dbo: bool,
         mk_can_overlap_shared_experts: Callable[[], bool],
         mk_prefers_multi_stream_shared_experts: Callable[[], bool] | None = None,
+        mk_supports_sp_sharded_shared_overlap: Callable[[], bool] | None = None,
     ):
         super().__init__()
 
@@ -66,6 +67,11 @@ class SharedExperts(torch.nn.Module):
         self._mk_prefers_multi_stream_shared_experts = (
             mk_prefers_multi_stream_shared_experts
             if mk_prefers_multi_stream_shared_experts is not None
+            else (lambda: False)
+        )
+        self._mk_supports_sp_sharded_shared_overlap = (
+            mk_supports_sp_sharded_shared_overlap
+            if mk_supports_sp_sharded_shared_overlap is not None
             else (lambda: False)
         )
         # Modules executed right after this MoE layer (e.g. next layer's
@@ -160,8 +166,10 @@ class SharedExperts(torch.nn.Module):
         )
 
         parallel_config = self._moe_config.moe_parallel_config
-        if getattr(self._layer, "shard_sequence_parallel", False):
-            # TODO: we may enable this to optimize further
+        if getattr(self._layer, "shard_sequence_parallel", False) and not (
+            self._mk_supports_sp_sharded_shared_overlap()
+            and parallel_config.all2all_backend == "flashinfer_rdma"
+        ):
             return True
         return (
             parallel_config.enable_eplb
@@ -174,6 +182,17 @@ class SharedExperts(torch.nn.Module):
     ) -> SharedExpertsOrder:
         if self._disable_shared_experts_overlap:
             return SharedExpertsOrder.NO_OVERLAP
+
+        # TP-sharded SP shared experts (`sp_all_gather` / `sp_reduce_scatter`)
+        # MUST run on the primary compute stream (never `aux_stream()`), so
+        # only `MK_INTERNAL_OVERLAPPED` is allowed when explicitly opted in.
+        if getattr(self._layer, "shard_sequence_parallel", False):
+            return (
+                SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+                if self._mk_supports_sp_sharded_shared_overlap()
+                and self._mk_can_overlap_shared_experts()
+                else SharedExpertsOrder.NO_OVERLAP
+            )
 
         num_tokens = (
             hidden_states.orig_shape[0]
@@ -260,7 +279,10 @@ class SharedExperts(torch.nn.Module):
         self._output[idx] = output
 
     def supports_split_forward(
-        self, shared_experts_input: SharedExpertsInput
+        self,
+        shared_experts_input: SharedExpertsInput,
+        *,
+        allow_sp_sharded: bool = False,
     ) -> bool:
         """Whether this wrapper can split `MK_INTERNAL_OVERLAPPED` execution
         into Phase 1 (`forward_gate_up_act`) and Phase 2 (`forward_down_proj`)."""
@@ -274,13 +296,23 @@ class SharedExperts(torch.nn.Module):
             and callable(getattr(layer, "forward_down_proj", None))
         ):
             return False
+        is_sp_sharded = bool(getattr(layer, "shard_sequence_parallel", False))
         supports_fn = getattr(layer, "supports_split_forward", None)
-        return not callable(supports_fn) or bool(supports_fn())
+        if not callable(supports_fn):
+            return not is_sp_sharded
+        if allow_sp_sharded and is_sp_sharded:
+            try:
+                return bool(supports_fn(allow_sp_sharded=True))
+            except TypeError:
+                return False
+        return bool(supports_fn())
 
     def forward_gate_up_act(
         self,
         shared_experts_input: SharedExpertsInput,
         order: SharedExpertsOrder,
+        *,
+        allow_sp_sharded: bool = False,
     ) -> SharedExpertsInput | None:
         """Phase 1 of split shared-expert overlap (`w13 + act`)."""
         experts_order = self._determine_shared_experts_order(shared_experts_input)
@@ -288,6 +320,10 @@ class SharedExperts(torch.nn.Module):
             return None
         assert self._output[self._output_idx] is None
         layer: Any = self._layer
+        if allow_sp_sharded and getattr(layer, "shard_sequence_parallel", False):
+            return layer.forward_gate_up_act(
+                shared_experts_input, allow_sp_sharded=True
+            )
         return layer.forward_gate_up_act(shared_experts_input)
 
     def forward_down_proj(
@@ -295,10 +331,14 @@ class SharedExperts(torch.nn.Module):
         intermediate: SharedExpertsInput,
         *,
         store_output: bool = True,
+        allow_sp_sharded: bool = False,
     ) -> torch.Tensor:
         """Phase 2 of split shared-expert overlap (`w2`)."""
         layer: Any = self._layer
-        out = layer.forward_down_proj(intermediate)
+        if allow_sp_sharded and getattr(layer, "shard_sequence_parallel", False):
+            out = layer.forward_down_proj(intermediate, allow_sp_sharded=True)
+        else:
+            out = layer.forward_down_proj(intermediate)
         if store_output:
             idx = self._output_idx
             assert self._output[idx] is None

@@ -604,7 +604,10 @@ def maybe_make_prepare_finalize(
 
     elif moe.use_fi_rdma_kernels:
         from .prepare_finalize.flashinfer_rdma import (
+            _DEFAULT_1WAVE_SP_COMBINE_SMS,
+            _DEFAULT_1WAVE_SP_DISPATCH_SMS,
             FlashInferRdmaPrepareAndFinalize,
+            resolve_1wave_shared_overlap_mode,
             supports_rdma_mxfp8_dispatch,
         )
 
@@ -656,6 +659,9 @@ def maybe_make_prepare_finalize(
         use_expert_pipeline = False
         use_chunk_pipeline = False
         use_one_wave_split_shared = False
+        one_wave_overlap_mode = resolve_1wave_shared_overlap_mode()
+        one_wave_shared_overlap_mode = "split"
+        one_wave_allow_sp_sharded_shared = False
         one_wave_dispatch_stream = None
         one_wave_combine_stream = None
         one_wave_combine_green_sms: int | None = None
@@ -753,6 +759,20 @@ def maybe_make_prepare_finalize(
                 )
             else:
                 use_chunk_pipeline = True
+
+        if (
+            one_wave_overlap_mode != "off"
+            and (use_expert_pipeline or use_chunk_pipeline or use_ubatching)
+        ):
+            logger.warning_once(
+                "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE=%s is "
+                "incompatible with expert_pipeline=%s, chunk_pipeline=%s, or "
+                "DBO (use_ubatching=%s); keeping existing pipeline mode.",
+                one_wave_overlap_mode,
+                use_expert_pipeline,
+                use_chunk_pipeline,
+                use_ubatching,
+            )
 
         if use_expert_pipeline:
             assert pipeline_wave_local_counts is not None
@@ -1772,7 +1792,16 @@ def maybe_make_prepare_finalize(
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
         else:
-            one_wave_req = envs.VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE
+            one_wave_req = (
+                envs.VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE
+                or one_wave_overlap_mode != "off"
+            )
+            if one_wave_overlap_mode == "combine":
+                one_wave_shared_overlap_mode = "combine_only"
+                one_wave_allow_sp_sharded_shared = True
+            elif one_wave_overlap_mode == "split":
+                one_wave_shared_overlap_mode = "split"
+                one_wave_allow_sp_sharded_shared = True
             handle_args: dict[str, Any] = {
                 **base_args,
                 "slot_id": 0,
@@ -1781,8 +1810,54 @@ def maybe_make_prepare_finalize(
             one_wave_combine_sms = (
                 envs.VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS if one_wave_req else 0
             )
+            one_wave_dispatch_sms = (
+                envs.VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS if one_wave_req else 0
+            )
+            if (
+                one_wave_req
+                and one_wave_allow_sp_sharded_shared
+                and one_wave_combine_sms <= 0
+                and envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS is None
+            ):
+                one_wave_combine_sms = _DEFAULT_1WAVE_SP_COMBINE_SMS
+                logger.info_once(
+                    "Auto-capping 1-wave combine_num_sms=%d for "
+                    "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE=%s "
+                    "(reserves SMs for concurrent shared_experts / PCIe IPC "
+                    "without cutting dispatch or routed_experts SMs).",
+                    one_wave_combine_sms,
+                    one_wave_overlap_mode,
+                )
             if one_wave_req and one_wave_combine_sms > 0:
                 handle_args["combine_num_sms"] = one_wave_combine_sms
+
+            if one_wave_req:
+                if one_wave_shared_overlap_mode == "combine_only":
+                    if one_wave_dispatch_sms > 0:
+                        logger.info_once(
+                            "Ignoring VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS=%d "
+                            "under VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE="
+                            "combine (dispatch runs uncontended on full primary SMs).",
+                            one_wave_dispatch_sms,
+                        )
+                        one_wave_dispatch_sms = 0
+                else:
+                    if (
+                        one_wave_allow_sp_sharded_shared
+                        and one_wave_dispatch_sms <= 0
+                        and envs.VLLM_FLASHINFER_RDMA_DISPATCH_NUM_SMS is None
+                    ):
+                        one_wave_dispatch_sms = _DEFAULT_1WAVE_SP_DISPATCH_SMS
+                        logger.info_once(
+                            "Auto-capping 1-wave dispatch_num_sms=%d for "
+                            "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE=split "
+                            "(prevents cooperative dispatch SM contention with "
+                            "concurrent SP-sharded shared_experts Phase 1).",
+                            one_wave_dispatch_sms,
+                        )
+                    if one_wave_dispatch_sms > 0:
+                        handle_args["dispatch_num_sms"] = one_wave_dispatch_sms
+
             buffers = all2all_manager.get_handle(handle_args)
             if one_wave_req:
                 use_one_wave_split_shared = True
@@ -1805,23 +1880,38 @@ def maybe_make_prepare_finalize(
                         "or routed_experts SMs."
                     )
                 get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
+                primary_comm_stream = None
                 if callable(get_stream):
                     try:
-                        one_wave_dispatch_stream = get_stream(priority=-1, slot=0)
+                        primary_comm_stream = get_stream(priority=-1, slot=0)
                     except TypeError:
                         try:
-                            one_wave_dispatch_stream = get_stream(priority=-1)
+                            primary_comm_stream = get_stream(priority=-1)
                         except TypeError:
-                            one_wave_dispatch_stream = get_stream()
-                one_wave_combine_stream = one_wave_dispatch_stream
+                            primary_comm_stream = get_stream()
+                if one_wave_shared_overlap_mode == "combine_only":
+                    one_wave_dispatch_stream = None
+                    one_wave_combine_stream = primary_comm_stream
+                else:
+                    one_wave_dispatch_stream = primary_comm_stream
+                    one_wave_combine_stream = primary_comm_stream
+                effective_comb_sms = (
+                    one_wave_combine_sms
+                    if one_wave_combine_sms > 0
+                    else (
+                        int(actual_comb_sms)
+                        if isinstance(actual_comb_sms, int) and actual_comb_sms > 0
+                        else 0
+                    )
+                )
                 if (
                     envs.VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX
-                    and one_wave_combine_sms > 0
+                    and effective_comb_sms > 0
                 ):
                     req_green_sms = (
                         int(actual_comb_sms)
                         if isinstance(actual_comb_sms, int) and actual_comb_sms > 0
-                        else one_wave_combine_sms
+                        else effective_comb_sms
                     )
                     comm_only = cuda_green_ctx.maybe_create_comm_only_green_stream(
                         comm_sms=req_green_sms,
@@ -1850,9 +1940,12 @@ def maybe_make_prepare_finalize(
                 if callable(get_out_cache):
                     pipeline_dispatch_out_cache = get_out_cache()
                 logger.info_once(
-                    "Enabled FlashInfer RDMA 1-wave split-shared-combine "
-                    "(E=%d, capacity=%d, D_sms=%s, C_sms=%s, combine_ctx=%s; "
-                    "routed_experts & dense GEMMs retain full primary SMs).",
+                    "Enabled FlashInfer RDMA 1-wave shared-expert overlap "
+                    "(mode=%s, sp_sharded=%s, E=%d, capacity=%d, D_sms=%s, "
+                    "C_sms=%s, combine_ctx=%s; routed_experts & dense GEMMs "
+                    "retain full primary SMs).",
+                    one_wave_shared_overlap_mode,
+                    one_wave_allow_sp_sharded_shared,
                     moe.num_experts,
                     capacity,
                     actual_disp_sms if actual_disp_sms is not None else "full",
@@ -1932,6 +2025,8 @@ def maybe_make_prepare_finalize(
             one_wave_dispatch_stream=one_wave_dispatch_stream,
             one_wave_combine_stream=one_wave_combine_stream,
             one_wave_combine_green_sms=one_wave_combine_green_sms,
+            one_wave_shared_overlap_mode=one_wave_shared_overlap_mode,
+            one_wave_allow_sp_sharded_shared=one_wave_allow_sp_sharded_shared,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:
