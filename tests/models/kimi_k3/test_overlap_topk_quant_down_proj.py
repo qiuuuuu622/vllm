@@ -44,8 +44,11 @@ from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
     FusedMoEQuantConfig,
     RoutedScaleMode,
+    RoutingMethodType,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize import (
     flashinfer_rdma as fi_rdma,
@@ -397,35 +400,36 @@ def _build_kimi_moe_harness(
         max_tokens_per_rank=256,
         num_dispatchers=1,
     )
-    moe_config = SimpleNamespace(
+    moe_parallel_config = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=pcp_size,
+        dp_size=2 if do_naive_dispatch_combine else 1,
+        ep_size=1,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="flashinfer_rdma",
+        enable_eplb=False,
+    )
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=top_k,
         hidden_dim=latent_size if hidden_dim_override is None else hidden_dim_override,
         hidden_dim_unpadded=latent_size,
-        num_experts=num_experts,
+        intermediate_size=8,
+        intermediate_size_per_partition=8,
         num_local_experts=num_experts,
-        experts_per_token=top_k,
-        tp_size=1,
-        dp_size=1,
-        ep_size=1,
-        sp_size=1,
-        pcp_size=pcp_size,
-        use_ep=True,
-        is_sequence_parallel=True,
-        skip_final_all_reduce=False,
-        is_lora_enabled=is_lora_enabled,
-        in_dtype=torch.bfloat16,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
         device=torch.device("cpu"),
-        swiglu_limit=None,
-        swiglu_alpha=None,
-        swiglu_beta=None,
-        activation_situ_beta=None,
-        activation_situ_linear_beta=None,
-        moe_parallel_config=SimpleNamespace(
-            use_all2all_kernels=True,
-            use_passthrough_all2all=False,
-            enable_eplb=False,
-            all2all_backend="flashinfer_rdma",
-            use_fi_nvl_two_sided_kernels=False,
-        ),
+        routing_method=RoutingMethodType.DeepSeekV3,
+        moe_parallel_config=moe_parallel_config,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=256,
+        is_lora_enabled=is_lora_enabled,
     )
     quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
     fused_experts = _DummyBatchedExperts(moe_config, quant_config)
