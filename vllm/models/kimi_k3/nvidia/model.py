@@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.l2_prefetch import prefetch_next_attention
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_rdma import (
     FlashInferRdmaPrepareAndFinalize,
     _quantize_mxfp8_packed_into,
@@ -1150,6 +1151,7 @@ class KimiMLP(nn.Module):
 
 class KimiRoutedOutputTransform(nn.Module):
     supports_direct_out: bool = True
+    supports_cublas_overlap_out: bool = True
 
     def __init__(
         self,
@@ -1204,6 +1206,7 @@ class KimiRoutedOutputTransform(nn.Module):
         residual: torch.Tensor | None = None,
         *,
         out: torch.Tensor | None = None,
+        prefer_cublas_mxfp8: bool = False,
     ) -> torch.Tensor:
         """Project the routed latent back to the hidden dim.
 
@@ -1215,8 +1218,51 @@ class KimiRoutedOutputTransform(nn.Module):
             out: Optional contiguous destination buffer to write into directly
                 when ``residual is None`` (zero copy for MXFP8 / unquantized
                 ``up_proj``).
+            prefer_cublas_mxfp8: When True alongside
+                ``VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8=1`` (during deferred
+                ``C(last)`` overlap), prefer non-persistent cuBLASLt MXFP8 so
+                ``up_proj`` co-resides on the 156 free SMs instead of
+                serializing persistent CUTLASS/b12x CTAs against 32-SM GreenCtx.
 
         """
+        want_cublas_overlap = bool(
+            prefer_cublas_mxfp8
+            and residual is None
+            and getattr(envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False)
+        )
+
+        def _try_up_proj_cublas(
+            x_in: torch.Tensor | QuantizedActivation,
+            dst: torch.Tensor | None,
+        ) -> torch.Tensor | None:
+            if not want_cublas_overlap:
+                return None
+            from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                apply_cublas_mxfp8_overlap_out,
+                supports_cublas_mxfp8_overlap_linear,
+            )
+
+            if dst is not None:
+                return (
+                    dst
+                    if apply_cublas_mxfp8_overlap_out(self.up_proj, x_in, dst)
+                    else None
+                )
+            if not supports_cublas_mxfp8_overlap_linear(self.up_proj):
+                return None
+            n_out = getattr(self.up_proj, "output_size_per_partition", None)
+            if n_out is None:
+                return None
+            m_rows = (
+                int(x_in.orig_shape[0])
+                if isinstance(x_in, QuantizedActivation)
+                else int(x_in.shape[0])
+            )
+            out_buf = hidden_states.new_empty((m_rows, int(n_out)))
+            if apply_cublas_mxfp8_overlap_out(self.up_proj, x_in, out_buf):
+                return out_buf
+            return None
+
         if (
             getattr(self, "_can_fuse_norm_mxfp8", False)
             and self.norm is not None
@@ -1244,6 +1290,9 @@ class KimiRoutedOutputTransform(nn.Module):
                     self.norm.weight,
                     self.norm.variance_epsilon,
                 )
+                cublas_res = _try_up_proj_cublas(q_act, out)
+                if cublas_res is not None:
+                    return cublas_res
                 if residual is None and out is not None:
                     try:
                         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
@@ -1275,6 +1324,9 @@ class KimiRoutedOutputTransform(nn.Module):
             self.up_proj.quant_method, UnquantizedLinearMethod
         ):
             return residual.addmm_(hidden_states, self.up_proj.weight.t())
+        cublas_res = _try_up_proj_cublas(hidden_states, out)
+        if cublas_res is not None:
+            return cublas_res
         if residual is None and out is not None:
             if (
                 isinstance(self.up_proj.quant_method, UnquantizedLinearMethod)
@@ -3216,6 +3268,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 and not envs.VLLM_BATCH_INVARIANT
             ),
         )
+        prefetch_next_attention(self.layers[self.start_layer : self.end_layer])
         spec_cfg = vllm_config.speculative_config
         draft_mc = getattr(spec_cfg, "draft_model_config", None)
         draft_archs = tuple(getattr(draft_mc, "architectures", None) or ())

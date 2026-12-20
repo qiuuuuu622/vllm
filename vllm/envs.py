@@ -494,6 +494,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_MIN_CHUNK_TOKENS: int = 512
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_W2_MIN_TOKENS: int = -1
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_DISJOINT_GREEN_CTX: bool = False
+    VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED: bool = False
     VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH: bool = False
     VLLM_FLASHINFER_RDMA_COMBINE_MICRO: str = "0"
     VLLM_FLASHINFER_RDMA_LSA_P2P: str = "0"
@@ -570,6 +571,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLAS_IN_CUDAGRAPH: bool = True
     VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID: bool = False
     VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE: bool = False
+    VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8: bool = False
     VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M: bool = False
     VLLM_TP8_FUSED_WO_A_MXFP8: bool = True
     VLLM_DSV41_MHC_ASYNC_POST_FIRST: bool = True
@@ -4380,6 +4382,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .lower()
         in ("true", "1", "yes", "on")
     ),
+    # Opt-in cross-chunk RDMA pipeline split shared_experts schedule
+    # (default OFF): runs Phase 1 (`forward_gate_up_act`) overlapped with D(0)
+    # and Phase 2 (`forward_down_proj`) overlapped with C(last) on hardware-
+    # isolated compute GreenCtx (or primary compute_stream) with 1.0x weight
+    # reads, preserving full-SM MoE(0) on single-chunk batches and preserving
+    # deferred C(last) overlap (`VLLM_KIMI_K3_DEFER_LAST_COMBINE`) on
+    # multi-chunk batches.
+    "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SPLIT_SHARED", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D28 (#24): Compact 2D RDMA dispatch output + GROUPED_CONTIGUOUS Humming
     # MoE workspaces for chunk-pipelined EP prefill (sizes buffers to exact
     # worst-case min(E_local*W*C, W*C*top_k) rows instead of E_local*W*C,
@@ -4483,6 +4498,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # FlashInferCutlassMxfp8LinearKernel across Kimi-K3/MLA linear consumers.
     "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": lambda: (
         os.environ.get("VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Opt-in SM12x non-persistent cuBLASLt (`aten._scaled_mm_v2.out`,
+    # SWIZZLE_32_4_4) zero-copy fast path for C(last)-concurrent deferred
+    # combine GEMMs (`routed_expert_up_proj[:ready]`, KDA `in_proj_qkvgfab`,
+    # DSA `fused_qkv_a_proj`/`g_proj`/`q_b_proj`/`wq_index`), supporting both
+    # FlashInferCutlassMxfp8LinearKernel and B12xMxfp8LinearKernel so deferred
+    # head GEMMs co-reside on the 156 free SMs alongside 32-SM GreenCtx C(last)
+    # while leaving non-overlapped GEMMs on full-SM CUTLASS. Default OFF.
+    "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8": lambda: (
+        os.environ.get("VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", "0")
         .strip()
         .lower()
         in ("1", "true", "yes", "on")

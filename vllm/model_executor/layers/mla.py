@@ -52,25 +52,51 @@ class MLAModules:
     index_group_builder: "SparseMLAIndexGroupBuilder | None" = None
 
 
-def _mla_linear_supports_cublas_mxfp8(linear: torch.nn.Module | None) -> bool:
-    return (
-        linear is not None
-        and getattr(linear, "bias", None) is None
-        and not getattr(linear, "reduce_results", False)
-        and not getattr(linear, "gather_output", False)
-        and not getattr(linear, "requires_unquantized_input", False)
-        and getattr(linear, "b12x_mxfp8_packed_weight", None) is not None
-    )
+def _mla_linear_supports_cublas_mxfp8(
+    linear: torch.nn.Module | None,
+    *,
+    prefer_cublas_mxfp8: bool = False,
+) -> bool:
+    if (
+        linear is None
+        or getattr(linear, "bias", None) is not None
+        or getattr(linear, "reduce_results", False)
+        or getattr(linear, "gather_output", False)
+        or getattr(linear, "requires_unquantized_input", False)
+    ):
+        return False
+    if getattr(linear, "b12x_mxfp8_packed_weight", None) is not None:
+        return True
+    if prefer_cublas_mxfp8 and getattr(
+        envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False
+    ):
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            supports_cublas_mxfp8_cutlass_linear,
+        )
+
+        return supports_cublas_mxfp8_cutlass_linear(linear)
+    return False
 
 
 def _mla_linear_direct_out(
     linear: torch.nn.Module,
     x: torch.Tensor | QuantizedActivation,
     out: torch.Tensor,
+    *,
+    prefer_cublas_mxfp8: bool = False,
 ) -> None:
     """Write ``linear(x)`` into contiguous ``out``, preferring non-persistent
     cuBLASLt MXFP8 (safe concurrently with 32-SM GreenCtx RDMA combine) or
     zero-copy FlashInfer CUTLASS MXFP8 ``out=`` when opted in."""
+    if prefer_cublas_mxfp8 and getattr(
+        envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False
+    ):
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            apply_cublas_mxfp8_overlap_out,
+        )
+
+        if apply_cublas_mxfp8_overlap_out(linear, x, out):
+            return
     if _mla_linear_supports_cublas_mxfp8(linear):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             apply_cublas_mxfp8_packed_linear_out,
@@ -437,6 +463,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         q_c_out_slice: torch.Tensor | None = None,
         index_q_out_slice: torch.Tensor | None = None,
         index_rel_range: tuple[int, int] | None = None,
+        prefer_cublas_mxfp8: bool = False,
     ) -> None:
         """Run ``q_a/kv_a`` RMSNorm, ``q_b_proj``, and optional
         ``indexer.wq_index`` on a contiguous token slice into pre-allocated
@@ -477,8 +504,12 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         if (
             wq_index is not None
             and index_rel_range == (0, num_rows)
-            and _mla_linear_supports_cublas_mxfp8(self.q_b_proj)
-            and _mla_linear_supports_cublas_mxfp8(wq_index)
+            and _mla_linear_supports_cublas_mxfp8(
+                self.q_b_proj, prefer_cublas_mxfp8=prefer_cublas_mxfp8
+            )
+            and _mla_linear_supports_cublas_mxfp8(
+                wq_index, prefer_cublas_mxfp8=prefer_cublas_mxfp8
+            )
             and envs.VLLM_PREFILL_QUANT_FUSION
             and qr_s.is_cuda
             and qr_s.dtype == torch.bfloat16
@@ -489,14 +520,43 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             and not torch.compiler.is_compiling()
             and not envs.VLLM_BATCH_INVARIANT
         ):
-            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                apply_cublas_mxfp8_packed_linear_out,
-            )
             from vllm.model_executor.layers.quantization.utils.mxfp8_activation import (
                 quantize_mxfp8_rows_swizzled_activation,
             )
 
             qr_q = quantize_mxfp8_rows_swizzled_activation(qr_s)
+            if prefer_cublas_mxfp8 and getattr(
+                envs, "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", False
+            ):
+                from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+                    apply_cublas_mxfp8_overlap_out,
+                )
+
+                if not apply_cublas_mxfp8_overlap_out(
+                    self.q_b_proj, qr_q, q_out_slice
+                ):
+                    _mla_linear_direct_out(
+                        self.q_b_proj,
+                        qr_s,
+                        q_out_slice,
+                        prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+                    )
+                assert index_q_out_slice is not None
+                if not apply_cublas_mxfp8_overlap_out(
+                    wq_index, qr_q, index_q_out_slice
+                ):
+                    _mla_linear_direct_out(
+                        wq_index,
+                        qr_s,
+                        index_q_out_slice,
+                        prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+                    )
+                return
+
+            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+                apply_cublas_mxfp8_packed_linear_out,
+            )
+
             if not apply_cublas_mxfp8_packed_linear_out(
                 self.q_b_proj, qr_q, q_out_slice
             ):
@@ -508,12 +568,22 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 _mla_linear_direct_out(wq_index, qr_s, index_q_out_slice)
             return
 
-        _mla_linear_direct_out(self.q_b_proj, qr_s, q_out_slice)
+        _mla_linear_direct_out(
+            self.q_b_proj,
+            qr_s,
+            q_out_slice,
+            prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+        )
         if wq_index is not None:
             assert index_q_out_slice is not None and index_rel_range is not None
             rel0, rel1 = index_rel_range
             qr_idx = qr_s[rel0:rel1]
-            _mla_linear_direct_out(wq_index, qr_idx, index_q_out_slice)
+            _mla_linear_direct_out(
+                wq_index,
+                qr_idx,
+                index_q_out_slice,
+                prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+            )
 
     def forward(
         self,
