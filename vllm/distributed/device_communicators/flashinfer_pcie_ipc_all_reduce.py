@@ -362,9 +362,14 @@ def _calibrate_collective_envelope(
             return lambda: dma_ring.all_gather(inp, out=out)
         return None
 
+    sharded_cg_calib = bool(envs.VLLM_PCIE_DMA_SHARDED_CG_CALIB)
     use_cudagraph = (
         op_kind == "all_reduce"
-        or (op_kind in ("all_gather", "sp_all_gather") and not sharded_dma_active)
+        or (
+            op_kind in ("all_gather", "sp_all_gather")
+            and (not sharded_dma_active or sharded_cg_calib)
+        )
+        or (op_kind == "reduce_scatter" and sharded_dma_active and sharded_cg_calib)
     ) and envelope_timer is None
     baseline = (
         f"min(nccl,{dma_ring.dispatch_signature()})"
@@ -2280,6 +2285,7 @@ def _warmup_dp_flashinfer_pcie_ipc(
     tune_dir: Path,
     dtype: torch.dtype,
     models: Sequence[torch.nn.Module],
+    envelope_timer: TimerFn | None = None,
 ) -> None:
     """Initialize owned PCIe IPC AG + RS workspaces on a single-node TP=1 DP group."""
     from vllm.distributed import parallel_state
@@ -2325,6 +2331,7 @@ def _warmup_dp_flashinfer_pcie_ipc(
             tune_cache=tune_dir / f"pcie_ipc_allreduce_dp_{ranks}.json",
             rs_widths=(hidden_dim,),
             pynccl_comm=pynccl_comm,
+            envelope_timer=envelope_timer,
             dma_ring=sharded_dma,
         )
     if ag_comm is not None and not ag_comm.disabled:
@@ -2336,6 +2343,7 @@ def _warmup_dp_flashinfer_pcie_ipc(
             tune_cache=tune_dir / f"pcie_ipc_dp_allgather_{ranks}.json",
             max_shard_bytes=_WORKSPACE_MAX_SHARD_BYTES,
             pynccl_comm=pynccl_comm,
+            envelope_timer=envelope_timer,
             dma_ring=sharded_dma,
         )
 
@@ -2419,8 +2427,32 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
         if extra_capture_sizes
         else base_capture_sizes
     )
+    eager_synthesized = False
     if not capture_sizes:
-        return
+        eager_max_rows = int(envs.VLLM_PCIE_IPC_EAGER_MAX_ROWS)
+        if eager_max_rows <= 0:
+            return
+        max_batched = int(
+            getattr(
+                getattr(worker.vllm_config, "scheduler_config", None),
+                "max_num_batched_tokens",
+                0,
+            )
+            or 0
+        )
+        eager_cap = (
+            min(eager_max_rows, max_batched) if max_batched > 0 else eager_max_rows
+        )
+        capture_sizes = list(_tune_batches(eager_cap, ()))
+        if not capture_sizes:
+            return
+        eager_synthesized = True
+        logger.info_once(
+            "Synthesizing eager PCIe IPC calibration sizes up to %d rows "
+            "(VLLM_PCIE_IPC_EAGER_MAX_ROWS=%d).",
+            eager_cap,
+            eager_max_rows,
+        )
 
     # The tuned launches depend on the GPUs, the group and the workspace, which
     # FlashInfer keys each entry by, not on the model configuration: one
@@ -2434,6 +2466,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     if isinstance(draft, torch.nn.Module):
         models.append(draft)
 
+    eager_timer = time_cuda_op if eager_synthesized else None
     if tp_comms:
         assert isinstance(communicator, CudaCommunicator)
         ranks = "-".join(str(rank) for rank in tp_group.ranks)
@@ -2474,6 +2507,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
                 widths=all_reduce_widths(models),
                 rs_widths=rs_widths,
                 pynccl_comm=pynccl_comm,
+                envelope_timer=eager_timer,
                 dma_ring=ar_dma_ring,
             )
         if tp_ag_comm is not None:
@@ -2499,6 +2533,7 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
                     world_size=tp_ag_comm.world_size,
                 ),
                 pynccl_comm=pynccl_comm,
+                envelope_timer=eager_timer,
                 dma_ring=ag_dma_ring,
             )
 
@@ -2509,4 +2544,5 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
             tune_dir=tune_dir,
             dtype=dtype,
             models=models,
+            envelope_timer=eager_timer,
         )

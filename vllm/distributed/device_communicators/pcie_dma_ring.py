@@ -887,6 +887,8 @@ class PcieDmaRing:
         row_numel: int,
         max_rows: int,
         timer: TimerFn | None = None,
+        *,
+        sharded_cudagraph: bool | None = None,
     ) -> None:
         """Time the ring against NCCL for dim-0 all-gathers, reduce-scatters,
         and BF16/INT8 all-reduces of `row_numel`-wide BF16 rows, and dispatch
@@ -952,8 +954,12 @@ class PcieDmaRing:
         curves: dict[str, StrategyCurve[str]] = {}
         try:
             if sharded_points:
-                sharded_timer: TimerFn = time_cuda_op if timer is None else timer
-                sharded_key_fields = {
+                use_sharded_cg = (
+                    bool(envs.VLLM_PCIE_DMA_SHARDED_CG_CALIB)
+                    if sharded_cudagraph is None
+                    else bool(sharded_cudagraph)
+                )
+                sharded_key_fields: dict[str, Any] = {
                     **env_sig,
                     "rs_codec": self.rs_codec,
                     "max_bytes": self.max_numel * 2,
@@ -961,23 +967,62 @@ class PcieDmaRing:
                 }
                 if getattr(self, "ag_codec", ""):
                     sharded_key_fields["ag_codec"] = self.ag_codec
-                for op in SHARDED_OPS:
-                    curve = calibrate_strategy_curve(
-                        op_kind=f"dma_ring_{op}",
-                        points=sharded_points,
-                        candidates={
-                            b: sharded_factory(op, b) for b in ("dma_ring", "nccl")
-                        },
-                        key_fields=sharded_key_fields,
-                        rank=rank,
-                        world_size=ws,
-                        device=self.device,
-                        tune_group=tune_group,
-                        cache_file=cache_file,
-                        timer=sharded_timer,
-                    )
-                    if curve is not None:
-                        curves[op] = curve
+                if (use_sharded_cg and timer is None) or (
+                    timer is time_cuda_op_cudagraph
+                ):
+                    sharded_key_fields["timing_mode"] = "cudagraph"
+
+                with ExitStack() as sharded_stack:
+                    sharded_timer: TimerFn
+                    if timer is not None:
+                        sharded_timer = timer
+                    elif use_sharded_cg:
+                        sharded_capture_stream: torch.cuda.Stream | None = None
+                        if self.device.type == "cuda" and torch.cuda.is_available():
+                            curr = torch.cuda.current_stream(self.device)
+                            if curr == torch.cuda.default_stream(self.device):
+                                sharded_capture_stream = torch.cuda.Stream(
+                                    device=self.device
+                                )
+                                sharded_capture_stream.wait_stream(curr)
+                            else:
+                                sharded_capture_stream = curr
+                            sharded_stack.enter_context(
+                                torch.cuda.stream(sharded_capture_stream)
+                            )
+
+                        def _sharded_cg_timer(
+                            fn: Callable[[], Any],
+                            dev: torch.device,
+                            _stream: torch.cuda.Stream | None = sharded_capture_stream,
+                        ) -> float:
+                            if _stream is None:
+                                return time_cuda_op_cudagraph(fn, dev)
+                            return time_cuda_op_cudagraph(
+                                fn, dev, capture_stream=_stream
+                            )
+
+                        sharded_timer = _sharded_cg_timer
+                    else:
+                        sharded_timer = time_cuda_op
+
+                    for op in SHARDED_OPS:
+                        curve = calibrate_strategy_curve(
+                            op_kind=f"dma_ring_{op}",
+                            points=sharded_points,
+                            candidates={
+                                b: sharded_factory(op, b) for b in ("dma_ring", "nccl")
+                            },
+                            key_fields=sharded_key_fields,
+                            rank=rank,
+                            world_size=ws,
+                            device=self.device,
+                            tune_group=tune_group,
+                            cache_file=cache_file,
+                            timer=sharded_timer,
+                        )
+                        if curve is not None:
+                            curves[op] = curve
 
             if ar_points:
                 ar_key_fields: dict[str, Any] = {

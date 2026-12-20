@@ -394,6 +394,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_UNCHAIN_COMBINE: str = "0"
     VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE: str = "0"
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
+    VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SP_SHARED_OVERLAP: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM: bool = False
     VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE: bool = False
@@ -450,6 +451,7 @@ if TYPE_CHECKING:
     VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K: bool = False
     VLLM_DSV41_BOUNDARY_LOAD_FUSED: bool = False
     VLLM_PCIE_IPC_ALL_GATHER_8MB: bool = False
+    VLLM_PCIE_IPC_EAGER_MAX_ROWS: int = 0
     VLLM_DSPARK_SHARDED_FUSED_MARKOV: bool = False
     VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8: bool = False
     VLLM_HUMMING_INDEXED_W13_2CTA: bool = False
@@ -658,6 +660,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_MLA_SM120_DECODE_CHUNK: int = 180
     VLLM_PCIE_DMA_MAX_MB: int = 0
     VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY: bool | None = None
+    VLLM_PCIE_DMA_SHARDED_CG_CALIB: bool = False
     VLLM_AG_RS_PCIE_DMA_MIN_MB: int = 0
     VLLM_AG_RS_PCIE_DMA_MIN_KB: int = 0
     VLLM_AG_PCIE_DMA_DBO_MIN_KB: int = 0
@@ -3394,6 +3397,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .lower()
         in ("true", "1", "yes", "on")
     ),
+    # Opt-in: allow TP-sharded SP shared_experts (VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1)
+    # to overlap on compute_stream inside N-wave RDMA expert pipeline when the
+    # dispatch (and for split mode, tail combine) SM budget guarantees >= 64 free
+    # SMs for concurrent PCIe IPC collectives (zero AB-BA deadlock). Default OFF.
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SP_SHARED_OVERLAP": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SP_SHARED_OVERLAP", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
     # D27-B (#22): Split shared_experts into Phase 1 (w13: gate_up_proj +
     # silu_and_mul / fused MXFP8 quant) overlapped with Wave 0 dispatch and
     # Phase 2 (w2: down_proj) overlapped with tail-wave C(last) RDMA combine
@@ -3782,6 +3795,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PCIE_IPC_ALL_GATHER_8MB": lambda: (
         os.environ.get("VLLM_PCIE_IPC_ALL_GATHER_8MB", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Opt-in eager PCIe IPC calibration row cap (>0 synthesizes log-spaced
+    # calibration buckets up to min(value, max_num_batched_tokens) when
+    # --enforce-eager leaves cudagraph_capture_sizes empty, enabling FlashInfer
+    # PCIe IPC AG/RS/AR on eager SM120 prefill). Default 0 (off).
+    "VLLM_PCIE_IPC_EAGER_MAX_ROWS": lambda: max(
+        0, int(os.environ.get("VLLM_PCIE_IPC_EAGER_MAX_ROWS", "0").strip() or "0")
     ),
     # D19-TP8 P7: Reserved toggle for single-group wo_a -> wo_b MXFP8 handoff.
     # D19-TP8 P8: Fuse SM120 markov_w2 GEMM+sample with row_mapping support in
@@ -4863,6 +4883,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if (v := os.getenv("VLLM_PCIE_DMA_SHARDED_EAGER_REPLAY", "").strip().lower())
         in ("", "auto")
         else v in ("1", "true", "on", "yes")
+    ),
+    # Opt-in: time PcieDmaRing sharded all_gather/reduce_scatter (and PCIe IPC
+    # envelopes competing against sharded DMA) inside CUDA Graph bursts so
+    # FULL_DECODE_ONLY graphs measure true graph-replay crossover instead of
+    # eager host-launch overhead. Default OFF.
+    "VLLM_PCIE_DMA_SHARDED_CG_CALIB": lambda: (
+        os.getenv("VLLM_PCIE_DMA_SHARDED_CG_CALIB", "0").strip().lower()
+        in ("1", "true", "on", "yes")
     ),
     # Dim-0 BF16 reduce-scatters and all-gathers of the tensor-parallel group
     # (sequence-parallel hand-offs and, with one DP rank, sequence-parallel MoE)
