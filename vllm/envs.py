@@ -311,6 +311,9 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_SCHEDULE: str = ""
     VLLM_KIMI_K3_B300_WIDE_ATTN_RES: bool = False
     VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION: bool = False
+    VLLM_KIMI_K3_B300_PROJ_CUBLAS_MIN_ROWS: int = 0
+    VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM: bool = False
+    VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY: str = ""
     VLLM_HUMMING_PREFILL_2CTA_MIN_M: int = 4097
     VLLM_SM120_DCP_COALESCED_QGATHER: bool = False
     VLLM_SM120_DCP_V_FIRST_AGRS: bool = False
@@ -2717,6 +2720,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION": lambda: (
         os.getenv("VLLM_KIMI_K3_B300_WIDE_OPROJ_FUSION", "0").strip().lower()
         in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) DecodeProjection split-K -> cuBLAS row threshold.
+    # Default 0 keeps stock SPLIT_K_ROWS + 1 = 65 (warp 1..16, split_k 17..64,
+    # cuBLAS 65+). Positive values lower the cuBLAS cutoff (e.g. 33, 40, 49, 64),
+    # clamped to <= 65 so split_k never widens past 64 columns.
+    "VLLM_KIMI_K3_B300_PROJ_CUBLAS_MIN_ROWS": lambda: max(
+        0,
+        int(os.getenv("VLLM_KIMI_K3_B300_PROJ_CUBLAS_MIN_ROWS", "0")),
+    ),
+    # Opt-in B300 (SM100/103) exact dynamic SMEM launch for DecodeProjection's
+    # SplitKGemm instead of requesting full SM SMEM capacity (233,472 B). Restores
+    # PDL predecessor SMEM headroom (ClusterAttnRes ~3 KB) on 1-CTA/SM launches
+    # and enables 2-CTA/SM residency on compact split-K tactics (<= 112 KiB).
+    "VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) DecodeProjection SplitKGemm tactic policy for
+    # M in 17..64: "" (default stock), "deep" (1-wave tight mma_n + max PDL-safe
+    # stages), "splitk4" (split_k=4 3-wave KDA 396 CTAs / 89.2% SM eff + tight
+    # mma_n), or "2cta" (exact-SMEM <= 112 KiB 2-CTA/SM single-wave residency).
+    "VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY", "").strip().lower()
     ),
     # Opt-in minimum M cutoff for SM120 Humming 2-CTA/SM prefill kernel
     # (48x256x128 c=2) when VLLM_HUMMING_MASKED_PREFILL_2CTA=1 and E <= 32.
