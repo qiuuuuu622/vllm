@@ -352,6 +352,8 @@ class DCPGatherWorkspace:
     required shard row count.
     """
 
+    _exclude_from_weight_snapshot = True
+
     def __init__(
         self,
         shard_rows: int,

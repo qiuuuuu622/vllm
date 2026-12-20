@@ -1926,6 +1926,24 @@ def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
         ("vllm/v1/attention/ops/cp_common.py", "DirectCPWorkspace"),
         ("vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py", "DrafterComm"),
         ("vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py", "LamportRows"),
+        ("vllm/v1/attention/backends/mla/index_group.py", "SparseMLAIndexGroup"),
+        ("vllm/v1/attention/backends/mla/index_group.py", "SparseMLAIndexGroupBuilder"),
+        (
+            "vllm/model_executor/layers/attention/sparse_mla_attention.py",
+            "DCPGatherWorkspace",
+        ),
+        (
+            "vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py",
+            "_DCPGatherWorkspace",
+        ),
+        (
+            "vllm/model_executor/kernels/attention/dsa/dcp_indexer_kv_gather.py",
+            "IndexerDCPGatherWorkspace",
+        ),
+        (
+            "vllm/models/deepseek_v41/nvidia/ops/fused_markov.py",
+            "FusedMarkovSampler",
+        ),
     ):
         tree = ast.parse((repo_root / rel_path).read_text())
         cls_node = next(
@@ -1951,3 +1969,472 @@ def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
             ):
                 found = True
         assert found, f"{rel_path}:{cls_name} must set _exclude_from_weight_snapshot = True"
+
+
+def test_load_blobs_async_h2d_pipeline_small_batching_and_prefetch(
+    tmp_path, monkeypatch
+):
+    """Verify the GPU restore path:
+    1. Decouples read-in-flight from H2D-in-flight slots so `events[slot].record()`
+       is never immediately followed by `events[slot].synchronize()` on the same
+       slot (true async H2D overlap).
+    2. Packs small contiguous GPU tensors into shared pinned-buffer batches.
+    3. Restores large, multi-chunk, small, and non-contiguous tensors bit-exactly.
+    4. Runs bounded `POSIX_FADV_WILLNEED` lookahead on disk-backed filesystems
+       and skips `posix_fadvise` on memory-backed filesystems (`tmpfs`).
+    """
+    import hashlib
+
+    from vllm.model_executor.model_loader import weight_snapshot_store as store
+
+    class _FakeGpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    event_log: list[tuple[str, int]] = []
+    next_event_id = 0
+
+    class _FakeEvent:
+        def __init__(self, device=None) -> None:
+            nonlocal next_event_id
+            self.slot_id = next_event_id
+            next_event_id += 1
+
+        def record(self) -> None:
+            event_log.append(("record", self.slot_id))
+
+        def synchronize(self) -> None:
+            event_log.append(("sync", self.slot_id))
+
+    real_empty = torch.empty
+
+    def _fake_empty(*size, **kwargs):
+        kwargs.pop("pin_memory", None)
+        dev = kwargs.get("device")
+        is_fake_gpu = dev is not None and torch.device(dev).type == "cuda"
+        if is_fake_gpu:
+            kwargs["device"] = "cpu"
+        t = real_empty(*size, **kwargs)
+        return t.as_subclass(_FakeGpuTensor) if is_fake_gpu else t
+
+    monkeypatch.setattr(store.torch, "Event", _FakeEvent)
+    monkeypatch.setattr(store.torch, "empty", _fake_empty)
+    monkeypatch.setattr(store.torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(store, "_GPU_READ_CHUNK", 1024)
+    monkeypatch.setattr(store, "_GPU_PINNED_SLOTS", 6)
+    monkeypatch.setattr(store, "_GPU_H2D_RESERVE_SLOTS", 2)
+    monkeypatch.setattr(store, "_GPU_READ_THREADS", 4)
+    monkeypatch.setattr(store, "_SMALL_GPU_TENSOR_BYTES", 256)
+    monkeypatch.setattr(store, "_SMALL_BATCH_BYTES", 1024)
+    monkeypatch.setattr(store, "_SMALL_BATCH_MAX_ITEMS", 8)
+    monkeypatch.setattr(store, "_FADVISE_MIN_BYTES", 512)
+    monkeypatch.setattr(store, "_PREFETCH_LOOKAHEAD_BYTES", 2048)
+
+    fadvise_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda fd, off, length, advice: fadvise_calls.append((length, advice)),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "POSIX_FADV_SEQUENTIAL", 2, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
+    monkeypatch.setattr(store, "_is_memory_backed_fs", lambda _p: False)
+
+    (tmp_path / "blobs").mkdir(parents=True, exist_ok=True)
+    # Build: 2 multi-chunk large tensors (4 KiB, 3 KiB), 1 non-contiguous tensor
+    # (2 KiB transposed), and 12 small contiguous tensors (64 B each).
+    sources: list[tuple[str, torch.Tensor]] = [
+        ("large_a", torch.arange(1024, dtype=torch.float32)),
+        ("large_b", torch.arange(768, dtype=torch.float32) + 10.0),
+        ("strided", torch.arange(512, dtype=torch.float32).reshape(16, 32).t()),
+        *[
+            (f"small_{i}", torch.full((16,), float(i + 1), dtype=torch.float32))
+            for i in range(12)
+        ],
+    ]
+    assert not sources[2][1].is_contiguous()
+
+    entries = []
+    dsts: list[torch.Tensor] = []
+    for key, src in sources:
+        raw = bytes(store.byte_view(src).numpy())
+        digest = hashlib.sha256(raw).hexdigest()
+        store.blob_path(tmp_path, digest).write_bytes(raw)
+        entries.append(
+            store.SnapshotTensor(
+                key=key,
+                device="cuda",
+                shape=list(src.shape),
+                stride=list(src.stride()),
+                dtype=str(src.dtype),
+                nbytes=len(raw),
+                digest=digest,
+            )
+        )
+        dst = torch.zeros_like(src).as_subclass(_FakeGpuTensor)
+        dsts.append(dst)
+
+    manifest = store.SnapshotManifest(
+        schema=store.SCHEMA,
+        name="pipe-test",
+        tensors=entries,
+        scales={},
+        model_attrs={},
+        identity={},
+    )
+    store.load_blobs(tmp_path, manifest, dsts)
+
+    for dst, (_key, want) in zip(dsts, sources):
+        assert torch.equal(dst.as_subclass(torch.Tensor), want)
+
+    # 1. Verify NO immediate record(slot) -> sync(same slot) stall occurred.
+    for (op0, s0), (op1, s1) in zip(event_log, event_log[1:]):
+        assert not (op0 == "record" and op1 == "sync" and s0 == s1), (
+            f"Synchronous H2D stall on slot {s0}: {event_log}"
+        )
+
+    # 2. Verify small tensors were batched: 4 + 3 + 2 = 9 large chunks + 2 small
+    # batches (8 + 4 items) = 11 total records instead of 9 + 12 = 21.
+    record_count = sum(1 for op, _ in event_log if op == "record")
+    assert record_count == 11
+
+    # 3. Verify WILLNEED lookahead ran for >= 512 B blobs on disk-backed fs.
+    willneed_sizes = [sz for sz, adv in fadvise_calls if adv == os.POSIX_FADV_WILLNEED]
+    assert sorted(willneed_sizes) == [2048, 3072, 4096]
+
+    # 4. On tmpfs/ramfs, posix_fadvise is skipped completely.
+    fadvise_calls.clear()
+    monkeypatch.setattr(store, "_is_memory_backed_fs", lambda _p: True)
+    store.load_blobs(tmp_path, manifest, dsts)
+    assert fadvise_calls == []
+
+
+def test_weight_snapshot_excludes_spec_tokens_and_runtime_scratch_buffers(
+    tmp_path, monkeypatch
+):
+    """Regression test for c33 run 6f931ff9 (spec_tokens 4 -> 2 cold-load miss):
+    `SparseMLAIndexGroup` (`physical_topk_indices`, `valid_topk_counts`),
+    `DCPGatherWorkspace`, `FusedMarkovSampler`, and `topk_indices_buffer` are
+    runtime scratch buffers sized by `num_speculative_tokens` / `max_num_seqs` /
+    `max_num_batched_tokens`. Excluding them keeps layout digests identical
+    across `spec_tokens` changes and lets pre-fix legacy manifests restore
+    cleanly without a cold reload."""
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_state as wss,
+    )
+
+    class FakeIndexGroup:
+        _exclude_from_weight_snapshot = True
+
+        def __init__(self, max_rows: int) -> None:
+            self.physical_topk_indices = torch.empty((max_rows, 16), dtype=torch.int32)
+            self.valid_topk_counts = torch.empty((max_rows,), dtype=torch.int32)
+
+    class FakeDCPGatherWorkspace:
+        _exclude_from_weight_snapshot = True
+
+        def __init__(self, shard_rows: int) -> None:
+            self.slots = [
+                (
+                    torch.empty((shard_rows, 8), dtype=torch.uint8),
+                    torch.empty((shard_rows * 2, 8), dtype=torch.uint8),
+                )
+            ]
+
+    class FakeFusedMarkovSampler:
+        _exclude_from_weight_snapshot = True
+
+        def __init__(self, num_steps: int) -> None:
+            self.step_embeds = torch.empty((8, num_steps, 4), dtype=torch.float32)
+
+    def _build_sparse_model(
+        *, num_spec: int, max_batched: int, weight_val: float
+    ) -> nn.Module:
+        model = nn.Module()
+        layer = nn.Module()
+        layer.weight = nn.Parameter(
+            torch.full((4, 4), weight_val, dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.topk_indices_buffer = torch.empty((max_batched, 16), dtype=torch.int32)
+        layer.impl = SimpleNamespace(
+            index_group=FakeIndexGroup(32 * (1 + num_spec) + 1),
+            dcp_gather_workspace=FakeDCPGatherWorkspace(64),
+            packed_decode_scratch=((torch.empty(16), torch.empty(4)),),
+            _topk_indices_buffer=layer.topk_indices_buffer,
+        )
+        model.mla_attn = layer
+        model.sample_sequential = FakeFusedMarkovSampler(num_spec)
+        return model
+
+    def _collect_all(model: nn.Module) -> SnapshotState:
+        tensors: dict[str, torch.Tensor] = {}
+        seen: set[int] = set()
+        for name, module in model.named_modules():
+            for attr, value in wss._iter_attrs(module):
+                if (
+                    attr == "_modules"
+                    or attr.startswith("__")
+                    or attr in wss._EXCLUDED_RUNTIME_TENSOR_ATTRS
+                ):
+                    continue
+                for key, tensor in wss._walk(value, f"{name}/{attr}", 6, seen):
+                    if tensor.numel():
+                        tensors[key] = tensor
+        return SnapshotState(dict(sorted(tensors.items())), {})
+
+    monkeypatch.setattr(ws, "collect_state", _collect_all)
+
+    model_spec4 = _build_sparse_model(num_spec=4, max_batched=16384, weight_val=5.5)
+    model_spec2 = _build_sparse_model(num_spec=2, max_batched=4096, weight_val=0.0)
+
+    state4 = _collect_all(model_spec4)
+    state2 = _collect_all(model_spec2)
+    assert list(state4.tensors) == ["mla_attn/_parameters['weight']"]
+    assert list(state2.tensors) == ["mla_attn/_parameters['weight']"]
+    assert ws.layout_digest(model_spec4) == ws.layout_digest(model_spec2)
+
+    # Pre-fix legacy manifest containing index_group, dcp_gather_workspace, and
+    # topk_indices_buffer (like existing /data/weight-snapshot and /dev/shm
+    # snapshots) matches via allow_legacy_layout=True and restores cleanly.
+    snap_root = tmp_path / "snap"
+    identity = {
+        "version": 9,
+        "config": {"role": "target"},
+        "env": {},
+        "code": "ignored",
+    }
+    key = identity_key(identity)
+    legacy_layout = "13441af029c5eaba"
+    legacy_path = snap_root / "target" / f"{key}-{legacy_layout}-rank0.json"
+    legacy_state = SnapshotState(
+        dict(
+            sorted(
+                {
+                    **state4.tensors,
+                    "mla_attn/impl.index_group.physical_topk_indices": torch.zeros(
+                        (161, 16), dtype=torch.int32
+                    ),
+                    "mla_attn/impl.index_group.valid_topk_counts": torch.zeros(
+                        (161,), dtype=torch.int32
+                    ),
+                    "mla_attn/impl.dcp_gather_workspace.slots[0][0]": torch.zeros(
+                        (64, 8), dtype=torch.uint8
+                    ),
+                    "mla_attn/topk_indices_buffer": torch.zeros(
+                        (16384, 16), dtype=torch.int32
+                    ),
+                }.items()
+            )
+        ),
+        {},
+    )
+    assert save_snapshot(legacy_path, legacy_state, {}, identity, OneRank()) is not None
+
+    new_layout = ws.layout_digest(model_spec2)
+    assert new_layout != legacy_layout
+    assert (
+        ws.find_compatible_snapshot(
+            snap_root / "target",
+            identity,
+            rank=0,
+            layout=new_layout,
+            allow_legacy_layout=False,
+        )
+        is None
+    )
+    found = ws.find_compatible_snapshot(
+        snap_root / "target",
+        identity,
+        rank=0,
+        layout=new_layout,
+        allow_legacy_layout=True,
+    )
+    assert found is not None
+    assert found[0] == legacy_path
+
+    ws._restore(model_spec2, found[0], found[1])
+    assert torch.equal(
+        model_spec2.mla_attn.weight, torch.full((4, 4), 5.5, dtype=torch.float32)
+    )
+
+    # A non-legacy manifest with a different layout (no excluded runtime keys)
+    # must NOT be matched by allow_legacy_layout=True.
+    other_dir = tmp_path / "other_snap" / "target"
+    other_path = other_dir / f"{key}-deadbeefdeadbeef-rank0.json"
+    assert save_snapshot(other_path, state4, {}, identity, OneRank()) is not None
+    assert (
+        ws.find_compatible_snapshot(
+            other_dir,
+            identity,
+            rank=0,
+            layout=new_layout,
+            allow_legacy_layout=True,
+        )
+        is None
+    )
+
+
+def test_save_snapshot_evicts_stale_snapshots_on_low_space(tmp_path, monkeypatch):
+    """When `/dev/shm/weight-snapshot` holds a stale snapshot leaving too little
+    free space for a new snapshot, `save_snapshot` evicts the oldest stale
+    same-role snapshot (and its unshared blobs) while preserving other roles
+    and shared blobs; if eviction still cannot fit, it leaves existing snapshots
+    untouched."""
+    capacity = 10_000  # 10% reserve = 1000 bytes; usable = 9000 bytes
+
+    def _dynamic_usage(root):
+        used = sum(p.stat().st_size for p in tmp_path.rglob("*") if p.is_file())
+        return shutil._ntuple_diskusage(
+            total=capacity, used=used, free=max(0, capacity - used)
+        )
+
+    monkeypatch.setattr(weight_snapshot_save.shutil, "disk_usage", _dynamic_usage)
+
+    shared_w = torch.arange(512, dtype=torch.uint8)  # 512 B shared across old & new
+    old_only = torch.full((5000,), 1, dtype=torch.uint8)  # 5000 B old-only
+    draft_w = torch.full((400,), 7, dtype=torch.uint8)  # 400 B dspark draft
+
+    old_target, saved_old = _save(
+        tmp_path, "oldtarget", _state(shared=shared_w, unique=old_only)
+    )
+    assert saved_old is not None
+
+    draft_path = tmp_path / "dspark" / "draft-rank0.json"
+    saved_draft = save_snapshot(
+        draft_path, _state(d=draft_w), {}, {"name": "draft"}, OneRank()
+    )
+    assert saved_draft is not None
+
+    # Save a new 5000 B target snapshot (plus shared 512 B): free space is ~3.5 KB
+    # (< 5000 + 1000 reserve), so GC must evict `oldtarget` + `old_only` blob
+    # while keeping `dspark/draft-rank0.json` and `shared_w` intact!
+    new_only = torch.full((5000,), 2, dtype=torch.uint8)
+    new_target, saved_new = _save(
+        tmp_path, "newtarget", _state(shared=shared_w, unique=new_only)
+    )
+    assert saved_new is not None
+    assert saved_new.written == 5000  # shared_w was NOT evicted and NOT rewritten!
+    assert not old_target.exists()
+    assert new_target.exists()
+    assert draft_path.exists()
+    assert read_manifest(new_target).name == "newtarget-rank0"
+    assert read_manifest(draft_path).name == "draft-rank0"
+
+    # Dry-run safety: an impossibly large snapshot (9500 B > 9000 B usable)
+    # must fail cleanly WITHOUT deleting `newtarget` or `draft`.
+    huge_only = torch.full((9500,), 3, dtype=torch.uint8)
+    huge_target, saved_huge = _save(tmp_path, "hugetarget", _state(big=huge_only))
+    assert saved_huge is None
+    assert not huge_target.exists()
+    assert new_target.exists()
+    assert draft_path.exists()
+    assert read_manifest(new_target).name == "newtarget-rank0"
+
+
+def test_save_snapshot_evicts_stale_multi_rank_preserves_peer_shared_blobs(
+    tmp_path, monkeypatch
+):
+    """Two local ranks saving concurrently on a full filesystem must protect
+    each other's existing shared blobs via `.save-*.lock` digests while evicting
+    the stale snapshot's unshared blobs."""
+
+    class LocalGroup:
+        def __init__(self, size: int) -> None:
+            self._barrier = threading.Barrier(size)
+            self._lock = threading.Lock()
+            self._votes: list[bool] = []
+            self._items: list[Any] = []
+
+        def all(self, ok: bool) -> bool:
+            with self._lock:
+                self._votes.append(ok)
+            self._barrier.wait()
+            result = all(self._votes)
+            self._barrier.wait()
+            with self._lock:
+                self._votes.clear()
+            self._barrier.wait()
+            return result
+
+        def gather(self, item: Any) -> list[Any]:
+            with self._lock:
+                self._items.append(item)
+            self._barrier.wait()
+            result = list(self._items)
+            self._barrier.wait()
+            with self._lock:
+                self._items.clear()
+            self._barrier.wait()
+            return result
+
+    capacity = 14_000  # 10% reserve = 1400 B; usable = 12600 B
+
+    def _dynamic_usage(root):
+        used = sum(p.stat().st_size for p in tmp_path.rglob("*") if p.is_file())
+        return shutil._ntuple_diskusage(
+            total=capacity, used=used, free=max(0, capacity - used)
+        )
+
+    monkeypatch.setattr(weight_snapshot_save.shutil, "disk_usage", _dynamic_usage)
+
+    # Seed an old 2-rank snapshot: rank0 has old0 (4000 B), rank1 has
+    # rank1_shared (1000 B, shared ONLY by rank1 in the next snapshot!) + old1 (4000 B).
+    old0 = torch.full((4000,), 1, dtype=torch.uint8)
+    old1 = torch.full((4000,), 2, dtype=torch.uint8)
+    rank1_shared = torch.full((1000,), 9, dtype=torch.uint8)
+    old_paths = [
+        tmp_path / "target" / "stale-rank0.json",
+        tmp_path / "target" / "stale-rank1.json",
+    ]
+    assert save_snapshot(old_paths[0], _state(w=old0), {}, {"name": "s"}, OneRank())
+    assert save_snapshot(
+        old_paths[1],
+        _state(w=old1, shared=rank1_shared),
+        {},
+        {"name": "s"},
+        OneRank(),
+    )
+
+    # Now save a new 2-rank snapshot needing 8000 B new (4000 B per rank),
+    # where rank1 still references `rank1_shared` (not referenced by rank0!).
+    new0 = torch.full((4000,), 3, dtype=torch.uint8)
+    new1 = torch.full((4000,), 4, dtype=torch.uint8)
+    new_paths = [
+        tmp_path / "target" / "fresh-rank0.json",
+        tmp_path / "target" / "fresh-rank1.json",
+    ]
+    new_states = [_state(w=new0), _state(w=new1, shared=rank1_shared)]
+    group = LocalGroup(2)
+    results: list[weight_snapshot_save.SavedSnapshot | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def worker(rank: int) -> None:
+        try:
+            results[rank] = save_snapshot(
+                new_paths[rank], new_states[rank], {}, {"name": "fresh"}, group
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert not errors
+    assert results[0] is not None and results[1] is not None
+    assert results[1].written == 4000  # rank1_shared survived rank0's GC!
+    assert not old_paths[0].exists() and not old_paths[1].exists()
+    for rank, path in enumerate(new_paths):
+        manifest = read_manifest(path)
+        restored = [torch.zeros_like(t) for t in new_states[rank].tensors.values()]
+        load_blobs(tmp_path, manifest, restored)
+        for got, want in zip(restored, new_states[rank].tensors.values()):
+            assert torch.equal(got, want)

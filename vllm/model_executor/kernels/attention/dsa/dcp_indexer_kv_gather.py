@@ -145,6 +145,8 @@ def indexer_kv_row_layout(
 class IndexerDCPGatherWorkspace:
     """Shared per-microbatch `(shard, gathered)` byte buffers across all layers."""
 
+    _exclude_from_weight_snapshot = True
+
     def __init__(
         self,
         shard_rows: int,

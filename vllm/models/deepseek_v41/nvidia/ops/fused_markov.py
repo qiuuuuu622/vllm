@@ -1157,6 +1157,7 @@ class FusedMarkovSampler:
     """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
     at model init, so CUDA graphs keep the addresses."""
 
+    _exclude_from_weight_snapshot = True
     supports_narrow_draft_block: bool = True
 
     def __init__(

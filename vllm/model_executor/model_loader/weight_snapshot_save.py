@@ -55,6 +55,22 @@ class SavedSnapshot(NamedTuple):
     written: int
 
 
+class _TensorDigest(msgspec.Struct):
+    digest: str = ""
+
+
+class _ManifestDigests(msgspec.Struct):
+    tensors: list[_TensorDigest] = []
+
+
+class _SnapshotGroup(NamedTuple):
+    role: str
+    prefix: str
+    paths: list[Path]
+    mtime: float
+    digests: set[str]
+
+
 class Ranks(Protocol):
     """Collective decisions of the ranks that save one snapshot together."""
 
@@ -192,20 +208,273 @@ def _has_usable_manifest(path: Path) -> bool:
     return True
 
 
-def _fits(root: Path, need: int) -> bool:
+def _fits(root: Path, need: int, *, log: bool = True) -> bool:
     usage = shutil.disk_usage(root)
     reserve = int(usage.total * FREE_RESERVE)
     if usage.free - need >= reserve:
         return True
-    logger.warning(
-        "Weight snapshot not saved: the ranks need %.1f GiB and %s has %.1f GiB "
-        "free, %.1f GiB of which stays free",
-        need / 2**30,
-        root,
-        usage.free / 2**30,
-        reserve / 2**30,
-    )
+    if log:
+        logger.warning(
+            "Weight snapshot not saved: the ranks need %.1f GiB and %s has %.1f GiB "
+            "free, %.1f GiB of which stays free",
+            need / 2**30,
+            root,
+            usage.free / 2**30,
+            reserve / 2**30,
+        )
     return False
+
+
+def _manifest_group_prefix(stem: str) -> str:
+    prefix, sep, _ = stem.rpartition("-rank")
+    return prefix if sep else stem
+
+
+def _write_lock_digests(fd: int, digests: list[str]) -> None:
+    payload = ("\n".join(sorted(set(digests))) + "\n").encode() if digests else b""
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            break
+        written += n
+
+
+def _is_hex_digest(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _read_manifest_digests(path: Path) -> set[str]:
+    try:
+        decoded = msgspec.json.decode(path.read_bytes(), type=_ManifestDigests)
+    except Exception:
+        return set()
+    return {t.digest for t in decoded.tensors if _is_hex_digest(t.digest)}
+
+
+def _collect_active_save_protections(
+    root: Path, current_path: Path, current_digests: list[str]
+) -> tuple[set[tuple[str, str]], set[str]]:
+    """Collect snapshot groups and blob digests belonging to active saves on
+    this filesystem so GC never deletes blobs a concurrent local rank needs."""
+    protected_groups: set[tuple[str, str]] = {
+        (current_path.parent.name, _manifest_group_prefix(current_path.stem))
+    }
+    protected_digests: set[str] = {d for d in current_digests if _is_hex_digest(d)}
+    try:
+        subdirs = list(root.iterdir())
+    except OSError:
+        return protected_groups, protected_digests
+
+    for subdir in subdirs:
+        if subdir.name == "blobs" or not subdir.is_dir():
+            continue
+        for lock_file in subdir.glob(".save-*.lock"):
+            try:
+                fd = os.open(lock_file, os.O_RDWR)
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                stem = lock_file.stem.removeprefix(".save-")
+                protected_groups.add((subdir.name, _manifest_group_prefix(stem)))
+                with suppress(OSError):
+                    for line in lock_file.read_text(encoding="utf-8").splitlines():
+                        token = line.strip()
+                        if _is_hex_digest(token):
+                            protected_digests.add(token)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    return protected_groups, protected_digests
+
+
+def _acquire_gc_lock(lock_path: Path) -> int | None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(_LOCK_RETRY_LIMIT):
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            fd_stat = os.fstat(fd)
+            path_stat = os.stat(lock_path)
+        except FileNotFoundError:
+            os.close(fd)
+            continue
+        except BaseException:
+            os.close(fd)
+            raise
+        if (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino):
+            return fd
+        os.close(fd)
+    return None
+
+
+def _evict_stale_snapshots(
+    root: Path, current_path: Path, current_digests: list[str], total_need: int
+) -> bool:
+    """Reclaim orphan blobs and oldest stale snapshot groups until `total_need`
+    fits with `FREE_RESERVE` free, preserving active saves and shared blobs.
+
+    Only starts unlinking once a dry-run confirms eviction can actually free
+    enough space, so an impossibly large save never destroys a working snapshot.
+    """
+    gc_lock_path = root / ".gc.lock"
+    gc_fd = _acquire_gc_lock(gc_lock_path)
+    if gc_fd is None:
+        return _fits(root, total_need, log=False)
+    try:
+        if _fits(root, total_need, log=False):
+            return True
+        usage = shutil.disk_usage(root)
+        reserve = int(usage.total * FREE_RESERVE)
+        deficit = total_need + reserve - usage.free
+        if deficit <= 0:
+            return True
+
+        protected_groups, protected_digests = _collect_active_save_protections(
+            root, current_path, current_digests
+        )
+
+        # Discover every existing snapshot group across all role directories.
+        raw_groups: dict[tuple[str, str], tuple[list[Path], float, set[str]]] = {}
+        try:
+            subdirs = list(root.iterdir())
+        except OSError:
+            return False
+        for subdir in subdirs:
+            if subdir.name == "blobs" or not subdir.is_dir():
+                continue
+            for manifest_path in subdir.glob("*.json"):
+                if manifest_path.name.startswith("."):
+                    continue
+                try:
+                    mtime = manifest_path.stat().st_mtime
+                except OSError:
+                    continue
+                prefix = _manifest_group_prefix(manifest_path.stem)
+                key = (subdir.name, prefix)
+                digests = _read_manifest_digests(manifest_path)
+                if key not in raw_groups:
+                    raw_groups[key] = ([manifest_path], mtime, digests)
+                else:
+                    paths, prev_mtime, prev_digests = raw_groups[key]
+                    paths.append(manifest_path)
+                    prev_digests.update(digests)
+                    if mtime > prev_mtime:
+                        raw_groups[key] = (paths, mtime, prev_digests)
+
+        groups = [
+            _SnapshotGroup(role, prefix, paths, mtime, digests)
+            for (role, prefix), (paths, mtime, digests) in raw_groups.items()
+        ]
+        blob_refcount: dict[str, int] = {}
+        for group in groups:
+            for digest in group.digests:
+                blob_refcount[digest] = blob_refcount.get(digest, 0) + 1
+
+        # Scan blobs/ once to size referenced blobs and identify unreferenced orphans.
+        blob_sizes: dict[str, int] = {}
+        orphan_blobs: list[tuple[Path, int]] = []
+        blobs_dir = root / "blobs"
+        with suppress(OSError), os.scandir(blobs_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or not name.endswith(".bin"):
+                    continue
+                digest = name[:-4]
+                if not _is_hex_digest(digest):
+                    continue
+                try:
+                    size = entry.stat().st_size
+                except OSError:
+                    continue
+                if digest in blob_refcount:
+                    blob_sizes[digest] = size
+                elif digest not in protected_digests:
+                    orphan_blobs.append((Path(entry.path), size))
+
+        # Dry-run: pick oldest same-role groups first, then oldest other-role
+        # groups, and verify eviction can cover the space deficit before
+        # unlinking anything.
+        evictable = [
+            g for g in groups if (g.role, g.prefix) not in protected_groups
+        ]
+        evictable.sort(
+            key=lambda g: (
+                0 if g.role == current_path.parent.name else 1,
+                g.mtime,
+                g.role,
+                g.prefix,
+            )
+        )
+        planned_freed = sum(size for _, size in orphan_blobs)
+        sim_refcount = dict(blob_refcount)
+        groups_to_evict: list[_SnapshotGroup] = []
+        for group in evictable:
+            if planned_freed >= deficit:
+                break
+            groups_to_evict.append(group)
+            for manifest_path in group.paths:
+                with suppress(OSError):
+                    planned_freed += manifest_path.stat().st_size
+            for digest in group.digests:
+                sim_refcount[digest] -= 1
+                if sim_refcount[digest] == 0 and digest not in protected_digests:
+                    planned_freed += blob_sizes.get(digest, 0)
+
+        if planned_freed < deficit:
+            return False
+
+        # Execute eviction: orphans first, then stale snapshot groups.
+        orphan_freed = 0
+        for orphan_path, size in orphan_blobs:
+            with suppress(OSError):
+                orphan_path.unlink(missing_ok=True)
+                orphan_freed += size
+        if orphan_freed:
+            logger.info(
+                "Weight snapshot GC removed %d orphan blobs (%.2f GiB freed)",
+                len(orphan_blobs),
+                orphan_freed / 2**30,
+            )
+            if _fits(root, total_need, log=False):
+                return True
+
+        for group in groups_to_evict:
+            group_freed = 0
+            for manifest_path in group.paths:
+                with suppress(OSError):
+                    group_freed += manifest_path.stat().st_size
+                with suppress(OSError):
+                    manifest_path.unlink(missing_ok=True)
+            for digest in group.digests:
+                blob_refcount[digest] -= 1
+                if blob_refcount[digest] == 0 and digest not in protected_digests:
+                    with suppress(OSError):
+                        blob_path(root, digest).unlink(missing_ok=True)
+                        group_freed += blob_sizes.get(digest, 0)
+            logger.info(
+                "Weight snapshot GC evicted stale %s/%s (%d manifests, %.2f GiB freed)",
+                group.role,
+                group.prefix,
+                len(group.paths),
+                group_freed / 2**30,
+            )
+            if _fits(root, total_need, log=False):
+                return True
+
+        return _fits(root, total_need, log=False)
+    finally:
+        _release_save_lock(gc_lock_path, gc_fd)
 
 
 def _write_manifest(path: Path, manifest: SnapshotManifest) -> Path:
@@ -294,6 +563,8 @@ def save_snapshot(
                 _remove_stale(path.parent, ".manifest-")
                 _remove_stale(path.parent, ".save-", exclude=lock_path)
             digests = _digests(tensors)
+            with suppress(OSError):
+                _write_lock_digests(lock_fd, digests)
             for digest, tensor in zip(digests, tensors):
                 if digest not in missing and not has_blob(root, digest, tensor.nbytes):
                     missing[digest] = tensor
@@ -307,7 +578,10 @@ def save_snapshot(
         fits = False
         if planned:
             try:
-                fits = _fits(root, total)
+                fits = _fits(root, total, log=False)
+                if not fits:
+                    _evict_stale_snapshots(root, path, digests, total)
+                    fits = _fits(root, total)
             except OSError as exc:
                 logger.warning("Weight snapshot not saved: %s", exc)
         if not ranks.all(fits):
