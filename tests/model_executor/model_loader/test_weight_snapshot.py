@@ -1386,6 +1386,188 @@ def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
     assert identity_key(extra_1) != identity_key(extra_0)
 
 
+def test_weight_snapshot_rdma_expert_pipeline_switch_no_prepare_finalize_collision(
+    tmp_path, monkeypatch
+):
+    """Regression test for c33 run 8aa97ef1:
+    Switching `VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1` -> `0` with
+    `VLLM_FLASHINFER_RDMA_COMBINE_DTYPE=nvfp4` allocates runtime
+    `prepare_finalize._combine_global_scale` buffers in 1-Wave mode while
+    2-Wave mode leaves `_combine_global_scale=None`.
+
+    Because `FusedMoEPrepareAndFinalize` sets `_exclude_from_weight_snapshot = True`,
+    both modes keep the exact same snapshot key AND tensor inventory (reusing the
+    67GB/226GB weight snapshot without collision), and legacy manifests that already
+    recorded `*.prepare_finalize._combine_global_scale` restore cleanly too.
+    """
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEPrepareAndFinalize,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_key as wsk,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_state as wss,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_store as store,
+    )
+
+    class FakeRdmaPrepareAndFinalize(FusedMoEPrepareAndFinalize):
+        def __init__(self, with_combine_global_scale: bool) -> None:
+            self._combine_global_scale = (
+                torch.full((4, 8, 1), 1.0, dtype=torch.float32)
+                if with_combine_global_scale
+                else None
+            )
+
+        @property
+        def activation_format(self):
+            return None
+
+        def topk_indices_dtype(self):
+            return None
+
+        def max_num_tokens_per_rank(self):
+            return None
+
+        def num_dispatchers(self):
+            return 1
+
+        def output_is_reduced(self):
+            return True
+
+    def _build_moe_model(
+        *, with_combine_global_scale: bool, weight_val: float
+    ) -> nn.Module:
+        model = nn.Module()
+        routed = nn.Module()
+        routed.w13_weight = nn.Parameter(
+            torch.full((4, 8), weight_val, dtype=torch.float32),
+            requires_grad=False,
+        )
+        pf = FakeRdmaPrepareAndFinalize(with_combine_global_scale)
+        routed.quant_method = SimpleNamespace(
+            moe_kernel=SimpleNamespace(impl=SimpleNamespace(prepare_finalize=pf))
+        )
+        model.routed_experts = routed
+        return model
+
+    # Make CPU tensors pass collect_state's pinned/accelerator filter for unit test.
+    orig_collect = wss.collect_state
+
+    def _collect_all_tensors(model: nn.Module) -> SnapshotState:
+        tensors: dict[str, torch.Tensor] = {}
+        seen: set[int] = set()
+        for name, module in model.named_modules():
+            for attr, value in wss._iter_attrs(module):
+                if attr == "_modules" or attr.startswith("__"):
+                    continue
+                for key, tensor in wss._walk(value, f"{name}/{attr}", 6, seen):
+                    if tensor.numel():
+                        tensors[key] = tensor
+        return SnapshotState(dict(sorted(tensors.items())), {})
+
+    assert orig_collect is not None
+    monkeypatch.setattr(ws, "collect_state", _collect_all_tensors)
+
+    # 1. Snapshot identity stays identical across 2-Wave (EP=1, bf16) vs
+    # 1-Wave (EP=0, nvfp4).
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (ckpt / "config.json").write_text("{}")
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
+
+    cfg, model_cfg = _serving(PRODUCTION_MODEL)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "bf16")
+    id_2wave = wsk.snapshot_identity(cfg, model_cfg, str(ckpt), "target", "", 8)
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "nvfp4")
+    id_1wave = wsk.snapshot_identity(cfg, model_cfg, str(ckpt), "target", "", 8)
+    assert id_1wave == id_2wave
+    assert identity_key(id_1wave) == identity_key(id_2wave)
+
+    # 2. Save 2-Wave model (no _combine_global_scale), restore into 1-Wave model
+    # (has _combine_global_scale=1.0): zero collision, weight restored, runtime
+    # _combine_global_scale stays untouched.
+    model_2wave = _build_moe_model(with_combine_global_scale=False, weight_val=3.25)
+    state_2wave = _collect_all_tensors(model_2wave)
+    assert list(state_2wave.tensors) == ["routed_experts/_parameters['w13_weight']"]
+
+    snap_root = tmp_path / "snap"
+    path_2wave = snap_root / "target" / "k-rank0.json"
+    saved = save_snapshot(path_2wave, state_2wave, {}, id_2wave, OneRank())
+    assert saved is not None
+
+    model_1wave = _build_moe_model(with_combine_global_scale=True, weight_val=0.0)
+    assert list(_collect_all_tensors(model_1wave).tensors) == list(state_2wave.tensors)
+    ws._restore(model_1wave, path_2wave, read_manifest(path_2wave))
+    assert torch.equal(
+        model_1wave.routed_experts.w13_weight,
+        torch.full((4, 8), 3.25, dtype=torch.float32),
+    )
+    pf_scale = (
+        model_1wave.routed_experts.quant_method.moe_kernel.impl.prepare_finalize._combine_global_scale
+    )
+    assert pf_scale is not None and torch.equal(
+        pf_scale, torch.full((4, 8, 1), 1.0, dtype=torch.float32)
+    )
+
+    # 3. Legacy 1-Wave manifest already on disk containing a stale
+    # `*.prepare_finalize._combine_global_scale` entry restores cleanly into both
+    # 1-Wave and 2-Wave models without false collision.
+    legacy_scale = torch.full((4, 8, 1), 2.0, dtype=torch.float32)
+    legacy_state = SnapshotState(
+        dict(
+            sorted(
+                {
+                    **state_2wave.tensors,
+                    "routed_experts/quant_method.moe_kernel.impl."
+                    "prepare_finalize._combine_global_scale": legacy_scale,
+                }.items()
+            )
+        ),
+        {},
+    )
+    legacy_path = snap_root / "target" / "legacy1wave-rank0.json"
+    assert save_snapshot(legacy_path, legacy_state, {}, id_1wave, OneRank()) is not None
+    legacy_manifest = read_manifest(legacy_path)
+    assert any(".prepare_finalize." in t.key for t in legacy_manifest.tensors)
+
+    target_2wave = _build_moe_model(with_combine_global_scale=False, weight_val=0.0)
+    ws._restore(target_2wave, legacy_path, legacy_manifest)
+    assert torch.equal(
+        target_2wave.routed_experts.w13_weight,
+        torch.full((4, 8), 3.25, dtype=torch.float32),
+    )
+
+    # 4. Real weight shape mismatch is still strictly rejected.
+    bad_manifest = msgspec.structs.replace(
+        legacy_manifest,
+        tensors=[
+            *legacy_manifest.tensors,
+            store.SnapshotTensor(
+                key="routed_experts/_parameters['w2_weight']",
+                device="cpu",
+                shape=[4, 8],
+                stride=[8, 1],
+                dtype="torch.float32",
+                nbytes=128,
+                digest="0" * 64,
+            ),
+        ],
+    )
+    with pytest.raises(ValueError, match="differs from the processed model"):
+        ws._restore(target_2wave, legacy_path, bad_manifest)
+
+
 def test_config_identity_ignore_limits(monkeypatch):
     cfg_a, model_a = _serving(
         PRODUCTION_MODEL,
@@ -1640,6 +1822,10 @@ def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
 
     repo_root = Path(__file__).resolve().parents[3]
     for rel_path, cls_name in (
+        (
+            "vllm/model_executor/layers/fused_moe/modular_kernel.py",
+            "FusedMoEPrepareAndFinalize",
+        ),
         ("vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py", "KimiK3LatentMoETailOp"),
         ("vllm/v1/attention/ops/dcp.py", "MLADCPManager"),
         ("vllm/v1/attention/ops/cp_common.py", "DirectCPWorkspace"),

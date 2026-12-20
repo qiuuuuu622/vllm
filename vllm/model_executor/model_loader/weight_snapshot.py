@@ -37,6 +37,7 @@ from vllm.model_executor.model_loader.weight_snapshot_key import (
 )
 from vllm.model_executor.model_loader.weight_snapshot_save import save_snapshot
 from vllm.model_executor.model_loader.weight_snapshot_state import (
+    SnapshotState,
     collect_state,
     describe_state,
     restore_scales,
@@ -172,9 +173,40 @@ def explain_miss(directory: Path, name: str, identity: dict[str, Any]) -> None:
         )
 
 
+_LEGACY_EXCLUDED_KEY_SUBSTRINGS = (".prepare_finalize.",)
+
+
+def _without_legacy_excluded_tensors(
+    state: SnapshotState, manifest: SnapshotManifest
+) -> SnapshotManifest:
+    """Drop runtime-only tensors recorded by pre-exclusion snapshots.
+
+    Snapshots written before `FusedMoEPrepareAndFinalize` set
+    `_exclude_from_weight_snapshot = True` may include transient all-to-all
+    buffers such as `*.prepare_finalize._combine_global_scale`. Those buffers
+    are freshly initialized by `DummyModelLoader.load_into()` on restore, so
+    dropping them from legacy manifests preserves compatibility while still
+    enforcing exact matching on every real weight tensor.
+    """
+    absent = tuple(
+        sub
+        for sub in _LEGACY_EXCLUDED_KEY_SUBSTRINGS
+        if not any(sub in key for key in state.tensors)
+    )
+    if not absent:
+        return manifest
+    filtered = [
+        t for t in manifest.tensors if not any(sub in t.key for sub in absent)
+    ]
+    if len(filtered) == len(manifest.tensors):
+        return manifest
+    return msgspec.structs.replace(manifest, tensors=filtered)
+
+
 @torch.no_grad()
 def _restore(model: nn.Module, path: Path, manifest: SnapshotManifest) -> None:
     state = collect_state(model)
+    manifest = _without_legacy_excluded_tensors(state, manifest)
     current = describe_tensors(state)
     saved = [msgspec.structs.replace(t, digest="") for t in manifest.tensors]
     if current != saved:
